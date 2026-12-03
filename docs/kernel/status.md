@@ -26,6 +26,17 @@ turns on features that a single crate does not (Cedar enables serde_json's
 `preserve_order`), and one test passed per crate and failed in the workspace
 before it was fixed.
 
+## Compared with another branch's foundation
+
+Another session built its own `tatarus-canon` and `tatarus-crypto`. The
+[differential tool](../../tools/differential/README.md) runs both on the same
+inputs. On 2026-12-03 the two canonicalizers agreed on all 303,575 inputs, and
+the two crypto crates agreed on every comparison that must agree (digests,
+MACs, Ed25519, ES256, HKDF). They differ in four designed ways, listed in the
+tool's README; the one that matters is that the other crate accepts
+small-order Ed25519 public keys, under which a fixed signature verifies for
+every message (identity point) or for a quarter to a half of them.
+
 ## What is built
 
 Each crate was written against a contract, then attacked by a separate

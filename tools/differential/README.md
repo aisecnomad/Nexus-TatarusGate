@@ -1,0 +1,111 @@
+# Differential comparison of two foundation crates
+
+Two sessions each built `tatarus-canon` (RFC 8785 canonical JSON) and `tatarus-crypto` (digests, MACs,
+signatures). Until one of each remains, this tool runs the two on the same inputs and reports every case
+where they disagree. It exists so the choice between them rests on evidence and so that a change to either
+crate that breaks agreement is seen the day it happens.
+
+## Run it
+
+```bash
+tools/differential/run.sh canon  <other-checkout>
+tools/differential/run.sh crypto <other-checkout>
+```
+
+`<other-checkout>` is a git checkout (or `git archive` extract) that has `crates/tatarus-canon` or
+`crates/tatarus-crypto`. It is only read. The script copies that crate's `src/` into a temporary directory
+outside both repositories, gives it another package name (cargo cannot hold two packages called
+`tatarus-canon`), builds a small harness against both, and runs it. Dependency versions come from this
+repository's `Cargo.lock`. Add `CARGO_FLAGS=--offline` when the registry is not reachable and `KEEP=1` to
+keep the temporary directory.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | every comparison that must agree did |
+| 1 | at least one comparison that must agree did not; the output lists the first cases |
+| 2 | the script refused to run (bad arguments, no such crate, a `build.rs`, a symbolic link in `src/`) |
+
+**This compiles and runs the other checkout's code.** Run it where that is acceptable: a container, not a
+workstation holding credentials. The script refuses a crate with a `build.rs` and a `src/` with symbolic
+links, and the crate's own `Cargo.toml` is replaced by the one in `templates/`, so it cannot add a
+dependency or a procedural macro without the build failing. That limits the exposure; it does not remove it.
+
+## What `canon` compares
+
+Both canonicalizers parse and re-serialise the same bytes, with limits matched at 1 MiB and depth 64.
+Inputs, all in this repository under `crates/tatarus-canon/tests/fixtures/` (provenance and licences in the
+README next to each directory):
+
+- the 6 RFC 8785 input documents from `cyberphone/json-canonicalization` (`jcs/input`);
+- all 318 files of JSONTestSuite `test_parsing` (`jsontestsuite/test_parsing`), the `y_`, `n_` and `i_` cases;
+- 10 deterministic byte mutations of each of those files up to 4 KiB (a quote, a backslash, a sign, an
+  exponent letter, a brace, a newline, and the bytes `0xC3`, `0x00`, `0xFF`);
+- 38 hand-written cases (numbers beyond a double, `-0`, subnormals, lone and paired surrogates, duplicate
+  keys including one spelled with an escape, `[01]`, `[1,]`, a byte order mark, `NaN`, `Infinity`) and
+  nesting at 63, 64 and 65 levels;
+- 300,000 generated documents (random 64-bit floats in several spellings, escaped and astral characters,
+  shuffled key order), from a fixed seed.
+
+It fails when one canonicalizer accepts and the other refuses, or when both accept and the bytes differ.
+
+## What `crypto` compares
+
+Both crates call `aws-lc-rs`, so a match here says the wrapping code agrees (framing, length and key
+checks, accept and reject policy). It says nothing about the primitives themselves, which are checked by
+known-answer tests in each crate.
+
+| Part | Compared | Must agree |
+|---|---|---|
+| T1 | SHA-256: one-shot, incremental and in parts, 0 to 5,000 bytes | yes |
+| T2 | HMAC-SHA-256 with 32-byte keys: tag, length-prefixed fields, verification of truncated, extended and bit-flipped tags | yes |
+| T3, T3b | Ed25519 from one seed: public key, SPKI, signature bytes, cross-verification; one-bit mutations, wrong lengths, `S + L` malleability | yes |
+| T6, T6b | ES256 generated keys: self and cross verification, DER versus fixed form, all 512 single-bit flips of a signature, `r` or `s` equal to 0, `n`, `n-1`, the high-S twin | yes |
+| T9 | HKDF-SHA-256: the other crate's `MasterKey::derive` reproduced with this crate's `hkdf_sha256` using its salt and info layout | yes |
+| T10 | The `sha256:` text form of a digest (which strings parse, including uppercase, whitespace, wrong lengths and non-ASCII look-alikes) and constant-time equality | yes |
+| T4, T4b | Ed25519 small-order public keys and the signatures that verify under them | report only |
+| T5 | which random 32-byte Ed25519 keys each crate accepts | report only |
+| T7 | which random 65-byte strings each crate accepts as an ES256 key | report only |
+| T8 | the key identifier of one key | report only |
+
+The "report only" parts show differences that are choices made by one crate, not defects in the harness.
+They are listed below. HMAC keys of other than 32 bytes are not compared: this crate has no constructor for
+one outside its tests, by design.
+
+## Result on 2026-12-03
+
+This branch at `610df47` against `claude/zealous-bardeen-biriqv` at `4e0ba4c`.
+
+| | Result |
+|---|---|
+| `canon` | 303,575 inputs. Both accept with identical bytes on 248,399; both refuse 55,176; no other outcome. |
+| `crypto` T1, T2, T3, T3b, T6, T6b, T9, T10 | 6,602 + 32,000 + 6,000 + 15,000 + 1,200 + 156,300 + 15,000 + 69,000 comparisons; no disagreement. |
+
+Differences in the report-only parts (the other crate is the `4e0ba4c` one):
+
+1. **Small-order Ed25519 public keys (T4, T4b).** This crate refuses all 11 encodings tried (the 8
+   small-order points, two non-canonical spellings and one sign-bit variant) at construction
+   (`KeyError::WeakKey`). The other crate builds a key from any 32 bytes. Under the identity point (`01 00 .. 00`), the 64-byte signature
+   `01 00 .. 00 || 00 .. 00` verified for 2,000 of 2,000 random messages. Under the two order-4 points and
+   the order-2 point, a fixed signature verified for 25% to 50% of messages. RFC 8032 verification, which
+   `aws-lc-rs` implements, does not exclude these keys. It matters wherever an attacker can get a public
+   key trusted: enrolment, a published key set, a key named inside a statement the attacker writes.
+2. **Which strings are an ES256 key (T7).** This crate checks that the point is on the curve when the key is
+   built. The other crate checks the length and the leading `0x04` and finds out at verification time, where
+   the signature is refused. The outcome of a verification is the same (0 of 20,000 random strings verified
+   anything); only the place of the refusal differs, and a malformed key is accepted at enrolment.
+3. **Key identifier (T8).** This crate's `key_id()` is the RFC 7638 JWK thumbprint, base64url, 43
+   characters. The other crate's is the lowercase hex SHA-256 of the SPKI, which is the `signer_key_id` of
+   the Nexus-Symbiote receipt record. Both are needed: ADR 0009 specifies the second for the receipt chain
+   record, and this crate's JWS and DSSE code uses the first (the module documentation of `dsse.rs` says
+   so). They should have different method names in whichever crate lands.
+4. **Short HKDF input.** The other crate's `MasterKey::from_ikm` refuses fewer than 32 bytes. This crate's
+   `hkdf_sha256` refuses only an empty input, and gets its inputs from `Secret<32>` values.
+
+## Changing it
+
+- The harness sources are `canon/main.rs` and `crypto/main.rs`. They are not part of the cargo workspace and
+  are compiled only inside the temporary directory.
+- If the other crate's API changes, the harness stops compiling: edit it to match. If its dependencies
+  change, edit `templates/theirs-*.toml` and `templates/crypto.toml` together.
+- A new input belongs in `crates/tatarus-canon/tests/fixtures/` with its provenance, so that the tests of the
+  crate and this tool read the same files.
