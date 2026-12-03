@@ -12,7 +12,7 @@ This file defines the `WP-…`, `Q-…` and `D-…` identifiers used in [`tracea
 | WP-EN2 | 2 | JSON Schema 2020-12 argument validation at gate 4, failing closed. A pinned schema must never make the Engine fetch a `$ref` over the network or from disk: the `jsonschema` crate enables both by default, so use it only with default features off, or use a validator with no resolver. | `tatarus-canon` |
 | WP-ID1 | 1 | SPIFFE/SPIRE workload identity and mTLS 1.3 at gate 1. | — |
 | WP-ID2 | 1 | IdP adapters (Keycloak, Entra, Okta, cloud STS), the revocation endpoint and session checks. | WP-TS1 |
-| WP-TS1 | 1 | Token Service: minting and exchange, the durable txn record, the authoritative taint watermark, tickets, HA. | `tatarus-token`, `tatarus-approval` |
+| WP-TS1 | 1 | Token Service: minting and exchange, the durable txn record, the authoritative taint watermark, tickets, HA. Cumulative limits, which this branch does not implement yet (it has hop and call budgets only). The cap comes from policy or the Registry, never from the request. The Engine reads the amount from the canonical bytes it will forward. Before writing the dispatch intent, it refuses with `policy_error` an amount that does not parse, and on a high-impact call an amount of zero or less. The Token Service reserves with checked arithmetic. Each rule needs a test. These rules come from a finding on PR #3 (#1, comment 7393104293). | `tatarus-token`, `tatarus-approval`, `tatarus-engine` |
 | WP-AD1 | 1–2 | Gate 3 admission: bulkheads, rate limits, identity-keyed budgets, CEL rules. | WP-EP1 |
 | WP-PO1 | 2 | Policy JSON rule form compiled to Cedar; generated schema. | `tatarus-policy` |
 | WP-PO2 | 2 | Publish-time floor proofs (SMT) on the Engine's own evaluation code. | `tatarus-policy` |
