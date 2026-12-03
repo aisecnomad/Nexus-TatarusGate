@@ -1,0 +1,38 @@
+# Architecture decision records
+
+Each record states one decision, why it was made, what it costs, and where it
+departs from the architecture specification. A record marked **Deviation**
+describes a place where this implementation does something other than what
+the specification prescribes. Deviations are also collected in
+[`docs/kernel/deviations.md`](../kernel/deviations.md).
+
+A record is immutable once accepted. To change a decision, add a new record
+that supersedes the old one and link the two.
+
+| No. | Title | Status |
+| --- | --- | --- |
+| [0001](0001-rust-workspace-and-lints.md) | One Rust workspace with deny-by-default lints | Accepted |
+| [0002](0002-scope-of-the-first-release.md) | The first release is the deterministic security kernel | Accepted |
+| [0003](0003-native-reference-enforcement-point.md) | A native reference enforcement point with the Engine in process | Accepted, deviation |
+| [0004](0004-cryptography-and-key-custody.md) | One cryptography crate, key classes and custody that is reported honestly | Accepted |
+| [0005](0005-signed-statements.md) | Signed statements are canonical JSON in DSSE, verified against pinned roots | Accepted |
+| [0006](0006-delegation-tokens-at-a-gateway.md) | Who a delegation token is bound to at each leg of a gateway call | Accepted |
+| [0007](0007-typed-grants.md) | Authority is a set of typed grants, and the scope claim is only its rendering | Accepted |
+| [0008](0008-policy-evaluation.md) | Cedar decides, errors deny, and a permit cannot be forged in code | Accepted |
+| [0009](0009-receipts.md) | Receipts are runtime-receipt/v1 records that commit to a TatarusGate detail record | Accepted |
+| [0010](0010-write-ahead-log.md) | The write-ahead log stores signed statements keyed by operation | Accepted |
+| [0011](0011-revocation-and-freshness.md) | A signed, numbered revocation list and a freshness ladder on the monotonic clock | Accepted |
+| [0012](0012-human-approval.md) | Approval is a WebAuthn signature over a digest every component recomputes | Accepted |
+| [0013](0013-mcp-mediation.md) | MCP is mediated in two eras that are never translated, tools only | Accepted |
+| [0014](0014-argument-schema-validation.md) | An in-house validator for a strict subset of JSON Schema | Accepted, deviation |
+| [0015](0015-internal-apis.md) | Internal APIs are JSON over HTTP on mutual TLS | Accepted, deviation |
+| [0016](0016-licence.md) | The licence is MIT | Accepted, pending confirmation |
+| [0017](0017-trust-service-state.md) | Trust services keep their state in a local journal, one instance each | Accepted, deviation |
+
+## Scope of these records
+
+These records cover the Rust workspace under `crates/`. Other implementations
+in this repository (the Python reference gateway under `reference/` and the
+Go packages under `cmd/` and `pkg/`, where present) make their own decisions
+and are coordinated through the
+[Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).

@@ -1,0 +1,81 @@
+# Checks for the Rust workspace under crates/.
+#
+# Other implementations in this repository have their own workflows. This one
+# runs only when the workspace or its build inputs change.
+name: Rust workspace
+
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'clippy.toml'
+      - 'rustfmt.toml'
+      - 'docs/traceability/**'
+      - 'tools/traceability/**'
+      - '.github/workflows/rust-workspace.yml'
+  push:
+    branches:
+      - main
+      - 'claude/**'
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'clippy.toml'
+      - 'rustfmt.toml'
+      - 'docs/traceability/**'
+      - 'tools/traceability/**'
+      - '.github/workflows/rust-workspace.yml'
+
+# The job reads the repository and nothing else. It has no secrets and
+# publishes nothing.
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-workspace-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # A warning is a failure, in every crate and every dependency-free build step.
+  RUSTFLAGS: -D warnings
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  check:
+    name: Format, lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # actions/checkout v6.1.0, pinned by commit. A tag can be moved; a
+      # commit cannot.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml pins the compiler. rustup installs it on first use.
+      - name: Show the toolchain
+        run: rustup show active-toolchain && cargo --version
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # --locked: the build fails if Cargo.lock would change, so CI builds
+      # exactly the dependency versions that were reviewed.
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # The validator needs PyYAML. The distribution package is used so that
+      # nothing is fetched from a package index without a hash.
+      - name: Requirements register is well formed
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y --no-install-recommends python3-yaml
+          python3 tools/traceability/validate.py

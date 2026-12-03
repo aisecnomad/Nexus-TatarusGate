@@ -528,6 +528,23 @@ mod tests {
                 text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
                 "{text}"
             );
+            // The wire form (serde) and the text used for status mapping and
+            // receipts must be the same string, in both directions.
+            assert_eq!(
+                serde_json::to_string(reason).unwrap(),
+                format!("\"{text}\"")
+            );
+            let parsed: Reason = serde_json::from_str(&format!("\"{text}\"")).unwrap();
+            assert_eq!(parsed, *reason);
+        }
+        for stage in [
+            Stage::Authenticate,
+            Stage::Authorize,
+            Stage::InspectAndRecord,
+        ] {
+            let text = serde_json::to_string(&stage).unwrap();
+            let parsed: Stage = serde_json::from_str(&text).unwrap();
+            assert_eq!(parsed, stage);
         }
     }
 

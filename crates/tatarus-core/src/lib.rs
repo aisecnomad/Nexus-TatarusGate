@@ -30,6 +30,7 @@ pub mod limits;
 mod mode;
 mod outcome;
 mod reason;
+mod refusal;
 mod spiffe;
 mod taint;
 mod time;
@@ -39,8 +40,8 @@ pub use action::{ActionClass, ActionClasses, AutonomyLevel, Effect, TrustTier};
 pub use custody::KeyCustody;
 pub use digest::{DigestParseError, Sha256Digest};
 pub use ids::{
-    BackendName, IdError, Jti, KeyId, Namespace, OperationId, PodUid, ResourceUri, RouteId, RuleId,
-    Subject, TicketId, ToolName, TraceId, Txn, UserHandle,
+    BackendName, GroupName, IdError, Jti, KeyId, Namespace, OperationId, PersonId, PodUid,
+    ResourceUri, RouteId, RuleId, ScopeName, Subject, TicketId, ToolName, TraceId, Txn, UserHandle,
 };
 pub use mode::{Assurance, EnforcementMode};
 pub use outcome::Outcome;
@@ -48,6 +49,7 @@ pub use reason::{
     JSONRPC_HEADER_BODY_MISMATCH, JSONRPC_REFUSAL, JSONRPC_URL_ELICITATION_REQUIRED, Reason,
     ReasonKind, Stage,
 };
+pub use refusal::Refusal;
 pub use spiffe::{SpiffeId, SpiffeIdError, TrustDomain};
 pub use taint::{TaintFlags, TaintView};
 pub use time::{Clock, ManualClock, SystemClock, UnixMillis};

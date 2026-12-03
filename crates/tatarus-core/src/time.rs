@@ -69,6 +69,56 @@ impl UnixMillis {
     pub fn abs_diff(self, other: Self) -> Duration {
         Duration::from_millis(self.0.abs_diff(other.0))
     }
+
+    /// The time as an RFC 3339 timestamp in UTC with millisecond precision,
+    /// such as `2026-12-03T14:36:07.123Z`.
+    ///
+    /// Receipts carry time as text so that a person and a third-party verifier
+    /// read the same value. Years outside 0000 to 9999 cannot be written in
+    /// RFC 3339, so a time outside that range is clamped to the nearest end of
+    /// it. No receipt is written with such a time unless the clock is broken,
+    /// and a clamped time is still ordered correctly against real ones.
+    #[must_use]
+    pub fn to_rfc3339(self) -> String {
+        // 0000-01-01T00:00:00.000Z and 9999-12-31T23:59:59.999Z.
+        const MIN: i64 = -62_167_219_200_000;
+        const MAX: i64 = 253_402_300_799_999;
+        let millis = self.0.clamp(MIN, MAX);
+        let days = millis.div_euclid(86_400_000);
+        let ms_of_day = millis.rem_euclid(86_400_000);
+        let (year, month, day) = civil_from_days(days);
+        let (hour, minute, second, ms) = (
+            ms_of_day / 3_600_000,
+            ms_of_day / 60_000 % 60,
+            ms_of_day / 1000 % 60,
+            ms_of_day % 1000,
+        );
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}Z")
+    }
+}
+
+/// Converts days since the Unix epoch to a proleptic Gregorian date.
+///
+/// This is the `civil_from_days` algorithm by Howard Hinnant, which is exact
+/// for every day in the range [`UnixMillis::to_rfc3339`] passes in. All
+/// intermediate values are small, so the plain arithmetic cannot overflow.
+#[allow(clippy::arithmetic_side_effects)]
+const fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 };
+    (year, month, day)
 }
 
 /// A source of the current time.
@@ -161,6 +211,70 @@ mod tests {
             UnixMillis::from_secs(1_795_478_400).as_millis(),
             1_795_478_400_000
         );
+    }
+
+    #[test]
+    fn rfc3339_matches_known_dates() {
+        // Reference values computed independently with
+        // `date -u -d @<seconds> +%Y-%m-%dT%H:%M:%S`.
+        let cases: &[(i64, &str)] = &[
+            (0, "1970-01-01T00:00:00.000Z"),
+            (1_795_478_400_123, "2026-11-24T00:00:00.123Z"),
+            (951_782_400_000, "2000-02-29T00:00:00.000Z"),
+            (951_868_799_999, "2000-02-29T23:59:59.999Z"),
+            (951_868_800_000, "2000-03-01T00:00:00.000Z"),
+            (4_107_542_399_000, "2100-02-28T23:59:59.000Z"),
+            (4_107_542_400_000, "2100-03-01T00:00:00.000Z"),
+            (-1, "1969-12-31T23:59:59.999Z"),
+            (-86_400_000, "1969-12-31T00:00:00.000Z"),
+            (1_709_164_800_000, "2024-02-29T00:00:00.000Z"),
+            (1_735_689_599_999, "2024-12-31T23:59:59.999Z"),
+        ];
+        for (millis, expected) in cases {
+            assert_eq!(UnixMillis(*millis).to_rfc3339(), *expected, "{millis}");
+        }
+    }
+
+    #[test]
+    fn rfc3339_clamps_times_it_cannot_write() {
+        assert_eq!(
+            UnixMillis(i64::MIN).to_rfc3339(),
+            "0000-01-01T00:00:00.000Z"
+        );
+        assert_eq!(
+            UnixMillis(i64::MAX).to_rfc3339(),
+            "9999-12-31T23:59:59.999Z"
+        );
+    }
+
+    #[test]
+    fn rfc3339_agrees_with_day_counting_over_four_centuries() {
+        // Walk every day from 1900-03-01 for 400 years and check that the
+        // formatted date advances by exactly one calendar day each step.
+        let mut expected = (1900_i64, 3_i64, 1_i64);
+        let start_days = -25_508_i64; // 1900-03-01
+        for offset in 0..146_097_i64 {
+            let text = UnixMillis((start_days + offset) * 86_400_000).to_rfc3339();
+            let want = format!(
+                "{:04}-{:02}-{:02}T00:00:00.000Z",
+                expected.0, expected.1, expected.2
+            );
+            assert_eq!(text, want);
+            let leap = (expected.0 % 4 == 0 && expected.0 % 100 != 0) || expected.0 % 400 == 0;
+            let days_in_month = match expected.1 {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                _ if leap => 29,
+                _ => 28,
+            };
+            expected = if expected.2 < days_in_month {
+                (expected.0, expected.1, expected.2 + 1)
+            } else if expected.1 < 12 {
+                (expected.0, expected.1 + 1, 1)
+            } else {
+                (expected.0 + 1, 1, 1)
+            };
+        }
     }
 
     #[test]

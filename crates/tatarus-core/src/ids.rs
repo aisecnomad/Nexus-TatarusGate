@@ -355,6 +355,40 @@ charset_id!(
     "must be 32 lowercase hexadecimal characters"
 );
 
+charset_id!(
+    /// The name of a scope at one backend, such as `ledger:read`. 1 to 64
+    /// characters of lowercase letters, digits, `:`, `.`, `_` and `-`,
+    /// starting with a letter or digit.
+    ///
+    /// A scope means something only at its audience. The Registry maps each
+    /// scope of a backend to the tools it covers, and the Token Service
+    /// narrows authority on typed grants (backend and scope together), never
+    /// by comparing scope strings across audiences.
+    ScopeName, "scope name", 1..=64,
+    |b, i, len| b.is_ascii_lowercase() || b.is_ascii_digit() || (i != 0 && (b == b':' || b == b'.' || b == b'_' || b == b'-')),
+    "must be lowercase letters, digits, ':', '.', '_' or '-', starting with a letter or digit"
+);
+
+charset_id!(
+    /// An opaque identifier of a person in an administrative or approving
+    /// role, such as `person:7f3a9c`. 1 to 128 characters of ASCII letters,
+    /// digits, `:`, `.`, `_` and `-`.
+    ///
+    /// It is never an e-mail address or a name. Two-person rules count
+    /// distinct values of this type, so one person with two keys counts once.
+    PersonId, "person id", 1..=128,
+    |b, i, len| b.is_ascii_alphanumeric() || b == b':' || b == b'.' || b == b'_' || b == b'-',
+    "must be ASCII letters, digits, ':', '.', '_' or '-'"
+);
+
+charset_id!(
+    /// The name of an approver group or of a rota. Same form as
+    /// [`Namespace`].
+    GroupName, "group name", 1..=63,
+    |b, i, len| b.is_ascii_lowercase() || b.is_ascii_digit() || (b == b'-' && i != 0 && i.saturating_add(1) != len),
+    "must be an RFC 1123 label: lowercase letters, digits and inner hyphens"
+);
+
 impl Namespace {
     /// Whether the name is reserved by the platform and can never be a
     /// tenant. `platform` is the owner segment of every platform-floor rule
@@ -899,5 +933,32 @@ mod tests {
         );
         assert!(TraceId::parse("4BF92F3577B34DA6A3CE929D0E0E4736").is_err());
         assert!(TraceId::parse("4bf92f35").is_err());
+    }
+    #[test]
+    fn scope_person_and_group_names_are_validated() {
+        for ok in ["ledger:read", "a", "mcp:tools.call_v2", "0x-1"] {
+            assert!(ScopeName::parse(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            ":read",
+            "Ledger:read",
+            "ledger read",
+            "ledger/read",
+            "ledger:read*",
+        ] {
+            assert!(ScopeName::parse(bad).is_err(), "{bad}");
+        }
+        assert!(ScopeName::parse(&"a".repeat(65)).is_err());
+
+        assert!(PersonId::parse("person:7f3a9c").is_ok());
+        for bad in ["", "alice@example.com", "a b", "a/b"] {
+            assert!(PersonId::parse(bad).is_err(), "{bad}");
+        }
+
+        assert!(GroupName::parse("finance-leads").is_ok());
+        for bad in ["", "-leads", "leads-", "Finance", "finance_leads"] {
+            assert!(GroupName::parse(bad).is_err(), "{bad}");
+        }
     }
 }
