@@ -103,7 +103,7 @@ Zone 3 content is spotlighted with per-tree markers, scanned, and tracked throug
 
 ## Editions
 
-| Feature | Core (Apache-2.0) | Enterprise |
+| Feature | Open Source (MIT) | Enterprise |
 |---------|-------------------|------------|
 | Engine, Cedar policy, eight-gate lifecycle | Yes | Yes |
 | Signed receipts, receipt chain, reconciliation | Yes | Yes |
@@ -161,4 +161,4 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md). Do not open a public 
 
 ## License
 
-TatarusGate's own code is [Apache-2.0](LICENSE). Dependencies are constrained to a permissive allowlist enforced in CI — nothing under AGPL, SSPL, RSAL, or BUSL ships. See [Editions](#editions) for the Core/Enterprise split.
+TatarusGate's own code is [MIT](LICENSE). Dependencies are constrained to a permissive allowlist enforced in CI — nothing under AGPL, SSPL, RSAL, or BUSL ships. See [Editions](#editions) for the Open Source/Enterprise split.
