@@ -128,6 +128,26 @@ These are open; each names its work package in [`work-packages.md`](work-package
 - Fix: parse the point once in the constructor with `aws_lc_rs::signature::ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)`, and refuse it if that fails. Same owner and timing as the Ed25519 finding above.
 - Maps to: CWE-20.
 
+**[Low | High] Canonical output is not always a fixed point, and numbers above 2^53 written with a decimal point or an exponent are rounded silently.**
+- Where: `crates/tatarus-canon/src/number.rs`, `Number::from_valid_lexeme`. It refuses an integer literal beyond ±(2^53 − 1), but it accepts any finite value written with `.`, `e` or `E` and canonicalises the double.
+- Impact:
+  - `1e17` and `1e20` canonicalise to `100000000000000000` and `100000000000000000000`. This parser refuses both, because each is an integer literal above 2^53 − 1. A component that re-parses the forwarded canonical bytes would refuse what the Engine authorized. Examples are the Token Service recomputing `H` and a receipt verifier. The failure is a refusal, not a bypass.
+  - `9007199254740993.0` canonicalises to `9007199254740992`. Two different values share one canonical form, so an identifier written that way reaches the backend changed. The Engine authorizes and forwards the same rounded bytes, so authorization and dispatch still agree. This is the defect reported in PR #3's `pkg/jcs` ([#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7393061185)), reached through a different spelling.
+- Evidence:
+  - I verified this with a scratch probe at `69ac5fb`, which I then deleted.
+  - `[1e17]` → `[100000000000000000]`, and the output is refused on re-parse. The same holds for `1e20`.
+  - `[9007199254740993.0]` → `[9007199254740992]`, and the output is refused on re-parse.
+  - `[1e+21]` → `[1e+21]`, a fixed point. The pinned Symbiote vector needs this case.
+  - PR #3's Go `jcs` at `c394002` has a different hole: `[1152921504606846976]` (2^60) is accepted, written as `[1152921504606847000]`, and refused on re-parse.
+  - Not verified: 015EESHw's crate agreed with this one on all 303,575 inputs it compared, so it probably shares these behaviours.
+- Fix, as one rule for every implementation:
+  - Above 2^53 − 1 in magnitude, accept a number only if both the exact value of the input and the exact value of its canonical (ECMAScript) output equal the double.
+  - This keeps `1e+21`, `1e17` and `9007199254740994`. It refuses `9007199254740993`, `9007199254740993.0`, `1e23` and 2^60 in either spelling.
+  - Every accepted value is then a fixed point, and no consumer, whether it reads doubles or exact decimals, sees a different value.
+  - No new dependency is needed: every double at or above 2^53 is an integer, so the comparison works on digit strings.
+- Verify: a shared vector table with these cases, plus a property test that `canonicalize(canonicalize(x)) == canonicalize(x)` for every accepted input.
+- Owner: `tatarus-canon` under item B (015EESHw). It lands with the move.
+
 **[Low | Medium] The CI interop job installs Symbiote's Python dependencies without hashes.**
 - Where: `.github/workflows/ci.yml`, job `interop`. The Symbiote commit is pinned; its dependencies resolve within version ranges.
 - Impact: the job has a read-only token and no secrets, so a compromised dependency could only fake a pass on that job.
