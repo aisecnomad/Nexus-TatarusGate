@@ -402,9 +402,16 @@ fn a_decimal_is_written_in_the_form_cedar_reads_with_four_places() {
         json!({"account_id": "a", "mode": "fast", "amount_usd": 500.50}),
     );
     assert_eq!(out["amount_usd"], decimal("500.5000"));
+    // Compared as values, not as text: member order in a serialised object depends on whether
+    // another crate in the build turns on serde_json's `preserve_order` (Cedar does), and Cedar
+    // does not read it. The shape and the four-place decimal text are what must hold.
     assert_eq!(
-        serde_json::to_string(&out).unwrap(),
-        r#"{"account_id":"a","amount_usd":{"__extn":{"arg":"500.5000","fn":"decimal"}},"mode":"fast"}"#
+        out,
+        json!({
+            "account_id": "a",
+            "amount_usd": {"__extn": {"fn": "decimal", "arg": "500.5000"}},
+            "mode": "fast"
+        })
     );
     let numbers = compiled(json!({"properties": {"v": {"type": "number"}}}));
     for (number, text) in [
