@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use nexus_tatarusgate::receipt::{self, DecisionReceipt, Spool};
 use nexus_tatarusgate::revocation::{
-    Authority, Block, Kill, Kind, Operation, Replica, Selector, unix_ms,
+    Authority, Block, Head, Kill, Kind, Operation, Replica, Selector, unix_ms,
 };
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
@@ -51,6 +51,9 @@ enum Command {
         cluster: String,
         #[arg(long)]
         key: PathBuf,
+        /// Require replay to include this independently retained JSON head.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
     },
     /// Submit a tenant-scoped kill to a running authority.
     Kill {
@@ -73,6 +76,21 @@ enum Command {
         key: PathBuf,
         #[command(flatten)]
         selector: SelectorArgs,
+        /// Wait for replay of this independently retained JSON head before passing the gate.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+    },
+    /// Print a verified revocation head for retention outside the journal.
+    RevocationCheckpoint {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        cluster: String,
+        #[arg(long)]
+        key: PathBuf,
+        /// Require the stream to include the previous independently retained head.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
     },
     /// Append a JSON decision receipt from a local file.
     ReceiptAppend {
@@ -180,10 +198,39 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-async fn watch(dir: &Path, cluster: &str, key: VerifyingKey, selector: Selector) -> Result<()> {
+async fn subscribe(dir: &Path) -> Result<BufReader<UnixStream>> {
     let mut io = BufReader::new(UnixStream::connect(transport::socket_path(dir, false)).await?);
     transport::write(io.get_mut(), &Subscribe { after: 0 }).await?;
-    let mut replica = Replica::new(cluster, key)?;
+    Ok(io)
+}
+
+async fn capture_checkpoint(dir: &Path, mut replica: Replica) -> Result<Head> {
+    let mut io = subscribe(dir).await?;
+    loop {
+        match transport::read(&mut io).await? {
+            Frame::Entry(entry) => replica.apply_entry(&entry)?,
+            Frame::Heartbeat(heartbeat) => {
+                replica.apply_heartbeat(&heartbeat, unix_ms()?, Instant::now())?;
+                ensure!(
+                    replica.head().sequence > 0,
+                    "journal has no revocation entries"
+                );
+                return Ok(replica.head().clone());
+            }
+            _ => bail!("unexpected message on subscription"),
+        }
+    }
+}
+
+async fn watch(
+    dir: &Path,
+    cluster: &str,
+    key: VerifyingKey,
+    selector: Selector,
+    checkpoint: Option<Head>,
+) -> Result<()> {
+    let mut replica = Replica::with_checkpoint(cluster, key, checkpoint)?;
+    let mut io = subscribe(dir).await?;
     let mut previous = None;
     loop {
         match transport::read(&mut io).await? {
@@ -238,8 +285,15 @@ async fn main() -> Result<()> {
             journal,
             cluster,
             key,
+            checkpoint,
         } => {
-            let authority = Authority::open(&journal, &cluster, signing_key(&key)?)?;
+            let checkpoint: Option<Head> = checkpoint.as_deref().map(read_json).transpose()?;
+            let authority = Authority::open_with_checkpoint(
+                &journal,
+                &cluster,
+                signing_key(&key)?,
+                checkpoint.as_ref(),
+            )?;
             transport::serve(&dir, authority).await?;
         }
         Command::Kill {
@@ -269,8 +323,28 @@ async fn main() -> Result<()> {
             cluster,
             key,
             selector,
+            checkpoint,
         } => {
-            watch(&dir, &cluster, verifying_key(&key)?, selector.into()).await?;
+            let checkpoint = checkpoint.as_deref().map(read_json).transpose()?;
+            watch(
+                &dir,
+                &cluster,
+                verifying_key(&key)?,
+                selector.into(),
+                checkpoint,
+            )
+            .await?;
+        }
+        Command::RevocationCheckpoint {
+            dir,
+            cluster,
+            key,
+            checkpoint,
+        } => {
+            let checkpoint = checkpoint.as_deref().map(read_json).transpose()?;
+            let replica = Replica::with_checkpoint(&cluster, verifying_key(&key)?, checkpoint)?;
+            let head = capture_checkpoint(&dir, replica).await?;
+            println!("{}", serde_json::to_string(&head)?);
         }
         Command::ReceiptAppend {
             spool,

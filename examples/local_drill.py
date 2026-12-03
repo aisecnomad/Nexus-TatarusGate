@@ -18,6 +18,7 @@ def run_drill(binary, directory):
     public = directory / "revocation.pub"
     target = ["--tenant", "drill", "--kind", "transaction", "--value", "txn-1"]
     socket_dir = ["--dir", str(directory)]
+    checkpoint = directory / "revocation-checkpoint.json"
 
     def run(*args):
         return subprocess.run(
@@ -40,9 +41,9 @@ def run_drill(binary, directory):
                     child.wait(timeout=3)
 
     @contextlib.contextmanager
-    def authority():
+    def authority(*options):
         with process("serve", *socket_dir, "--journal", journal, "--key", secret,
-                     "--cluster", "local") as child:
+                     "--cluster", "local", *options) as child:
             deadline = time.monotonic() + 5
             sockets = [directory / name for name in ("subscribe.sock", "operator.sock")]
             while not all(path.is_socket() for path in sockets):
@@ -54,8 +55,9 @@ def run_drill(binary, directory):
             path.unlink(missing_ok=True)
 
     @contextlib.contextmanager
-    def watch():
-        with process("watch", *socket_dir, "--key", public, "--cluster", "local", *target) as child:
+    def watch(*options):
+        with process("watch", *socket_dir, "--key", public, "--cluster", "local",
+                     *target, *options) as child:
             events = queue.Queue()
 
             def collect():
@@ -91,9 +93,27 @@ def run_drill(binary, directory):
         elapsed = (max(moment for moment, _ in observations) - started) * 1000
         print(f"Two subscribers denied the transaction in {elapsed:.1f} ms (local sample).")
 
-    with authority(), watch() as restarted:
+        verified_head = run("revocation-checkpoint", *socket_dir, "--key", public,
+                            "--cluster", "local")
+        assert json.loads(verified_head) == expected
+        checkpoint.write_text(verified_head)
+
+    with authority("--checkpoint", checkpoint), watch("--checkpoint", checkpoint) as restarted:
         _, head = expect(restarted, "revoked")
         assert head == expected
+        refreshed = run("revocation-checkpoint", *socket_dir, "--key", public,
+                        "--cluster", "local", "--checkpoint", checkpoint)
+        assert json.loads(refreshed) == expected
+
+    # An older journal can still be internally valid and use the same signing key.
+    rolled_back = directory / "old-revocations.jsonl"
+    run("init-journal", "--journal", rolled_back)
+    failed = subprocess.run([
+        binary, "serve", *socket_dir, "--journal", str(rolled_back), "--key", str(secret),
+        "--cluster", "local", "--checkpoint", str(checkpoint),
+    ], capture_output=True, text=True, timeout=5)
+    assert failed.returncode != 0 and "retained revocation checkpoint" in failed.stderr
+    assert not (directory / "subscribe.sock").exists()
 
     audit_secret = directory / "audit.key"
     audit_public = directory / "audit.pub"
@@ -115,7 +135,7 @@ def run_drill(binary, directory):
     verified = run("receipt-verify", "--spool", spool, "--node", "node-1",
                    "--key", audit_public, "--expected-head", head_path)
     assert json.loads(verified) == json.loads(head_path.read_text())
-    print("Restart replay and signed receipt verification passed.")
+    print("Restart replay, rollback refusal, and signed receipt verification passed.")
 
 
 if __name__ == "__main__":

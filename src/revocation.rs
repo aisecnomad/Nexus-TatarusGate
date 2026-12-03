@@ -18,6 +18,24 @@ const HEARTBEAT_DOMAIN: &str = "nexus-tatarusgate/revocation-heartbeat/v1";
 const MAX_ENTRIES: usize = 10_000;
 const MAX_CLOCK_SKEW_MS: u64 = 500;
 
+fn validate_checkpoint(checkpoint: &Head) -> Result<()> {
+    ensure!(
+        (1..=MAX_ENTRIES as u64).contains(&checkpoint.sequence),
+        "checkpoint sequence must name a revocation entry"
+    );
+    let valid_hash = checkpoint.hash.as_deref().is_some_and(|hash| {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    });
+    ensure!(
+        valid_hash,
+        "checkpoint hash must be a lowercase SHA-256 digest"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -115,6 +133,20 @@ impl Authority {
     }
 
     pub fn open(path: &Path, cluster: &str, key: SigningKey) -> Result<Self> {
+        Self::open_with_checkpoint(path, cluster, key, None)
+    }
+
+    /// Verify the journal includes an independently trusted head before serving.
+    /// Entries appended after the checkpoint are replayed and verified normally.
+    pub fn open_with_checkpoint(
+        path: &Path,
+        cluster: &str,
+        key: SigningKey,
+        checkpoint: Option<&Head>,
+    ) -> Result<Self> {
+        if let Some(checkpoint) = checkpoint {
+            validate_checkpoint(checkpoint)?;
+        }
         let (journal, entries) = Journal::open(
             path,
             RECORD_DOMAIN,
@@ -124,6 +156,13 @@ impl Authority {
             false,
             Kill::validate,
         )?;
+        if let Some(checkpoint) = checkpoint {
+            let index = usize::try_from(checkpoint.sequence - 1)?;
+            ensure!(
+                entries.get(index).map(|entry| entry.hash.as_str()) == checkpoint.hash.as_deref(),
+                "journal does not include the retained revocation checkpoint"
+            );
+        }
         let revoked: HashSet<_> = entries
             .iter()
             .map(|record| record.body.payload.selector.clone())
@@ -226,11 +265,24 @@ pub struct Replica {
     revoked: HashSet<Selector>,
     last_signed_time: u64,
     accepted: Option<AcceptedHeartbeat>,
+    pending_checkpoint: Option<Head>,
 }
 
 impl Replica {
     pub fn new(cluster: &str, key: VerifyingKey) -> Result<Self> {
+        Self::with_checkpoint(cluster, key, None)
+    }
+
+    /// Hold freshness until replay reaches the independently trusted checkpoint.
+    pub fn with_checkpoint(
+        cluster: &str,
+        key: VerifyingKey,
+        checkpoint: Option<Head>,
+    ) -> Result<Self> {
         validate_id(cluster)?;
+        if let Some(checkpoint) = &checkpoint {
+            validate_checkpoint(checkpoint)?;
+        }
         ensure!(!key.is_weak(), "weak revocation verification key");
         Ok(Self {
             cluster: cluster.into(),
@@ -239,6 +291,7 @@ impl Replica {
             revoked: HashSet::new(),
             last_signed_time: 0,
             accepted: None,
+            pending_checkpoint: checkpoint,
         })
     }
 
@@ -255,8 +308,18 @@ impl Replica {
         );
         let selector = &record.body.payload.selector;
         ensure!(!self.revoked.contains(selector), "duplicate kill");
-        self.head
-            .advance(record, RECORD_DOMAIN, &self.cluster, &self.key)?;
+        let mut next = self.head.clone();
+        next.advance(record, RECORD_DOMAIN, &self.cluster, &self.key)?;
+        if let Some(checkpoint) = &self.pending_checkpoint
+            && next.sequence == checkpoint.sequence
+        {
+            ensure!(
+                &next == checkpoint,
+                "entry differs from the retained revocation checkpoint"
+            );
+            self.pending_checkpoint = None;
+        }
+        self.head = next;
         self.revoked.insert(selector.clone());
         Ok(())
     }
@@ -268,6 +331,10 @@ impl Replica {
         observed_at: Instant,
     ) -> Result<()> {
         self.accepted = None;
+        ensure!(
+            self.pending_checkpoint.is_none(),
+            "replay has not reached the retained revocation checkpoint"
+        );
         let body = &heartbeat.body;
         ensure!(
             body.domain == HEARTBEAT_DOMAIN && body.cluster == self.cluster,

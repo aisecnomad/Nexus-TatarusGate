@@ -6,7 +6,7 @@ use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use nexus_tatarusgate::receipt::{self, Decision, DecisionReceipt, Spool};
 use nexus_tatarusgate::revocation::{
-    Authority, Block, Freshness, Kill, Kind, Operation, Replica, Selector,
+    Authority, Block, Freshness, Head, Kill, Kind, Operation, Replica, Selector,
 };
 
 const TIME: u64 = 1_796_309_511_000;
@@ -71,6 +71,94 @@ fn journal_restart_recovers_kills_and_does_not_duplicate_retries() -> Result<()>
             .is_ok()
     );
     assert!(authority.entry_after(3).is_err());
+    Ok(())
+}
+
+#[test]
+fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let journal = dir.path().join("revocations");
+    let fork = dir.path().join("fork");
+    let key = SigningKey::from_bytes(&[41; 32]);
+    let target = selector("finance", Kind::User, "user-2");
+    let public = key.verifying_key();
+
+    Authority::initialize(&journal)?;
+    let mut authority = Authority::open(&journal, "cluster-a", key.clone())?;
+    let first = authority.kill(kill(selector("finance", Kind::User, "user-1")))?;
+    let prefix = fs::read(&journal)?;
+    let second = authority.kill(kill(target.clone()))?;
+    let checkpoint = Head {
+        sequence: second.body.sequence,
+        hash: Some(second.hash.clone()),
+    };
+    authority.kill(kill(selector("finance", Kind::User, "user-3")))?;
+    drop(authority);
+
+    let recovered =
+        Authority::open_with_checkpoint(&journal, "cluster-a", key.clone(), Some(&checkpoint))?;
+    let mut replica = Replica::with_checkpoint("cluster-a", public, Some(checkpoint.clone()))?;
+    let now = Instant::now();
+    for cursor in 0..3 {
+        replica.apply_entry(recovered.entry_after(cursor)?.unwrap())?;
+    }
+    replica.apply_heartbeat(&recovered.heartbeat(TIME)?, TIME, now)?;
+    assert_eq!(replica.freshness(now), Freshness::Fresh);
+    assert_eq!(
+        replica.check(
+            std::slice::from_ref(&target),
+            Operation::ReadOnly,
+            true,
+            now
+        ),
+        Err(Block::Revoked)
+    );
+
+    // Restore a fully valid signed prefix and emulate an authority without the checkpoint.
+    fs::write(&fork, prefix)?;
+    assert!(
+        Authority::open_with_checkpoint(&fork, "cluster-a", key.clone(), Some(&checkpoint))
+            .is_err()
+    );
+    let mut rolled_back = Authority::open(&fork, "cluster-a", key.clone())?;
+    let mut guarded = Replica::with_checkpoint("cluster-a", public, Some(checkpoint.clone()))?;
+    guarded.apply_entry(&first)?;
+    assert!(
+        guarded
+            .apply_heartbeat(&rolled_back.heartbeat(TIME)?, TIME, now)
+            .is_err()
+    );
+    assert_eq!(
+        guarded.check(
+            std::slice::from_ref(&target),
+            Operation::HighImpact,
+            true,
+            now
+        ),
+        Err(Block::Unavailable)
+    );
+    assert_eq!(
+        guarded.check(
+            &[first.body.payload.selector],
+            Operation::ReadOnly,
+            true,
+            now
+        ),
+        Err(Block::Revoked)
+    );
+
+    // A competing entry made with the same key at the same sequence also fails.
+    let replacement = rolled_back.kill(kill(selector("finance", Kind::User, "replacement")))?;
+    assert_eq!(replacement.body.sequence, checkpoint.sequence);
+    assert!(guarded.apply_entry(&replacement).is_err());
+    assert_eq!(guarded.head().sequence, 1);
+    assert!(
+        guarded
+            .apply_heartbeat(&rolled_back.heartbeat(TIME + 1)?, TIME + 1, now)
+            .is_err()
+    );
+    drop(rolled_back);
+    assert!(Authority::open_with_checkpoint(&fork, "cluster-a", key, Some(&checkpoint)).is_err());
     Ok(())
 }
 
