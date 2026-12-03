@@ -68,7 +68,10 @@ Keys, pins and the SQLite database live in `.state/`, which Git ignores. Create 
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python tests/drill.py /tmp/new-tatarus-rig
 ```
+
+The drill starts the gateway and backend as separate processes, asserts the responses and terminal digest, writes `receipts.jsonl` into the new rig directory, then stops both listeners. Run `tests/verify_symbiote.py RECEIPTS TRUSTED_PUBLIC_KEY` in a separate environment containing the pinned Nexus-Symbiote version below to repeat external verification.
 
 The suite opens real TLS connections to both processes' server implementations. It covers token narrowing and binding, wrong audiences, floor and team denials, evaluation errors, live descriptor and certificate drift, malformed data, scoped revocation, concurrent appends, modified receipts and dependency failures. The pin vectors were generated with Nexus-Symbiote's `tool_definition_digest`. Its independent `verify_receipt_chain` verifier authenticated the seven-record drill using the rig's public key. Both checks used [Nexus-Symbiote at 76c28be](https://github.com/aisecnomad/Nexus-Symbiote/tree/76c28bebd417f8ea55000740bf7dd1e762b40a1a).
 

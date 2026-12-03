@@ -46,6 +46,10 @@ class Node:
                     raise Refusal(400, "ambiguous_header")
             claims = authenticate(headers.get("Authorization", ""), peer, self.issuer)
             event.update(actor=claims["act"]["sub"], sub=claims["sub"], txn=claims["txn"])
+            with evidence.transaction(self.db) as conn:
+                if conn.execute("SELECT 1 FROM revoked WHERE txn=?", (claims["txn"],)).fetchone():
+                    raise Refusal(401, "revoked_or_expired")
+                self.snapshot.current(conn)
             if "Origin" in headers:
                 raise Refusal(403, "origin_refused")
             if headers.get("MCP-Protocol-Version") != VERSION:

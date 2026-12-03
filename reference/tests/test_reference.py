@@ -130,7 +130,9 @@ class Gateway(unittest.TestCase):
     def test_revoke_is_durable_and_scoped(self):
         cmd = [sys.executable, "-m", "tatarusgate", "--state", str(self.root), "revoke", "killed"]
         subprocess.run(cmd, capture_output=True, check=True)
-        self.assertEqual(self.post(token=lab.issue(self.client, "killed"))[0], 401)
+        from unittest.mock import patch
+        with patch.object(self.server.node.egress, "forward", side_effect=AssertionError("unexpected egress")):
+            self.assertEqual(self.post(token=lab.issue(self.client, "killed"))[0], 401)
         self.assertEqual(self.post()[0], 200)
         restored = Node(self.node)
         with evidence.transaction(restored.db) as conn:
