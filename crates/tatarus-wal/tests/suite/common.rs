@@ -14,7 +14,7 @@ use tatarus_core::{
 };
 use tatarus_crypto::{
     AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
-    Signer, SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
+    SignatureAlgorithm, Signer, SigningKey, SoftwareKeyStore, sha256,
 };
 use tatarus_trust::{
     CertificateRequest, NodeCertificateRequest, NodeChain, TrustRoot, TrustRoots,
@@ -119,7 +119,6 @@ fn access_policy() -> AccessPolicy {
 pub(crate) struct Pki {
     _dir: TempDir,
     pub(crate) roots: Arc<TrustRoots>,
-    pub(crate) custody: KeyCustody,
     enrolment_key: SigningKey,
     enrolment_cert: tatarus_crypto::dsse::Envelope,
 }
@@ -128,7 +127,6 @@ pub(crate) struct Pki {
 pub(crate) struct Node {
     pub(crate) key: Arc<SigningKey>,
     pub(crate) chain: NodeChain,
-    pub(crate) subject: SpiffeId,
 }
 
 impl Pki {
@@ -182,7 +180,6 @@ impl Pki {
         Self {
             _dir: dir,
             roots,
-            custody,
             enrolment_key,
             enrolment_cert,
         }
@@ -191,7 +188,12 @@ impl Pki {
     /// A node audit key for `subject`, valid from an hour before [`NOW`] for
     /// ten hours.
     pub(crate) fn node(&self, subject: &SpiffeId) -> Node {
-        self.node_with(subject, None, NOW.minus(HOUR), NOW.plus(HOUR.saturating_mul(9)))
+        self.node_with(
+            subject,
+            None,
+            NOW.minus(HOUR),
+            NOW.plus(HOUR.saturating_mul(9)),
+        )
     }
 
     /// A node audit key with an explicit pod instance and window.
@@ -228,11 +230,7 @@ impl Pki {
             },
         )
         .unwrap();
-        Node {
-            key,
-            chain,
-            subject: subject.clone(),
-        }
+        Node { key, chain }
     }
 
     /// The key certified by the enrolment certificate, which is not a node
@@ -336,7 +334,12 @@ pub(crate) fn high_impact_intent(node: &SpiffeId, n: u8, time: UnixMillis) -> Di
     }
 }
 
-pub(crate) fn outcome(node: &SpiffeId, n: u8, time: UnixMillis, result: Outcome) -> DispatchOutcome {
+pub(crate) fn outcome(
+    node: &SpiffeId,
+    n: u8,
+    time: UnixMillis,
+    result: Outcome,
+) -> DispatchOutcome {
     DispatchOutcome {
         operation_id: op(n),
         node: node.clone(),
@@ -348,7 +351,12 @@ pub(crate) fn outcome(node: &SpiffeId, n: u8, time: UnixMillis, result: Outcome)
     }
 }
 
-pub(crate) fn mint(node: &SpiffeId, token: u8, operation: Option<u8>, time: UnixMillis) -> MintRecord {
+pub(crate) fn mint(
+    node: &SpiffeId,
+    token: u8,
+    operation: Option<u8>,
+    time: UnixMillis,
+) -> MintRecord {
     MintRecord {
         operation_id: operation.map(op),
         jti: jti(token),

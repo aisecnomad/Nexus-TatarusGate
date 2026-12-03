@@ -22,6 +22,18 @@
 //! the order they were acknowledged. A segment ends and the next begins when
 //! the current one would pass `max_segment_bytes`.
 //!
+//! # One opener at a time
+//!
+//! [`FramedLog::open`] takes an exclusive advisory lock (`flock`) on the log
+//! directory and holds it until the last handle to the log is dropped. A
+//! second opener, in this process or another, gets [`LogError::InUse`]. A
+//! file system that cannot lock makes `open` fail with [`LogError::Io`]: the
+//! log never opens without the lock.
+//!
+//! Two writers on one directory would both number records from the same point
+//! and interleave their frames, and the second one's recovery would cut the
+//! first one's frame that was still being written.
+//!
 //! # What `Ok` means
 //!
 //! [`FramedLog::append`] returns `Ok(seq)` only after the frame has been
@@ -160,6 +172,9 @@ pub enum LogError {
     /// someone other than its owner.
     #[error("the log directory or a file in it is accessible to others than its owner")]
     InsecurePermissions,
+    /// Another handle, in this process or another, has the log open.
+    #[error("the log directory is open elsewhere")]
+    InUse,
     /// Something in the log directory that should be a plain file or
     /// directory is something else, such as a symbolic link.
     #[error("an entry of the log directory is not a plain file or directory")]
@@ -353,9 +368,12 @@ struct Meta {
 
 impl Meta {
     fn last_seq(&self) -> u64 {
-        self.segments
-            .last()
-            .map_or(0, |segment| segment.first_seq.saturating_add(segment.count).saturating_sub(1))
+        self.segments.last().map_or(0, |segment| {
+            segment
+                .first_seq
+                .saturating_add(segment.count)
+                .saturating_sub(1)
+        })
     }
 }
 
@@ -391,6 +409,10 @@ struct Inner {
     shared: Arc<Shared>,
     sender: Option<SyncSender<Command>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// Held for as long as the log is open. It is declared last so that it is
+    /// released after `drop` has waited for the writer thread, which is the
+    /// last thing to use the files.
+    _directory_lock: File,
 }
 
 impl Drop for Inner {
@@ -456,6 +478,10 @@ impl FramedLog {
         visit: &mut dyn FnMut(u64, &[u8]),
     ) -> Result<(Self, OpenReport), LogError> {
         options.check()?;
+        prepare_directory(dir)?;
+        // The lock comes before anything is read: recovery may truncate the
+        // last segment, which is only safe when nobody else is appending.
+        let directory_lock = lock_directory(dir)?;
         let recovered = recover(dir, &options, opener.as_ref(), visit)?;
         let report = OpenReport {
             records: recovered.records,
@@ -463,11 +489,7 @@ impl FramedLog {
             dropped_bytes: recovered.dropped_bytes,
             generation: recovered.generation,
         };
-        let active = recovered
-            .segments
-            .last()
-            .cloned()
-            .ok_or(LogError::Gap)?;
+        let active = recovered.segments.last().cloned().ok_or(LogError::Gap)?;
         let file = opener
             .append(&active.path)
             .map_err(io_error("opening the last segment"))?;
@@ -501,6 +523,7 @@ impl FramedLog {
                     shared,
                     sender: Some(sender),
                     thread: Mutex::new(Some(handle)),
+                    _directory_lock: directory_lock,
                 }),
             },
             report,
@@ -675,14 +698,30 @@ fn prepare_directory(dir: &Path) -> Result<(), LogError> {
     }
 }
 
+/// Takes the exclusive lock that keeps a second opener out of `dir`.
+///
+/// The lock is on the directory itself, so the log has no file of its own for
+/// it. It belongs to the open file description, so the operating system
+/// releases it when the process ends, however it ends: a crashed process
+/// leaves nothing behind that blocks its successor.
+fn lock_directory(dir: &Path) -> Result<File, LogError> {
+    let file = File::open(dir).map_err(io_error("opening the log directory to lock it"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(LogError::InUse),
+        Err(fs::TryLockError::Error(source)) => Err(LogError::Io {
+            during: "locking the log directory",
+            source,
+        }),
+    }
+}
+
 fn recover(
     dir: &Path,
     options: &FramedLogOptions,
     opener: &dyn SegmentOpener,
     visit: &mut dyn FnMut(u64, &[u8]),
 ) -> Result<Recovered, LogError> {
-    prepare_directory(dir)?;
-
     let mut found: Vec<(u64, u64, PathBuf)> = Vec::new();
     for entry in fs::read_dir(dir).map_err(io_error("listing the log directory"))? {
         let entry = entry.map_err(io_error("listing the log directory"))?;
@@ -864,7 +903,9 @@ fn scan_segment(
     let mut buffer = Vec::new();
     let mut info = SegmentInfo::empty(path.to_path_buf(), first_seq);
     loop {
-        match read_frame(&mut reader, max_record, &mut buffer).map_err(io_error("reading a segment"))? {
+        match read_frame(&mut reader, max_record, &mut buffer)
+            .map_err(io_error("reading a segment"))?
+        {
             Frame::End | Frame::Bad => break,
             Frame::Good(total) => {
                 let seq = first_seq
@@ -899,8 +940,7 @@ fn read_entries(
         meta.segments
             .iter()
             .filter(|segment| {
-                segment.count > 0
-                    && segment.first_seq.saturating_add(segment.count) > from_seq
+                segment.count > 0 && segment.first_seq.saturating_add(segment.count) > from_seq
             })
             .cloned()
             .collect()
@@ -920,7 +960,9 @@ fn read_entries(
         let mut seq = segment.first_seq.saturating_add(skipped_records);
         let mut file = match File::open(&segment.path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(LogError::Replaced),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(LogError::Replaced);
+            }
             Err(source) => {
                 return Err(LogError::Io {
                     during: "opening a segment to read it",
@@ -930,7 +972,10 @@ fn read_entries(
         };
         file.seek(SeekFrom::Start(start_offset))
             .map_err(io_error("seeking in a segment"))?;
-        let mut reader = BufReader::with_capacity(SCAN_BUFFER, file.take(segment.len.saturating_sub(start_offset)));
+        let mut reader = BufReader::with_capacity(
+            SCAN_BUFFER,
+            file.take(segment.len.saturating_sub(start_offset)),
+        );
         let segment_end = segment.first_seq.saturating_add(segment.count);
         while seq < segment_end {
             match read_frame(&mut reader, shared.options.max_record_bytes, &mut buffer)
@@ -1111,7 +1156,9 @@ impl Writer {
             .map_err(io_error("writing a frame"))?;
         let seq = self.next_seq;
         self.next_seq = seq.checked_add(1).ok_or(LogError::Exhausted)?;
-        self.active.note_frame(frame_len).ok_or(LogError::Exhausted)?;
+        self.active
+            .note_frame(frame_len)
+            .ok_or(LogError::Exhausted)?;
         Ok(seq)
     }
 
@@ -1140,10 +1187,7 @@ impl Writer {
 
     /// The compaction described on [`FramedLog::replace_with`].
     fn replace(&mut self, records: &[Vec<u8>]) -> Result<(), LogError> {
-        let new_generation = self
-            .generation
-            .checked_add(1)
-            .ok_or(LogError::Exhausted)?;
+        let new_generation = self.generation.checked_add(1).ok_or(LogError::Exhausted)?;
         let final_path = self.shared.dir.join(segment_name(new_generation, 1));
         let mut temporary_name = segment_name(new_generation, 1);
         temporary_name.push_str(TEMPORARY_SUFFIX);

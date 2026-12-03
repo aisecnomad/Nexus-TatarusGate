@@ -47,7 +47,11 @@ fn world() -> World {
     let pki = Pki::new(KeyCustody::Hardware);
     let engine = pki.node(&engine());
     let tokens = pki.node(&token_service());
-    World { pki, engine, tokens }
+    World {
+        pki,
+        engine,
+        tokens,
+    }
 }
 
 impl World {
@@ -108,7 +112,10 @@ async fn an_appended_record_survives_a_reopen_and_is_found_by_digest_operation_a
     assert_eq!(records.len(), 3);
     assert_eq!(records[1].record.digest(), mint.digest());
     assert!(store.get(4).await.unwrap().is_none());
-    assert_eq!(store.get(2).await.unwrap().unwrap().record.digest(), mint.digest());
+    assert_eq!(
+        store.get(2).await.unwrap().unwrap().record.digest(),
+        mint.digest()
+    );
 }
 
 #[tokio::test]
@@ -119,7 +126,10 @@ async fn records_read_back_still_verify_through_the_chain_they_were_stored_with(
     store.append(&w.intent(1)).await.unwrap();
     let page = store.read_after(0, 10).await.unwrap();
     let stored = &page.records[0];
-    let chain = stored.record.chain().expect("a stored record keeps its chain");
+    let chain = stored
+        .record
+        .chain()
+        .expect("a stored record keeps its chain");
     let verified = stored
         .record
         .verify_with_chain(chain, &w.pki.roots, NOW)
@@ -146,7 +156,11 @@ async fn read_after_pages_through_the_records_in_position_order() {
 
     let second = store.read_after(first.next_after, 100).await.unwrap();
     assert_eq!(
-        second.records.iter().map(|r| r.position).collect::<Vec<_>>(),
+        second
+            .records
+            .iter()
+            .map(|r| r.position)
+            .collect::<Vec<_>>(),
         vec![4, 5, 6, 7]
     );
     assert!(!second.has_more());
@@ -155,7 +169,14 @@ async fn read_after_pages_through_the_records_in_position_order() {
     assert!(past.records.is_empty());
     assert_eq!(past.next_after, 7);
     assert!(!past.has_more());
-    assert!(store.read_after(1_000, 10).await.unwrap().records.is_empty());
+    assert!(
+        store
+            .read_after(1_000, 10)
+            .await
+            .unwrap()
+            .records
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -169,7 +190,12 @@ async fn a_page_is_never_larger_than_the_limit_the_store_allows() {
     // A limit of zero reads one record; one above the maximum is lowered.
     assert_eq!(store.read_after(0, 0).await.unwrap().records.len(), 1);
     assert_eq!(
-        store.read_after(0, MAX_PAGE_RECORDS.saturating_add(1)).await.unwrap().records.len(),
+        store
+            .read_after(0, MAX_PAGE_RECORDS.saturating_add(1))
+            .await
+            .unwrap()
+            .records
+            .len(),
         3
     );
 }
@@ -221,7 +247,9 @@ async fn concurrent_appends_of_one_record_write_it_once() {
     for _ in 0..20 {
         let store = store.clone();
         let record = record.clone();
-        tasks.push(tokio::spawn(async move { store.append(&record).await.unwrap() }));
+        tasks.push(tokio::spawn(
+            async move { store.append(&record).await.unwrap() },
+        ));
     }
     let mut written = 0;
     for task in tasks {
@@ -247,8 +275,12 @@ async fn a_torn_final_frame_is_cut_and_reported() {
     store.append(&w.intent(2)).await.unwrap();
     drop(store);
     // The start of a frame that a crash cut short.
-    let mut file = fs::OpenOptions::new().append(true).open(segment(&path)).unwrap();
-    file.write_all(&[200, 3, 0, 0, 9, 9, 9, 9, 1, 2, 3]).unwrap();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(segment(&path))
+        .unwrap();
+    file.write_all(&[200, 3, 0, 0, 9, 9, 9, 9, 1, 2, 3])
+        .unwrap();
     drop(file);
 
     let (store, report) = open(&path);
@@ -347,7 +379,10 @@ async fn an_entry_that_passed_its_checksum_and_is_not_a_record_stops_the_store_o
     )
     .await;
     let error = WalStore::open(&path, default_log_options()).unwrap_err();
-    assert!(matches!(error, StoreError::Damaged { position: 2 }), "{error:?}");
+    assert!(
+        matches!(error, StoreError::Damaged { position: 2 }),
+        "{error:?}"
+    );
     assert_eq!(error.reason(), Reason::RecordUnavailable);
 }
 
@@ -386,7 +421,11 @@ async fn repeated_and_contradicting_entries_already_on_the_log_are_counted_and_k
     );
     write_raw_entries(
         &path,
-        vec![entry_bytes(&first), entry_bytes(&first), entry_bytes(&rival)],
+        vec![
+            entry_bytes(&first),
+            entry_bytes(&first),
+            entry_bytes(&rival),
+        ],
     )
     .await;
     let (store, report) = open(&path);
@@ -453,7 +492,10 @@ async fn two_outcomes_conflict_but_a_resolution_is_a_second_statement() {
     store.append(&w.outcome(1, Outcome::Unknown)).await.unwrap();
 
     assert!(matches!(
-        store.append(&w.outcome(1, Outcome::Committed)).await.unwrap_err(),
+        store
+            .append(&w.outcome(1, Outcome::Committed))
+            .await
+            .unwrap_err(),
         StoreError::Conflict { .. }
     ));
 
@@ -509,13 +551,18 @@ async fn approval_uses_and_revocations_have_their_own_keys() {
     let dir = TempDir::new().unwrap();
     let (store, _) = open(&dir.path().join("wal"));
     let approver = key_id();
-    let first = w
-        .pki
-        .verified(&w.tokens, &Statement::ApprovalUse(approval_use(1, NOW, approver.clone())));
+    let first = w.pki.verified(
+        &w.tokens,
+        &Statement::ApprovalUse(approval_use(1, NOW, approver.clone())),
+    );
     store.append(&first).await.unwrap();
     let later = w.pki.verified(
         &w.tokens,
-        &Statement::ApprovalUse(approval_use(1, NOW.plus(std::time::Duration::from_secs(1)), approver)),
+        &Statement::ApprovalUse(approval_use(
+            1,
+            NOW.plus(std::time::Duration::from_secs(1)),
+            approver,
+        )),
     );
     assert!(matches!(
         store.append(&later).await.unwrap_err(),
@@ -524,7 +571,9 @@ async fn approval_uses_and_revocations_have_their_own_keys() {
 
     // An acceptance with the database down and the same entry with the
     // database up are two statements; two of the first are a contradiction.
-    let down = w.pki.verified(&w.tokens, &Statement::RevocationAccepted(revocation(NOW)));
+    let down = w
+        .pki
+        .verified(&w.tokens, &Statement::RevocationAccepted(revocation(NOW)));
     store.append(&down).await.unwrap();
     let up = w.pki.verified(
         &w.tokens,
@@ -568,10 +617,7 @@ async fn a_record_with_no_chain_is_not_stored() {
 
 #[test]
 fn every_store_error_maps_to_a_reason() {
-    assert_eq!(
-        StoreError::Log(LogError::Busy).reason(),
-        Reason::Overloaded
-    );
+    assert_eq!(StoreError::Log(LogError::Busy).reason(), Reason::Overloaded);
     assert_eq!(
         StoreError::Log(LogError::Poisoned).reason(),
         Reason::RecordUnavailable

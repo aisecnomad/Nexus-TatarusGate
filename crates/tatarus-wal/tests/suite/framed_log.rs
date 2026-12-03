@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use tatarus_wal::framed::{
-    FRAME_HEADER_LEN, FramedLog, FramedLogOptions, LogError, OpenReport, OsSegments,
-    SegmentOpener, SegmentWriter,
+    FRAME_HEADER_LEN, FramedLog, FramedLogOptions, LogError, OpenReport, OsSegments, SegmentOpener,
+    SegmentWriter,
 };
 use tempfile::TempDir;
 
@@ -164,10 +164,7 @@ async fn records_of_zero_bytes_and_of_the_maximum_size_survive_a_reopen() {
     let (_, report, seen) = open(&path, options);
     assert_eq!(report.records, 3);
     assert_eq!(report.dropped_bytes, 0);
-    assert_eq!(
-        seen,
-        vec![(1, Vec::new()), (2, largest), (3, Vec::new())]
-    );
+    assert_eq!(seen, vec![(1, Vec::new()), (2, largest), (3, Vec::new())]);
 }
 
 #[tokio::test]
@@ -358,7 +355,9 @@ async fn appends_after_a_replacement_follow_the_new_records() {
     let path = dir.path().join("log");
     let (log, _, _) = open(&path, small());
     log.append(record(1, 10)).await.unwrap();
-    log.replace_with(vec![record(7, 3), record(8, 3)]).await.unwrap();
+    log.replace_with(vec![record(7, 3), record(8, 3)])
+        .await
+        .unwrap();
     assert_eq!(log.append(record(9, 3)).await.unwrap(), 3);
     drop(log);
     let (_, _, seen) = open(&path, small());
@@ -400,7 +399,10 @@ async fn a_crash_before_the_rename_leaves_the_old_log() {
     assert_eq!(report.records, 2);
     assert_eq!(report.generation, 0);
     assert_eq!(seen, vec![(1, record(1, 10)), (2, record(2, 10))]);
-    assert!(!temporary.exists(), "the unfinished replacement was removed");
+    assert!(
+        !temporary.exists(),
+        "the unfinished replacement was removed"
+    );
 }
 
 #[tokio::test]
@@ -568,7 +570,10 @@ async fn a_flipped_byte_in_a_frame_stops_the_scan_there() {
     let frame = frame_len(50);
     // A byte in the body of the second record.
     let mut bytes = fs::read(&file).unwrap();
-    let at = usize::try_from(frame).unwrap().saturating_add(FRAME_HEADER_LEN).saturating_add(5);
+    let at = usize::try_from(frame)
+        .unwrap()
+        .saturating_add(FRAME_HEADER_LEN)
+        .saturating_add(5);
     bytes[at] ^= 0x01;
     fs::write(&file, &bytes).unwrap();
 
@@ -622,10 +627,7 @@ async fn damage_before_the_last_segment_refuses_to_open() {
     let mut bytes = fs::read(&files[1]).unwrap();
     bytes[20] ^= 0xff;
     fs::write(&files[1], &bytes).unwrap();
-    assert!(matches!(
-        open_err(&path, small()),
-        LogError::Corrupt { .. }
-    ));
+    assert!(matches!(open_err(&path, small()), LogError::Corrupt { .. }));
 }
 
 #[tokio::test]

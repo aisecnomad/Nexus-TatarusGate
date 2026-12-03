@@ -34,8 +34,7 @@ pub mod payload_type {
     /// The use of an approval at the mint.
     pub const APPROVAL_USE: &str = "application/vnd.tatarusgate.approval-use.v1+json";
     /// A revocation entry the Revocation service accepted.
-    pub const REVOCATION_ACCEPTED: &str =
-        "application/vnd.tatarusgate.revocation-accepted.v1+json";
+    pub const REVOCATION_ACCEPTED: &str = "application/vnd.tatarusgate.revocation-accepted.v1+json";
 
     /// Every payload type the WAL stores.
     pub const ALL: [&str; 5] = [
@@ -296,7 +295,10 @@ impl From<Scopes> for BTreeSet<ScopeName> {
 /// The version of each policy bundle a decision used, by the namespace that
 /// owns the bundle. The platform floor is owned by `platform`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "BTreeMap<Namespace, u64>", into = "BTreeMap<Namespace, u64>")]
+#[serde(
+    try_from = "BTreeMap<Namespace, u64>",
+    into = "BTreeMap<Namespace, u64>"
+)]
 pub struct BundleVersions(BTreeMap<Namespace, u64>);
 
 impl BundleVersions {

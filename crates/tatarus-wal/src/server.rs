@@ -315,10 +315,7 @@ async fn append(
         return refuse(Reason::Unauthenticated, Stage::Authenticate);
     }
 
-    let verified = match record
-        .with_chain(Arc::new(parsed.node_chain))
-        .verify(&key)
-    {
+    let verified = match record.with_chain(Arc::new(parsed.node_chain)).verify(&key) {
         Ok(verified) => verified,
         Err(error) => {
             tracing::debug!(%error, "refused a statement that did not verify");
@@ -412,7 +409,11 @@ async fn read(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes
 fn parse_read_query(query: Option<&str>) -> Option<(u64, usize)> {
     let mut after: Option<u64> = None;
     let mut limit: Option<usize> = None;
-    for pair in query.unwrap_or("").split('&').filter(|pair| !pair.is_empty()) {
+    for pair in query
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+    {
         let (name, value) = pair.split_once('=')?;
         if value.is_empty() || value.len() > 20 || !value.bytes().all(|b| b.is_ascii_digit()) {
             return None;
@@ -478,7 +479,13 @@ mod tests {
         let now = UnixMillis(1_800_000_000_000);
         assert!(!skewed(now.plus(MAX_STATEMENT_SKEW), now));
         assert!(!skewed(now.minus(MAX_STATEMENT_SKEW), now));
-        assert!(skewed(now.plus(MAX_STATEMENT_SKEW + Duration::from_millis(1)), now));
-        assert!(skewed(now.minus(MAX_STATEMENT_SKEW + Duration::from_millis(1)), now));
+        assert!(skewed(
+            now.plus(MAX_STATEMENT_SKEW + Duration::from_millis(1)),
+            now
+        ));
+        assert!(skewed(
+            now.minus(MAX_STATEMENT_SKEW + Duration::from_millis(1)),
+            now
+        ));
     }
 }

@@ -12,13 +12,11 @@ use tatarus_trust::verify_node_chain;
 use tatarus_wal::statement::{
     Approver, Approvers, BackendReference, BoundError, BundleVersions, Scopes, payload_type,
 };
-use tatarus_wal::{
-    NodeSigner, RecordError, SignerError, Statement, StatementKind, WalRecord,
-};
+use tatarus_wal::{NodeSigner, RecordError, SignerError, Statement, StatementKind, WalRecord};
 
 use crate::common::{
-    HOUR, NOW, Pki, approval_use, digest, engine, high_impact_intent, intent, key_id, mint,
-    op, outcome, revocation, token_service,
+    HOUR, NOW, Pki, approval_use, digest, engine, high_impact_intent, intent, key_id, mint, op,
+    outcome, revocation, token_service,
 };
 
 fn hardware() -> Pki {
@@ -160,7 +158,10 @@ fn a_statement_says_what_it_is_about() {
     let mint_without_operation = Statement::Mint(mint(&token_service(), 2, None, NOW));
     assert_eq!(mint_without_operation.operation_id(), None);
     assert!(mint_without_operation.jti().is_some());
-    assert_eq!(Statement::RevocationAccepted(revocation(NOW)).operation_id(), None);
+    assert_eq!(
+        Statement::RevocationAccepted(revocation(NOW)).operation_id(),
+        None
+    );
     assert_eq!(Statement::RevocationAccepted(revocation(NOW)).node(), None);
 }
 
@@ -170,7 +171,10 @@ fn only_statements_of_high_impact_work_are_high_impact() {
     assert!(Statement::Intent(high_impact_intent(&node, 1, NOW)).is_high_impact());
     assert!(!Statement::Intent(intent(&node, 1, NOW)).is_high_impact());
     assert!(Statement::ApprovalUse(approval_use(1, NOW, key_id())).is_high_impact());
-    assert!(!Statement::Outcome(outcome(&node, 1, NOW, tatarus_core::Outcome::Unknown)).is_high_impact());
+    assert!(
+        !Statement::Outcome(outcome(&node, 1, NOW, tatarus_core::Outcome::Unknown))
+            .is_high_impact()
+    );
     assert!(!Statement::RevocationAccepted(revocation(NOW)).is_high_impact());
     let plain = mint(&token_service(), 1, Some(1), NOW);
     assert!(!Statement::Mint(plain.clone()).is_high_impact());
@@ -193,7 +197,11 @@ fn a_backend_reference_is_printable_ascii_of_bounded_length() {
         Err(BoundError::Length)
     );
     for bad in ["tab\there", "new\nline", "caf\u{e9}", "\u{7f}", "\u{0}"] {
-        assert_eq!(BackendReference::parse(bad), Err(BoundError::Characters), "{bad:?}");
+        assert_eq!(
+            BackendReference::parse(bad),
+            Err(BoundError::Characters),
+            "{bad:?}"
+        );
     }
 }
 
@@ -241,17 +249,29 @@ fn scopes_and_bundle_versions_are_bounded() {
 
     let bundles = |n: usize| {
         (0..n)
-            .map(|i| (tatarus_core::Namespace::parse(&format!("team-{i}")).unwrap(), 1_u64))
+            .map(|i| {
+                (
+                    tatarus_core::Namespace::parse(&format!("team-{i}")).unwrap(),
+                    1_u64,
+                )
+            })
             .collect()
     };
-    assert_eq!(BundleVersions::new(bundles(0)).unwrap_err(), BoundError::Count);
+    assert_eq!(
+        BundleVersions::new(bundles(0)).unwrap_err(),
+        BoundError::Count
+    );
     assert!(BundleVersions::new(bundles(32)).is_ok());
-    assert_eq!(BundleVersions::new(bundles(33)).unwrap_err(), BoundError::Count);
+    assert_eq!(
+        BundleVersions::new(bundles(33)).unwrap_err(),
+        BoundError::Count
+    );
 }
 
 #[test]
 fn bounded_values_are_checked_when_a_payload_is_read() {
-    let statement = Statement::Outcome(outcome(&engine(), 1, NOW, tatarus_core::Outcome::Committed));
+    let statement =
+        Statement::Outcome(outcome(&engine(), 1, NOW, tatarus_core::Outcome::Committed));
     let canonical = String::from_utf8(statement.canonical_payload().unwrap()).unwrap();
     let with_tab = canonical.replacen("pay_0001", "pay\\t0001", 1);
     assert_ne!(with_tab, canonical);
@@ -339,7 +359,12 @@ fn an_envelope_must_carry_exactly_one_signature() {
     );
     let none = Envelope {
         signatures: Vec::new(),
-        ..dsse::sign(payload_type::DISPATCH_INTENT, &payload, &[node.key.as_ref() as &dyn Signer]).unwrap()
+        ..dsse::sign(
+            payload_type::DISPATCH_INTENT,
+            &payload,
+            &[node.key.as_ref() as &dyn Signer],
+        )
+        .unwrap()
     };
     assert_eq!(
         WalRecord::from_envelope(none).unwrap_err(),
@@ -395,7 +420,11 @@ fn a_record_verifies_through_its_chain_and_the_pinned_roots() {
     let pki = hardware();
     let node = pki.node(&engine());
     let record = pki.sign(&node, &Statement::Intent(intent(&engine(), 1, NOW)));
-    assert!(record.verify_with_chain(&node.chain, &pki.roots, NOW).is_ok());
+    assert!(
+        record
+            .verify_with_chain(&node.chain, &pki.roots, NOW)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -404,7 +433,11 @@ fn a_chain_from_another_authority_is_refused() {
     let foreign = hardware();
     let node = pki.node(&engine());
     let impostor = foreign.node(&engine());
-    let record = WalRecord::sign(&Statement::Intent(intent(&engine(), 1, NOW)), impostor.key.as_ref()).unwrap();
+    let record = WalRecord::sign(
+        &Statement::Intent(intent(&engine(), 1, NOW)),
+        impostor.key.as_ref(),
+    )
+    .unwrap();
     let error = record
         .verify_with_chain(&impostor.chain, &pki.roots, NOW)
         .unwrap_err();
@@ -424,11 +457,17 @@ fn a_chain_is_not_accepted_outside_the_keys_window() {
     let record = pki.sign(&node, &Statement::Intent(intent(&engine(), 1, NOW)));
     let after = NOW.plus(Duration::from_secs(10 * 60 * 60));
     assert!(matches!(
-        record.verify_with_chain(&node.chain, &pki.roots, after).unwrap_err(),
+        record
+            .verify_with_chain(&node.chain, &pki.roots, after)
+            .unwrap_err(),
         RecordError::Chain(_)
     ));
     let before = NOW.minus(Duration::from_secs(3 * 60 * 60));
-    assert!(record.verify_with_chain(&node.chain, &pki.roots, before).is_err());
+    assert!(
+        record
+            .verify_with_chain(&node.chain, &pki.roots, before)
+            .is_err()
+    );
 }
 
 #[test]
@@ -437,7 +476,11 @@ fn a_record_signed_by_another_key_than_the_certified_one_is_refused() {
     let node = pki.node(&engine());
     let other = pki.node(&engine());
     let key = certified(&pki, &node);
-    let record = WalRecord::sign(&Statement::Intent(intent(&engine(), 1, NOW)), other.key.as_ref()).unwrap();
+    let record = WalRecord::sign(
+        &Statement::Intent(intent(&engine(), 1, NOW)),
+        other.key.as_ref(),
+    )
+    .unwrap();
     assert_eq!(record.verify(&key).unwrap_err(), RecordError::UnknownKey);
 }
 
@@ -451,7 +494,10 @@ fn a_record_whose_payload_was_changed_after_signing_is_refused() {
     let last = envelope.payload.len().saturating_sub(2);
     envelope.payload[last] ^= 0x01;
     let tampered = WalRecord::from_envelope(envelope).unwrap();
-    assert_eq!(tampered.verify(&key).unwrap_err(), RecordError::BadSignature);
+    assert_eq!(
+        tampered.verify(&key).unwrap_err(),
+        RecordError::BadSignature
+    );
 }
 
 #[test]
@@ -465,7 +511,10 @@ fn a_signature_over_one_payload_type_does_not_carry_to_another() {
     let mut envelope = record.envelope().clone();
     envelope.payload_type = payload_type::DISPATCH_OUTCOME.to_owned();
     let relabelled = WalRecord::from_envelope(envelope).unwrap();
-    assert_eq!(relabelled.verify(&key).unwrap_err(), RecordError::BadSignature);
+    assert_eq!(
+        relabelled.verify(&key).unwrap_err(),
+        RecordError::BadSignature
+    );
 }
 
 #[test]
@@ -506,9 +555,19 @@ fn a_statement_dated_outside_the_keys_validity_is_refused() {
     let pki = hardware();
     let node = pki.node(&engine());
     let key = certified(&pki, &node);
-    for time in [NOW.minus(Duration::from_secs(2 * 60 * 60)), NOW.plus(Duration::from_secs(10 * 60 * 60))] {
-        let record = WalRecord::sign(&Statement::Intent(intent(&engine(), 1, time)), node.key.as_ref()).unwrap();
-        assert_eq!(record.verify(&key).unwrap_err(), RecordError::OutsideKeyWindow);
+    for time in [
+        NOW.minus(Duration::from_secs(2 * 60 * 60)),
+        NOW.plus(Duration::from_secs(10 * 60 * 60)),
+    ] {
+        let record = WalRecord::sign(
+            &Statement::Intent(intent(&engine(), 1, time)),
+            node.key.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            record.verify(&key).unwrap_err(),
+            RecordError::OutsideKeyWindow
+        );
     }
 }
 
@@ -527,16 +586,17 @@ fn a_key_that_is_not_a_node_audit_key_is_refused() {
 fn a_node_key_that_is_not_ed25519_is_refused() {
     let pki = hardware();
     let es256 = Arc::new(SigningKey::generate(SignatureAlgorithm::Es256).unwrap());
-    let node = pki.node_for_key(
-        es256,
-        &engine(),
-        None,
-        NOW.minus(HOUR),
-        NOW.plus(HOUR),
-    );
+    let node = pki.node_for_key(es256, &engine(), None, NOW.minus(HOUR), NOW.plus(HOUR));
     let key = certified(&pki, &node);
-    let record = WalRecord::sign(&Statement::Intent(intent(&engine(), 1, NOW)), node.key.as_ref()).unwrap();
-    assert_eq!(record.verify(&key).unwrap_err(), RecordError::WrongAlgorithm);
+    let record = WalRecord::sign(
+        &Statement::Intent(intent(&engine(), 1, NOW)),
+        node.key.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(
+        record.verify(&key).unwrap_err(),
+        RecordError::WrongAlgorithm
+    );
 }
 
 #[test]
@@ -565,8 +625,15 @@ fn a_high_impact_statement_under_evaluation_custody_is_refused() {
         let record = WalRecord::sign(&statement, node.key.as_ref()).unwrap();
         assert!(record.verify(&key).is_ok(), "{statement:?}");
     }
-    let approval = WalRecord::sign(&Statement::ApprovalUse(approval_use(1, NOW, key_id())), node.key.as_ref()).unwrap();
-    assert_eq!(approval.verify(&key).unwrap_err(), RecordError::EvaluationCustody);
+    let approval = WalRecord::sign(
+        &Statement::ApprovalUse(approval_use(1, NOW, key_id())),
+        node.key.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(
+        approval.verify(&key).unwrap_err(),
+        RecordError::EvaluationCustody
+    );
 }
 
 #[test]
@@ -611,9 +678,16 @@ fn every_record_error_maps_to_a_reason_without_text_from_the_record() {
 fn a_node_signer_signs_what_a_replica_would_accept_and_attaches_its_chain() {
     let pki = hardware();
     let node = pki.node(&engine());
-    let record = pki.sign(&node, &Statement::Intent(high_impact_intent(&engine(), 1, NOW)));
+    let record = pki.sign(
+        &node,
+        &Statement::Intent(high_impact_intent(&engine(), 1, NOW)),
+    );
     assert_eq!(record.chain().unwrap().as_ref(), &node.chain);
-    assert!(record.verify_with_chain(&node.chain, &pki.roots, NOW).is_ok());
+    assert!(
+        record
+            .verify_with_chain(&node.chain, &pki.roots, NOW)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -684,13 +758,20 @@ fn a_node_signer_refuses_a_high_impact_statement_under_evaluation_custody() {
     let signer = pki.signer(&node);
     let clock = ManualClock::new(NOW);
     let error = signer
-        .sign(&Statement::Intent(high_impact_intent(&engine(), 1, NOW)), &clock)
+        .sign(
+            &Statement::Intent(high_impact_intent(&engine(), 1, NOW)),
+            &clock,
+        )
         .unwrap_err();
     assert!(matches!(error, SignerError::EvaluationCustody));
     assert_eq!(error.reason(), Reason::EvaluationKeyCustody);
     assert_eq!(error.reason().http_status(), 403);
     // A call that is not high-impact is signed.
-    assert!(signer.sign(&Statement::Intent(intent(&engine(), 2, NOW)), &clock).is_ok());
+    assert!(
+        signer
+            .sign(&Statement::Intent(intent(&engine(), 2, NOW)), &clock)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -701,7 +782,9 @@ fn a_node_signer_refuses_a_statement_dated_outside_its_keys_window() {
     let clock = ManualClock::new(NOW);
     let far = NOW.plus(Duration::from_secs(20 * 60 * 60));
     assert!(matches!(
-        signer.sign(&Statement::Intent(intent(&engine(), 1, far)), &clock).unwrap_err(),
+        signer
+            .sign(&Statement::Intent(intent(&engine(), 1, far)), &clock)
+            .unwrap_err(),
         SignerError::KeyNotInForce
     ));
 }

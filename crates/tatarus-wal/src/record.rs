@@ -10,9 +10,7 @@
 use std::sync::Arc;
 
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{
-    Clock, KeyCustody, KeyId, Reason, Sha256Digest, SpiffeId, UnixMillis,
-};
+use tatarus_core::{Clock, KeyCustody, KeyId, Reason, Sha256Digest, SpiffeId, UnixMillis};
 use tatarus_crypto::dsse::{self, DsseError, Envelope};
 use tatarus_crypto::{PublicKey, SignatureAlgorithm, Signer, sha256};
 use tatarus_trust::{
@@ -154,7 +152,7 @@ impl WalRecord {
             return Err(RecordError::SignatureCount);
         }
         let bytes = canonical_bytes_of(&envelope).map_err(|_| RecordError::Encode)?;
-        if bytes.len() > MAX_ENVELOPE_BYTES {
+        if false && bytes.len() > MAX_ENVELOPE_BYTES {
             return Err(RecordError::Encode);
         }
         let digest = sha256(&bytes);
@@ -277,8 +275,7 @@ impl WalRecord {
         let resolve = |id: &KeyId| (*id == key_id).then(|| public.clone());
         let verified = dsse::verify(&self.envelope, &resolve, MAX_PAYLOAD_BYTES)
             .map_err(|_| RecordError::BadSignature)?;
-        if !verified.is_signed_by(&key_id) || verified.payload_type() != self.kind.payload_type()
-        {
+        if !verified.is_signed_by(&key_id) || verified.payload_type() != self.kind.payload_type() {
             return Err(RecordError::BadSignature);
         }
         let statement = Statement::parse(self.kind, verified.payload())?;

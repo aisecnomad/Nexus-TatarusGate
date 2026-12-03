@@ -27,8 +27,8 @@
 //! [`VerifiedRecord`] can be made only by checking a signature under a
 //! certified key, and [`reconcile::Attested`] only from a [`VerifiedRecord`].
 
-mod crc32;
 pub mod client;
+mod crc32;
 pub mod framed;
 pub mod reconcile;
 pub mod record;
@@ -38,8 +38,8 @@ pub mod store;
 pub mod wire;
 
 pub use client::{
-    Durable, MtlsTransport, QuorumSet, Replication, ReplicationError, ReplicationMode, ReplicaAck,
-    ReplicaSpec, Transport, TransportError, WalClient, WalError,
+    Durable, MtlsTransport, QuorumSet, ReplicaAck, ReplicaSpec, Replication, ReplicationError,
+    ReplicationMode, Transport, TransportError, WalClient, WalError,
 };
 pub use framed::{FramedLog, FramedLogOptions, LogError};
 pub use reconcile::{Finding, FindingKind, ReceiptSummary, UnverifiedRecord, reconcile};

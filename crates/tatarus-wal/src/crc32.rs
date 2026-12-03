@@ -71,6 +71,14 @@ mod tests {
         );
     }
 
+    /// Some data and the index of one of its bits.
+    fn data_and_bit() -> impl Strategy<Value = (Vec<u8>, usize)> {
+        proptest::collection::vec(any::<u8>(), 1..256).prop_flat_map(|data| {
+            let bits = data.len().saturating_mul(8);
+            (Just(data), 0..bits)
+        })
+    }
+
     proptest! {
         #[test]
         fn splitting_the_input_does_not_change_the_checksum(
@@ -83,11 +91,7 @@ mod tests {
         }
 
         #[test]
-        fn flipping_any_one_bit_changes_the_checksum(
-            data in proptest::collection::vec(any::<u8>(), 1..256),
-            position in 0usize..2048,
-        ) {
-            let bit = position % (data.len() * 8);
+        fn flipping_any_one_bit_changes_the_checksum((data, bit) in data_and_bit()) {
             let mut damaged = data.clone();
             damaged[bit / 8] ^= 1 << (bit % 8);
             prop_assert_ne!(crc32(&[&data]), crc32(&[&damaged]));

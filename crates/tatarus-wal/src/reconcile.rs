@@ -237,7 +237,9 @@ impl FindingKind {
             Self::IntentWithoutOutcome => {
                 "An intent has no outcome after its deadline; the outcome is unknown."
             }
-            Self::OutcomeWithoutIntent => "An outcome was recorded for an operation with no intent.",
+            Self::OutcomeWithoutIntent => {
+                "An outcome was recorded for an operation with no intent."
+            }
             Self::MintWithoutIntent => "A token was minted for an operation with no intent.",
             Self::HighImpactWithoutMint => {
                 "A high-impact call left the node and the mint log has no token for it."
@@ -345,13 +347,18 @@ pub fn reconcile(
     let mints = by_operation(mints, |s| s.operation_id.as_ref());
     let approvals = by_operation(approval_uses, |s| Some(&s.operation_id));
     let mut findings = Vec::new();
-    let mut push = |kind: FindingKind, operation_id: Option<&OperationId>, records: Vec<Sha256Digest>| {
-        findings.push(Finding {
-            kind,
-            operation_id: operation_id.cloned(),
-            records,
-        });
-    };
+    let mut push =
+        |kind: FindingKind, operation_id: Option<&OperationId>, mut records: Vec<Sha256Digest>| {
+            // Sorted, so that the same findings read from the replicas in any
+            // order compare equal.
+            records.sort();
+            records.dedup();
+            findings.push(Finding {
+                kind,
+                operation_id: operation_id.cloned(),
+                records,
+            });
+        };
 
     for (operation_id, operation_intents) in &intents {
         if operation_intents.len() > 1 {
@@ -435,11 +442,13 @@ pub fn reconcile(
                 .values()
                 .map(|intent| intent.call_deadline)
                 .max(),
-            None => operation_approvals.values().map(|approval| approval.time).max(),
+            None => operation_approvals
+                .values()
+                .map(|approval| approval.time)
+                .max(),
         };
-        let overdue = reference.is_some_and(|reference| {
-            now >= reference.plus(INTENT_WITHOUT_OUTCOME_AFTER)
-        });
+        let overdue =
+            reference.is_some_and(|reference| now >= reference.plus(INTENT_WITHOUT_OUTCOME_AFTER));
         if overdue {
             push(
                 FindingKind::ApprovalUseWithoutOutcome,

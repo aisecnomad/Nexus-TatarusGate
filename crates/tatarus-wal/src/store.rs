@@ -240,8 +240,8 @@ fn decode_entry(position: u64, bytes: &[u8]) -> Result<(WalRecord, Statement), S
     let damaged = || StoreError::Damaged { position };
     let entry: StoredEntry = parse_as(bytes, &ENTRY_LIMITS).map_err(|_| damaged())?;
     let record = WalRecord::from_envelope(entry.envelope).map_err(|_| damaged())?;
-    let statement = Statement::parse(record.kind(), &record.envelope().payload)
-        .map_err(|_| damaged())?;
+    let statement =
+        Statement::parse(record.kind(), &record.envelope().payload).map_err(|_| damaged())?;
     Ok((record.with_chain(Arc::new(entry.node_chain)), statement))
 }
 
@@ -264,7 +264,10 @@ impl WalStore {
     /// passed its checksum cannot be read as a record. A replica that cannot
     /// read its own log does not start: its peers hold the records, and a
     /// person decides how to restore this one.
-    pub fn open(dir: &Path, options: FramedLogOptions) -> Result<(Self, StoreOpenReport), StoreError> {
+    pub fn open(
+        dir: &Path,
+        options: FramedLogOptions,
+    ) -> Result<(Self, StoreOpenReport), StoreError> {
         let mut index = Index::default();
         let mut repeated = 0_u64;
         let mut conflicting = 0_u64;
@@ -312,12 +315,29 @@ impl WalStore {
     /// A record the store already holds is not written again; the position
     /// of the first is returned with `duplicate` set.
     ///
+    /// The write runs to its end even if the future this returns is dropped.
+    /// A request timeout or a client that hangs up drops the replica's handler
+    /// after the record has been handed to the log's writer, and the writer
+    /// does not take it back. If the index update went down with the handler,
+    /// the record would be on disk and unknown to the index, and the writer's
+    /// retry would append it a second time.
+    ///
     /// # Errors
     /// Returns [`StoreError`] when the record has no chain, is too large, or
     /// the log fails. After a failure of the disk the store refuses new
     /// records until it is reopened; records it already holds are still
     /// acknowledged as duplicates, because they are durable.
     pub async fn append(&self, record: &VerifiedRecord) -> Result<Appended, StoreError> {
+        let store = self.clone();
+        let record = record.clone();
+        tokio::spawn(async move { store.write_once(&record).await })
+            .await
+            // A task that panicked or was cancelled by the runtime shutting
+            // down has told nobody that the record is durable.
+            .map_err(|_| StoreError::Log(LogError::Closed))?
+    }
+
+    async fn write_once(&self, record: &VerifiedRecord) -> Result<Appended, StoreError> {
         let digest = record.digest();
         let key = record.statement().key();
         let cell = {
@@ -430,7 +450,9 @@ impl WalStore {
     /// damaged.
     pub async fn read_after(&self, after: u64, limit: usize) -> Result<Page, StoreError> {
         let limit = limit.clamp(1, MAX_PAGE_RECORDS);
-        let from = after.checked_add(1).ok_or(StoreError::Log(LogError::Exhausted))?;
+        let from = after
+            .checked_add(1)
+            .ok_or(StoreError::Log(LogError::Exhausted))?;
         let entries = self.log.read(from, limit, MAX_PAGE_BYTES).await?;
         let mut records = Vec::with_capacity(entries.len());
         let mut next_after = after;

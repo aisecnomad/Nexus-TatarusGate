@@ -1,0 +1,1172 @@
+//! End to end over the loopback interface: three replica servers, real
+//! mutual TLS with certificates from the development authority, and the
+//! quorum client.
+//!
+//! Every replica is a task in the test process listening on a port the
+//! operating system chose. A replica is stopped by ending its server, which
+//! closes its listener, so a connection to it is refused at once; a replica
+//! that hangs is a listener that accepts and never speaks.
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::Full;
+use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
+use tatarus_core::{KeyCustody, PodUid, Reason, Refusal, Sha256Digest, SpiffeId};
+use tatarus_crypto::{Signer, SigningKey, dsse};
+use tatarus_devpki::DevCa;
+use tatarus_net::{
+    Address, Client, Destination, ExpectedServer, IdentitySource, ServerLimits, ServerTlsPolicy,
+    ShutdownReport, WorkloadIdentity, read_limited_within,
+};
+use tatarus_trust::NodeChain;
+use tatarus_wal::server::MAX_STATEMENT_SKEW;
+use tatarus_wal::store::default_log_options;
+use tatarus_wal::wire::{AppendRequest, HEALTH_PATH, HealthReport, RECORDS_PATH};
+use tatarus_wal::{
+    MtlsTransport, NodeSigner, ReplicaConfig, ReplicaSpec, Replication, Statement, StatementKind,
+    Transport, TransportError, WalAccess, WalClient, WalError, WalRecord, WalStore, serve,
+};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::common::{
+    HOUR, NOW, Node, PATIENCE, Pki, clock, engine, high_impact_intent, intent, mint, outcome, pod,
+    spiffe, token_service, trust_domain,
+};
+
+/// A deadline long enough for a first handshake on a busy machine. The tests
+/// of failure use shorter ones and measure against them.
+const DEADLINE: Duration = Duration::from_secs(5);
+/// How far past its deadline a write may return. A timer on a loaded machine
+/// can wake late; a write that is seconds late is a write that ignored its
+/// deadline.
+const MARGIN: Duration = Duration::from_millis(400);
+
+fn auditor() -> SpiffeId {
+    spiffe("tatarus-system", "auditor")
+}
+
+fn outsider() -> SpiffeId {
+    spiffe("agents", "assistant")
+}
+
+fn replica_id(n: usize) -> SpiffeId {
+    spiffe("tatarus-system", &format!("wal-{n}"))
+}
+
+fn soon() -> Instant {
+    Instant::now().checked_add(PATIENCE).unwrap()
+}
+
+// ---- The mesh --------------------------------------------------------------
+
+/// The development authority every workload's certificate comes from.
+struct Mesh {
+    ca: DevCa,
+}
+
+impl Mesh {
+    fn new() -> Self {
+        Self {
+            ca: DevCa::generate(&trust_domain()).unwrap(),
+        }
+    }
+
+    fn source(&self, id: &SpiffeId, pod: Option<&PodUid>) -> Arc<IdentitySource> {
+        Self::source_from(&self.ca, &self.ca, id, pod)
+    }
+
+    /// The identity `issuer` gave `id`, trusting the bundle of `trusted`.
+    fn source_from(
+        issuer: &DevCa,
+        trusted: &DevCa,
+        id: &SpiffeId,
+        pod: Option<&PodUid>,
+    ) -> Arc<IdentitySource> {
+        let issued = issuer.issue_workload(id, pod, HOUR, NOW).unwrap();
+        let identity = WorkloadIdentity::from_pem(
+            issued.cert_chain_pem().as_bytes(),
+            issued.private_key_pem().as_bytes(),
+            trusted.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        IdentitySource::fixed(identity, clock())
+    }
+}
+
+// ---- A replica ---------------------------------------------------------------
+
+struct Running {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<ShutdownReport>,
+}
+
+struct Replica {
+    id: SpiffeId,
+    address: SocketAddr,
+    dir: TempDir,
+    source: Arc<IdentitySource>,
+    config: ReplicaConfig,
+    running: Option<Running>,
+}
+
+impl Replica {
+    async fn start(mesh: &Mesh, n: usize, access: WalAccess, pki: &Pki) -> Self {
+        let id = replica_id(n);
+        let config = ReplicaConfig {
+            identity: id.clone(),
+            access,
+            roots: pki.roots.clone(),
+            clock: clock(),
+            limits: ServerLimits {
+                // A stopped replica must not hold the test for the ten
+                // minutes a node drains for.
+                shutdown_grace: Duration::from_millis(200),
+                ..ReplicaConfig::default_limits()
+            },
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut replica = Self {
+            address: listener.local_addr().unwrap(),
+            source: mesh.source(&id, None),
+            id,
+            dir: TempDir::new().unwrap(),
+            config,
+            running: None,
+        };
+        replica.run(listener);
+        replica
+    }
+
+    fn run(&mut self, listener: TcpListener) {
+        let (store, opened) =
+            WalStore::open(&self.dir.path().join("wal"), default_log_options()).unwrap();
+        let policy = ServerTlsPolicy {
+            allowed_trust_domains: std::iter::once(trust_domain()).collect(),
+            require_pod_uid: false,
+        };
+        let tls = tatarus_net::server_config(self.source.clone(), policy).unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(serve(
+            listener,
+            tls,
+            store,
+            opened,
+            self.config.clone(),
+            async move {
+                stopped.await.ok();
+            },
+        ));
+        self.running = Some(Running { stop, task });
+    }
+
+    /// Ends the server and waits until its store is closed and its port is
+    /// free.
+    async fn stop(&mut self) {
+        let running = self.running.take().expect("the replica is running");
+        running.stop.send(()).ok();
+        tokio::time::timeout(PATIENCE, running.task)
+            .await
+            .expect("the replica stops")
+            .unwrap();
+    }
+
+    /// Starts the replica again on the same address with the same disk.
+    async fn restart(&mut self) {
+        assert!(self.running.is_none(), "the replica is stopped");
+        let listener = TcpListener::bind(self.address).await.unwrap();
+        self.run(listener);
+    }
+
+    fn spec(&self) -> ReplicaSpec {
+        ReplicaSpec {
+            address: Address::from(self.address),
+            identity: self.id.clone(),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+}
+
+// ---- A listener that accepts and never speaks ---------------------------------
+
+struct Blackhole {
+    address: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+impl Blackhole {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            // The sockets are kept open: a closed one would be a refusal.
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        Self { address, task }
+    }
+
+    fn spec(&self, identity: SpiffeId) -> ReplicaSpec {
+        ReplicaSpec {
+            address: Address::from(self.address),
+            identity,
+        }
+    }
+}
+
+impl Drop for Blackhole {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+// ---- The cluster ----------------------------------------------------------------
+
+struct Cluster {
+    mesh: Mesh,
+    pki: Pki,
+    replicas: Vec<Replica>,
+    engine: Node,
+    tokens: Node,
+}
+
+/// Who may do what on every replica of the cluster.
+fn default_access() -> WalAccess {
+    WalAccess::new()
+        .allow_writer(
+            engine(),
+            [
+                StatementKind::DispatchIntent,
+                StatementKind::DispatchOutcome,
+            ],
+        )
+        .allow_writer(
+            token_service(),
+            [StatementKind::MintRecord, StatementKind::ApprovalUse],
+        )
+        .allow_reader(auditor())
+}
+
+impl Cluster {
+    async fn new(count: usize) -> Self {
+        Self::with(count, Pki::new(KeyCustody::Hardware), default_access()).await
+    }
+
+    async fn with(count: usize, pki: Pki, access: WalAccess) -> Self {
+        let mesh = Mesh::new();
+        let mut replicas = Vec::new();
+        for n in 0..count {
+            replicas.push(Replica::start(&mesh, n, access.clone(), &pki).await);
+        }
+        let engine = pki.node(&engine());
+        let tokens = pki.node(&token_service());
+        Self {
+            mesh,
+            pki,
+            replicas,
+            engine,
+            tokens,
+        }
+    }
+
+    fn specs(&self) -> Vec<ReplicaSpec> {
+        self.replicas.iter().map(Replica::spec).collect()
+    }
+
+    fn identities(&self) -> BTreeSet<SpiffeId> {
+        self.replicas.iter().map(|r| r.id.clone()).collect()
+    }
+
+    fn transport(&self, who: &SpiffeId, pod: Option<&PodUid>) -> Arc<MtlsTransport> {
+        Arc::new(MtlsTransport::new(Client::new(self.mesh.source(who, pod))))
+    }
+
+    /// A client of every replica of the cluster, `quorum` of which must
+    /// acknowledge.
+    fn client(&self, who: &SpiffeId, deadline: Duration) -> WalClient {
+        self.client_of(self.specs(), who, deadline)
+    }
+
+    fn client_of(&self, specs: Vec<ReplicaSpec>, who: &SpiffeId, deadline: Duration) -> WalClient {
+        let quorum = specs.len().div_euclid(2).saturating_add(1);
+        WalClient::with_deadline(
+            Replication::quorum(specs, quorum).unwrap(),
+            self.transport(who, None),
+            deadline,
+        )
+    }
+
+    // -- Records the writers sign
+
+    fn intent(&self, n: u8) -> WalRecord {
+        self.pki
+            .sign(&self.engine, &Statement::Intent(intent(&engine(), n, NOW)))
+    }
+
+    fn mint(&self, token: u8, operation: u8) -> WalRecord {
+        self.pki.sign(
+            &self.tokens,
+            &Statement::Mint(mint(&token_service(), token, Some(operation), NOW)),
+        )
+    }
+
+    // -- What the replicas hold, read as an auditor
+
+    /// The digests replica `n` holds, in log order, each verified against
+    /// the cluster's roots on the way.
+    async fn held(&self, n: usize) -> Vec<Sha256Digest> {
+        let reader = self.transport(&auditor(), None);
+        let spec = self.replicas.get(n).unwrap().spec();
+        let mut after = 0;
+        let mut digests = Vec::new();
+        loop {
+            let page = reader.read_page(&spec, after, 100, soon()).await.unwrap();
+            if page.records.is_empty() {
+                return digests;
+            }
+            for wire in page.records {
+                let chain = wire.node_chain.clone();
+                let stored = wire.into_stored().unwrap();
+                stored
+                    .record
+                    .verify_with_chain(&chain, &self.pki.roots, NOW)
+                    .expect("a replica returned a record that does not verify");
+                digests.push(stored.record.digest());
+            }
+            after = page.next_after;
+        }
+    }
+
+    /// Waits until every running replica holds `record`. A write returns when
+    /// a quorum has it; the rest finish a moment later.
+    async fn wait_until_all_hold(&self, record: &WalRecord) {
+        let started = Instant::now();
+        loop {
+            let mut all = true;
+            for (n, replica) in self.replicas.iter().enumerate() {
+                if replica.is_running() && !self.held(n).await.contains(&record.digest()) {
+                    all = false;
+                }
+            }
+            if all {
+                return;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "a replica never received the record"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A raw request, as a workload that does not use the client library
+    /// would send it. Returns the status and the refusal in the body, if the
+    /// body is one.
+    async fn raw(
+        &self,
+        who: &SpiffeId,
+        replica: usize,
+        request: Request<Full<Bytes>>,
+    ) -> (StatusCode, Option<Refusal>) {
+        let client = Client::new(self.mesh.source(who, None));
+        let spec = self.replicas.get(replica).unwrap().spec();
+        let destination = Destination {
+            address: spec.address,
+            expected: ExpectedServer::Exact(spec.identity),
+        };
+        let deadline = soon();
+        let response = client
+            .send_until(&destination, request, deadline)
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = read_limited_within(response.into_body(), 4096, deadline)
+            .await
+            .unwrap();
+        (status, parse_as(&body, &Limits::new(4096, 4, 64)).ok())
+    }
+}
+
+/// A record signed by `key` with `chain` attached, with none of the checks
+/// the writer's own signer makes. This is what an attacker who holds a key
+/// and a chain can build.
+fn forge(statement: &Statement, key: &SigningKey, chain: &NodeChain) -> WalRecord {
+    let signer: &dyn Signer = key;
+    WalRecord::sign(statement, signer)
+        .unwrap()
+        .with_chain(Arc::new(chain.clone()))
+}
+
+fn refused(result: Result<tatarus_wal::ReplicaAck, TransportError>) -> Reason {
+    match result {
+        Err(TransportError::Refused(reason)) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+// ---- A write succeeds ----------------------------------------------------------------
+
+#[tokio::test]
+async fn a_write_is_durable_on_a_quorum_and_reaches_every_replica() {
+    let cluster = Cluster::new(3).await;
+    let writer = cluster.client(&engine(), DEADLINE);
+    let record = cluster.intent(1);
+
+    let durable = writer.append(&record).await.unwrap();
+
+    assert_eq!(durable.digest, record.digest());
+    assert_eq!(durable.mode.to_string(), "quorum 2 of 3");
+    assert!(durable.acks.len() >= 2);
+    let answered: BTreeSet<SpiffeId> = durable.acks.iter().map(|a| a.replica.clone()).collect();
+    assert_eq!(
+        answered.len(),
+        durable.acks.len(),
+        "one acknowledgement per replica"
+    );
+    assert!(answered.is_subset(&cluster.identities()));
+    assert!(durable.acks.iter().all(|a| a.digest == record.digest()));
+
+    cluster.wait_until_all_hold(&record).await;
+    for n in 0..3 {
+        assert_eq!(cluster.held(n).await, vec![record.digest()], "replica {n}");
+    }
+}
+
+#[tokio::test]
+async fn a_single_replica_is_a_mode_that_must_be_chosen() {
+    let cluster = Cluster::new(1).await;
+    let writer = WalClient::with_deadline(
+        Replication::single(cluster.replicas[0].spec()),
+        cluster.transport(&engine(), None),
+        DEADLINE,
+    );
+    let record = cluster.intent(1);
+
+    let durable = writer.append(&record).await.unwrap();
+
+    assert_eq!(writer.mode().to_string(), "single");
+    assert_eq!(durable.acks.len(), 1);
+    assert_eq!(cluster.held(0).await, vec![record.digest()]);
+}
+
+#[tokio::test]
+async fn every_kind_of_statement_can_be_written_by_the_workload_that_owns_it() {
+    let cluster = Cluster::new(3).await;
+    let engine_writer = cluster.client(&engine(), DEADLINE);
+    let token_writer = cluster.client(&token_service(), DEADLINE);
+    let outcome = cluster.pki.sign(
+        &cluster.engine,
+        &Statement::Outcome(outcome(&engine(), 1, NOW, tatarus_core::Outcome::Rejected)),
+    );
+    let approval = cluster.pki.sign(
+        &cluster.tokens,
+        &Statement::ApprovalUse(crate::common::approval_use(1, NOW, crate::common::key_id())),
+    );
+
+    engine_writer.append(&cluster.intent(1)).await.unwrap();
+    engine_writer.append(&outcome).await.unwrap();
+    token_writer.append(&cluster.mint(1, 1)).await.unwrap();
+    token_writer.append(&approval).await.unwrap();
+
+    cluster.wait_until_all_hold(&approval).await;
+    assert_eq!(cluster.held(0).await.len(), 4);
+}
+
+// ---- Replicas stopped ------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_write_still_succeeds_with_one_replica_stopped() {
+    let mut cluster = Cluster::new(3).await;
+    cluster.replicas[2].stop().await;
+    let stopped = cluster.replicas[2].id.clone();
+    let writer = cluster.client(&engine(), DEADLINE);
+    let record = cluster.intent(1);
+
+    let durable = writer.append(&record).await.unwrap();
+
+    assert_eq!(durable.acks.len(), 2);
+    assert!(durable.acks.iter().all(|a| a.replica != stopped));
+    cluster.wait_until_all_hold(&record).await;
+    assert_eq!(cluster.held(0).await, vec![record.digest()]);
+    assert_eq!(cluster.held(1).await, vec![record.digest()]);
+}
+
+#[tokio::test]
+async fn with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin() {
+    let mut cluster = Cluster::new(3).await;
+    cluster.replicas[1].stop().await;
+    cluster.replicas[2].stop().await;
+    let deadline = Duration::from_millis(500);
+    let writer = cluster.client(&engine(), deadline);
+    let record = cluster.intent(1);
+
+    let started = Instant::now();
+    let error = writer.append(&record).await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(elapsed <= deadline + MARGIN, "took {elapsed:?}");
+    let WalError::NoQuorum { acked, needed, .. } = error;
+    assert!(acked < needed);
+    assert_eq!(needed, 2);
+    // The caller of the node is told the record could not be written, and
+    // that is an outage.
+    assert_eq!(error.reason(), Reason::RecordUnavailable);
+}
+
+#[tokio::test]
+async fn with_two_replicas_not_answering_a_write_fails_at_the_deadline_and_not_before() {
+    let cluster = Cluster::new(1).await;
+    let hole_a = Blackhole::start().await;
+    let hole_b = Blackhole::start().await;
+    let specs = vec![
+        cluster.replicas[0].spec(),
+        hole_a.spec(replica_id(8)),
+        hole_b.spec(replica_id(9)),
+    ];
+    let deadline = Duration::from_millis(500);
+    let writer = cluster.client_of(specs, &engine(), deadline);
+    let record = cluster.intent(1);
+
+    let started = Instant::now();
+    let error = writer.append(&record).await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(elapsed >= deadline, "gave up early, after {elapsed:?}");
+    assert!(elapsed <= deadline + MARGIN, "took {elapsed:?}");
+    assert!(matches!(
+        error,
+        WalError::NoQuorum {
+            acked: 1,
+            needed: 2,
+            cause: tatarus_wal::client::NoQuorumCause::Deadline
+        }
+    ));
+    // The one replica that was reachable has the record. A failed write is
+    // not an unwritten one, which is why a retry sends the same record.
+    assert_eq!(cluster.held(0).await, vec![record.digest()]);
+}
+
+#[tokio::test]
+async fn a_retry_after_a_failed_write_stores_the_record_once() {
+    let mut cluster = Cluster::new(3).await;
+    cluster.replicas[1].stop().await;
+    cluster.replicas[2].stop().await;
+    let writer = cluster.client(&engine(), Duration::from_millis(500));
+    let record = cluster.intent(1);
+    writer.append(&record).await.unwrap_err();
+    // The record reaches the replica that is up, though the write failed.
+    let started = Instant::now();
+    while cluster.held(0).await.is_empty() {
+        assert!(started.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    cluster.replicas[1].restart().await;
+    let durable = writer.append(&record).await.unwrap();
+
+    assert_eq!(durable.digest, record.digest());
+    cluster.wait_until_all_hold(&record).await;
+    assert_eq!(cluster.held(0).await, vec![record.digest()], "held once");
+    assert_eq!(cluster.held(1).await, vec![record.digest()]);
+}
+
+#[tokio::test]
+async fn a_replica_that_restarts_keeps_what_it_acknowledged() {
+    let mut cluster = Cluster::new(3).await;
+    let writer = cluster.client(&engine(), DEADLINE);
+    let record = cluster.intent(1);
+    let first = writer.append(&record).await.unwrap();
+    cluster.wait_until_all_hold(&record).await;
+
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].restart().await;
+
+    assert_eq!(cluster.held(0).await, vec![record.digest()]);
+    let reader = cluster.transport(&auditor(), None);
+    let health = reader
+        .health(&cluster.replicas[0].spec(), soon())
+        .await
+        .unwrap();
+    assert_eq!(health.replica, replica_id(0));
+    assert_eq!(health.last_position, 1);
+    assert_eq!(health.dropped_bytes_at_open, 0);
+    // A retry is acknowledged at the position it already holds.
+    let again = writer.append(&record).await.unwrap();
+    assert_eq!(again.digest, first.digest);
+    for ack in &again.acks {
+        assert_eq!(ack.position, 1);
+    }
+    assert_eq!(cluster.held(0).await, vec![record.digest()]);
+}
+
+// ---- Who may write ------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_writer_that_is_not_authorised_is_refused_and_nothing_is_stored() {
+    let cluster = Cluster::new(3).await;
+    let record = cluster.intent(1);
+    // Every replica refuses a workload that is not a writer, whoever signed
+    // the statement.
+    for stranger in [outsider(), auditor()] {
+        let transport = cluster.transport(&stranger, None);
+        for spec in cluster.specs() {
+            let reason = refused(transport.append(&spec, &record, soon()).await);
+            assert_eq!(reason, Reason::RouteForbidden, "{stranger}");
+        }
+    }
+    let client = cluster.client(&outsider(), DEADLINE);
+    let error = client.append(&record).await.unwrap_err();
+    assert!(matches!(
+        error,
+        WalError::NoQuorum {
+            acked: 0,
+            cause: tatarus_wal::client::NoQuorumCause::TooManyFailures,
+            ..
+        }
+    ));
+    for n in 0..3 {
+        assert!(cluster.held(n).await.is_empty(), "replica {n}");
+    }
+}
+
+#[tokio::test]
+async fn a_writer_may_write_only_the_kinds_of_statement_it_is_granted() {
+    let cluster = Cluster::new(3).await;
+    let spec = cluster.replicas[0].spec();
+    // Each statement is properly signed by its own writer; only the grant
+    // is wrong.
+    let intent_by_tokens = cluster.pki.sign(
+        &cluster.tokens,
+        &Statement::Intent(intent(&token_service(), 1, NOW)),
+    );
+    let mint_by_engine = cluster.pki.sign(
+        &cluster.engine,
+        &Statement::Mint(mint(&engine(), 1, Some(1), NOW)),
+    );
+
+    let tokens = cluster.transport(&token_service(), None);
+    let engine_transport = cluster.transport(&engine(), None);
+
+    assert_eq!(
+        refused(tokens.append(&spec, &intent_by_tokens, soon()).await),
+        Reason::RouteForbidden
+    );
+    assert_eq!(
+        refused(
+            engine_transport
+                .append(&spec, &mint_by_engine, soon())
+                .await
+        ),
+        Reason::RouteForbidden
+    );
+    assert!(cluster.held(0).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_statement_signed_by_a_key_certified_for_another_workload_is_refused() {
+    let cluster = Cluster::new(3).await;
+    let spec = cluster.replicas[0].spec();
+    let tokens = cluster.transport(&token_service(), None);
+
+    // The Token Service's connection carries a mint record that names the
+    // Token Service as its writer, signed by the Engine's audit key under
+    // the Engine's chain. The chain verifies and the signature verifies; the
+    // key is not the caller's.
+    let mint_statement = Statement::Mint(mint(&token_service(), 1, Some(1), NOW));
+    let by_engine_key = forge(&mint_statement, &cluster.engine.key, &cluster.engine.chain);
+    assert_eq!(
+        refused(tokens.append(&spec, &by_engine_key, soon()).await),
+        Reason::Unauthenticated
+    );
+
+    // The Engine's connection carries the Engine's chain with a statement
+    // signed by another key: a stolen certificate with no key behind it.
+    let attacker_key = SigningKey::generate(tatarus_crypto::SignatureAlgorithm::Ed25519).unwrap();
+    let intent_statement = Statement::Intent(intent(&engine(), 1, NOW));
+    let stolen_chain = forge(&intent_statement, &attacker_key, &cluster.engine.chain);
+    let engine_transport = cluster.transport(&engine(), None);
+    assert_eq!(
+        refused(engine_transport.append(&spec, &stolen_chain, soon()).await),
+        Reason::Unauthenticated
+    );
+
+    // Some statements do not name their writer: an approval use is written
+    // by whoever holds the approval, and nothing in it says who. Only the
+    // connection and the key's certificate attribute it. The Engine's key,
+    // presented by the Token Service's connection, must not pass for the
+    // Token Service's.
+    let approval =
+        Statement::ApprovalUse(crate::common::approval_use(1, NOW, crate::common::key_id()));
+    let approval_by_engine_key = forge(&approval, &cluster.engine.key, &cluster.engine.chain);
+    assert_eq!(
+        refused(tokens.append(&spec, &approval_by_engine_key, soon()).await),
+        Reason::Unauthenticated
+    );
+    // The same statement, signed by the Token Service's own key, is accepted.
+    let approval_by_tokens = forge(&approval, &cluster.tokens.key, &cluster.tokens.chain);
+    assert_eq!(
+        tokens
+            .append(&spec, &approval_by_tokens, soon())
+            .await
+            .unwrap()
+            .digest,
+        approval_by_tokens.digest()
+    );
+
+    // A key certified by another authority, for the right workload.
+    let foreign = Pki::new(KeyCustody::Hardware);
+    let foreign_node = foreign.node(&engine());
+    let by_foreign = foreign.sign(&foreign_node, &intent_statement);
+    assert_eq!(
+        refused(engine_transport.append(&spec, &by_foreign, soon()).await),
+        Reason::Unauthenticated
+    );
+
+    // Only the control above was stored.
+    assert_eq!(cluster.held(0).await, vec![approval_by_tokens.digest()]);
+}
+
+#[tokio::test]
+async fn a_key_certified_for_a_pod_is_accepted_only_over_that_pods_connection() {
+    let cluster = Cluster::new(3).await;
+    let spec = cluster.replicas[0].spec();
+    let pinned = cluster
+        .pki
+        .node_with(&engine(), Some(pod(1)), NOW.minus(HOUR), NOW.plus(HOUR));
+    let signer = NodeSigner::new(
+        pinned.key.clone(),
+        pinned.chain.clone(),
+        &cluster.pki.roots,
+        NOW,
+    )
+    .unwrap();
+    let record = signer
+        .sign(&Statement::Intent(intent(&engine(), 1, NOW)), &*clock())
+        .unwrap();
+
+    let without_pod = cluster.transport(&engine(), None);
+    let other_pod = cluster.transport(&engine(), Some(&pod(2)));
+    let same_pod = cluster.transport(&engine(), Some(&pod(1)));
+
+    assert_eq!(
+        refused(without_pod.append(&spec, &record, soon()).await),
+        Reason::Unauthenticated
+    );
+    assert_eq!(
+        refused(other_pod.append(&spec, &record, soon()).await),
+        Reason::Unauthenticated
+    );
+    let ack = same_pod.append(&spec, &record, soon()).await.unwrap();
+    assert_eq!(ack.digest, record.digest());
+}
+
+#[tokio::test]
+async fn a_statement_of_an_unknown_payload_type_is_refused() {
+    let cluster = Cluster::new(3).await;
+    let signer: &dyn Signer = &*cluster.engine.key;
+    for unknown in [
+        "application/vnd.tatarusgate.dispatch-intent.v2+json",
+        "application/json",
+        "application/vnd.tatarusgate.something-else.v1+json",
+    ] {
+        // The payload is a well-formed intent. Only the type is not ours.
+        let payload = Statement::Intent(intent(&engine(), 1, NOW))
+            .canonical_payload()
+            .unwrap();
+        let envelope = dsse::sign(unknown, &payload, &[signer]).unwrap();
+        let body = canonical_bytes_of(&AppendRequest {
+            envelope,
+            node_chain: cluster.engine.chain.clone(),
+        })
+        .unwrap();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(RECORDS_PATH)
+            .body(Full::new(Bytes::from(body)))
+            .unwrap();
+
+        let (status, refusal) = cluster.raw(&engine(), 0, request).await;
+
+        assert_ne!(status, StatusCode::OK, "{unknown}");
+        assert_eq!(
+            refusal.map(|r| r.reason),
+            Some(Reason::UnsupportedOperation),
+            "{unknown}"
+        );
+    }
+    assert!(cluster.held(0).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_an_append_request_is_refused() {
+    let cluster = Cluster::new(3).await;
+    for body in [
+        Vec::new(),
+        b"{}".to_vec(),
+        b"not json".to_vec(),
+        b"{\"envelope\":1,\"node_chain\":2}".to_vec(),
+    ] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(RECORDS_PATH)
+            .body(Full::new(Bytes::from(body)))
+            .unwrap();
+        let (status, refusal) = cluster.raw(&engine(), 0, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(refusal.map(|r| r.reason), Some(Reason::MalformedRequest));
+    }
+    let oversized = Request::builder()
+        .method(Method::POST)
+        .uri(RECORDS_PATH)
+        .body(Full::new(Bytes::from(vec![b' '; 70 * 1024])))
+        .unwrap();
+    let (_, refusal) = cluster.raw(&engine(), 0, oversized).await;
+    assert_eq!(refusal.map(|r| r.reason), Some(Reason::TooLarge));
+    assert!(cluster.held(0).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_certificate_from_another_authority_cannot_connect() {
+    let cluster = Cluster::new(3).await;
+    let rogue = DevCa::generate(&trust_domain()).unwrap();
+    // The rogue authority issues the Engine's own SPIFFE ID, and the client
+    // trusts the real bundle, so the client side is happy and only the
+    // replica can say no.
+    let source = Mesh::source_from(&rogue, &cluster.mesh.ca, &engine(), None);
+    let transport = MtlsTransport::new(Client::new(source));
+    let record = cluster.intent(1);
+
+    let result = transport
+        .append(&cluster.replicas[0].spec(), &record, soon())
+        .await;
+
+    assert!(matches!(result, Err(TransportError::Send(_))), "{result:?}");
+    assert!(cluster.held(0).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_server_that_is_not_the_replica_is_not_sent_the_record() {
+    let cluster = Cluster::new(3).await;
+    let transport = cluster.transport(&engine(), None);
+    let record = cluster.intent(1);
+    // The address is replica 0's, and the identity pinned is another.
+    let wrong = ReplicaSpec {
+        address: cluster.replicas[0].spec().address,
+        identity: replica_id(7),
+    };
+
+    let result = transport.append(&wrong, &record, soon()).await;
+
+    match result {
+        Err(TransportError::Send(error)) => assert!(error.nothing_was_sent(), "{error}"),
+        other => panic!("expected a failure to connect, got {other:?}"),
+    }
+    assert!(cluster.held(0).await.is_empty());
+}
+
+// ---- Custody, time and contradiction ---------------------------------------------------------
+
+#[tokio::test]
+async fn a_key_under_evaluation_custody_cannot_write_a_high_impact_statement() {
+    let cluster = Cluster::with(3, Pki::new(KeyCustody::Evaluation), default_access()).await;
+    let spec = cluster.replicas[0].spec();
+    let engine_transport = cluster.transport(&engine(), None);
+    let token_transport = cluster.transport(&token_service(), None);
+
+    let high_impact = forge(
+        &Statement::Intent(high_impact_intent(&engine(), 1, NOW)),
+        &cluster.engine.key,
+        &cluster.engine.chain,
+    );
+    assert_eq!(
+        refused(engine_transport.append(&spec, &high_impact, soon()).await),
+        Reason::EvaluationKeyCustody
+    );
+    // A mint is high-impact when it carries an approval.
+    let mut approved = mint(&token_service(), 1, Some(1), NOW);
+    approved.approval_h = Some(crate::common::digest(5));
+    let approved_mint = forge(
+        &Statement::Mint(approved),
+        &cluster.tokens.key,
+        &cluster.tokens.chain,
+    );
+    assert_eq!(
+        refused(token_transport.append(&spec, &approved_mint, soon()).await),
+        Reason::EvaluationKeyCustody
+    );
+    assert!(cluster.held(0).await.is_empty());
+
+    // The same keys write what is not high-impact.
+    let ordinary = cluster.intent(2);
+    assert_eq!(
+        engine_transport
+            .append(&spec, &ordinary, soon())
+            .await
+            .unwrap()
+            .digest,
+        ordinary.digest()
+    );
+    let plain_mint = cluster.mint(2, 2);
+    assert_eq!(
+        token_transport
+            .append(&spec, &plain_mint, soon())
+            .await
+            .unwrap()
+            .digest,
+        plain_mint.digest()
+    );
+}
+
+#[tokio::test]
+async fn a_statement_far_from_the_replicas_clock_is_refused() {
+    let cluster = Cluster::new(3).await;
+    let spec = cluster.replicas[0].spec();
+    let transport = cluster.transport(&engine(), None);
+    let stamped = |time| {
+        cluster.pki.sign(
+            &cluster.engine,
+            &Statement::Intent(intent(&engine(), 1, time)),
+        )
+    };
+
+    let on_the_edge = stamped(NOW.plus(MAX_STATEMENT_SKEW));
+    let past_the_edge = stamped(NOW.plus(MAX_STATEMENT_SKEW + Duration::from_millis(1)));
+    let long_ago = stamped(NOW.minus(MAX_STATEMENT_SKEW + Duration::from_millis(1)));
+
+    assert_eq!(
+        refused(transport.append(&spec, &past_the_edge, soon()).await),
+        Reason::MalformedRequest
+    );
+    assert_eq!(
+        refused(transport.append(&spec, &long_ago, soon()).await),
+        Reason::MalformedRequest
+    );
+    assert_eq!(
+        transport
+            .append(&spec, &on_the_edge, soon())
+            .await
+            .unwrap()
+            .digest,
+        on_the_edge.digest()
+    );
+    assert_eq!(cluster.held(0).await, vec![on_the_edge.digest()]);
+}
+
+#[tokio::test]
+async fn a_statement_that_contradicts_a_stored_one_is_refused_and_a_repeat_is_not() {
+    let cluster = Cluster::new(3).await;
+    let writer = cluster.client(&engine(), DEADLINE);
+    let first = cluster.intent(1);
+    let stored = writer.append(&first).await.unwrap();
+    cluster.wait_until_all_hold(&first).await;
+
+    // The same operation, another request: a different statement for the
+    // same subject.
+    let mut contradicting = intent(&engine(), 1, NOW);
+    contradicting.request_digest = crate::common::digest(99);
+    let contradicting = cluster
+        .pki
+        .sign(&cluster.engine, &Statement::Intent(contradicting));
+    for spec in cluster.specs() {
+        let transport = cluster.transport(&engine(), None);
+        assert_eq!(
+            refused(transport.append(&spec, &contradicting, soon()).await),
+            Reason::PolicyDenied
+        );
+    }
+    let error = writer.append(&contradicting).await.unwrap_err();
+    assert!(matches!(error, WalError::NoQuorum { acked: 0, .. }));
+
+    // The first statement, sent again, is acknowledged where it was stored.
+    let again = writer.append(&first).await.unwrap();
+    assert_eq!(again.digest, stored.digest);
+    for n in 0..3 {
+        assert_eq!(cluster.held(n).await, vec![first.digest()], "replica {n}");
+    }
+    let reader = cluster.transport(&auditor(), None);
+    let health = reader
+        .health(&cluster.replicas[0].spec(), soon())
+        .await
+        .unwrap();
+    assert!(health.conflicts_refused >= 1);
+}
+
+// ---- Who may read -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_authorised_reader_pages_through_the_log_and_every_record_verifies() {
+    let cluster = Cluster::new(3).await;
+    let writer = cluster.client(&engine(), DEADLINE);
+    let mut written = Vec::new();
+    for n in 1..=5 {
+        let record = cluster.intent(n);
+        writer.append(&record).await.unwrap();
+        written.push(record);
+    }
+    for record in &written {
+        cluster.wait_until_all_hold(record).await;
+    }
+    let reader = cluster.transport(&auditor(), None);
+    let spec = cluster.replicas[1].spec();
+
+    let mut after = 0;
+    let mut digests = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = reader.read_page(&spec, after, 2, soon()).await.unwrap();
+        assert_eq!(page.last_position, 5);
+        if page.records.is_empty() {
+            break;
+        }
+        assert!(page.records.len() <= 2);
+        pages += 1;
+        for wire in page.records {
+            let chain = wire.node_chain.clone();
+            let stored = wire.into_stored().unwrap();
+            stored
+                .record
+                .verify_with_chain(&chain, &cluster.pki.roots, NOW)
+                .unwrap();
+            digests.push(stored.record.digest());
+        }
+        after = page.next_after;
+    }
+
+    assert_eq!(pages, 3);
+    assert_eq!(
+        digests,
+        written.iter().map(WalRecord::digest).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn a_workload_that_is_not_a_reader_cannot_read_records_or_health() {
+    let cluster = Cluster::new(3).await;
+    let writer = cluster.client(&engine(), DEADLINE);
+    writer.append(&cluster.intent(1)).await.unwrap();
+    let spec = cluster.replicas[0].spec();
+
+    // A writer is not a reader. It may see the health of the replica it
+    // writes to, which holds no record.
+    let as_engine = cluster.transport(&engine(), None);
+    let as_stranger = cluster.transport(&outsider(), None);
+
+    assert!(matches!(
+        as_engine.read_page(&spec, 0, 10, soon()).await,
+        Err(TransportError::Refused(Reason::RouteForbidden))
+    ));
+    assert!(matches!(
+        as_stranger.read_page(&spec, 0, 10, soon()).await,
+        Err(TransportError::Refused(Reason::RouteForbidden))
+    ));
+    assert!(as_engine.health(&spec, soon()).await.is_ok());
+    assert!(matches!(
+        as_stranger.health(&spec, soon()).await,
+        Err(TransportError::Refused(Reason::RouteForbidden))
+    ));
+}
+
+#[tokio::test]
+async fn a_malformed_read_is_refused_and_not_corrected() {
+    let cluster = Cluster::new(3).await;
+    for query in [
+        "after=-1",
+        "limit=0",
+        "limit=501",
+        "after=1&after=2",
+        "x=1",
+        "after=0x1",
+    ] {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("{RECORDS_PATH}?{query}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, refusal) = cluster.raw(&auditor(), 0, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(
+            refusal.map(|r| r.reason),
+            Some(Reason::MalformedRequest),
+            "{query}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_header_that_claims_an_identity_is_not_an_identity() {
+    let cluster = Cluster::new(3).await;
+    let request = |header: &str, value: String| {
+        Request::builder()
+            .method(Method::GET)
+            .uri(RECORDS_PATH)
+            .header(header, value)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    // The caller is a stranger who says in every way a proxy would that it
+    // is the auditor.
+    for (header, value) in [
+        ("x-tatarus-spiffe-id", auditor().to_string()),
+        ("x-forwarded-client-cert", format!("URI={}", auditor())),
+        ("x-client-cert", auditor().to_string()),
+    ] {
+        let (status, refusal) = cluster.raw(&outsider(), 0, request(header, value)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{header}");
+        assert_eq!(
+            refusal.map(|r| r.reason),
+            Some(Reason::RouteForbidden),
+            "{header}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_route_or_method_is_refused_as_unsupported() {
+    let cluster = Cluster::new(3).await;
+    for (method, path) in [
+        (Method::GET, "/v1/wal/other"),
+        (Method::DELETE, RECORDS_PATH),
+        (Method::PUT, RECORDS_PATH),
+        (Method::POST, HEALTH_PATH),
+        (Method::GET, "/"),
+    ] {
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, refusal) = cluster.raw(&engine(), 0, request).await;
+        assert_ne!(status, StatusCode::OK, "{method} {path}");
+        assert_eq!(
+            refusal.map(|r| r.reason),
+            Some(Reason::UnsupportedOperation),
+            "{method} {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_health_of_a_fresh_replica_says_it_holds_nothing() {
+    let cluster = Cluster::new(3).await;
+    let reader = cluster.transport(&auditor(), None);
+    for (n, replica) in cluster.replicas.iter().enumerate() {
+        let health: HealthReport = reader.health(&replica.spec(), soon()).await.unwrap();
+        assert_eq!(health.replica, replica_id(n));
+        assert_eq!(health.last_position, 0);
+        assert_eq!(health.dropped_bytes_at_open, 0);
+        assert_eq!(health.conflicts_refused, 0);
+    }
+}

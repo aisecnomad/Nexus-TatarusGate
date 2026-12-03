@@ -52,8 +52,7 @@ use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::limits::audit::WAL_WRITE_DEADLINE;
 use tatarus_core::{Reason, Refusal, Sha256Digest, SpiffeId};
 use tatarus_net::{
-    Address, Client, ClientError, Destination, ExpectedServer, read_limited_within,
-    server_identity,
+    Address, Client, ClientError, Destination, ExpectedServer, read_limited_within, server_identity,
 };
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -87,7 +86,9 @@ pub struct ReplicaSpec {
 pub enum ReplicationError {
     /// A quorum of fewer than two replicas is [`Replication::Single`], which
     /// must be chosen on purpose.
-    #[error("a quorum needs at least two replicas; a single replica is chosen as Replication::Single")]
+    #[error(
+        "a quorum needs at least two replicas; a single replica is chosen as Replication::Single"
+    )]
     TooFewReplicas,
     /// More replicas than [`MAX_REPLICAS`].
     #[error("more replicas than the limit")]
@@ -346,7 +347,11 @@ impl QuorumTally {
                 .any(|other| matches!(other, Slot::Acked(held) if held.replica == ack.replica));
         match self.slots.get_mut(slot) {
             Some(entry @ Slot::Waiting) => {
-                *entry = if counts { Slot::Acked(ack) } else { Slot::Failed };
+                *entry = if counts {
+                    Slot::Acked(ack)
+                } else {
+                    Slot::Failed
+                };
             }
             // A slot that has answered does not answer again, and a slot
             // that does not exist cannot.
@@ -736,8 +741,8 @@ impl Transport for MtlsTransport {
                 .body(Full::new(Bytes::from(body)))
                 .map_err(|_| TransportError::Encode)?;
             let (proved, body) = self.exchange(replica, request, 4096, deadline).await?;
-            let ack: AppendAck =
-                parse_as(&body, &Limits::new(4096, 4, 64)).map_err(|_| TransportError::BadResponse)?;
+            let ack: AppendAck = parse_as(&body, &Limits::new(4096, 4, 64))
+                .map_err(|_| TransportError::BadResponse)?;
             // The body names a replica as well, and it must be the one that
             // proved itself. The count uses the proved identity.
             if ack.replica != proved {

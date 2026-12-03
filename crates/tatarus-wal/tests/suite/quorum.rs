@@ -14,7 +14,7 @@ use tatarus_core::{KeyCustody, Reason, Sha256Digest, SpiffeId};
 use tatarus_net::Address;
 use tatarus_wal::client::{BoxFuture, NoQuorumCause, ReplicaSpec};
 use tatarus_wal::{
-    Replication, ReplicationMode, ReplicaAck, Statement, Transport, TransportError, WalClient,
+    ReplicaAck, Replication, ReplicationMode, Statement, Transport, TransportError, WalClient,
     WalError, WalRecord,
 };
 use tokio::time::Instant;
@@ -32,6 +32,10 @@ enum Script {
     AckOtherDigest { delay_ms: u64 },
     /// Refuses, after `delay_ms`.
     Refuse { delay_ms: u64 },
+    /// Holds the runtime's one thread for `block_ms`, then acknowledges. The
+    /// acknowledgement is ready when the client's task polls it, so only the
+    /// client reading it after the deadline can make it late.
+    BlockThenAck { block_ms: u64 },
     /// Never answers.
     Silent,
     /// Panics.
@@ -60,7 +64,11 @@ fn replica_id(n: usize) -> SpiffeId {
 
 fn spec(n: usize) -> ReplicaSpec {
     ReplicaSpec {
-        address: Address::new("127.0.0.1", 7000_u16.saturating_add(u16::try_from(n).unwrap())).unwrap(),
+        address: Address::new(
+            "127.0.0.1",
+            7000_u16.saturating_add(u16::try_from(n).unwrap()),
+        )
+        .unwrap(),
         identity: replica_id(n),
     }
 }
@@ -96,6 +104,10 @@ impl Transport for Scripted {
                 Script::Refuse { delay_ms } => {
                     sleep(delay_ms).await;
                     Err(TransportError::Refused(Reason::RecordUnavailable))
+                }
+                Script::BlockThenAck { block_ms } => {
+                    std::thread::sleep(Duration::from_millis(block_ms));
+                    Ok(ack(replica_id(slot), record.digest()))
                 }
                 Script::Silent => {
                     std::future::pending::<()>().await;
@@ -193,7 +205,11 @@ async fn the_quorum_is_reached_by_whichever_two_answer_first() {
 #[tokio::test]
 async fn one_failed_replica_does_not_stop_a_quorum_of_the_others() {
     let (client, _) = quorum_client(
-        vec![Script::Refuse { delay_ms: 1 }, FAST, Script::Ack { delay_ms: 10 }],
+        vec![
+            Script::Refuse { delay_ms: 1 },
+            FAST,
+            Script::Ack { delay_ms: 10 },
+        ],
         GENEROUS_MS,
     );
     let durable = client.append(&a_record()).await.unwrap();
@@ -203,10 +219,8 @@ async fn one_failed_replica_does_not_stop_a_quorum_of_the_others() {
 
 #[tokio::test]
 async fn the_record_is_sent_to_every_replica_even_after_the_quorum_is_reached() {
-    let (client, transport) = quorum_client(
-        vec![FAST, FAST, Script::Ack { delay_ms: 30 }],
-        GENEROUS_MS,
-    );
+    let (client, transport) =
+        quorum_client(vec![FAST, FAST, Script::Ack { delay_ms: 30 }], GENEROUS_MS);
     client.append(&a_record()).await.unwrap();
     // The third replica was sent the record when the others were: a quorum
     // is the least that must be durable, not the most that is.
@@ -282,6 +296,25 @@ async fn two_acknowledgements_that_arrive_just_after_the_deadline_are_an_error()
 }
 
 #[tokio::test]
+async fn acknowledgements_that_were_ready_in_time_but_are_read_after_the_deadline_are_late() {
+    // The replicas answer without waiting, but the runtime's only thread is
+    // held past the deadline before the client can read their answers. A
+    // write is durable only if it was known to be before the deadline, so an
+    // answer read after it counts for nothing, whatever it says.
+    let held = Script::BlockThenAck { block_ms: 150 };
+    let (client, _) = quorum_client(vec![held, held, Script::Silent], 50);
+    let error = client.append(&a_record()).await.unwrap_err();
+    assert!(matches!(
+        error,
+        WalError::NoQuorum {
+            acked: 0,
+            needed: 2,
+            cause: NoQuorumCause::Deadline
+        }
+    ));
+}
+
+#[tokio::test]
 async fn the_same_two_acknowledgements_inside_the_deadline_are_a_quorum() {
     // The control for the test above: only the timing differs.
     let early = Script::Ack { delay_ms: 20 };
@@ -331,7 +364,14 @@ async fn one_replica_answering_for_another_is_not_counted_twice() {
     // Replica 1 acknowledges as replica 0. Replica 0's own acknowledgement
     // counts once, and nothing else is acknowledged.
     let (client, _) = quorum_client(
-        vec![FAST, Script::AckAs { replica: 0, delay_ms: 1 }, Script::Refuse { delay_ms: 1 }],
+        vec![
+            FAST,
+            Script::AckAs {
+                replica: 0,
+                delay_ms: 1,
+            },
+            Script::Refuse { delay_ms: 1 },
+        ],
         GENEROUS_MS,
     );
     let error = client.append(&a_record()).await.unwrap_err();
@@ -352,7 +392,10 @@ async fn an_acknowledgement_in_another_replicas_name_does_not_replace_the_real_o
     let (client, _) = quorum_client(
         vec![
             Script::Ack { delay_ms: 40 },
-            Script::AckAs { replica: 0, delay_ms: 1 },
+            Script::AckAs {
+                replica: 0,
+                delay_ms: 1,
+            },
             Script::Ack { delay_ms: 60 },
         ],
         GENEROUS_MS,
@@ -382,7 +425,11 @@ async fn an_acknowledgement_for_another_digest_is_not_counted() {
 #[tokio::test]
 async fn a_wrong_digest_from_one_replica_leaves_the_others_to_make_the_quorum() {
     let (client, _) = quorum_client(
-        vec![FAST, Script::AckOtherDigest { delay_ms: 1 }, Script::Ack { delay_ms: 10 }],
+        vec![
+            FAST,
+            Script::AckOtherDigest { delay_ms: 1 },
+            Script::Ack { delay_ms: 10 },
+        ],
         GENEROUS_MS,
     );
     let record = a_record();
@@ -459,7 +506,10 @@ async fn no_quorum_is_a_503_before_dispatch() {
     assert_eq!(error.reason(), Reason::RecordUnavailable);
     let refusal = error.refusal(tatarus_core::Stage::Dispatch);
     assert_eq!(refusal.http_status(), 503);
-    assert!(refusal.retry_after_secs.is_some(), "an outage invites a retry");
+    assert!(
+        refusal.retry_after_secs.is_some(),
+        "an outage invites a retry"
+    );
 }
 
 #[tokio::test]
@@ -467,5 +517,8 @@ async fn the_client_reports_its_deadline_and_defaults_to_the_specifications() {
     let transport = Scripted::new(vec![FAST, FAST, FAST]);
     let specs: Vec<ReplicaSpec> = (0..3).map(spec).collect();
     let client = WalClient::new(Replication::quorum(specs, 2).unwrap(), transport);
-    assert_eq!(client.deadline(), tatarus_core::limits::audit::WAL_WRITE_DEADLINE);
+    assert_eq!(
+        client.deadline(),
+        tatarus_core::limits::audit::WAL_WRITE_DEADLINE
+    );
 }
