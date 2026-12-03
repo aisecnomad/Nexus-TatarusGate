@@ -1511,10 +1511,14 @@ dependencies = [
 name = "tatarusctl"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "clap",
  "tatarus-canon",
  "tatarus-crypto",
+ "tatarus-dataflow",
+ "tatarus-engine",
  "tatarus-pin",
+ "tatarus-policy",
  "tatarus-receipt",
 ]
 
