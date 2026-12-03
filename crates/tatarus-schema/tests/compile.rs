@@ -356,6 +356,32 @@ fn annotations_are_accepted_and_not_enforced() {
 }
 
 #[test]
+fn only_a_name_that_starts_with_x_and_a_hyphen_is_an_annotation() {
+    // `x-` is the extension prefix of the specification. A name that merely
+    // starts with an `x`, or spells the prefix in capitals, is a keyword that
+    // nobody implements, and is refused like any other.
+    for name in [
+        "x",
+        "xrequired",
+        "xminimum",
+        "X-mcp-header",
+        "x_mcp_header",
+        "-x-a",
+    ] {
+        let error = refused(json!({ name: true }));
+        assert_eq!(
+            error,
+            SchemaError::UnknownKeyword {
+                keyword: name.to_owned(),
+                pointer: String::new()
+            },
+            "{name}"
+        );
+    }
+    compiled(json!({"x-": 1, "x-a": 2}));
+}
+
+#[test]
 fn declared_formats_are_listed_with_their_places() {
     let schema = compiled(json!({
         "type": "object",

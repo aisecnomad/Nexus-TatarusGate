@@ -94,7 +94,14 @@
 //! Validation cost is bounded for nests of `anyOf` and `oneOf`: it makes at
 //! most `(E + 1) * N * V` evaluations of a subschema against a value, for `E`
 //! violations allowed, `N` subschemas and `V` values in the instance,
-//! however the nests are built. See [`validate`].
+//! however the nests are built. The bound is enforced: a run that would pass
+//! it is refused with [`Keyword::WorkLimit`], and the memory that the run
+//! keeps for it is capped. See [`validate`].
+//!
+//! The record that policy reads is bounded too. A definition that many
+//! properties refer to counts at each of them, so [`compile`] refuses a
+//! schema whose record would list more properties than
+//! [`Limits::max_schema_nodes`], with [`SchemaError::PolicyTypeTooLarge`].
 //!
 //! # Policy's view of the arguments
 //!

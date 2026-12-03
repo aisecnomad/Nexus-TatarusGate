@@ -34,6 +34,28 @@ The per-peer connection cap counts by (SPIFFE ID, pod UID). A holder of
 attested certificates for several pods gets one allowance per pod. The
 development CA signs any pod UID, so the cap is not a security control there.
 
+## tatarus-schema
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| S1 | Low | Validation time is O(N x V) by design, with the bound (errors+1) x subschemas x values enforced. A maximal schema against a maximal instance is slow. The cost of comparing `enum` members is not charged to the work counter. | Callers run `validate` under their own deadline. | Charge enum comparisons to the counter. |
+| S2 | Low | `PolicyInput` proves that an input was projected only if `tatarus-policy` requires that type. Today `CallContext.input` takes a plain value. | Gate 4 must pass only the output of `project`. Review rule. | Make `CallContext` accept `PolicyInput` only. |
+| S3 | Low | `Violation.pointer` carries member names chosen by the caller. | Treat it as untrusted text in logs and errors. | Escape and bound it at the type. |
+| S4 | Low | The opaque-property lint does not cover properties declared under `allOf` or beside a `$ref`. The Draft-07 dialect accepts the 2020-12 keyword `prefixItems`. | None needed for the supported subset. | Extend the lint; refuse `prefixItems` in Draft-07. |
+| S5 | Info | Long values are limited to the safe-integer range, narrower than Cedar's 64-bit Long. Validation recursion is bounded by a depth ceiling of 32 and assumes a 2 MiB thread stack. | Run gate 4 on a worker with at least that stack. | Make validation iterative. |
+| S6 | Info | The specification asks for JSON Schema 2020-12. This is a documented subset; any schema outside it fails to compile and its tool cannot be registered (deviation D5). Non-local `$ref` is refused, so a schema never makes the gateway fetch anything. | None. | None. |
+
+## tatarus-mcp
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| M1 | Low | The client's JSON-RPC id is forwarded to the tool server unchanged. Safe only if every client session has its own upstream session; with a shared upstream session one client can cancel another's request by id. | One upstream session per client session. | Assign gateway-side ids and map them back. |
+| M2 | Low | `inputResponses` and `requestState` are forwarded as the client sent them. Replay or substitution protection rests on the tool server's own MAC. | None. | Bind them to the session in the gateway. |
+| M3 | Info | Every response-gate failure maps to `ResponseWithheld`, including cases where the call already ran. | After a forwarded call, answer with `outcome_unknown` or write the receipt first. | Distinguish the two outcomes. |
+| M4 | Info | `HeaderBindings::none()` is fail-open if a caller passes it for a tool whose schema has annotated parameters. `parse_response` checks length only after the body is in memory. | Build bindings from the pinned schema; bound the body first. | Make `none()` unavailable to tools with annotated parameters. |
+| M5 | Info | Debug redaction is a convention. `Cursor`, `TraceContext` and `ModernMeta` still derive `Debug`. Implementation names reject control characters only. | Do not log these types raw. | Hand-written `Debug`; stricter name check. |
+| M6 | Info | The refusal code `-32080` lies inside MCP's reserved `-32020..-32099` range (spec issue S4). | None. | Pick a code outside the reserved range. |
+
 ## What a reader should do with this page
 
 If you depend on a property of a crate and an entry here weakens it, the

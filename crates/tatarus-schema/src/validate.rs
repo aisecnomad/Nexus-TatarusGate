@@ -63,9 +63,11 @@ pub fn validate(schema: &CompiledSchema, instance: &Value) -> Result<(), Violati
 }
 
 /// What a run did, for the tests that compare it with the bounds: how many
-/// times a subschema was evaluated and how many verdicts were remembered.
+/// times a subschema was evaluated and, in tests, how many verdicts were
+/// remembered.
 struct Effort {
     steps: usize,
+    #[cfg(test)]
     remembered: usize,
 }
 
@@ -86,6 +88,7 @@ fn run_with(
 ) -> (Result<(), Violations>, Effort) {
     let none = Effort {
         steps: 0,
+        #[cfg(test)]
         remembered: 0,
     };
     let Some(values) = count_values(instance) else {
@@ -119,6 +122,7 @@ fn run_with(
     let valid = run.check(CompiledSchema::ROOT, instance);
     let effort = Effort {
         steps: run.steps,
+        #[cfg(test)]
         remembered: run.memo.len(),
     };
     if valid && run.violations.is_empty() {

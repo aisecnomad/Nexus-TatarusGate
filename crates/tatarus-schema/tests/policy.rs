@@ -193,6 +193,49 @@ fn nested_objects_are_records_up_to_three_deep() {
 }
 
 #[test]
+fn a_nullable_form_with_a_third_branch_is_not_a_nullable_form() {
+    // `anyOf [T, null, U]` accepts a `U` as well, so no single type is proved.
+    let schema = compiled(json!({
+        "properties": {
+            "three": {"anyOf": [{"type": "string"}, {"type": "null"}, {"type": "integer"}]},
+            "one": {"anyOf": [{"type": "string"}]},
+            "plain": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        }
+    }));
+    assert_eq!(
+        to_cedar_type(&policy_type(&schema)),
+        r#"{ "plain"?: String }"#
+    );
+    let opaque: Vec<_> = schema
+        .opaque_properties()
+        .iter()
+        .map(|p| p.pointer.as_str())
+        .collect();
+    assert_eq!(opaque, vec!["/one", "/three"]);
+    assert_eq!(
+        projected(&schema, json!({"three": 5, "one": "x", "plain": "y"})),
+        json!({"plain": "y"})
+    );
+}
+
+#[test]
+fn a_root_with_its_own_properties_does_not_read_the_properties_of_its_ref() {
+    // Both readings are safe, because a property that is not in the record is
+    // one that policy cannot see. The reading is pinned so that a change in it
+    // is a decision and not an accident.
+    let schema = compiled(json!({
+        "$defs": {"args": {"type": "object", "properties": {"x": {"type": "integer"}}}},
+        "$ref": "#/$defs/args",
+        "properties": {"y": {"type": "string"}}
+    }));
+    assert_eq!(to_cedar_type(&policy_type(&schema)), r#"{ "y"?: String }"#);
+    assert_eq!(
+        projected(&schema, json!({"x": 1, "y": "a"})),
+        json!({"y": "a"})
+    );
+}
+
+#[test]
 fn an_object_with_nothing_readable_is_opaque_as_a_whole() {
     let schema = compiled(json!({
         "properties": {

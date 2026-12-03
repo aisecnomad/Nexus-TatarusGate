@@ -188,7 +188,11 @@ fn a_small_schema_cannot_ask_for_a_policy_record_far_larger_than_itself() {
         });
         let started = std::time::Instant::now();
         let error = compile(&val(schema), &Limits::DEFAULT).unwrap_err();
-        assert_eq!(error, SchemaError::PolicyTypeTooLarge { max: 10_000 }, "q = {q}");
+        assert_eq!(
+            error,
+            SchemaError::PolicyTypeTooLarge { max: 10_000 },
+            "q = {q}"
+        );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
             "q = {q}: {:?}",
