@@ -16,10 +16,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::common::{
-    DAY, HOUR, NOW, PATIENCE, Pki, TestServer, client_tls, der_of, handshake,
-    handshake_rogue_client, handshake_rogue_server, identity_trusting, pod, policy, rogue_client,
-    rogue_client_with_stolen_certificate, rogue_server, rogue_server_with_stolen_certificate,
-    server_tls, spiffe, template, trust_domain, with_localhost,
+    DAY, HOUR, NOW, PATIENCE, Pki, TestServer, client_handshake_kinds, client_tls, der_of,
+    handshake, handshake_rogue_client, handshake_rogue_server, identity_trusting, our_connect,
+    plain_connect, pod, policy, rogue_client, rogue_client_with_stolen_certificate, rogue_server,
+    rogue_server_with_stolen_certificate, server_tls, spiffe, template, trust_domain,
+    with_localhost,
 };
 
 fn is_certificate_refusal(error: &HandshakeError) -> bool {
@@ -307,14 +308,22 @@ async fn a_workload_whose_own_certificate_has_expired_does_not_connect_or_accept
     let tcp = TcpStream::connect(listener.local_addr().unwrap())
         .await
         .unwrap();
-    let error = client.connect(tcp).await.map(|_| ()).unwrap_err();
+    let error = tokio::time::timeout(PATIENCE, client.connect(tcp))
+        .await
+        .expect("connect must refuse at once, not wait")
+        .map(|_| ())
+        .unwrap_err();
     assert!(
         matches!(error, HandshakeError::OwnIdentityExpired),
         "{error:?}"
     );
 
     let (_peer_end, accepted_end) = tokio::io::duplex(64);
-    let error = server.accept(accepted_end).await.map(|_| ()).unwrap_err();
+    let error = tokio::time::timeout(PATIENCE, server.accept(accepted_end))
+        .await
+        .expect("accept must refuse at once, not wait")
+        .map(|_| ())
+        .unwrap_err();
     assert!(
         matches!(error, HandshakeError::OwnIdentityExpired),
         "{error:?}"
@@ -716,6 +725,31 @@ async fn a_server_that_copied_a_certificate_but_does_not_hold_its_key_is_refused
     // The control: the real server, holding its key, is accepted.
     let result = handshake_rogue_server(&client, rogue_server(&victim)).await;
     assert_eq!(result.client.unwrap().spiffe_id(), &spiffe("backend"));
+}
+
+#[tokio::test]
+async fn a_client_never_resumes_a_session_even_when_the_server_offers_tickets() {
+    // Every connection must be judged afresh against the trust bundle, the
+    // clock and the certificates as they are at that moment. A resumed
+    // session would skip all of that, and the client's cache could hand a
+    // session from one server to another (every server is addressed by the
+    // same placeholder name).
+    let pki = Pki::new();
+    let issued = with_localhost(&pki, template("backend"));
+    let server = rogue_server(&issued);
+
+    // The control: a stock client does resume against this server, so the
+    // test is able to see resumption.
+    let stock = rogue_client(pki.ca.bundle_pem(), None);
+    let kinds =
+        client_handshake_kinds(server.clone(), async |tcp| plain_connect(&stock, tcp).await).await;
+    assert_eq!(kinds[0], Some(rustls::HandshakeKind::Full));
+    assert_eq!(kinds[1], Some(rustls::HandshakeKind::Resumed), "{kinds:?}");
+
+    // This crate's client does not.
+    let ours = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+    let kinds = client_handshake_kinds(server, async |tcp| our_connect(&ours, tcp).await).await;
+    assert_eq!(kinds, vec![Some(rustls::HandshakeKind::Full); 3]);
 }
 
 // ---- Configuration -------------------------------------------------------

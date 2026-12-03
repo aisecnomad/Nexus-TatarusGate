@@ -558,3 +558,65 @@ pub(crate) fn write_file(path: &Path, contents: &[u8], mode: u32) {
     // The mode given at creation applies to new files only.
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
+
+/// How each of three handshakes with a hand-built server went, as the client
+/// saw it. The server issues session tickets and keeps a session cache, as a
+/// stock TLS server does, so a client that is willing to resume will.
+pub(crate) async fn client_handshake_kinds(
+    server: Arc<rustls::ServerConfig>,
+    connect: impl AsyncFn(TcpStream) -> Option<(Vec<u8>, Option<rustls::HandshakeKind>)>,
+) -> Vec<Option<rustls::HandshakeKind>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(server);
+    let serving = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            if let Ok(mut stream) = acceptor.accept(tcp).await {
+                drop(stream.write_all(b"x").await);
+                drop(stream.flush().await);
+                let mut sink = [0_u8; 1];
+                drop(stream.read(&mut sink).await);
+            }
+        }
+    });
+    let mut kinds = Vec::new();
+    for _ in 0..3 {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (byte, kind) = tokio::time::timeout(PATIENCE, connect(tcp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(byte, b"x");
+        kinds.push(kind);
+    }
+    drop(tokio::time::timeout(PATIENCE, serving).await);
+    kinds
+}
+
+/// A stock TLS client connection: reads the byte the server sends, which
+/// is after any session tickets, and reports the kind of handshake.
+pub(crate) async fn plain_connect(
+    config: &Arc<rustls::ClientConfig>,
+    tcp: TcpStream,
+) -> Option<(Vec<u8>, Option<rustls::HandshakeKind>)> {
+    let name = ServerName::try_from(ROGUE_SERVER_NAME).unwrap();
+    let mut stream = tokio_rustls::TlsConnector::from(config.clone())
+        .connect(name, tcp)
+        .await
+        .ok()?;
+    let mut byte = [0_u8; 1];
+    stream.read_exact(&mut byte).await.ok()?;
+    Some((byte.to_vec(), stream.get_ref().1.handshake_kind()))
+}
+
+/// This crate's client connection, as [`plain_connect`].
+pub(crate) async fn our_connect(
+    client: &ClientTls,
+    tcp: TcpStream,
+) -> Option<(Vec<u8>, Option<rustls::HandshakeKind>)> {
+    let (mut stream, _) = client.connect(tcp).await.ok()?;
+    let mut byte = [0_u8; 1];
+    stream.read_exact(&mut byte).await.ok()?;
+    Some((byte.to_vec(), stream.get_ref().1.handshake_kind()))
+}

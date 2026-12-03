@@ -1853,6 +1853,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-mcp"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "proptest",
+ "serde",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-net"
 version = "0.1.0"
 dependencies = [
@@ -1885,6 +1898,18 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-schema"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
  "tatarus-core",
  "thiserror",
 ]

@@ -429,14 +429,13 @@ async fn connections_beyond_the_limit_are_refused_and_a_freed_slot_is_reused() {
         .unwrap();
     assert_eq!(&head, b"HTTP/1.1 200");
 
-    // A second is closed straight away, before any TLS: it is not queued.
-    let mut second = TcpStream::connect(rig.server.addr).await.unwrap();
-    second
-        .write_all(&[0x16, 0x03, 0x01, 0x00, 0x05, 0x01])
-        .await
-        .unwrap();
-    let answer = read_all(&mut second).await;
-    assert!(answer.is_empty(), "{answer:?}");
+    // A second is closed straight away, before any TLS: it is not queued. A
+    // complete, valid handshake attempt is what proves it is the limit and
+    // not a bad handshake that ends the connection.
+    assert!(
+        rig.raw_http1_result().await.is_none(),
+        "a connection beyond the limit was served"
+    );
 
     // The first still works.
     first
