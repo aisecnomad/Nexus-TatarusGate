@@ -18,7 +18,7 @@ The full design is in [`docs/spec/Architecture.md`](docs/spec/Architecture.md).
 > - any of the services the spec calls for: Token Service, Registry, Approval Verifier, Revocation, Audit Ledger;
 > - inspection models.
 >
-> [`docs/traceability.md`](docs/traceability.md) maps every part of the specification to code, tests and status. Open work is coordinated in the **Coordination Merge ledger** issue.
+> [`docs/traceability.md`](docs/traceability.md) maps every part of the specification to code, tests and status. Open work is coordinated in the [Coordination Merge Ledger, issue #1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
 
 ## What works today
 
@@ -136,8 +136,8 @@ tools/                differential (ECMAScript) and interop (Symbiote) harnesses
 
 ## Contributing
 
-Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md) (for humans and coding agents alike). Claim work in the **Coordination Merge ledger** issue before you start. Report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md).
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md) (for humans and coding agents alike). Claim work in [issue #1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1) before you start. Report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md).
 
 ## Licence
 
-MIT; see [`LICENSE`](LICENSE). The specification's licensing section names Apache-2.0 for the core, while its capability table and this repository say MIT. The ledger tracks this as an open owner decision (D-1); until it is resolved, contributions are accepted under MIT.
+MIT; see [`LICENSE`](LICENSE). The specification's licensing section names Apache-2.0 for the core; the maintainer's decision, recorded in issue #1, is MIT for the project's own code (D-1 in [`docs/work-packages.md`](docs/work-packages.md)).

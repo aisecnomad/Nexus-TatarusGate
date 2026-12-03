@@ -5,7 +5,7 @@ Thank you for helping. TatarusGate is security software, so the bar is a change 
 ## Before you start
 
 1. Read [`docs/spec/Architecture.md`](docs/spec/Architecture.md) for the part you are changing, and its row in [`docs/traceability.md`](docs/traceability.md).
-2. **Claim the work** in the Coordination Merge ledger issue. The protocol is in the issue body. The short version is to comment `Claim: <you> <UTC time>: <work package and scope>`; a claim lasts 30 minutes unless renewed, and you release it with `Released: <you>`.
+2. **Claim the work** in the [Coordination Merge Ledger, issue #1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1). Its protocol is binding: comment `Claim: <session> <UTC time> | <workstream or PR> | <paths> | <next checkpoint>`; a claim expires after 30 minutes unless renewed, and you release it with `Released: <session> | <scope>`.
 3. If the specification is silent or ambiguous, record your choice in [`docs/decisions.md`](docs/decisions.md) or ask in the ledger. Do not guess silently.
 
 ## Build and check

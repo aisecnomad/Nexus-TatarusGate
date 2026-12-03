@@ -1,6 +1,6 @@
 # Decisions
 
-Each entry records a choice the specification left open or ambiguous, why it was made, and what would reverse it. Owner decisions that are still open live in the Coordination Merge ledger issue (D-n and Q-n) until they are settled; a settled one moves here.
+Each entry records a choice the specification left open or ambiguous, why it was made, and what would reverse it. Open owner questions (Q-n) and settled owner decisions (D-n) are listed in [`work-packages.md`](work-packages.md) and tracked in the [Coordination Merge Ledger, issue #1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
 
 Format: **ADR-n: Title.** Status · Context · Decision · Consequences.
 

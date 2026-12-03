@@ -1,6 +1,6 @@
 # Specification traceability
 
-This maps each section of [`spec/Architecture.md`](spec/Architecture.md) to the code and tests that implement it, and says plainly what does not exist yet. Section names follow the specification's headings. "WP" names a work package in the Coordination Merge ledger issue.
+This maps each section of [`spec/Architecture.md`](spec/Architecture.md) to the code and tests that implement it, and says plainly what does not exist yet. Section names follow the specification's headings. "WP" names a work package defined in [`work-packages.md`](work-packages.md); ownership is in the [Coordination Merge Ledger, issue #1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
 
 Status values:
 
@@ -72,7 +72,7 @@ Last reviewed against the code: 2026-12-03.
 
 ## Not started at all
 
-Each has a work package in the ledger:
+Each belongs to a phase lane in issue #1:
 - model routing and budgets;
 - A2A mediation;
 - persistent memory guard;
@@ -96,4 +96,4 @@ Each has a work package in the ledger:
 - The **Fork decision record** tab.
 - The **Open questions** section.
 
-Code that depends on them states the assumption it made, and the ledger lists them as owner questions.
+Code that depends on them states the assumption it made, and [`work-packages.md`](work-packages.md) lists them as owner questions.

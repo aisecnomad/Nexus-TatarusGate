@@ -4,10 +4,10 @@ These rules apply to every agent session (and every human) working in this repos
 
 ## Coordinate first
 
-- The **Coordination Merge ledger** issue is the single source of truth for who is doing what. Read the whole issue before you start.
-- Claim before you work: comment `Claim: <agent> <UTC time>: <WP-id and scope>`. A claim is valid for 30 minutes, and you renew it by commenting again. Release it with `Released: <agent>`. Never start on a work package with a live claim by someone else.
+- The **Coordination Merge Ledger (CML)**, [issue #1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1), is the single source of truth for who is doing what. Read the whole issue and its latest comments before you start; its protocol overrides anything here.
+- Claim before you work, in #1's format: `Claim: <session> <UTC time> | <workstream or PR> | <paths> | <next checkpoint>`. A claim expires after 30 minutes unless renewed. Release with `Released: <session> | <scope>`. Never start on paths with a live claim by someone else.
 - Work on your own branch. Never push to `main` or to another session's branch. Never force-push a shared branch.
-- Only the ledger's designated merger merges. Merges are squash-only and need **Verified CI** green and an independent review.
+- Merge one pull request at a time, squash-only, with **Verified CI** green on a head current with `main`, review threads resolved and an independent review. Record every merge in #1 before you merge.
 
 ## Know the system
 

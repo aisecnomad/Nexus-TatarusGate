@@ -2,7 +2,7 @@
 
 ## Roles
 
-- **Owner.** Sets direction, settles owner decisions (D-n in the Coordination Merge ledger), and holds the repository's administrative rights. Currently the repository owner.
+- **Owner.** Sets direction, settles owner decisions (recorded in the Coordination Merge Ledger, issue #1, and summarised in `docs/work-packages.md`), and holds the repository's administrative rights. Currently the repository owner.
 - **Maintainers.** Review and merge. They are listed in `.github/CODEOWNERS`.
 - **Contributors.** Anyone, human or agent, working through the ledger.
 

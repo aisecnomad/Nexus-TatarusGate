@@ -67,7 +67,7 @@ Severity is the impact in a deployment that uses this core, with the ease of the
 
 ## Findings in this code
 
-These are open, and each has a work package in the ledger.
+These are open; each names its work package in [`work-packages.md`](work-packages.md).
 
 **[Medium | High] The Engine fixes the agent's autonomy at L3.**
 - Where: `crates/tatarus-engine/src/engine.rs`, `authorize` (`autonomy: Autonomy::L3`).
@@ -103,7 +103,7 @@ These are open, and each has a work package in the ledger.
 
 ## Open questions that would change this model
 
-See the ledger:
+See [`work-packages.md`](work-packages.md):
 - Q-3: approver for taint holds.
 - Q-4: JSON-RPC code for outages.
 - Q-5: whether gate 8 withholding should be 403 or 502.

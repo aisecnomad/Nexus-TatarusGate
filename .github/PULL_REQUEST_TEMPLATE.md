@@ -4,7 +4,7 @@
 
 ## Ledger and specification
 
-<!-- Work package from the Coordination Merge ledger (WP-…), the spec section it implements, and any
+<!-- Work package (WP-…, defined in docs/work-packages.md) and your live claim in the Coordination Merge Ledger, issue #1, the spec section it implements, and any
 decision in docs/decisions.md it relies on or changes. Confirm your claim is live and that no open
 pull request covers the same work package. Write "None" for a fix outside the ledger. -->
 
