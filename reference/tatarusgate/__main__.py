@@ -1,0 +1,77 @@
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+
+from . import evidence, lab
+from .backend import CatalogServer
+from .gateway import Server
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Nexus TatarusGate read-only reference node")
+    parser.add_argument("--state", type=Path, default=Path(".state"))
+    cmd = parser.add_subparsers(dest="command", required=True)
+    cmd.add_parser("init")
+    cmd.add_parser("backend").add_argument("--port", type=int, default=9444)
+    serve = cmd.add_parser("serve")
+    serve.add_argument("--backend-port", type=int, default=9444)
+    serve.add_argument("--port", type=int, default=9443)
+    call = cmd.add_parser("call")
+    call.add_argument("--port", type=int, default=9443)
+    call.add_argument("--txn", default="demo")
+    call.add_argument("--protocol", choices=["MCP", "A2A"], default="MCP")
+    call.add_argument("--list", action="store_true")
+    cmd.add_parser("revoke").add_argument("txn")
+    cmd.add_parser("export")
+    verify = cmd.add_parser("verify")
+    verify.add_argument("--public-key", type=Path)
+    verify.add_argument("--head", help="require this independently retained terminal digest")
+    args = parser.parse_args()
+    root = args.state
+    node = root / "node"
+    os.umask(0o077)
+    if args.command == "init":
+        lab.init(root)
+    elif args.command in ("serve", "backend"):
+        service = (Server(node, args.port, args.backend_port) if args.command == "serve"
+                   else CatalogServer(root / "backend", args.port))
+        with service as server:
+            print(f"TatarusGate reference listening on 127.0.0.1:{server.server_port}", flush=True)
+            server.serve_forever()
+    elif args.command == "call":
+        client = root / "client"
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        if not args.list:
+            body.update(method="tools/call", params={"name": "catalog_lookup",
+                                                    "arguments": {"protocol": args.protocol}})
+        status, response, receipt = lab.post(client, args.port, lab.issue(client, args.txn),
+                                             json.dumps(body).encode())
+        print(json.dumps({"status": status, "response": response, "receipt": receipt}))
+        return int(status != 200)
+    elif args.command == "revoke":
+        if not re.fullmatch("[a-zA-Z0-9_-]{1,96}", args.txn):
+            parser.error("invalid transaction identifier")
+        key = serialization.load_pem_private_key((node / "audit.key").read_bytes(), None)
+        with evidence.transaction(node / "evidence.db", write=True) as conn:
+            conn.execute("INSERT OR IGNORE INTO revoked VALUES (?)", (args.txn,))
+            receipt = evidence.append(conn, key, {"reason": "local_revocation", "txn": args.txn})
+        print(receipt)
+    elif args.command == "export":
+        with evidence.transaction(node / "evidence.db") as conn:
+            for wire, in conn.execute("SELECT wire FROM receipt ORDER BY seq"):
+                sys.stdout.buffer.write(wire + b"\n")
+    elif args.command == "verify":
+        key = serialization.load_pem_public_key((args.public_key or root / "audit.pub").read_bytes())
+        count, head = evidence.verify(node / "evidence.db", key)
+        print(json.dumps({"count": count, "head": head}))
+        return int(args.head is not None and args.head != head)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

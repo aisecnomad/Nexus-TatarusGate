@@ -4,7 +4,9 @@
 
 If you discover a security vulnerability in TatarusGate, please report it responsibly. **Do not open a public issue.**
 
-**Email:** [security@tatarusgate.dev](mailto:security@tatarusgate.dev)
+**Report privately through GitHub:** open this repository's **Security** tab and choose **Report a vulnerability** ([direct link](https://github.com/aisecnomad/Nexus-TatarusGate/security/advisories/new)).
+
+The project does not publish a security e-mail address.
 
 Include:
 - A description of the vulnerability and its impact

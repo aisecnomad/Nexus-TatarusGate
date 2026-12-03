@@ -1,5 +1,7 @@
 # Nexus TatarusGate
 
+> **Status: design stage.** This repository currently describes the specified target architecture. Nothing has been released: there is no container image, Helm chart, package or `tatarusctl` binary yet, and no control described here counts as implemented until its acceptance evidence is linked. Work in progress is coordinated in the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
+
 **A security gateway for AI agents.** TatarusGate sits between your agents and everything they reach — models, tools, other agents, memory, and the outside world — and enforces deterministic security controls that no prompt can override.
 
 Agents get hijacked. Models get talked into things. TatarusGate ensures that when they do, the blast radius is bounded: every tool call carries a scoped, short-lived token; every high-impact action waits for a human signature; every decision leaves a signed, chained receipt. The controls that matter live outside the model, where an injection cannot reach them.
@@ -103,8 +105,8 @@ Zone 3 content is spotlighted with per-tree markers, scanned, and tracked throug
 
 ## Editions
 
-| Feature | Core (Apache-2.0) | Enterprise |
-|---------|-------------------|------------|
+| Feature | Core (MIT) | Enterprise |
+|---------|------------|------------|
 | Engine, Cedar policy, eight-gate lifecycle | Yes | Yes |
 | Signed receipts, receipt chain, reconciliation | Yes | Yes |
 | Kill switch (single cluster) | Yes | Yes |
@@ -161,4 +163,4 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md). Do not open a public 
 
 ## License
 
-TatarusGate's own code is [Apache-2.0](LICENSE). Dependencies are constrained to a permissive allowlist enforced in CI — nothing under AGPL, SSPL, RSAL, or BUSL ships. See [Editions](#editions) for the Core/Enterprise split.
+TatarusGate's own code is released under the [MIT License](LICENSE). Dependencies are constrained to a permissive allowlist enforced in CI — nothing under AGPL, SSPL, RSAL, or BUSL ships. See [Editions](#editions) for the Core/Enterprise split.

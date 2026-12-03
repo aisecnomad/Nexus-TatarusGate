@@ -22,8 +22,9 @@ For evaluation only, a software key store can replace the HSM. It is labelled no
 Install the enforcement point and Engine. The Helm chart deploys both in a single release.
 
 ```bash
-# Add the TatarusGate Helm repository
-helm repo add tatarusgate https://charts.tatarusgate.dev
+# No Helm chart has been published yet. When one is, its repository URL will be
+# announced in this repository's releases. Do not add a chart repository from any other source.
+helm repo add tatarusgate <chart-repository-url>
 helm repo update
 
 # Install with a minimal values file
