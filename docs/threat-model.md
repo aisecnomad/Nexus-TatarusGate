@@ -89,6 +89,21 @@ These are open; each names its work package in [`work-packages.md`](work-package
 - Impact: a restart loses taint (it then fails safe to "tainted") and needs a durable WAL for high-impact calls.
 - Fix: WP-AU1 and WP-TS1.
 
+**[Low | High] A re-encoded host escapes the tenant Z3 list.**
+- Where: `crates/tatarus-dataflow/src/provenance.rs`, `normalize_url` and `is_host`.
+- Attack:
+  - A Z3 source writes a URL into a record, and the tenant Z3 list holds the URL's keyed hash.
+  - Later, a tree that has taken in no Z3 content reads that record. Its fallback zone is therefore Z2.
+  - Injected text in the record tells the model to send data to the same host, written another way: with a trailing dot, as a numeric IPv4 form (`0x7f000001`, `2130706433`, `127.1`), with percent-encoding, or as a non-ASCII host.
+  - The rewritten value matches nothing, so it gets the Z2 fallback.
+- Evidence: I verified this by reading the code, not with a test. `normalize_url` only lowercases, strips the default port and tidies the path. This is the cheap case of residual T1, where any transformation of a value defeats exact matching. A tree that has taken in Z3 content is unaffected, because an unmatched value then falls back to Z3 (`arg_zone`).
+- Fix now:
+  - Canonicalise the host before hashing: strip one trailing dot, decode percent-encoding, and parse every IPv4 literal form to dotted-quad, as WHATWG URL host parsing does.
+  - Refuse non-ASCII hosts.
+  - Add regression tests for each form.
+- Structural fix: an egress allowlist at the sink that compares the resolved address, not the string.
+- Owner: `tatarus-dataflow`, once the per-crate split (item B in #1) is agreed.
+
 **[Low | Medium] The CI interop job installs Symbiote's Python dependencies without hashes.**
 - Where: `.github/workflows/ci.yml`, job `interop`. The Symbiote commit is pinned; its dependencies resolve within version ranges.
 - Impact: the job has a read-only token and no secrets, so a compromised dependency could only fake a pass on that job.
