@@ -1,0 +1,125 @@
+"""Pinned transport and the independently authenticated catalog backend."""
+
+import http.client
+import secrets
+import ssl
+import time
+from http.server import BaseHTTPRequestHandler
+
+import jwt
+import rfc8785
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+
+from .identity import EGRESS, LEAF_AUDIENCE, LEAF_ISSUER, authenticate, thumbprint
+from .protocol import CATALOG, MAX_BODY, TOOL, VERSION, Refusal, descriptor_pin, parse, rpc
+from .transport import TLSServer
+
+
+class Egress:
+    def __init__(self, state, port):
+        self.port = port
+        self.tls = ssl.create_default_context(cafile=str(state / "ca.pem"))
+        self.tls.minimum_version = ssl.TLSVersion.TLSv1_3
+        self.tls.load_cert_chain(str(state / "egress.pem"), str(state / "egress.key"))
+        cert = x509.load_pem_x509_certificate((state / "egress.pem").read_bytes())
+        self.binding = thumbprint(cert.public_bytes(serialization.Encoding.DER))
+        self.expected = (state / "backend.thumbprint").read_text().strip()
+        self.signer = serialization.load_pem_private_key((state / "exchange.key").read_bytes(), None)
+
+    def exchange(self, parent):
+        now = int(time.time())
+        if parent["exp"] <= now:
+            raise Refusal(401, "expired")
+        if "catalog:read" not in parent["scope"].split():
+            raise Refusal(403, "insufficient_scope")
+        claims = {"iss": LEAF_ISSUER, "aud": LEAF_AUDIENCE, "sub": parent["sub"], "txn": parent["txn"],
+                  "scope": "catalog:read", "iat": now, "exp": min(now + 60, parent["exp"]),
+                  "jti": secrets.token_hex(16), "pod_uid": "reference-gateway-1", "client_id": "gateway",
+                  "hops_left": 0, "act": {"sub": EGRESS, "act": parent["act"]},
+                  "cnf": {"x5t#S256": self.binding}}
+        return jwt.encode(claims, self.signer, algorithm="ES256",
+                          headers={"typ": "at+jwt", "kid": "reference-exchange"})
+
+    def send(self, request, mint):
+        conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.tls, timeout=1)
+        try:
+            conn.connect()
+            if thumbprint(conn.sock.getpeercert(binary_form=True)) != self.expected:
+                raise Refusal(403, "backend_pin_mismatch")
+            headers = {"Content-Type": "application/json", "MCP-Protocol-Version": VERSION,
+                       "Mcp-Method": request["method"], "Authorization": "Bearer " + mint()}
+            if request["method"] == "tools/call":
+                headers["Mcp-Name"] = TOOL["name"]
+            conn.request("POST", "/mcp/catalog", body=rfc8785.dumps(request), headers=headers)
+            reply = conn.getresponse()
+            if reply.status != 200:
+                raise Refusal(503, "backend_unavailable")
+            raw = reply.read(MAX_BODY + 1)
+            try:
+                body = parse(raw)
+            except Refusal as err:
+                raise Refusal(503, "invalid_backend_response") from err
+            if (not isinstance(body, dict) or body.keys() != {"jsonrpc", "id", "result"}
+                    or body["jsonrpc"] != "2.0" or type(body["id"]) is not type(request["id"])
+                    or body["id"] != request["id"] or not isinstance(body["result"], dict)):
+                raise Refusal(503, "invalid_backend_response")
+            return body["result"]
+        except (OSError, http.client.HTTPException) as err:
+            raise Refusal(503, "backend_unavailable") from err
+        finally:
+            conn.close()
+
+    def forward(self, request, pin, mint):
+        listing = self.send({"jsonrpc": "2.0", "id": request["id"], "method": "tools/list"}, mint)
+        tools = listing.get("tools")
+        if not isinstance(tools, list) or len(tools) != 1 or descriptor_pin(tools[0]) != pin:
+            raise Refusal(403, "tool_pin_mismatch")
+        if request["method"] == "tools/list":
+            return {"tools": [TOOL]}
+        result = self.send(request, mint)
+        # This reference catalog has two public values. Validate the response
+        # against that closed vocabulary before releasing any backend bytes.
+        expected = {"content": [{"type": "text", "text": CATALOG[request["params"]["arguments"]["protocol"]]}]}
+        if result != expected:
+            raise Refusal(403, "output_refused")
+        return result
+
+
+class CatalogHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        try:
+            if self.path != "/mcp/catalog":
+                raise Refusal(404, "unknown_route")
+            claims = authenticate(self.headers.get("Authorization", ""),
+                                  self.connection.getpeercert(binary_form=True), self.server.issuer, leaf=True)
+            if claims["scope"] != "catalog:read":
+                raise Refusal(403, "insufficient_scope")
+            length = self.headers.get("Content-Length", "")
+            if (not length.isascii() or not length.isdecimal() or len(length) > 10
+                    or int(length) > MAX_BODY or "Transfer-Encoding" in self.headers):
+                raise Refusal(400, "invalid_length")
+            request = rpc(self.rfile.read(int(length)), self.headers)
+            if request["method"] == "tools/list":
+                result = {"tools": [TOOL]}
+            else:
+                text = CATALOG[request["params"]["arguments"]["protocol"]]
+                result = {"content": [{"type": "text", "text": text}]}
+            status, response = 200, {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        except Refusal as denied:
+            status, response = denied.status, {"error": denied.reason}
+        data = rfc8785.dumps(response)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class CatalogServer(TLSServer):
+    def __init__(self, state, port):
+        self.issuer = serialization.load_pem_public_key((state / "exchange.pub").read_bytes())
+        super().__init__(state, port, CatalogHandler)

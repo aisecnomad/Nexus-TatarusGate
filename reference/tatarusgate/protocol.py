@@ -1,0 +1,108 @@
+"""Canonical MCP inputs and the built-in reference tool registry."""
+
+import hashlib
+import json
+import re
+
+import rfc8785
+from jsonschema import Draft202012Validator
+
+MAX_BODY = 1024 * 1024
+MAX_DEPTH = 32
+VERSION = "2025-11-25"
+TOOL = {
+    "name": "catalog_lookup",
+    "description": "Look up a public protocol in the local reference catalog.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"protocol": {"enum": ["MCP", "A2A"]}},
+        "required": ["protocol"],
+        "additionalProperties": False,
+    },
+    "annotations": {"readOnlyHint": True},
+}
+CATALOG = {"MCP": "Model Context Protocol", "A2A": "Agent2Agent Protocol"}
+VALIDATOR = Draft202012Validator(TOOL["inputSchema"])
+
+
+class Refusal(Exception):
+    def __init__(self, status, reason):
+        self.status = status
+        self.reason = reason
+        super().__init__(reason)
+
+
+def unique(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+
+
+def parse(data):
+    if len(data) > MAX_BODY:
+        raise Refusal(413, "size_limit")
+    depth = 0
+    # Match an entire quoted string before examining structural bytes.
+    for token in re.finditer(rb'"(?:[^"\\]++|\\.)*+"|[{}\[\]]', data):
+        char = token[0]
+        if char in (b"{", b"["):
+            depth += 1
+            if depth > MAX_DEPTH:
+                raise Refusal(413, "depth_limit")
+        elif char in (b"}", b"]"):
+            depth -= 1
+    try:
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        # Also rejects non-finite values, invalid scalars and non-I-JSON integers.
+        rfc8785.dumps(obj)
+        return obj
+    except (ValueError, RecursionError) as err:
+        raise Refusal(400, "invalid_json") from err
+
+
+def digest(value):
+    return hashlib.sha256(rfc8785.dumps(value)).hexdigest()
+
+
+def descriptor_pin(descriptor):
+    allowed = {"name", "description", "inputSchema", "annotations", "outputSchema", "title", "_meta"}
+    if not isinstance(descriptor, dict) or descriptor.keys() - allowed:
+        raise Refusal(403, "invalid_descriptor")
+    if not isinstance(descriptor.get("name"), str) or not descriptor["name"]:
+        raise Refusal(403, "invalid_descriptor")
+    field_types = {"description": str, "title": str, "annotations": dict, "inputSchema": dict,
+                   "outputSchema": dict, "_meta": dict}
+    for field, kind in field_types.items():
+        if descriptor.get(field) is not None and not isinstance(descriptor[field], kind):
+            raise Refusal(403, "invalid_descriptor")
+    normalized = {field: value for field, value in descriptor.items() if value is not None}
+    normalized["description"] = descriptor.get("description", "")
+    normalized["annotations"] = descriptor.get("annotations") or {}
+    return "sha256:" + digest(normalized)
+
+
+def rpc(data, headers):
+    body = parse(data)
+    if not isinstance(body, dict) or body.keys() - {"jsonrpc", "id", "method", "params"}:
+        raise Refusal(400, "invalid_rpc")
+    if body.get("jsonrpc") != "2.0" or type(body.get("id")) not in (str, int):
+        raise Refusal(400, "invalid_rpc")
+    method = body.get("method")
+    params = body.get("params", {})
+    if not isinstance(params, dict) or method not in ("tools/list", "tools/call"):
+        raise Refusal(400, "unsupported_method")
+    name = params.get("name")
+    if headers.get("Mcp-Method", method) != method or headers.get("Mcp-Name", name) != name:
+        raise Refusal(400, "method_mismatch")
+    if method == "tools/list":
+        if params:
+            raise Refusal(400, "invalid_params")
+    else:
+        if name != TOOL["name"]:
+            raise Refusal(403, "unregistered_tool")
+        if params.keys() != {"name", "arguments"} or not VALIDATOR.is_valid(params["arguments"]):
+            raise Refusal(400, "invalid_arguments")
+    return body
