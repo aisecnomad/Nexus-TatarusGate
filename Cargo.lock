@@ -1904,6 +1904,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-registry"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-schema"
 version = "0.1.0"
 dependencies = [

@@ -29,6 +29,7 @@ tatarus-trust = { path = "crates/tatarus-trust", version = "0.1.0" }
 tatarus-net = { path = "crates/tatarus-net", version = "0.1.0" }
 tatarus-devpki = { path = "crates/tatarus-devpki", version = "0.1.0" }
 tatarus-policy = { path = "crates/tatarus-policy", version = "0.1.0" }
+tatarus-registry = { path = "crates/tatarus-registry", version = "0.1.0" }
 tatarus-wal = { path = "crates/tatarus-wal", version = "0.1.0" }
 tatarus-mcp = { path = "crates/tatarus-mcp", version = "0.1.0" }
 tatarus-schema = { path = "crates/tatarus-schema", version = "0.1.0" }
