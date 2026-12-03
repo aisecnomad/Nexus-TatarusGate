@@ -1,0 +1,74 @@
+# Status of the Rust kernel workspace
+
+This page says what exists on this branch, what was verified and how to
+check it yourself. Numbers come from runs in one container (4 CPUs, Rust
+1.97.0); nothing here was measured for speed, and no run used a hardware
+key store. If this page and the code disagree, the code is right: fix the
+page.
+
+**Verified on commit 515e953:** `cargo fmt --all --check`,
+`cargo clippy --workspace --all-targets --locked -- -D warnings` and
+`cargo test --workspace --locked` pass, with 1,641 tests and no failures.
+`python3 tools/traceability/validate.py` accepts the requirements register
+(3,889 requirements in 23 files).
+
+## Reproduce
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+python3 tools/traceability/validate.py
+```
+
+Run the workspace form, not one crate at a time. Building the whole workspace
+turns on features that a single crate does not (Cedar enables serde_json's
+`preserve_order`), and one test passed per crate and failed in the workspace
+before it was fixed.
+
+## What is built
+
+Each crate was written against a contract, then attacked by a separate
+reviewer who fixed the defects they could demonstrate with a test. What a
+reviewer found and nobody fixed is in [known limits](known-limits.md).
+
+| Crate | Purpose | Tests | Source lines |
+| --- | --- | ---: | ---: |
+| `tatarus-core` | Shared vocabulary: identifiers, outcomes, reasons, limits, the clock | 44 | 3,629 |
+| `tatarus-canon` | Strict JSON parser and RFC 8785 canonical form | 142 | 4,448 |
+| `tatarus-crypto` | Signing, verification, hashing and key custody classes over aws-lc-rs | 196 | 6,944 |
+| `tatarus-trust` | Signed statements (DSSE), pinned roots, thresholds of distinct people, rollback protection | 109 | 5,230 |
+| `tatarus-net` | Mutual TLS 1.3 with SPIFFE identities, bounded HTTP server and client, Unix sockets | 190 | 6,896 |
+| `tatarus-devpki` | Development-only certificate authority for tests | 12 | 903 |
+| `tatarus-policy` | Cedar evaluation; a verified permit is a type only an evaluation can build | 208 | 7,799 |
+| `tatarus-schema` | Fail-closed JSON Schema subset and the typed projection policy reads | 147 | 3,425 |
+| `tatarus-mcp` | Strict MCP mediation for the 2025 and 2026 protocol eras | 179 | 7,580 |
+| `tatarus-wal` | Framed log, signed statements, replica server, quorum client, reconciliation | 211 | 5,311 |
+| `tatarus-registry` | The signed Registry: entries, two-reviewer load, drift verdicts | 203 | 3,335 |
+
+## What is not on this branch
+
+These belong to other sessions or are held for a ruling on the
+[ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
+
+- **Owned by other sessions:** delegation tokens, approvals, revocation,
+  receipts, the Engine, dataflow and pinning (the `zealous-bardeen` branch),
+  the Python reference gateway (PR 2), a Go implementation (PR 3).
+- **Held until the trust-service language is ruled:** the Token Service,
+  Revocation service, Approval Verifier, gateway and `tatarusctl`.
+- **Not built by anyone yet:** see [deviations](deviations.md), "What the
+  specification asks for that is not built".
+- **Foundation overlap:** the other Rust workspace has its own `canon`,
+  `crypto` and `policy` crates under the same names. Which pair lands is a
+  ledger decision.
+
+## What is not verified
+
+- No performance number. The specification's targets (for example 15 ms for
+  a write-ahead-log write, one second for a kill) are not measured.
+- No hardware key store or KMS. The software key store always reports
+  evaluation custody, so every high-impact call is refused by design.
+- Real-disk durability: fsync ordering is tested by fault injection, not by
+  a power cut.
+- No fuzzing run beyond the property tests in the crates.
+- CI has never run this branch; it has no pull request.
