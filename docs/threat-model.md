@@ -53,7 +53,7 @@ Severity is the impact in a deployment that uses this core, with the ease of the
 |---|---|---|---|---|---|
 | T1 | Hijacked agent steered to move money or data (injection via Z3 content) | Critical | Taint rules: exfiltration (Z3 intake + sensitive data → external sink) and mutation (Z3 intake → any state change) hold the call for a person. `tatarus-dataflow/src/taint.rs`, applied in `engine.rs` `authorize`. | `engine.rs::exfiltration_rule_after_reading_untrusted_mail` | Launder the value through a Z2 channel. Argument provenance keeps the most trusted zone a value was seen in, so a Z3 value that the user retypes gains Z2. **Residual**, accepted by the spec; the tenant Z3 list covers values written to records. |
 | T2 | Policy fails open on an evaluation error | Critical | Cedar silently skips an erroring policy (a `forbid` fails open). `compose.rs` checks the diagnostics before reading any decision and denies with `policy_error`. | `engine.rs::policy_errors_deny_and_advisor_outages_are_503_not_deny` | A type confusion in context. Covered by the same check. |
-| T3 | Approval substitution: approve request A, send request B | Critical | `H` is recomputed over the request about to be sent, with the ticket's nonce and expiry, and compared in constant time. It covers arguments, target, tool pin, holding rules and bundle version. | `engine.rs::approval_covers_exactly_the_request_that_is_sent` | Change the request after gate 7. The Engine forwards only the canonical bytes it authorized. |
+| T3 | Approval substitution: approve request A, send request B | Critical | `H` is recomputed over the request about to be sent, with the ticket's nonce and expiry, and compared in constant time. It covers arguments, target, tool pin, holding rules and bundle version. | `engine.rs::approval_covers_exactly_the_request_that_is_sent` | Change the request after gate 7. The Engine forwards only the canonical bytes it authorized. Present the same approval again: **open, High** (see below). |
 | T4 | Tool rug pull or poisoned description | High | Pins (`rfc8785-jcs-v2`). A drifted item is hidden and uncallable. The model sees the approved descriptor, never the live text. A listing older than `pinMaxAge` stops calls. | `pinning.rs`, `engine.rs::drifted_tool…` | A server that serves different listings to the gateway and to other clients. Out of scope: the gateway is the only path. |
 | T5 | Parser differential: the gateway authorizes one meaning and the backend reads another | High | Strict parser: duplicate keys, lone surrogates, unsafe integers and trailing bytes are refused. The canonical bytes are what get forwarded. | `canon.rs`, `engine.rs::allowed_call_forwards_canonical_bytes…`, differential CI job | A backend that re-parses with different number semantics. Mitigated because integers beyond 2^53 are refused. |
 | T6 | Duplicate execution of a high-impact call after a timeout | High | `outcome_unknown` (504) with the op id; never retried. The Token Service holds re-mints toward that target. | `engine.rs::no_answer_is_outcome_unknown…`, `held_mint…` | A client that retries with a new idempotency key. Caught as `PossibleDuplicate` by shape digest. |
@@ -68,6 +68,44 @@ Severity is the impact in a deployment that uses this core, with the ease of the
 ## Findings in this code
 
 These are open; each names its work package in [`work-packages.md`](work-packages.md).
+
+**[High | High] One approval can be redeemed any number of times on the Engine path.**
+- Where: `crates/tatarus-engine/src/engine.rs`, `check_approval` and `dispatch`; the `TokenService::mint` port in `crates/tatarus-engine/src/ports.rs`.
+- Attack: the agent, or anything that can resend its call, presents the same `ApprovalEvidence` again before the ticket expires (15 minutes in the tests). `H` still matches, so each retry is minted and sent. One approved 250.00 transfer becomes three.
+- Root cause:
+  - `check_approval` recomputes `H` and compares it, but nothing records that the ticket was used.
+  - The mint port carries only the approved rule ids. It cannot carry `H`, the nonce or the assertions, so the Token Service cannot apply exchange rule 11 ("verifies each assertion itself, marks it used and writes H into the token").
+  - `ApprovalEvidence` is plain data with public fields. Its doc comment says to build it only from a redeemed ticket, but no type enforces that.
+  - The Token Service's duplicate hold (`DispatchLog::check_mint`) looks only at operations that are still open, so it does not catch a replay after the first call has closed.
+- Evidence: reported by 01JYWyP1 in [#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7395985809). I reproduced it at `7789bd5` (the `crates/**` tree is unchanged since then) with a scratch test that I then deleted. The same evidence was presented three times, and the result was 3 sends and 3 mints.
+- Fix now (Engine, one node):
+  - After the re-run of policy allows the call, check the ticket nonce against a set of redeemed nonces. Each entry is kept until the ticket expires.
+  - Insert the nonce only when the mint succeeds. A Token Service outage before the mint then does not burn the approval.
+  - A second presentation is refused as `approval_void`, so the caller sees no new reason.
+- Structural fix (exchange rule 11):
+  - The mint port carries `H`, the ticket nonce and the signed assertions.
+  - The Token Service verifies the assertions, marks the ticket used and writes `H` into the token, all in the mint transaction (WP-TS1, WP-AP1).
+  - The Engine set is defence in depth for one node. The cheapest bypass of the fix-now change is a second node that does not share the set. Only Token Service redemption closes that.
+- Verify: a regression test presents one approval twice and expects one send, one mint and `approval_void` on the second. It fails today and must pass after the fix.
+- Maps to: CWE-294 (authentication bypass by capture-replay); OWASP Agentic: identity and privilege abuse.
+
+**[High | High] "No record, no action" covers only Registry high-impact tools, not every approved action or mint.**
+- Where: `engine.rs`, `dispatch`. The intent is written only `if high_impact`, and `high_impact()` in `registry.rs` means a declared action class or a destructive effect.
+- Attack: policy holds a call on a tool with no action class and no destructive effect, and a person approves it. If the WAL is down, or is made unavailable, the approved action is minted and sent and leaves no record. The specification requires a durable record before the action "for a high-impact call, an approved action and a token mint", with 503 if the write fails ("Nothing runs unrecorded", section *No record, no action*).
+- Evidence: reported by 01JYWyP1 (same comment). I reproduced it at `7789bd5` with a scratch test that I then deleted. I added a temporary team rule that holds `balance` (read-only, no class) for approval, approved the call, then turned the WAL off and presented the approval. The call was forwarded with 1 send and 1 mint, and the WAL had no new line.
+- Fix now: in `dispatch`, write the intent when `high_impact || !approved_rules.is_empty()`. Answer `audit_unavailable` (503) if that write fails, as for high-impact calls. Write the outcome under the same condition.
+- Structural fix: make the WAL write a precondition of every mint, enforced where the mint happens. The Token Service refuses a mint whose `op_id` has no durable intent (WP-TS1, WP-AU1). Reconciliation against the mint log (WP-AU2) then catches any path that skips it.
+- Verify:
+  - With the WAL down, an approved call to a tool that is not high-impact gets 503, with nothing minted or sent.
+  - With the WAL up, it writes the intent and the outcome.
+- Maps to: CWE-778 (insufficient logging); OWASP Agentic: repudiation and untraceability.
+
+**[Medium | Medium] Token exchange checks child scope against the parent's only when the audience is the same.**
+- Where: `crates/tatarus-token/src/exchange.rs`, rules 4 and 12 (about line 226).
+- What it does: a child scope is checked against the tree's ceiling for the target, set at the root and only shrinking, and against the policy maximum for (actor, target). It is compared with the parent token's scope only when both tokens have the same audience. This was deliberate, and the module comment explains why. Rule 12 forbids comparing scope strings across audiences, and in a delegation the parent and child audiences always differ.
+- Gap (01JYWyP1, same comment): narrowing is tracked per tree, not per delegation path. A delegate two hops down can request the full root ceiling for a target, even when the hop above it was given less authority at that target.
+- Fix: rule 12's own answer, narrowing on typed grants (tool, resource, action, constraints) carried along the path. This needs the claim set from the missing Configuration tab (Q-2), so it goes to the maintainer as a specification question before WP-TS1 builds on it.
+- Maps to: CWE-269 (improper privilege management).
 
 **[Medium | High] The Engine fixes the agent's autonomy at L3.**
 - Where: `crates/tatarus-engine/src/engine.rs`, `authorize` (`autonomy: Autonomy::L3`).
@@ -91,10 +129,18 @@ These are open; each names its work package in [`work-packages.md`](work-package
 - Owner: lands when the decision crates move onto the shared foundation (item B in #1), which already refuses these keys. If B is not settled before enrolment work starts, apply the fix-now change here first.
 - Maps to: CWE-347.
 
-**[Low | High] The dispatch intent records `revocation_list_seq: 0`.**
-- Where: `engine.rs`, `dispatch`.
-- Impact: reconciliation cannot prove which revocation list was in force at dispatch.
-- Fix: pass the enforcement point's held list sequence in `ToolCall` (WP-EN1).
+**[Medium | High] The Engine neither checks revocation nor reads freshness, and the dispatch intent records `revocation_list_seq: 0`.**
+- Where: `engine.rs`, `handle_tool_call` and `dispatch`.
+- Impact:
+  - The specification has gate 7 check revocation again on an approval retry. Nothing on the Engine path does that today, so it depends entirely on an enforcement point that does not exist yet.
+  - Reconciliation cannot prove which revocation list was in force at dispatch.
+  - 01JYWyP1 rated this Medium in [#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7395985809). I agree, and have raised it from Low.
+- Fix: pass the enforcement point's held list sequence and freshness state in `ToolCall`. Deny when the list is stale past the ladder, and record the sequence in the intent (WP-EN1).
+
+**[Low | High] Engine receipts are the native chain, not `runtime-receipt/v1`.**
+- Where: `engine.rs` writes the native receipt chain. `crates/tatarus-receipt/src/v1.rs` maps to `runtime-receipt/v1`, but the Engine does not emit it.
+- Impact: Symbiote tooling cannot read Engine receipts directly. ADR-M001 leaves the detail binding open.
+- Fix: decide the binding (#1), then have the Engine emit both or derive one from the other with a test.
 
 **[Medium | Medium] Taint holds name the subject (the user) as approver.**
 - Where: `engine.rs` (`RULE_TAINT_EXFILTRATION`, `RULE_TAINT_MUTATION`).
@@ -140,11 +186,12 @@ These are open; each names its work package in [`work-packages.md`](work-package
   - `[1e+21]` → `[1e+21]`, a fixed point. The pinned Symbiote vector needs this case.
   - PR #3's Go `jcs` at `c394002` has a different hole: `[1152921504606846976]` (2^60) is accepted, written as `[1152921504606847000]`, and refused on re-parse.
   - Not verified: 015EESHw's crate agreed with this one on all 303,575 inputs it compared, so it probably shares these behaviours.
-- Fix, as one rule for every implementation:
-  - Above 2^53 − 1 in magnitude, accept a number only if both the exact value of the input and the exact value of its canonical (ECMAScript) output equal the double.
-  - This keeps `1e+21`, `1e17` and `9007199254740994`. It refuses `9007199254740993`, `9007199254740993.0`, `1e23` and 2^60 in either spelling.
-  - Every accepted value is then a fixed point, and no consumer, whether it reads doubles or exact decimals, sees a different value.
-  - No new dependency is needed: every double at or above 2^53 is an integer, so the comparison works on digit strings.
+- Fix, as one rule for every implementation (rule R, proposed by 015EESHw in [#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7396022291)):
+  - At or above 2^53 in magnitude, accept a number only if the exact value of its canonical (ECMAScript) spelling equals the exact value that was written. A number written as plain digits must also be spelled exactly as its canonical form. Below 2^53 nothing changes.
+  - It keeps `1e+21`, `1e17`, `100000000000000000`, `1e23`, `1E30` and `1e300`. It refuses `9007199254740993`, `9007199254740993.0`, 2^60 written as plain digits, and `1000000000000000000000` (whose canonical form is `1e+21`).
+  - I withdraw the rule I proposed here earlier, which required the double itself to equal both values. That rule refuses `1e23` and `1E30`, so it fails the RFC 8785 test input.
+  - I checked rule R with a scratch script, which I then deleted. On 16 inputs (the large-number rows of 015EESHw's table, plus `1E30`, `1000000000000000000000`, `12345678901234567890` and `1.23456789012345678e30`), it gives the result they state, and every accepted input is a fixed point. That is a check on a table, not a proof. The shared vectors are the proof.
+  - No new dependency is needed. Every double at or above 2^53 is an integer, so the comparison works on digit strings.
 - Verify: a shared vector table with these cases, plus a property test that `canonicalize(canonicalize(x)) == canonicalize(x)` for every accepted input.
 - Owner: `tatarus-canon` under item B (015EESHw). It lands with the move.
 

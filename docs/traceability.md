@@ -25,8 +25,8 @@ Last reviewed against the code: 2026-12-03.
 | Gate 5 argument zones and taint rules | Done (library) | `tatarus-dataflow`, `engine.rs` (`authorize`) | `dataflow.rs`, `engine.rs::exfiltration_rule…` | Relationship / task-scope check (WP-PO4) |
 | Gate 6 fast path: block, unsure, redact, absent | Done (library), behind the `FastPath` trait | `engine.rs` | `engine.rs::inspection_block_unsure…` | The classifiers themselves (WP-IN1); deep path (WP-IN2) |
 | Gate 6 spotlighting | Done (library) | `tatarus-dataflow/src/spotlight.rs` | `dataflow.rs` | Applied to model requests on `/v1` (WP-LLM1) |
-| Gate 7 approval check over `H` | Done (library) | `engine.rs` (`check_approval`), `tatarus-approval` | `engine.rs::approval_covers_exactly…`, `approval.rs` | Approval Verifier page and WebAuthn (WP-AP1) |
-| Gate 7 dispatch order (intent → mint → forward canonical bytes) | Done (library) | `engine.rs` (`dispatch`), `tatarus-receipt/src/dispatch.rs` | `engine.rs::high_impact_*`, `no_answer…`, `held_mint…` | Vault credential release (WP-VA1); durable WAL (WP-AU1) |
+| Gate 7 approval check over `H` | Partial: `H` is checked, but the same approval can be presented again (open High finding in `threat-model.md`) | `engine.rs` (`check_approval`), `tatarus-approval` | `engine.rs::approval_covers_exactly…`, `approval.rs` | Single use on the Engine path; `H` and assertions on the mint port (rule 11, WP-TS1); Approval Verifier page and WebAuthn (WP-AP1) |
+| Gate 7 dispatch order (intent → mint → forward canonical bytes) | Partial: the intent is written only for Registry high-impact tools, not for every approved action or mint (open High finding in `threat-model.md`) | `engine.rs` (`dispatch`), `tatarus-receipt/src/dispatch.rs` | `engine.rs::high_impact_*`, `no_answer…`, `held_mint…` | Vault credential release (WP-VA1); durable WAL (WP-AU1) |
 | Gate 8 response inspection, taint raise, receipt | Done (library) | `engine.rs` (`inspect_response`) | `engine.rs::withheld_response…`, `engine.rs::exfiltration_rule…` | Streaming hold-back; link / image stripping (WP-LLM1) |
 | Status codes and JSON-RPC codes | Done (library) | `tatarus-engine/src/error.rs` | `engine.rs` | JSON-RPC code for outages not fixed by the spec (ledger Q-4) |
 | Long-lived streams re-authorized every 60 s | Not started | — | — | WP-EP1 |
@@ -37,7 +37,7 @@ Last reviewed against the code: 2026-12-03.
 |---|---|---|---|---|
 | Token profile (claims, ES256, lifetime ≤ 60 s, 8 KiB cap) | Done (library) | `tatarus-token/src/claims.rs`, `jws.rs` | `profile.rs` | RS256 deliberately not implemented |
 | Key binding (`cnf`: `jkt`, `x5t#S256`) | Done (library) | `tatarus-token/src/binding.rs` | `profile.rs` | — |
-| RFC 8693 exchange rules, hops (default 2, ceiling 3), `callsPerTxn` | Done (library) | `tatarus-token/src/exchange.rs`, `txn.rs` | `profile.rs` | Token Service process, HA and storage (WP-TS1) |
+| RFC 8693 exchange rules, hops (default 2, ceiling 3), `callsPerTxn` | Done (library); per-path narrowing across audiences is open (Medium finding in `threat-model.md`) | `tatarus-token/src/exchange.rs`, `txn.rs` | `profile.rs` | Token Service process, HA and storage (WP-TS1) |
 | SPIFFE / SPIRE workload identity | Not started | — | — | WP-ID1 |
 | IdP adapters (Keycloak, Entra, Okta, cloud STS) | Not started | — | — | WP-ID2 |
 
