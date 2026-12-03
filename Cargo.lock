@@ -1469,6 +1469,7 @@ name = "tatarus-policy"
 version = "0.1.0"
 dependencies = [
  "cedar-policy",
+ "serde_json",
  "tatarus-canon",
  "thiserror",
 ]
