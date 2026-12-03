@@ -13,3 +13,4 @@
 
 # Local agent worktrees and session state
 /.claude/worktrees/
+/demo-out/

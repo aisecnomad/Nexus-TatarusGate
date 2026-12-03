@@ -5,7 +5,7 @@
 //! valid for at most 60 seconds, for exactly one audience, bound to the
 //! presenter's key (`cnf`), carrying the delegation tree id (`txn`), the hop
 //! budget (`hops_left`), the pod instance (`pod_uid`) and the nested actor
-//! chain (`act`). Authority only narrows: [`exchange`] implements the twelve
+//! chain (`act`). Authority only narrows: [`exchange()`] implements the twelve
 //! RFC 8693 exchange rules as a pure function the Token Service calls inside
 //! its mint transaction.
 //!

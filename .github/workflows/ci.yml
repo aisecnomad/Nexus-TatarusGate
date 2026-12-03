@@ -1,0 +1,113 @@
+# Required checks. "Verified CI" is the single status branch protection and
+# the Coordination ledger's merge rule wait on; it passes only when every job
+# below passed.
+#
+# Supply chain: every action is pinned to a full commit SHA (tag in the
+# comment), the token is read-only, and checkout does not persist credentials.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  rust:
+    name: fmt, clippy, test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rustup reads rust-toolchain.toml and installs the pinned toolchain.
+      - run: rustup show active-toolchain
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Docs build without warnings
+        run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  supply-chain:
+    name: cargo-deny (licences, advisories, sources)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories licenses bans sources
+
+  differential:
+    name: RFC 8785 numbers vs ECMAScript
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - run: cargo build --release --locked -p tatarus-canon --example es_number_oracle
+      - run: node tools/differential/es-numbers.mjs target/release/examples/es_number_oracle 500000
+
+  interop:
+    name: Receipts verify with Nexus-Symbiote
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # The verifier commit our v1 projection is tested against. Bump
+      # deliberately, together with testdata/vectors/nexus-symbiote.
+      SYMBIOTE_COMMIT: 76c28bebd417f8ea55000740bf7dd1e762b40a1a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the reference verifier at a pinned commit
+        run: |
+          python -m venv "$RUNNER_TEMP/symbiote"
+          "$RUNNER_TEMP/symbiote/bin/pip" install --disable-pip-version-check \
+            "nexus-symbiote @ git+https://github.com/aisecnomad/Nexus-Symbiote@${SYMBIOTE_COMMIT}"
+      - name: Interop test (fails if the verifier is missing)
+        run: cargo test --locked -p tatarus-receipt --test symbiote_interop -- --nocapture
+        env:
+          SYMBIOTE_PYTHON: ${{ runner.temp }}/symbiote/bin/python
+      - name: End-to-end demo evidence verifies
+        run: |
+          cargo run --locked -q -p tatarusctl -- demo --out "$RUNNER_TEMP/demo"
+          cargo run --locked -q -p tatarusctl -- receipts verify "$RUNNER_TEMP/demo/receipts.jsonl" \
+            --key "$RUNNER_TEMP/demo/node.pub.pem" --checkpoint "$RUNNER_TEMP/demo/checkpoint.json"
+
+  verified-ci:
+    name: Verified CI
+    if: always()
+    needs: [rust, supply-chain, differential, interop]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every required job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS; do [ "$r" = "success" ] || exit 1; done

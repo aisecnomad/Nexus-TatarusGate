@@ -1,0 +1,16 @@
+# Code owners are asked to review pull requests touching these paths. Add a
+# second owner here (and in GOVERNANCE.md) before claiming independent review.
+* @aisecnomad
+
+# Gates and release controls: a change here changes what admits every other change.
+/.github/ @aisecnomad
+/deny.toml @aisecnomad
+/Cargo.toml @aisecnomad
+/Cargo.lock @aisecnomad
+/rust-toolchain.toml @aisecnomad
+
+# Security-critical crates.
+/crates/tatarus-crypto/ @aisecnomad
+/crates/tatarus-policy/ @aisecnomad
+/crates/tatarus-engine/ @aisecnomad
+/crates/tatarus-receipt/ @aisecnomad

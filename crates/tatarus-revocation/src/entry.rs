@@ -311,7 +311,7 @@ pub struct SignedEntry {
     pub entry: RevocationEntry,
     /// Key id of the list signing key.
     pub key_id: String,
-    /// Ed25519 signature over [`ENTRY_SIGNING_PREFIX`] ‖ JCS(entry).
+    /// Ed25519 signature over `ENTRY_SIGNING_PREFIX` ‖ JCS(entry).
     pub signature: [u8; 64],
     /// Two-person approvals (lifts only; must be empty for kills).
     pub lift_approvals: Vec<PersonApproval>,
