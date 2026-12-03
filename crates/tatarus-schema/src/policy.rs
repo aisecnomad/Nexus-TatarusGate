@@ -1,0 +1,500 @@
+//! The type that policy reads, derived from the schema, and its Cedar
+//! spelling.
+//!
+//! Policy never sees raw arguments. It sees a typed record that is built from
+//! arguments that passed the schema (see [`project`](crate::project)), and a
+//! Cedar schema that declares the record's type makes the policy validator
+//! reject, when a bundle is published, a rule that reads an argument that
+//! does not exist or reads it at the wrong type.
+//!
+//! The derivation is deliberately conservative. A property becomes readable
+//! only when the keywords of its own subschema prove its type for every value
+//! that can pass validation. Whatever cannot be proved is opaque, and policy
+//! cannot read it. A policy that cannot see an argument cannot be wrong about
+//! it, and a reviewer sees the opaque list.
+
+use tatarus_canon::Value;
+
+use crate::model::{Node, NodeId, Rules, TypeSet};
+use crate::text::{Seg, pointer_for_message};
+
+/// How many records may be nested below the input record. `input.a.b.c` may
+/// be a record, and a record below that is opaque.
+const MAX_RECORD_NESTING: usize = 3;
+
+/// Words that Cedar reserves, which cannot be written as an attribute after a
+/// dot in a policy.
+const CEDAR_RESERVED_WORDS: [&str; 17] = [
+    "true",
+    "false",
+    "if",
+    "then",
+    "else",
+    "in",
+    "is",
+    "like",
+    "has",
+    "permit",
+    "forbid",
+    "when",
+    "unless",
+    "principal",
+    "action",
+    "resource",
+    "context",
+];
+
+/// The type of a value that policy reads.
+///
+/// A `Set` is a Cedar set: when arguments are projected, an array loses its
+/// order and its duplicates. A policy can ask whether an element is in the
+/// set and cannot ask what is at position 0, nor how often something occurs.
+///
+/// A `Record` lists its attributes as (name, type, required). An attribute
+/// that is not required may be absent, and policy has to test with `has`
+/// before it reads one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyType {
+    /// A Cedar `String`.
+    String,
+    /// A Cedar `Bool`.
+    Bool,
+    /// A Cedar `Long`: a 64-bit signed integer.
+    Long,
+    /// A Cedar `decimal`: a signed decimal with four fractional digits, held
+    /// exactly.
+    Decimal,
+    /// A Cedar `Set` of one type.
+    Set(Box<PolicyType>),
+    /// A Cedar record: (name, type, required), in name order.
+    Record(Vec<(String, PolicyType, bool)>),
+}
+
+/// Why policy cannot read a property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpaqueReason {
+    /// The subschema does not prove one of the types policy can read: it is a
+    /// union (`"type": ["string", "integer"]`), an array of anything other
+    /// than one scalar type, a `oneOf`, or has no type at all.
+    UnreadableType,
+    /// The name is not a Cedar identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+    NotAnIdentifier,
+    /// The name is a Cedar reserved word, or starts with two underscores,
+    /// which Cedar's JSON form reserves for its own escapes (`__extn`).
+    ReservedName,
+    /// The object is nested deeper than policy reads.
+    TooDeep,
+    /// The object has no property that policy can read.
+    NothingReadable,
+}
+
+/// A property that policy cannot read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueProperty {
+    /// The JSON Pointer of the property in the arguments (`/amount`,
+    /// `/customer/ssn`), escaped and cut to a fixed length.
+    pub pointer: String,
+    /// Why.
+    pub reason: OpaqueReason,
+}
+
+/// What a property's subschema proves.
+enum Class {
+    Readable { ty: PolicyType, nullable: bool },
+    Opaque(OpaqueReason),
+}
+
+struct Derive<'n> {
+    nodes: &'n [Node],
+    max_hops: usize,
+    opaque: Vec<OpaqueProperty>,
+}
+
+/// Derives the type of the input record and the list of properties that
+/// policy cannot read.
+pub(crate) fn derive(
+    nodes: &[Node],
+    root: NodeId,
+    max_hops: usize,
+) -> (PolicyType, Vec<OpaqueProperty>) {
+    let mut derive = Derive {
+        nodes,
+        max_hops,
+        opaque: Vec::new(),
+    };
+    let mut path: Vec<&str> = Vec::new();
+    let fields = match derive.root_rules(root) {
+        Some(rules) => derive.record(rules, 0, &mut path),
+        None => Vec::new(),
+    };
+    (PolicyType::Record(fields), derive.opaque)
+}
+
+impl<'n> Derive<'n> {
+    fn rules(&self, id: NodeId) -> Option<&'n Rules> {
+        match self.nodes.get(id.0) {
+            Some(Node::Schema(rules)) => Some(rules),
+            Some(Node::True | Node::False) | None => None,
+        }
+    }
+
+    /// The object schema whose `properties` the arguments are read from: the
+    /// root, or what a root that is only a `$ref` points to.
+    fn root_rules(&self, root: NodeId) -> Option<&'n Rules> {
+        let mut id = root;
+        for _ in 0..=self.max_hops {
+            let rules = self.rules(id)?;
+            match rules.reference {
+                Some(target) if rules.properties.is_empty() => id = target,
+                Some(_) | None => return Some(rules),
+            }
+        }
+        None
+    }
+
+    /// The readable attributes of an object schema. A property that is not
+    /// readable is listed as opaque. `nesting` is the number of records
+    /// between this one and the input record.
+    fn record(
+        &mut self,
+        rules: &'n Rules,
+        nesting: usize,
+        path: &mut Vec<&'n str>,
+    ) -> Vec<(String, PolicyType, bool)> {
+        let mut fields = Vec::new();
+        for (name, id) in &rules.properties {
+            path.push(name);
+            let refusal = match name_problem(name) {
+                Some(reason) => Some(reason),
+                None => match self.classify(*id, nesting, 0, path) {
+                    Class::Readable { ty, nullable } => {
+                        // A null is read as absent, so a nullable property can
+                        // be absent even when the schema requires it.
+                        let required = !nullable && rules.required.contains(name);
+                        fields.push((name.clone(), ty, required));
+                        None
+                    }
+                    Class::Opaque(reason) => Some(reason),
+                },
+            };
+            if let Some(reason) = refusal {
+                let segments: Vec<Seg<'_>> = path.iter().map(|part| Seg::Key(part)).collect();
+                self.opaque.push(OpaqueProperty {
+                    pointer: pointer_for_message(&segments),
+                    reason,
+                });
+            }
+            path.pop();
+        }
+        fields
+    }
+
+    /// What the subschema `id` proves about the property's values.
+    fn classify(
+        &mut self,
+        id: NodeId,
+        nesting: usize,
+        hops: usize,
+        path: &mut Vec<&'n str>,
+    ) -> Class {
+        let Some(rules) = self.rules(id) else {
+            return Class::Opaque(OpaqueReason::UnreadableType);
+        };
+        // `type` is enforced on every value, so what it names is a fact about
+        // every value that passes. Every other keyword only narrows it.
+        if let Some(types) = rules.types {
+            let nullable = types.has(TypeSet::NULL);
+            let rest = types.without(TypeSet::NULL);
+            if rest.has(TypeSet::OBJECT) && rest == TypeSet::of(TypeSet::OBJECT) {
+                return self.object(rules, nesting, nullable, path);
+            }
+            let ty = if rest.has(TypeSet::ARRAY) && rest == TypeSet::of(TypeSet::ARRAY) {
+                self.set_of(rules)
+            } else {
+                scalar_of(rest)
+            };
+            return match ty {
+                Some(ty) => Class::Readable { ty, nullable },
+                None => Class::Opaque(OpaqueReason::UnreadableType),
+            };
+        }
+        if all_strings(rules.enumeration.as_deref()) {
+            return Class::Readable {
+                ty: PolicyType::String,
+                nullable: false,
+            };
+        }
+        if let Some(inner) = self.nullable_branch(rules) {
+            return match self.classify(inner, nesting, hops, path) {
+                Class::Readable { ty, .. } => Class::Readable { ty, nullable: true },
+                opaque @ Class::Opaque(_) => opaque,
+            };
+        }
+        match rules.reference {
+            // Whatever else this subschema says only narrows what the
+            // target accepts.
+            Some(target) if hops < self.max_hops => {
+                self.classify(target, nesting, hops.saturating_add(1), path)
+            }
+            Some(_) | None => Class::Opaque(OpaqueReason::UnreadableType),
+        }
+    }
+
+    /// An object property: a record of its readable properties.
+    fn object(
+        &mut self,
+        rules: &'n Rules,
+        nesting: usize,
+        nullable: bool,
+        path: &mut Vec<&'n str>,
+    ) -> Class {
+        if nesting >= MAX_RECORD_NESTING {
+            return Class::Opaque(OpaqueReason::TooDeep);
+        }
+        let mark = self.opaque.len();
+        let fields = self.record(rules, nesting.saturating_add(1), path);
+        if fields.is_empty() {
+            // The object as a whole is listed instead of each of its
+            // properties.
+            self.opaque.truncate(mark);
+            return Class::Opaque(OpaqueReason::NothingReadable);
+        }
+        Class::Readable {
+            ty: PolicyType::Record(fields),
+            nullable,
+        }
+    }
+
+    /// An array property: a set of one scalar type.
+    ///
+    /// `prefixItems` makes the first elements follow other subschemas than
+    /// `items`, so an array that has it is not a set of one type.
+    fn set_of(&self, rules: &Rules) -> Option<PolicyType> {
+        if !rules.prefix_items.is_empty() {
+            return None;
+        }
+        let element = self.scalar(rules.items?, 0)?;
+        Some(PolicyType::Set(Box::new(element)))
+    }
+
+    /// The scalar type that every value of the subschema has, if it proves
+    /// one and the value cannot be null.
+    fn scalar(&self, id: NodeId, hops: usize) -> Option<PolicyType> {
+        let rules = self.rules(id)?;
+        if let Some(types) = rules.types {
+            return scalar_of(types);
+        }
+        if all_strings(rules.enumeration.as_deref()) {
+            return Some(PolicyType::String);
+        }
+        match rules.reference {
+            Some(target) if hops < self.max_hops => self.scalar(target, hops.saturating_add(1)),
+            Some(_) | None => None,
+        }
+    }
+
+    /// The other branch of `anyOf: [T, {"type": "null"}]`, in either order.
+    fn nullable_branch(&self, rules: &Rules) -> Option<NodeId> {
+        let [first, second] = rules.any_of.as_slice() else {
+            return None;
+        };
+        if self.is_null_only(*first) {
+            Some(*second)
+        } else if self.is_null_only(*second) {
+            Some(*first)
+        } else {
+            None
+        }
+    }
+
+    fn is_null_only(&self, id: NodeId) -> bool {
+        self.rules(id).is_some_and(|rules| {
+            *rules
+                == Rules {
+                    types: Some(TypeSet::of(TypeSet::NULL)),
+                    ..Rules::default()
+                }
+        })
+    }
+}
+
+/// The scalar type of a set of exactly one type name.
+fn scalar_of(types: TypeSet) -> Option<PolicyType> {
+    if types == TypeSet::of(TypeSet::STRING) {
+        Some(PolicyType::String)
+    } else if types == TypeSet::of(TypeSet::BOOLEAN) {
+        Some(PolicyType::Bool)
+    } else if types == TypeSet::of(TypeSet::INTEGER) {
+        Some(PolicyType::Long)
+    } else if types == TypeSet::of(TypeSet::NUMBER) {
+        Some(PolicyType::Decimal)
+    } else {
+        None
+    }
+}
+
+/// Whether `enum` is present, not empty, and holds strings only.
+fn all_strings(values: Option<&[Value]>) -> bool {
+    values.is_some_and(|values| {
+        !values.is_empty() && values.iter().all(|value| matches!(value, Value::String(_)))
+    })
+}
+
+/// Why a property name cannot be an attribute that policy reads, if it
+/// cannot.
+fn name_problem(name: &str) -> Option<OpaqueReason> {
+    // Cedar reads a JSON object with the single member `__extn`, `__entity`
+    // or `__expr` as an escape, not as a record, and reserves `__cedar` for
+    // itself. A name with two leading underscores could turn a caller's
+    // argument into an extension value or an entity reference.
+    if name.starts_with("__") || CEDAR_RESERVED_WORDS.contains(&name) {
+        return Some(OpaqueReason::ReservedName);
+    }
+    if is_identifier(name) {
+        None
+    } else {
+        Some(OpaqueReason::NotAnIdentifier)
+    }
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The type in Cedar schema syntax, as it is written inside the `input`
+/// attribute of the context.
+///
+/// ```
+/// use tatarus_schema::{PolicyType, to_cedar_type};
+///
+/// let input = PolicyType::Record(vec![
+///     ("account_id".to_owned(), PolicyType::String, true),
+///     ("amount_usd".to_owned(), PolicyType::Decimal, false),
+///     ("tags".to_owned(), PolicyType::Set(Box::new(PolicyType::String)), false),
+/// ]);
+/// assert_eq!(
+///     to_cedar_type(&input),
+///     r#"{ "account_id": String, "amount_usd"?: decimal, "tags"?: Set<String> }"#
+/// );
+/// ```
+///
+/// Attribute names are written as string literals and escaped, so a name that
+/// holds a quote or a control character cannot end the literal and add text to
+/// the schema. A type derived by [`policy_type`] only ever has identifiers as
+/// names, but this function accepts any [`PolicyType`].
+#[must_use]
+pub fn to_cedar_type(ty: &PolicyType) -> String {
+    let mut out = String::new();
+    write_type(ty, &mut out);
+    out
+}
+
+fn write_type(ty: &PolicyType, out: &mut String) {
+    match ty {
+        PolicyType::String => out.push_str("String"),
+        PolicyType::Bool => out.push_str("Bool"),
+        PolicyType::Long => out.push_str("Long"),
+        PolicyType::Decimal => out.push_str("decimal"),
+        PolicyType::Set(element) => {
+            out.push_str("Set<");
+            write_type(element, out);
+            out.push('>');
+        }
+        PolicyType::Record(fields) => {
+            if fields.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{ ");
+            for (position, (name, field, required)) in fields.iter().enumerate() {
+                if position > 0 {
+                    out.push_str(", ");
+                }
+                write_name(name, out);
+                if !required {
+                    out.push('?');
+                }
+                out.push_str(": ");
+                write_type(field, out);
+            }
+            out.push_str(" }");
+        }
+    }
+}
+
+/// Writes an attribute name as a Cedar string literal.
+fn write_name(name: &str, out: &mut String) {
+    out.push('"');
+    for c in name.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_record_is_written_as_braces() {
+        assert_eq!(to_cedar_type(&PolicyType::Record(Vec::new())), "{}");
+    }
+
+    #[test]
+    fn nested_types_are_written_in_cedar_syntax() {
+        let ty = PolicyType::Record(vec![
+            (
+                "customer".to_owned(),
+                PolicyType::Record(vec![("id".to_owned(), PolicyType::Long, true)]),
+                false,
+            ),
+            (
+                "flags".to_owned(),
+                PolicyType::Set(Box::new(PolicyType::Bool)),
+                true,
+            ),
+        ]);
+        assert_eq!(
+            to_cedar_type(&ty),
+            r#"{ "customer"?: { "id": Long }, "flags": Set<Bool> }"#
+        );
+    }
+
+    #[test]
+    fn an_attribute_name_cannot_end_the_literal_and_add_schema_text() {
+        let ty = PolicyType::Record(vec![(
+            "a\": String, \"b\u{0}\\".to_owned(),
+            PolicyType::String,
+            true,
+        )]);
+        assert_eq!(
+            to_cedar_type(&ty),
+            r#"{ "a\": String, \"b\u{0}\\": String }"#
+        );
+    }
+
+    #[test]
+    fn identifiers_follow_cedar() {
+        assert!(is_identifier("amount_usd"));
+        assert!(is_identifier("_x1"));
+        assert!(!is_identifier(""));
+        assert!(!is_identifier("1a"));
+        assert!(!is_identifier("a-b"));
+        assert!(!is_identifier("a b"));
+        assert!(!is_identifier("é"));
+        assert_eq!(name_problem("if"), Some(OpaqueReason::ReservedName));
+        assert_eq!(name_problem("__extn"), Some(OpaqueReason::ReservedName));
+        assert_eq!(name_problem("a-b"), Some(OpaqueReason::NotAnIdentifier));
+        assert_eq!(name_problem("amount"), None);
+    }
+}
