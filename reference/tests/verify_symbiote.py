@@ -1,0 +1,19 @@
+"""Check a drill's JSONL with a separately installed Nexus-Symbiote verifier."""
+
+import argparse
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from nexus_symbiote.runtime import key_id
+from nexus_symbiote.runtime_receipts import verify_receipt_chain
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("receipts", type=Path)
+    parser.add_argument("trusted_public_key", type=Path)
+    args = parser.parse_args()
+    key = serialization.load_pem_public_key(args.trusted_public_key.read_bytes())
+    result = verify_receipt_chain(args.receipts, trusted_keys={key_id(key): key}, require_signatures=True)
+    print(result.to_dict())
+    raise SystemExit(int(not result.authenticated or result.count != 7))
