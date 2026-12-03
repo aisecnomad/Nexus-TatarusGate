@@ -381,17 +381,48 @@ struct Link {
     server: Arc<PeerIdentity>,
     /// The thumbprint of the certificate this client presented.
     presented: Sha256Digest,
+    /// The trust bundle the server's certificate was verified against.
+    trust: Sha256Digest,
     signals: Arc<Signals>,
 }
 
 impl Link {
     /// Whether the connection may carry another request.
     ///
-    /// A connection is retired when the server's certificate has expired, and
-    /// when this client's own certificate has been replaced: a token bound to
-    /// the new certificate must travel on a connection that presented it.
-    fn usable(&self, now: UnixMillis, presenting: &Sha256Digest) -> bool {
-        !self.server.is_expired_at(now) && self.presented == *presenting
+    /// A connection is retired when the server's certificate has expired,
+    /// when this client's own certificate has been replaced (a token bound to
+    /// the new certificate must travel on a connection that presented it),
+    /// and when the trust bundle has changed since the server was verified.
+    ///
+    /// The last rule is what makes removing an authority from the bundle
+    /// take effect. The server was judged against the bundle of the moment;
+    /// a connection kept open would go on carrying requests to a peer that
+    /// the current bundle no longer vouches for. Any change retires, an
+    /// addition included: telling a harmless change from a revocation would
+    /// mean verifying the server's chain again, and a bundle changes rarely
+    /// enough that one reconnect per pooled connection is the cheaper rule.
+    fn usable(&self, now: UnixMillis, presenting: &Generation) -> bool {
+        !self.server.is_expired_at(now)
+            && self.presented == presenting.certificate
+            && self.trust == presenting.trust
+    }
+}
+
+/// What this client is presenting and trusting at one moment: the two things
+/// that, when they change, retire the connections made under the old values.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Generation {
+    certificate: Sha256Digest,
+    trust: Sha256Digest,
+}
+
+impl Generation {
+    fn of(source: &IdentitySource) -> Self {
+        let identity = source.current();
+        Self {
+            certificate: *identity.certificate_thumbprint(),
+            trust: *identity.trust_bundle_digest(),
+        }
     }
 }
 
@@ -428,6 +459,8 @@ impl Slot {
 struct Inner {
     source: Arc<IdentitySource>,
     pool: Mutex<HashMap<Destination, Slot>>,
+    /// The generation the pool was last swept for. Locked before `pool`.
+    swept: Mutex<Generation>,
 }
 
 impl Inner {
@@ -437,10 +470,37 @@ impl Inner {
         self.pool.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Drops every pooled connection that was made under a different
+    /// certificate or trust bundle than the current ones, in every slot and
+    /// not only the one being asked for. A connection to a destination that
+    /// is not used again would otherwise stay open, verified against a bundle
+    /// that no longer exists, until the server's idle timeout.
+    fn retire_rotated(&self, now: UnixMillis, current: &Generation) {
+        let mut swept = self.swept.lock().unwrap_or_else(PoisonError::into_inner);
+        if *swept == *current {
+            return;
+        }
+        *swept = *current;
+        let mut pool = self.pool();
+        for slot in pool.values_mut() {
+            if slot
+                .http2
+                .as_ref()
+                .is_some_and(|(_, link)| !link.usable(now, current))
+            {
+                slot.http2 = None;
+            }
+            slot.http1_idle
+                .retain(|(_, link)| link.usable(now, current));
+        }
+        pool.retain(|_, slot| !slot.is_empty());
+    }
+
     /// A live connection to `destination` from the pool, if there is one.
     fn checkout(&self, destination: &Destination) -> Option<Connection> {
         let now = self.source.clock().now();
-        let presenting = *self.source.current().certificate_thumbprint();
+        let presenting = Generation::of(&self.source);
+        self.retire_rotated(now, &presenting);
         let mut pool = self.pool();
         let slot = pool.get_mut(destination)?;
         if let Some((sender, link)) = &slot.http2 {
@@ -654,10 +714,12 @@ impl Client {
     /// servers against its current trust bundle.
     #[must_use]
     pub fn new(source: Arc<IdentitySource>) -> Self {
+        let swept = Mutex::new(Generation::of(&source));
         Self {
             inner: Arc::new(Inner {
                 source,
                 pool: Mutex::new(HashMap::new()),
+                swept,
             }),
         }
     }
@@ -748,7 +810,13 @@ impl Client {
         let source = &self.inner.source;
         let tls = client_config(source.clone(), destination.expected.clone())
             .map_err(|error| ClientError::InvalidRequest(InvalidRequest::Destination(error)))?;
-        let presented = *source.current().certificate_thumbprint();
+        // Read before the handshake, so that a rotation that lands during it
+        // makes this connection look older than it may be, never newer: the
+        // connection is retired early at worst.
+        let Generation {
+            certificate: presented,
+            trust,
+        } = Generation::of(source);
         let address = &destination.address;
         let setup = async {
             let tcp = TcpStream::connect((address.host(), address.port()))
@@ -770,6 +838,7 @@ impl Client {
             let link = Link {
                 server: Arc::new(server),
                 presented,
+                trust,
                 signals,
             };
             let sender = match protocol {

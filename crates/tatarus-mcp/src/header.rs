@@ -59,7 +59,7 @@ pub(crate) fn single_header<'a>(
 
 /// The text of a header value with the optional white space around it
 /// removed, as HTTP parsers do.
-fn header_text(value: &HeaderValue) -> Result<&str, HeaderFault> {
+pub(crate) fn header_text(value: &HeaderValue) -> Result<&str, HeaderFault> {
     if value.len() > MAX_HEADER_VALUE_BYTES {
         return Err(HeaderFault::TooLong);
     }
@@ -102,7 +102,10 @@ pub(crate) fn encode_mirrored(value: &str) -> Result<HeaderValue, HeaderFault> {
     let text = if is_plain(value) {
         value.to_owned()
     } else {
-        format!("{BASE64_OPEN}{}{BASE64_CLOSE}", b64_encode(value.as_bytes()))
+        format!(
+            "{BASE64_OPEN}{}{BASE64_CLOSE}",
+            b64_encode(value.as_bytes())
+        )
     };
     if text.len() > MAX_HEADER_VALUE_BYTES {
         return Err(HeaderFault::TooLong);
@@ -138,7 +141,9 @@ pub enum BindingError {
     #[error("two x-mcp-header annotations have the same name")]
     Duplicate,
     /// The annotated property is not of type integer, string or boolean.
-    #[error("an x-mcp-header annotation is on a property that is not an integer, string or boolean")]
+    #[error(
+        "an x-mcp-header annotation is on a property that is not an integer, string or boolean"
+    )]
     UnsupportedType,
     /// An annotation is where the chain of `properties` keys from the schema
     /// root does not reach, such as under `items` or `oneOf`, or deeper than
@@ -188,9 +193,11 @@ impl HeaderBinding {
         }
         match current {
             Value::Null => None,
-            Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) | Value::Object(_) => {
-                Some(current)
-            }
+            Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Array(_)
+            | Value::Object(_) => Some(current),
         }
     }
 }
@@ -212,7 +219,9 @@ impl HeaderBindings {
     /// A tool with no annotations: no `Mcp-Param-*` header is expected.
     #[must_use]
     pub const fn none() -> Self {
-        Self { entries: Vec::new() }
+        Self {
+            entries: Vec::new(),
+        }
     }
 
     /// The annotations, in the order of the schema's property names.
@@ -301,7 +310,8 @@ fn collect(
     for (name, property) in properties {
         path.push(name.to_owned());
         if let Some(annotation) = property.get("x-mcp-header") {
-            entries.push(binding(annotation, property, path, entries)?);
+            let found = binding(annotation, property, path, entries)?;
+            entries.push(found);
         }
         collect(property, path, entries)?;
         path.pop();
@@ -327,8 +337,9 @@ fn binding(
         Some("boolean") => ParamKind::Boolean,
         Some(_) | None => return Err(BindingError::UnsupportedType),
     };
-    let header = HeaderName::from_bytes(format!("{PARAM_PREFIX}{}", name.to_ascii_lowercase()).as_bytes())
-        .map_err(|_| BindingError::InvalidName)?;
+    let header =
+        HeaderName::from_bytes(format!("{PARAM_PREFIX}{}", name.to_ascii_lowercase()).as_bytes())
+            .map_err(|_| BindingError::InvalidName)?;
     if existing.iter().any(|entry| entry.header == header) {
         return Err(BindingError::Duplicate);
     }
@@ -387,7 +398,9 @@ pub(crate) fn agrees(kind: ParamKind, decoded: &str, body: &Value) -> bool {
 pub(crate) fn mirror(kind: ParamKind, body: &Value) -> Result<HeaderValue, HeaderFault> {
     match (kind, body) {
         (ParamKind::String, Value::String(text)) => encode_mirrored(text),
-        (ParamKind::Boolean, Value::Bool(flag)) => encode_mirrored(if *flag { "true" } else { "false" }),
+        (ParamKind::Boolean, Value::Bool(flag)) => {
+            encode_mirrored(if *flag { "true" } else { "false" })
+        }
         (ParamKind::Integer, Value::Number(number)) => match number.as_i64() {
             Some(n) => encode_mirrored(&n.to_string()),
             None => Err(HeaderFault::Differs),
@@ -440,30 +453,59 @@ mod tests {
     #[test]
     fn encoding_matches_the_specification_vectors() {
         for (plain, encoded) in VECTORS {
-            assert_eq!(encode_mirrored(plain).unwrap().to_str().unwrap(), encoded, "{plain:?}");
+            assert_eq!(
+                encode_mirrored(plain).unwrap().to_str().unwrap(),
+                encoded,
+                "{plain:?}"
+            );
         }
     }
 
     #[test]
     fn decoding_inverts_encoding_on_the_vectors() {
         for (plain, encoded) in VECTORS {
-            assert_eq!(decode_mirrored(&header(encoded)).unwrap(), plain, "{encoded:?}");
+            assert_eq!(
+                decode_mirrored(&header(encoded)).unwrap(),
+                plain,
+                "{encoded:?}"
+            );
         }
     }
 
     #[test]
     fn decoding_follows_the_conformance_cases() {
-        assert_eq!(decode_mirrored(&header("=?base64?SGVsbG8=?=")).unwrap(), "Hello");
+        assert_eq!(
+            decode_mirrored(&header("=?base64?SGVsbG8=?=")).unwrap(),
+            "Hello"
+        );
         // Missing padding and characters outside the alphabet are refused.
-        for bad in ["=?base64?SGVsbG8?=", "=?base64?SGVs!!!bG8=?=", "=?base64?-_8=?=", "=?base64?/w?="] {
-            assert_eq!(decode_mirrored(&header(bad)), Err(HeaderFault::Invalid), "{bad}");
+        for bad in [
+            "=?base64?SGVsbG8?=",
+            "=?base64?SGVs!!!bG8=?=",
+            "=?base64?-_8=?=",
+            "=?base64?/w?=",
+        ] {
+            assert_eq!(
+                decode_mirrored(&header(bad)),
+                Err(HeaderFault::Invalid),
+                "{bad}"
+            );
         }
         // Not UTF-8 once decoded.
-        assert_eq!(decode_mirrored(&header("=?base64?/w==?=")), Err(HeaderFault::Invalid));
+        assert_eq!(
+            decode_mirrored(&header("=?base64?/w==?=")),
+            Err(HeaderFault::Invalid)
+        );
         // Without both markers, or with the wrong letter case, it is literal.
         assert_eq!(decode_mirrored(&header("SGVsbG8=")).unwrap(), "SGVsbG8=");
-        assert_eq!(decode_mirrored(&header("=?base64?SGVsbG8=")).unwrap(), "=?base64?SGVsbG8=");
-        assert_eq!(decode_mirrored(&header("=?BASE64?SGVsbG8=?=")).unwrap(), "=?BASE64?SGVsbG8=?=");
+        assert_eq!(
+            decode_mirrored(&header("=?base64?SGVsbG8=")).unwrap(),
+            "=?base64?SGVsbG8="
+        );
+        assert_eq!(
+            decode_mirrored(&header("=?BASE64?SGVsbG8=?=")).unwrap(),
+            "=?BASE64?SGVsbG8=?="
+        );
     }
 
     #[test]
@@ -494,7 +536,10 @@ mod tests {
         headers.append(METHOD_HEADER, header("tools/call"));
         assert!(single_header(&headers, &METHOD_HEADER).unwrap().is_some());
         headers.append(METHOD_HEADER, header("tools/call"));
-        assert_eq!(single_header(&headers, &METHOD_HEADER), Err(HeaderFault::Duplicate));
+        assert_eq!(
+            single_header(&headers, &METHOD_HEADER),
+            Err(HeaderFault::Duplicate)
+        );
         assert_eq!(single_header(&headers, &NAME_HEADER), Ok(None));
     }
 
@@ -504,7 +549,18 @@ mod tests {
         assert!(agrees(ParamKind::Integer, "42", &forty_two));
         assert!(agrees(ParamKind::Integer, "-7", &value("-7")));
         assert!(agrees(ParamKind::Integer, "0", &value("-0")));
-        for bad in ["042", "+42", "42.0", "4 2", "", "-", "-0", "0x2a", "1e1", "99999999999999999999"] {
+        for bad in [
+            "042",
+            "+42",
+            "42.0",
+            "4 2",
+            "",
+            "-",
+            "-0",
+            "0x2a",
+            "1e1",
+            "99999999999999999999",
+        ] {
             assert!(!agrees(ParamKind::Integer, bad, &forty_two), "{bad:?}");
         }
         assert!(!agrees(ParamKind::Integer, "43", &forty_two));
@@ -527,9 +583,27 @@ mod tests {
 
     #[test]
     fn mirrors_are_built_from_the_body() {
-        assert_eq!(mirror(ParamKind::String, &value("\"x y\"")).unwrap().to_str().unwrap(), "x y");
-        assert_eq!(mirror(ParamKind::Integer, &value("42.0")).unwrap().to_str().unwrap(), "42");
-        assert_eq!(mirror(ParamKind::Boolean, &value("true")).unwrap().to_str().unwrap(), "true");
+        assert_eq!(
+            mirror(ParamKind::String, &value("\"x y\""))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "x y"
+        );
+        assert_eq!(
+            mirror(ParamKind::Integer, &value("42.0"))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "42"
+        );
+        assert_eq!(
+            mirror(ParamKind::Boolean, &value("true"))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "true"
+        );
         assert!(mirror(ParamKind::Integer, &value("1.5")).is_err());
         assert!(mirror(ParamKind::String, &value("1")).is_err());
     }
@@ -545,35 +619,92 @@ mod tests {
                 "free":{"type":"string"}}}"#,
         );
         let bindings = HeaderBindings::from_input_schema(&schema).unwrap();
-        let names: Vec<_> = bindings.entries().iter().map(|e| e.header().as_str().to_owned()).collect();
-        assert_eq!(names, ["mcp-param-count", "mcp-param-dry-run", "mcp-param-region"]);
-        let dry = bindings.entries().iter().find(|e| e.header().as_str() == "mcp-param-dry-run").unwrap();
+        let names: Vec<_> = bindings
+            .entries()
+            .iter()
+            .map(|e| e.header().as_str().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["mcp-param-count", "mcp-param-dry-run", "mcp-param-region"]
+        );
+        let dry = bindings
+            .entries()
+            .iter()
+            .find(|e| e.header().as_str() == "mcp-param-dry-run")
+            .unwrap();
         assert_eq!(dry.path(), ["opts", "dry"]);
         assert_eq!(dry.kind(), ParamKind::Boolean);
-        assert_eq!(HeaderBindings::from_input_schema(&value(r#"{"type":"object"}"#)).unwrap(), HeaderBindings::none());
+        assert_eq!(
+            HeaderBindings::from_input_schema(&value(r#"{"type":"object"}"#)).unwrap(),
+            HeaderBindings::none()
+        );
     }
 
     #[test]
     fn a_schema_that_breaks_the_annotation_rules_is_refused() {
         let cases: [(&str, BindingError); 12] = [
-            (r#"{"properties":{"a":{"type":"string","x-mcp-header":""}}}"#, BindingError::InvalidName),
-            (r#"{"properties":{"a":{"type":"string","x-mcp-header":"My Region"}}}"#, BindingError::InvalidName),
-            (r#"{"properties":{"a":{"type":"string","x-mcp-header":"Region:Primary"}}}"#, BindingError::InvalidName),
-            (r#"{"properties":{"a":{"type":"string","x-mcp-header":"Région"}}}"#, BindingError::InvalidName),
-            (r#"{"properties":{"a":{"type":"string","x-mcp-header":"Region\t1"}}}"#, BindingError::InvalidName),
-            (r#"{"properties":{"a":{"type":"string","x-mcp-header":5}}}"#, BindingError::InvalidName),
-            (r#"{"properties":{"a":{"type":"string","x-mcp-header":"Region"},"b":{"type":"string","x-mcp-header":"REGION"}}}"#, BindingError::Duplicate),
-            (r#"{"properties":{"a":{"type":"number","x-mcp-header":"N"}}}"#, BindingError::UnsupportedType),
-            (r#"{"properties":{"a":{"type":"array","x-mcp-header":"N"}}}"#, BindingError::UnsupportedType),
-            (r#"{"properties":{"a":{"x-mcp-header":"N"}}}"#, BindingError::UnsupportedType),
-            (r#"{"properties":{"a":{"type":"array","items":{"type":"string","x-mcp-header":"N"}}}}"#, BindingError::NotReachable),
-            (r#"{"x-mcp-header":"N","properties":{}}"#, BindingError::NotReachable),
+            (
+                r#"{"properties":{"a":{"type":"string","x-mcp-header":""}}}"#,
+                BindingError::InvalidName,
+            ),
+            (
+                r#"{"properties":{"a":{"type":"string","x-mcp-header":"My Region"}}}"#,
+                BindingError::InvalidName,
+            ),
+            (
+                r#"{"properties":{"a":{"type":"string","x-mcp-header":"Region:Primary"}}}"#,
+                BindingError::InvalidName,
+            ),
+            (
+                r#"{"properties":{"a":{"type":"string","x-mcp-header":"Région"}}}"#,
+                BindingError::InvalidName,
+            ),
+            (
+                r#"{"properties":{"a":{"type":"string","x-mcp-header":"Region\t1"}}}"#,
+                BindingError::InvalidName,
+            ),
+            (
+                r#"{"properties":{"a":{"type":"string","x-mcp-header":5}}}"#,
+                BindingError::InvalidName,
+            ),
+            (
+                r#"{"properties":{"a":{"type":"string","x-mcp-header":"Region"},"b":{"type":"string","x-mcp-header":"REGION"}}}"#,
+                BindingError::Duplicate,
+            ),
+            (
+                r#"{"properties":{"a":{"type":"number","x-mcp-header":"N"}}}"#,
+                BindingError::UnsupportedType,
+            ),
+            (
+                r#"{"properties":{"a":{"type":"array","x-mcp-header":"N"}}}"#,
+                BindingError::UnsupportedType,
+            ),
+            (
+                r#"{"properties":{"a":{"x-mcp-header":"N"}}}"#,
+                BindingError::UnsupportedType,
+            ),
+            (
+                r#"{"properties":{"a":{"type":"array","items":{"type":"string","x-mcp-header":"N"}}}}"#,
+                BindingError::NotReachable,
+            ),
+            (
+                r#"{"x-mcp-header":"N","properties":{}}"#,
+                BindingError::NotReachable,
+            ),
         ];
         for (schema, expected) in cases {
-            assert_eq!(HeaderBindings::from_input_schema(&value(schema)), Err(expected), "{schema}");
+            assert_eq!(
+                HeaderBindings::from_input_schema(&value(schema)),
+                Err(expected),
+                "{schema}"
+            );
         }
         let one_of = r#"{"properties":{"a":{"oneOf":[{"type":"string","x-mcp-header":"N"}]}}}"#;
-        assert_eq!(HeaderBindings::from_input_schema(&value(one_of)), Err(BindingError::NotReachable));
+        assert_eq!(
+            HeaderBindings::from_input_schema(&value(one_of)),
+            Err(BindingError::NotReachable)
+        );
     }
 
     #[test]
@@ -589,26 +720,75 @@ mod tests {
     fn too_many_annotations_are_refused() {
         let mut properties = String::new();
         for i in 0..=MAX_HEADER_BINDINGS {
-            properties.push_str(&format!(r#""p{i}":{{"type":"string","x-mcp-header":"H{i}"}},"#));
+            properties.push_str(&format!(
+                r#""p{i}":{{"type":"string","x-mcp-header":"H{i}"}},"#
+            ));
         }
         properties.pop();
         let schema = value(&format!(r#"{{"properties":{{{properties}}}}}"#));
-        assert_eq!(HeaderBindings::from_input_schema(&schema), Err(BindingError::TooMany));
+        assert_eq!(
+            HeaderBindings::from_input_schema(&schema),
+            Err(BindingError::TooMany)
+        );
     }
 
     #[test]
     fn the_argument_is_found_by_its_path_and_null_is_no_value() {
-        let schema = value(r#"{"properties":{"o":{"properties":{"d":{"type":"boolean","x-mcp-header":"D"}}}}}"#);
+        let schema = value(
+            r#"{"properties":{"o":{"properties":{"d":{"type":"boolean","x-mcp-header":"D"}}}}}"#,
+        );
         let bindings = HeaderBindings::from_input_schema(&schema).unwrap();
         let binding = &bindings.entries()[0];
-        let object = |text: &str| match value(text) {
-            Value::Object(object) => object,
-            other => panic!("{other:?}"),
+        let object = |text: &str| {
+            let Value::Object(object) = value(text) else {
+                panic!("not an object");
+            };
+            object
         };
-        assert_eq!(binding.value_in(&object(r#"{"o":{"d":true}}"#)), Some(&Value::Bool(true)));
+        assert_eq!(
+            binding.value_in(&object(r#"{"o":{"d":true}}"#)),
+            Some(&Value::Bool(true))
+        );
         assert_eq!(binding.value_in(&object(r#"{"o":{"d":null}}"#)), None);
         assert_eq!(binding.value_in(&object(r#"{"o":{}}"#)), None);
         assert_eq!(binding.value_in(&object(r#"{"o":"text"}"#)), None);
         assert_eq!(binding.value_in(&object("{}")), None);
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// What is encoded decodes to the same text, for any text that fits.
+        #[test]
+        fn encoding_round_trips_any_text(text in "\\PC{0,200}") {
+            let encoded = encode_mirrored(&text).unwrap();
+            prop_assert_eq!(decode_mirrored(&encoded).unwrap(), text);
+        }
+
+        /// Text written into a header is always visible ASCII, so it is
+        /// something a header can carry and nothing that breaks a line.
+        #[test]
+        fn encoded_values_are_visible_ascii(text in "\\PC{0,200}") {
+            let encoded = encode_mirrored(&text).unwrap();
+            prop_assert!(encoded.as_bytes().iter().all(|b| (0x20..=0x7e).contains(b)));
+        }
+
+        /// Decoding any bytes a header can hold never panics, and a value
+        /// that decodes is a value that encodes back to the same text.
+        #[test]
+        fn decoding_arbitrary_values_is_total(bytes in proptest::collection::vec(0x20u8..0x7f, 0..64)) {
+            let decoded = HeaderValue::from_bytes(&bytes)
+                .ok()
+                .and_then(|value| decode_mirrored(&value).ok());
+            if let Some(decoded) = decoded {
+                let again = encode_mirrored(&decoded).unwrap();
+                prop_assert_eq!(decode_mirrored(&again).unwrap(), decoded);
+            }
+        }
     }
 }

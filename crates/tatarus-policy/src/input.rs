@@ -16,19 +16,22 @@ use serde_json::{Map, Value, json};
 use tatarus_core::limits::implementation::{JSON_MAX_DEPTH, JSON_MAX_NODES};
 use tatarus_core::{
     ActionClasses, AutonomyLevel, BackendName, Effect, EnforcementMode, KeyCustody, Namespace,
-    RuleId, ScopeName, SpiffeId, Subject, TaintView, ToolName, TrustTier,
+    RuleId, ScopeName, Sha256Digest, SpiffeId, Subject, TaintView, ToolName, TrustTier,
 };
 
 use crate::approval::VerifiedApprovals;
 use crate::decision::{BoundsFault, DenialDetail, RequestFault};
-use crate::schema::PolicySchema;
+use crate::schema::{ACTION_TOOLS_CALL, ACTION_TOOLS_LIST, PolicySchema};
 
 /// The actor that makes the call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
     /// The SPIFFE ID of the current actor, as verified on the connection. Its
     /// namespace decides which team's policy applies. An ID without the form
-    /// `/ns/<namespace>/sa/<service-account>` is denied.
+    /// `/ns/<namespace>/sa/<service-account>` is denied, and so is an ID
+    /// whose trust domain is not the one the [`PolicyStore`](crate::PolicyStore)
+    /// was built for. The trust domain is also an attribute of the Cedar
+    /// `Agent` entity (`principal.trust_domain`).
     pub id: SpiffeId,
     /// The actor's Registry entry.
     pub entry: BackendName,
@@ -186,6 +189,97 @@ pub struct DecisionInput {
     pub context: CallContext,
 }
 
+/// The input has no canonical form, so no [`Permit`](crate::Permit) can be
+/// bound to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NotCanonical;
+
+/// Names the layout of the document that is hashed. A change to the layout
+/// takes a new name, so a digest of one layout is never taken for another.
+const DIGEST_FORMAT: &str = "tatarus-policy/decision-input/1";
+
+impl DecisionInput {
+    /// The SHA-256 digest of the RFC 8785 canonical form of every fact that
+    /// policy may read, which is every field of this value.
+    ///
+    /// Object members are ordered by the canonical form, so the order in
+    /// which a caller listed the members of `input` does not matter. Sets
+    /// (`scope`, `classes`, `approved_rules`) are written in sorted order.
+    ///
+    /// The result is an error for an input that has no canonical form: a
+    /// non-object, an object beyond the request limits, a number that is not
+    /// an integer (Cedar has no such value, so `evaluate` denies it as well),
+    /// or an integer beyond 2^53 - 1 in magnitude, which canonical JSON
+    /// refuses so that no two parsers can read it differently.
+    pub(crate) fn digest(&self) -> Result<Sha256Digest, NotCanonical> {
+        let context = &self.context;
+        check_bounds(&context.input, &context.arg_zones).map_err(|_| NotCanonical)?;
+        if has_float(&context.input) || has_float(&context.arg_zones) {
+            return Err(NotCanonical);
+        }
+        let tree = context.tree.effective();
+        let document = json!({
+            "format": DIGEST_FORMAT,
+            "principal": {
+                "id": self.principal.id.as_str(),
+                "entry": self.principal.entry.as_str(),
+                "trust_tier": self.principal.trust_tier.get(),
+                "autonomy_level": self.principal.autonomy_level.as_number(),
+            },
+            "action": match self.action {
+                PolicyAction::ToolsCall => ACTION_TOOLS_CALL,
+                PolicyAction::ToolsList => ACTION_TOOLS_LIST,
+            },
+            "resource": {
+                "namespace": self.resource.namespace.as_str(),
+                "backend": self.resource.backend.as_str(),
+                "name": self.resource.name.as_str(),
+                "classes": self.resource.classes.iter().map(|class| class.as_str()).collect::<Vec<_>>(),
+                "effect": self.resource.effect.as_str(),
+                "server_trust_tier": self.resource.server_trust_tier.get(),
+                "agentic": self.resource.agentic,
+            },
+            "context": {
+                "sub": context.sub.as_str(),
+                "scope": context.scope.iter().map(ScopeName::as_str).collect::<Vec<_>>(),
+                "tree": {
+                    "untrusted_content": tree.untrusted_content,
+                    "sensitive_data": tree.sensitive_data,
+                },
+                "input": context.input,
+                "arg_zones": context.arg_zones,
+                "record_in_task_scope": context.record_in_task_scope,
+                "mode": context.mode.as_str(),
+                "high_assurance": context.high_assurance,
+                "hops_left": context.hops_left,
+                "key_custody": context.key_custody.as_str(),
+                "approved_rules": context.approved_rules.iter().map(RuleId::as_str).collect::<Vec<_>>(),
+            },
+        });
+        let value = tatarus_canon::from_serde_json(&document).map_err(|_| NotCanonical)?;
+        Ok(tatarus_crypto::sha256(&tatarus_canon::to_canonical_bytes(
+            &value,
+        )))
+    }
+}
+
+/// Whether a number that is not an integer occurs anywhere in the value.
+/// The canonical form writes `1.0` and `1` alike, so a float must not reach
+/// it: two requests that a backend could tell apart would share a digest.
+/// The caller has applied [`check_bounds`], and the stack is explicit.
+fn has_float(value: &Value) -> bool {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Number(number) if number.is_f64() => return true,
+            Value::Object(members) => pending.extend(members.values()),
+            Value::Array(items) => pending.extend(items.iter()),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    false
+}
+
 /// A request translated for Cedar, apart from the approvals, which differ
 /// between the two evaluations of one decision.
 pub(crate) struct Prepared {
@@ -220,6 +314,7 @@ impl Prepared {
             principal.clone(),
             HashMap::from([
                 text("namespace", principal_namespace.as_str()),
+                text("trust_domain", input.principal.id.trust_domain()),
                 text("entry", input.principal.entry.as_str()),
                 long("trust_tier", input.principal.trust_tier.get()),
                 long("autonomy_level", input.principal.autonomy_level.as_number()),
@@ -408,6 +503,108 @@ mod tests {
             key_custody: KeyCustody::Hardware,
             approved_rules: VerifiedApprovals::none(),
         }
+    }
+
+    fn decision_input() -> DecisionInput {
+        DecisionInput {
+            principal: Principal {
+                id: SpiffeId::parse("spiffe://prod.example/ns/finance/sa/refund-bot").unwrap(),
+                entry: BackendName::parse("refund-bot").unwrap(),
+                trust_tier: TrustTier::new(1).unwrap(),
+                autonomy_level: AutonomyLevel::L3,
+            },
+            action: PolicyAction::ToolsCall,
+            resource: Tool {
+                namespace: Namespace::parse("finance").unwrap(),
+                backend: BackendName::parse("erp").unwrap(),
+                name: ToolName::parse("issue_refund").unwrap(),
+                classes: ActionClasses::from_recorded(Some(&[
+                    tatarus_core::ActionClass::InternalRecord,
+                ])),
+                effect: Effect::Additive,
+                server_trust_tier: TrustTier::new(1).unwrap(),
+                agentic: false,
+            },
+            context: context_with(
+                json!({ "note": "b", "dry_run": false }),
+                json!({ "note": 2 }),
+            ),
+        }
+    }
+
+    #[test]
+    fn the_digest_is_the_hash_of_the_canonical_document_in_this_layout() {
+        // Pins the layout that `Permit::covers` compares. A change to a name,
+        // to the nesting or to what is included changes every digest that was
+        // ever recorded in a receipt, so it must be a deliberate change, with
+        // a new `format` value.
+        let input = decision_input();
+        let effect = Effect::Additive.as_str();
+        let class = tatarus_core::ActionClass::InternalRecord.as_str();
+        let mode = EnforcementMode::Gateway.as_str();
+        let custody = KeyCustody::Hardware.as_str();
+        let expected = format!(
+            concat!(
+                r#"{{"action":"tools/call","#,
+                r#""context":{{"approved_rules":[],"arg_zones":{{"note":2}},"#,
+                r#""high_assurance":false,"hops_left":2,"#,
+                r#""input":{{"dry_run":false,"note":"b"}},"#,
+                r#""key_custody":"{custody}","mode":"{mode}","#,
+                r#""record_in_task_scope":true,"scope":[],"#,
+                r#""sub":"usr_3f9a1c2b7d4e5f60","#,
+                r#""tree":{{"sensitive_data":true,"untrusted_content":true}}}},"#,
+                r#""format":"tatarus-policy/decision-input/1","#,
+                r#""principal":{{"autonomy_level":3,"entry":"refund-bot","#,
+                r#""id":"spiffe://prod.example/ns/finance/sa/refund-bot","trust_tier":1}},"#,
+                r#""resource":{{"agentic":false,"backend":"erp","classes":["{class}"],"#,
+                r#""effect":"{effect}","name":"issue_refund","namespace":"finance","#,
+                r#""server_trust_tier":1}}}}"#,
+            ),
+            custody = custody,
+            mode = mode,
+            class = class,
+            effect = effect,
+        );
+        assert_eq!(
+            input.digest().unwrap(),
+            tatarus_crypto::sha256(expected.as_bytes())
+        );
+    }
+
+    #[test]
+    fn the_digest_does_not_depend_on_the_order_of_members_and_does_depend_on_values() {
+        let one = decision_input();
+        let mut other = decision_input();
+        other.context.input = json!({ "dry_run": false, "note": "b" });
+        assert_eq!(one.digest(), other.digest());
+        other.context.input = json!({ "dry_run": false, "note": "c" });
+        assert_ne!(one.digest(), other.digest());
+    }
+
+    #[test]
+    fn an_input_that_canonical_json_cannot_write_exactly_has_no_digest() {
+        for bad in [
+            json!({ "n": 1.5 }),
+            json!({ "n": 1.0 }),
+            json!({ "a": [{ "n": 2.5e-3 }] }),
+            json!({ "n": 9_007_199_254_740_993_i64 }),
+            json!({ "n": -9_007_199_254_740_993_i64 }),
+            json!({ "n": 18_446_744_073_709_551_615_u64 }),
+        ] {
+            let mut input = decision_input();
+            input.context.input = bad.clone();
+            assert_eq!(input.digest(), Err(NotCanonical), "{bad}");
+        }
+        let mut exact = decision_input();
+        exact.context.input =
+            json!({ "n": 9_007_199_254_740_991_i64, "m": -9_007_199_254_740_991_i64 });
+        assert!(exact.digest().is_ok());
+        let mut deep = decision_input();
+        deep.context.input = nested(JSON_MAX_DEPTH + 1);
+        assert_eq!(deep.digest(), Err(NotCanonical));
+        let mut not_an_object = decision_input();
+        not_an_object.context.arg_zones = json!([]);
+        assert_eq!(not_an_object.digest(), Err(NotCanonical));
     }
 
     #[test]

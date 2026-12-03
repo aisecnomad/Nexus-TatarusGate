@@ -21,7 +21,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::header::HOST;
 use http::uri::PathAndQuery;
-use http::{HeaderValue, Request, Response, Uri, Version};
+use http::{HeaderValue, Request, Response, StatusCode, Uri, Version};
 use hyper::body::{Body, Incoming};
 use hyper::client::conn::http1 as client_http1;
 use hyper::service::service_fn;
@@ -31,8 +31,8 @@ use tokio::time::Instant;
 
 use crate::client::{ClientError, RequestBody, SendFailure, deadline_after, drive, settle};
 use crate::server::{
-    ACCEPT_BACKOFF, Admission, BoxError, Connections, ServerLimits, ShutdownReport, http1_builder,
-    respond_within,
+    ACCEPT_BACKOFF, Admission, BoxError, ConnState, Connections, Lifetime, ServerLimits,
+    ShutdownReport, http1_builder, respond, supervise,
 };
 
 /// How many names are tried for the private directory a socket is created in.
@@ -40,6 +40,9 @@ const STAGING_ATTEMPTS: u32 = 16;
 /// The name of the socket inside its staging directory. Short, because a
 /// socket path is limited to about a hundred bytes.
 const STAGED_NAME: &str = "s";
+/// The name an abandoned socket is moved to, inside the staging directory,
+/// to be examined and removed.
+const STALE_NAME: &str = "old";
 
 /// Why a socket could not be set up.
 #[derive(Debug, thiserror::Error)]
@@ -138,7 +141,8 @@ impl UdsPeer {
 ///
 /// Binding and serving are separate so that a service knows its socket exists
 /// with the right permissions before it reports itself ready. The socket file
-/// is removed when the listener is dropped.
+/// is removed when the listener is dropped, and only if it is still the file
+/// this listener created.
 #[derive(Debug)]
 pub struct UdsListener {
     listener: StdUnixListener,
@@ -151,21 +155,63 @@ impl UdsListener {
     /// Creates a listening socket at `path` with the permissions of `mode`.
     ///
     /// The socket is created inside a new directory that only this user can
-    /// enter, given its permissions there, and only then moved to `path`. No
-    /// other user can connect to it between creation and the permission
-    /// change, whatever the process umask is.
+    /// enter, given its permissions there, and only then linked into `path`.
+    /// No other user can connect to it between creation and the permission
+    /// change, whatever the process umask is. The device and inode of the
+    /// socket are recorded before it is linked, so that [`Drop`] removes
+    /// exactly the file created here.
     ///
     /// A socket already at `path` is replaced when nothing answers on it. A
     /// socket something answers on is an error, and so is anything at `path`
     /// that is not a socket: it is never removed.
     ///
-    /// The directory that holds `path` must be writable only by users who
-    /// are trusted to replace the socket.
+    /// # How the path is taken, and what is left to the directory's owner
+    ///
+    /// Without `unsafe` code the one atomic "create unless it exists"
+    /// operation the standard library offers for an existing file is
+    /// `hard_link`, which fails if the destination exists. (`renameat2` with
+    /// `RENAME_NOREPLACE` is the usual tool and needs `libc`.) So the socket
+    /// is linked into `path` and the staged name removed, and a plain
+    /// `rename` over `path`, which replaces whatever is there, is never used.
+    ///
+    /// An abandoned socket is replaced in four steps. It is probed, and
+    /// only "connection refused" counts as abandoned. It is then renamed into
+    /// the private staging directory, where nobody else can touch it, and
+    /// examined there again: it must be a socket with the device and inode
+    /// that were probed, and it must still refuse connections. Only then is
+    /// it removed. Anything else that turns out to have been moved (a file or
+    /// a live socket put at `path` after the probe) is linked back and left
+    /// alone, and the bind fails.
+    ///
+    /// The residual race needs write access to the directory that holds
+    /// `path`, which is the access it takes to replace the socket anyway:
+    /// between the probe and the rename into staging, and again between
+    /// `Drop` reading the file's inode and removing it, such a user can swap
+    /// the path. The effect is bounded to that directory: a live socket
+    /// moved aside is back within microseconds, and `Drop` can remove a file
+    /// that was swapped in during the same few microseconds. The directory
+    /// that holds `path` must be writable only by users who are trusted to
+    /// replace the socket.
+    ///
+    /// The file system of the directory must support hard links. If it does
+    /// not (some network and FUSE file systems), the bind fails with
+    /// [`UdsError::Io`] and nothing is created at `path`: falling back to a
+    /// replacing rename would quietly bring the race back.
     ///
     /// # Errors
     /// Returns [`UdsError`] as described above, or when the operating system
     /// refuses a step.
     pub fn bind(path: &Path, mode: SocketMode) -> Result<Self, UdsError> {
+        Self::bind_with(path, mode, &mut Quiet)
+    }
+
+    /// [`UdsListener::bind`], with `race` given the chance to act at each of
+    /// the moments at which another user of the directory could.
+    fn bind_with<R: Interleave>(
+        path: &Path,
+        mode: SocketMode,
+        race: &mut R,
+    ) -> Result<Self, UdsError> {
         let io_error = |source| UdsError::Io {
             path: path.to_owned(),
             source,
@@ -180,50 +226,32 @@ impl UdsListener {
             Some(_) | None => Path::new("."),
         };
 
-        match fs::symlink_metadata(path) {
-            Ok(existing) => {
-                if !existing.file_type().is_socket() {
-                    return Err(UdsError::NotASocket {
-                        path: path.to_owned(),
-                    });
-                }
-                // Only "connection refused" proves that nobody listens. Any
-                // other answer, success included, leaves the socket alone.
-                let abandoned = matches!(
-                    StdUnixStream::connect(path),
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused
-                );
-                if !abandoned {
-                    return Err(UdsError::InUse {
-                        path: path.to_owned(),
-                    });
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_error(error)),
-        }
+        // Looking first is not what makes this safe, but it means the common
+        // mistake, a second instance started on a live socket, is refused
+        // without anything being created or moved.
+        refuse_unless_replaceable(path)?;
 
         let staging = create_staging(parent).map_err(io_error)?;
         let staged = staging.join(STAGED_NAME);
-        let bound = bind_and_move(&staged, path, mode);
-        // The staging directory goes whether or not the socket was moved out
-        // of it. A leftover is harmless and is reported, not fatal.
-        if bound.is_err()
-            && let Err(error) = fs::remove_file(&staged)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            tracing::debug!(%error, "could not remove a staged socket");
+        let installed = install(&staged, &staging.join(STALE_NAME), path, mode, race);
+        // The staging directory goes whether or not the socket was installed.
+        // A leftover is harmless and is reported, not fatal.
+        for leftover in [&staged, &staging.join(STALE_NAME)] {
+            if let Err(error) = fs::remove_file(leftover)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                tracing::debug!(%error, "could not remove a file from the staging directory");
+            }
         }
         if let Err(error) = fs::remove_dir(&staging) {
             tracing::warn!(%error, directory = ?staging, "could not remove a staging directory");
         }
-        let listener = bound.map_err(io_error)?;
-        let metadata = fs::symlink_metadata(path).map_err(io_error)?;
+        let (listener, device, inode) = installed?;
         Ok(Self {
             listener,
             path: path.to_owned(),
-            device: metadata.dev(),
-            inode: metadata.ino(),
+            device,
+            inode,
         })
     }
 
@@ -237,8 +265,10 @@ impl UdsListener {
 impl Drop for UdsListener {
     fn drop(&mut self) {
         // Remove the file only if it is still the socket created here. A
-        // successor that replaced it keeps its own.
+        // successor that replaced it keeps its own. The check and the removal
+        // are two steps; see the residual race at [`UdsListener::bind`].
         if let Ok(metadata) = fs::symlink_metadata(&self.path)
+            && metadata.file_type().is_socket()
             && metadata.dev() == self.device
             && metadata.ino() == self.inode
             && let Err(error) = fs::remove_file(&self.path)
@@ -246,6 +276,56 @@ impl Drop for UdsListener {
             tracing::debug!(%error, "could not remove the socket file");
         }
     }
+}
+
+/// The moments at which a user who can write to the socket's directory could
+/// change what is at the path. Production code does nothing at them; a test
+/// acts at them, so that the outcome of each race is checked and not argued.
+trait Interleave {
+    /// After an abandoned socket was probed, before it is moved aside.
+    fn after_probe(&mut self, _path: &Path) {}
+    /// After the new socket was linked into the path, before the listener is
+    /// returned.
+    fn after_link(&mut self, _path: &Path) {}
+}
+
+/// No interference.
+struct Quiet;
+
+impl Interleave for Quiet {}
+
+/// Refuses unless the path holds nothing or a socket that nobody answers on.
+fn refuse_unless_replaceable(path: &Path) -> Result<(), UdsError> {
+    match fs::symlink_metadata(path) {
+        Ok(existing) => {
+            if !existing.file_type().is_socket() {
+                return Err(UdsError::NotASocket {
+                    path: path.to_owned(),
+                });
+            }
+            if refuses_connections(path) {
+                Ok(())
+            } else {
+                Err(UdsError::InUse {
+                    path: path.to_owned(),
+                })
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(UdsError::Io {
+            path: path.to_owned(),
+            source: error,
+        }),
+    }
+}
+
+/// Whether nobody listens at `path`. Only "connection refused" proves that:
+/// any other answer, success included, leaves the socket alone.
+fn refuses_connections(path: &Path) -> bool {
+    matches!(
+        StdUnixStream::connect(path),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused
+    )
 }
 
 /// Creates a directory under `parent` that only this user can enter.
@@ -264,15 +344,119 @@ fn create_staging(parent: &Path) -> io::Result<PathBuf> {
     Err(io::Error::from(io::ErrorKind::AlreadyExists))
 }
 
-/// Binds a socket at `staged`, restricts it and moves it to `path`.
-fn bind_and_move(staged: &Path, path: &Path, mode: SocketMode) -> io::Result<StdUnixListener> {
-    let listener = StdUnixListener::bind(staged)?;
-    fs::set_permissions(staged, fs::Permissions::from_mode(mode.bits()))?;
-    // A rename is atomic and replaces an abandoned socket in one step, so
-    // there is no moment at which `path` names nothing.
-    fs::rename(staged, path)?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
+/// Binds a socket at `staged`, restricts it, and links it to `path` without
+/// replacing anything. Returns the listener with the device and inode of the
+/// socket that was created, read before it was visible at `path`.
+fn install<R: Interleave>(
+    staged: &Path,
+    stale: &Path,
+    path: &Path,
+    mode: SocketMode,
+    race: &mut R,
+) -> Result<(StdUnixListener, u64, u64), UdsError> {
+    let io_error = |source| UdsError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let listener = StdUnixListener::bind(staged).map_err(io_error)?;
+    fs::set_permissions(staged, fs::Permissions::from_mode(mode.bits())).map_err(io_error)?;
+    let created = fs::symlink_metadata(staged).map_err(io_error)?;
+    if !created.file_type().is_socket() {
+        // The private directory held something else under our own name.
+        return Err(io_error(io::Error::from(io::ErrorKind::InvalidData)));
+    }
+
+    if let Err(error) = fs::hard_link(staged, path) {
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(io_error(error));
+        }
+        // Something is there. It is replaced only if it is an abandoned
+        // socket, and then the path is taken again, once: a second collision
+        // means somebody else is binding the same path at this moment.
+        retire_abandoned(path, stale, race)?;
+        fs::hard_link(staged, path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                UdsError::InUse {
+                    path: path.to_owned(),
+                }
+            } else {
+                io_error(error)
+            }
+        })?;
+    }
+    race.after_link(path);
+    listener.set_nonblocking(true).map_err(io_error)?;
+    Ok((listener, created.dev(), created.ino()))
+}
+
+/// Removes the abandoned socket at `path`, and nothing else.
+///
+/// The object is first moved into the private directory at `stale`, so that
+/// what is examined is what is removed. If it is not the socket that was
+/// probed, or it answers now, it is linked back.
+fn retire_abandoned<R: Interleave>(
+    path: &Path,
+    stale: &Path,
+    race: &mut R,
+) -> Result<(), UdsError> {
+    let io_error = |source| UdsError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let probed = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        // Gone since the link attempt: the next attempt takes the path.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error(error)),
+    };
+    if !probed.file_type().is_socket() {
+        return Err(UdsError::NotASocket {
+            path: path.to_owned(),
+        });
+    }
+    if !refuses_connections(path) {
+        return Err(UdsError::InUse {
+            path: path.to_owned(),
+        });
+    }
+
+    race.after_probe(path);
+    match fs::rename(path, stale) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error(error)),
+    }
+    let moved = fs::symlink_metadata(stale).map_err(io_error)?;
+    let same_socket = moved.file_type().is_socket()
+        && moved.dev() == probed.dev()
+        && moved.ino() == probed.ino()
+        && refuses_connections(stale);
+    if same_socket {
+        return fs::remove_file(stale).map_err(io_error);
+    }
+
+    // Not what was probed: put it back and leave it alone.
+    let restored = if moved.file_type().is_dir() {
+        fs::rename(stale, path)
+    } else {
+        fs::hard_link(stale, path).and_then(|()| fs::remove_file(stale))
+    };
+    if let Err(error) = restored {
+        tracing::error!(
+            %error,
+            moved_to = ?stale,
+            "a file that replaced a socket could not be put back; it was not removed"
+        );
+    }
+    Err(if moved.file_type().is_socket() {
+        UdsError::InUse {
+            path: path.to_owned(),
+        }
+    } else {
+        UdsError::NotASocket {
+            path: path.to_owned(),
+        }
+    })
 }
 
 /// Serves HTTP/1.1 on a Unix socket until `shutdown` resolves, then drains.
@@ -311,7 +495,7 @@ where
             path: listener.path.clone(),
             source,
         })?;
-    let mut connections = Connections::new(limits.max_connections);
+    let mut connections = Connections::new(&limits);
     let mut shutdown = pin!(shutdown);
     loop {
         tokio::select! {
@@ -336,8 +520,9 @@ where
                         );
                         continue;
                     }
+                    // A refusal is counted inside `admit`; nothing is logged for
+                    // each one.
                     let Some(admission) = connections.admit() else {
-                        tracing::warn!("connection limit reached; connection refused");
                         continue;
                     };
                     connections.spawn(connection(stream, peer, limits, handler.clone(), admission));
@@ -357,6 +542,10 @@ where
 }
 
 /// Serves one accepted and checked connection.
+///
+/// The limits that end a connection apply as they do over TLS, except that a
+/// local peer has no certificate to lapse and a per-peer cap would only
+/// repeat `max_connections`: the policy admits one user.
 async fn connection<H, Fut, B>(
     stream: UnixStream,
     peer: UdsPeer,
@@ -371,12 +560,31 @@ async fn connection<H, Fut, B>(
 {
     let Admission {
         permit: _permit,
-        watcher,
+        shutdown,
+        ..
     } = admission;
-    let service =
-        service_fn(move |request| respond_within(limits.request_timeout, handler(request, peer)));
-    let serving = http1_builder(&limits).serve_connection(TokioIo::new(stream), service);
-    if let Err(error) = watcher.watch(serving).await {
+    let state = ConnState::new();
+    let service = {
+        let state = state.clone();
+        service_fn(move |request| {
+            let guard = state.begin();
+            let cutting = state.abort_signal();
+            respond(
+                limits.request_timeout,
+                guard,
+                cutting,
+                Ok::<_, StatusCode>(handler(request, peer)),
+            )
+        })
+    };
+    let serving = supervise(
+        http1_builder(&limits).serve_connection(TokioIo::new(stream), service),
+        shutdown,
+        state,
+        Lifetime::from(&limits),
+        || None,
+    );
+    if let Err(error) = serving.await {
         tracing::debug!(uid = peer.uid, %error, "connection ended with an error");
     }
 }
@@ -486,6 +694,158 @@ mod tests {
     use http_body_util::Full;
 
     use super::*;
+
+    /// Does `act` at the chosen moment of a bind.
+    enum Swap<F: FnMut(&Path)> {
+        AfterProbe(F),
+        AfterLink(F),
+    }
+
+    impl<F: FnMut(&Path)> Interleave for Swap<F> {
+        fn after_probe(&mut self, path: &Path) {
+            if let Self::AfterProbe(act) = self {
+                act(path);
+            }
+        }
+
+        fn after_link(&mut self, path: &Path) {
+            if let Self::AfterLink(act) = self {
+                act(path);
+            }
+        }
+    }
+
+    /// A socket file at `path` that nothing listens on.
+    fn abandoned_socket(path: &Path) {
+        drop(StdUnixListener::bind(path).unwrap());
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_swapped_in_after_the_probe_is_put_back_and_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        abandoned_socket(&path);
+        let mut race = Swap::AfterProbe(|path: &Path| {
+            fs::remove_file(path).unwrap();
+            fs::write(path, b"precious").unwrap();
+        });
+        let error = UdsListener::bind_with(&path, SocketMode::OwnerOnly, &mut race).unwrap_err();
+        assert!(matches!(error, UdsError::NotASocket { .. }), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"precious");
+        assert_eq!(names(dir.path()), ["s.sock"], "nothing is left behind");
+    }
+
+    #[test]
+    fn a_directory_swapped_in_after_the_probe_is_put_back_with_its_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        abandoned_socket(&path);
+        let mut race = Swap::AfterProbe(|path: &Path| {
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("inside"), b"precious").unwrap();
+        });
+        let error = UdsListener::bind_with(&path, SocketMode::OwnerOnly, &mut race).unwrap_err();
+        assert!(matches!(error, UdsError::NotASocket { .. }), "{error:?}");
+        assert_eq!(fs::read(path.join("inside")).unwrap(), b"precious");
+        assert_eq!(names(dir.path()), ["s.sock"]);
+    }
+
+    #[test]
+    fn a_live_socket_swapped_in_after_the_probe_is_put_back_and_still_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        abandoned_socket(&path);
+        let live = std::cell::RefCell::new(None);
+        let mut race = Swap::AfterProbe(|path: &Path| {
+            fs::remove_file(path).unwrap();
+            *live.borrow_mut() = Some(StdUnixListener::bind(path).unwrap());
+        });
+        let error = UdsListener::bind_with(&path, SocketMode::OwnerOnly, &mut race).unwrap_err();
+        assert!(matches!(error, UdsError::InUse { .. }), "{error:?}");
+        assert!(
+            StdUnixStream::connect(&path).is_ok(),
+            "the live socket was lost"
+        );
+        assert_eq!(names(dir.path()), ["s.sock"]);
+    }
+
+    #[test]
+    fn another_abandoned_socket_swapped_in_after_the_probe_is_not_the_one_that_was_probed() {
+        // Same kind of file, different object: the identity of the probed
+        // socket is what is checked, not only that it is a socket.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        abandoned_socket(&path);
+        let probed = fs::symlink_metadata(&path).unwrap().ino();
+        let mut race = Swap::AfterProbe(|path: &Path| {
+            // The replacement is created before the original is removed, so
+            // the two cannot share an inode number.
+            let other = path.with_extension("other");
+            abandoned_socket(&other);
+            fs::rename(&other, path).unwrap();
+        });
+        let error = UdsListener::bind_with(&path, SocketMode::OwnerOnly, &mut race).unwrap_err();
+        assert!(matches!(error, UdsError::InUse { .. }), "{error:?}");
+        let kept = fs::symlink_metadata(&path).unwrap();
+        assert!(kept.file_type().is_socket());
+        assert_ne!(kept.ino(), probed, "the swapped-in socket was removed");
+        assert_eq!(names(dir.path()), ["s.sock"]);
+    }
+
+    #[test]
+    fn the_abandoned_socket_that_was_probed_is_replaced_and_nothing_is_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        abandoned_socket(&path);
+        let listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
+        assert_eq!(names(dir.path()), ["s.sock"]);
+        // The socket answers at the new path although it was bound under a
+        // staging name and linked in.
+        let connected = StdUnixStream::connect(&path);
+        assert!(connected.is_ok(), "{connected:?}");
+        drop(listener);
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn the_recorded_inode_is_the_one_created_here_even_if_the_path_is_swapped_at_once() {
+        // The identity is read from the socket before it is linked in. A
+        // user who swaps the path the moment after the link therefore cannot
+        // make `Drop` remove their file by having it recorded.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let mut race = Swap::AfterLink(|path: &Path| {
+            fs::remove_file(path).unwrap();
+            fs::write(path, b"theirs").unwrap();
+        });
+        let listener = UdsListener::bind_with(&path, SocketMode::OwnerOnly, &mut race).unwrap();
+        drop(listener);
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn a_socket_swapped_for_another_socket_at_once_is_not_removed_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let theirs = std::cell::RefCell::new(None);
+        let mut race = Swap::AfterLink(|path: &Path| {
+            fs::remove_file(path).unwrap();
+            *theirs.borrow_mut() = Some(StdUnixListener::bind(path).unwrap());
+        });
+        let listener = UdsListener::bind_with(&path, SocketMode::OwnerOnly, &mut race).unwrap();
+        drop(listener);
+        assert!(StdUnixStream::connect(&path).is_ok());
+    }
 
     #[test]
     fn the_policy_matches_on_user_and_optionally_on_group() {

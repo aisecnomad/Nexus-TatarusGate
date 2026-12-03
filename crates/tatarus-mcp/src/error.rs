@@ -114,6 +114,19 @@ pub enum RequestError {
     /// The message is a JSON-RPC response sent by the client.
     #[error("the message is a response, not a request")]
     ClientResponse,
+    /// A legacy request other than `initialize` has no session header. The
+    /// gateway always mints a session identifier, so a client that lacks one
+    /// has skipped the handshake.
+    #[error("the request has no session")]
+    MissingSession,
+    /// The session header occurs more than once or is not a valid identifier.
+    #[error("the session header is not valid")]
+    BadSession,
+    /// A legacy request other than `initialize` has no `MCP-Protocol-Version`
+    /// header. The revision it is in cannot be told, and the specification's
+    /// default for such a request (2025-03-26) is not supported.
+    #[error("the request does not name its protocol revision")]
+    MissingProtocolVersion,
     /// The method is not on the allowlist of the era the request is in.
     #[error("the method is not mediated")]
     UnsupportedMethod,
@@ -169,6 +182,9 @@ impl RequestError {
             | Self::UnknownMember
             | Self::EraConflict
             | Self::EraUnknown
+            | Self::MissingSession
+            | Self::BadSession
+            | Self::MissingProtocolVersion
             | Self::MissingMeta
             | Self::BadMeta => Reason::MalformedRequest,
             Self::ClientResponse | Self::UnsupportedMethod | Self::UnsupportedRevision => {

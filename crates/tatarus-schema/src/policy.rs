@@ -15,7 +15,7 @@
 
 use tatarus_canon::Value;
 
-use crate::model::{Node, NodeId, Rules, TypeSet};
+use crate::model::{CompiledSchema, Node, NodeId, Rules, TypeSet};
 use crate::text::{Seg, pointer_for_message};
 
 /// How many records may be nested below the input record. `input.a.b.c` may
@@ -205,10 +205,10 @@ impl<'n> Derive<'n> {
         if let Some(types) = rules.types {
             let nullable = types.has(TypeSet::NULL);
             let rest = types.without(TypeSet::NULL);
-            if rest.has(TypeSet::OBJECT) && rest == TypeSet::of(TypeSet::OBJECT) {
+            if rest == TypeSet::of(TypeSet::OBJECT) {
                 return self.object(rules, nesting, nullable, path);
             }
-            let ty = if rest.has(TypeSet::ARRAY) && rest == TypeSet::of(TypeSet::ARRAY) {
+            let ty = if rest == TypeSet::of(TypeSet::ARRAY) {
                 self.set_of(rules)
             } else {
                 scalar_of(rest)
@@ -364,6 +364,36 @@ fn is_identifier(name: &str) -> bool {
         .next()
         .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The type of the record that policy reads as `context.input`, derived from
+/// the top-level `properties` of the schema.
+///
+/// The derivation runs once, in [`compile`](crate::compile). A property is
+/// readable when, after following a local `$ref` and taking the nullable
+/// form (`anyOf: [T, {"type": "null"}]` or `"type": [T, "null"]`) apart, its
+/// subschema is one of:
+///
+/// - `"type": "string"`, or an `enum` of strings: [`PolicyType::String`];
+/// - `"type": "boolean"`: [`PolicyType::Bool`];
+/// - `"type": "integer"`: [`PolicyType::Long`];
+/// - `"type": "number"`: [`PolicyType::Decimal`], an exact decimal with four
+///   fractional digits;
+/// - `"type": "array"` whose `items` is one of the scalars above and that has
+///   no `prefixItems`: a [`PolicyType::Set`] of it;
+/// - `"type": "object"` with readable properties, nested at most three
+///   records deep: a [`PolicyType::Record`].
+///
+/// Every other property is opaque. A property is optional in the record
+/// unless the schema requires it and it cannot be null, because an absent
+/// property and a null are both absent in the projection, and a Cedar policy
+/// has to test with `has` before it reads either.
+///
+/// The list of properties that are left out, with the reason for each, is
+/// [`CompiledSchema::opaque_properties`].
+#[must_use]
+pub fn policy_type(schema: &CompiledSchema) -> PolicyType {
+    schema.policy.clone()
 }
 
 /// The type in Cedar schema syntax, as it is written inside the `input`

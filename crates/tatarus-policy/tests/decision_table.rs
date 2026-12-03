@@ -626,7 +626,7 @@ fn a_store_refuses_two_bundles_for_one_namespace() {
     let a = TeamPolicy::load(namespace("finance"), &source(&schema, PERMIT_REFUNDS, 2)).unwrap();
     let b = TeamPolicy::load(namespace("finance"), &source(&schema, "", 3)).unwrap();
     assert_eq!(
-        PolicyStore::new(floor, [a, b]).unwrap_err(),
+        PolicyStore::new(common::trust_domain(), floor, [a, b]).unwrap_err(),
         StoreError::DuplicateTeam(namespace("finance"))
     );
 }
@@ -638,14 +638,14 @@ fn a_store_refuses_a_team_bundle_validated_against_another_schema() {
     let floor = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
     let team = TeamPolicy::load(namespace("finance"), &source(&base, "", 2)).unwrap();
     assert_eq!(
-        PolicyStore::new(floor, [team]).unwrap_err(),
+        PolicyStore::new(common::trust_domain(), floor, [team]).unwrap_err(),
         StoreError::SchemaMismatch(namespace("finance"))
     );
     // The same schema text parsed twice is the same schema.
     let again = common::schema();
     let floor = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
     let team = TeamPolicy::load(namespace("finance"), &source(&again, "", 2)).unwrap();
-    assert!(PolicyStore::new(floor, [team]).is_ok());
+    assert!(PolicyStore::new(common::trust_domain(), floor, [team]).is_ok());
 }
 
 #[test]
@@ -657,7 +657,7 @@ fn arguments_are_readable_only_through_the_schema() {
     let permit_all =
         r#"@id("all") permit (principal, action == Tatarus::Action::"tools/call", resource);"#;
     let team = TeamPolicy::load(namespace("finance"), &source(&base, permit_all, 2)).unwrap();
-    let store = PolicyStore::new(floor, [team]).unwrap();
+    let store = PolicyStore::new(common::trust_domain(), floor, [team]).unwrap();
     assert_eq!(store.schema().text(), BASE_SCHEMA);
 
     expect_allow(evaluate(&store, &input()));

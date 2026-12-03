@@ -128,11 +128,6 @@ impl TypeSet {
         Self(self.0 & !bit)
     }
 
-    /// The set, as the bits that are in it.
-    pub(crate) const fn bits(self) -> u8 {
-        self.0
-    }
-
     /// Whether the value has one of the types: `integer` accepts any number
     /// with a zero fractional part, as the standard says, so `1.0` is one.
     pub(crate) fn matches(self, value: &Value) -> bool {

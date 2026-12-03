@@ -13,6 +13,8 @@ categories.workspace = true
 
 [dependencies]
 tatarus-core.workspace = true
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
 cedar-policy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

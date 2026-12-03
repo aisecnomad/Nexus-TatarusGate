@@ -9,6 +9,8 @@ mod client_semantics;
 #[cfg(test)]
 mod common;
 #[cfg(test)]
+mod connection_limits;
+#[cfg(test)]
 mod handshake;
 #[cfg(test)]
 mod http_server;

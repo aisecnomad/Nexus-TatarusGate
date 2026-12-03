@@ -27,7 +27,9 @@ pub enum ImplementationError {
     #[error("the implementation description is not a name and a version")]
     Shape,
     /// A field is empty, longer than 256 bytes or has a control character.
-    #[error("a field of the implementation description is empty, too long or has control characters")]
+    #[error(
+        "a field of the implementation description is empty, too long or has control characters"
+    )]
     Field,
 }
 
@@ -90,7 +92,13 @@ impl Implementation {
                 }
                 Some(title.clone())
             }
-            Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
+            Some(
+                Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::Array(_)
+                | Value::Object(_),
+            ) => {
                 return Err(ImplementationError::Shape);
             }
         };
@@ -180,7 +188,11 @@ impl TraceContext {
         self.baggage.as_deref()
     }
 
-    fn read(meta: &Object, key: &str, valid: fn(&str) -> bool) -> Result<Option<String>, RequestError> {
+    fn read(
+        meta: &Object,
+        key: &str,
+        valid: fn(&str) -> bool,
+    ) -> Result<Option<String>, RequestError> {
         match meta.get(key) {
             None => Ok(None),
             Some(Value::String(text)) if valid(text) => Ok(Some(text.clone())),
@@ -237,7 +249,7 @@ const LOG_LEVELS: [&str; 8] = [
     "emergency",
 ];
 
-fn is_progress_token(value: &Value) -> bool {
+pub(crate) fn is_progress_token(value: &Value) -> bool {
     match value {
         Value::String(_) => true,
         Value::Number(number) => number.as_i64().is_some(),
@@ -256,7 +268,13 @@ impl ModernMeta {
         let version = match meta.get(KEY_PROTOCOL_VERSION) {
             None => return Err(RequestError::MissingMeta),
             Some(Value::String(version)) => version,
-            Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
+            Some(
+                Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::Array(_)
+                | Value::Object(_),
+            ) => {
                 return Err(RequestError::BadMeta);
             }
         };
@@ -267,7 +285,13 @@ impl ModernMeta {
         let capabilities = match meta.get(KEY_CLIENT_CAPABILITIES) {
             None => return Err(RequestError::MissingMeta),
             Some(Value::Object(capabilities)) => capabilities,
-            Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_)) => {
+            Some(
+                Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::Array(_),
+            ) => {
                 return Err(RequestError::BadMeta);
             }
         };
@@ -288,10 +312,11 @@ impl ModernMeta {
                 | Value::Object(_),
             ) => return Err(RequestError::BadMeta),
         }
-        if let Some(token) = meta.get("progressToken") {
-            if !is_progress_token(token) {
-                return Err(RequestError::BadMeta);
-            }
+        if meta
+            .get("progressToken")
+            .is_some_and(|token| !is_progress_token(token))
+        {
+            return Err(RequestError::BadMeta);
         }
         Ok(Self {
             revision,
@@ -336,13 +361,17 @@ pub(crate) fn declares_url_elicitation(capabilities: &Object) -> Result<bool, Re
         Some(Value::Object(elicitation)) => match elicitation.get("url") {
             None => Ok(false),
             Some(Value::Object(_)) => Ok(true),
-            Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_)) => {
-                Err(RequestError::BadMeta)
-            }
+            Some(
+                Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::Array(_),
+            ) => Err(RequestError::BadMeta),
         },
-        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_)) => {
-            Err(RequestError::BadMeta)
-        }
+        Some(
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_),
+        ) => Err(RequestError::BadMeta),
     }
 }
 
@@ -353,10 +382,10 @@ mod tests {
     use super::*;
 
     fn meta(text: &str) -> Object {
-        match parse(text.as_bytes(), &Limits::DEFAULT).unwrap() {
-            Value::Object(object) => object,
-            other => panic!("not an object: {other:?}"),
-        }
+        let Value::Object(object) = parse(text.as_bytes(), &Limits::DEFAULT).unwrap() else {
+            panic!("not an object");
+        };
+        object
     }
 
     const MIN: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
@@ -372,10 +401,19 @@ mod tests {
     #[test]
     fn the_version_and_the_capabilities_are_required() {
         let only_caps = r#"{"io.modelcontextprotocol/clientCapabilities":{}}"#;
-        assert_eq!(ModernMeta::parse(&meta(only_caps)), Err(RequestError::MissingMeta));
+        assert_eq!(
+            ModernMeta::parse(&meta(only_caps)),
+            Err(RequestError::MissingMeta)
+        );
         let only_version = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}"#;
-        assert_eq!(ModernMeta::parse(&meta(only_version)), Err(RequestError::MissingMeta));
-        assert_eq!(ModernMeta::parse(&meta("{}")), Err(RequestError::MissingMeta));
+        assert_eq!(
+            ModernMeta::parse(&meta(only_version)),
+            Err(RequestError::MissingMeta)
+        );
+        assert_eq!(
+            ModernMeta::parse(&meta("{}")),
+            Err(RequestError::MissingMeta)
+        );
     }
 
     #[test]
@@ -403,11 +441,30 @@ mod tests {
             ModernMeta::parse(&meta(&text))
         };
         assert!(!with("{}").unwrap().declares_url_elicitation());
-        assert!(!with(r#"{"elicitation":{}}"#).unwrap().declares_url_elicitation());
-        assert!(!with(r#"{"elicitation":{"form":{}}}"#).unwrap().declares_url_elicitation());
-        assert!(with(r#"{"elicitation":{"url":{}}}"#).unwrap().declares_url_elicitation());
-        assert!(with(r#"{"elicitation":{"form":{},"url":{}}}"#).unwrap().declares_url_elicitation());
-        assert_eq!(with(r#"{"elicitation":{"url":true}}"#), Err(RequestError::BadMeta));
+        assert!(
+            !with(r#"{"elicitation":{}}"#)
+                .unwrap()
+                .declares_url_elicitation()
+        );
+        assert!(
+            !with(r#"{"elicitation":{"form":{}}}"#)
+                .unwrap()
+                .declares_url_elicitation()
+        );
+        assert!(
+            with(r#"{"elicitation":{"url":{}}}"#)
+                .unwrap()
+                .declares_url_elicitation()
+        );
+        assert!(
+            with(r#"{"elicitation":{"form":{},"url":{}}}"#)
+                .unwrap()
+                .declares_url_elicitation()
+        );
+        assert_eq!(
+            with(r#"{"elicitation":{"url":true}}"#),
+            Err(RequestError::BadMeta)
+        );
         assert_eq!(with(r#"{"elicitation":true}"#), Err(RequestError::BadMeta));
     }
 
@@ -421,7 +478,10 @@ mod tests {
         let bad = text.replace("00f067aa0ba902b7", "0000000000000000");
         assert_eq!(ModernMeta::parse(&meta(&bad)), Err(RequestError::BadMeta));
         let not_text = text.replace(r#""baggage":"k=v""#, r#""baggage":5"#);
-        assert_eq!(ModernMeta::parse(&meta(&not_text)), Err(RequestError::BadMeta));
+        assert_eq!(
+            ModernMeta::parse(&meta(&not_text)),
+            Err(RequestError::BadMeta)
+        );
     }
 
     #[test]
@@ -431,7 +491,12 @@ mod tests {
                 r#"{{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{{}},{extra}}}"#
             )
         };
-        assert!(ModernMeta::parse(&meta(&base(r#""io.modelcontextprotocol/logLevel":"debug""#))).is_ok());
+        assert!(
+            ModernMeta::parse(&meta(&base(
+                r#""io.modelcontextprotocol/logLevel":"debug""#
+            )))
+            .is_ok()
+        );
         for bad in [
             r#""io.modelcontextprotocol/logLevel":"verbose""#,
             r#""io.modelcontextprotocol/logLevel":3"#,
@@ -440,7 +505,11 @@ mod tests {
             r#""io.modelcontextprotocol/clientInfo":"x""#,
             r#""io.modelcontextprotocol/clientInfo":{"name":"x"}"#,
         ] {
-            assert_eq!(ModernMeta::parse(&meta(&base(bad))), Err(RequestError::BadMeta), "{bad}");
+            assert_eq!(
+                ModernMeta::parse(&meta(&base(bad))),
+                Err(RequestError::BadMeta),
+                "{bad}"
+            );
         }
         assert!(ModernMeta::parse(&meta(&base(r#""progressToken":"abc""#))).is_ok());
         assert!(ModernMeta::parse(&meta(&base(r#""com.example/other":{"any":"thing"}"#))).is_ok());
@@ -449,11 +518,24 @@ mod tests {
     #[test]
     fn implementation_fields_are_bounded() {
         assert!(Implementation::new("gw", "1.0").is_ok());
-        assert_eq!(Implementation::new("", "1"), Err(ImplementationError::Field));
-        assert_eq!(Implementation::new("a\nb", "1"), Err(ImplementationError::Field));
+        assert_eq!(
+            Implementation::new("", "1"),
+            Err(ImplementationError::Field)
+        );
+        assert_eq!(
+            Implementation::new("a\nb", "1"),
+            Err(ImplementationError::Field)
+        );
         let long = "a".repeat(MAX_IMPLEMENTATION_FIELD_BYTES + 1);
-        assert_eq!(Implementation::new(&long, "1"), Err(ImplementationError::Field));
-        let value = parse(br#"{"name":"n","version":"v","title":"T","icons":[{"src":"x"}],"websiteUrl":"u"}"#, &Limits::DEFAULT).unwrap();
+        assert_eq!(
+            Implementation::new(&long, "1"),
+            Err(ImplementationError::Field)
+        );
+        let value = parse(
+            br#"{"name":"n","version":"v","title":"T","icons":[{"src":"x"}],"websiteUrl":"u"}"#,
+            &Limits::DEFAULT,
+        )
+        .unwrap();
         let parsed = Implementation::parse(&value).unwrap();
         assert_eq!(parsed.title(), Some("T"));
         // Icons and the website are not kept.

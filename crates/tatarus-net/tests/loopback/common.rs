@@ -620,3 +620,111 @@ pub(crate) async fn our_connect(
     stream.read_exact(&mut byte).await.ok()?;
     Some((byte.to_vec(), stream.get_ref().1.handshake_kind()))
 }
+
+// ---- Watching connections and logs ---------------------------------------
+
+/// A TCP relay that counts the connections made through it, and how many are
+/// still open, without looking inside them. The TLS session runs end to end
+/// through it, so it shows what a client does with its connections.
+pub(crate) struct CountingProxy {
+    pub(crate) addr: SocketAddr,
+    /// How many connections have been made.
+    pub(crate) opened: Arc<AtomicUsize>,
+    /// How many are open now.
+    pub(crate) live: Arc<AtomicUsize>,
+    task: JoinHandle<()>,
+}
+
+impl CountingProxy {
+    pub(crate) async fn to(target: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let (opened_by, live_by) = (opened.clone(), live.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    return;
+                };
+                opened_by.fetch_add(1, Ordering::SeqCst);
+                live_by.fetch_add(1, Ordering::SeqCst);
+                let live_by = live_by.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = TcpStream::connect(target).await {
+                        drop(tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await);
+                    }
+                    live_by.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Self {
+            addr,
+            opened,
+            live,
+            task,
+        }
+    }
+
+    pub(crate) fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn live(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CountingProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Waits until `condition` holds, or fails the test after [`PATIENCE`].
+pub(crate) async fn eventually(what: &str, condition: impl Fn() -> bool) {
+    let waited = tokio::time::timeout(PATIENCE, async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "gave up waiting until {what}");
+}
+
+/// A log subscriber that counts the events a production listener would write:
+/// those at `INFO` and above. It stands in for the filter an operator runs
+/// with, and shows how much a peer can make the server write.
+struct CountEvents(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for CountEvents {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::INFO
+    }
+
+    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, _event: &tracing::Event<'_>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// Counts the events at `INFO` and above that the current thread writes while
+/// the returned guard lives. Tests that use it run on a current-thread
+/// runtime, which is what `#[tokio::test]` gives, so every task of the test
+/// runs on this thread.
+pub(crate) fn count_log_events() -> (Arc<AtomicUsize>, tracing::subscriber::DefaultGuard) {
+    let events = Arc::new(AtomicUsize::new(0));
+    let guard = tracing::subscriber::set_default(CountEvents(events.clone()));
+    (events, guard)
+}

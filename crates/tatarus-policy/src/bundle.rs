@@ -28,6 +28,7 @@ use tatarus_core::limits::MIB;
 use tatarus_core::{GroupName, Namespace, RuleId};
 
 use crate::approval::{ApproverCount, Approvers, CodeMode, HoldSpec};
+use crate::guard::{Conditions, Fault};
 use crate::schema::PolicySchema;
 use crate::text::sanitize;
 
@@ -258,11 +259,57 @@ pub enum FindingKind {
     #[error("policy uses `context` as a whole value; read its attributes instead")]
     WholeContextUse,
     /// A team permit constrains neither principal, action nor resource and
-    /// has no `when` clause.
+    /// has no condition that restricts it: no `when` clause, or only `when`
+    /// clauses that are the constant true.
+    ///
+    /// "Unconstrained" includes a scope that the schema allows anyway
+    /// (`principal is Tatarus::Agent`, `resource is Tatarus::Tool`, an action
+    /// list with both actions). "The constant true" means constant folding of
+    /// boolean operators and of comparisons between literals: `true`,
+    /// `!false`, `1 == 1`, `if true then true else false`. It does not
+    /// include a condition that is true for every request this library
+    /// builds without being a constant, such as `context.hops_left >= 0` or
+    /// `context.sub_is_user || !context.sub_is_user`. Deciding those takes the
+    /// value ranges of the schema and a solver, and a permit that rests on
+    /// one of them loads. A unit test pins this.
     #[error(
-        "permit is unscoped: principal, action and resource are unconstrained and there is no when clause"
+        "permit is unscoped: principal, action and resource are unconstrained and no condition restricts it"
     )]
     UnscopedPermit,
+    /// A forbid or approval rule is guaranteed not to match when the
+    /// attributes it tests with `has` are missing, so a request that leaves
+    /// them out is not stopped by it. Strict validation accepts
+    /// `has x && read x` because the read is guarded; this check refuses it.
+    /// Write the read as `if x has a then <condition on x.a> else true`, as
+    /// the architecture specification prescribes.
+    ///
+    /// What is decided: every attribute that the rule tests with `has` is
+    /// assumed missing at once, and the rule is refused if some `when`
+    /// condition is then certainly false or some `unless` condition certainly
+    /// true. The evaluation understands `!`, `&&`, `||`, `if`, `has`, `==`
+    /// and `!=` and comparisons of literals. Whatever else it meets is
+    /// "unknown", and unknown never refuses. It refuses no rule that matches
+    /// a request with every tested attribute missing, and it refuses a rule
+    /// that fails open only when the rule's own structure shows that, so:
+    ///
+    /// - A rule that fails open only through a comparison the evaluation
+    ///   cannot see through is not refused. Example: a rule that is
+    ///   `when { x }` for a Boolean `x` that the request builder happens never
+    ///   to set to true.
+    /// - A rule that is inert when a *required* attribute (one without `?` in
+    ///   the schema) is tested with `has` is refused too, although that
+    ///   attribute can never be missing. The schema is not consulted.
+    /// - A rule that is deliberately inert on a missing value cannot be
+    ///   written, because every read of an optional attribute passes a `has`
+    ///   test. This is the intended consequence.
+    /// - The check is about one rule. A missing value that another rule
+    ///   catches does not excuse this one.
+    /// - A `has` test whose subject is not a variable or a chain of attribute
+    ///   reads is [`NotInspectable`](FindingKind::NotInspectable).
+    #[error(
+        "restricting rule does not match when an attribute it tests with `has` is missing; write `if x has a then ... else true`"
+    )]
+    FailsOpenOnMissingValue,
     /// The policy could not be converted to the form in which its structure
     /// is inspected.
     #[error("policy structure cannot be inspected: {0}")]
@@ -316,6 +363,7 @@ impl FindingKind {
             | Self::ApprovedRulesReference
             | Self::WholeContextUse
             | Self::UnscopedPermit
+            | Self::FailsOpenOnMissingValue
             | Self::NotInspectable(_)
             | Self::Validation(_)
             | Self::Internal(_) => Severity::Error,
@@ -495,6 +543,15 @@ impl Bundle {
 
     pub(crate) fn rule(&self, id: &PolicyId) -> Option<&(RuleId, RuleKind)> {
         self.rules.get(id)
+    }
+
+    /// Whether the bundle has an approval rule of this identifier whose
+    /// approver is the user in `sub`.
+    pub(crate) fn is_self_approval(&self, rule: &RuleId) -> bool {
+        self.rules.values().any(|(id, kind)| {
+            id == rule
+                && matches!(kind, RuleKind::Hold(spec) if spec.approvers == Approvers::SelfUser)
+        })
     }
 
     fn rule_ids(&self) -> impl Iterator<Item = &RuleId> {
@@ -768,7 +825,14 @@ fn analyze(owner: &BundleOwner, source: &BundleSource<'_>) -> Analysis {
         if matches!(owner, BundleOwner::Platform) && policy.effect() == CedarEffect::Permit {
             kinds.push(FindingKind::PermitInFloor);
         }
-        inspect_structure(owner, policy, unique_id.as_ref(), kind.as_ref(), &mut kinds);
+        inspect_structure(
+            owner,
+            source.schema,
+            policy,
+            unique_id.as_ref(),
+            kind.as_ref(),
+            &mut kinds,
+        );
 
         // Every policy is validated, including one whose identifier is
         // unusable, so that lint reports all problems in one run. The label
@@ -1021,6 +1085,7 @@ fn approval_clause(rule: &RuleId) -> Value {
 /// that looks like the clause, and by `context["approved_rules"]`.
 fn inspect_structure(
     owner: &BundleOwner,
+    schema: &PolicySchema,
     policy: &Policy,
     id: Option<&RuleId>,
     kind: Option<&RuleKind>,
@@ -1067,13 +1132,88 @@ fn inspect_structure(
         kinds.push(FindingKind::WholeContextUse);
     }
 
-    let unscoped = matches!(policy.principal_constraint(), PrincipalConstraint::Any)
-        && matches!(policy.action_constraint(), ActionConstraint::Any)
-        && matches!(policy.resource_constraint(), ResourceConstraint::Any)
-        && !facts.has_when;
-    if matches!(owner, BundleOwner::Team(_)) && policy.effect() == CedarEffect::Permit && unscoped {
-        kinds.push(FindingKind::UnscopedPermit);
+    let conditions = match Conditions::of(&json) {
+        Ok(conditions) => conditions,
+        Err(fault) => {
+            kinds.push(not_analysable(fault));
+            return;
+        }
+    };
+
+    // A forbid that does not match when an optional attribute is missing
+    // lets a request through by leaving the attribute out. Strict validation
+    // forces a guard on the read, and `has x && read x` is a guard, so it
+    // passes validation and still fails open. This is the check that the
+    // validator cannot make.
+    if policy.effect() == CedarEffect::Forbid {
+        match conditions.inert_when_tested_attributes_are_missing() {
+            Ok(true) => kinds.push(FindingKind::FailsOpenOnMissingValue),
+            Ok(false) => {}
+            Err(fault) => kinds.push(not_analysable(fault)),
+        }
     }
+
+    // A permit that is scoped to nothing and conditioned on nothing permits
+    // every call. `when { true }` and the other conditions that fold to a
+    // constant true are the same as having no condition.
+    if matches!(owner, BundleOwner::Team(_)) && policy.effect() == CedarEffect::Permit {
+        let covers_everything = covers_whole_scope(policy, schema);
+        if covers_everything {
+            match conditions.always_hold() {
+                Ok(constant_true) => {
+                    if constant_true || !facts.has_when {
+                        kinds.push(FindingKind::UnscopedPermit);
+                    }
+                }
+                Err(fault) => kinds.push(not_analysable(fault)),
+            }
+        }
+    }
+}
+
+fn not_analysable(fault: Fault) -> FindingKind {
+    FindingKind::NotInspectable(
+        match fault {
+            Fault::TooDeep => "a condition is nested too deeply to analyse",
+            Fault::UntrackedHas => {
+                "a `has` test applies to something other than a variable or an attribute path"
+            }
+            Fault::Shape => "the conditions do not have the shape Cedar produces",
+            Fault::TooManyTests => {
+                "a rule tests more attributes with `has` than the analysis covers; split the rule"
+            }
+        }
+        .to_owned(),
+    )
+}
+
+/// Whether the scope of a policy admits every request this library builds:
+/// each of principal, action and resource is unconstrained, or constrained to
+/// what the schema allows anyway (`principal is Tatarus::Agent`, the action
+/// in both of the schema's actions, `resource is Tatarus::Tool`).
+fn covers_whole_scope(policy: &Policy, schema: &PolicySchema) -> bool {
+    let principal = match policy.principal_constraint() {
+        PrincipalConstraint::Any => true,
+        PrincipalConstraint::Is(name) => &name == schema.agent_type(),
+        PrincipalConstraint::In(_) | PrincipalConstraint::Eq(_) | PrincipalConstraint::IsIn(..) => {
+            false
+        }
+    };
+    let action = match policy.action_constraint() {
+        ActionConstraint::Any => true,
+        ActionConstraint::In(actions) => {
+            actions.contains(schema.tools_call()) && actions.contains(schema.tools_list())
+        }
+        ActionConstraint::Eq(_) => false,
+    };
+    let resource = match policy.resource_constraint() {
+        ResourceConstraint::Any => true,
+        ResourceConstraint::Is(name) => &name == schema.tool_type(),
+        ResourceConstraint::In(_) | ResourceConstraint::Eq(_) | ResourceConstraint::IsIn(..) => {
+            false
+        }
+    };
+    principal && action && resource
 }
 
 fn condition_facts(policy_json: &Value, expected_clause: Option<&Value>) -> Option<ConditionFacts> {
@@ -1791,6 +1931,252 @@ mod tests {
                 "{scoped}"
             );
         }
+    }
+
+    #[test]
+    fn a_permit_made_unscoped_by_a_constant_condition_is_refused() {
+        // `when { true }` is a `when` clause, and it restricts nothing.
+        for condition in [
+            "when { true }",
+            "when { !false }",
+            "when { true && true }",
+            "when { 1 == 1 }",
+            "when { if true then true else false }",
+            "when { true } when { true }",
+            "unless { false }",
+            "when { true } unless { false }",
+        ] {
+            let text = format!(r#"@id("all") permit (principal, action, resource) {condition};"#);
+            assert_eq!(
+                errors(&lint_team(&text)),
+                [&FindingKind::UnscopedPermit],
+                "{condition}"
+            );
+            assert!(load_team(&text).is_err(), "{condition}");
+        }
+
+        // A scope that the schema allows anyway is no scope.
+        for scope in [
+            "principal is Tatarus::Agent, action, resource",
+            "principal, action, resource is Tatarus::Tool",
+            r#"principal, action in [Tatarus::Action::"tools/call", Tatarus::Action::"tools/list"], resource"#,
+            r#"principal is Tatarus::Agent, action in [Tatarus::Action::"tools/list", Tatarus::Action::"tools/call"], resource is Tatarus::Tool"#,
+        ] {
+            let text = format!(r#"@id("all") permit ({scope}) when {{ true }};"#);
+            assert_eq!(
+                errors(&lint_team(&text)),
+                [&FindingKind::UnscopedPermit],
+                "{scope}"
+            );
+            let without = format!(r#"@id("all") permit ({scope});"#);
+            assert_eq!(
+                errors(&lint_team(&without)),
+                [&FindingKind::UnscopedPermit],
+                "{scope}"
+            );
+        }
+
+        // The controls: each of these constrains something.
+        for scoped in [
+            r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource) when { true };"#,
+            r#"@id("p") permit (principal, action in [Tatarus::Action::"tools/call"], resource) when { true };"#,
+            r#"@id("p") permit (principal, action, resource) when { resource.backend == "erp" };"#,
+            r#"@id("p") permit (principal, action, resource) when { true } when { context.boundary };"#,
+            r#"@id("p") permit (principal, action, resource) when { true } unless { context.boundary };"#,
+        ] {
+            assert_eq!(
+                errors(&lint_team(scoped)),
+                Vec::<&FindingKind>::new(),
+                "{scoped}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_limit_a_condition_that_is_true_for_every_request_but_is_not_a_constant_is_accepted() {
+        // Pins what the analysis does not decide. `hops_left` is never
+        // negative and the disjunction is a tautology, so each of these
+        // permits every call, and each loads: telling them from a real
+        // condition takes the value ranges of the schema and a solver. If
+        // one of them starts to be refused, this test fails, and the claim in
+        // the documentation of `FindingKind::UnscopedPermit` must change with
+        // it.
+        for condition in [
+            "context.hops_left >= 0",
+            r#"context.mode == "gateway" || context.mode != "gateway""#,
+            "context.sub_is_user || !context.sub_is_user",
+        ] {
+            let text = format!(
+                r#"@id("all") permit (principal, action, resource) when {{ {condition} }};"#
+            );
+            assert_eq!(
+                errors(&lint_team(&text)),
+                Vec::<&FindingKind>::new(),
+                "{condition}"
+            );
+            assert!(load_team(&text).is_ok(), "{condition}");
+        }
+    }
+
+    const FORBID_HEAD: &str =
+        r#"forbid (principal, action == Tatarus::Action::"tools/call", resource)"#;
+
+    #[test]
+    fn a_forbid_that_reads_behind_has_and_stops_there_fails_open_and_is_refused() {
+        // Strict validation accepts each of these: the read is guarded. Each
+        // forbid does not match a request that leaves `note` out, so that
+        // request is not stopped. Cedar would skip nothing and raise nothing:
+        // the rule is simply false.
+        for condition in [
+            r#"when { context.input has note && context.input.note == "x" }"#,
+            r#"when { if context.input has note then context.input.note == "x" else false }"#,
+            r#"unless { if context.input has note then context.input.note == "x" else true }"#,
+            r#"when { (context.input has note && context.input.note == "x") || (context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("1.0000"))) }"#,
+            r#"when { context.input has note } when { true }"#,
+        ] {
+            let text = format!(r#"@id("f") {FORBID_HEAD} {condition};"#);
+            let findings = lint_team(&text);
+            assert_eq!(
+                errors(&findings),
+                [&FindingKind::FailsOpenOnMissingValue],
+                "{condition}: {findings:?}"
+            );
+            assert!(load_team(&text).is_err(), "{condition}");
+            // The platform floor is held to the same rule.
+            assert!(
+                lint_floor(&text).contains(&FindingKind::FailsOpenOnMissingValue),
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_approval_rule_that_fails_open_on_a_missing_value_is_refused() {
+        let text = r#"
+            @id("refunds-over-500")
+            @effect("require_approval")
+            @approvers("group:finance-leads")
+            @rota("finance-oncall")
+            forbid (principal, action == Tatarus::Action::"tools/call", resource)
+            when {
+              context.input has amount_usd &&
+              context.input.amount_usd.greaterThan(decimal("500.0000"))
+            }
+            unless { context.approved_rules.contains("finance::refunds-over-500") };
+        "#;
+        assert_eq!(
+            errors(&lint_team(text)),
+            [&FindingKind::FailsOpenOnMissingValue]
+        );
+        assert!(load_team(text).is_err());
+        // The guarded form of the same rule is the one in `APPROVAL_RULE`.
+        assert!(load_team(APPROVAL_RULE).is_ok());
+    }
+
+    #[test]
+    fn a_forbid_that_matches_when_the_value_is_missing_loads() {
+        for condition in [
+            r#"when { if context.input has note then context.input.note == "x" else true }"#,
+            r#"unless { context.input has note && context.input.note == "x" }"#,
+            r#"when { (context.input has note && context.input.note == "x") || !(context.input has note) }"#,
+            "when { context.boundary }",
+        ] {
+            let text = format!(r#"@id("f") {FORBID_HEAD} {condition};"#);
+            assert_eq!(
+                errors(&lint_team(&text)),
+                Vec::<&FindingKind>::new(),
+                "{condition}"
+            );
+            assert!(load_team(&text).is_ok(), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_forbid_that_fails_open_for_some_missing_attributes_and_not_for_all_is_refused() {
+        // Each rule matches when every attribute it tests is missing, and
+        // does not match when only some of them are: a request that leaves out
+        // `amount_usd` and keeps `note` (or leaves out two of three) is not
+        // stopped. A check that assumed everything missing at once accepted
+        // all of these.
+        for condition in [
+            r#"when { (context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("500.0000"))) || !(context.input has note) }"#,
+            r#"when { if context.input has amount_usd then context.input.amount_usd.greaterThan(decimal("500.0000")) else !(context.input has note) }"#,
+            r#"when { (context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("500.0000"))) || (context.input has note && context.input.note == "x") || !(context.input has dry_run) }"#,
+            r#"unless { (if context.input has amount_usd then context.input.amount_usd.lessThanOrEqual(decimal("500.0000")) else true) && context.input has note }"#,
+        ] {
+            let text = format!(r#"@id("f") {FORBID_HEAD} {condition};"#);
+            let findings = lint_team(&text);
+            assert_eq!(
+                errors(&findings),
+                [&FindingKind::FailsOpenOnMissingValue],
+                "{condition}: {findings:?}"
+            );
+            assert!(load_team(&text).is_err(), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_forbid_that_matches_whenever_any_tested_attribute_is_missing_loads() {
+        for condition in [
+            r#"when { (if context.input has amount_usd then context.input.amount_usd.greaterThan(decimal("500.0000")) else true) && (if context.input has note then context.input.note == "x" else true) }"#,
+            r#"when { if context.input has amount_usd then (if context.input has note then context.input.note == "x" else true) else true }"#,
+            r#"when { !(context.input has amount_usd) || !(context.input has note) }"#,
+            r#"when { if context.input has amount_usd then context.input.amount_usd.greaterThan(decimal("500.0000")) else (if context.input has note then context.input.note == "x" else true) }"#,
+        ] {
+            let text = format!(r#"@id("f") {FORBID_HEAD} {condition};"#);
+            assert_eq!(
+                errors(&lint_team(&text)),
+                Vec::<&FindingKind>::new(),
+                "{condition}"
+            );
+            assert!(load_team(&text).is_ok(), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_rule_that_tests_more_attributes_than_the_analysis_covers_is_refused() {
+        // The analysis covers every combination of present and missing for
+        // the attributes a rule tests, so the number is bounded. A rule over
+        // the bound is not one the analysis could finish reading.
+        let tests = |count: usize| -> String {
+            (0..count)
+                .map(|n| format!("context.input has k{n}"))
+                .collect::<Vec<_>>()
+                .join(" && ")
+        };
+        let not_inspectable = |count: usize| {
+            let text = format!(r#"@id("f") {FORBID_HEAD} unless {{ {} }};"#, tests(count));
+            lint_team(&text)
+                .iter()
+                .any(|finding| matches!(finding, FindingKind::NotInspectable(_)))
+        };
+        assert!(!not_inspectable(10));
+        assert!(not_inspectable(11));
+        assert!(not_inspectable(60));
+    }
+
+    #[test]
+    fn a_permit_that_does_not_match_when_the_value_is_missing_loads() {
+        // A permit that is skipped grants nothing, which is the safe side.
+        let text = r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource)
+            when { context.input has note && context.input.note == "x" };"#;
+        assert_eq!(errors(&lint_team(text)), Vec::<&FindingKind>::new());
+        assert!(load_team(text).is_ok());
+    }
+
+    #[test]
+    fn a_has_test_on_something_that_is_not_a_path_is_refused_as_not_inspectable() {
+        let text = format!(
+            r#"@id("f") {FORBID_HEAD} when {{ (if context.boundary then context.input else context.input) has note }};"#
+        );
+        let kinds = lint_team(&text);
+        assert!(
+            kinds
+                .iter()
+                .any(|kind| matches!(kind, FindingKind::NotInspectable(_))),
+            "{kinds:?}"
+        );
+        assert!(load_team(&text).is_err());
     }
 
     #[test]

@@ -10,10 +10,8 @@ use tatarus_canon::{Number, Object, Value};
 /// one a reader of the code sees first, and nothing a peer sent is chosen over
 /// anything else.
 pub(crate) fn put(object: &mut Object, name: &str, value: Value) {
-    match object.insert(name, value) {
-        Ok(()) => {}
-        Err(tatarus_canon::DuplicateKey) => {}
-    }
+    // A repeat is refused by the object and the first value stays.
+    let _ignored: Result<(), tatarus_canon::DuplicateKey> = object.insert(name, value);
 }
 
 /// An object with the given members.

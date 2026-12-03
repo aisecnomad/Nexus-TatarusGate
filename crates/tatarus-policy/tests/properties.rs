@@ -118,7 +118,7 @@ static STORE: LazyLock<PolicyStore> = LazyLock::new(|| {
         TeamPolicy::load(namespace("finance"), &source(&schema, FINANCE, 2)).unwrap(),
         TeamPolicy::load(namespace("support"), &source(&schema, SUPPORT, 3)).unwrap(),
     ];
-    PolicyStore::new(floor, teams).unwrap()
+    PolicyStore::new(common::trust_domain(), floor, teams).unwrap()
 });
 
 #[test]
@@ -408,7 +408,7 @@ proptest! {
             let floor = PlatformFloor::load(&source(&schema, floor, 1)).unwrap();
             let finance = TeamPolicy::load(namespace("finance"), &source(&schema, team, 2)).unwrap();
             let support = TeamPolicy::load(namespace("support"), &source(&schema, SUPPORT, 3)).unwrap();
-            PolicyStore::new(floor, [finance, support]).unwrap()
+            PolicyStore::new(common::trust_domain(), floor, [finance, support]).unwrap()
         };
         let before = build(FLOOR, &team);
         let after = if in_floor {

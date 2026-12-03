@@ -65,8 +65,14 @@ pub(crate) fn pointer(path: &[Seg<'_>], max_bytes: usize) -> String {
             Seg::Key(name) => {
                 for c in name.chars() {
                     let kept = match c {
-                        '~' => push_char(&mut out, '~', max_bytes) && push_char(&mut out, '0', max_bytes),
-                        '/' => push_char(&mut out, '~', max_bytes) && push_char(&mut out, '1', max_bytes),
+                        '~' => {
+                            push_char(&mut out, '~', max_bytes)
+                                && push_char(&mut out, '0', max_bytes)
+                        }
+                        '/' => {
+                            push_char(&mut out, '~', max_bytes)
+                                && push_char(&mut out, '1', max_bytes)
+                        }
                         other => push_char(&mut out, other, max_bytes),
                     };
                     if !kept {
@@ -116,7 +122,12 @@ mod tests {
 
     #[test]
     fn pointer_escapes_tilde_and_slash_in_that_order() {
-        let path = [Seg::Key("a/b"), Seg::Index(3), Seg::Key("m~n"), Seg::Key("")];
+        let path = [
+            Seg::Key("a/b"),
+            Seg::Index(3),
+            Seg::Key("m~n"),
+            Seg::Key(""),
+        ];
         assert_eq!(pointer(&path, 100), "/a~1b/3/m~0n/");
         assert_eq!(pointer(&[], 100), "");
     }

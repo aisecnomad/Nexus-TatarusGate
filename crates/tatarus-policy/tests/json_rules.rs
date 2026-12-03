@@ -41,7 +41,7 @@ fn store_from_rules(rules: &str) -> PolicyStore {
     let floor = PlatformFloor::load(&source(&schema, "", 1)).unwrap();
     let team = TeamPolicy::load(namespace("finance"), &source(&schema, &text, 2))
         .unwrap_or_else(|e| panic!("compiled text does not load: {e}\n{text}"));
-    PolicyStore::new(floor, [team]).unwrap()
+    PolicyStore::new(common::trust_domain(), floor, [team]).unwrap()
 }
 
 // ---- The refund example of the specification ---------------------------------
@@ -253,6 +253,7 @@ fn a_rule_that_reads_an_argument_the_schema_does_not_declare_fails_closed() {
     let text = format!("{permit}\n{forbid}");
     let team = TeamPolicy::load(namespace("finance"), &source(&schema, &text, 2)).unwrap();
     let store = PolicyStore::new(
+        common::trust_domain(),
         PlatformFloor::load(&source(&schema, "", 1)).unwrap(),
         [team],
     )
@@ -275,6 +276,7 @@ fn a_rule_that_reads_an_argument_the_schema_does_not_declare_fails_closed() {
     );
     let team = TeamPolicy::load(namespace("finance"), &source(&schema, &grant, 2)).unwrap();
     let store = PolicyStore::new(
+        common::trust_domain(),
         PlatformFloor::load(&source(&schema, "", 1)).unwrap(),
         [team],
     )

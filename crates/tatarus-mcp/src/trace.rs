@@ -26,7 +26,7 @@ fn all_zero(text: &str) -> bool {
 /// Only version `00` is accepted. A later version may add fields that this
 /// crate would pass on unread.
 #[must_use]
-pub fn valid_traceparent(value: &str) -> bool {
+pub(crate) fn valid_traceparent(value: &str) -> bool {
     let mut parts = value.split('-');
     let (Some(version), Some(trace), Some(parent), Some(flags), None) = (
         parts.next(),
@@ -89,17 +89,29 @@ fn valid_tracestate_value(value: &str) -> bool {
 /// commas (optional white space around a member is allowed), 512 bytes in
 /// all. An empty member is refused.
 #[must_use]
-pub fn valid_tracestate(value: &str) -> bool {
+pub(crate) fn valid_tracestate(value: &str) -> bool {
     if value.len() > MAX_TRACESTATE_BYTES || value.is_empty() {
         return false;
     }
     let mut count = 0usize;
-    for member in value.split(',') {
+    let mut members = value.split(',').peekable();
+    while let Some(member) = members.next() {
         count = count.saturating_add(1);
         if count > MAX_TRACESTATE_MEMBERS {
             return false;
         }
-        let member = member.trim_matches([' ', '\t']);
+        // White space is allowed around a comma and nowhere else: not before
+        // the first member and not after the last.
+        let member = if count == 1 {
+            member
+        } else {
+            member.trim_start_matches([' ', '\t'])
+        };
+        let member = if members.peek().is_some() {
+            member.trim_end_matches([' ', '\t'])
+        } else {
+            member
+        };
         let Some((key, val)) = member.split_once('=') else {
             return false;
         };
@@ -139,7 +151,10 @@ fn is_baggage_octet(b: u8) -> bool {
 fn valid_baggage_property(property: &str) -> bool {
     let property = property.trim_matches([' ', '\t']);
     let (key, value) = match property.split_once('=') {
-        Some((key, value)) => (key.trim_matches([' ', '\t']), Some(value.trim_matches([' ', '\t']))),
+        Some((key, value)) => (
+            key.trim_matches([' ', '\t']),
+            Some(value.trim_matches([' ', '\t'])),
+        ),
         None => (property, None),
     };
     !key.is_empty()
@@ -151,7 +166,7 @@ fn valid_baggage_property(property: &str) -> bool {
 /// bytes in all, each a `key=value` pair (a token and baggage characters)
 /// followed by any number of `;property` parts.
 #[must_use]
-pub fn valid_baggage(value: &str) -> bool {
+pub(crate) fn valid_baggage(value: &str) -> bool {
     if value.len() > MAX_BAGGAGE_BYTES || value.is_empty() {
         return false;
     }
@@ -168,10 +183,7 @@ pub fn valid_baggage(value: &str) -> bool {
         };
         let key = key.trim_matches([' ', '\t']);
         let val = val.trim_matches([' ', '\t']);
-        if key.is_empty()
-            || !key.bytes().all(is_token_char)
-            || !val.bytes().all(is_baggage_octet)
-        {
+        if key.is_empty() || !key.bytes().all(is_token_char) || !val.bytes().all(is_baggage_octet) {
             return false;
         }
         if !parts.all(valid_baggage_property) {
@@ -240,7 +252,9 @@ mod tests {
         ] {
             assert!(!valid_tracestate(bad), "{bad:?}");
         }
-        let many: Vec<String> = (0..=MAX_TRACESTATE_MEMBERS).map(|i| format!("k{i}=v")).collect();
+        let many: Vec<String> = (0..=MAX_TRACESTATE_MEMBERS)
+            .map(|i| format!("k{i}=v"))
+            .collect();
         assert!(!valid_tracestate(&many.join(",")));
         let long = format!("k={}", "v".repeat(MAX_TRACESTATE_BYTES));
         assert!(!valid_tracestate(&long));
@@ -273,7 +287,9 @@ mod tests {
         ] {
             assert!(!valid_baggage(bad), "{bad:?}");
         }
-        let many: Vec<String> = (0..=MAX_BAGGAGE_MEMBERS).map(|i| format!("k{i}=v")).collect();
+        let many: Vec<String> = (0..=MAX_BAGGAGE_MEMBERS)
+            .map(|i| format!("k{i}=v"))
+            .collect();
         assert!(!valid_baggage(&many.join(",")));
     }
 }

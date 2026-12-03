@@ -14,7 +14,11 @@
 //! - [`peer`] is the result: a [`PeerIdentity`] that exists only for a
 //!   verified certificate.
 //! - [`server`] and [`client`] carry HTTP/1.1 and HTTP/2 over those
-//!   connections, with a limit on everything the other side controls.
+//!   connections, with a limit on everything the other side controls: how
+//!   many connections one identity may hold, how long a connection may sit
+//!   idle or unused, and the end of a connection whose certificates or trust
+//!   bundle no longer vouch for the peer. The client retires pooled
+//!   connections when its own certificate or its trust bundle is replaced.
 //! - [`uds`] does the same over a Unix socket, with the kernel's peer
 //!   credentials in place of a certificate.
 //! - [`body`] and [`headers`] are the small pieces every handler needs:

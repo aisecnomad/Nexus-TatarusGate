@@ -1,25 +1,31 @@
 //! The HTTP server every service runs: mutual TLS in front, HTTP/1.1 or
 //! HTTP/2 behind it, and a limit on everything a peer controls.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::pin;
-use std::sync::Arc;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
-use http_body_util::{Either, Full};
-use hyper::body::{Body, Incoming};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Either, Full};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::graceful::{GracefulShutdown, Watcher};
+use hyper_util::server::graceful::GracefulConnection;
+use tatarus_core::SpiffeId;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::body::empty_response;
 use crate::peer::PeerIdentity;
@@ -36,6 +42,15 @@ const HTTP1_MIN_BUFFER: usize = 8192;
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// How long an HTTP/2 peer has to answer a probe.
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection that this server is closing for its own reasons
+/// (no request in flight, or credentials that have lapsed) gets to say so to
+/// the peer before it is dropped. A peer that does not read cannot extend it.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// The least time between two checks of a connection's credentials, so that
+/// a limit set to zero cannot make the check spin.
+const MIN_CHECK_INTERVAL: Duration = Duration::from_millis(10);
+/// The most often the refusals of a listener are written to the log.
+const REFUSAL_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The error type a response body may fail with.
 pub type BoxError = Box<dyn StdError + Send + Sync>;
@@ -46,8 +61,17 @@ pub type ResponseBody<B> = Either<B, Full<Bytes>>;
 
 /// The limits a listener places on its peers.
 ///
-/// Each one bounds something a peer controls. A value of zero for a size or a
-/// count refuses everything, which is the safe reading of a mistake.
+/// Each one bounds something a peer controls. A value of zero for a size, a
+/// count or a duration refuses or closes everything, which is the safe
+/// reading of a mistake. A duration too large to add to the clock means "no
+/// limit".
+///
+/// The limits that keep one authenticated workload from using up the
+/// listener are the connection caps (`max_connections_per_peer` inside
+/// `max_connections`) and the three that end a connection that does no work
+/// (`first_request_timeout`, `idle_timeout`, `max_connection_age`). A
+/// certificate is no defence against its own holder: any workload with a
+/// valid one can open connections and keep them alive with HTTP/2 pings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerLimits {
     /// How long a peer has to finish the TLS handshake.
@@ -57,15 +81,47 @@ pub struct ServerLimits {
     /// The largest request head, in bytes: the request line and all headers
     /// in HTTP/1.1, the header list in HTTP/2.
     pub max_header_bytes: usize,
-    /// How many connections are served at once. A connection beyond this is
-    /// closed as soon as it is accepted, before any handshake.
+    /// How many connections are served at once, over all peers. A connection
+    /// beyond this is closed as soon as it is accepted, before any
+    /// handshake.
     pub max_connections: usize,
+    /// How many connections one peer may hold at once, counted by SPIFFE ID.
+    ///
+    /// The count is by identity and not by certificate: a workload can hold
+    /// several valid certificates for one SPIFFE ID, and a cap per
+    /// certificate would multiply with them. The identity is known only
+    /// after the handshake, so a connection over this cap is closed right
+    /// after it, before a request is read and before any handler runs. It
+    /// should be well under `max_connections`, so that one caller cannot
+    /// fill the listener.
+    pub max_connections_per_peer: usize,
     /// How many requests one HTTP/2 connection may have in flight.
     pub max_concurrent_streams: u32,
     /// How long a handler has to produce a response head. A handler that
     /// takes longer is dropped and the peer receives `503`. The body of a
     /// response that is already under way is not covered.
     pub request_timeout: Duration,
+    /// How long a peer has, from the end of the TLS handshake, to get its
+    /// first request to the server. For HTTP/2 this covers the connection
+    /// preface and the first request's headers, which the HTTP/1.1 header
+    /// timeout does not.
+    pub first_request_timeout: Duration,
+    /// How long a connection may sit with no request in flight, from the end
+    /// of its last response (body included). HTTP/2 pings do not count as
+    /// activity.
+    pub idle_timeout: Duration,
+    /// The longest a connection lives, whatever it is doing. The server stops
+    /// accepting new requests on it, lets those in flight finish within
+    /// `request_timeout`, and closes it. A connection never outlives the
+    /// validity of the peer's certificate or its own either; this limit
+    /// bounds a connection whose certificates last longer than anyone
+    /// expects.
+    pub max_connection_age: Duration,
+    /// The longest a connection goes without its credentials being looked at
+    /// again. A certificate's end is waited for to the millisecond; this
+    /// interval bounds how late a clock that jumped, or a trust bundle that
+    /// was replaced, is noticed. A request is always checked as it arrives.
+    pub credential_check_interval: Duration,
     /// How long connections may finish their work after shutdown is
     /// requested, before those that remain are closed.
     pub shutdown_grace: Duration,
@@ -78,8 +134,18 @@ impl Default for ServerLimits {
             header_read_timeout: Duration::from_secs(10),
             max_header_bytes: 32 * 1024,
             max_connections: 1024,
+            // A client keeps one HTTP/2 connection per destination and a few
+            // HTTP/1.1 ones; thirty-two is generous for one workload and a
+            // thirty-second part of the listener.
+            max_connections_per_peer: 32,
             max_concurrent_streams: 100,
             request_timeout: Duration::from_secs(60),
+            first_request_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(60),
+            // Workload certificates live an hour, so this limit is normally
+            // the second one a connection meets.
+            max_connection_age: Duration::from_secs(60 * 60),
+            credential_check_interval: Duration::from_secs(5),
             // Architecture specification, "Graceful drain": a node drains
             // for up to ten minutes and then resets what is left.
             shutdown_grace: tatarus_core::limits::GRACEFUL_DRAIN,
@@ -95,10 +161,188 @@ pub struct ShutdownReport {
     pub connections_cut_off: usize,
 }
 
+// ---- Counting refusals without logging each one --------------------------
+
+/// Why a connection was turned away before it was served.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Refusal {
+    /// The listener was full.
+    ConnectionLimit,
+    /// The peer already held its share.
+    PeerLimit,
+    /// The TLS handshake failed.
+    Handshake,
+    /// The TLS handshake did not finish in time.
+    HandshakeTimeout,
+}
+
+/// Counts refused connections and reports the counts at most once in
+/// [`REFUSAL_REPORT_INTERVAL`].
+///
+/// A refusal is something a peer can cause at will and at the rate of its
+/// network connection. One log line per refusal would let it fill the log and
+/// cost the listener a write for every attempt it already refused. The
+/// per-attempt detail is logged at debug level, which a production listener
+/// does not enable, and the totals are never lost.
+pub(crate) struct Refusals {
+    epoch: Instant,
+    /// When the next report is due, in milliseconds after `epoch`.
+    next_report: AtomicU64,
+    connection_limit: AtomicU64,
+    peer_limit: AtomicU64,
+    handshake: AtomicU64,
+    handshake_timeout: AtomicU64,
+}
+
+impl Refusals {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            next_report: AtomicU64::new(0),
+            connection_limit: AtomicU64::new(0),
+            peer_limit: AtomicU64::new(0),
+            handshake: AtomicU64::new(0),
+            handshake_timeout: AtomicU64::new(0),
+        }
+    }
+
+    fn counter(&self, refusal: Refusal) -> &AtomicU64 {
+        match refusal {
+            Refusal::ConnectionLimit => &self.connection_limit,
+            Refusal::PeerLimit => &self.peer_limit,
+            Refusal::Handshake => &self.handshake,
+            Refusal::HandshakeTimeout => &self.handshake_timeout,
+        }
+    }
+
+    /// Counts one refusal and, when a report is due, writes it.
+    pub(crate) fn note(&self, refusal: Refusal) {
+        self.note_at(refusal, millis_since(self.epoch));
+    }
+
+    /// As [`Refusals::note`], at `now` milliseconds after the start. Returns
+    /// whether it wrote a report.
+    fn note_at(&self, refusal: Refusal, now: u64) -> bool {
+        self.counter(refusal).fetch_add(1, Ordering::Relaxed);
+        let due = self.next_report.load(Ordering::Relaxed);
+        if now < due {
+            return false;
+        }
+        let next = now.saturating_add(duration_millis(REFUSAL_REPORT_INTERVAL));
+        // Whoever moves the due time reports; the others have nothing to do.
+        if self
+            .next_report
+            .compare_exchange(due, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        self.report();
+        true
+    }
+
+    /// Writes the counts since the last report, if there are any.
+    pub(crate) fn report(&self) {
+        let connection_limit = self.connection_limit.swap(0, Ordering::Relaxed);
+        let peer_limit = self.peer_limit.swap(0, Ordering::Relaxed);
+        let handshake = self.handshake.swap(0, Ordering::Relaxed);
+        let handshake_timeout = self.handshake_timeout.swap(0, Ordering::Relaxed);
+        if connection_limit == 0 && peer_limit == 0 && handshake == 0 && handshake_timeout == 0 {
+            return;
+        }
+        tracing::warn!(
+            connection_limit,
+            peer_limit,
+            handshake_failed = handshake,
+            handshake_timed_out = handshake_timeout,
+            "connections were refused since the last report"
+        );
+    }
+}
+
+fn millis_since(epoch: Instant) -> u64 {
+    duration_millis(epoch.elapsed())
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+// ---- The per-peer cap -----------------------------------------------------
+
+/// How many connections each SPIFFE ID holds.
+///
+/// The map has an entry only for an identity that holds at least one slot,
+/// and every slot sits inside a connection that holds a global permit, so it
+/// never has more entries than `max_connections`.
+pub(crate) struct PeerLimiter {
+    max: usize,
+    held: Mutex<HashMap<SpiffeId, usize>>,
+}
+
+/// One connection's share of its peer's allowance. Dropping it gives the
+/// share back, on every way a connection can end: it finishes, fails,
+/// panics, or is aborted at shutdown.
+pub(crate) struct PeerSlot {
+    limiter: Arc<PeerLimiter>,
+    id: SpiffeId,
+}
+
+impl PeerLimiter {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max,
+            held: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<SpiffeId, usize>> {
+        // The map is a set of counters, valid at every point a panic could
+        // reach, so a poisoned lock is used as it is.
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A slot for one more connection of `id`, or `None` at the cap.
+    pub(crate) fn acquire(self: &Arc<Self>, id: &SpiffeId) -> Option<PeerSlot> {
+        let mut held = self.held();
+        if let Some(count) = held.get_mut(id) {
+            if *count >= self.max {
+                return None;
+            }
+            *count = count.saturating_add(1);
+        } else {
+            if self.max == 0 {
+                return None;
+            }
+            held.insert(id.clone(), 1);
+        }
+        Some(PeerSlot {
+            limiter: self.clone(),
+            id: id.clone(),
+        })
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut held = self.limiter.held();
+        if let Some(count) = held.get_mut(&self.id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&self.id);
+            }
+        }
+    }
+}
+
+// ---- The set of connections ----------------------------------------------
+
 /// The set of connections a listener is serving.
 pub(crate) struct Connections {
     permits: Arc<Semaphore>,
-    graceful: GracefulShutdown,
+    peers: Arc<PeerLimiter>,
+    refusals: Arc<Refusals>,
+    shutdown: watch::Sender<()>,
     tasks: JoinSet<()>,
 }
 
@@ -107,24 +351,39 @@ pub(crate) struct Admission {
     /// Held for the life of the connection; dropping it frees the slot.
     pub(crate) permit: OwnedSemaphorePermit,
     /// Tells the connection when shutdown begins.
-    pub(crate) watcher: Watcher,
+    pub(crate) shutdown: watch::Receiver<()>,
+    /// The per-peer allowances, for a listener that knows who its peers are.
+    pub(crate) peers: Arc<PeerLimiter>,
+    /// Where a refusal is counted.
+    pub(crate) refusals: Arc<Refusals>,
 }
 
 impl Connections {
-    pub(crate) fn new(max_connections: usize) -> Self {
+    pub(crate) fn new(limits: &ServerLimits) -> Self {
         Self {
-            permits: Arc::new(Semaphore::new(max_connections.min(Semaphore::MAX_PERMITS))),
-            graceful: GracefulShutdown::new(),
+            permits: Arc::new(Semaphore::new(
+                limits.max_connections.min(Semaphore::MAX_PERMITS),
+            )),
+            peers: PeerLimiter::new(limits.max_connections_per_peer),
+            refusals: Arc::new(Refusals::new()),
+            shutdown: watch::channel(()).0,
             tasks: JoinSet::new(),
         }
     }
 
     /// A slot for one more connection, or `None` when the listener is full.
+    /// A refusal is counted and costs nothing more: the caller drops the
+    /// connection it has just accepted.
     pub(crate) fn admit(&self) -> Option<Admission> {
-        let permit = self.permits.clone().try_acquire_owned().ok()?;
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            self.refusals.note(Refusal::ConnectionLimit);
+            return None;
+        };
         Some(Admission {
             permit,
-            watcher: self.graceful.watcher(),
+            shutdown: self.shutdown.subscribe(),
+            peers: self.peers.clone(),
+            refusals: self.refusals.clone(),
         })
     }
 
@@ -150,17 +409,23 @@ impl Connections {
     pub(crate) async fn drain(self, grace: Duration) -> ShutdownReport {
         let Self {
             permits: _,
-            graceful,
+            peers: _,
+            refusals,
+            shutdown,
             mut tasks,
         } = self;
         let drained = async {
-            graceful.shutdown().await;
+            // An error means there is no connection to tell.
+            shutdown.send(()).unwrap_or_default();
+            // Every connection holds a receiver until it is over.
+            shutdown.closed().await;
             while tasks.join_next().await.is_some() {}
         };
         let finished = tokio::time::timeout(grace, drained).await.is_ok();
         let connections_cut_off = if finished { 0 } else { tasks.len() };
         // Aborts whatever is still running and waits until it is gone.
         tasks.shutdown().await;
+        refusals.report();
         if connections_cut_off > 0 {
             tracing::warn!(
                 connections_cut_off,
@@ -169,6 +434,333 @@ impl Connections {
         }
         ShutdownReport {
             connections_cut_off,
+        }
+    }
+}
+
+// ---- What one connection is doing -----------------------------------------
+
+/// What the server knows about one connection's activity, shared between the
+/// service that handles its requests and the supervisor that decides when it
+/// has gone on long enough.
+pub(crate) struct ConnState {
+    epoch: Instant,
+    in_flight: AtomicUsize,
+    served: AtomicBool,
+    /// When the last request began or ended, in milliseconds after `epoch`.
+    last_activity: AtomicU64,
+    aborted: AtomicBool,
+    /// Wakes the supervisor when something it looks at has changed.
+    wake: Notify,
+    /// Tells the handlers still running that the connection is being cut.
+    abort: watch::Sender<()>,
+}
+
+/// One request in flight. Held from the moment the service is called until
+/// the response, body included, is dropped.
+pub(crate) struct InFlight(Arc<ConnState>);
+
+impl ConnState {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            epoch: Instant::now(),
+            in_flight: AtomicUsize::new(0),
+            served: AtomicBool::new(false),
+            last_activity: AtomicU64::new(0),
+            aborted: AtomicBool::new(false),
+            wake: Notify::new(),
+            abort: watch::channel(()).0,
+        })
+    }
+
+    fn touch(&self) {
+        self.last_activity
+            .store(millis_since(self.epoch), Ordering::Release);
+    }
+
+    /// Notes that a request has begun.
+    pub(crate) fn begin(self: &Arc<Self>) -> InFlight {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.served.store(true, Ordering::Release);
+        self.touch();
+        self.wake.notify_one();
+        InFlight(self.clone())
+    }
+
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        // An error means no handler is listening.
+        self.abort.send(()).unwrap_or_default();
+    }
+
+    /// Whether the connection is being cut and a request should not start.
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    /// A signal that resolves when the connection is cut.
+    pub(crate) fn abort_signal(&self) -> watch::Receiver<()> {
+        self.abort.subscribe()
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.0.touch();
+        self.0.wake.notify_one();
+    }
+}
+
+/// Resolves when `signal` fires. Never resolves if the sender has gone: a
+/// connection that has ended has no handler left to cut.
+async fn cut(mut signal: watch::Receiver<()>) {
+    if signal.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Runs a handler under the per-request timeout.
+pub(crate) async fn respond_within<Fut, B>(
+    timeout: Duration,
+    response: Fut,
+) -> Response<ResponseBody<B>>
+where
+    Fut: Future<Output = Response<B>>,
+{
+    match tokio::time::timeout(timeout, response).await {
+        Ok(response) => response.map(Either::Left),
+        Err(_elapsed) => {
+            tracing::warn!("a handler exceeded the request timeout");
+            empty_response(StatusCode::SERVICE_UNAVAILABLE).map(Either::Right)
+        }
+    }
+}
+
+/// A response body that counts as a request in flight until it is dropped,
+/// which is when the response has been written or abandoned.
+///
+/// The inner body is boxed so that this type needs no pin projection, and its
+/// size hint is passed on: it decides whether HTTP/1.1 sends a
+/// `Content-Length` or falls back to chunked encoding.
+pub(crate) struct Tracked {
+    inner: UnsyncBoxBody<Bytes, BoxError>,
+    _guard: InFlight,
+}
+
+impl Body for Tracked {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Answers one request: the handler's response under the request timeout, a
+/// refusal that the connection already decided on, or `503` when the
+/// connection is cut while the handler runs.
+///
+/// `guard` is carried by the response body, so the request counts as in
+/// flight until the response has been written or abandoned. A connection that
+/// is still sending a response is not idle.
+pub(crate) async fn respond<Fut, B>(
+    request_timeout: Duration,
+    guard: InFlight,
+    cutting: watch::Receiver<()>,
+    admitted: Result<Fut, StatusCode>,
+) -> Result<Response<Tracked>, Infallible>
+where
+    Fut: Future<Output = Response<B>>,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let response = match admitted {
+        Ok(handler) => {
+            tokio::select! {
+                biased;
+                () = cut(cutting) => empty_response(StatusCode::SERVICE_UNAVAILABLE).map(Either::Right),
+                response = respond_within(request_timeout, handler) => response,
+            }
+        }
+        Err(status) => empty_response(status).map(Either::Right),
+    };
+    Ok(response.map(|body| Tracked {
+        inner: body.boxed_unsync(),
+        _guard: guard,
+    }))
+}
+
+// ---- Deciding when a connection has gone on long enough -------------------
+
+/// The part of [`ServerLimits`] that governs one connection's life.
+#[derive(Clone, Copy)]
+pub(crate) struct Lifetime {
+    idle_timeout: Duration,
+    first_request_timeout: Duration,
+    max_age: Duration,
+    request_timeout: Duration,
+    check_interval: Duration,
+}
+
+impl From<&ServerLimits> for Lifetime {
+    fn from(limits: &ServerLimits) -> Self {
+        Self {
+            idle_timeout: limits.idle_timeout,
+            first_request_timeout: limits.first_request_timeout,
+            max_age: limits.max_connection_age,
+            request_timeout: limits.request_timeout,
+            check_interval: limits.credential_check_interval.max(MIN_CHECK_INTERVAL),
+        }
+    }
+}
+
+/// Why a connection is being closed by the server.
+#[derive(Debug, Clone, Copy)]
+enum Reason {
+    CredentialsLapsed,
+    TooOld,
+    NoFirstRequest,
+    Idle,
+}
+
+enum Verdict {
+    /// Look again at this time, or when something changes.
+    Wait(Option<Instant>),
+    /// Stop taking requests, let those in flight finish for at most `limit`,
+    /// and close.
+    Close { reason: Reason, limit: Duration },
+}
+
+impl Lifetime {
+    /// `left` is how long the connection's credentials last, if they can
+    /// lapse at all; zero when they have.
+    fn verdict(&self, state: &ConnState, left: Option<Duration>, now: Instant) -> Verdict {
+        let mut next: Option<Instant> = None;
+        let mut at = |moment: Option<Instant>| {
+            if let Some(moment) = moment {
+                next = Some(next.map_or(moment, |earlier| earlier.min(moment)));
+            }
+        };
+
+        if left.is_some_and(|left| left.is_zero()) {
+            return Verdict::Close {
+                reason: Reason::CredentialsLapsed,
+                limit: CLOSE_GRACE,
+            };
+        }
+        if let Some(left) = left {
+            at(now.checked_add(left.min(self.check_interval)));
+        }
+
+        let age_ends = state.epoch.checked_add(self.max_age);
+        if age_ends.is_some_and(|ends| now >= ends) {
+            return Verdict::Close {
+                reason: Reason::TooOld,
+                limit: self.request_timeout,
+            };
+        }
+        at(age_ends);
+
+        if state.in_flight.load(Ordering::Acquire) == 0 {
+            let served = state.served.load(Ordering::Acquire);
+            let (since, allowed, reason) = if served {
+                let last = Duration::from_millis(state.last_activity.load(Ordering::Acquire));
+                (last, self.idle_timeout, Reason::Idle)
+            } else {
+                (
+                    Duration::ZERO,
+                    self.first_request_timeout,
+                    Reason::NoFirstRequest,
+                )
+            };
+            let ends = state
+                .epoch
+                .checked_add(since)
+                .and_then(|start| start.checked_add(allowed));
+            if ends.is_some_and(|ends| now >= ends) {
+                return Verdict::Close {
+                    reason,
+                    limit: CLOSE_GRACE,
+                };
+            }
+            at(ends);
+        }
+        Verdict::Wait(next)
+    }
+}
+
+/// Drives one connection until it ends, and ends it when its limits say so.
+///
+/// `credentials_left` answers how long the connection's authentication lasts:
+/// `None` for a connection that has none to lapse, `Some(zero)` when it has
+/// lapsed. A closing decision stops new requests with a graceful shutdown
+/// (HTTP/2 `GOAWAY`, HTTP/1.1 `Connection: close`), so a peer that is
+/// merely idle learns of it and a request in flight is not lost; the
+/// connection is dropped, in-flight or not, when the time given for that
+/// runs out. A connection whose credentials have lapsed also has its running
+/// handlers cut, because the authority they run under is gone.
+pub(crate) async fn supervise<C, L>(
+    connection: C,
+    mut shutdown: watch::Receiver<()>,
+    state: Arc<ConnState>,
+    lifetime: Lifetime,
+    credentials_left: L,
+) -> Result<(), C::Error>
+where
+    C: GracefulConnection,
+    L: Fn() -> Option<Duration>,
+{
+    let mut connection = pin!(connection);
+    let mut shutting_down = false;
+    let mut closing_by: Option<Instant> = None;
+    loop {
+        let now = Instant::now();
+        let wake = if let Some(hard) = closing_by {
+            if now >= hard {
+                tracing::debug!("the connection did not finish closing in time; dropped");
+                return Ok(());
+            }
+            Some(hard)
+        } else {
+            match lifetime.verdict(&state, credentials_left(), now) {
+                Verdict::Wait(next) => next,
+                Verdict::Close { reason, limit } => {
+                    tracing::debug!(?reason, "closing a connection");
+                    if matches!(reason, Reason::CredentialsLapsed) {
+                        state.abort();
+                    }
+                    connection.as_mut().graceful_shutdown();
+                    closing_by = Some(now.checked_add(limit).unwrap_or(now));
+                    continue;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            result = connection.as_mut() => return result,
+            _changed = shutdown.changed(), if !shutting_down => {
+                shutting_down = true;
+                connection.as_mut().graceful_shutdown();
+            }
+            () = state.wake.notified() => {}
+            () = async {
+                match wake {
+                    Some(moment) => tokio::time::sleep_until(moment).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
     }
 }
@@ -197,23 +789,6 @@ fn http2_builder(limits: &ServerLimits) -> http2::Builder<TokioExecutor> {
     builder
 }
 
-/// Runs a handler under the per-request timeout.
-pub(crate) async fn respond_within<Fut, B>(
-    timeout: Duration,
-    response: Fut,
-) -> Result<Response<ResponseBody<B>>, Infallible>
-where
-    Fut: Future<Output = Response<B>>,
-{
-    Ok(match tokio::time::timeout(timeout, response).await {
-        Ok(response) => response.map(Either::Left),
-        Err(_elapsed) => {
-            tracing::warn!("a handler exceeded the request timeout");
-            empty_response(StatusCode::SERVICE_UNAVAILABLE).map(Either::Right)
-        }
-    })
-}
-
 /// Serves HTTP over mutual TLS until `shutdown` resolves, then drains.
 ///
 /// Each accepted connection goes through the TLS handshake of `tls` first. A
@@ -222,20 +797,38 @@ where
 /// identity the peer proved in that handshake; there is no path to the
 /// handler that bypasses it.
 ///
+/// Two caps are enforced before any handler runs: `max_connections` as soon
+/// as a connection is accepted, and `max_connections_per_peer` by SPIFFE ID
+/// as soon as the handshake has said who the peer is. A slot is released
+/// whichever way the connection ends.
+///
 /// Authentication is not a one-time event. A request is handed to the handler
 /// only while this listener's own certificate and the one the peer proved are
 /// both inside their validity period, judged by the clock of the identity
-/// source. A peer whose certificate has expired gets `401`, and a listener
-/// whose own certificate has expired answers `503` (Architecture
+/// source, and while the trust bundle the peer was verified against is still
+/// the current one. A peer whose certificate has expired gets `401`, and a
+/// listener whose own certificate has expired answers `503` (Architecture
 /// specification, "Identity and trust", identity rule 7). The connection is
-/// not closed by this check, so a peer that reconnects meets the full
-/// handshake again.
+/// then closed: a request that finds the authentication lapsed ends the
+/// connection once the refusal is out, and a connection that nobody is using
+/// is closed when the certificate ends, without waiting for a request. A
+/// peer that reconnects meets the full handshake again.
+///
+/// A connection also ends when its peer does not get a first request to the
+/// server in `first_request_timeout`, when it has had no request in flight
+/// for `idle_timeout`, and when it is `max_connection_age` old. Closing for
+/// those reasons is graceful: new requests are refused with an HTTP/2
+/// `GOAWAY` or `Connection: close`, and a request already under way finishes
+/// (within `request_timeout`) except when its credentials have lapsed.
 ///
 /// The handler returns a response and cannot fail: a service turns its own
 /// errors into refusals. The server does not strip headers by itself, because
 /// which product headers a route reads is the route's knowledge; a handler
 /// calls [`strip_untrusted_headers`](crate::headers::strip_untrusted_headers)
 /// before it reads anything else.
+///
+/// Refused connections are counted, and the totals are logged at most once
+/// every ten seconds; the detail of each refusal is logged at debug level.
 ///
 /// When `shutdown` resolves the listener closes, idle connections close,
 /// HTTP/2 peers are told to go away, and requests in flight get
@@ -254,7 +847,7 @@ where
     B::Error: Into<BoxError>,
     S: Future<Output = ()>,
 {
-    let mut connections = Connections::new(limits.max_connections);
+    let mut connections = Connections::new(&limits);
     let mut shutdown = pin!(shutdown);
     loop {
         tokio::select! {
@@ -263,8 +856,9 @@ where
             () = connections.reap() => {}
             accepted = listener.accept() => match accepted {
                 Ok((tcp, remote)) => {
+                    // A refusal is counted inside `admit` and the connection
+                    // is dropped here: nothing is read, written or logged.
                     let Some(admission) = connections.admit() else {
-                        tracing::warn!(%remote, "connection limit reached; connection refused");
                         continue;
                     };
                     connections.spawn(connection(
@@ -288,6 +882,11 @@ where
 }
 
 /// Serves one connection from handshake to close.
+///
+/// Everything the connection holds that a limit counts (the global permit,
+/// the peer's slot, the in-flight markers) is owned by this future or by
+/// values it creates, so it is released when the future ends, panics or is
+/// aborted.
 async fn connection<H, Fut, B>(
     tcp: TcpStream,
     remote: SocketAddr,
@@ -303,7 +902,9 @@ async fn connection<H, Fut, B>(
 {
     let Admission {
         permit: _permit,
-        watcher,
+        shutdown,
+        peers,
+        refusals,
     } = admission;
     // Responses are written whole; waiting to coalesce them only adds delay.
     // Failing to set the option changes nothing about correctness.
@@ -311,51 +912,312 @@ async fn connection<H, Fut, B>(
         tracing::debug!(%error, "could not disable Nagle's algorithm");
     }
 
+    // The bundle in force before the handshake: see `ServerTls::lapse`.
+    let trust = tls.trust_bundle_digest();
     let handshake = tokio::time::timeout(limits.tls_handshake_timeout, tls.accept(tcp)).await;
     let (stream, peer) = match handshake {
         Ok(Ok(accepted)) => accepted,
         Ok(Err(error)) => {
-            tracing::info!(%remote, error = ?error, "TLS handshake refused");
+            // Anyone who can reach the port can fail a handshake at will.
+            refusals.note(Refusal::Handshake);
+            tracing::debug!(%remote, error = ?error, "TLS handshake refused");
             return;
         }
         Err(_elapsed) => {
-            tracing::info!(%remote, "TLS handshake timed out");
+            refusals.note(Refusal::HandshakeTimeout);
+            tracing::debug!(%remote, "TLS handshake timed out");
             return;
         }
     };
+    let caller = peer.spiffe_id().clone();
+    // The per-peer cap, before a byte is read and before the handler can
+    // run. The slot lives to the end of this function.
+    let Some(_slot) = peers.acquire(&caller) else {
+        refusals.note(Refusal::PeerLimit);
+        tracing::debug!(%remote, %caller, "peer connection limit reached; connection refused");
+        return;
+    };
     let protocol = server_protocol(&stream);
     let peer = Arc::new(peer);
-    let caller = peer.spiffe_id().clone();
-    let service = service_fn(move |request| {
-        // The handshake authenticated this connection once. Each request is
-        // served only while that authentication still holds, and the handler
-        // is not even called otherwise.
-        let admitted = match tls.lapse(&peer) {
-            Some(Lapse::OwnCertificate) => Err(StatusCode::SERVICE_UNAVAILABLE),
-            Some(Lapse::PeerCertificate) => Err(StatusCode::UNAUTHORIZED),
-            None => Ok(handler(request, peer.clone())),
-        };
-        async move {
-            match admitted {
-                Ok(response) => respond_within(limits.request_timeout, response).await,
-                Err(status) => Ok(empty_response(status).map(Either::Right)),
-            }
-        }
-    });
+    let state = ConnState::new();
+
+    let service = {
+        let tls = tls.clone();
+        let peer = peer.clone();
+        let state = state.clone();
+        service_fn(move |request| {
+            let guard = state.begin();
+            let cutting = state.abort_signal();
+            // The handshake authenticated this connection once. Each request
+            // is served only while that authentication still holds, and the
+            // handler is not even called otherwise.
+            let admitted = if state.is_aborted() {
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            } else {
+                match tls.lapse(&peer, &trust) {
+                    // The supervisor is woken by this request beginning and
+                    // looks at the same credentials, so the connection is
+                    // closed once this refusal is out.
+                    Some(Lapse::OwnCertificate) => Err(StatusCode::SERVICE_UNAVAILABLE),
+                    Some(Lapse::PeerCertificate | Lapse::TrustBundle) => {
+                        Err(StatusCode::UNAUTHORIZED)
+                    }
+                    None => Ok(handler(request, peer.clone())),
+                }
+            };
+            respond(limits.request_timeout, guard, cutting, admitted)
+        })
+    };
+    let credentials = {
+        let tls = tls.clone();
+        let peer = peer.clone();
+        move || Some(tls.authentication_left(&peer, &trust))
+    };
+    let lifetime = Lifetime::from(&limits);
     let io = TokioIo::new(stream);
     let served = match protocol {
         Protocol::Http1 => {
-            watcher
-                .watch(http1_builder(&limits).serve_connection(io, service))
-                .await
+            supervise(
+                http1_builder(&limits).serve_connection(io, service),
+                shutdown,
+                state,
+                lifetime,
+                credentials,
+            )
+            .await
         }
         Protocol::Http2 => {
-            watcher
-                .watch(http2_builder(&limits).serve_connection(io, service))
-                .await
+            supervise(
+                http2_builder(&limits).serve_connection(io, service),
+                shutdown,
+                state,
+                lifetime,
+                credentials,
+            )
+            .await
         }
     };
     if let Err(error) = served {
         tracing::debug!(%remote, %caller, %error, "connection ended with an error");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use super::*;
+
+    fn id(name: &str) -> SpiffeId {
+        SpiffeId::parse(&format!("spiffe://dev.example/ns/test/sa/{name}")).unwrap()
+    }
+
+    fn held(limiter: &PeerLimiter) -> usize {
+        limiter.held().len()
+    }
+
+    #[test]
+    fn a_peer_gets_its_share_and_not_one_more() {
+        let limiter = PeerLimiter::new(2);
+        let first = limiter.acquire(&id("a")).unwrap();
+        let second = limiter.acquire(&id("a")).unwrap();
+        assert!(limiter.acquire(&id("a")).is_none());
+        // Another identity has a share of its own.
+        let other = limiter.acquire(&id("b")).unwrap();
+        // Giving one back makes room for exactly one.
+        drop(first);
+        let third = limiter.acquire(&id("a")).unwrap();
+        assert!(limiter.acquire(&id("a")).is_none());
+        drop((second, third, other));
+        assert_eq!(
+            held(&limiter),
+            0,
+            "an identity with no connection has no entry"
+        );
+    }
+
+    #[test]
+    fn a_cap_of_zero_gives_nobody_a_slot() {
+        let limiter = PeerLimiter::new(0);
+        assert!(limiter.acquire(&id("a")).is_none());
+        assert_eq!(held(&limiter), 0);
+    }
+
+    #[tokio::test]
+    async fn a_slot_is_given_back_when_the_task_that_holds_it_panics() {
+        let limiter = PeerLimiter::new(1);
+        let slot = limiter.acquire(&id("a")).unwrap();
+        let task = tokio::spawn(async move {
+            let _held = slot;
+            panic!("a connection task that fails on purpose");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(limiter.acquire(&id("a")).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_slot_is_given_back_when_the_task_that_holds_it_is_aborted() {
+        // What the end of the shutdown grace period does to a connection.
+        let limiter = PeerLimiter::new(1);
+        let slot = limiter.acquire(&id("a")).unwrap();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let _held = slot;
+            pending::<()>().await;
+        });
+        assert!(limiter.acquire(&id("a")).is_none());
+        tasks.shutdown().await;
+        assert!(limiter.acquire(&id("a")).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_global_permit_is_given_back_on_panic_and_abort_as_well() {
+        let mut connections = Connections::new(&ServerLimits {
+            max_connections: 1,
+            ..ServerLimits::default()
+        });
+        let panicking = connections.admit().unwrap();
+        assert!(connections.admit().is_none(), "one slot, one connection");
+        connections.spawn(async move {
+            let _held = panicking;
+            panic!("a connection task that fails on purpose");
+        });
+        // Reaping reports the failure and forgets the task.
+        connections.reap().await;
+        let aborted = connections.admit().unwrap();
+        connections.spawn(async move {
+            let _held = aborted;
+            pending::<()>().await;
+        });
+        assert!(connections.admit().is_none());
+        let report = connections.drain(Duration::from_millis(50)).await;
+        assert_eq!(report.connections_cut_off, 1);
+    }
+
+    #[test]
+    fn refusals_are_reported_at_most_once_in_the_reporting_interval() {
+        let refusals = Refusals::new();
+        let interval = duration_millis(REFUSAL_REPORT_INTERVAL);
+        let mut reports = 0_u32;
+        // A flood of ten thousand refusals, one every millisecond, from the
+        // start to ten and a half intervals later.
+        for tick in 0..10_000_u64 {
+            let now = tick.saturating_mul(interval).saturating_mul(21) / 20_000;
+            if refusals.note_at(Refusal::ConnectionLimit, now) {
+                reports += 1;
+            }
+        }
+        assert_eq!(reports, 11, "one at the start and one per interval after");
+        // Nothing is lost between reports: what was not reported is counted.
+        let waiting = refusals.connection_limit.load(Ordering::Relaxed);
+        assert!(waiting > 0 && waiting < 10_000, "{waiting}");
+    }
+
+    fn lifetime() -> Lifetime {
+        Lifetime {
+            idle_timeout: Duration::from_secs(60),
+            first_request_timeout: Duration::from_secs(10),
+            max_age: Duration::from_secs(3600),
+            request_timeout: Duration::from_secs(30),
+            check_interval: Duration::from_secs(5),
+        }
+    }
+
+    fn closes(verdict: &Verdict) -> Option<Reason> {
+        match verdict {
+            Verdict::Close { reason, .. } => Some(*reason),
+            Verdict::Wait(_) => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_has_sent_no_request_is_closed_at_the_first_request_deadline() {
+        let state = ConnState::new();
+        let at = |secs: u64| state.epoch + Duration::from_secs(secs);
+        assert!(closes(&lifetime().verdict(&state, None, at(9))).is_none());
+        assert!(matches!(
+            lifetime().verdict(&state, None, at(10)),
+            Verdict::Close {
+                reason: Reason::NoFirstRequest,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_a_request_in_flight_is_never_idle_and_one_without_is_idle_in_time() {
+        let state = ConnState::new();
+        let at = |secs: u64| state.epoch + Duration::from_secs(secs);
+        let request = state.begin();
+        // Long past both the first-request and the idle limit.
+        assert!(closes(&lifetime().verdict(&state, None, at(300))).is_none());
+        drop(request);
+        // The idle clock starts when the response ends, which is now.
+        assert!(closes(&lifetime().verdict(&state, None, at(30))).is_none());
+        assert!(matches!(
+            lifetime().verdict(&state, None, at(61)),
+            Verdict::Close {
+                reason: Reason::Idle,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_age_limit_and_lapsed_credentials_close_a_busy_connection() {
+        let state = ConnState::new();
+        let at = |secs: u64| state.epoch + Duration::from_secs(secs);
+        let _request = state.begin();
+        assert!(matches!(
+            lifetime().verdict(&state, None, at(3600)),
+            Verdict::Close {
+                reason: Reason::TooOld,
+                ..
+            }
+        ));
+        // Credentials with time left are rechecked no later than the check
+        // interval, and at their end exactly when that comes sooner.
+        let Verdict::Wait(Some(wake)) =
+            lifetime().verdict(&state, Some(Duration::from_secs(3)), at(100))
+        else {
+            panic!("expected to wait");
+        };
+        assert_eq!(wake, at(103));
+        let Verdict::Wait(Some(wake)) =
+            lifetime().verdict(&state, Some(Duration::from_secs(3000)), at(100))
+        else {
+            panic!("expected to wait");
+        };
+        assert_eq!(wake, at(105));
+        assert!(matches!(
+            lifetime().verdict(&state, Some(Duration::ZERO), at(100)),
+            Verdict::Close {
+                reason: Reason::CredentialsLapsed,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_limit_too_large_to_add_to_the_clock_is_no_limit() {
+        let state = ConnState::new();
+        let forever = Lifetime {
+            idle_timeout: Duration::MAX,
+            first_request_timeout: Duration::MAX,
+            max_age: Duration::MAX,
+            ..lifetime()
+        };
+        let verdict = forever.verdict(&state, None, state.epoch + Duration::from_secs(1_000_000));
+        assert!(matches!(verdict, Verdict::Wait(None)));
+    }
+
+    #[tokio::test]
+    async fn a_limit_of_zero_closes_a_connection_at_once() {
+        let state = ConnState::new();
+        let none = Lifetime {
+            first_request_timeout: Duration::ZERO,
+            ..lifetime()
+        };
+        assert!(closes(&none.verdict(&state, None, state.epoch)).is_some());
     }
 }

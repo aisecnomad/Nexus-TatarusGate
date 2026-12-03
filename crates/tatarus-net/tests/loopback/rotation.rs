@@ -9,13 +9,14 @@ use std::time::Duration;
 use tatarus_core::ManualClock;
 use tatarus_devpki::{DevCa, IssuedIdentity};
 use tatarus_net::{
-    HandshakeError, IdentityError, IdentityPart, IdentityPaths, IdentitySource, PeerIdentityError,
-    WorkloadIdentity,
+    Client, HandshakeError, IdentityError, IdentityPart, IdentityPaths, IdentitySource,
+    PeerIdentityError, WorkloadIdentity,
 };
 use tempfile::TempDir;
 
 use crate::common::{
-    HOUR, NOW, PATIENCE, Pki, client_tls, handshake, pod, server_tls, spiffe, trust_domain,
+    CountingProxy, DAY, HOUR, NOW, PATIENCE, Pki, TestServer, client_tls, destination, eventually,
+    get, handshake, pod, send_get, server_tls, spiffe, trust_domain,
 };
 
 /// Identity files in a private directory.
@@ -557,4 +558,248 @@ async fn the_reloader_ends_when_its_source_is_dropped() {
         .await
         .expect("the reloader outlived its source")
         .unwrap();
+}
+
+// ---- Not-yet-valid replacements -------------------------------------------
+
+/// A leaf for `backend` that is valid from `not_before` for an hour after it.
+fn starting_at(pki: &Pki, not_before: tatarus_core::UnixMillis) -> IssuedIdentity {
+    let mut leaf = crate::common::template("backend");
+    leaf.not_before = not_before;
+    // Ends after the test's clock whatever the start.
+    leaf.not_after = not_before.max(NOW).plus(HOUR.saturating_mul(2));
+    pki.ca.issue_unchecked(&leaf).unwrap()
+}
+
+#[test]
+fn a_replacement_that_is_not_valid_yet_is_not_installed_and_a_backdated_one_is() {
+    // A replacement that every peer would refuse must not displace an
+    // identity that works. A replacement whose `notBefore` is in the past,
+    // which is what an issuer that backdates (SPIRE among them) writes, is
+    // never in question, however far back it reaches.
+    let pki = Pki::new();
+    let first = pki.issue(&spiffe("backend"), Some(&pod(1)));
+    let files = Files::with(&first, pki.ca.bundle_pem());
+    let source = files.source(&pki);
+    let first_thumbprint = *source.current().certificate_thumbprint();
+    let skew = tatarus_net::identity::MAX_NOT_BEFORE_SKEW;
+
+    for later in [skew + Duration::from_secs(1), HOUR, DAY] {
+        files.put(&starting_at(&pki, NOW.plus(later)), pki.ca.bundle_pem());
+        assert!(
+            matches!(source.reload(), Err(IdentityError::NotYetValid)),
+            "{later:?}"
+        );
+        assert_eq!(source.current().certificate_thumbprint(), &first_thumbprint);
+    }
+
+    // Backdated by a minute (the development issuer), by a day, and by a
+    // year: all accepted.
+    for earlier in [Duration::from_secs(60), DAY, DAY * 365] {
+        let backdated = starting_at(&pki, NOW.minus(earlier));
+        files.put(&backdated, pki.ca.bundle_pem());
+        source.reload().unwrap();
+        assert_eq!(
+            source.current().certificate_thumbprint(),
+            &tatarus_crypto::sha256(backdated.certificate_der()),
+            "{earlier:?}"
+        );
+    }
+
+    // A little ahead is a clock that disagrees, not a certificate for later:
+    // up to the allowance, inclusive, it is accepted.
+    for ahead in [Duration::from_secs(1), skew] {
+        let nearly = starting_at(&pki, NOW.plus(ahead));
+        files.put(&nearly, pki.ca.bundle_pem());
+        source.reload().unwrap();
+        assert_eq!(
+            source.current().certificate_thumbprint(),
+            &tatarus_crypto::sha256(nearly.certificate_der())
+        );
+    }
+}
+
+#[test]
+fn a_certificate_that_is_not_valid_yet_is_accepted_at_start_up() {
+    // With no identity yet there is nothing to protect, and the same files
+    // become valid by themselves; refusing would only restart the node in a
+    // loop. Only a replacement is held to the rule.
+    let pki = Pki::new();
+    let files = Files::with(&starting_at(&pki, NOW.plus(HOUR)), pki.ca.bundle_pem());
+    assert!(IdentitySource::from_files(files.paths.clone(), pki.clock.clone()).is_ok());
+}
+
+#[tokio::test]
+async fn the_reloader_installs_a_held_back_replacement_once_it_is_nearly_due() {
+    let clock = std::sync::Arc::new(ManualClock::new(NOW));
+    let pki = Pki {
+        ca: DevCa::generate(&trust_domain()).unwrap(),
+        clock: clock.clone(),
+    };
+    let first = pki.issue(&spiffe("backend"), Some(&pod(1)));
+    let files = Files::with(&first, pki.ca.bundle_pem());
+    let source = files.source(&pki);
+    let reloader = source.spawn_reloader(Duration::from_millis(10));
+
+    let later = starting_at(&pki, NOW.plus(HOUR));
+    files.put(&later, pki.ca.bundle_pem());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        source.current().certificate_thumbprint(),
+        &tatarus_crypto::sha256(first.certificate_der()),
+        "a certificate for later replaced the one in use"
+    );
+
+    clock.advance(HOUR);
+    let wanted = tatarus_crypto::sha256(later.certificate_der());
+    eventually("the held-back replacement is installed", || {
+        source.current().certificate_thumbprint() == &wanted
+    })
+    .await;
+    reloader.abort();
+}
+
+// ---- Rotating the trust bundle retires pooled client connections ----------
+
+/// A client whose identity is file-backed, a server, and a relay between
+/// them that counts connections.
+struct Pooled {
+    pki: Pki,
+    files: Files,
+    source: std::sync::Arc<IdentitySource>,
+    client: Client,
+    server: TestServer,
+    relay: CountingProxy,
+}
+
+impl Pooled {
+    async fn new() -> Self {
+        let pki = Pki::new();
+        let files = Files::with(&pki.issue(&spiffe("agent"), None), pki.ca.bundle_pem());
+        let source = files.source(&pki);
+        let client = Client::new(source.clone());
+        let server =
+            TestServer::describing(server_tls(&pki.workload("backend", None), false)).await;
+        let relay = CountingProxy::to(server.addr).await;
+        Self {
+            pki,
+            files,
+            source,
+            client,
+            server,
+            relay,
+        }
+    }
+
+    async fn get(&self) -> Result<http::StatusCode, tatarus_net::ClientError> {
+        send_get(&self.client, self.relay.addr, &spiffe("backend"))
+            .await
+            .map(|response| response.status())
+    }
+
+    /// Replaces the client's trust bundle and reloads its identity.
+    fn rotate_bundle(&self, bundle: &str) {
+        self.files.put_bundle(bundle);
+        self.source.reload().unwrap();
+    }
+
+    /// The client's current bundle with one more authority in it.
+    fn bundle_with_another_authority(&self) -> String {
+        let other = DevCa::generate(&trust_domain()).unwrap();
+        format!("{}{}", self.pki.ca.bundle_pem(), other.bundle_pem())
+    }
+}
+
+#[tokio::test]
+async fn a_pooled_connection_is_not_used_after_its_server_is_no_longer_trusted() {
+    let pooled = Pooled::new().await;
+    // The pool works: the second request reuses the first connection.
+    assert_eq!(pooled.get().await.unwrap(), 200);
+    assert_eq!(pooled.get().await.unwrap(), 200);
+    assert_eq!(pooled.relay.opened(), 1);
+    assert_eq!(pooled.server.calls(), 2);
+
+    // The mesh stops trusting the authority that signed the server. A new
+    // connection would fail the handshake; the old one must not carry on in
+    // its place.
+    let other = DevCa::generate(&trust_domain()).unwrap();
+    pooled.rotate_bundle(other.bundle_pem());
+
+    let error = pooled.get().await.unwrap_err();
+    assert!(error.nothing_was_sent(), "{error:?}");
+    assert_eq!(pooled.server.calls(), 2, "a request went to the old server");
+    eventually("the old connection is closed", || pooled.relay.live() == 0).await;
+}
+
+#[tokio::test]
+async fn a_changed_bundle_that_still_trusts_the_server_costs_one_new_connection() {
+    let pooled = Pooled::new().await;
+    assert_eq!(pooled.get().await.unwrap(), 200);
+    assert_eq!(pooled.relay.opened(), 1);
+
+    // Reloading files that did not change is not a rotation: the pooled
+    // connection stays in use.
+    pooled.source.reload().unwrap();
+    assert_eq!(pooled.get().await.unwrap(), 200);
+    assert_eq!(pooled.relay.opened(), 1);
+
+    // The same authorities in another order are the same bundle.
+    let other = DevCa::generate(&trust_domain()).unwrap();
+    let both = format!("{}{}", pooled.pki.ca.bundle_pem(), other.bundle_pem());
+    let reversed = format!("{}{}", other.bundle_pem(), pooled.pki.ca.bundle_pem());
+    pooled.rotate_bundle(&both);
+    assert_eq!(pooled.get().await.unwrap(), 200);
+    assert_eq!(
+        pooled.relay.opened(),
+        2,
+        "an added authority retires the pool"
+    );
+    pooled.rotate_bundle(&reversed);
+    assert_eq!(pooled.get().await.unwrap(), 200);
+    assert_eq!(
+        pooled.relay.opened(),
+        2,
+        "the order of the bundle is not a change"
+    );
+
+    // A bundle that gained an authority retired the old connection, and the
+    // old one is closed rather than left to idle.
+    eventually("only the current connection is open", || {
+        pooled.relay.live() == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rotating_the_bundle_closes_pooled_connections_to_destinations_not_asked_for() {
+    let pooled = Pooled::new().await;
+    let second_server = TestServer::describing(server_tls(
+        &pooled.pki.workload("second-backend", None),
+        false,
+    ))
+    .await;
+    let second_relay = CountingProxy::to(second_server.addr).await;
+    let second = destination(second_relay.addr, &spiffe("second-backend"));
+    let reply = pooled
+        .client
+        .send(&second, get("/x"), PATIENCE)
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    // The response is read to its end, so nothing but the pool holds the
+    // connection.
+    crate::common::text(reply).await;
+    assert_eq!(pooled.get().await.unwrap(), 200);
+    assert_eq!((pooled.relay.live(), second_relay.live()), (1, 1));
+
+    pooled.rotate_bundle(&pooled.bundle_with_another_authority());
+    // Only the first destination is used again. The connection to the second
+    // was verified against a bundle that no longer exists and goes with it.
+    assert_eq!(pooled.get().await.unwrap(), 200);
+    eventually("the unused destination's connection is closed", || {
+        second_relay.live() == 0
+    })
+    .await;
+    assert_eq!(pooled.relay.live(), 1);
+    second_server.stop().await;
 }

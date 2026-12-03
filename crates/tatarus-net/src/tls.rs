@@ -26,7 +26,7 @@ use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, OtherError, PeerIncompatible,
     SignatureScheme,
 };
-use tatarus_core::{Clock, SpiffeId, TrustDomain};
+use tatarus_core::{Clock, Sha256Digest, SpiffeId, TrustDomain};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::identity::IdentitySource;
@@ -467,11 +467,24 @@ pub(crate) enum Lapse {
     OwnCertificate,
     /// The certificate the peer proved at the handshake has expired.
     PeerCertificate,
+    /// The trust bundle has changed since the peer was verified against it.
+    TrustBundle,
 }
 
 impl ServerTls {
+    /// The trust bundle in force now, to be read before a handshake begins
+    /// and handed back to [`ServerTls::lapse`] for the connection it makes.
+    ///
+    /// Read before and not after: if the bundle is replaced while the
+    /// handshake runs, the connection then looks older than it may be and is
+    /// retired early, never late.
+    pub(crate) fn trust_bundle_digest(&self) -> Sha256Digest {
+        *self.source.current().trust_bundle_digest()
+    }
+
     /// Whether the authentication a connection completed at its handshake
-    /// still holds.
+    /// still holds. `trust` is the value [`ServerTls::trust_bundle_digest`]
+    /// returned before that handshake.
     ///
     /// The handshake judges both certificates once. An HTTP/2 connection can
     /// stay open for days, and the product's only revocation is a short
@@ -480,16 +493,43 @@ impl ServerTls {
     /// specification, "Identity and trust", identity rule 7: a node whose
     /// rotation lapses stops serving). Without this check an expired or
     /// revoked-by-expiry caller keeps its authority for as long as it keeps
-    /// the connection open.
-    pub(crate) fn lapse(&self, peer: &PeerIdentity) -> Option<Lapse> {
+    /// the connection open. The same holds for the trust bundle: a peer that
+    /// was verified against an authority that has since left the bundle is
+    /// not served on the strength of that verification.
+    pub(crate) fn lapse(&self, peer: &PeerIdentity, trust: &Sha256Digest) -> Option<Lapse> {
         let now = self.source.clock().now();
-        if now > self.source.current().not_after() {
+        let identity = self.source.current();
+        if now > identity.not_after() {
             return Some(Lapse::OwnCertificate);
         }
         if peer.is_expired_at(now) {
             return Some(Lapse::PeerCertificate);
         }
+        if identity.trust_bundle_digest() != trust {
+            return Some(Lapse::TrustBundle);
+        }
         None
+    }
+
+    /// How long both certificates stay inside their validity period, judged
+    /// by the identity source's clock; zero when the authentication of the
+    /// connection has already lapsed for any reason in [`Lapse`].
+    ///
+    /// A replaced trust bundle is found when this is asked again, not at a
+    /// time it predicts, so a caller asks at least every few seconds.
+    pub(crate) fn authentication_left(
+        &self,
+        peer: &PeerIdentity,
+        trust: &Sha256Digest,
+    ) -> Duration {
+        if self.lapse(peer, trust).is_some() {
+            return Duration::ZERO;
+        }
+        let now = self.source.clock().now();
+        let ends = peer.not_after().min(self.source.current().not_after());
+        // A certificate is valid up to and including its `notAfter`, so it
+        // lapses one tick after it.
+        ends.since(now).saturating_add(Duration::from_millis(1))
     }
 }
 

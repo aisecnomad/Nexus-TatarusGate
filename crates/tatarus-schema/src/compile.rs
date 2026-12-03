@@ -88,7 +88,8 @@ pub fn compile(schema: &Value, limits: &Limits) -> Result<CompiledSchema, Schema
     };
     compiler.run(schema)?;
     compiler.check_termination()?;
-    let (policy, opaque) = policy::derive(&compiler.nodes, CompiledSchema::ROOT, limits.ref_depth());
+    let (policy, opaque) =
+        policy::derive(&compiler.nodes, CompiledSchema::ROOT, limits.ref_depth());
     Ok(CompiledSchema {
         nodes: compiler.nodes,
         dialect,
@@ -160,7 +161,7 @@ fn dialect_of(schema: &Value) -> Result<Dialect, SchemaError> {
     }
 }
 
-struct Compiler<'a> {
+struct Compiler {
     dialect: Dialect,
     max_depth: usize,
     max_nodes: usize,
@@ -175,10 +176,9 @@ struct Compiler<'a> {
     formats: Vec<DeclaredFormat>,
 }
 
-impl<'a> Compiler<'a> {
-    fn run(&mut self, root: &'a Value) -> Result<(), SchemaError> {
+impl Compiler {
+    fn run(&mut self, root: &Value) -> Result<(), SchemaError> {
         let root_id = self.alloc(&[])?;
-        debug_assert_eq!(root_id, CompiledSchema::ROOT);
         // The entries of the root's `$defs` and `definitions` get their ids
         // first, so that a `$ref` finds its target whichever comes first in
         // the schema, and so that a reference cycle has something to point to.
@@ -222,7 +222,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Compiles the subschema `value` into the slot `id`.
-    fn schema(
+    fn schema<'a>(
         &mut self,
         id: NodeId,
         value: &'a Value,
@@ -257,7 +257,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Compiles the subschema at `path`/`keyword`/`more` into a new node.
-    fn child(
+    fn child<'a>(
         &mut self,
         value: &'a Value,
         path: &mut Vec<Seg<'a>>,
@@ -266,14 +266,15 @@ impl<'a> Compiler<'a> {
     ) -> Result<NodeId, SchemaError> {
         let base = path.len();
         path.extend_from_slice(steps);
-        let result = self
-            .alloc(path)
-            .and_then(|id| self.schema(id, value, path, depth.saturating_add(1)).map(|()| id));
+        let result = self.alloc(path).and_then(|id| {
+            self.schema(id, value, path, depth.saturating_add(1))
+                .map(|()| id)
+        });
         path.truncate(base);
         result
     }
 
-    fn keywords(
+    fn keywords<'a>(
         &mut self,
         object: &'a Object,
         path: &mut Vec<Seg<'a>>,
@@ -283,19 +284,20 @@ impl<'a> Compiler<'a> {
         let mut rules = Rules::default();
         let mut constrained = false;
         for (name, value) in object {
-            let invalid = |keyword: &'static str| SchemaError::InvalidKeyword {
-                keyword,
-                pointer: pointer_for_message(path),
-            };
             match name {
                 // The dialect was read before compiling. Anywhere but at the
                 // root, `$schema` would name a different dialect for part of
                 // the schema, which this validator does not do.
                 "$schema" if is_root => {}
+                "$schema" => {
+                    return Err(SchemaError::UnsupportedDialect {
+                        pointer: pointer_for_message(path),
+                    });
+                }
                 "$comment" | "title" | "description" | "default" | "examples" | "deprecated"
                 | "readOnly" | "writeOnly" => {}
                 "format" => {
-                    let format = value.as_str().ok_or_else(|| invalid("format"))?;
+                    let format = value.as_str().ok_or_else(|| invalid(path, "format"))?;
                     self.formats.push(DeclaredFormat {
                         pointer: pointer_for_message(path),
                         format: excerpt(format),
@@ -304,17 +306,17 @@ impl<'a> Compiler<'a> {
                 "$defs" => self.definitions("$defs", value, path, depth, is_root)?,
                 "definitions" => self.definitions("definitions", value, path, depth, is_root)?,
                 "$ref" => {
-                    let text = value.as_str().ok_or_else(|| invalid("$ref"))?;
+                    let text = value.as_str().ok_or_else(|| invalid(path, "$ref"))?;
                     rules.reference = Some(self.resolve(text, path)?);
                 }
                 "type" => {
                     constrained = true;
-                    rules.types = Some(parse_types(value).ok_or_else(|| invalid("type"))?);
+                    rules.types = Some(parse_types(value).ok_or_else(|| invalid(path, "type"))?);
                 }
                 "enum" => {
                     constrained = true;
                     let Value::Array(items) = value else {
-                        return Err(invalid("enum"));
+                        return Err(invalid(path, "enum"));
                     };
                     rules.enumeration = Some(items.clone());
                 }
@@ -324,12 +326,13 @@ impl<'a> Compiler<'a> {
                 }
                 "required" => {
                     constrained = true;
-                    rules.required = parse_required(value).ok_or_else(|| invalid("required"))?;
+                    rules.required =
+                        parse_required(value).ok_or_else(|| invalid(path, "required"))?;
                 }
                 "properties" => {
                     constrained = true;
                     let Value::Object(members) = value else {
-                        return Err(invalid("properties"));
+                        return Err(invalid(path, "properties"));
                     };
                     for (member, sub) in members {
                         let id = self.child(
@@ -343,17 +346,18 @@ impl<'a> Compiler<'a> {
                 }
                 "additionalProperties" => {
                     constrained = true;
-                    let id =
-                        self.child(value, path, depth, &[Seg::Key("additionalProperties")])?;
+                    let id = self.child(value, path, depth, &[Seg::Key("additionalProperties")])?;
                     rules.additional_properties = Some(id);
                 }
                 "minProperties" => {
                     constrained = true;
-                    rules.min_properties = Some(count(value).ok_or_else(|| invalid("minProperties"))?);
+                    rules.min_properties =
+                        Some(count(value).ok_or_else(|| invalid(path, "minProperties"))?);
                 }
                 "maxProperties" => {
                     constrained = true;
-                    rules.max_properties = Some(count(value).ok_or_else(|| invalid("maxProperties"))?);
+                    rules.max_properties =
+                        Some(count(value).ok_or_else(|| invalid(path, "maxProperties"))?);
                 }
                 "items" => {
                     constrained = true;
@@ -362,7 +366,7 @@ impl<'a> Compiler<'a> {
                             Dialect::Draft07 => SchemaError::Draft07ArrayItems {
                                 pointer: pointer_for_message(path),
                             },
-                            Dialect::Draft202012 => invalid("items"),
+                            Dialect::Draft202012 => invalid(path, "items"),
                         });
                     }
                     let id = self.child(value, path, depth, &[Seg::Key("items")])?;
@@ -371,10 +375,10 @@ impl<'a> Compiler<'a> {
                 "prefixItems" => {
                     constrained = true;
                     let Value::Array(items) = value else {
-                        return Err(invalid("prefixItems"));
+                        return Err(invalid(path, "prefixItems"));
                     };
                     if items.is_empty() {
-                        return Err(invalid("prefixItems"));
+                        return Err(invalid(path, "prefixItems"));
                     }
                     for (index, sub) in items.iter().enumerate() {
                         let id = self.child(
@@ -388,47 +392,61 @@ impl<'a> Compiler<'a> {
                 }
                 "minItems" => {
                     constrained = true;
-                    rules.min_items = Some(count(value).ok_or_else(|| invalid("minItems"))?);
+                    rules.min_items = Some(count(value).ok_or_else(|| invalid(path, "minItems"))?);
                 }
                 "maxItems" => {
                     constrained = true;
-                    rules.max_items = Some(count(value).ok_or_else(|| invalid("maxItems"))?);
+                    rules.max_items = Some(count(value).ok_or_else(|| invalid(path, "maxItems"))?);
                 }
                 "uniqueItems" => {
                     constrained = true;
-                    rules.unique_items = value.as_bool().ok_or_else(|| invalid("uniqueItems"))?;
+                    rules.unique_items = value
+                        .as_bool()
+                        .ok_or_else(|| invalid(path, "uniqueItems"))?;
                 }
                 "minLength" => {
                     constrained = true;
-                    rules.min_length = Some(count(value).ok_or_else(|| invalid("minLength"))?);
+                    rules.min_length =
+                        Some(count(value).ok_or_else(|| invalid(path, "minLength"))?);
                 }
                 "maxLength" => {
                     constrained = true;
-                    rules.max_length = Some(count(value).ok_or_else(|| invalid("maxLength"))?);
+                    rules.max_length =
+                        Some(count(value).ok_or_else(|| invalid(path, "maxLength"))?);
                 }
                 "minimum" => {
                     constrained = true;
-                    rules.minimum = Some(value.as_number().ok_or_else(|| invalid("minimum"))?);
+                    rules.minimum =
+                        Some(value.as_number().ok_or_else(|| invalid(path, "minimum"))?);
                 }
                 "maximum" => {
                     constrained = true;
-                    rules.maximum = Some(value.as_number().ok_or_else(|| invalid("maximum"))?);
+                    rules.maximum =
+                        Some(value.as_number().ok_or_else(|| invalid(path, "maximum"))?);
                 }
                 "exclusiveMinimum" => {
                     constrained = true;
-                    rules.exclusive_minimum =
-                        Some(value.as_number().ok_or_else(|| invalid("exclusiveMinimum"))?);
+                    rules.exclusive_minimum = Some(
+                        value
+                            .as_number()
+                            .ok_or_else(|| invalid(path, "exclusiveMinimum"))?,
+                    );
                 }
                 "exclusiveMaximum" => {
                     constrained = true;
-                    rules.exclusive_maximum =
-                        Some(value.as_number().ok_or_else(|| invalid("exclusiveMaximum"))?);
+                    rules.exclusive_maximum = Some(
+                        value
+                            .as_number()
+                            .ok_or_else(|| invalid(path, "exclusiveMaximum"))?,
+                    );
                 }
                 "multipleOf" => {
                     constrained = true;
-                    let divisor = value.as_number().ok_or_else(|| invalid("multipleOf"))?;
+                    let divisor = value
+                        .as_number()
+                        .ok_or_else(|| invalid(path, "multipleOf"))?;
                     if divisor.as_f64() <= 0.0 {
-                        return Err(invalid("multipleOf"));
+                        return Err(invalid(path, "multipleOf"));
                     }
                     // Only a divisor that is exact in an `i64` is supported:
                     // 0.1 is not a double, so "a multiple of 0.1" cannot be
@@ -481,7 +499,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `allOf`, `anyOf` and `oneOf`: a non-empty array of schemas.
-    fn branches(
+    fn branches<'a>(
         &mut self,
         keyword: &'static str,
         value: &'a Value,
@@ -513,7 +531,7 @@ impl<'a> Compiler<'a> {
     /// them. Anywhere else the entries are compiled so that they are checked
     /// like the rest of the schema, and nothing can refer to them: a `$ref`
     /// resolves only against the root.
-    fn definitions(
+    fn definitions<'a>(
         &mut self,
         keyword: &'static str,
         value: &'a Value,
@@ -671,11 +689,9 @@ fn parse_types(value: &Value) -> Option<TypeSet> {
             }
             Some(set)
         }
-        Value::Null
-        | Value::Bool(_)
-        | Value::Number(_)
-        | Value::Array(_)
-        | Value::Object(_) => None,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+            None
+        }
     }
 }
 
@@ -741,4 +757,11 @@ fn unescape_token(token: &str) -> Option<String> {
         }
     }
     Some(name)
+}
+
+fn invalid(path: &[Seg<'_>], keyword: &'static str) -> SchemaError {
+    SchemaError::InvalidKeyword {
+        keyword,
+        pointer: pointer_for_message(path),
+    }
 }

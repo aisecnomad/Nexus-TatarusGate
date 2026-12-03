@@ -39,6 +39,16 @@ pub const MAX_CHAIN_CERTIFICATES: usize = 8;
 pub const MAX_BUNDLE_CERTIFICATES: usize = 64;
 /// The shortest interval at which [`IdentitySource::spawn_reloader`] polls.
 pub const MIN_RELOAD_INTERVAL: Duration = Duration::from_millis(10);
+/// How far in the future the start of a replacement certificate's validity
+/// period may lie, judged by this source's clock, before
+/// [`IdentitySource::reload`] refuses it.
+///
+/// An X.509-SVID issuer backdates `notBefore`, so a healthy replacement
+/// starts in the past and is never near this limit. The allowance is for
+/// clocks that disagree by a little, not for a certificate that was issued
+/// for later: a replacement that starts an hour from now would be presented
+/// to peers that refuse it, in place of an identity that works.
+pub const MAX_NOT_BEFORE_SKEW: Duration = Duration::from_secs(60);
 
 /// Which of the three parts of an identity an error is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +152,12 @@ pub enum IdentityError {
     /// replacement for one that can.
     #[error("the leaf certificate has already expired")]
     Expired,
+    /// The leaf certificate's validity period starts further in the future
+    /// than [`MAX_NOT_BEFORE_SKEW`] allows, by the source's clock. Peers with
+    /// accurate clocks would refuse it, so it is not a replacement for an
+    /// identity that works. A later reload accepts it once it is nearly due.
+    #[error("the leaf certificate is not valid yet")]
+    NotYetValid,
     /// The source was built from an identity in memory and has no files to
     /// read again.
     #[error("this identity source is not backed by files")]
@@ -170,6 +186,7 @@ pub struct WorkloadIdentity {
     roots: Arc<RootCertStore>,
     client_chain_verifier: Arc<dyn ClientCertVerifier>,
     bundle: Vec<CertificateDer<'static>>,
+    bundle_digest: Sha256Digest,
     own: PeerIdentity,
 }
 
@@ -228,11 +245,13 @@ impl WorkloadIdentity {
                     part: IdentityPart::TrustBundle,
                 })?;
 
+        let bundle_digest = digest_of_bundle(&bundle);
         Ok(Self {
             certified_key: Arc::new(certified_key),
             roots,
             client_chain_verifier,
             bundle,
+            bundle_digest,
             own,
         })
     }
@@ -269,10 +288,28 @@ impl WorkloadIdentity {
         self.own.certificate_thumbprint()
     }
 
+    /// When this workload's own certificate becomes valid.
+    #[must_use]
+    pub fn not_before(&self) -> UnixMillis {
+        self.own.not_before()
+    }
+
     /// When this workload's own certificate expires.
     #[must_use]
     pub fn not_after(&self) -> UnixMillis {
         self.own.not_after()
+    }
+
+    /// A digest of the trust anchors of this generation, independent of their
+    /// order in the bundle file.
+    ///
+    /// A connection is verified against one trust bundle. A caller that keeps
+    /// connections open compares this value at the time of the handshake with
+    /// the current one, and retires the connection when they differ: an
+    /// anchor that was removed from the bundle must stop vouching for the
+    /// peers it vouched for.
+    pub(crate) fn trust_bundle_digest(&self) -> &Sha256Digest {
+        &self.bundle_digest
     }
 
     pub(crate) fn roots(&self) -> &RootCertStore {
@@ -395,13 +432,24 @@ impl IdentitySource {
     /// Reads the files again and replaces the identity.
     ///
     /// The replacement happens only when all three files parse, the key
-    /// matches the certificate and the bundle is usable. On any error the
-    /// previous identity stays in use and the error is returned. Blocking
-    /// file I/O: call it from a blocking context.
+    /// matches the certificate, the bundle is usable and the certificate is
+    /// valid now: not expired, and not starting more than
+    /// [`MAX_NOT_BEFORE_SKEW`] in the future. On any error the previous
+    /// identity stays in use and the error is returned. Blocking file I/O:
+    /// call it from a blocking context.
+    ///
+    /// The "not yet valid" refusal does not touch a certificate whose
+    /// `notBefore` is in the past, which is what SPIRE and every other
+    /// issuer that backdates produce. It exists for the opposite fault: a
+    /// replacement issued for a later time (or by a clock that is far ahead)
+    /// would otherwise replace a working identity with one that every peer
+    /// refuses until it begins. The reloader tries again at its next poll, so
+    /// such a replacement is installed as soon as it is within the allowance.
     ///
     /// # Errors
     /// Returns [`IdentityError::NotFileBacked`] for a source built with
-    /// [`IdentitySource::fixed`], and otherwise as
+    /// [`IdentitySource::fixed`], [`IdentityError::NotYetValid`] for a
+    /// replacement that starts too late, and otherwise as
     /// [`WorkloadIdentity::from_files`].
     pub fn reload(&self) -> Result<(), IdentityError> {
         let paths = self.paths.as_ref().ok_or(IdentityError::NotFileBacked)?;
@@ -409,6 +457,7 @@ impl IdentitySource {
         // Checked here and not in `from_pem`, which has no clock: the clock
         // of this source is the one the certificate will be presented under.
         ensure_not_expired(&identity, self.clock.as_ref())?;
+        ensure_started(&identity, self.clock.as_ref())?;
         let identity = Arc::new(identity);
         tracing::info!(
             spiffe_id = %identity.spiffe_id(),
@@ -494,6 +543,32 @@ fn ensure_not_expired(identity: &WorkloadIdentity, clock: &dyn Clock) -> Result<
     } else {
         Ok(())
     }
+}
+
+/// Refuses a replacement that starts later than the skew allowance. Not
+/// applied at start-up: with no previous identity there is nothing to protect,
+/// and the same certificate becomes valid by itself a moment later.
+fn ensure_started(identity: &WorkloadIdentity, clock: &dyn Clock) -> Result<(), IdentityError> {
+    if identity.not_before() > clock.now().plus(MAX_NOT_BEFORE_SKEW) {
+        Err(IdentityError::NotYetValid)
+    } else {
+        Ok(())
+    }
+}
+
+/// A digest of a set of trust anchors that does not depend on their order.
+fn digest_of_bundle(bundle: &[CertificateDer<'_>]) -> Sha256Digest {
+    let mut digests: Vec<Sha256Digest> = bundle
+        .iter()
+        .map(|anchor| tatarus_crypto::sha256(anchor.as_ref()))
+        .collect();
+    digests.sort_unstable();
+    digests.dedup();
+    let joined: Vec<u8> = digests
+        .iter()
+        .flat_map(|digest| digest.as_bytes().iter().copied())
+        .collect();
+    tatarus_crypto::sha256(&joined)
 }
 
 /// Parses every certificate in a PEM document, up to `max`.

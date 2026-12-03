@@ -50,6 +50,7 @@ const ACTION_TYPE: &str = "Tatarus::Action";
 pub const BASE_SCHEMA: &str = r#"namespace Tatarus {
   entity Agent = {
     namespace: String,
+    trust_domain: String,
     entry: String,
     trust_tier: Long,
     autonomy_level: Long,
@@ -110,6 +111,7 @@ permit (
 )
 when {
   principal.namespace == "" &&
+  principal.trust_domain == "" &&
   principal.entry == "" &&
   principal.trust_tier == 0 &&
   principal.autonomy_level == 0 &&
@@ -422,9 +424,9 @@ mod tests {
         // attribute is removed and relaxed on its own, so that a term deleted
         // from the probe fails here.
         let lines = attribute_lines();
-        // Two entities, the tree type and the context type declare 8 + 4 + 2 +
+        // Two entities, the tree type and the context type declare 8 + 5 + 2 +
         // 13 attributes.
-        assert_eq!(lines.len(), 27, "{lines:?}");
+        assert_eq!(lines.len(), 28, "{lines:?}");
         for line in lines {
             let dropped = BASE_SCHEMA.replacen(&format!("{line}\n"), "", 1);
             assert_ne!(dropped, BASE_SCHEMA, "{line:?}");

@@ -82,6 +82,7 @@ pub struct PeerIdentity {
     spiffe_id: SpiffeId,
     pod_uid: Option<PodUid>,
     certificate_thumbprint: Sha256Digest,
+    not_before: UnixMillis,
     not_after: UnixMillis,
 }
 
@@ -106,12 +107,19 @@ impl PeerIdentity {
         &self.certificate_thumbprint
     }
 
+    /// The start of the certificate's validity period.
+    #[must_use]
+    pub fn not_before(&self) -> UnixMillis {
+        self.not_before
+    }
+
     /// The end of the certificate's validity period.
     ///
     /// The handshake checked the period once. A connection can outlive it.
-    /// [`serve`](crate::server::serve) checks again for every request; a
-    /// caller that drives a connection itself checks with
-    /// [`PeerIdentity::is_expired_at`] before it relies on the identity.
+    /// [`serve`](crate::server::serve) checks again for every request and
+    /// closes the connection when the period ends; a caller that drives a
+    /// connection itself checks with [`PeerIdentity::is_expired_at`] before it
+    /// relies on the identity.
     #[must_use]
     pub fn not_after(&self) -> UnixMillis {
         self.not_after
@@ -172,6 +180,7 @@ impl PeerIdentity {
             spiffe_id,
             pod_uid,
             certificate_thumbprint: tatarus_crypto::sha256(leaf.as_ref()),
+            not_before: facts.not_before,
             not_after: facts.not_after,
         })
     }
@@ -235,6 +244,7 @@ mod tests {
             &tatarus_crypto::sha256(issued.certificate_der())
         );
         assert_eq!(peer.not_after(), NOW.plus(HOUR));
+        assert_eq!(peer.not_before(), NOW.minus(tatarus_devpki::BACKDATE));
         assert!(!peer.is_expired_at(NOW.plus(HOUR)));
         assert!(peer.is_expired_at(NOW.plus(HOUR).plus(Duration::from_millis(1))));
     }

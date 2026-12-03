@@ -4,8 +4,9 @@
 //! accepts a certificate it has not validated. Two things are still missing
 //! from its public interface:
 //!
-//! * the end of the validity period, which a caller needs to stop using a
-//!   connection when the peer's certificate expires, and
+//! * the ends of the validity period, which a caller needs to stop using a
+//!   connection when the peer's certificate expires and to refuse an own
+//!   certificate that is not yet valid, and
 //! * the subject alternative names exactly as the certificate lists them. Its
 //!   name iterators skip an entry that is not UTF-8 and stop silently at the
 //!   first malformed one, so "exactly one URI name" cannot be decided from
@@ -59,6 +60,8 @@ pub(crate) enum X509Error {
 /// What this module reads from a leaf certificate.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LeafFacts<'a> {
+    /// The start of the validity period.
+    pub(crate) not_before: UnixMillis,
     /// The end of the validity period.
     pub(crate) not_after: UnixMillis,
     /// Every `uniformResourceIdentifier` name, in certificate order, as raw
@@ -68,7 +71,8 @@ pub(crate) struct LeafFacts<'a> {
     pub(crate) dns_names: Vec<&'a [u8]>,
 }
 
-/// Reads the validity end and the subject alternative names of a certificate.
+/// Reads the validity period and the subject alternative names of a
+/// certificate.
 pub(crate) fn leaf_facts(der: &[u8]) -> Result<LeafFacts<'_>, X509Error> {
     let mut outer = Reader(der);
     let mut certificate = Reader(outer.expect(SEQUENCE)?);
@@ -89,12 +93,13 @@ pub(crate) fn leaf_facts(der: &[u8]) -> Result<LeafFacts<'_>, X509Error> {
     tbs.expect(SEQUENCE)?; // subjectPublicKeyInfo
 
     let (tag, value) = validity.tlv()?;
-    time(tag, value)?; // notBefore
+    let not_before = time(tag, value)?;
     let (tag, value) = validity.tlv()?;
     let not_after = time(tag, value)?;
     validity.end()?;
 
     let mut facts = LeafFacts {
+        not_before,
         not_after,
         uri_names: Vec::new(),
         dns_names: Vec::new(),
@@ -497,6 +502,7 @@ mod tests {
         );
         assert_eq!(facts.dns_names, [&b"one.example"[..], &b"two.example"[..]]);
         assert_eq!(facts.not_after, UnixMillis::from_secs(1_798_761_600));
+        assert!(facts.not_before < facts.not_after);
     }
 
     #[test]

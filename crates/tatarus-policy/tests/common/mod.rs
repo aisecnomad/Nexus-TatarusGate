@@ -11,7 +11,8 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 use tatarus_core::{
     ActionClass, ActionClasses, AutonomyLevel, BackendName, Effect, EnforcementMode, KeyCustody,
-    Namespace, RuleId, ScopeName, SpiffeId, Subject, TaintFlags, TaintView, ToolName, TrustTier,
+    Namespace, RuleId, ScopeName, SpiffeId, Subject, TaintFlags, TaintView, ToolName, TrustDomain,
+    TrustTier,
 };
 use tatarus_policy::{
     ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleSource, BundleVersion, CallContext, Decision,
@@ -48,6 +49,11 @@ pub(crate) fn source<'a>(
     }
 }
 
+/// The trust domain of the principals in these tests, and of the stores.
+pub(crate) fn trust_domain() -> TrustDomain {
+    TrustDomain::parse("prod.example").unwrap()
+}
+
 pub(crate) fn namespace(name: &str) -> Namespace {
     Namespace::parse(name).unwrap()
 }
@@ -70,7 +76,7 @@ pub(crate) fn store(floor: &str, teams: &[(&str, &str)]) -> PolicyStore {
                 .unwrap_or_else(|e| panic!("team {name} does not load: {e}"))
         })
         .collect();
-    PolicyStore::new(floor, teams).unwrap()
+    PolicyStore::new(trust_domain(), floor, teams).unwrap()
 }
 
 /// A decimal in the JSON form Cedar expects for extension values.

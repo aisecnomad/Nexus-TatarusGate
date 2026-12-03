@@ -18,13 +18,13 @@ use cedar_policy::{
     AuthorizationError, Authorizer, Decision as CedarDecision, Entities, EvaluationError, PolicyId,
     Request,
 };
-use tatarus_core::{ActionClass, Effect, Namespace, RuleId};
+use tatarus_core::{ActionClass, Effect, Namespace, RuleId, TrustDomain};
 
-use crate::approval::{ApproverCount, CodeMode, Hold, HoldSpec};
+use crate::approval::{ApproverCount, Approvers, CodeMode, Hold, HoldSpec};
 use crate::bundle::{Bundle, BundleVersion, CATCH_ALL_ID, PlatformFloor, RuleKind, TeamPolicy};
 use crate::decision::{
-    Decision, Denial, DenialDetail, EvaluationErrorKind, Holds, PassTrace, Permit, RuleFailure,
-    StageKind, StageTrace, Trace,
+    Decision, Denial, DenialDetail, EvaluationErrorKind, Holds, PassTrace, Permit, RequestFault,
+    RuleFailure, StageKind, StageTrace, Trace,
 };
 use crate::input::{DecisionInput, Prepared, Tool};
 use crate::schema::PolicySchema;
@@ -42,25 +42,34 @@ pub enum StoreError {
     SchemaMismatch(Namespace),
 }
 
-/// The policy in force: the platform floor, one bundle per team, and the one
-/// schema all of them were validated against.
+/// The policy in force: the platform floor, one bundle per team, the one
+/// schema all of them were validated against, and the one trust domain whose
+/// principals they govern.
 ///
 /// A store does not change. To publish a new bundle, build a new store and
 /// replace the old one as a whole, so that no decision sees a floor of one
 /// version beside a team policy that was checked against another.
+///
+/// The namespace in a SPIFFE ID (`/ns/<namespace>/sa/<service-account>`) has
+/// a meaning only inside its trust domain: `spiffe://other.example/ns/finance/sa/x`
+/// is not the finance team of this deployment. The store therefore decides
+/// for the principals of its own trust domain and denies every other.
 pub struct PolicyStore {
+    trust_domain: TrustDomain,
     schema: PolicySchema,
     floor: PlatformFloor,
     teams: BTreeMap<Namespace, TeamPolicy>,
 }
 
 impl PolicyStore {
-    /// Builds a store from loaded bundles.
+    /// Builds a store from loaded bundles, for the principals of one trust
+    /// domain.
     ///
     /// # Errors
     /// Returns [`StoreError`] when two bundles belong to one namespace or a
     /// team bundle was validated against another schema than the floor.
     pub fn new(
+        trust_domain: TrustDomain,
         floor: PlatformFloor,
         teams: impl IntoIterator<Item = TeamPolicy>,
     ) -> Result<Self, StoreError> {
@@ -76,10 +85,17 @@ impl PolicyStore {
             }
         }
         Ok(Self {
+            trust_domain,
             schema,
             floor,
             teams: by_namespace,
         })
+    }
+
+    /// The trust domain whose principals this store decides for.
+    #[must_use]
+    pub fn trust_domain(&self) -> &TrustDomain {
+        &self.trust_domain
     }
 
     /// The schema every bundle of the store was validated against, and every
@@ -106,6 +122,7 @@ impl PolicyStore {
 impl fmt::Debug for PolicyStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PolicyStore")
+            .field("trust_domain", &self.trust_domain)
             .field("floor", &self.floor)
             .field("teams", &self.teams.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
@@ -119,7 +136,8 @@ impl fmt::Debug for PolicyStore {
 ///
 /// The steps, in order:
 ///
-/// 1. The principal's namespace is taken from its SPIFFE ID. An ID without
+/// 1. The principal's trust domain must be the store's. Any other is denied.
+///    The principal's namespace is taken from its SPIFFE ID. An ID without
 ///    one is denied.
 /// 2. The request is built and checked against the schema. A failure is
 ///    denied.
@@ -130,10 +148,16 @@ impl fmt::Debug for PolicyStore {
 ///    another rule would permit.
 /// 5. A matching forbid without `@effect("require_approval")` is a deny. A
 ///    team none of whose permits match is a deny.
-/// 6. With no rule holding the call, the answer is allow.
+/// 6. With no rule holding the call, the answer is allow. The [`Permit`]
+///    records the digest of the canonical form of `input`; see
+///    [`Permit::covers`]. A request that has no canonical form is denied.
 /// 7. Otherwise every stage is evaluated again as if each holding rule were
 ///    approved. Unless that gives a clean allow the request is denied now,
 ///    and nobody is asked for an approval that could not help.
+///
+/// A rule that holds the call for approval by `sub` itself (`@approvers
+/// ("self")`) while `sub` is not a user is a deny with the reason
+/// `policy_error`: nobody could resolve that ticket.
 #[must_use]
 pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
     let mut trace = Trace {
@@ -142,6 +166,12 @@ pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
         passes: Vec::new(),
     };
 
+    // The namespace of an ID is only meaningful inside its own trust domain.
+    // Checked before the namespace is read, so that a principal of another
+    // domain can never be mapped to a team of this one.
+    if input.principal.id.trust_domain() != store.trust_domain.as_str() {
+        return deny(DenialDetail::ForeignTrustDomain, None, trace);
+    }
     let Some(principal_namespace) = input.principal.id.namespace() else {
         return deny(DenialDetail::PrincipalWithoutNamespace, None, trace);
     };
@@ -180,8 +210,19 @@ pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
         teams: &teams,
         prepared: &prepared,
         tool: &input.resource,
+        sub_is_user: input.context.sub.as_user().is_some(),
     };
-    let approved = input.context.approved_rules.as_set();
+    // Only the user in `sub` can approve under `@approvers("self")`, so an
+    // approval fact for such a rule does not count for any other subject.
+    // Dropping it, instead of acting on it, keeps the hold in force and the
+    // call a deny: adding an approval to a request never turns a deny into a
+    // hold. The ticket for such a hold could not be resolved in the first
+    // place, so a fact like this is not one a verified assertion produced.
+    let mut approved = input.context.approved_rules.as_set().clone();
+    if !call.sub_is_user {
+        approved.retain(|rule| !call.is_self_approval(rule));
+    }
+    let approved = &approved;
 
     let verdict = match call.pass(approved) {
         Ok((pass, verdict)) => {
@@ -196,6 +237,17 @@ pub fn evaluate(store: &PolicyStore, input: &DecisionInput) -> Decision {
         Verdict::Clean(rules) => return allow(input, rules, trace),
         Verdict::Held(holds) => holds,
     };
+
+    // A ticket is opened for a request that a Permit could later be bound
+    // to. A request without a canonical form could not be, so it is refused
+    // now and nobody is asked.
+    if input.digest().is_err() {
+        return deny(
+            DenialDetail::RequestInvalid(RequestFault::NotCanonical),
+            None,
+            trace,
+        );
+    }
 
     // "Nobody is asked in vain." For a bundle that passed the loader this
     // second evaluation always gives a clean allow: only an approval rule's
@@ -234,11 +286,21 @@ fn deny(detail: DenialDetail, rule: Option<RuleId>, trace: Trace) -> Decision {
 }
 
 fn allow(input: &DecisionInput, rules: Vec<RuleId>, trace: Trace) -> Decision {
+    // The digest is what ties the permit to these arguments. Without one
+    // there is no permit.
+    let Ok(input_digest) = input.digest() else {
+        return deny(
+            DenialDetail::RequestInvalid(RequestFault::NotCanonical),
+            None,
+            trace,
+        );
+    };
     Decision::Allow(Permit::new(
         input.principal.id.clone(),
         input.action,
         input.resource.backend.clone(),
         input.resource.name.clone(),
+        input_digest,
         rules,
         trace,
     ))
@@ -270,9 +332,22 @@ struct Call<'a> {
     teams: &'a [&'a TeamPolicy],
     prepared: &'a Prepared,
     tool: &'a Tool,
+    /// Whether `sub` is a user, which decides whether a hold whose approver
+    /// is `sub` can ever be resolved.
+    sub_is_user: bool,
 }
 
 impl Call<'_> {
+    /// Whether the rule is an approval rule of the floor or of an applicable
+    /// team whose approver is the user in `sub`.
+    fn is_self_approval(&self, rule: &RuleId) -> bool {
+        self.store.floor.0.is_self_approval(rule)
+            || self
+                .teams
+                .iter()
+                .any(|team| team.bundle.is_self_approval(rule))
+    }
+
     /// Evaluates every stage against one set of approvals.
     ///
     /// Every stage runs even after one of them has decided, so the trace
@@ -342,6 +417,19 @@ impl Call<'_> {
             })
             .collect();
         holds.sort_by(|a, b| a.rule.cmp(&b.rule));
+        // Only the user in `sub` may approve under `@approvers("self")`. For
+        // any other subject the ticket could never be resolved, and it would
+        // take a slot of the tree's pending limit until it expired.
+        if !self.sub_is_user
+            && let Some(hold) = holds
+                .iter()
+                .find(|hold| hold.approvers == Approvers::SelfUser)
+        {
+            return Verdict::Deny(
+                DenialDetail::SelfApprovalWithoutUser,
+                Some(hold.rule.clone()),
+            );
+        }
         if !holds.is_empty() {
             return Verdict::Held(holds);
         }
@@ -584,6 +672,7 @@ mod tests {
     fn store(floor: &[(&str, RuleKind, &str)], team: &[(&str, RuleKind, &str)]) -> PolicyStore {
         let schema = schema();
         PolicyStore::new(
+            TrustDomain::parse("prod.example").unwrap(),
             PlatformFloor::unchecked(&schema, floor),
             [TeamPolicy::unchecked("finance", &schema, team)],
         )
@@ -865,7 +954,7 @@ mod tests {
         .unwrap();
         let team = TeamPolicy::unchecked("finance", &other, &[]);
         assert!(matches!(
-            PolicyStore::new(floor, [team]),
+            PolicyStore::new(TrustDomain::parse("prod.example").unwrap(), floor, [team]),
             Err(StoreError::SchemaMismatch(_))
         ));
     }

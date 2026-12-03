@@ -98,7 +98,9 @@ pub enum SchemaError {
     /// `multipleOf` is not a positive integer. Only integer divisors are
     /// supported, because a divisor such as 0.1 cannot be decided exactly on
     /// doubles.
-    #[error("the `multipleOf` at `{pointer}` is not a positive integer, the only divisor supported")]
+    #[error(
+        "the `multipleOf` at `{pointer}` is not a positive integer, the only divisor supported"
+    )]
     UnsupportedMultipleOf {
         /// The JSON Pointer of the subschema that holds it.
         pointer: String,
@@ -120,7 +122,9 @@ pub enum SchemaError {
     /// A chain of subschemas that apply to one value leads back to itself. A
     /// schema that is only a `$ref` to itself, or `allOf` through itself, is
     /// the simplest case. Validation would not end.
-    #[error("the subschema at `{pointer}` refers back to itself without reading any part of the instance")]
+    #[error(
+        "the subschema at `{pointer}` refers back to itself without reading any part of the instance"
+    )]
     ReferenceCycle {
         /// The JSON Pointer of a subschema on the cycle.
         pointer: String,

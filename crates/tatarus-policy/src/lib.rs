@@ -14,15 +14,27 @@
 //!    policy without `@id`, an approval rule without its own
 //!    `unless { context.approved_rules.contains(...) }` clause, any other read
 //!    of `approved_rules`, and everything that strict validation rejects, such
-//!    as a forbid that reads an optional argument without a guard.
+//!    as a forbid that reads an optional argument without a guard. Two more
+//!    checks look at what a condition is guaranteed to do: a forbid or an
+//!    approval rule that cannot match when an attribute it tests with `has`
+//!    is missing (`has x && read x`, which strict validation accepts) is
+//!    refused, and so is a permit that is unscoped or whose conditions are
+//!    all the constant true (`when { true }`). See [`FindingKind`] for what
+//!    these checks do not decide.
 //!    [`compile_rules`] turns JSON rules into Cedar text for the same loader.
-//! 2. A [`PolicyStore`] holds the floor and one bundle per team.
+//! 2. A [`PolicyStore`] holds the floor and one bundle per team, for the
+//!    principals of one trust domain.
 //! 3. [`evaluate`] takes the store and a [`DecisionInput`] and returns a
 //!    [`Decision`]. It never fails: an error anywhere is a
-//!    [`Decision::Deny`] with the reason `policy_error`.
+//!    [`Decision::Deny`] with the reason `policy_error`. A principal whose
+//!    trust domain is not the store's is denied before any policy is read.
 //!
-//! Only [`evaluate`] can create a [`Permit`], so a function that takes a
-//! `&Permit` takes proof that policy allowed the call.
+//! Only [`evaluate`] can create a [`Permit`]. A permit is proof that policy
+//! allowed *the input that was evaluated*: it records the digest of that
+//! input's canonical form, and [`Permit::covers`] says whether another input
+//! is the same one. A function that takes a `&Permit` and forwards a request
+//! must call `covers` on the exact request it forwards; holding a permit
+//! proves nothing about a request that `covers` does not accept.
 //!
 //! # What this crate does not do
 //!
@@ -36,6 +48,7 @@ mod approval;
 mod bundle;
 mod decision;
 mod evaluate;
+mod guard;
 mod input;
 mod rules;
 mod schema;

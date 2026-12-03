@@ -19,11 +19,29 @@ use crate::wire;
 ///
 /// `null`, a fraction, a boolean and any other type are not identifiers. A
 /// string `"1"` and the integer `1` are different identifiers.
+///
+/// The variants cannot be built outside this crate, because the limits above
+/// are held by [`RequestId::number`] and [`RequestId::text`]. A value made
+/// with the variant itself could be out of range, and would be written back
+/// as `"id": null`.
+///
+/// ```compile_fail,E0603
+/// let _ = tatarus_mcp::RequestId::Number(i64::MAX);
+/// ```
+///
+/// ```
+/// use tatarus_mcp::RequestId;
+///
+/// assert!(RequestId::number(i64::MAX).is_err());
+/// assert!(RequestId::number(7).is_ok());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RequestId {
     /// An integer between -(2^53 - 1) and 2^53 - 1.
+    #[non_exhaustive]
     Number(i64),
     /// A string of at most 256 bytes.
+    #[non_exhaustive]
     Text(String),
 }
 
@@ -164,13 +182,17 @@ pub(crate) fn parse_envelope(body: &[u8]) -> Result<Envelope, Rejected> {
     }
     let method = match object.remove("method") {
         Some(Value::String(method)) => method,
-        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_))
+        Some(
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_),
+        )
         | None => return Err(Rejected::new(RequestError::BadMethod, id)),
     };
     let params = match object.remove("params") {
         None => None,
         Some(Value::Object(params)) => Some(params),
-        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_)) => {
+        Some(
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_),
+        ) => {
             return Err(Rejected::new(RequestError::BadParams, id));
         }
     };
@@ -279,7 +301,8 @@ mod tests {
     fn duplicate_members_are_refused_at_every_depth() {
         let top = r#"{"jsonrpc":"2.0","id":1,"method":"a","method":"b"}"#;
         assert_eq!(refused(top), RequestError::NotStrictJson);
-        let inner = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a","name":"b"}}"#;
+        let inner =
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a","name":"b"}}"#;
         assert_eq!(refused(inner), RequestError::NotStrictJson);
         // A duplicate hidden behind an escape is still a duplicate.
         let escaped = r#"{"jsonrpc":"2.0","id":1,"method":"a","method":"b"}"#;

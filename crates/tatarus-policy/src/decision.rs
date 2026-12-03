@@ -3,11 +3,11 @@
 //!
 //! Architecture specification, "How the stages compose".
 
-use tatarus_core::{BackendName, Namespace, Reason, RuleId, SpiffeId, ToolName};
+use tatarus_core::{BackendName, Namespace, Reason, RuleId, Sha256Digest, SpiffeId, ToolName};
 
 use crate::approval::Hold;
 use crate::bundle::{BundleOwner, BundleVersion};
-use crate::input::PolicyAction;
+use crate::input::{DecisionInput, PolicyAction};
 
 /// The answer to one request.
 ///
@@ -25,12 +25,37 @@ pub enum Decision {
     RequireApproval(Holds),
 }
 
-/// Proof that policy allowed one call.
+/// Proof that policy allowed one call, bound to the request that was
+/// evaluated.
 ///
 /// Only [`evaluate`](crate::evaluate) creates a value of this type. It has no
 /// public constructor, its fields are private, and it implements neither
 /// `Default`, `Clone` nor `Deserialize`, so code that holds a `Permit` holds
 /// the result of an evaluation and not a value assembled from parts.
+///
+/// # What a permit covers
+///
+/// A permit records the principal, the action, the backend and the tool, and
+/// the SHA-256 digest of the canonical form (RFC 8785) of the whole
+/// [`DecisionInput`] that was evaluated: the arguments, their zones, the
+/// scopes, the taint of the tree, the approvals and every other fact policy
+/// read. [`Permit::covers`] recomputes that digest for an input and compares.
+///
+/// **The dispatcher must call [`Permit::covers`] on the exact request it
+/// forwards, immediately before it forwards it, and must refuse to forward
+/// when it returns `false`.** Without that call a permit proves only that
+/// some request for this tool was allowed. A permit for a refund of 5 does
+/// not cover a refund of 50 000, and a permit for a `tools/list` does not
+/// cover a `tools/call`; `covers` is what tells them apart.
+///
+/// `covers` binds the permit to a [`DecisionInput`], not to wire bytes. The
+/// caller must build the input that it passes to `covers` from the request
+/// it forwards, by the same code that built the input it passed to
+/// [`evaluate`](crate::evaluate), and must not forward arguments that it did
+/// not put into `input`. Object member order does not matter, because the
+/// digest is taken over the canonical form. An input without a canonical
+/// form (a float, an integer beyond 2^53 - 1) is denied by `evaluate`, and
+/// is never covered.
 ///
 /// A struct literal does not compile outside this crate, because the fields
 /// are private:
@@ -41,6 +66,7 @@ pub enum Decision {
 ///     principal: tatarus_core::SpiffeId,
 ///     backend: tatarus_core::BackendName,
 ///     tool: tatarus_core::ToolName,
+///     input_digest: tatarus_core::Sha256Digest,
 ///     trace: Trace,
 /// ) -> Permit {
 ///     Permit {
@@ -48,6 +74,7 @@ pub enum Decision {
 ///         action: PolicyAction::ToolsCall,
 ///         backend,
 ///         tool,
+///         input_digest,
 ///         rules: Vec::new(),
 ///         trace,
 ///     }
@@ -62,9 +89,18 @@ pub enum Decision {
 ///     principal: tatarus_core::SpiffeId,
 ///     backend: tatarus_core::BackendName,
 ///     tool: tatarus_core::ToolName,
+///     input_digest: tatarus_core::Sha256Digest,
 ///     trace: Trace,
 /// ) -> Permit {
-///     Permit::new(principal, PolicyAction::ToolsCall, backend, tool, Vec::new(), trace)
+///     Permit::new(
+///         principal,
+///         PolicyAction::ToolsCall,
+///         backend,
+///         tool,
+///         input_digest,
+///         Vec::new(),
+///         trace,
+///     )
 /// }
 /// ```
 ///
@@ -103,6 +139,7 @@ pub struct Permit {
     action: PolicyAction,
     backend: BackendName,
     tool: ToolName,
+    input_digest: Sha256Digest,
     rules: Vec<RuleId>,
     trace: Trace,
 }
@@ -113,6 +150,7 @@ impl Permit {
         action: PolicyAction,
         backend: BackendName,
         tool: ToolName,
+        input_digest: Sha256Digest,
         rules: Vec<RuleId>,
         trace: Trace,
     ) -> Self {
@@ -121,9 +159,36 @@ impl Permit {
             action,
             backend,
             tool,
+            input_digest,
             rules,
             trace,
         }
+    }
+
+    /// Whether this permit was issued for exactly this input.
+    ///
+    /// Recomputes the digest of the canonical form of `input` and compares it
+    /// with the one recorded when the request was evaluated. It is `false`
+    /// for any difference in the principal, action, tool, arguments, zones,
+    /// scopes, taint, approvals or any other fact that policy reads, and
+    /// `false` for an input that has no canonical form.
+    ///
+    /// The dispatcher must call this on the input built from the exact
+    /// request it forwards, and must not forward the request when it returns
+    /// `false`. See the type's documentation.
+    #[must_use]
+    pub fn covers(&self, input: &DecisionInput) -> bool {
+        input
+            .digest()
+            .is_ok_and(|digest| digest == self.input_digest)
+    }
+
+    /// The digest of the canonical form of the input that was evaluated, for
+    /// receipts. Decide whether to forward a request with
+    /// [`covers`](Self::covers), not by comparing this value.
+    #[must_use]
+    pub fn input_digest(&self) -> Sha256Digest {
+        self.input_digest
     }
 
     /// The actor the call was allowed for.
@@ -220,6 +285,15 @@ pub enum DenialDetail {
     /// `/ns/<namespace>/sa/<service-account>`, so the team whose policy
     /// governs it is unknown. A tenant is never guessed.
     PrincipalWithoutNamespace,
+    /// The principal's trust domain is not the one the policy store was
+    /// built for. The namespace of an ID is meaningful only inside its own
+    /// trust domain, so no team's policy is applied to such a principal.
+    ForeignTrustDomain,
+    /// A rule holds the call for approval by the user in `sub` (`@approvers
+    /// ("self")`), and `sub` is not a user. Nobody could resolve that ticket,
+    /// and it would occupy a slot of the tree's pending limit until it
+    /// expired, so the call is refused instead.
+    SelfApprovalWithoutUser,
     /// `input` or `arg_zones` is not a JSON object, or is nested deeper or
     /// holds more values than the request limits allow.
     ArgumentsOutOfBounds(BoundsFault),
@@ -255,6 +329,8 @@ impl DenialDetail {
     pub const fn reason(&self) -> Reason {
         match self {
             Self::PrincipalWithoutNamespace
+            | Self::ForeignTrustDomain
+            | Self::SelfApprovalWithoutUser
             | Self::ArgumentsOutOfBounds(_)
             | Self::RequestInvalid(_)
             | Self::EvaluationError(_)
@@ -288,6 +364,10 @@ pub enum RequestFault {
     /// The request does not match the schema: an argument the schema does
     /// not declare, or a value of another type than declared.
     Schema,
+    /// The request has no canonical form, so an allow could not be bound to
+    /// it: a number that is not an integer, or an integer beyond 2^53 - 1 in
+    /// magnitude.
+    NotCanonical,
 }
 
 /// The kind of error a policy raised while it was evaluated.
@@ -437,6 +517,9 @@ mod tests {
         let namespace = Namespace::parse("finance").unwrap();
         let errors = [
             DenialDetail::PrincipalWithoutNamespace,
+            DenialDetail::ForeignTrustDomain,
+            DenialDetail::SelfApprovalWithoutUser,
+            DenialDetail::RequestInvalid(RequestFault::NotCanonical),
             DenialDetail::ArgumentsOutOfBounds(BoundsFault::TooDeep),
             DenialDetail::RequestInvalid(RequestFault::Schema),
             DenialDetail::EvaluationError(EvaluationErrorKind::TypeError),
