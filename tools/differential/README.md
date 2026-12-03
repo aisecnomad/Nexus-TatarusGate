@@ -1,19 +1,20 @@
-# Differential comparison of two foundation crates
+# Differential comparison of canonicalizers and crypto crates
 
 Two sessions each built `tatarus-canon` (RFC 8785 canonical JSON) and `tatarus-crypto` (digests, MACs,
-signatures). Until one of each remains, this tool runs the two on the same inputs and reports every case
-where they disagree. It exists so the choice between them rests on evidence and so that a change to either
-crate that breaks agreement is seen the day it happens.
+signatures), and a third wrote a canonicalizer in Go (`pkg/jcs`). Until one of each remains, this tool runs
+them on the same inputs and reports every case where they disagree. It exists so the choice between them
+rests on evidence and so that a change to either that breaks agreement is seen the day it happens.
 
 ## Run it
 
 ```bash
-tools/differential/run.sh canon  <other-checkout>
-tools/differential/run.sh crypto <other-checkout>
+tools/differential/run.sh canon    <other-checkout>   # this tatarus-canon against another Rust one
+tools/differential/run.sh crypto   <other-checkout>   # this tatarus-crypto against another Rust one
+tools/differential/run.sh canon-go <other-checkout>   # this tatarus-canon against a Go package jcs
 ```
 
-`<other-checkout>` is a git checkout (or `git archive` extract) that has `crates/tatarus-canon` or
-`crates/tatarus-crypto`. It is only read. The script copies that crate's `src/` into a temporary directory
+`<other-checkout>` is a git checkout (or `git archive` extract) that has `crates/tatarus-canon`,
+`crates/tatarus-crypto` or `pkg/jcs/jcs.go`. It is only read. The script copies that crate's `src/` into a temporary directory
 outside both repositories, gives it another package name (cargo cannot hold two packages called
 `tatarus-canon`), builds a small harness against both, and runs it. Dependency versions come from this
 repository's `Cargo.lock`. Add `CARGO_FLAGS=--offline` when the registry is not reachable and `KEEP=1` to
@@ -28,7 +29,9 @@ keep the temporary directory.
 **This compiles and runs the other checkout's code.** Run it where that is acceptable: a container, not a
 workstation holding credentials. The script refuses a crate with a `build.rs` and a `src/` with symbolic
 links, and the crate's own `Cargo.toml` is replaced by the one in `templates/`, so it cannot add a
-dependency or a procedural macro without the build failing. That limits the exposure; it does not remove it.
+dependency or a procedural macro without the build failing. For Go it copies the one file `pkg/jcs/jcs.go`,
+refuses it if it imports anything outside the standard library or uses cgo, `go:generate`, `go:linkname`
+or `go:embed`, and runs it with the module proxy off. That limits the exposure; it does not remove it.
 
 ## What `canon` compares
 
@@ -47,6 +50,14 @@ README next to each directory):
   shuffled key order), from a fixed seed.
 
 It fails when one canonicalizer accepts and the other refuses, or when both accept and the bytes differ.
+
+## What `canon-go` compares
+
+The same inputs as `canon`. A small Rust program (`canon-emit`) writes every input and this branch's result
+(the canonical bytes, or the reason for the refusal) to one file; a Go program (`go-jcs`) reads it, runs
+`jcs.CanonicalizeJSON` with the same limits (1 MiB, depth 64) on each input, and compares. A refusal by this
+branch is grouped by its reason, so a class of difference is one line. It also fails when the Go package
+panics. The Go program is a test runner, not product code.
 
 ## What `crypto` compares
 
@@ -101,10 +112,37 @@ Differences in the report-only parts (the other crate is the `4e0ba4c` one):
 4. **Short HKDF input.** The other crate's `MasterKey::from_ikm` refuses fewer than 32 bytes. This crate's
    `hkdf_sha256` refuses only an empty input, and gets its inputs from `Secret<32>` values.
 
+### Result of `canon-go` on 2026-12-03
+
+This branch at `f6742d4` against the Go package `pkg/jcs` of `feat/tatarusgate-architecture-v1` at
+`32a9aa5` (the branch of pull request 3), 303,575 inputs.
+
+| Outcome | Inputs |
+|---|---:|
+| Both accept, identical bytes | 248,399 |
+| Both refuse | 26,042 |
+| Only the Go package accepts | 29,134 |
+| Only this branch accepts, or both accept with different bytes, or the Go package panics | 0 |
+
+Where both accept they agree on every byte, including the ES2015 number form and the UTF-16 key order. The
+29,134 acceptances by the Go package are two classes, both of which this crate refuses on purpose:
+
+1. **26,146 inputs with an integer beyond 2^53 - 1 in magnitude.** The Go package rounds it to the nearest
+   double: `[9007199254740992]` and `[9007199254740993]` both canonicalise to `[9007199254740992]`, and
+   `[9007199254740995]` to `[9007199254740996]`. Two different documents have one canonical form, so one
+   hash and one signature. RFC 8785 defines the output of a number that has been read as a double, so this is
+   conforming; it is not safe for a value that is compared, pinned or signed, which is why this crate and
+   the other Rust crate refuse it (I-JSON says the same).
+2. **2,988 inputs with a lone surrogate escape.** The Go package replaces it with U+FFFD: `"\ud800"`,
+   `"\udc00"` and a literal U+FFFD canonicalise to the same bytes. RFC 8785 requires well-formed strings.
+   Raw invalid UTF-8 is refused by both, so the package's claim of strict UTF-8 holds for raw bytes and not
+   for escapes. A second effect: `{"\ud800":1,"\udc00":2}` is refused as a duplicate key.
+
 ## Changing it
 
-- The harness sources are `canon/main.rs` and `crypto/main.rs`. They are not part of the cargo workspace and
-  are compiled only inside the temporary directory.
+- The harness sources are `canon/` (`main.rs` and the shared `inputs.rs`), `crypto/main.rs`,
+  `canon-emit/main.rs` and `go-jcs/main.go`. They are not part of the cargo workspace and are compiled only
+  inside the temporary directory.
 - If the other crate's API changes, the harness stops compiling: edit it to match. If its dependencies
   change, edit `templates/theirs-*.toml` and `templates/crypto.toml` together.
 - A new input belongs in `crates/tatarus-canon/tests/fixtures/` with its provenance, so that the tests of the

@@ -57,8 +57,11 @@ pub enum ParseError {
         /// The column the parser had reached, counted from 1.
         column: usize,
     },
-    /// A number is too large for a double, or is an integer that a double
-    /// cannot hold exactly.
+    /// A number is too large for a double, or is an integer beyond
+    /// 2^53 - 1 in magnitude. Such an integer is refused even when a double
+    /// holds it exactly (`1e20`), because two different digit strings
+    /// (`9007199254740993` and `9007199254740992`) would name one double and
+    /// so one canonical form.
     #[error("a number cannot be read without loss as a double, near line {line} column {column}")]
     NumberOutOfRange {
         /// The line the parser had reached, counted from 1.

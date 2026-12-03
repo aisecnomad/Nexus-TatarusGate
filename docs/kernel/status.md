@@ -37,6 +37,12 @@ tool's README; the one that matters is that the other crate accepts
 small-order Ed25519 public keys, under which a fixed signature verifies for
 every message (identity point) or for a quarter to a half of them.
 
+The same tool ran `tatarus-canon` against the Go `pkg/jcs` of pull request 3:
+they agree on every input both accept (248,399, identical bytes), and the Go
+package also accepts 29,134 that this crate refuses on purpose, because it
+rounds integers beyond 2^53 (`9007199254740993` and `9007199254740992` give one
+canonical form) and replaces lone surrogates with U+FFFD.
+
 ## What is built
 
 Each crate was written against a contract, then attacked by a separate
