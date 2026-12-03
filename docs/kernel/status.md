@@ -19,6 +19,8 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 python3 tools/traceability/validate.py
+python3 tools/traceability/coverage.py --check
+python3 -m unittest discover -s tools/traceability
 ```
 
 Run the workspace form, not one crate at a time. Building the whole workspace
@@ -42,6 +44,15 @@ they agree on every input both accept (248,399, identical bytes), and the Go
 package also accepts 29,134 that this crate refuses on purpose, because it
 rounds integers beyond 2^53 (`9007199254740993` and `9007199254740992` give one
 canonical form) and replaces lone surrogates with U+FFFD.
+
+## Traceability
+
+No requirement is marked implemented or verified: no code or document refers to a requirement ID yet.
+What exists is an upper bound ([coverage](../traceability/coverage.md), generated from a hand-kept
+[component map](../traceability/component-code.yaml)). Of the 3,889 requirements, 2,290 (1,442 of the 2,757
+security-critical ones) name a component that has no code on any branch, so no branch can meet them yet.
+The other 1,599 could be met by code that exists, and they are the candidates for requirement-level
+evidence (a named, passing test), which is the next layer and is not built.
 
 ## What is built
 
