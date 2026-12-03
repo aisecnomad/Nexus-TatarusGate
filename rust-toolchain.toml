@@ -1,0 +1,6 @@
+# The toolchain is pinned so that a build is a function of the source tree.
+# Raising it is a reviewed change: update `rust-version` in Cargo.toml too.
+[toolchain]
+channel = "1.97.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

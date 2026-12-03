@@ -1,0 +1,30 @@
+# Build output
+/target/
+**/target/
+
+# Local state written by the evaluation profile and the tests. Key material
+# generated for a lab never belongs in a repository.
+/.tatarus/
+/var/
+*.key
+*.key.pem
+*.p8
+!crates/**/tests/fixtures/**/*.pem
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Python tooling under tools/
+__pycache__/
+*.pyc
+.venv/
+
+# Coverage and fuzzing artefacts
+*.profraw
+*.profdata
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/

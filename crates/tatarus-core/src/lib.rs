@@ -1,0 +1,54 @@
+//! Shared vocabulary of Nexus TatarusGate.
+//!
+//! Every other crate in the workspace speaks in the types defined here: who is
+//! calling ([`SpiffeId`], [`Subject`]), which delegation tree a call belongs to
+//! ([`Txn`]), what kind of action a tool performs ([`ActionClass`], [`Effect`]),
+//! how far content may be trusted ([`DataZone`], [`TaintFlags`]) and why a call
+//! was refused ([`Reason`]).
+//!
+//! Three rules shape the crate.
+//!
+//! 1. **Parse, don't validate.** A value of one of these types has already been
+//!    checked. A [`Namespace`] is a valid namespace, a [`SpiffeId`] is a
+//!    well-formed SPIFFE ID, and no later code needs to look again.
+//! 2. **Unknown means dangerous.** Where a value can be absent, the type says
+//!    what absence means, and it is always the restrictive reading: a tool with
+//!    no action class is in every high-impact class, an agent with no autonomy
+//!    level has the lowest, and a taint record that cannot be read is tainted.
+//! 3. **No ambient authority.** Nothing here reads a clock, a random source, a
+//!    file or the network. Callers pass those in, which keeps every decision a
+//!    function of its inputs and makes it testable.
+//!
+//! The crate has no cryptography and no I/O, and depends only on `serde` and
+//! `thiserror`.
+
+mod action;
+mod custody;
+mod digest;
+mod ids;
+pub mod limits;
+mod mode;
+mod outcome;
+mod reason;
+mod spiffe;
+mod taint;
+mod time;
+mod zone;
+
+pub use action::{ActionClass, ActionClasses, AutonomyLevel, Effect, TrustTier};
+pub use custody::KeyCustody;
+pub use digest::{DigestParseError, Sha256Digest};
+pub use ids::{
+    BackendName, IdError, Jti, KeyId, Namespace, OperationId, PodUid, ResourceUri, RouteId, RuleId,
+    Subject, TicketId, ToolName, TraceId, Txn, UserHandle,
+};
+pub use mode::{Assurance, EnforcementMode};
+pub use outcome::Outcome;
+pub use reason::{
+    JSONRPC_HEADER_BODY_MISMATCH, JSONRPC_REFUSAL, JSONRPC_URL_ELICITATION_REQUIRED, Reason,
+    ReasonKind, Stage,
+};
+pub use spiffe::{SpiffeId, SpiffeIdError, TrustDomain};
+pub use taint::{TaintFlags, TaintView};
+pub use time::{Clock, ManualClock, SystemClock, UnixMillis};
+pub use zone::DataZone;
