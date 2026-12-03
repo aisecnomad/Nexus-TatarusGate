@@ -24,13 +24,13 @@ pub struct Limits {
     pub max_schema_bytes: usize,
     /// Deepest nesting of subschemas, and, after references are followed, the
     /// longest chain of subschemas that apply to one and the same instance
-    /// value. The root schema is at depth 0. Ceiling: 64.
+    /// value. The root schema is at depth 0. Ceiling: 32.
     pub max_schema_depth: usize,
     /// Most subschemas, counting `true` and `false` and the entries of
     /// `$defs` and `definitions`. Ceiling: 100,000.
     pub max_schema_nodes: usize,
     /// Most `$ref` hops in a chain of subschemas that apply to one and the
-    /// same instance value. Ceiling: 64.
+    /// same instance value. Ceiling: 32.
     pub max_ref_depth: usize,
     /// Most violations one failed validation lists. Beyond it validation
     /// stops and reports that the list is cut. Ceiling: 256, floor: 1.
@@ -40,9 +40,15 @@ pub struct Limits {
 /// The ceiling of [`Limits::max_schema_bytes`].
 const CEILING_BYTES: usize = 1024 * 1024;
 /// The ceiling of [`Limits::max_schema_depth`] and [`Limits::max_ref_depth`].
-/// Compilation recurses once per level, so the ceiling is also what keeps it
-/// off a deep call stack.
-const CEILING_DEPTH: usize = 64;
+///
+/// Validation recurses once for each subschema in a chain that applies to one
+/// value, for each of the 126 levels of an instance, so this number sets the
+/// stack that validation needs. At 32, an unoptimised build needs between 1 and
+/// 1.5 MiB in the worst case, which fits the 2 MiB of a runtime worker thread.
+/// At 64 it needs between 2.5 and 3 MiB and overflows that stack, which aborts
+/// the process. The default is the ceiling, so nobody can configure a gateway
+/// into that. Compilation recurses once per level too.
+const CEILING_DEPTH: usize = 32;
 /// The ceiling of [`Limits::max_schema_nodes`].
 const CEILING_NODES: usize = 100_000;
 /// The ceiling of [`Limits::max_errors`].

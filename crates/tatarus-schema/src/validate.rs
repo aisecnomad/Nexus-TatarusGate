@@ -38,7 +38,17 @@ use crate::text::{MAX_POINTER_BYTES, Seg, pointer};
 /// against a value, however `anyOf`, `oneOf`, `allOf` and `$ref` are nested,
 /// and a schema cannot make it exponential. Each evaluation costs time
 /// proportional to the keywords of one subschema and the members of one
-/// value, plus the size of the value for `enum`, `const` and `uniqueItems`.
+/// value, plus the size of the value for `enum`, `const` and `uniqueItems`
+/// (and for `enum`, the number of members it lists).
+///
+/// The bound is enforced and not only argued. The memory of verdicts holds at
+/// most 2^20 entries, which keeps its size independent of the schema and the
+/// instance: a schema with a thousand definitions that are each used once, on
+/// an array of a hundred thousand elements, would otherwise fill it with a
+/// hundred million entries and take gigabytes. When it is full a verdict is not
+/// remembered, which can cost time and never changes an answer. If the number
+/// of evaluations would pass the bound all the same, validation stops and the
+/// result is a refusal with the keyword [`Keyword::WorkLimit`].
 ///
 /// The depth of the recursion is at most the longest chain of subschemas
 /// that apply to one value, which [`compile`](crate::compile) limits, for
@@ -52,10 +62,33 @@ pub fn validate(schema: &CompiledSchema, instance: &Value) -> Result<(), Violati
     run(schema, instance).0
 }
 
+/// What a run did, for the tests that compare it with the bounds: how many
+/// times a subschema was evaluated and how many verdicts were remembered.
+struct Effort {
+    steps: usize,
+    remembered: usize,
+}
+
 /// Validates and also returns how many times a subschema was evaluated, which
 /// tests compare with the bound.
 pub(crate) fn run(schema: &CompiledSchema, instance: &Value) -> (Result<(), Violations>, usize) {
-    if is_too_deep(instance) {
+    let (result, effort) = run_with(schema, instance, None);
+    (result, effort.steps)
+}
+
+/// [`run`], with the bound on evaluations replaced by `limit` where one is
+/// given, so that the refusal at the bound can be tested without an instance
+/// big enough to reach it.
+fn run_with(
+    schema: &CompiledSchema,
+    instance: &Value,
+    limit: Option<usize>,
+) -> (Result<(), Violations>, Effort) {
+    let none = Effort {
+        steps: 0,
+        remembered: 0,
+    };
+    let Some(values) = count_values(instance) else {
         let violations = Violations {
             items: vec![Violation {
                 pointer: String::new(),
@@ -63,8 +96,8 @@ pub(crate) fn run(schema: &CompiledSchema, instance: &Value) -> (Result<(), Viol
             }],
             truncated: false,
         };
-        return (Err(violations), 0);
-    }
+        return (Err(violations), none);
+    };
     let mut run = Run {
         schema,
         violations: Vec::new(),
@@ -73,11 +106,23 @@ pub(crate) fn run(schema: &CompiledSchema, instance: &Value) -> (Result<(), Viol
         stopped: false,
         memo: HashMap::new(),
         steps: 0,
+        // The bound of the documentation of `validate`. It is a theorem while
+        // the memory of verdicts has room, and a limit once it has not.
+        limit: limit.unwrap_or_else(|| {
+            schema
+                .max_errors
+                .saturating_add(1)
+                .saturating_mul(schema.nodes.len())
+                .saturating_mul(values)
+        }),
     };
     let valid = run.check(CompiledSchema::ROOT, instance);
-    let steps = run.steps;
+    let effort = Effort {
+        steps: run.steps,
+        remembered: run.memo.len(),
+    };
     if valid && run.violations.is_empty() {
-        return (Ok(()), steps);
+        return (Ok(()), effort);
     }
     if run.violations.is_empty() {
         // Not reachable while every `false` is recorded where it is made. A
@@ -92,33 +137,40 @@ pub(crate) fn run(schema: &CompiledSchema, instance: &Value) -> (Result<(), Viol
         items: run.violations,
         truncated: run.stopped,
     };
-    (Err(violations), steps)
+    (Err(violations), effort)
 }
 
-/// Whether the instance is nested deeper than this crate evaluates. The walk
-/// has its own stack, so a value built to be deep cannot make it recurse.
-fn is_too_deep(instance: &Value) -> bool {
+/// The number of values in the instance, or `None` when it is nested deeper
+/// than this crate evaluates. The walk has its own stack, so a value built to
+/// be deep cannot make it recurse.
+fn count_values(instance: &Value) -> Option<usize> {
+    let mut count: usize = 0;
     let mut stack: Vec<(&Value, usize)> = vec![(instance, 0)];
     while let Some((value, depth)) = stack.pop() {
+        count = count.saturating_add(1);
         let inner = depth.saturating_add(1);
         match value {
             Value::Object(object) => {
                 if inner > CanonLimits::MAX_DEPTH {
-                    return true;
+                    return None;
                 }
                 stack.extend(object.iter().map(|(_, member)| (member, inner)));
             }
             Value::Array(items) => {
                 if inner > CanonLimits::MAX_DEPTH {
-                    return true;
+                    return None;
                 }
                 stack.extend(items.iter().map(|item| (item, inner)));
             }
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
         }
     }
-    false
+    Some(count)
 }
+
+/// The most verdicts that one validation remembers. A verdict takes about 30
+/// bytes, so this is about 30 MiB.
+const MEMO_CAPACITY: usize = 1 << 20;
 
 struct Run<'s, 'i> {
     schema: &'s CompiledSchema,
@@ -134,6 +186,8 @@ struct Run<'s, 'i> {
     /// the value, which lives as long as the run.
     memo: HashMap<(NodeId, usize), bool>,
     steps: usize,
+    /// The most evaluations of a subschema against a value that one run makes.
+    limit: usize,
 }
 
 impl<'s, 'i> Run<'s, 'i> {
@@ -152,6 +206,18 @@ impl<'s, 'i> Run<'s, 'i> {
         self.halt()
     }
 
+    /// Stops the run because it has done as much work as the bound allows. The
+    /// violation is recorded even where only a verdict is wanted, so that the
+    /// result cannot be taken for a success whatever the callers above make
+    /// of the `false` that follows.
+    fn give_up(&mut self) {
+        self.violations.push(Violation {
+            pointer: pointer(&self.path, MAX_POINTER_BYTES),
+            keyword: Keyword::WorkLimit,
+        });
+        self.stopped = true;
+    }
+
     /// Whether the rest of the subschema need not be evaluated: a verdict is
     /// all that is wanted and it is known, or the limit is reached.
     const fn halt(&self) -> bool {
@@ -161,8 +227,12 @@ impl<'s, 'i> Run<'s, 'i> {
     /// Evaluates a subschema against a value. Violations are recorded in
     /// `self` unless `mute` is on.
     fn check(&mut self, id: NodeId, value: &'i Value) -> bool {
-        self.steps = self.steps.saturating_add(1);
         if self.stopped {
+            return false;
+        }
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > self.limit {
+            self.give_up();
             return false;
         }
         let schema: &'s CompiledSchema = self.schema;
@@ -482,7 +552,7 @@ impl<'s, 'i> Run<'s, 'i> {
         let verdict = self.check(target, value);
         // After the limit is reached the verdicts are cut short and mean
         // nothing.
-        if !self.stopped {
+        if !self.stopped && self.memo.len() < MEMO_CAPACITY {
             self.memo.insert(key, verdict);
         }
         verdict
@@ -630,6 +700,58 @@ mod tests {
         assert!(violations.truncated());
         assert!(steps <= bound(&schema, 1), "{steps}");
         assert!(steps < 100, "{steps}");
+    }
+
+    #[test]
+    fn the_memory_of_verdicts_is_bounded_whatever_the_schema_and_the_instance() {
+        // 150 definitions that are each used once, applied to each of 8,000
+        // elements, make 1.2 million pairs of a definition and a value, which
+        // is more than the memory holds. A thousand definitions and a hundred
+        // thousand elements would have taken gigabytes.
+        let mut defs = Map::new();
+        let mut refs = Vec::new();
+        for index in 0..150 {
+            defs.insert(format!("a{index}"), json!(true));
+            refs.push(json!({ "$ref": format!("#/$defs/a{index}") }));
+        }
+        let schema = compiled(&json!({ "$defs": defs, "items": { "allOf": refs } }));
+        let elements: Vec<Json> = (0..8_000).map(|n| json!(n % 7)).collect();
+        let (verdict, effort) = run_with(&schema, &instance(json!(elements)), None);
+        assert!(verdict.is_ok());
+        assert_eq!(effort.remembered, MEMO_CAPACITY);
+        assert!(effort.steps <= bound(&schema, 8_001), "{}", effort.steps);
+    }
+
+    #[test]
+    fn a_run_that_reaches_its_bound_is_refused_and_never_accepted() {
+        // The bound is replaced by a small one. In each schema the evaluation
+        // that crosses it is in a place where only a verdict is wanted
+        // (`anyOf`, `not`) or where a violation is listed (`allOf`).
+        let elements: Vec<Json> = (0..50).map(|n| json!(n)).collect();
+        for schema in [
+            json!({ "items": { "anyOf": [{ "type": "string" }, { "type": "integer" }] } }),
+            json!({ "items": { "not": { "type": "string" } } }),
+            json!({ "items": { "allOf": [{ "type": "integer" }, { "minimum": 0 }] } }),
+            json!({ "items": { "oneOf": [{ "type": "integer" }, { "type": "string" }] } }),
+        ] {
+            let schema = compiled(&schema);
+            let all = instance(json!(elements));
+            // Without the small bound the instance is valid.
+            assert!(run_with(&schema, &all, None).0.is_ok());
+            for limit in [1, 2, 10, 60] {
+                let (verdict, effort) = run_with(&schema, &all, Some(limit));
+                let violations = verdict.unwrap_err();
+                assert!(violations.truncated(), "limit {limit}");
+                assert!(
+                    violations
+                        .iter()
+                        .any(|violation| violation.keyword == Keyword::WorkLimit),
+                    "limit {limit}: {violations}"
+                );
+                // The evaluation that crossed the bound was the last.
+                assert_eq!(effort.steps, limit.saturating_add(1));
+            }
+        }
     }
 
     #[test]

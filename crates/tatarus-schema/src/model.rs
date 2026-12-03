@@ -1,6 +1,6 @@
 //! The compiled form of a schema.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use tatarus_canon::{Number, Value};
@@ -33,7 +33,7 @@ pub(crate) struct Rules {
     pub(crate) types: Option<TypeSet>,
     pub(crate) enumeration: Option<Vec<Value>>,
     pub(crate) constant: Option<Value>,
-    pub(crate) required: Vec<String>,
+    pub(crate) required: BTreeSet<String>,
     pub(crate) properties: BTreeMap<String, NodeId>,
     pub(crate) additional_properties: Option<NodeId>,
     pub(crate) min_properties: Option<u64>,

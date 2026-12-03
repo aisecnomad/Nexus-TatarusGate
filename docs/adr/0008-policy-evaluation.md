@@ -51,6 +51,15 @@ was never run is worse than none. The floor's precedence is guaranteed by
 Cedar's semantics (decision 4), which is the property the proofs would have
 re-checked. The OPA advisor is also not built.
 
+## Known limits
+
+The loader's analysis is sound for the cases it checks and says so when it
+cannot check one: at most 10 optional-attribute paths per rule, all
+combinations checked. Two fail-open forms are accepted and pinned by tests
+(a permit limited by an `unless` clause, and a forbid with an unrelated
+alternative). A `Permit` is bound to its request by `covers`, which the
+dispatcher must call. See [known limits](../kernel/known-limits.md).
+
 ## Consequences
 
 - An approval cannot be granted by anything except a re-evaluation that the

@@ -119,6 +119,15 @@ pub enum SchemaError {
         /// The JSON Pointer of the subschema that holds it.
         pointer: String,
     },
+    /// The record that policy reads, derived from the schema, would list more
+    /// properties than the limit on subschemas. A definition that many
+    /// properties refer to counts at every property, so a small schema can ask
+    /// for a record far larger than itself.
+    #[error("the record that policy reads would have more than {max} properties")]
+    PolicyTypeTooLarge {
+        /// The limit that applied.
+        max: usize,
+    },
     /// A chain of subschemas that apply to one value leads back to itself. A
     /// schema that is only a `$ref` to itself, or `allOf` through itself, is
     /// the simplest case. Validation would not end.
@@ -209,6 +218,10 @@ pub enum Keyword {
     /// Not a JSON Schema keyword: the instance is nested deeper than this
     /// crate evaluates, which only a value built by hand can be.
     InstanceTooDeep,
+    /// Not a JSON Schema keyword: validation made as many evaluations of a
+    /// subschema against a value as its bound allows and stopped. The answer
+    /// is a refusal, because nothing was decided.
+    WorkLimit,
 }
 
 impl Keyword {
@@ -238,6 +251,7 @@ impl Keyword {
             Self::Not => "not",
             Self::FalseSchema => "false",
             Self::InstanceTooDeep => "depth",
+            Self::WorkLimit => "work",
         }
     }
 }

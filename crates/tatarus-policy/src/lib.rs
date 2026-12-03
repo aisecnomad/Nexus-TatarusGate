@@ -16,9 +16,9 @@
 //!    of `approved_rules`, and everything that strict validation rejects, such
 //!    as a forbid that reads an optional argument without a guard. Two more
 //!    checks look at what a condition is guaranteed to do: a forbid or an
-//!    approval rule that cannot match when an attribute it tests with `has`
-//!    is missing (`has x && read x`, which strict validation accepts) is
-//!    refused, and so is a permit that is unscoped or whose conditions are
+//!    approval rule that cannot match when some of the attributes it tests
+//!    with `has` are missing (`has x && read x`, which strict validation
+//!    accepts) is refused, and so is a permit that is unscoped or whose conditions are
 //!    all the constant true (`when { true }`). See [`FindingKind`] for what
 //!    these checks do not decide.
 //!    [`compile_rules`] turns JSON rules into Cedar text for the same loader.

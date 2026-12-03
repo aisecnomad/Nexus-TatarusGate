@@ -1,7 +1,7 @@
 //! Compiling a schema: the subset check, the arena, and the termination
 //! guarantees.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use tatarus_canon::{Limits as CanonLimits, Number, Object, Value, to_canonical_bytes};
 
@@ -88,8 +88,12 @@ pub fn compile(schema: &Value, limits: &Limits) -> Result<CompiledSchema, Schema
     };
     compiler.run(schema)?;
     compiler.check_termination()?;
-    let (policy, opaque) =
-        policy::derive(&compiler.nodes, CompiledSchema::ROOT, limits.ref_depth());
+    let (policy, opaque) = policy::derive(
+        &compiler.nodes,
+        CompiledSchema::ROOT,
+        limits.ref_depth(),
+        limits.schema_nodes(),
+    )?;
     Ok(CompiledSchema {
         nodes: compiler.nodes,
         dialect,
@@ -695,18 +699,18 @@ fn parse_types(value: &Value) -> Option<TypeSet> {
     }
 }
 
-/// `required`: an array of distinct strings.
-fn parse_required(value: &Value) -> Option<Vec<String>> {
+/// `required`: an array of distinct strings. A set, so that checking for a
+/// repeated name does not cost a pass over the names read so far: an array of
+/// tens of thousands of names must not take quadratic time to compile.
+fn parse_required(value: &Value) -> Option<BTreeSet<String>> {
     let Value::Array(items) = value else {
         return None;
     };
-    let mut names: Vec<String> = Vec::with_capacity(items.len());
+    let mut names = BTreeSet::new();
     for item in items {
-        let name = item.as_str()?;
-        if names.iter().any(|seen| seen == name) {
+        if !names.insert(item.as_str()?.to_owned()) {
             return None;
         }
-        names.push(name.to_owned());
     }
     Some(names)
 }

@@ -87,7 +87,11 @@ fn server_files(pki: &Pki, dir: &std::path::Path) -> IdentityPaths {
         issued.cert_chain_pem().as_bytes(),
         0o644,
     );
-    write_file(&paths.private_key, issued.private_key_pem().as_bytes(), 0o600);
+    write_file(
+        &paths.private_key,
+        issued.private_key_pem().as_bytes(),
+        0o600,
+    );
     write_file(&paths.trust_bundle, pki.ca.bundle_pem().as_bytes(), 0o644);
     paths
 }
@@ -100,6 +104,73 @@ fn quick() -> ServerLimits {
         request_timeout: Duration::from_secs(5),
         ..ServerLimits::default()
     }
+}
+
+// ---- The replicas of one service account ---------------------------------
+
+/// A TLS connection to `addr` that offers only HTTP/1.1.
+async fn http1_tls(
+    addr: std::net::SocketAddr,
+    tls: &ClientTls,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut config = (*tls.rustls_config()).clone();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let name = ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into());
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .unwrap()
+}
+
+/// Sends a request on `stream` and reports whether the server answered it.
+async fn is_answered(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    drop(
+        stream
+            .write_all(b"GET /hold HTTP/1.1\r\nHost: b\r\n\r\n")
+            .await,
+    );
+    let mut head = [0_u8; 12];
+    matches!(
+        tokio::time::timeout(PATIENCE, stream.read_exact(&mut head)).await,
+        Ok(Ok(_)) if &head == b"HTTP/1.1 200"
+    )
+}
+
+/// Many pods run as one service account and so share one SPIFFE ID. A cap
+/// that counted the SPIFFE ID alone would turn the replica that happens to
+/// connect last away, however politely it behaves; it must count the pods.
+#[tokio::test]
+async fn the_replicas_of_one_service_account_are_not_refused_for_sharing_an_identity() {
+    let pki = Pki::new();
+    let source = pki.workload("backend", None);
+    let limits = ServerLimits {
+        max_connections: 16,
+        max_connections_per_peer: 1,
+        ..ServerLimits::default()
+    };
+    let server = TestServer::start(server_tls(&source, false), limits, describe).await;
+
+    // Three pods of the service account `agent`, a connection each.
+    let pods: Vec<_> = (1..=3)
+        .map(|n| client_tls(&pki.workload("agent", Some(n)), &spiffe("backend")))
+        .collect();
+    let mut held = Vec::new();
+    for (index, pod) in pods.iter().enumerate() {
+        let mut stream = http1_tls(server.addr, pod).await;
+        assert!(
+            is_answered(&mut stream).await,
+            "pod {} of the same service account was refused",
+            index + 1
+        );
+        held.push(stream);
+    }
+    // The cap still holds for each pod: a second connection of the first is
+    // refused, whichever certificate of that pod it uses.
+    let mut second = http1_tls(server.addr, &pods[0]).await;
+    assert!(!is_answered(&mut second).await);
+    server.stop().await;
 }
 
 // ---- A bundle that only gains an authority --------------------------------
@@ -239,9 +310,332 @@ async fn an_expired_peer_is_always_told_401_even_when_the_supervisor_noticed_fir
         );
     }
     assert_eq!(
-        unavailable, 0,
+        unavailable,
+        0,
         "{unavailable} of {} refusals of an expired peer said 503 and not 401",
         unauthorized + unavailable
     );
+    server.stop().await;
+}
+
+// ---- Unix sockets ---------------------------------------------------------
+
+mod uds {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+    use std::sync::{Arc, Barrier};
+
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use std::sync::atomic::Ordering;
+    use tatarus_net::{
+        PeerCredPolicy, ServerLimits, SocketMode, UdsListener, UdsPeer, json_response, serve_uds,
+    };
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixStream;
+
+    use crate::common::{PATIENCE, count_log_events};
+
+    /// A local user who may open the socket file but is not the user the
+    /// policy admits can make the server refuse connections at the speed of
+    /// `connect`. What the server writes for each must not grow with them.
+    #[tokio::test]
+    async fn a_flood_from_the_wrong_local_user_writes_a_bounded_number_of_log_events() {
+        async fn never(_request: Request<Incoming>, _peer: UdsPeer) -> Response<Full<Bytes>> {
+            json_response(StatusCode::OK, "served")
+        }
+        let (events, _guard) = count_log_events();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let me = std::fs::metadata(dir.path()).unwrap().uid();
+        let listener = UdsListener::bind(&path, SocketMode::OwnerOnly).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_uds(
+            listener,
+            // Every connection here is from `me`, which is not who is admitted.
+            PeerCredPolicy {
+                uid: me.wrapping_add(1),
+                gid: None,
+            },
+            ServerLimits::default(),
+            never,
+            async move {
+                drop(stopped.await);
+            },
+        ));
+        for _ in 0..300 {
+            let mut stream = UnixStream::connect(&path).await.unwrap();
+            let mut byte = [0_u8; 1];
+            // Closed without a byte: the read ends with end of file or a reset.
+            drop(
+                tokio::time::timeout(PATIENCE, stream.read(&mut byte))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let written = events.load(Ordering::SeqCst);
+        stop.send(()).unwrap_or_default();
+        drop(tokio::time::timeout(PATIENCE, server).await);
+        assert!(
+            written <= 6,
+            "300 refused local connections wrote {written} log events at info level or above"
+        );
+    }
+
+    /// Several processes starting at once on a path that holds a socket
+    /// nobody listens on, as when a service is restarted by two supervisors.
+    /// However the threads interleave, at most one of them may be told it
+    /// owns the path, and whoever is told so must be reachable there.
+    #[test]
+    fn concurrent_binds_on_an_abandoned_socket_leave_at_most_one_owner_and_it_is_reachable() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 200;
+        let dir = tempfile::tempdir().unwrap();
+        let mut split_brain = 0_u32;
+        let mut unreachable = 0_u32;
+        let mut nobody = 0_u32;
+        for round in 0..ROUNDS {
+            let path = dir.path().join(format!("r{round}.sock"));
+            drop(StdUnixListener::bind(&path).unwrap());
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        UdsListener::bind(&path, SocketMode::OwnerOnly)
+                    })
+                })
+                .collect();
+            let owners: Vec<_> = handles
+                .into_iter()
+                .filter_map(|handle| handle.join().unwrap().ok())
+                .collect();
+            match owners.len() {
+                0 => nobody += 1,
+                1 => {
+                    if StdUnixStream::connect(&path).is_err() {
+                        unreachable += 1;
+                    }
+                }
+                _ => split_brain += 1,
+            }
+            drop(owners);
+            // Nothing of the staging directories is left behind.
+            let leftovers: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".tatarus-"))
+                .collect();
+            assert!(leftovers.is_empty(), "round {round}: {leftovers:?}");
+            fs::remove_file(&path).ok();
+        }
+        let _ = fs::symlink_metadata(dir.path()).unwrap().ino();
+        assert_eq!(
+            (split_brain, unreachable, nobody),
+            (0, 0, 0),
+            "of {ROUNDS} rounds: {split_brain} with two owners, {unreachable} with an owner nobody could reach, {nobody} with none"
+        );
+    }
+}
+
+// ---- The same limits over HTTP/1.1 ---------------------------------------
+
+mod http1 {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn limits() -> ServerLimits {
+        ServerLimits {
+            first_request_timeout: Duration::from_millis(300),
+            idle_timeout: Duration::from_millis(300),
+            credential_check_interval: Duration::from_millis(20),
+            ..ServerLimits::default()
+        }
+    }
+
+    async fn ends(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) -> bool {
+        tokio::time::timeout(PATIENCE, async {
+            let mut buffer = [0_u8; 512];
+            loop {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_sends_nothing_is_closed_at_the_first_request_deadline() {
+        let pki = Pki::new();
+        let server = TestServer::start(
+            server_tls(&pki.workload("backend", None), false),
+            limits(),
+            describe,
+        )
+        .await;
+        let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+        let mut stream = http1_tls(server.addr, &client).await;
+        let started = std::time::Instant::now();
+        assert!(ends(&mut stream).await);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "closed after {:?}",
+            started.elapsed()
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_idle_after_its_response_is_closed_and_a_late_request_gets_nothing() {
+        let pki = Pki::new();
+        let server = TestServer::start(
+            server_tls(&pki.workload("backend", None), false),
+            limits(),
+            describe,
+        )
+        .await;
+        let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+        let mut stream = http1_tls(server.addr, &client).await;
+        assert!(is_answered(&mut stream).await);
+        assert!(ends(&mut stream).await);
+        assert_eq!(server.calls(), 1);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_is_closed_when_the_peers_certificate_ends() {
+        let pki = Pki::new();
+        let server_clock = Arc::new(ManualClock::new(NOW));
+        let mut long = template("backend");
+        long.not_after = NOW.plus(DAY);
+        let source = IdentitySource::fixed(
+            pki.identity(&pki.ca.issue_unchecked(&long).unwrap()),
+            server_clock.clone(),
+        );
+        let server = TestServer::start(
+            server_tls(&source, false),
+            ServerLimits {
+                idle_timeout: Duration::from_secs(600),
+                first_request_timeout: Duration::from_secs(600),
+                header_read_timeout: Duration::from_secs(600),
+                ..limits()
+            },
+            describe,
+        )
+        .await;
+        let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+        let mut stream = http1_tls(server.addr, &client).await;
+        assert!(is_answered(&mut stream).await);
+        server_clock.advance(HOUR * 2);
+        assert!(
+            ends(&mut stream).await,
+            "an expired peer kept an idle HTTP/1.1 connection"
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_peer_that_asks_is_told_401_and_the_connection_closes() {
+        let pki = Pki::new();
+        let server_clock = Arc::new(ManualClock::new(NOW));
+        let mut long = template("backend");
+        long.not_after = NOW.plus(DAY);
+        let source = IdentitySource::fixed(
+            pki.identity(&pki.ca.issue_unchecked(&long).unwrap()),
+            server_clock.clone(),
+        );
+        let server = TestServer::start(
+            server_tls(&source, false),
+            ServerLimits {
+                credential_check_interval: Duration::from_secs(600),
+                idle_timeout: Duration::from_secs(600),
+                first_request_timeout: Duration::from_secs(600),
+                header_read_timeout: Duration::from_secs(600),
+                ..limits()
+            },
+            describe,
+        )
+        .await;
+        let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+        let mut stream = http1_tls(server.addr, &client).await;
+        assert!(is_answered(&mut stream).await);
+        server_clock.advance(HOUR * 2);
+        stream
+            .write_all(b"GET /late HTTP/1.1\r\nHost: b\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        drop(tokio::time::timeout(PATIENCE, stream.read_to_end(&mut answer)).await);
+        // What is left of the first response, then the refusal of the second.
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.contains("HTTP/1.1 401 Unauthorized"), "{answer:?}");
+        assert!(!answer.contains("path=/late"), "{answer:?}");
+        assert_eq!(server.calls(), 1, "the handler ran for an expired peer");
+        server.stop().await;
+    }
+}
+
+// ---- A request that never finishes arriving -------------------------------
+
+/// The request's headers start (`HEADERS` without `END_HEADERS`) and the
+/// continuation never comes. No request exists for the service, so none of
+/// the per-request limits applies; the first-request deadline must.
+#[tokio::test]
+async fn an_http2_peer_that_starts_a_request_and_never_finishes_its_headers_is_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let pki = Pki::new();
+    let server = TestServer::start(
+        server_tls(&pki.workload("backend", None), false),
+        ServerLimits {
+            first_request_timeout: Duration::from_millis(300),
+            idle_timeout: Duration::from_secs(600),
+            credential_check_interval: Duration::from_millis(20),
+            ..ServerLimits::default()
+        },
+        describe,
+    )
+    .await;
+    let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+    let mut config = (*client.rustls_config()).clone();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = TcpStream::connect(server.addr).await.unwrap();
+    let name = ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into());
+    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    // An empty SETTINGS frame, then HEADERS for stream 1 with the pseudo
+    // headers `:method GET`, `:scheme https`, `:path /` and no END_HEADERS.
+    bytes.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&[0, 0, 3, 1, 0, 0, 0, 0, 1, 0x82, 0x87, 0x84]);
+    stream.write_all(&bytes).await.unwrap();
+
+    let started = std::time::Instant::now();
+    let ended = tokio::time::timeout(PATIENCE, async {
+        let mut buffer = [0_u8; 512];
+        loop {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the connection was never closed");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "closed after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(server.calls(), 0);
     server.stop().await;
 }

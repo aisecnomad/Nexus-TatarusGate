@@ -202,6 +202,7 @@ fn error_kind(error: &SchemaError) -> String {
         other @ (SchemaError::TooLarge { .. }
         | SchemaError::TooDeep { .. }
         | SchemaError::TooManySubschemas { .. }
+        | SchemaError::PolicyTypeTooLarge { .. }
         | SchemaError::InvalidKeyword { .. }
         | SchemaError::NotASchema { .. }
         | SchemaError::UnsupportedDialect { .. }

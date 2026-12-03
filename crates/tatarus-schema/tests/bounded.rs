@@ -105,7 +105,7 @@ fn a_wide_instance_does_not_deepen_the_recursion() {
 
 #[test]
 fn compiling_the_deepest_schema_fits_in_a_small_stack() {
-    // 64 levels is the ceiling, whatever the limits say. `not` adds one level
+    // 32 levels is the ceiling, whatever the limits say. `not` adds one level
     // of JSON per level of schema, so the value is not deeper than the JSON
     // reader allows.
     let mut chain = json!(true);
@@ -121,10 +121,122 @@ fn compiling_the_deepest_schema_fits_in_a_small_stack() {
         .stack_size(WORKER_STACK)
         .spawn(move || compile(&value, &limits).unwrap_err())
         .unwrap();
-    // The walk reaches the ceiling and the chain of 65 subschemas for one
-    // value is then refused for its length.
+    // The walk stops at the ceiling and never reaches the end of the chain.
     assert!(matches!(
         handle.join().unwrap(),
-        SchemaError::ChainTooDeep { max: 64, .. }
+        SchemaError::TooDeep { max: 32 }
     ));
+}
+
+/// Limits as high as a caller can write them.
+fn limits_at_the_ceilings() -> Limits {
+    Limits {
+        max_schema_bytes: usize::MAX,
+        max_schema_depth: usize::MAX,
+        max_schema_nodes: usize::MAX,
+        max_ref_depth: usize::MAX,
+        max_errors: usize::MAX,
+    }
+}
+
+#[test]
+fn limits_set_as_high_as_they_go_cannot_overflow_a_worker_stack() {
+    // A chain of 62 `not`s, two per level of JSON nesting that the value may
+    // have, in front of a schema that recurses into the instance. With the
+    // chain length that the ceiling used to allow (63), validation needed
+    // between 2.5 and 3 MiB in an unoptimised build, and a stack overflow
+    // aborts the whole process. Either compilation refuses the schema, or
+    // validating the deepest instance fits in the stack of a worker thread.
+    let mut schema = json!({
+        "type": ["object", "null"],
+        "properties": {"n": {"$ref": "#"}}
+    });
+    for _ in 0..62 {
+        schema = json!({ "not": schema });
+    }
+    let Ok(schema) = compile(&val(schema), &limits_at_the_ceilings()) else {
+        return;
+    };
+    let handle = std::thread::Builder::new()
+        .stack_size(WORKER_STACK)
+        .spawn(move || {
+            let instance = chain_instance(126);
+            let verdict = validate(&schema, &instance).is_ok();
+            drop(instance);
+            verdict
+        })
+        .unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_small_schema_cannot_ask_for_a_policy_record_far_larger_than_itself() {
+    // Every property refers to one definition, and every property of that
+    // definition refers to it again. Policy reads three levels of records, so
+    // the derived record has about q to the fourth power properties. At q = 80
+    // that is 40 million, from a schema of 4 KiB. The derivation used to look
+    // at every one of them: 49 seconds at q = 80, and the cost grows with the
+    // fourth power of the size of the schema.
+    for q in [15_usize, 80] {
+        let properties: serde_json::Map<String, Json> = (0..q)
+            .map(|n| (format!("p{n}"), json!({"$ref": "#/$defs/D"})))
+            .collect();
+        let schema = json!({
+            "type": "object",
+            "properties": properties.clone(),
+            "$defs": {"D": {"type": "object", "properties": properties}}
+        });
+        let started = std::time::Instant::now();
+        let error = compile(&val(schema), &Limits::DEFAULT).unwrap_err();
+        assert_eq!(error, SchemaError::PolicyTypeTooLarge { max: 10_000 }, "q = {q}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "q = {q}: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn the_policy_record_limit_follows_the_subschema_limit() {
+    let properties: serde_json::Map<String, Json> = (0..4)
+        .map(|n| (format!("p{n}"), json!({"$ref": "#/$defs/D"})))
+        .collect();
+    let schema = val(json!({
+        "type": "object",
+        "properties": properties.clone(),
+        "$defs": {"D": {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}}}
+    }));
+    // 4 properties at the top and 2 in each of the 4 records below them.
+    let at = |max_schema_nodes: usize| Limits {
+        max_schema_nodes,
+        ..Limits::DEFAULT
+    };
+    // The schema has 1 + 4 + 1 + 2 = 8 subschemas, and the record 12
+    // properties.
+    assert_eq!(compile(&schema, &at(12)).unwrap().subschema_count(), 8);
+    assert_eq!(
+        compile(&schema, &at(11)).unwrap_err(),
+        SchemaError::PolicyTypeTooLarge { max: 11 }
+    );
+}
+
+#[test]
+fn an_array_of_tens_of_thousands_of_required_names_compiles_in_linear_time() {
+    // Checking each name against the names before it took time quadratic in
+    // the number of names: minutes at this size.
+    let names: Vec<String> = (0..60_000).map(|n| format!("n{n:05}")).collect();
+    let schema = val(json!({"type": "object", "required": names}));
+    let limits = Limits {
+        max_schema_bytes: 1024 * 1024,
+        ..Limits::DEFAULT
+    };
+    let started = std::time::Instant::now();
+    let compiled = compile(&schema, &limits).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(validate(&compiled, &val(json!({}))).is_err());
 }

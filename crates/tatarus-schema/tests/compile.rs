@@ -609,12 +609,12 @@ fn limits_cannot_be_raised_past_the_ceilings() {
     // `not` adds one level of JSON per level of schema, which keeps the
     // value below the depth that the JSON reader allows.
     let mut schema = json!({"type": "string"});
-    for _ in 0..65 {
+    for _ in 0..40 {
         schema = json!({ "not": schema });
     }
     assert_eq!(
         compile(&val(schema), &unbounded).unwrap_err(),
-        SchemaError::TooDeep { max: 64 }
+        SchemaError::TooDeep { max: 32 }
     );
 }
 

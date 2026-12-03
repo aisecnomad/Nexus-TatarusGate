@@ -1,33 +1,30 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::print_stdout)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::print_stdout, missing_docs)]
 mod common;
 use serde_json::{json, Map};
-use tatarus_schema::{compile, policy_type, to_cedar_type, Limits, PolicyType};
+use tatarus_schema::{compile, validate, Limits};
 
-fn count(ty: &PolicyType) -> usize {
-    match ty {
-        PolicyType::Record(f) => f.iter().map(|(_, t, _)| 1 + count(t)).sum(),
-        PolicyType::Set(e) => count(e),
-        _ => 0,
-    }
+fn rss_kb() -> usize {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap();
+    s.lines().find(|l| l.starts_with("VmHWM")).map(|l| l.split_whitespace().nth(1).unwrap().parse().unwrap()).unwrap_or(0)
 }
 
 #[test]
-fn blowup() {
-    for q in [5usize, 10, 20, 40, 80] {
-        let mut props = Map::new();
-        for i in 0..q {
-            props.insert(format!("p{i}"), json!({"$ref": "#/$defs/D"}));
+fn memo_cost() {
+    for (targets, values) in [(250usize, 10_000usize), (500, 10_000), (1000, 10_000)] {
+        let mut defs = Map::new();
+        let mut refs = Vec::new();
+        for i in 0..targets {
+            defs.insert(format!("a{i}"), json!(true));
+            refs.push(json!({"$ref": format!("#/$defs/a{i}")}));
         }
-        let schema = json!({
-            "type": "object",
-            "properties": props.clone(),
-            "$defs": {"D": {"type": "object", "properties": props}}
-        });
-        let v = common::val(schema);
+        let schema = json!({"$defs": defs, "items": {"allOf": refs}});
+        let bytes = tatarus_canon::to_canonical_bytes(&common::val(schema.clone())).len();
+        let c = compile(&common::val(schema), &Limits { max_schema_bytes: 1 << 20, ..Limits::DEFAULT }).unwrap();
+        let inst: Vec<serde_json::Value> = (0..values).map(|n| json!(n % 7)).collect();
+        let v = common::val(json!(inst));
+        let before = rss_kb();
         let t = std::time::Instant::now();
-        let c = compile(&v, &Limits::DEFAULT).unwrap();
-        let ty = policy_type(&c);
-        let n = count(&ty);
-        println!("q={q} schema_bytes~{} attrs={n} cedar_len={} time={:?}", tatarus_canon::to_canonical_bytes(&v).len(), to_cedar_type(&ty).len(), t.elapsed());
+        assert!(validate(&c, &v).is_ok());
+        println!("targets={targets} values={values} schema_bytes={bytes} time={:?} rss_before={}MB rss_peak={}MB", t.elapsed(), before/1024, rss_kb()/1024);
     }
 }

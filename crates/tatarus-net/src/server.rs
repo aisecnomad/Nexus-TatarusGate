@@ -21,7 +21,7 @@ use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulConnection;
-use tatarus_core::SpiffeId;
+use tatarus_core::{PodUid, SpiffeId};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -85,15 +85,22 @@ pub struct ServerLimits {
     /// beyond this is closed as soon as it is accepted, before any
     /// handshake.
     pub max_connections: usize,
-    /// How many connections one peer may hold at once, counted by SPIFFE ID.
+    /// How many connections one peer may hold at once.
     ///
-    /// The count is by identity and not by certificate: a workload can hold
-    /// several valid certificates for one SPIFFE ID, and a cap per
-    /// certificate would multiply with them. The identity is known only
-    /// after the handshake, so a connection over this cap is closed right
-    /// after it, before a request is read and before any handler runs. It
-    /// should be well under `max_connections`, so that one caller cannot
-    /// fill the listener.
+    /// A peer is counted by its SPIFFE ID together with its pod instance
+    /// when its certificate carries one, and not by certificate: a workload
+    /// can hold several valid certificates for one pod, and a cap per
+    /// certificate would multiply with them. The replicas of one service
+    /// account share a SPIFFE ID and differ in pod instance, so each has an
+    /// allowance of its own; one of them cannot use up its siblings', and a
+    /// service with many replicas is not refused for being large. A
+    /// certificate with no pod instance is counted by SPIFFE ID alone, so
+    /// every replica that presents one shares a single allowance, and the cap
+    /// has to be sized for all of them. The peer is known only after the
+    /// handshake, so a connection over this cap is closed right after it,
+    /// before a request is read and before any handler runs. It should be
+    /// well under `max_connections`, so that one caller cannot fill the
+    /// listener.
     pub max_connections_per_peer: usize,
     /// How many requests one HTTP/2 connection may have in flight.
     pub max_concurrent_streams: u32,
@@ -121,6 +128,8 @@ pub struct ServerLimits {
     /// again. A certificate's end is waited for to the millisecond; this
     /// interval bounds how late a clock that jumped, or a trust bundle that
     /// was replaced, is noticed. A request is always checked as it arrives.
+    /// Unlike the other durations, zero does not close everything: it is
+    /// raised to ten milliseconds, so that the check cannot spin.
     pub credential_check_interval: Duration,
     /// How long connections may finish their work after shutdown is
     /// requested, before those that remain are closed.
@@ -174,6 +183,10 @@ pub(crate) enum Refusal {
     Handshake,
     /// The TLS handshake did not finish in time.
     HandshakeTimeout,
+    /// A local peer is not the user the listener admits.
+    PeerNotPermitted,
+    /// The kernel would not say who a local peer is.
+    PeerUnreadable,
 }
 
 /// Counts refused connections and reports the counts at most once in
@@ -192,6 +205,8 @@ pub(crate) struct Refusals {
     peer_limit: AtomicU64,
     handshake: AtomicU64,
     handshake_timeout: AtomicU64,
+    peer_not_permitted: AtomicU64,
+    peer_unreadable: AtomicU64,
 }
 
 impl Refusals {
@@ -203,6 +218,8 @@ impl Refusals {
             peer_limit: AtomicU64::new(0),
             handshake: AtomicU64::new(0),
             handshake_timeout: AtomicU64::new(0),
+            peer_not_permitted: AtomicU64::new(0),
+            peer_unreadable: AtomicU64::new(0),
         }
     }
 
@@ -212,6 +229,8 @@ impl Refusals {
             Refusal::PeerLimit => &self.peer_limit,
             Refusal::Handshake => &self.handshake,
             Refusal::HandshakeTimeout => &self.handshake_timeout,
+            Refusal::PeerNotPermitted => &self.peer_not_permitted,
+            Refusal::PeerUnreadable => &self.peer_unreadable,
         }
     }
 
@@ -247,7 +266,19 @@ impl Refusals {
         let peer_limit = self.peer_limit.swap(0, Ordering::Relaxed);
         let handshake = self.handshake.swap(0, Ordering::Relaxed);
         let handshake_timeout = self.handshake_timeout.swap(0, Ordering::Relaxed);
-        if connection_limit == 0 && peer_limit == 0 && handshake == 0 && handshake_timeout == 0 {
+        let peer_not_permitted = self.peer_not_permitted.swap(0, Ordering::Relaxed);
+        let peer_unreadable = self.peer_unreadable.swap(0, Ordering::Relaxed);
+        if [
+            connection_limit,
+            peer_limit,
+            handshake,
+            handshake_timeout,
+            peer_not_permitted,
+            peer_unreadable,
+        ]
+        .iter()
+        .all(|count| *count == 0)
+        {
             return;
         }
         tracing::warn!(
@@ -255,6 +286,8 @@ impl Refusals {
             peer_limit,
             handshake_failed = handshake,
             handshake_timed_out = handshake_timeout,
+            local_peer_not_permitted = peer_not_permitted,
+            local_peer_unreadable = peer_unreadable,
             "connections were refused since the last report"
         );
     }
@@ -270,14 +303,31 @@ fn duration_millis(duration: Duration) -> u64 {
 
 // ---- The per-peer cap -----------------------------------------------------
 
-/// How many connections each SPIFFE ID holds.
+/// Whom a connection counts against: the SPIFFE ID the peer proved and, if its
+/// certificate carries one, the pod instance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PeerKey {
+    id: SpiffeId,
+    pod: Option<PodUid>,
+}
+
+impl PeerKey {
+    fn of(peer: &PeerIdentity) -> Self {
+        Self {
+            id: peer.spiffe_id().clone(),
+            pod: peer.pod_uid().cloned(),
+        }
+    }
+}
+
+/// How many connections each peer holds.
 ///
-/// The map has an entry only for an identity that holds at least one slot,
-/// and every slot sits inside a connection that holds a global permit, so it
+/// The map has an entry only for a peer that holds at least one slot, and
+/// every slot sits inside a connection that holds a global permit, so it
 /// never has more entries than `max_connections`.
 pub(crate) struct PeerLimiter {
     max: usize,
-    held: Mutex<HashMap<SpiffeId, usize>>,
+    held: Mutex<HashMap<PeerKey, usize>>,
 }
 
 /// One connection's share of its peer's allowance. Dropping it gives the
@@ -285,7 +335,7 @@ pub(crate) struct PeerLimiter {
 /// panics, or is aborted at shutdown.
 pub(crate) struct PeerSlot {
     limiter: Arc<PeerLimiter>,
-    id: SpiffeId,
+    key: PeerKey,
 }
 
 impl PeerLimiter {
@@ -296,16 +346,16 @@ impl PeerLimiter {
         })
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<SpiffeId, usize>> {
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<PeerKey, usize>> {
         // The map is a set of counters, valid at every point a panic could
         // reach, so a poisoned lock is used as it is.
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A slot for one more connection of `id`, or `None` at the cap.
-    pub(crate) fn acquire(self: &Arc<Self>, id: &SpiffeId) -> Option<PeerSlot> {
+    /// A slot for one more connection of `key`, or `None` at the cap.
+    pub(crate) fn acquire(self: &Arc<Self>, key: &PeerKey) -> Option<PeerSlot> {
         let mut held = self.held();
-        if let Some(count) = held.get_mut(id) {
+        if let Some(count) = held.get_mut(key) {
             if *count >= self.max {
                 return None;
             }
@@ -314,11 +364,11 @@ impl PeerLimiter {
             if self.max == 0 {
                 return None;
             }
-            held.insert(id.clone(), 1);
+            held.insert(key.clone(), 1);
         }
         Some(PeerSlot {
             limiter: self.clone(),
-            id: id.clone(),
+            key: key.clone(),
         })
     }
 }
@@ -326,10 +376,10 @@ impl PeerLimiter {
 impl Drop for PeerSlot {
     fn drop(&mut self) {
         let mut held = self.limiter.held();
-        if let Some(count) = held.get_mut(&self.id) {
+        if let Some(count) = held.get_mut(&self.key) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                held.remove(&self.id);
+                held.remove(&self.key);
             }
         }
     }
@@ -385,6 +435,11 @@ impl Connections {
             peers: self.peers.clone(),
             refusals: self.refusals.clone(),
         })
+    }
+
+    /// Counts a connection the caller turned away before it asked for a slot.
+    pub(crate) fn refuse(&self, refusal: Refusal) {
+        self.refusals.note(refusal);
     }
 
     pub(crate) fn spawn<F>(&mut self, connection: F)
@@ -809,8 +864,11 @@ fn http2_builder(limits: &ServerLimits) -> http2::Builder<TokioExecutor> {
 /// Authentication is not a one-time event. A request is handed to the handler
 /// only while this listener's own certificate and the one the peer proved are
 /// both inside their validity period, judged by the clock of the identity
-/// source, and while the trust bundle the peer was verified against is still
-/// the current one. A peer whose certificate has expired gets `401`, and a
+/// source, and while the current trust bundle still vouches for the chain the
+/// peer proved. A bundle that is replaced is not by itself a lapse: the chain
+/// is judged again against the new bundle, so adding an authority costs no
+/// connection anything, and removing the one that signed a peer ends that
+/// peer's connections. A peer whose certificate has expired gets `401`, and a
 /// listener whose own certificate has expired answers `503` (Architecture
 /// specification, "Identity and trust", identity rule 7). The connection is
 /// then closed: a request that finds the authentication lapsed ends the
@@ -960,7 +1018,7 @@ async fn connection<H, Fut, B>(
     let caller = peer.spiffe_id().clone();
     // The per-peer cap, before a byte is read and before the handler can
     // run. The slot lives to the end of this function.
-    let Some(_slot) = peers.acquire(&caller) else {
+    let Some(_slot) = peers.acquire(&PeerKey::of(&peer)) else {
         refusals.note(Refusal::PeerLimit);
         tracing::debug!(%remote, %caller, "peer connection limit reached; connection refused");
         return;
@@ -1034,6 +1092,22 @@ mod tests {
         SpiffeId::parse(&format!("spiffe://dev.example/ns/test/sa/{name}")).unwrap()
     }
 
+    /// A peer that proved `name` and no pod instance.
+    fn key(name: &str) -> PeerKey {
+        PeerKey {
+            id: id(name),
+            pod: None,
+        }
+    }
+
+    /// A peer that proved `name` from the pod `n`.
+    fn pod_key(name: &str, n: u8) -> PeerKey {
+        PeerKey {
+            id: id(name),
+            pod: Some(PodUid::parse(&format!("8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c{n:02}")).unwrap()),
+        }
+    }
+
     fn held(limiter: &PeerLimiter) -> usize {
         limiter.held().len()
     }
@@ -1041,15 +1115,15 @@ mod tests {
     #[test]
     fn a_peer_gets_its_share_and_not_one_more() {
         let limiter = PeerLimiter::new(2);
-        let first = limiter.acquire(&id("a")).unwrap();
-        let second = limiter.acquire(&id("a")).unwrap();
-        assert!(limiter.acquire(&id("a")).is_none());
+        let first = limiter.acquire(&key("a")).unwrap();
+        let second = limiter.acquire(&key("a")).unwrap();
+        assert!(limiter.acquire(&key("a")).is_none());
         // Another identity has a share of its own.
-        let other = limiter.acquire(&id("b")).unwrap();
+        let other = limiter.acquire(&key("b")).unwrap();
         // Giving one back makes room for exactly one.
         drop(first);
-        let third = limiter.acquire(&id("a")).unwrap();
-        assert!(limiter.acquire(&id("a")).is_none());
+        let third = limiter.acquire(&key("a")).unwrap();
+        assert!(limiter.acquire(&key("a")).is_none());
         drop((second, third, other));
         assert_eq!(
             held(&limiter),
@@ -1059,37 +1133,51 @@ mod tests {
     }
 
     #[test]
+    fn the_replicas_of_one_service_account_each_have_a_share_and_one_pod_has_one() {
+        let limiter = PeerLimiter::new(1);
+        let first = limiter.acquire(&pod_key("a", 1)).unwrap();
+        // Another pod with the same SPIFFE ID is not the first one.
+        let second = limiter.acquire(&pod_key("a", 2)).unwrap();
+        assert!(limiter.acquire(&pod_key("a", 1)).is_none());
+        // A certificate with no pod instance is one more peer of that ID.
+        let bare = limiter.acquire(&key("a")).unwrap();
+        assert!(limiter.acquire(&key("a")).is_none());
+        drop((first, second, bare));
+        assert_eq!(held(&limiter), 0);
+    }
+
+    #[test]
     fn a_cap_of_zero_gives_nobody_a_slot() {
         let limiter = PeerLimiter::new(0);
-        assert!(limiter.acquire(&id("a")).is_none());
+        assert!(limiter.acquire(&key("a")).is_none());
         assert_eq!(held(&limiter), 0);
     }
 
     #[tokio::test]
     async fn a_slot_is_given_back_when_the_task_that_holds_it_panics() {
         let limiter = PeerLimiter::new(1);
-        let slot = limiter.acquire(&id("a")).unwrap();
+        let slot = limiter.acquire(&key("a")).unwrap();
         let task = tokio::spawn(async move {
             let _held = slot;
             panic!("a connection task that fails on purpose");
         });
         assert!(task.await.unwrap_err().is_panic());
-        assert!(limiter.acquire(&id("a")).is_some());
+        assert!(limiter.acquire(&key("a")).is_some());
     }
 
     #[tokio::test]
     async fn a_slot_is_given_back_when_the_task_that_holds_it_is_aborted() {
         // What the end of the shutdown grace period does to a connection.
         let limiter = PeerLimiter::new(1);
-        let slot = limiter.acquire(&id("a")).unwrap();
+        let slot = limiter.acquire(&key("a")).unwrap();
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
             let _held = slot;
             pending::<()>().await;
         });
-        assert!(limiter.acquire(&id("a")).is_none());
+        assert!(limiter.acquire(&key("a")).is_none());
         tasks.shutdown().await;
-        assert!(limiter.acquire(&id("a")).is_some());
+        assert!(limiter.acquire(&key("a")).is_some());
     }
 
     #[tokio::test]
@@ -1133,6 +1221,101 @@ mod tests {
         // Nothing is lost between reports: what was not reported is counted.
         let waiting = refusals.connection_limit.load(Ordering::Relaxed);
         assert!(waiting > 0 && waiting < 10_000, "{waiting}");
+    }
+
+    /// A listener's TLS side and one of its peers, on a clock the test
+    /// moves. The peer's certificate lasts `peer_for` and the listener's own
+    /// `own_for`, both from the clock's start.
+    fn connection_rig(
+        peer_for: Duration,
+        own_for: Duration,
+    ) -> (
+        ServerTls,
+        PeerIdentity,
+        Vouching,
+        Arc<tatarus_core::ManualClock>,
+    ) {
+        use rustls::pki_types::CertificateDer;
+        use tatarus_core::{ManualClock, TrustDomain, UnixMillis};
+        use tatarus_devpki::{DevCa, LeafTemplate};
+
+        use crate::identity::{IdentitySource, WorkloadIdentity};
+        use crate::tls::{ServerTlsPolicy, server_config};
+
+        let now = UnixMillis(1_795_478_400_000);
+        let domain = TrustDomain::parse("dev.example").unwrap();
+        let ca = DevCa::generate(&domain).unwrap();
+        let own = ca
+            .issue_unchecked(&LeafTemplate::workload(&id("backend"), None, own_for, now))
+            .unwrap();
+        let identity = WorkloadIdentity::from_pem(
+            own.cert_chain_pem().as_bytes(),
+            own.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        let clock = Arc::new(ManualClock::new(now));
+        let source = IdentitySource::fixed(identity, clock.clone());
+        let tls = server_config(
+            source,
+            ServerTlsPolicy {
+                allowed_trust_domains: std::iter::once(domain).collect(),
+                require_pod_uid: false,
+            },
+        )
+        .unwrap();
+        let caller = ca
+            .issue_unchecked(&LeafTemplate::workload(&id("agent"), None, peer_for, now))
+            .unwrap();
+        let leaf = CertificateDer::from(caller.certificate_der().to_vec());
+        let peer = PeerIdentity::from_validated_leaf(&leaf).unwrap();
+        let vouching = Vouching::new(vec![leaf], tls.trust_bundle_digest());
+        (tls, peer, vouching, clock)
+    }
+
+    const LONG: Duration = Duration::from_secs(24 * 3600);
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    #[tokio::test]
+    async fn a_healthy_connection_is_refused_nothing_until_it_is_being_cut() {
+        let (tls, peer, vouching, _clock) = connection_rig(HOUR, LONG);
+        let state = ConnState::new();
+        assert_eq!(refusal(&tls, &peer, &vouching, &state), None);
+        state.abort();
+        assert_eq!(
+            refusal(&tls, &peer, &vouching, &state),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_caller_is_told_401_whether_or_not_the_connection_is_already_being_cut() {
+        // The supervisor aborts the connection when it notices the lapse,
+        // which can be before the request that is refused arrives.
+        let (tls, peer, vouching, clock) = connection_rig(HOUR, LONG);
+        clock.advance(HOUR * 2);
+        let state = ConnState::new();
+        assert_eq!(
+            refusal(&tls, &peer, &vouching, &state),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        state.abort();
+        assert_eq!(
+            refusal(&tls, &peer, &vouching, &state),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listener_whose_own_certificate_ended_answers_503_first() {
+        let (tls, peer, vouching, clock) = connection_rig(HOUR, HOUR);
+        clock.advance(HOUR * 2);
+        let state = ConnState::new();
+        state.abort();
+        assert_eq!(
+            refusal(&tls, &peer, &vouching, &state),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
     }
 
     fn lifetime() -> Lifetime {

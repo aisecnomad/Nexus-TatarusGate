@@ -31,7 +31,7 @@ use tokio::time::Instant;
 
 use crate::client::{ClientError, RequestBody, SendFailure, deadline_after, drive, settle};
 use crate::server::{
-    ACCEPT_BACKOFF, Admission, BoxError, ConnState, Connections, Lifetime, ServerLimits,
+    ACCEPT_BACKOFF, Admission, BoxError, ConnState, Connections, Lifetime, Refusal, ServerLimits,
     ShutdownReport, http1_builder, respond, supervise,
 };
 
@@ -181,22 +181,34 @@ impl UdsListener {
     /// that were probed, and it must still refuse connections. Only then is
     /// it removed. Anything else that turns out to have been moved (a file or
     /// a live socket put at `path` after the probe) is linked back and left
-    /// alone, and the bind fails.
+    /// alone, and the bind fails. If it cannot be linked back, because
+    /// something else took the path in the meantime, it stays in the staging
+    /// directory, which is then not removed, and is logged at `error`.
+    ///
+    /// Binders in one directory take turns: this function holds an `flock` on
+    /// the directory from its first look at `path` to its last step. Without
+    /// that, two binders that found the same abandoned socket could each
+    /// move the other's new socket aside and both return a listener for the
+    /// path, one of them unreachable. The lock orders callers of this
+    /// function and nothing else, and it is waited for at most ten seconds.
     ///
     /// The residual race needs write access to the directory that holds
-    /// `path`, which is the access it takes to replace the socket anyway:
-    /// between the probe and the rename into staging, and again between
-    /// `Drop` reading the file's inode and removing it, such a user can swap
-    /// the path. The effect is bounded to that directory: a live socket
-    /// moved aside is back within microseconds, and `Drop` can remove a file
-    /// that was swapped in during the same few microseconds. The directory
-    /// that holds `path` must be writable only by users who are trusted to
-    /// replace the socket.
+    /// `path`, which is the access it takes to replace the socket anyway: a
+    /// process that changes the directory without this function can, between
+    /// the probe and the rename into staging, and again between `Drop`
+    /// reading the file's inode and removing it, swap the path. The effect is
+    /// bounded to that directory: a live socket moved aside is back within
+    /// microseconds, or kept in the staging directory if the path was taken
+    /// meanwhile, and `Drop` can remove a file that was swapped in during the
+    /// same few microseconds. The directory that holds `path` must be
+    /// writable only by users who are trusted to replace the socket.
     ///
-    /// The file system of the directory must support hard links. If it does
-    /// not (some network and FUSE file systems), the bind fails with
-    /// [`UdsError::Io`] and nothing is created at `path`: falling back to a
-    /// replacing rename would quietly bring the race back.
+    /// The file system of the directory must support hard links and `flock`
+    /// on a directory, and the user must be able to open the directory for
+    /// reading, to lock it. If any is missing (some network and FUSE file
+    /// systems lack the first two), the bind fails with [`UdsError::Io`] and
+    /// nothing is created at `path`: falling back to a replacing rename, or
+    /// to binding without the lock, would quietly bring the race back.
     ///
     /// # Errors
     /// Returns [`UdsError`] as described above, or when the operating system
@@ -226,6 +238,12 @@ impl UdsListener {
             Some(_) | None => Path::new("."),
         };
 
+        // Everything from here to the end is done by one binder at a time in
+        // this directory. Without that, two binders that both found the same
+        // abandoned socket could each move the other's new socket aside, and
+        // both be told that the path was theirs.
+        let _binding = lock_directory(parent).map_err(io_error)?;
+
         // Looking first is not what makes this safe, but it means the common
         // mistake, a second instance started on a live socket, is refused
         // without anything being created or moved.
@@ -235,13 +253,15 @@ impl UdsListener {
         let staged = staging.join(STAGED_NAME);
         let installed = install(&staged, &staging.join(STALE_NAME), path, mode, race);
         // The staging directory goes whether or not the socket was installed.
-        // A leftover is harmless and is reported, not fatal.
-        for leftover in [&staged, &staging.join(STALE_NAME)] {
-            if let Err(error) = fs::remove_file(leftover)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                tracing::debug!(%error, "could not remove a file from the staging directory");
-            }
+        // Only the socket created here is removed from it. What is under
+        // `STALE_NAME` was moved out of `path` and is either gone already,
+        // because it was the abandoned socket, or something that could not be
+        // put back and is kept for its owner: then the directory stays and
+        // says so.
+        if let Err(error) = fs::remove_file(&staged)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::debug!(%error, "could not remove the staged socket");
         }
         if let Err(error) = fs::remove_dir(&staging) {
             tracing::warn!(%error, directory = ?staging, "could not remove a staging directory");
@@ -284,6 +304,9 @@ impl Drop for UdsListener {
 trait Interleave {
     /// After an abandoned socket was probed, before it is moved aside.
     fn after_probe(&mut self, _path: &Path) {}
+    /// After what was at the path has been moved aside, before it is
+    /// examined and, if it is not the abandoned socket, put back.
+    fn after_move(&mut self, _path: &Path) {}
     /// After the new socket was linked into the path, before the listener is
     /// returned.
     fn after_link(&mut self, _path: &Path) {}
@@ -326,6 +349,38 @@ fn refuses_connections(path: &Path) -> bool {
         StdUnixStream::connect(path),
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused
     )
+}
+
+/// How long a bind waits for another bind in the same directory to finish.
+const DIRECTORY_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// Takes the lock that makes one bind at a time of everything that binds in
+/// `parent`, held until the returned handle is dropped.
+///
+/// The lock is an `flock` on the directory itself, so it creates nothing in
+/// it and the kernel releases it if the holder dies. It orders the binders
+/// that use this function; it does nothing against a process that changes the
+/// directory without it, which is what the directory's permissions are for.
+/// The wait is bounded: a binder that is stuck, as one probing a server that
+/// no longer accepts can be, is reported and not waited for for ever.
+fn lock_directory(parent: &Path) -> io::Result<fs::File> {
+    let directory = fs::File::open(parent)?;
+    let started = std::time::Instant::now();
+    loop {
+        match directory.try_lock() {
+            Ok(()) => return Ok(directory),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+            Err(fs::TryLockError::WouldBlock) => {
+                if started.elapsed() >= DIRECTORY_LOCK_WAIT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "another bind in this directory did not finish",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
 }
 
 /// Creates a directory under `parent` that only this user can enter.
@@ -426,6 +481,7 @@ fn retire_abandoned<R: Interleave>(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(io_error(error)),
     }
+    race.after_move(path);
     let moved = fs::symlink_metadata(stale).map_err(io_error)?;
     let same_socket = moved.file_type().is_socket()
         && moved.dev() == probed.dev()
@@ -468,7 +524,8 @@ fn retire_abandoned<R: Interleave>(
 /// with every request.
 ///
 /// The limits apply as in [`serve`](crate::server::serve), without the TLS
-/// handshake.
+/// handshake. A refused peer is counted, and the totals are logged at most
+/// once every ten seconds, as there.
 ///
 /// # Errors
 /// Returns [`UdsError::Io`] when the socket cannot be registered with the
@@ -504,15 +561,21 @@ where
             () = connections.reap() => {}
             accepted = accepting.accept() => match accepted {
                 Ok((stream, _address)) => {
+                    // A local user who can open the socket file can refuse
+                    // itself at the speed of `connect`, so a refusal is
+                    // counted and reported at most once in a while; the
+                    // detail of each is at debug level.
                     let peer = match UdsPeer::of(&stream) {
                         Ok(peer) => peer,
                         Err(error) => {
-                            tracing::warn!(%error, "peer credentials unavailable; connection refused");
+                            connections.refuse(Refusal::PeerUnreadable);
+                            tracing::debug!(%error, "peer credentials unavailable; connection refused");
                             continue;
                         }
                     };
                     if !policy.permits(&peer) {
-                        tracing::warn!(
+                        connections.refuse(Refusal::PeerNotPermitted);
+                        tracing::debug!(
                             uid = peer.uid,
                             gid = peer.gid,
                             pid = ?peer.pid,
@@ -800,6 +863,74 @@ mod tests {
         assert!(kept.file_type().is_socket());
         assert_ne!(kept.ino(), probed, "the swapped-in socket was removed");
         assert_eq!(names(dir.path()), ["s.sock"]);
+    }
+
+    /// Puts `moved_in` at the path after the probe, and then, once that has
+    /// been moved aside, puts `newcomer` at the path, so that it cannot be
+    /// put back: what another binder does if it is not kept out.
+    struct Occupied<F: FnMut(&Path), G: FnMut(&Path)> {
+        moved_in: F,
+        newcomer: G,
+    }
+
+    impl<F: FnMut(&Path), G: FnMut(&Path)> Interleave for Occupied<F, G> {
+        fn after_probe(&mut self, path: &Path) {
+            (self.moved_in)(path);
+        }
+
+        fn after_move(&mut self, path: &Path) {
+            (self.newcomer)(path);
+        }
+    }
+
+    /// The one staging directory a failed bind left behind, which holds what
+    /// could not be put back.
+    fn kept_aside(dir: &Path) -> PathBuf {
+        let mut kept: Vec<_> = names(dir)
+            .into_iter()
+            .filter(|name| name.starts_with(".tatarus-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        dir.join(kept.remove(0)).join(STALE_NAME)
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_put_back_is_kept_and_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        abandoned_socket(&path);
+        let mut race = Occupied {
+            moved_in: |path: &Path| {
+                fs::remove_file(path).unwrap();
+                fs::write(path, b"precious").unwrap();
+            },
+            newcomer: |path: &Path| fs::write(path, b"newcomer").unwrap(),
+        };
+        let error = UdsListener::bind_with(&path, SocketMode::OwnerOnly, &mut race).unwrap_err();
+        assert!(matches!(error, UdsError::NotASocket { .. }), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"newcomer");
+        assert_eq!(fs::read(kept_aside(dir.path())).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn a_live_socket_that_cannot_be_put_back_is_kept_and_still_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        abandoned_socket(&path);
+        let live = std::cell::RefCell::new(None);
+        let mut race = Occupied {
+            moved_in: |path: &Path| {
+                fs::remove_file(path).unwrap();
+                *live.borrow_mut() = Some(StdUnixListener::bind(path).unwrap());
+            },
+            newcomer: |path: &Path| fs::write(path, b"newcomer").unwrap(),
+        };
+        let error = UdsListener::bind_with(&path, SocketMode::OwnerOnly, &mut race).unwrap_err();
+        assert!(matches!(error, UdsError::InUse { .. }), "{error:?}");
+        assert!(
+            StdUnixStream::connect(kept_aside(dir.path())).is_ok(),
+            "the live socket that was moved aside was deleted"
+        );
     }
 
     #[test]

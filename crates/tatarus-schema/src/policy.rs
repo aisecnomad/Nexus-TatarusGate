@@ -15,6 +15,7 @@
 
 use tatarus_canon::Value;
 
+use crate::error::SchemaError;
 use crate::model::{CompiledSchema, Node, NodeId, Rules, TypeSet};
 use crate::text::{Seg, pointer_for_message};
 
@@ -108,26 +109,52 @@ struct Derive<'n> {
     nodes: &'n [Node],
     max_hops: usize,
     opaque: Vec<OpaqueProperty>,
+    /// How many more properties may be looked at. A definition that several
+    /// properties refer to is looked at once for each of them, so the work and
+    /// the size of the result are not bounded by the size of the schema: a
+    /// definition with `q` properties that all refer to itself costs `q` to
+    /// the fourth power at the nesting depth that policy reads.
+    budget: usize,
+    /// Set when `budget` ran out. The derivation stops looking at properties
+    /// and the caller refuses the schema.
+    exhausted: bool,
 }
 
 /// Derives the type of the input record and the list of properties that
 /// policy cannot read.
+///
+/// Looks at no more than `max_properties` properties in all, counting a
+/// definition once for every property that refers to it.
+///
+/// # Errors
+///
+/// [`SchemaError::PolicyTypeTooLarge`] when the schema makes policy's record
+/// larger than that. The schema is refused whole: a record that was cut off
+/// would hide arguments from policy without saying which.
 pub(crate) fn derive(
     nodes: &[Node],
     root: NodeId,
     max_hops: usize,
-) -> (PolicyType, Vec<OpaqueProperty>) {
+    max_properties: usize,
+) -> Result<(PolicyType, Vec<OpaqueProperty>), SchemaError> {
     let mut derive = Derive {
         nodes,
         max_hops,
         opaque: Vec::new(),
+        budget: max_properties,
+        exhausted: false,
     };
     let mut path: Vec<&str> = Vec::new();
     let fields = match derive.root_rules(root) {
         Some(rules) => derive.record(rules, 0, &mut path),
         None => Vec::new(),
     };
-    (PolicyType::Record(fields), derive.opaque)
+    if derive.exhausted {
+        return Err(SchemaError::PolicyTypeTooLarge {
+            max: max_properties,
+        });
+    }
+    Ok((PolicyType::Record(fields), derive.opaque))
 }
 
 impl<'n> Derive<'n> {
@@ -163,6 +190,13 @@ impl<'n> Derive<'n> {
     ) -> Vec<(String, PolicyType, bool)> {
         let mut fields = Vec::new();
         for (name, id) in &rules.properties {
+            if self.budget == 0 {
+                self.exhausted = true;
+            }
+            if self.exhausted {
+                break;
+            }
+            self.budget = self.budget.saturating_sub(1);
             path.push(name);
             let refusal = match name_problem(name) {
                 Some(reason) => Some(reason),

@@ -603,11 +603,7 @@ impl ServerTls {
     ///
     /// A replaced trust bundle is found when this is asked again, not at a
     /// time it predicts, so a caller asks at least every few seconds.
-    pub(crate) fn authentication_left(
-        &self,
-        peer: &PeerIdentity,
-        vouching: &Vouching,
-    ) -> Duration {
+    pub(crate) fn authentication_left(&self, peer: &PeerIdentity, vouching: &Vouching) -> Duration {
         if self.lapse(peer, vouching).is_some() {
             return Duration::ZERO;
         }
@@ -783,4 +779,90 @@ pub fn client_config(
         config: Arc::new(config),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use tatarus_devpki::DevCa;
+
+    use super::*;
+
+    const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn authority() -> DevCa {
+        DevCa::generate(&TrustDomain::parse("dev.example").unwrap()).unwrap()
+    }
+
+    /// The identity of a workload signed by `ca` that trusts `bundle`.
+    fn identity(ca: &DevCa, bundle: &str) -> WorkloadIdentity {
+        let id = SpiffeId::parse("spiffe://dev.example/ns/test/sa/backend").unwrap();
+        let own = ca.issue_workload(&id, None, HOUR, NOW).unwrap();
+        WorkloadIdentity::from_pem(
+            own.cert_chain_pem().as_bytes(),
+            own.private_key_pem().as_bytes(),
+            bundle.as_bytes(),
+        )
+        .unwrap()
+    }
+
+    /// The chain a client signed by `ca` proves.
+    fn client_chain(ca: &DevCa) -> Vec<CertificateDer<'static>> {
+        let id = SpiffeId::parse("spiffe://dev.example/ns/test/sa/agent").unwrap();
+        let issued = ca.issue_workload(&id, None, HOUR, NOW).unwrap();
+        vec![CertificateDer::from(issued.certificate_der().to_vec())]
+    }
+
+    fn vouched_by(ca: &DevCa) -> (Vouching, Sha256Digest) {
+        let digest = *identity(ca, ca.bundle_pem()).trust_bundle_digest();
+        (Vouching::new(client_chain(ca), digest), digest)
+    }
+
+    #[test]
+    fn a_bundle_that_gains_an_authority_still_vouches_for_the_peer_and_is_remembered() {
+        let (first, second) = (authority(), authority());
+        let (vouching, before) = vouched_by(&first);
+        let both = format!("{}{}", first.bundle_pem(), second.bundle_pem());
+        let grown = identity(&first, &both);
+        assert_ne!(&before, grown.trust_bundle_digest());
+
+        assert!(vouching.holds(&grown, NOW));
+        let judged = *vouching.judged_against.lock().unwrap();
+        assert_eq!(&judged, grown.trust_bundle_digest());
+    }
+
+    #[test]
+    fn a_bundle_that_loses_the_authority_withdraws_for_good() {
+        let (first, second) = (authority(), authority());
+        let (vouching, _) = vouched_by(&first);
+        let replaced = identity(&second, second.bundle_pem());
+        assert!(!vouching.holds(&replaced, NOW));
+        // The authority coming back does not revive a connection that was
+        // refused while it was gone.
+        let restored = identity(&first, first.bundle_pem());
+        assert!(!vouching.holds(&restored, NOW));
+    }
+
+    #[test]
+    fn a_chain_that_cannot_be_judged_again_is_not_vouched_for() {
+        let (first, second) = (authority(), authority());
+        let grown = identity(
+            &first,
+            &format!("{}{}", first.bundle_pem(), second.bundle_pem()),
+        );
+        let digest = *identity(&first, first.bundle_pem()).trust_bundle_digest();
+
+        assert!(!Vouching::new(Vec::new(), digest).holds(&grown, NOW));
+        // A moment before 1970 is no time to judge anything at.
+        assert!(!Vouching::new(client_chain(&first), digest).holds(&grown, UnixMillis(-1)));
+    }
+
+    #[test]
+    fn a_bundle_that_has_not_changed_is_not_judged_again() {
+        let ca = authority();
+        let unchanged = identity(&ca, ca.bundle_pem());
+        // With no chain to judge, only the digest can answer.
+        let vouching = Vouching::new(Vec::new(), *unchanged.trust_bundle_digest());
+        assert!(vouching.holds(&unchanged, NOW));
+    }
 }
