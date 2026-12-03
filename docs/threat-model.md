@@ -57,7 +57,7 @@ Severity is the impact in a deployment that uses this core, with the ease of the
 | T4 | Tool rug pull or poisoned description | High | Pins (`rfc8785-jcs-v2`). A drifted item is hidden and uncallable. The model sees the approved descriptor, never the live text. A listing older than `pinMaxAge` stops calls. | `pinning.rs`, `engine.rs::drifted_tool…` | A server that serves different listings to the gateway and to other clients. Out of scope: the gateway is the only path. |
 | T5 | Parser differential: the gateway authorizes one meaning and the backend reads another | High | Strict parser: duplicate keys, lone surrogates, unsafe integers and trailing bytes are refused. The canonical bytes are what get forwarded. | `canon.rs`, `engine.rs::allowed_call_forwards_canonical_bytes…`, differential CI job | A backend that re-parses with different number semantics. Mitigated because integers beyond 2^53 are refused. |
 | T6 | Duplicate execution of a high-impact call after a timeout | High | `outcome_unknown` (504) with the op id; never retried. The Token Service holds re-mints toward that target. | `engine.rs::no_answer_is_outcome_unknown…`, `held_mint…` | A client that retries with a new idempotency key. Caught as `PossibleDuplicate` by shape digest. |
-| T7 | Evidence tampering or truncation | High | Hash chain plus Ed25519 signatures plus Merkle checkpoints. `tatarusctl receipts verify --checkpoint` detects edits and truncation. | `chain.rs`, `tatarusctl/tests/cli.rs` | The holder of the node key rewrites the tail before the next checkpoint. **Residual**: a window of up to 10 s, closed only when the Audit Ledger countersigns (WP-AU2). |
+| T7 | Evidence tampering or truncation | High | Hash chain plus Ed25519 signatures plus Merkle checkpoints. `tatarusctl receipts verify --checkpoint` detects edits and truncation. | `chain.rs`, `tatarusctl/tests/cli.rs` | The holder of the node key rewrites the tail before the next checkpoint. **Residual**: a window of up to 10 s, closed only when the Audit Ledger countersigns (WP-AU2). A small-order node key needs no holder at all (open finding below). |
 | T8 | Taint state lost or stale, so the tree looks clean | High | A missing, unsigned or older record counts as fully tainted. Read leases make sinks wait, then assume taint. A tree the Engine never opened counts as tainted. | `dataflow.rs`, `engine.rs::a_tree_without_a_taint_record…` | None found in the library. The authoritative watermark lives in the Token Service (WP-TS1). |
 | T9 | Spotlight marker forgery: Z3 content closes its own block | Medium | Markers are an HMAC of a per-tree seed. Marker-shaped text is neutralised before marking. | `dataflow.rs::markers_are_stable_unforgeable…` | Spotlighting is hygiene, not a boundary. It is never the only control. |
 | T10 | Revocation rollback or replay | High | Sequence numbers, equivocation detection, kill-wins, two-person lifts, snapshots never drop a held kill. | `revocation.rs` | Withhold heartbeats. The freshness ladder restricts, then denies. |
@@ -73,6 +73,23 @@ These are open; each names its work package in [`work-packages.md`](work-package
 - Where: `crates/tatarus-engine/src/engine.rs`, `authorize` (`autonomy: Autonomy::L3`).
 - Attack: today it is harmless. The only rule that reads autonomy is the mutation exemption, and that also needs `record_in_task_scope`, which the Engine hard-codes to `false`. Once task-scope checks land (WP-PO4), an L1 or L2 agent would get the additive-write exemption meant for L3+.
 - Fix: carry the autonomy level from the verified token or the Registry into `Caller`, and add a test that an L2 agent writing in-scope records is held. This must land with or before WP-PO4.
+
+**[Medium once keys can be enrolled; Low today | High] An Ed25519 public key may be a small-order point, which verifies signatures nobody made.**
+- Where: `crates/tatarus-crypto/src/lib.rs`, `Ed25519PublicKey`. The field is public, `from_spki_der` checks only the DER prefix and the length, and `verify` calls RFC 8032 verification, which does not exclude these keys.
+- Attack: someone who gets a small-order point trusted as a key can produce signatures under it without any private key. If that key is a node audit key, anyone can then write receipts and checkpoints that verify (T7), and the node's operator can deny every receipt. If it is a lift signer's key, anyone can sign as that person, so a two-person lift needs only one.
+- Today every key enters through trusted configuration: `KeyRing::trust`, `pin_list_key`, `authorise_lift_signer`, the freshness key list and `tatarusctl receipts verify --key`. No path takes a key from a message, and node-key enrolment does not exist yet. The rating rises to Medium when node-key enrolment (WP-AU2) or the enrolled-key list that the Revocation service distributes (WP-RV1; specification, *Security state is signed, not tagged*) lands.
+- Evidence:
+  - Reported by session 015EESHw in [#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7391842544).
+  - I reproduced it at `b76f9f6` with a scratch test that I then deleted. With the identity point (`01 00 … 00`) as the key, the signature `01 00 … 00 ‖ 00 … 00` verified 2,000 of 2,000 random messages. With the order-4 point `00 … 00`, it verified 497 of 2,000.
+  - Inferred, not tested: a non-canonical spelling of a point (y ≥ p) gives a second key id for the same key.
+- Fix now:
+  - Make the field private.
+  - Refuse the eight small-order points, and their non-canonical and sign-bit spellings, in every constructor.
+  - Add a regression test that builds each refused encoding and expects `BadKey`. It must fail before the change and pass after it.
+  - 015EESHw's `is_small_order_ed25519` (`crates/tatarus-crypto/src/sig/public.rs` on their branch) already does this.
+- Structural fix: enrolment requires proof of possession over a fresh challenge, and keeps the constructor check. Proof of possession alone is not enough, because a small-order key passes it without a private key.
+- Owner: lands when the decision crates move onto the shared foundation (item B in #1), which already refuses these keys. If B is not settled before enrolment work starts, apply the fix-now change here first.
+- Maps to: CWE-347.
 
 **[Low | High] The dispatch intent records `revocation_list_seq: 0`.**
 - Where: `engine.rs`, `dispatch`.
@@ -103,6 +120,13 @@ These are open; each names its work package in [`work-packages.md`](work-package
   - Add regression tests for each form.
 - Structural fix: an egress allowlist at the sink that compares the resolved address, not the string.
 - Owner: `tatarus-dataflow`, once the per-crate split (item B in #1) is agreed.
+
+**[Low | High] An ES256 public key is not checked to be on the curve until it verifies something.**
+- Where: `crates/tatarus-crypto/src/lib.rs`, `Es256PublicKey::from_uncompressed` and `from_coordinates`. They check only lengths and the `0x04` byte.
+- Impact: verification still fails closed, because `aws-lc-rs` rejects the point at first use. A bad key is found then rather than when it is loaded, and `x()` and `y()` (and a JWK thumbprint built from them) can describe a point that is not on the curve.
+- Evidence: I read the code. 015EESHw measured 15,027 of 20,000 random 65-byte strings accepted as keys, none of which verified a signature.
+- Fix: parse the point once in the constructor with `aws_lc_rs::signature::ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)`, and refuse it if that fails. Same owner and timing as the Ed25519 finding above.
+- Maps to: CWE-20.
 
 **[Low | Medium] The CI interop job installs Symbiote's Python dependencies without hashes.**
 - Where: `.github/workflows/ci.yml`, job `interop`. The Symbiote commit is pinned; its dependencies resolve within version ranges.
