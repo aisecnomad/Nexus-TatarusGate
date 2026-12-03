@@ -1,0 +1,312 @@
+//! Backends (tool servers), their tools and the routes that reach them.
+
+use serde::{Deserialize, Serialize};
+use tatarus_canon::Value;
+use tatarus_core::{
+    ActionClass, ActionClasses, BackendName, DataZone, Effect, Namespace, ResourceUri, RouteId,
+    ScopeName, SpiffeId, TaintFlags, ToolName, TrustTier,
+};
+
+use crate::pin::Pin;
+
+/// The taint labels of a source: what reading from the tool raises on the tree.
+///
+/// A member that is absent reads as set. A tool whose labels are not recorded is a
+/// source of both kinds, because the alternative is a tree that stays clean after
+/// reading content nobody reviewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceLabels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    untrusted_content: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sensitive_data: Option<bool>,
+}
+
+impl SourceLabels {
+    /// Labels that record both members.
+    #[must_use]
+    pub const fn new(untrusted_content: bool, sensitive_data: bool) -> Self {
+        Self {
+            untrusted_content: Some(untrusted_content),
+            sensitive_data: Some(sensitive_data),
+        }
+    }
+
+    /// The flags that reading from the tool raises. A member that is not recorded is set.
+    #[must_use]
+    pub const fn flags(&self) -> TaintFlags {
+        TaintFlags {
+            untrusted_content: match self.untrusted_content {
+                Some(recorded) => recorded,
+                None => true,
+            },
+            sensitive_data: match self.sensitive_data {
+                Some(recorded) => recorded,
+                None => true,
+            },
+        }
+    }
+}
+
+/// A cumulative limit on one argument of a tool: the Token Service keeps the running
+/// total and reserves against it when it mints (Architecture specification, "High-impact
+/// actions", "Limits are cumulative").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CumulativeLimit {
+    /// The argument whose values are summed.
+    pub argument: String,
+    /// The length of the window the sum is kept over, in seconds. Never zero in a loaded
+    /// file: a window of no length would reset the total at every call.
+    pub window_secs: u64,
+    /// The ceiling of the sum, in minor units (cents for a currency).
+    pub max_minor_units: u64,
+}
+
+/// A tool of a backend, as the reviewers approved it.
+///
+/// Policy reads what is recorded here and never what the server says about itself
+/// (Architecture specification, "Authorization and policy", "Tool servers do not describe
+/// their own risk"). Whatever the file does not record reads as the most dangerous value:
+/// every high-impact class, destructive, not idempotent, a source of untrusted and of
+/// sensitive content, and Zone 3. The raw members are private so that no caller can read
+/// one without its default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolEntry {
+    /// The tool's name, as the server declares it.
+    pub name: ToolName,
+    /// The approved definition, as `tools/list` serves it. What a model sees is
+    /// [`pinned_members`](crate::pin::pinned_members) of this, never the server's live text.
+    pub definition: Value,
+    /// The pin of the definition. A loaded file has a pin that equals the digest of the
+    /// stored definition.
+    pub pin: Pin,
+    /// The scope that covers the tool at its backend. A tool is in exactly one scope.
+    pub scope: ScopeName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action_classes: Option<Vec<ActionClass>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effect: Option<Effect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_labels: Option<SourceLabels>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_zone: Option<DataZone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idempotent: Option<bool>,
+    /// The argument that carries the idempotency key, where the tool takes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key_argument: Option<String>,
+    /// A read-only tool of the same backend that says what became of an idempotency key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_tool: Option<ToolName>,
+    /// A read-only tool of the same backend that previews what this tool would change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_tool: Option<ToolName>,
+    /// What the entry says about a preview where it names no preview tool: `Some(true)`
+    /// when the server implements the `x-tatarus-preview` capability, `Some(false)` when
+    /// the entry declares that no preview exists, `None` when it says nothing. "No preview
+    /// is stated, never implied" (Architecture specification, "Preview and change control").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_supported: Option<bool>,
+    /// Whether the backend commits with the expected preview digest and fails the write
+    /// when the digest no longer matches.
+    pub backend_enforces_preview_digest: bool,
+    /// The cumulative limit on one argument, where the tool has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_limit: Option<CumulativeLimit>,
+}
+
+impl ToolEntry {
+    /// An entry that records nothing about the tool's risk: it reads as in every
+    /// high-impact class, destructive, not idempotent, a source of both taint flags and
+    /// Zone 3. A caller records what the reviewers approved with the `with_*` methods.
+    #[must_use]
+    pub fn new(name: ToolName, definition: Value, pin: Pin, scope: ScopeName) -> Self {
+        Self {
+            name,
+            definition,
+            pin,
+            scope,
+            action_classes: None,
+            effect: None,
+            source_labels: None,
+            output_zone: None,
+            idempotent: None,
+            idempotency_key_argument: None,
+            status_tool: None,
+            preview_tool: None,
+            preview_supported: None,
+            backend_enforces_preview_digest: false,
+            cumulative_limit: None,
+        }
+    }
+
+    /// Records the action classes.
+    #[must_use]
+    pub fn with_action_classes(mut self, classes: Vec<ActionClass>) -> Self {
+        self.action_classes = Some(classes);
+        self
+    }
+
+    /// Records the effect.
+    #[must_use]
+    pub fn with_effect(mut self, effect: Effect) -> Self {
+        self.effect = Some(effect);
+        self
+    }
+
+    /// Records the taint labels.
+    #[must_use]
+    pub fn with_source_labels(mut self, labels: SourceLabels) -> Self {
+        self.source_labels = Some(labels);
+        self
+    }
+
+    /// Records the zone of the content the tool returns.
+    #[must_use]
+    pub fn with_output_zone(mut self, zone: DataZone) -> Self {
+        self.output_zone = Some(zone);
+        self
+    }
+
+    /// Records whether the tool is idempotent.
+    #[must_use]
+    pub fn with_idempotent(mut self, idempotent: bool) -> Self {
+        self.idempotent = Some(idempotent);
+        self
+    }
+
+    /// The action classes. A tool that records none, or an empty list, is in every
+    /// high-impact class and carries the safeguards of each (Architecture specification,
+    /// "High-impact actions").
+    #[must_use]
+    pub fn action_classes(&self) -> ActionClasses {
+        ActionClasses::from_recorded(self.action_classes.as_deref())
+    }
+
+    /// The effect. A tool that records none is destructive.
+    #[must_use]
+    pub fn effect(&self) -> Effect {
+        Effect::from_recorded(self.effect)
+    }
+
+    /// What reading from the tool raises on the tree. Whatever is not recorded is set.
+    #[must_use]
+    pub fn source_labels(&self) -> TaintFlags {
+        self.source_labels
+            .as_ref()
+            .map_or(TaintFlags::ALL, SourceLabels::flags)
+    }
+
+    /// The zone of the content the tool returns. A tool that records none returns Zone 3,
+    /// which may be read and never obeyed.
+    #[must_use]
+    pub fn output_zone(&self) -> DataZone {
+        DataZone::from_recorded(self.output_zone)
+    }
+
+    /// Whether a call may be repeated. A tool that records nothing is not idempotent, so
+    /// the gateway never retries it.
+    #[must_use]
+    pub fn idempotent(&self) -> bool {
+        self.idempotent.unwrap_or(false)
+    }
+}
+
+/// A backend: a tool server, reached over a pinned identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendEntry {
+    /// The name of the entry.
+    pub name: BackendName,
+    /// The tenant the backend belongs to. It equals the namespace of its SPIFFE ID.
+    pub namespace: Namespace,
+    /// The identity pinned on the TLS connection to the backend.
+    pub spiffe_id: SpiffeId,
+    /// The host and port to connect to, as `host:port` with a DNS name for the host.
+    pub address: String,
+    /// The audience of tokens for the backend.
+    pub resource: ResourceUri,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agentic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trust_tier: Option<TrustTier>,
+    /// The pin of the server's instruction block, where it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_pin: Option<Pin>,
+    /// The tools of the backend.
+    pub tools: Vec<ToolEntry>,
+}
+
+impl BackendEntry {
+    /// An entry with no tools and nothing recorded for `agentic` and the trust tier,
+    /// which read as agentic and tier 3.
+    #[must_use]
+    pub fn new(
+        name: BackendName,
+        namespace: Namespace,
+        spiffe_id: SpiffeId,
+        address: impl Into<String>,
+        resource: ResourceUri,
+    ) -> Self {
+        Self {
+            name,
+            namespace,
+            spiffe_id,
+            address: address.into(),
+            resource,
+            agentic: None,
+            trust_tier: None,
+            instructions_pin: None,
+            tools: Vec::new(),
+        }
+    }
+
+    /// Records whether the server calls a model or an agent itself.
+    #[must_use]
+    pub fn with_agentic(mut self, agentic: bool) -> Self {
+        self.agentic = Some(agentic);
+        self
+    }
+
+    /// Records the trust tier.
+    #[must_use]
+    pub fn with_trust_tier(mut self, tier: TrustTier) -> Self {
+        self.trust_tier = Some(tier);
+        self
+    }
+
+    /// Whether the server calls a model or an agent itself, so that calling it spends a
+    /// hop. An entry that records nothing is agentic: the declaration "cannot be skipped
+    /// quietly" (Architecture specification, "Delegation", "What spends a hop").
+    #[must_use]
+    pub fn agentic(&self) -> bool {
+        self.agentic.unwrap_or(true)
+    }
+
+    /// The trust tier. An entry that records none is tier 3, untrusted.
+    #[must_use]
+    pub fn trust_tier(&self) -> TrustTier {
+        TrustTier::from_recorded(self.trust_tier)
+    }
+}
+
+/// A route of an enforcement point to a backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteEntry {
+    /// The name of the route.
+    pub id: RouteId,
+    /// The tenant of the route. It equals the namespace of the backend it reaches.
+    pub namespace: Namespace,
+    /// The backend the route reaches.
+    pub backend: BackendName,
+    /// Whether calls on the route are answered later, through a ticket.
+    pub asynchronous: bool,
+    /// The route's own rate limit. `None` means the route has none of its own, and the
+    /// platform's limits still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_minute: Option<u32>,
+}
