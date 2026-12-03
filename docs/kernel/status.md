@@ -2,17 +2,19 @@
 
 This page says what exists on this branch, what was verified and how to
 check it yourself. Numbers come from runs in one container (4 CPUs, Rust
-1.97.0); nothing here was measured for speed, and no run used a hardware
-key store. If this page and the code disagree, the code is right: fix the
-page.
+1.97.0 and 1.100.0); nothing here was measured for speed, and no run used a
+hardware key store. If this page and the code disagree, the code is right: fix
+the page.
 
-**Verified on commit defd19c, whose Rust sources and manifests are unchanged
-in 40ddaee:** `cargo fmt --all --check`,
+**Verified on commit 10c4062, on Rust 1.97.0 (the workspace minimum) and on
+Rust 1.100.0 (the version pinned by the `rust-toolchain.toml` of upstream
+agentgateway at its commit `b22a72a`):** `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets --locked -- -D warnings` and
-`cargo test --workspace --locked` pass, with 1,641 tests, none ignored and no
-failures. `python3 tools/traceability/validate.py` accepts the requirements
-register (3,889 requirements in 23 files), `coverage.py --check` finds the
-coverage report current, and the 9 unit tests of the traceability tools pass.
+`cargo test --workspace --locked` pass on both, with 1,643 tests on each, none
+ignored and no failures. On the same tree `python3 tools/traceability/validate.py`
+accepts the requirements register (3,889 requirements in 23 files),
+`coverage.py --check` finds the coverage report current, and the 9 unit tests
+of the traceability tools pass.
 
 ## Reproduce
 
@@ -25,10 +27,44 @@ python3 tools/traceability/coverage.py --check
 python3 -m unittest discover -s tools/traceability
 ```
 
+The same three Rust gates on the newer toolchain, in a build directory of its
+own so that the two do not overwrite each other:
+
+```bash
+rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt
+export CARGO_TARGET_DIR=/tmp/tatarus-target-1100
+cargo +1.100.0 fmt --all --check
+cargo +1.100.0 clippy --workspace --all-targets --locked -- -D warnings
+cargo +1.100.0 test --workspace --locked
+```
+
 Run the workspace form, not one crate at a time. Building the whole workspace
 turns on features that a single crate does not (Cedar enables serde_json's
 `preserve_order`), and one test passed per crate and failed in the workspace
 before it was fixed.
+
+## What Rust 1.100.0 changed
+
+The workspace did not build clean on 1.100.0 until these were fixed. Each fix
+also builds on 1.97.0, so one source tree serves both. Any other Rust code that
+is to share the fork's toolchain will meet the same three.
+
+| Where | What 1.100.0 reports | Fix |
+|---|---|---|
+| `ManualClock::advance` (tatarus-core) and `SealingKey::seal` (tatarus-crypto) | `AtomicXxx::fetch_update` is deprecated in favour of `try_update`, which 1.97.0 does not have | An explicit compare-exchange loop with the same semantics |
+| hex decoding in tatarus-core and tatarus-trust | clippy `chunks_exact_to_as_chunks` | `as_chunks::<2>()`, stable since 1.88; the length is checked before the loop |
+| `charset_id!` invocations in tatarus-core | rustfmt lays out macro invocations differently | The 1.100.0 layout, which 1.97.0 also accepts |
+
+Cargo also warned about a `homepage` equal to `repository` and about five
+workspace dependency entries that no crate uses. Both are removed.
+
+The two compare-exchange loops each have a test, and each test was checked
+against a mutant that replaces the loop by a load followed by a store (a lost
+update): `concurrent_advances_are_all_counted` fails against it in 30 of 30
+runs and `concurrent_callers_cannot_seal_past_the_limit` in 30 of 30. The first
+version of the second test, with one seal per thread, failed in 0 of 10 runs
+against the same mutant, so it could not have caught a regression; this is why
+a new concurrency test here is run against a mutant before it is trusted.
 
 ## Compared with another branch's foundation
 
