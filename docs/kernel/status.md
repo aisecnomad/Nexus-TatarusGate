@@ -6,11 +6,13 @@ check it yourself. Numbers come from runs in one container (4 CPUs, Rust
 key store. If this page and the code disagree, the code is right: fix the
 page.
 
-**Verified on commit 515e953:** `cargo fmt --all --check`,
+**Verified on commit defd19c, whose Rust sources and manifests are unchanged
+in 40ddaee:** `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets --locked -- -D warnings` and
-`cargo test --workspace --locked` pass, with 1,641 tests and no failures.
-`python3 tools/traceability/validate.py` accepts the requirements register
-(3,889 requirements in 23 files).
+`cargo test --workspace --locked` pass, with 1,641 tests, none ignored and no
+failures. `python3 tools/traceability/validate.py` accepts the requirements
+register (3,889 requirements in 23 files), `coverage.py --check` finds the
+coverage report current, and the 9 unit tests of the traceability tools pass.
 
 ## Reproduce
 
