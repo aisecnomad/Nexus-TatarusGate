@@ -19,6 +19,7 @@ import (
 
 type SandboxShim struct {
 	mu             sync.Mutex // Enforces maxConcurrency: 1 strictly!
+	handleMu       sync.RWMutex
 	activeHandle   string
 	mcpBackendURL  *url.URL
 	egressProxyURL *url.URL
@@ -36,7 +37,6 @@ func NewSandboxShim(mcpBackend, egressProxy string) (*SandboxShim, error) {
 		return nil, err
 	}
 	tr := &http.Transport{
-		Proxy:                 http.ProxyURL(eu),
 		MaxIdleConns:          10,
 		IdleConnTimeout:       30 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
@@ -64,9 +64,13 @@ func (s *SandboxShim) HandleInbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	s.handleMu.Lock()
 	s.activeHandle = handle
+	s.handleMu.Unlock()
 	defer func() {
+		s.handleMu.Lock()
 		s.activeHandle = ""
+		s.handleMu.Unlock()
 		// Spec requirement: flush outbound connection pool when call ends!
 		s.outboundTr.CloseIdleConnections()
 		s.mu.Unlock()
@@ -101,18 +105,26 @@ func (s *SandboxShim) HandleInbound(w http.ResponseWriter, r *http.Request) {
 // HandleOutboundProxy attaches Proxy-Authorization: Bearer <activeHandle> to outbound calls
 // made by the sandboxed server through this shim toward the egress PEP.
 func (s *SandboxShim) HandleOutboundProxy(w http.ResponseWriter, r *http.Request) {
+	s.handleMu.RLock()
 	handle := s.activeHandle
+	s.handleMu.RUnlock()
 	if handle == "" {
 		http.Error(w, `{"error":"no_active_call_handle"}`, http.StatusProxyAuthRequired)
 		return
 	}
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), r.Body)
+	target := *s.egressProxyURL
+	target.Path = r.URL.Path
+	target.RawQuery = r.URL.RawQuery
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
 	if err != nil {
 		http.Error(w, `{"error":"bad_outbound_request"}`, http.StatusBadRequest)
 		return
 	}
 	outReq.Header = r.Header.Clone()
 	outReq.Header.Set("Proxy-Authorization", "Bearer "+handle)
+	if r.URL.Host != "" {
+		outReq.Header.Set("X-Tatarus-Target-Origin", r.URL.Scheme+"://"+r.URL.Host)
+	}
 	resp, err := s.outboundClient.Do(outReq)
 	if err != nil {
 		http.Error(w, `{"error":"egress_pep_unreachable"}`, http.StatusBadGateway)

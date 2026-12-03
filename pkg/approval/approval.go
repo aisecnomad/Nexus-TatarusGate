@@ -584,6 +584,14 @@ func (s *TicketStore) DrillFalseAcceptRate(group string) (falseAccepts, total in
 	return falseAccepts, total, rate
 }
 
+// GetNotice returns the Token Service's independent notice for out-of-band delivery.
+func (s *TicketStore) GetNotice(ticketID string) (IndependentNotice, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n, ok := s.notices[ticketID]
+	return n, ok
+}
+
 // VerifierDisplayModel is the fixed, read-only view served on the Approval Verifier's origin.
 // Notice: EntryCode is NEVER present in Entry mode, and raw auditor prose is NEVER included.
 type VerifierDisplayModel struct {

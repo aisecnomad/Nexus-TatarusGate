@@ -121,17 +121,48 @@ func TestFullEightGatePipelineEndToEnd(t *testing.T) {
 		t.Fatalf("expected approval_pending_group hold, got %+v", dec1)
 	}
 
-	// Step 2: Carol views Verifier page & signs assertion with Token Service's independent entry code!
+	// Step 2: Carol views separate-origin Verifier page & receives Token Service independent notice with 8-char entry MAC!
 	page, err := verifier.RenderSigningPage(dec1.ApprovalTicketID)
 	if err != nil {
 		t.Fatalf("render verifier: %v", err)
 	}
-	// Derive expected notice code via same daily key (simulating out-of-band notice received by Carol).
-	macKey, _ := km.DeriveEpochKey(tsID, tcrypto.RootApprovalMAC, "finance", "token-service", time.Now().UTC().Format("2006-01-02"))
-	// Extract digest H from ticket via redeeming? No, create assertion using notice code from store test helper:
-	// We know Carol receives notice out-of-band; let's sign with the real code computed over ticket's H.
-	_ = macKey
-	// Let's test Unix socket SO_PEERCRED transport directly as well!
+	notice, ok := store.GetNotice(dec1.ApprovalTicketID)
+	if !ok || len(notice.EntryCode) != 8 {
+		t.Fatalf("expected independent notice with 8-char entry MAC")
+	}
+	// Carol signs WebAuthn assertion at Verifier origin with typed 8-char entry code.
+	carolAssertion, err := approval.SignAssertion(privCarol, approval.SignedAssertion{
+		TicketID: dec1.ApprovalTicketID, ApproverSub: "usr_carol", RuleID: "finance::refunds-over-500",
+		Origin: origin, RPID: rpid, UserVerified: true, ChallengeB64: page.ChallengeB64,
+		SignedAt: time.Now().UTC().Add(3 * time.Second), EntryCodeTyped: notice.EntryCode,
+	})
+	if err != nil {
+		t.Fatalf("sign carol assertion: %v", err)
+	}
+	if _, err := store.SubmitAssertion(carolAssertion); err != nil {
+		t.Fatalf("submit carol assertion: %v", err)
+	}
+
+	// Agent retries $750 call with X-Tatarus-Approval-Ticket + HA proof -> Engine redeems H, writes WAL intent, mints token carrying H!
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	retryReq := baseReq
+	retryReq.ApprovalTicketID = dec1.ApprovalTicketID
+	canon750, _ := jcs.CanonicalizeJSON(rawReq, jcs.ParseOptions{})
+	haProof750, _ := identity.SignRequestProof(priv, erpAud, jcs.SHA256Digest(canon750), jcs.SHA256Digest([]byte(rootTok)), "nonce-750-approved", time.Now().UTC())
+	retryReq.Proof = haProof750
+
+	decApproved := eng.EvaluateGates4To7(context.Background(), retryReq)
+	if !decApproved.Allowed || decApproved.MintedDelegationToken == "" || decApproved.OperationID == "" {
+		t.Fatalf("approved $750 retry should succeed: %+v", decApproved)
+	}
+	mintedClaims, err := tokenSvc.VerifyToken(decApproved.MintedDelegationToken, erpAud, retryReq.CallerCnf)
+	if err != nil || mintedClaims.Approval == "" {
+		t.Fatalf("minted token must carry verified approval digest H: err=%v claims=%+v", err, mintedClaims)
+	}
+	// Close $750 open mint at Gate 8 so subsequent calls to erpAud are not held!
+	_, _, _ = eng.CompleteGate8(retryReq, decApproved.OperationID, audit.OutcomeCommitted, "stripe-ref-750", []byte(`{"refunded":750}`), inspection.Zone2)
+
+	// Test Unix socket SO_PEERCRED transport directly!
 	sockPath := filepath.Join(t.TempDir(), "engine.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -165,8 +196,8 @@ func TestFullEightGatePipelineEndToEnd(t *testing.T) {
 	smallReq := baseReq
 	smallReq.RawBody = []byte(`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"issue_refund","arguments":{"amount_usd":"100.00","invoice":"INV-99"}}}`)
 	smallReq.HighImpactAmount = "100.00"
+	smallReq.IdempotencyKey = "idem-100"
 	smallCanon, _ := jcs.CanonicalizeJSON(smallReq.RawBody, jcs.ParseOptions{})
-	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	haProof, _ := identity.SignRequestProof(priv, erpAud, jcs.SHA256Digest(smallCanon), jcs.SHA256Digest([]byte(rootTok)), "nonce-small", time.Now().UTC())
 	smallReq.Proof = haProof
 
@@ -180,6 +211,4 @@ func TestFullEightGatePipelineEndToEnd(t *testing.T) {
 	if err != nil || rec8 == nil || bytes.Contains(cleanResp, []byte("AKIAIOSFODNN7EXAMPLE")) {
 		t.Fatalf("Gate 8 failed to strip leaked secret: resp=%q err=%v", string(cleanResp), err)
 	}
-	_ = page
-	_ = privCarol
 }

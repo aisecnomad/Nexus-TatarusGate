@@ -14,6 +14,7 @@ This document summarizes the implemented architecture of **TatarusGate**, aligne
 8. **Everything can be stopped and proved**: `< 1 s` p99 in-cluster kill, `5 s` cross-cluster, `60 s` mint bound; synchronous Receipt WAL intent before high-impact dispatch ("No record, no action") + signed RFC 8785 hash-chained receipts + RFC 6962 Merkle checkpoints.
 9. **State fails safe**: Restrictive state is believed from any enrolled node; permissive state ONLY from the authority (Token Service). Missing taint = tainted; counters only rise; stale freshness timestamp stops high-impact work.
 10. **Failure is declared, bounded, and never disguised**: Policy refusal = `403` (JSON-RPC `-32080`). Dependency outage = `503` + `Retry-After`. Unknown dispatch outcome = `504` (`outcome_unknown` + `operation_id`, never auto-retried). Any evaluation error = `deny` (`policy_error`).
+    - *Protocol alignment note*: MCP revision `2026-07-28` reserves JSON-RPC codes `-32020..-32099` for MCP specification use (`-32020` matches method mismatch; `-32080` is kept behind a single constant `engine.JSONRPCPolicyRefusalCode` pending upstream alignment).
 
 ## Key Custody & Zero Fleet-Wide Secrets
 

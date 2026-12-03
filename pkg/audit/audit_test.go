@@ -1,6 +1,7 @@
 package audit_test
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -107,5 +108,16 @@ func TestReceiptChainWALReconciliationAndEvidencePack(t *testing.T) {
 	pack, err := ledger.ExportEvidencePack(now.Add(-time.Hour), now, findings)
 	if err != nil || pack.Signature == "" || pack.ReceiptCount != 2 {
 		t.Fatalf("evidence pack failed: %v %+v", err, pack)
+	}
+
+	// 7. Strict 28-field nexus-symbiote/runtime-receipt/v1 JSONL export & verification!
+	jsonl, root, err := node.ExportSymbioteV1JSONL()
+	if err != nil {
+		t.Fatalf("export symbiote v1 jsonl: %v", err)
+	}
+	trustedRing := map[string]ed25519.PublicKey{node.KeyID(): node.PublicKey()}
+	cnt, verRoot, err := audit.VerifySymbioteV1JSONL(jsonl, trustedRing)
+	if err != nil || cnt != 2 || verRoot != root {
+		t.Fatalf("symbiote v1 strict verification failed: err=%v cnt=%d root=%s vs %s", err, cnt, verRoot, root)
 	}
 }

@@ -1,14 +1,19 @@
 // Package audit implements TatarusGate's durable Receipt WAL ("No record, no action"),
 // signed RFC 8785 hash-chained Decision Receipts compatible with
-// nexus-symbiote/runtime-receipt/v1, RFC 6962 Merkle Checkpoints, Audit Ledger
-// reconciliation against dispatch intents and the Token Service mint log,
-// OCSF AI-profile export with caller_identity_assurance, and signed Evidence Packs.
+// nexus-symbiote/runtime-receipt/v1 (exact 28-field wire envelope, SPKI DER SHA-256
+// signer_key_id, standard Base64 Ed25519 signature over _receipt_body), RFC 6962
+// Merkle Checkpoints, Audit Ledger reconciliation against dispatch intents and the
+// Token Service mint log, OCSF AI-profile export, and signed Evidence Packs.
 package audit
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +41,18 @@ var (
 	ErrUnenrolledNodeKey = errors.New("audit: node audit key not enrolled in Audit Ledger")
 )
 
+// SymbioteKeyID computes the exact 64-char hex SHA-256 of the Ed25519 public key's
+// SubjectPublicKeyInfo (PKIX) DER encoding, matching Nexus-Symbiote's key_id().
+func SymbioteKeyID(pub ed25519.PublicKey) string {
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		sum := sha256.Sum256(pub)
+		return hex.EncodeToString(sum[:])
+	}
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])
+}
+
 // DispatchOutcome classifies Gate 8 closure of a high-impact dispatch intent.
 type DispatchOutcome string
 
@@ -48,22 +65,22 @@ const (
 
 // DispatchIntent is written synchronously to the Receipt WAL BEFORE mint/dispatch of any high-impact call.
 type DispatchIntent struct {
-	OperationID        string    `json:"operation_id"`
-	Txn                string    `json:"txn"`
-	Sub                string    `json:"sub"`
-	NodeID             string    `json:"node_id"`
-	RequestDigest      string    `json:"request_digest"`
-	IdempotencyKey     string    `json:"idempotency_key,omitempty"`
-	Target             string    `json:"target"`
-	ToolName           string    `json:"tool_name"`
-	ToolPin            string    `json:"tool_pin"`
-	RegistryVersion    uint64    `json:"registry_version"`
-	PolicyBundleVer    uint64    `json:"policy_bundle_version"`
-	RevocationListSeq  uint64    `json:"revocation_list_seq"`
-	CreatedAt          time.Time `json:"created_at"`
-	CallDeadline       time.Time `json:"call_deadline"`
-	SignerKeyID        string    `json:"signer_key_id"`
-	Signature          string    `json:"signature"`
+	OperationID       string    `json:"operation_id"`
+	Txn               string    `json:"txn"`
+	Sub               string    `json:"sub"`
+	NodeID            string    `json:"node_id"`
+	RequestDigest     string    `json:"request_digest"`
+	IdempotencyKey    string    `json:"idempotency_key,omitempty"`
+	Target            string    `json:"target"`
+	ToolName          string    `json:"tool_name"`
+	ToolPin           string    `json:"tool_pin"`
+	RegistryVersion   uint64    `json:"registry_version"`
+	PolicyBundleVer   uint64    `json:"policy_bundle_version"`
+	RevocationListSeq uint64    `json:"revocation_list_seq"`
+	CreatedAt         time.Time `json:"created_at"`
+	CallDeadline      time.Time `json:"call_deadline"`
+	SignerKeyID       string    `json:"signer_key_id"`
+	Signature         string    `json:"signature"`
 }
 
 // IntentClosure records the Gate 8 outcome closing a DispatchIntent.
@@ -77,7 +94,40 @@ type IntentClosure struct {
 	Signature        string          `json:"signature"`
 }
 
-// DecisionReceipt is compatible with nexus-symbiote/runtime-receipt/v1 plus TatarusGate extensions.
+// SymbioteRuntimeReceiptV1 is the EXACT 28-field wire envelope validated strictly by
+// Nexus-Symbiote's verify_receipt_chain (zero missing fields, zero extra fields).
+type SymbioteRuntimeReceiptV1 struct {
+	SchemaVersion    string   `json:"schema_version"`
+	Seq              uint64   `json:"seq"`
+	PrevHash         string   `json:"prev_hash"`
+	ReceiptHash      string   `json:"receipt_hash"`
+	Admitted         bool     `json:"admitted"`
+	Reason           string   `json:"reason"`
+	Time             string   `json:"time"`
+	ServerID         string   `json:"server_id"`
+	ToolName         string   `json:"tool_name"`
+	Action           string   `json:"action"`
+	Resource         string   `json:"resource"`
+	StoreID          *string  `json:"store_id"`
+	RequestDigest    *string  `json:"request_digest"`
+	Tenant           *string  `json:"tenant"`
+	DeploymentID     *string  `json:"deployment_id"`
+	AgentID          *string  `json:"agent_id"`
+	WorkloadIdentity *string  `json:"workload_identity"`
+	TrustSerial      *int     `json:"trust_serial"`
+	TrustDigest      *string  `json:"trust_digest"`
+	SnapshotSerial   *int     `json:"snapshot_serial"`
+	SnapshotDigest   *string  `json:"snapshot_digest"`
+	ApprovalDigest   *string  `json:"approval_digest"`
+	ApprovalActor    *string  `json:"approval_actor"`
+	TrustSigners     []string `json:"trust_signers"`
+	SnapshotSigners  []string `json:"snapshot_signers"`
+	ApprovalSigners  []string `json:"approval_signers"`
+	SignerKeyID      *string  `json:"signer_key_id"`
+	Signature        *string  `json:"signature"`
+}
+
+// DecisionReceipt holds the full TatarusGate decision evidence record.
 type DecisionReceipt struct {
 	SchemaVersion          string              `json:"schema_version"`
 	Seq                    uint64              `json:"seq"`
@@ -200,34 +250,37 @@ func (w *ReceiptWAL) appendDiskLocked(kind string, v any) error {
 
 // NodeSigner holds one enforcement point's enrolled Ed25519 audit key and hash-chained receipt state.
 type NodeSigner struct {
-	mu       sync.Mutex
-	nodeID   string
-	spiffeID string
-	keyID    string
-	priv     ed25519.PrivateKey
-	pub      ed25519.PublicKey
-	seq      uint64
-	lastHash string
-	chain    []DecisionReceipt
+	mu            sync.Mutex
+	nodeID        string
+	spiffeID      string
+	keyID         string
+	priv          ed25519.PrivateKey
+	pub           ed25519.PublicKey
+	seq           uint64
+	lastHash      string
+	chain         []DecisionReceipt
+	symbioteChain []SymbioteRuntimeReceiptV1
+	symbiotePrev  string
 }
 
-// NewNodeSigner generates an ephemeral Ed25519 audit key for a node.
+// NewNodeSigner generates an ephemeral Ed25519 audit key for a node using Nexus-Symbiote SPKI key_id.
 func NewNodeSigner(nodeID, spiffeID string) (*NodeSigner, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
 	}
 	return &NodeSigner{
-		nodeID:   nodeID,
-		spiffeID: spiffeID,
-		keyID:    tcrypto.KeyFingerprint(pub),
-		priv:     priv,
-		pub:      pub,
-		lastHash: GenesisHash,
+		nodeID:       nodeID,
+		spiffeID:     spiffeID,
+		keyID:        SymbioteKeyID(pub),
+		priv:         priv,
+		pub:          pub,
+		lastHash:     GenesisHash,
+		symbiotePrev: GenesisHash,
 	}, nil
 }
 
-func (n *NodeSigner) KeyID() string               { return n.keyID }
+func (n *NodeSigner) KeyID() string                { return n.keyID }
 func (n *NodeSigner) PublicKey() ed25519.PublicKey { return n.pub }
 
 // SignIntent signs a DispatchIntent with the node's enrolled audit key.
@@ -238,7 +291,7 @@ func (n *NodeSigner) SignIntent(intent *DispatchIntent) error {
 	if err != nil {
 		return err
 	}
-	intent.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(n.priv, payload))
+	intent.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(n.priv, payload))
 	return nil
 }
 
@@ -249,11 +302,30 @@ func (n *NodeSigner) SignClosure(cl *IntentClosure) error {
 	if err != nil {
 		return err
 	}
-	cl.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(n.priv, payload))
+	cl.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(n.priv, payload))
 	return nil
 }
 
-// AppendReceipt computes prev_hash, RFC 8785 JCS receipt_hash, and Ed25519 signature.
+// receiptBodyWithoutEnvelopeFields converts a receipt struct to a map and removes
+// {"receipt_hash", "signer_key_id", "signature"} exactly like Nexus-Symbiote's _receipt_body().
+func receiptBodyWithoutEnvelopeFields(v any) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	delete(m, "receipt_hash")
+	delete(m, "signer_key_id")
+	delete(m, "signature")
+	return jcs.Canonicalize(m)
+}
+
+// AppendReceipt computes prev_hash, RFC 8785 JCS receipt_hash (excluding envelope fields),
+// standard-Base64 Ed25519 signature, AND appends a strictly interoperable 28-field
+// nexus-symbiote/runtime-receipt/v1 record.
 func (n *NodeSigner) AppendReceipt(r DecisionReceipt) (DecisionReceipt, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -263,22 +335,153 @@ func (n *NodeSigner) AppendReceipt(r DecisionReceipt) (DecisionReceipt, error) {
 	if r.Time == "" {
 		r.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	r.SignerKeyID = n.keyID
-	r.ReceiptHash = ""
-	r.Signature = ""
-
-	canon, err := jcs.Canonicalize(r)
+	canon, err := receiptBodyWithoutEnvelopeFields(r)
 	if err != nil {
 		return DecisionReceipt{}, err
 	}
 	r.ReceiptHash = jcs.SHA256Digest(canon)
+	r.SignerKeyID = n.keyID
 	sigMsg := append([]byte(ReceiptSigningPrefix), canon...)
-	r.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(n.priv, sigMsg))
+	r.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(n.priv, sigMsg))
+
+	// Also emit exact 28-field Nexus-Symbiote runtime-receipt/v1 record.
+	sr, err := n.buildSymbioteV1Locked(r)
+	if err != nil {
+		return DecisionReceipt{}, err
+	}
+	n.symbioteChain = append(n.symbioteChain, sr)
+	n.symbiotePrev = sr.ReceiptHash
 
 	n.seq++
 	n.lastHash = r.ReceiptHash
 	n.chain = append(n.chain, r)
 	return r, nil
+}
+
+func (n *NodeSigner) buildSymbioteV1Locked(r DecisionReceipt) (SymbioteRuntimeReceiptV1, error) {
+	optStr := func(s string) *string {
+		if s == "" {
+			return nil
+		}
+		cp := s
+		return &cp
+	}
+	reason := r.Reason
+	if reason == "" {
+		if r.Admitted {
+			reason = "admitted"
+		} else {
+			reason = "denied"
+		}
+	}
+	var apprActor *string
+	if len(r.Approvers) > 0 {
+		a := r.Approvers[0]
+		apprActor = &a
+	}
+	sr := SymbioteRuntimeReceiptV1{
+		SchemaVersion:    ReceiptSchemaVersion,
+		Seq:              uint64(len(n.symbioteChain)),
+		PrevHash:         n.symbiotePrev,
+		Admitted:         r.Admitted,
+		Reason:           reason,
+		Time:             r.Time,
+		ServerID:         nonEmptyOr(r.ServerID, "[withheld]"),
+		ToolName:         nonEmptyOr(r.ToolName, "[withheld]"),
+		Action:           nonEmptyOr(r.Action, "invoke"),
+		Resource:         nonEmptyOr(r.Resource, "[withheld]"),
+		StoreID:          nil,
+		RequestDigest:    optStr(r.RequestDigest),
+		Tenant:           optStr(r.Tenant),
+		DeploymentID:     optStr(n.nodeID),
+		AgentID:          optStr(r.AgentID),
+		WorkloadIdentity: optStr(r.WorkloadIdentity),
+		TrustSerial:      nil,
+		TrustDigest:      nil,
+		SnapshotSerial:   nil,
+		SnapshotDigest:   nil,
+		ApprovalDigest:   optStr(r.ApprovalH),
+		ApprovalActor:    apprActor,
+		TrustSigners:     []string{},
+		SnapshotSigners:  []string{},
+		ApprovalSigners:  []string{},
+	}
+	canon, err := receiptBodyWithoutEnvelopeFields(sr)
+	if err != nil {
+		return SymbioteRuntimeReceiptV1{}, err
+	}
+	sr.ReceiptHash = jcs.SHA256Digest(canon)
+	kid := n.keyID
+	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(n.priv, append([]byte(ReceiptSigningPrefix), canon...)))
+	sr.SignerKeyID = &kid
+	sr.Signature = &sig
+	return sr, nil
+}
+
+// ExportSymbioteV1JSONL serializes the exact 28-field nexus-symbiote/runtime-receipt/v1
+// JSONL stream verifiable directly by `nexus-symbiote` offline verification tools.
+func (n *NodeSigner) ExportSymbioteV1JSONL() ([]byte, string, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var buf bytes.Buffer
+	leaves := make([][]byte, len(n.symbioteChain))
+	for i, rec := range n.symbioteChain {
+		line, err := jcs.Canonicalize(rec)
+		if err != nil {
+			return nil, "", err
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+		leaves[i] = []byte(rec.ReceiptHash)
+	}
+	return buf.Bytes(), tcrypto.MerkleRoot(leaves), nil
+}
+
+// VerifySymbioteV1JSONL strictly verifies an exported 28-field Nexus-Symbiote JSONL receipt chain.
+func VerifySymbioteV1JSONL(jsonl []byte, trustedKeys map[string]ed25519.PublicKey) (int, string, error) {
+	lines := bytes.Split(bytes.TrimSpace(jsonl), []byte{'\n'})
+	if len(lines) == 1 && len(lines[0]) == 0 {
+		return 0, tcrypto.MerkleRoot(nil), nil
+	}
+	expectedPrev := GenesisHash
+	leaves := make([][]byte, 0, len(lines))
+	for i, line := range lines {
+		var rawObj map[string]any
+		if err := json.Unmarshal(line, &rawObj); err != nil {
+			return 0, "", fmt.Errorf("%w: line %d malformed json", ErrInvalidChain, i)
+		}
+		if len(rawObj) != 28 {
+			return 0, "", fmt.Errorf("%w: line %d has %d fields (nexus-symbiote/runtime-receipt/v1 requires exactly 28)", ErrInvalidChain, i, len(rawObj))
+		}
+		var rec SymbioteRuntimeReceiptV1
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return 0, "", fmt.Errorf("%w: line %d decode: %v", ErrInvalidChain, i, err)
+		}
+		if rec.SchemaVersion != ReceiptSchemaVersion || rec.Seq != uint64(i) || rec.PrevHash != expectedPrev {
+			return 0, "", fmt.Errorf("%w: line %d chain/header mismatch", ErrInvalidChain, i)
+		}
+		canon, err := receiptBodyWithoutEnvelopeFields(rec)
+		if err != nil {
+			return 0, "", err
+		}
+		if jcs.SHA256Digest(canon) != rec.ReceiptHash {
+			return 0, "", fmt.Errorf("%w: line %d receipt_hash mismatch", ErrInvalidChain, i)
+		}
+		if rec.SignerKeyID == nil || rec.Signature == nil {
+			return 0, "", fmt.Errorf("%w: line %d missing signature", ErrInvalidChain, i)
+		}
+		pub, ok := trustedKeys[*rec.SignerKeyID]
+		if !ok || SymbioteKeyID(pub) != *rec.SignerKeyID {
+			return 0, "", fmt.Errorf("%w: line %d untrusted or mismatched SPKI signer_key_id", ErrUnenrolledNodeKey, i)
+		}
+		sig, err := base64.StdEncoding.DecodeString(*rec.Signature)
+		if err != nil || !ed25519.Verify(pub, append([]byte(ReceiptSigningPrefix), canon...), sig) {
+			return 0, "", fmt.Errorf("%w: line %d invalid Ed25519 signature", ErrInvalidChain, i)
+		}
+		expectedPrev = rec.ReceiptHash
+		leaves = append(leaves, []byte(rec.ReceiptHash))
+	}
+	return len(leaves), tcrypto.MerkleRoot(leaves), nil
 }
 
 // BuildCheckpoint builds a node-signed RFC 6962 Merkle checkpoint over all receipts in this node's chain.
@@ -300,7 +503,7 @@ func (n *NodeSigner) BuildCheckpoint() (MerkleCheckpoint, error) {
 	if err != nil {
 		return MerkleCheckpoint{}, err
 	}
-	cp.NodeSignature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(n.priv, payload))
+	cp.NodeSignature = base64.StdEncoding.EncodeToString(ed25519.Sign(n.priv, payload))
 	return cp, nil
 }
 
@@ -326,16 +529,16 @@ type ReconciliationFinding struct {
 
 // OCSFEvent represents an exported OCSF AI-profile security event linked to its receipt hash.
 type OCSFEvent struct {
-	OCSFVersion            string `json:"ocsf_version"`
-	Category               string `json:"category"`
-	ReceiptHash            string `json:"receipt_hash"`
-	Time                   string `json:"time"`
-	Tenant                 string `json:"tenant"`
-	Sub                    string `json:"sub"`
-	ToolName               string `json:"tool_name"`
-	Admitted               bool   `json:"admitted"`
-	Reason                 string `json:"reason"`
-	AssuranceLevel         string `json:"assurance_level"`
+	OCSFVersion             string `json:"ocsf_version"`
+	Category                string `json:"category"`
+	ReceiptHash             string `json:"receipt_hash"`
+	Time                    string `json:"time"`
+	Tenant                  string `json:"tenant"`
+	Sub                     string `json:"sub"`
+	ToolName                string `json:"tool_name"`
+	Admitted                bool   `json:"admitted"`
+	Reason                  string `json:"reason"`
+	AssuranceLevel          string `json:"assurance_level"`
 	CallerIdentityAssurance string `json:"caller_identity_assurance,omitempty"`
 }
 
@@ -363,7 +566,7 @@ type AuditLedger struct {
 	receipts      []DecisionReceipt
 	checkpoints   []MerkleCheckpoint
 	gaps          []string
-	legalHolds    map[string]bool // sub or txn under legal hold
+	legalHolds    map[string]bool
 }
 
 func NewAuditLedger(serviceSPIFFE string, km tcrypto.KeyManager) (*AuditLedger, error) {
@@ -410,7 +613,7 @@ func (l *AuditLedger) CountersignCheckpoint(cp MerkleCheckpoint, now time.Time) 
 	if err != nil {
 		return MerkleCheckpoint{}, err
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(cp.NodeSignature)
+	sig, err := base64.StdEncoding.DecodeString(cp.NodeSignature)
 	if err != nil || !ed25519.Verify(pub, payload, sig) {
 		return MerkleCheckpoint{}, ErrInvalidChain
 	}
@@ -419,7 +622,7 @@ func (l *AuditLedger) CountersignCheckpoint(cp MerkleCheckpoint, now time.Time) 
 	}
 	cp.LedgerKeyID = l.ledgerKey.Cert.KeyID
 	counterMsg := append([]byte("tatarusgate/ledger-countersign/v1\n"), payload...)
-	cp.LedgerSignature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(l.ledgerKey.Private, counterMsg))
+	cp.LedgerSignature = base64.StdEncoding.EncodeToString(ed25519.Sign(l.ledgerKey.Private, counterMsg))
 	l.checkpoints = append(l.checkpoints, cp)
 	return cp, nil
 }
@@ -451,10 +654,9 @@ func (l *AuditLedger) Reconcile(wal *ReceiptWAL, mintLog []identity.MintLogEntry
 	}
 	wal.mu.Unlock()
 
-	// 1. Verify every intent signature and check closure (alert if unclosed >5m after deadline).
 	for opID, intent := range intents {
 		pub, ok := enrolled[intent.SignerKeyID]
-		sigBytes, decErr := base64.RawURLEncoding.DecodeString(intent.Signature)
+		sigBytes, decErr := base64.StdEncoding.DecodeString(intent.Signature)
 		payload, _ := intentSigningPayload(intent)
 		if !ok || decErr != nil || !ed25519.Verify(pub, payload, sigBytes) {
 			findings = append(findings, ReconciliationFinding{
@@ -473,7 +675,6 @@ func (l *AuditLedger) Reconcile(wal *ReceiptWAL, mintLog []identity.MintLogEntry
 		}
 	}
 
-	// 2. Check every high-impact mint in Token Service mint log has a matching receipt!
 	for _, m := range mintLog {
 		if m.OperationID == "" {
 			continue
@@ -487,8 +688,7 @@ func (l *AuditLedger) Reconcile(wal *ReceiptWAL, mintLog []identity.MintLogEntry
 	return findings
 }
 
-// ExportOCSF exports receipts in OCSF AI-profile format, emitting caller_identity_assurance
-// ONLY on records authenticated via mTLS or OIDC (per Nexus-ShadowScan contract).
+// ExportOCSF exports receipts in OCSF AI-profile format.
 func (l *AuditLedger) ExportOCSF() []OCSFEvent {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -530,7 +730,7 @@ func (l *AuditLedger) ExportEvidencePack(start, end time.Time, findings []Reconc
 		return nil, err
 	}
 	sig := ed25519.Sign(l.ledgerKey.Private, append([]byte("tatarusgate/evidence-pack/v1\n"), canon...))
-	pack.Signature = base64.RawURLEncoding.EncodeToString(sig)
+	pack.Signature = base64.StdEncoding.EncodeToString(sig)
 	return pack, nil
 }
 
@@ -551,17 +751,14 @@ func VerifyReceiptChain(chain []DecisionReceipt, trustedKeys map[string]ed25519.
 		if !ok {
 			return fmt.Errorf("%w: seq %d unknown signer %s", ErrUnenrolledNodeKey, i, r.SignerKeyID)
 		}
-		check := r
-		check.ReceiptHash = ""
-		check.Signature = ""
-		canon, err := jcs.Canonicalize(check)
+		canon, err := receiptBodyWithoutEnvelopeFields(r)
 		if err != nil {
 			return err
 		}
 		if jcs.SHA256Digest(canon) != r.ReceiptHash {
 			return fmt.Errorf("%w: seq %d receipt_hash tampered", ErrInvalidChain, i)
 		}
-		sigBytes, err := base64.RawURLEncoding.DecodeString(r.Signature)
+		sigBytes, err := base64.StdEncoding.DecodeString(r.Signature)
 		if err != nil {
 			return fmt.Errorf("%w: seq %d bad signature b64", ErrInvalidChain, i)
 		}
@@ -607,4 +804,11 @@ func checkpointPayload(cp MerkleCheckpoint) ([]byte, error) {
 		return nil, err
 	}
 	return append([]byte("tatarusgate/merkle-checkpoint/v1\n"), canon...), nil
+}
+
+func nonEmptyOr(s, fallback string) string {
+	if s != "" {
+		return s
+	}
+	return fallback
 }
