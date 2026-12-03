@@ -19,8 +19,16 @@ Format: **ADR-n: Title.** Status · Context · Decision · Consequences.
 
 - **Status:** accepted.
 - **Context:** the specification requires a FIPS build in Release 2.
-- **Decision:** SHA-256, HMAC, HKDF, Ed25519 and ES256 all come from `aws-lc-rs`, which has a FIPS-validated mode. No other crypto crate is allowed.
-- **Consequences:** the FIPS build (WP-KM2) is a feature flag, not a port.
+- **Decision:** SHA-256, HMAC, HKDF, Ed25519 and ES256 all come from `aws-lc-rs`. No other crypto crate is allowed. One binding means one module to name in the release notes and one cryptographic inventory.
+- **Consequences:**
+  - The FIPS build (WP-KM2) is a separate build with its own version pin, as the specification's *FIPS* section requires. It is not just a feature flag.
+    - The workspace pins `aws-lc-rs =1.19.0`. Its `fips` feature pulls `aws-lc-fips-sys` 0.14.x, which bundles AWS-LC 4.2.0 (checked in the crate source).
+    - AWS's own `FIPS.md` lists the 4.x module as "in process" and lists v3 under certificates #5298 and #5314. The `aws-lc-rs` 1.17.x line links the v3 module (`aws-lc-fips-sys` 0.13.17 bundles 3.6.0).
+    - These certificate facts come from vendor documents, not from NIST. Check them on the CMVP site before a release names a certificate.
+  - The decision core has no TLS, so its FIPS build can pin the 1.17.x line now.
+  - Any crate that links `rustls` 0.23.44 or later needs `aws-lc-rs` 1.18 or later. This includes the agentgateway fork. Such a crate either holds its TLS stack back or waits for the 4.x certificate. Re-decide this at the start of Release 2.
+  - No CI job builds the FIPS variant yet (WP-KM2).
+  - The WebAuthn library for the Approval Verifier is open under this decision (WP-AP1). `webauthn-rs` does its cryptography with RustCrypto crates, which this ADR does not allow.
 
 ## ADR-3: Two receipt chains, native and v1
 

@@ -9,7 +9,7 @@ This file defines the `WP-…`, `Q-…` and `D-…` identifiers used in [`tracea
 | WP-EP1 | 0–2 | Enforcement point. Gates 1–3 in the agentgateway fork and an Envoy `ext_authz` / `ext_proc` server that embeds the Engine. Adds stream re-authorization every 60 s and a peer-credential check on the Engine socket. | `tatarus-engine` |
 | WP-EP2 | 2 | MCP mediation on the wire: `Origin` allowlist, protocol-version header, sealed legacy sessions and continuations, transports, virtual servers. | WP-EP1 |
 | WP-EN1 | 1 | Engine inputs from verified tokens. Agent autonomy, the revocation list sequence and the task-scope result go into `ToolCall`. Closes the threat-model findings on autonomy and `revocation_list_seq`. | `tatarus-engine`, `tatarus-token` |
-| WP-EN2 | 2 | JSON Schema 2020-12 argument validation at gate 4, failing closed. | `tatarus-canon` |
+| WP-EN2 | 2 | JSON Schema 2020-12 argument validation at gate 4, failing closed. A pinned schema must never make the Engine fetch a `$ref` over the network or from disk: the `jsonschema` crate enables both by default, so use it only with default features off, or use a validator with no resolver. | `tatarus-canon` |
 | WP-ID1 | 1 | SPIFFE/SPIRE workload identity and mTLS 1.3 at gate 1. | — |
 | WP-ID2 | 1 | IdP adapters (Keycloak, Entra, Okta, cloud STS), the revocation endpoint and session checks. | WP-TS1 |
 | WP-TS1 | 1 | Token Service: minting and exchange, the durable txn record, the authoritative taint watermark, tickets, HA. | `tatarus-token`, `tatarus-approval` |
@@ -18,7 +18,7 @@ This file defines the `WP-…`, `Q-…` and `D-…` identifiers used in [`tracea
 | WP-PO2 | 2 | Publish-time floor proofs (SMT) on the Engine's own evaluation code. | `tatarus-policy` |
 | WP-PO3 | 2 | PAP: signed bundles, the two-signer rule for platform bundles, shadow and canary; advisor deadlines. | `tatarus-policy` |
 | WP-PO4 | 2 | Relationship and task-scope checks (OpenFGA adapter, 50 ms deadline). Must land with or after WP-EN1. | `tatarus-engine` |
-| WP-AP1 | 3a | Approval Verifier on its own origin: WebAuthn ceremony, compare and entry modes, SPC for payments. | `tatarus-approval` |
+| WP-AP1 | 3a | Approval Verifier on its own origin: WebAuthn ceremony, compare and entry modes, SPC for payments. Language and library are open (ADR-2): `webauthn-rs` uses RustCrypto; `go-webauthn` would put the ceremony in Go's FIPS module but adds a second implementation of `H`. | `tatarus-approval` |
 | WP-AP2 | 3a | Durable ticket and governor state. | `tatarus-approval` |
 | WP-AP3 | 3a | Approval Broker: routing, rota, independent notices, drill tickets. | WP-AP1 |
 | WP-RV1 | 0–2 | Revocation service: durable store, push stream, snapshots, global tier, partition-mode declaration. | `tatarus-revocation` |
@@ -33,7 +33,7 @@ This file defines the `WP-…`, `Q-…` and `D-…` identifiers used in [`tracea
 | WP-IN2 | 3b | Deep-path auditor, inline and hold modes. | WP-IN1 |
 | WP-LLM1 | 3b | `/v1` model routes: spotlighting applied, streaming hold-back, link and image stripping, budgets. | `tatarus-dataflow` |
 | WP-A2A1 | 2 | A2A mediation: Agent Card JWS pinning, task ownership, push notifications, partner signatures. | WP-EP1 |
-| WP-KM2 | 5 | FIPS build (aws-lc-rs FIPS mode) and the regression pack on it. | `tatarus-crypto` |
+| WP-KM2 | 5 | FIPS build pinned to the newest `aws-lc-rs` whose module holds a certificate (see ADR-2), a CI job that builds it, a start-up check that the module is in approved mode, and the regression pack on it. | `tatarus-crypto` |
 
 Not yet split into packages, each owned by a phase lane in #1:
 - memory guard;
