@@ -1,0 +1,241 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use ed25519_dalek::SigningKey;
+use nexus_tatarusgate::receipt::{self, Decision, DecisionReceipt, Spool};
+use nexus_tatarusgate::revocation::{
+    Authority, Block, Freshness, Kill, Kind, Operation, Replica, Selector,
+};
+
+const TIME: u64 = 1_796_309_511_000;
+
+fn selector(tenant: &str, kind: Kind, value: &str) -> Selector {
+    Selector {
+        tenant: tenant.into(),
+        kind,
+        value: value.into(),
+    }
+}
+
+fn kill(selector: Selector) -> Kill {
+    Kill {
+        selector,
+        owner: "operator-1".into(),
+        reason_code: "drill".into(),
+    }
+}
+
+#[test]
+fn journal_restart_recovers_kills_and_does_not_duplicate_retries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("kills");
+    let key = SigningKey::from_bytes(&[17; 32]);
+    let target = selector("finance", Kind::Transaction, "txn-1");
+    assert!(Authority::open(&path, "cluster-a", key.clone()).is_err());
+    Authority::initialize(&path)?;
+    assert!(Authority::initialize(&path).is_err());
+    let mut authority = Authority::open(&path, "cluster-a", key.clone())?;
+    let first = authority.kill(kill(target.clone()))?;
+    assert_eq!(authority.kill(kill(target.clone()))?.hash, first.hash);
+    assert!(Authority::open(&path, "cluster-a", key.clone()).is_err());
+    drop(authority);
+    let mut authority = Authority::open(&path, "cluster-a", key.clone())?;
+    let second = authority.kill(kill(selector("finance", Kind::Tenant, "finance")))?;
+    assert_eq!(
+        second.body.previous_hash.as_deref(),
+        Some(first.hash.as_str())
+    );
+
+    let mut replica = Replica::new("cluster-a", key.verifying_key())?;
+    replica.apply_entry(authority.entry_after(0)?.unwrap())?;
+    replica.apply_entry(authority.entry_after(1)?.unwrap())?;
+    let now = Instant::now();
+    replica.apply_heartbeat(&authority.heartbeat(TIME)?, TIME, now)?;
+
+    for denied in [target, selector("finance", Kind::Transaction, "other")] {
+        assert_eq!(
+            replica.check(&[denied], Operation::ReadOnly, true, now),
+            Err(Block::Revoked)
+        );
+    }
+    assert!(
+        replica
+            .check(
+                &[selector("research", Kind::Transaction, "txn-1")],
+                Operation::HighImpact,
+                true,
+                now
+            )
+            .is_ok()
+    );
+    assert!(authority.entry_after(3).is_err());
+    Ok(())
+}
+
+#[test]
+fn gap_tampering_and_wrong_scope_cannot_establish_freshness() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = SigningKey::from_bytes(&[18; 32]);
+    let path = dir.path().join("kills");
+    Authority::initialize(&path)?;
+    let mut authority = Authority::open(&path, "cluster-a", key.clone())?;
+    let mut first = authority.kill(kill(selector("finance", Kind::User, "user-1")))?;
+    let second = authority.kill(kill(selector("finance", Kind::User, "user-2")))?;
+    let heartbeat = authority.heartbeat(TIME)?;
+    let now = Instant::now();
+    let mut replica = Replica::new("cluster-a", key.verifying_key())?;
+    assert!(replica.apply_entry(&second).is_err());
+    assert!(replica.apply_heartbeat(&heartbeat, TIME, now).is_err());
+    first.body.payload.selector.value = "user-3".into();
+    assert!(replica.apply_entry(&first).is_err());
+    assert_eq!(replica.head().sequence, 0);
+
+    replica.apply_entry(authority.entry_after(0)?.unwrap())?;
+    replica.apply_entry(&second)?;
+    assert!(
+        replica
+            .apply_heartbeat(&heartbeat, TIME + 501, now)
+            .is_err()
+    );
+    replica.apply_heartbeat(&heartbeat, TIME, now)?;
+    assert!(replica.apply_heartbeat(&heartbeat, TIME, now).is_err());
+    assert_eq!(replica.freshness(now), Freshness::Unverified);
+    let mut foreign = Replica::new("cluster-b", key.verifying_key())?;
+    assert!(
+        foreign
+            .apply_entry(authority.entry_after(0)?.unwrap())
+            .is_err()
+    );
+    let other_key = SigningKey::from_bytes(&[19; 32]);
+    let mut impostor = Replica::new("cluster-a", other_key.verifying_key())?;
+    assert!(
+        impostor
+            .apply_entry(authority.entry_after(0)?.unwrap())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn freshness_ladder_restricts_at_each_boundary() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key = SigningKey::from_bytes(&[20; 32]);
+    let path = dir.path().join("kills");
+    Authority::initialize(&path)?;
+    let authority = Authority::open(&path, "cluster-a", key.clone())?;
+    let mut replica = Replica::new("cluster-a", key.verifying_key())?;
+    let target = [selector("finance", Kind::Transaction, "txn-1")];
+    let now = Instant::now();
+    assert_eq!(
+        replica.check(&target, Operation::ReadOnly, true, now),
+        Err(Block::Unavailable)
+    );
+    replica.apply_heartbeat(&authority.heartbeat(TIME)?, TIME, now)?;
+    for (ms, expected) in [
+        (2499, Freshness::Fresh),
+        (2500, Freshness::Warning),
+        (4999, Freshness::Warning),
+        (5000, Freshness::Restricted),
+        (30000, Freshness::SustainedPartition),
+        (900000, Freshness::Contained),
+    ] {
+        assert_eq!(replica.freshness(now + Duration::from_millis(ms)), expected);
+    }
+    for operation in [Operation::HighImpact, Operation::NewDelegation] {
+        assert_eq!(
+            replica.check(&target, operation, true, now + Duration::from_secs(5)),
+            Err(Block::Unavailable)
+        );
+    }
+    assert!(
+        replica
+            .check(
+                &target,
+                Operation::AdditiveInternalWrite,
+                true,
+                now + Duration::from_secs(5)
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        replica.check(
+            &target,
+            Operation::AdditiveInternalWrite,
+            true,
+            now + Duration::from_secs(900)
+        ),
+        Err(Block::Unavailable)
+    );
+    assert!(
+        replica
+            .check(
+                &target,
+                Operation::ReadOnly,
+                true,
+                now + Duration::from_secs(900)
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        replica.check(
+            &target,
+            Operation::ReadOnly,
+            false,
+            now + Duration::from_secs(5)
+        ),
+        Err(Block::Unavailable)
+    );
+    Ok(())
+}
+
+fn decision() -> DecisionReceipt {
+    DecisionReceipt {
+        time_unix_ms: TIME,
+        trace_id: "a".repeat(32),
+        txn: "txn-1".into(),
+        target: "target-1".into(),
+        decision: Decision::Deny,
+        reason_code: "revoked".into(),
+        arguments_hmac: Some(receipt::arguments_hmac(&[2; 32], br#"{"value":7}"#)),
+    }
+}
+
+#[test]
+fn receipt_verifier_detects_mutation_suffix_loss_and_torn_write() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("receipts");
+    let key = SigningKey::from_bytes(&[21; 32]);
+    let mut spool = Spool::open(&path, "node-a", key.clone())?;
+    spool.append(decision())?;
+    drop(spool);
+    let prefix = fs::read(&path)?;
+
+    let mut spool = Spool::open(&path, "node-a", key.clone())?;
+    let last = spool.append(decision())?;
+    let expected = receipt::Head {
+        sequence: 2,
+        hash: Some(last.hash),
+    };
+    drop(spool);
+    let public = key.verifying_key();
+    assert_eq!(
+        receipt::verify(&path, "node-a", &public, Some(&expected))?,
+        expected
+    );
+    assert!(receipt::verify(&path, "node-b", &public, None).is_err());
+
+    let modified = fs::read_to_string(&path)?.replace("revoked", "different");
+    fs::write(&path, modified)?;
+    assert!(receipt::verify(&path, "node-a", &public, None).is_err());
+    fs::write(&path, prefix)?;
+    assert_eq!(receipt::verify(&path, "node-a", &public, None)?.sequence, 1);
+    assert!(receipt::verify(&path, "node-a", &public, Some(&expected)).is_err());
+    OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b"{\"torn\":")?;
+    assert!(Spool::open(&path, "node-a", key).is_err());
+    Ok(())
+}

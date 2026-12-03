@@ -1,0 +1,26 @@
+[package]
+name = "nexus-tatarusgate"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+description = "Local revocation and signed evidence foundations for Nexus TatarusGate"
+repository = "https://github.com/aisecnomad/Nexus-TatarusGate"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = "2.2"
+getrandom = "0.3"
+hex = "0.4"
+hmac = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_json_canonicalizer = "0.3"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.49", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile = "3.24"

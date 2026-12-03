@@ -1,0 +1,126 @@
+"""Exercise live revocation, authority restart, and receipt verification."""
+
+import argparse
+import contextlib
+import json
+import pathlib
+import queue
+import subprocess
+import tempfile
+import threading
+import time
+
+
+def run_drill(binary, directory):
+    directory = pathlib.Path(directory)
+    journal = directory / "revocations.jsonl"
+    secret = directory / "revocation.key"
+    public = directory / "revocation.pub"
+    target = ["--tenant", "drill", "--kind", "transaction", "--value", "txn-1"]
+    socket_dir = ["--dir", str(directory)]
+
+    def run(*args):
+        return subprocess.run(
+            [binary, *map(str, args)], check=True, text=True, capture_output=True, timeout=8
+        ).stdout
+
+    @contextlib.contextmanager
+    def process(*args):
+        command = [binary, *map(str, args)]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:
+            try:
+                yield child
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=3)
+
+    @contextlib.contextmanager
+    def authority():
+        with process("serve", *socket_dir, "--journal", journal, "--key", secret,
+                     "--cluster", "local") as child:
+            deadline = time.monotonic() + 5
+            sockets = [directory / name for name in ("subscribe.sock", "operator.sock")]
+            while not all(path.is_socket() for path in sockets):
+                if child.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("revocation authority did not start")
+                time.sleep(0.02)
+            yield
+        for path in sockets:
+            path.unlink(missing_ok=True)
+
+    @contextlib.contextmanager
+    def watch():
+        with process("watch", *socket_dir, "--key", public, "--cluster", "local", *target) as child:
+            events = queue.Queue()
+
+            def collect():
+                for line in child.stdout:
+                    events.put((time.monotonic(), json.loads(line)))
+                events.put((time.monotonic(), None))
+
+            reader = threading.Thread(target=collect, daemon=True)
+            reader.start()
+            yield events
+
+    def expect(events, status):
+        try:
+            observed, event = events.get(timeout=5)
+        except queue.Empty as error:
+            raise RuntimeError(f"subscriber did not report {status}") from error
+        if event is None or event["status"] != status:
+            raise AssertionError(f"expected {status}, received {event}")
+        return observed, event["head"]
+
+    run("init-key", "--secret", secret, "--public", public)
+    run("init-journal", "--journal", journal)
+    with authority(), watch() as first, watch() as second:
+        expect(first, "clear")
+        expect(second, "clear")
+        started = time.monotonic()
+        committed = json.loads(run(
+            "kill", *socket_dir, *target, "--owner", "local-drill", "--reason-code", "drill"
+        ))
+        observations = [expect(events, "revoked") for events in (first, second)]
+        expected = {"sequence": committed["body"]["sequence"], "hash": committed["hash"]}
+        assert all(head == expected for _, head in observations)
+        elapsed = (max(moment for moment, _ in observations) - started) * 1000
+        print(f"Two subscribers denied the transaction in {elapsed:.1f} ms (local sample).")
+
+    with authority(), watch() as restarted:
+        _, head = expect(restarted, "revoked")
+        assert head == expected
+
+    audit_secret = directory / "audit.key"
+    audit_public = directory / "audit.pub"
+    run("init-key", "--secret", audit_secret, "--public", audit_public)
+    spool = directory / "receipts.jsonl"
+    receipt = directory / "decision.json"
+    receipt.write_text(json.dumps({
+        "time_unix_ms": time.time_ns() // 1_000_000,
+        "trace_id": "a" * 32,
+        "txn": "txn-1",
+        "target": "fixture",
+        "decision": "deny",
+        "reason_code": "revoked",
+        "arguments_hmac": None,
+    }))
+    head_path = directory / "receipt-head.json"
+    head_path.write_text(run("receipt-append", "--spool", spool, "--node", "node-1",
+                             "--key", audit_secret, "--input", receipt))
+    verified = run("receipt-verify", "--spool", spool, "--node", "node-1",
+                   "--key", audit_public, "--expected-head", head_path)
+    assert json.loads(verified) == json.loads(head_path.read_text())
+    print("Restart replay and signed receipt verification passed.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", nargs="?", default="target/debug/tatarusctl")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="tatarus-drill-") as directory:
+        run_drill(str(pathlib.Path(args.binary).resolve()), directory)

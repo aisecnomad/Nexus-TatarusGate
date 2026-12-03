@@ -1,0 +1,357 @@
+//! Signed local revocation statements and the gateway freshness ladder.
+
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Result, ensure};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+
+pub use crate::signed::{Head, Record};
+use crate::signed::{Journal, MAX_SAFE_INTEGER, canonical, validate_id, verify_signature};
+
+const RECORD_DOMAIN: &str = "nexus-tatarusgate/revocation-entry/v1";
+const HEARTBEAT_DOMAIN: &str = "nexus-tatarusgate/revocation-heartbeat/v1";
+const MAX_ENTRIES: usize = 10_000;
+const MAX_CLOCK_SKEW_MS: u64 = 500;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Tenant,
+    Transaction,
+    Workload,
+    Instance,
+    User,
+    LogicalAgent,
+    Tool,
+    Backend,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selector {
+    pub tenant: String,
+    pub kind: Kind,
+    pub value: String,
+}
+
+impl Selector {
+    fn validate(&self) -> Result<()> {
+        validate_id(&self.tenant)?;
+        validate_id(&self.value)?;
+        ensure!(
+            self.kind != Kind::Tenant || self.tenant == self.value,
+            "tenant selector mismatch"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kill {
+    pub selector: Selector,
+    pub owner: String,
+    pub reason_code: String,
+}
+
+impl Kill {
+    fn validate(&self) -> Result<()> {
+        self.selector.validate()?;
+        validate_id(&self.owner)?;
+        validate_id(&self.reason_code)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heartbeat {
+    body: HeartbeatBody,
+    signature: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HeartbeatBody {
+    domain: String,
+    cluster: String,
+    head: Head,
+    issued_unix_ms: u64,
+}
+
+pub fn unix_ms() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
+
+pub struct Authority {
+    cluster: String,
+    journal: Journal<Kill>,
+    entries: Vec<Record<Kill>>,
+    revoked: HashSet<Selector>,
+}
+
+impl Authority {
+    /// Provision an empty journal once. Restart always requires an existing journal.
+    pub fn initialize(path: &Path) -> Result<()> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?
+            .sync_all()?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
+    pub fn open(path: &Path, cluster: &str, key: SigningKey) -> Result<Self> {
+        let (journal, entries) = Journal::open(
+            path,
+            RECORD_DOMAIN,
+            cluster,
+            key,
+            MAX_ENTRIES,
+            false,
+            Kill::validate,
+        )?;
+        let revoked: HashSet<_> = entries
+            .iter()
+            .map(|record| record.body.payload.selector.clone())
+            .collect();
+        ensure!(revoked.len() == entries.len(), "duplicate kill in journal");
+        Ok(Self {
+            cluster: cluster.into(),
+            journal,
+            entries,
+            revoked,
+        })
+    }
+
+    /// Returns the existing commit for repeated submission of the same selector.
+    pub fn kill(&mut self, kill: Kill) -> Result<Record<Kill>> {
+        kill.validate()?;
+        self.journal.signing_key()?;
+        if self.revoked.contains(&kill.selector) {
+            return self
+                .entries
+                .iter()
+                .find(|record| record.body.payload.selector == kill.selector)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("revocation index mismatch"));
+        }
+        let record = self.journal.append(kill)?;
+        self.revoked.insert(record.body.payload.selector.clone());
+        self.entries.push(record.clone());
+        Ok(record)
+    }
+
+    /// The cursor is the number of records already verified by the subscriber.
+    pub fn entry_after(&self, cursor: u64) -> Result<Option<&Record<Kill>>> {
+        let offset = usize::try_from(cursor)?;
+        ensure!(
+            offset <= self.entries.len(),
+            "subscriber cursor is ahead of the journal"
+        );
+        Ok(self.entries.get(offset))
+    }
+
+    pub fn heartbeat(&self, now_unix_ms: u64) -> Result<Heartbeat> {
+        ensure!(
+            (1..=MAX_SAFE_INTEGER).contains(&now_unix_ms),
+            "invalid clock"
+        );
+        let body = HeartbeatBody {
+            domain: HEARTBEAT_DOMAIN.into(),
+            cluster: self.cluster.clone(),
+            head: self.journal.head().clone(),
+            issued_unix_ms: now_unix_ms,
+        };
+        let signature = hex::encode(
+            self.journal
+                .signing_key()?
+                .sign(&canonical(&body)?)
+                .to_bytes(),
+        );
+        Ok(Heartbeat { body, signature })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Freshness {
+    Unverified,
+    Fresh,
+    Warning,
+    Restricted,
+    SustainedPartition,
+    Contained,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    ReadOnly,
+    AdditiveInternalWrite,
+    HighImpact,
+    NewDelegation,
+}
+
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Block {
+    #[error("revoked")]
+    Revoked,
+    #[error("revocation state cannot authorize this operation")]
+    Unavailable,
+}
+
+struct AcceptedHeartbeat {
+    observed_at: Instant,
+    initial_age: Duration,
+}
+
+/// Holds the verified list independently of the writer. Callers supply selectors
+/// and tree liveness from authenticated context and authoritative tree state.
+pub struct Replica {
+    cluster: String,
+    key: VerifyingKey,
+    head: Head,
+    revoked: HashSet<Selector>,
+    last_signed_time: u64,
+    accepted: Option<AcceptedHeartbeat>,
+}
+
+impl Replica {
+    pub fn new(cluster: &str, key: VerifyingKey) -> Result<Self> {
+        validate_id(cluster)?;
+        ensure!(!key.is_weak(), "weak revocation verification key");
+        Ok(Self {
+            cluster: cluster.into(),
+            key,
+            head: Head::default(),
+            revoked: HashSet::new(),
+            last_signed_time: 0,
+            accepted: None,
+        })
+    }
+
+    pub fn head(&self) -> &Head {
+        &self.head
+    }
+
+    pub fn apply_entry(&mut self, record: &Record<Kill>) -> Result<()> {
+        self.accepted = None;
+        record.body.payload.validate()?;
+        ensure!(
+            self.revoked.len() < MAX_ENTRIES,
+            "replica record limit reached"
+        );
+        let selector = &record.body.payload.selector;
+        ensure!(!self.revoked.contains(selector), "duplicate kill");
+        self.head
+            .advance(record, RECORD_DOMAIN, &self.cluster, &self.key)?;
+        self.revoked.insert(selector.clone());
+        Ok(())
+    }
+
+    pub fn apply_heartbeat(
+        &mut self,
+        heartbeat: &Heartbeat,
+        local_unix_ms: u64,
+        observed_at: Instant,
+    ) -> Result<()> {
+        self.accepted = None;
+        let body = &heartbeat.body;
+        ensure!(
+            body.domain == HEARTBEAT_DOMAIN && body.cluster == self.cluster,
+            "wrong heartbeat scope"
+        );
+        ensure!(
+            body.head == self.head,
+            "heartbeat head does not match verified replay"
+        );
+        ensure!(
+            body.issued_unix_ms <= MAX_SAFE_INTEGER && body.issued_unix_ms > self.last_signed_time,
+            "non-increasing or invalid heartbeat timestamp"
+        );
+        verify_signature(&self.key, &canonical(body)?, &heartbeat.signature)?;
+        ensure!(
+            local_unix_ms.abs_diff(body.issued_unix_ms) <= MAX_CLOCK_SKEW_MS,
+            "heartbeat clock skew"
+        );
+        self.last_signed_time = body.issued_unix_ms;
+        self.accepted = Some(AcceptedHeartbeat {
+            observed_at,
+            initial_age: Duration::from_millis(local_unix_ms.saturating_sub(body.issued_unix_ms)),
+        });
+        Ok(())
+    }
+
+    pub fn freshness(&self, now: Instant) -> Freshness {
+        let Some(heartbeat) = &self.accepted else {
+            return Freshness::Unverified;
+        };
+        let Some(elapsed) = now.checked_duration_since(heartbeat.observed_at) else {
+            return Freshness::Unverified;
+        };
+        let age = heartbeat.initial_age.saturating_add(elapsed).as_millis();
+        match age {
+            0..=2_499 => Freshness::Fresh,
+            2_500..=4_999 => Freshness::Warning,
+            5_000..=29_999 => Freshness::Restricted,
+            30_000..=899_999 => Freshness::SustainedPartition,
+            _ => Freshness::Contained,
+        }
+    }
+
+    /// Success only passes this revocation gate. It grants no application permission.
+    pub fn check(
+        &self,
+        selectors: &[Selector],
+        operation: Operation,
+        live_tree: bool,
+        now: Instant,
+    ) -> Result<(), Block> {
+        if selectors.iter().any(|selector| {
+            self.revoked.contains(selector)
+                || self.revoked.contains(&Selector {
+                    tenant: selector.tenant.clone(),
+                    kind: Kind::Tenant,
+                    value: selector.tenant.clone(),
+                })
+        }) {
+            return Err(Block::Revoked);
+        }
+        if selectors.is_empty()
+            || selectors
+                .iter()
+                .any(|selector| selector.validate().is_err())
+        {
+            return Err(Block::Unavailable);
+        }
+        let permitted = match self.freshness(now) {
+            Freshness::Unverified => false,
+            Freshness::Fresh | Freshness::Warning => true,
+            Freshness::Restricted | Freshness::SustainedPartition => {
+                live_tree
+                    && matches!(
+                        operation,
+                        Operation::ReadOnly | Operation::AdditiveInternalWrite
+                    )
+            }
+            Freshness::Contained => live_tree && operation == Operation::ReadOnly,
+        };
+        if permitted {
+            Ok(())
+        } else {
+            Err(Block::Unavailable)
+        }
+    }
+}

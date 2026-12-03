@@ -1,0 +1,302 @@
+#![forbid(unsafe_code)]
+
+mod transport;
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand, ValueEnum};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use nexus_tatarusgate::receipt::{self, DecisionReceipt, Spool};
+use nexus_tatarusgate::revocation::{
+    Authority, Block, Kill, Kind, Operation, Replica, Selector, unix_ms,
+};
+use tokio::io::BufReader;
+use tokio::net::UnixStream;
+use transport::{Frame, Subscribe};
+use zeroize::Zeroizing;
+
+#[derive(Parser)]
+#[command(about, version)]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Generate a local Ed25519 keypair without overwriting files.
+    InitKey {
+        #[arg(long)]
+        secret: PathBuf,
+        #[arg(long)]
+        public: PathBuf,
+    },
+    /// Provision an empty revocation journal before the first start.
+    InitJournal {
+        #[arg(long)]
+        journal: PathBuf,
+    },
+    /// Start the single-host revocation authority on private Unix sockets.
+    Serve {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        journal: PathBuf,
+        #[arg(long)]
+        cluster: String,
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// Submit a tenant-scoped kill to a running authority.
+    Kill {
+        #[arg(long)]
+        dir: PathBuf,
+        #[command(flatten)]
+        selector: SelectorArgs,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        reason_code: String,
+    },
+    /// Subscribe and evaluate the revocation gate for a synthetic transaction.
+    Watch {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        cluster: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[command(flatten)]
+        selector: SelectorArgs,
+    },
+    /// Append a JSON decision receipt from a local file.
+    ReceiptAppend {
+        #[arg(long)]
+        spool: PathBuf,
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Verify a local spool against the pinned public key and optional retained head.
+    ReceiptVerify {
+        #[arg(long)]
+        spool: PathBuf,
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        expected_head: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, clap::Args)]
+struct SelectorArgs {
+    #[arg(long)]
+    tenant: String,
+    #[arg(long)]
+    kind: SelectorKind,
+    #[arg(long)]
+    value: String,
+}
+
+#[derive(Clone, ValueEnum)]
+enum SelectorKind {
+    Tenant,
+    Transaction,
+    Workload,
+    Instance,
+    User,
+    LogicalAgent,
+    Tool,
+    Backend,
+}
+
+impl From<SelectorArgs> for Selector {
+    fn from(args: SelectorArgs) -> Self {
+        let kind = match args.kind {
+            SelectorKind::Tenant => Kind::Tenant,
+            SelectorKind::Transaction => Kind::Transaction,
+            SelectorKind::Workload => Kind::Workload,
+            SelectorKind::Instance => Kind::Instance,
+            SelectorKind::User => Kind::User,
+            SelectorKind::LogicalAgent => Kind::LogicalAgent,
+            SelectorKind::Tool => Kind::Tool,
+            SelectorKind::Backend => Kind::Backend,
+        };
+        Self {
+            tenant: args.tenant,
+            kind,
+            value: args.value,
+        }
+    }
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn signing_key(path: &Path) -> Result<SigningKey> {
+    let mut file = File::open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.permissions().mode() & 0o077 == 0 && metadata.len() == 32,
+        "signing key must be a private 32-byte regular file"
+    );
+    let mut bytes = Zeroizing::new([0; 32]);
+    file.read_exact(bytes.as_mut())?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
+fn verifying_key(path: &Path) -> Result<VerifyingKey> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(33).read_to_end(&mut bytes)?;
+    let bytes = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("public key must be 32 bytes"))?;
+    Ok(VerifyingKey::from_bytes(&bytes)?)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(8193).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 8192, "JSON input exceeds 8 KiB");
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+async fn watch(dir: &Path, cluster: &str, key: VerifyingKey, selector: Selector) -> Result<()> {
+    let mut io = BufReader::new(UnixStream::connect(transport::socket_path(dir, false)).await?);
+    transport::write(io.get_mut(), &Subscribe { after: 0 }).await?;
+    let mut replica = Replica::new(cluster, key)?;
+    let mut previous = None;
+    loop {
+        match transport::read(&mut io).await? {
+            Frame::Entry(entry) => replica.apply_entry(&entry)?,
+            Frame::Heartbeat(heartbeat) => {
+                // Keep the known kills and wait for a usable signed heartbeat.
+                if let Err(error) = replica.apply_heartbeat(&heartbeat, unix_ms()?, Instant::now())
+                {
+                    eprintln!("heartbeat rejected: {error}");
+                }
+            }
+            _ => bail!("unexpected message on subscription"),
+        }
+        let status = match replica.check(
+            std::slice::from_ref(&selector),
+            Operation::HighImpact,
+            true,
+            Instant::now(),
+        ) {
+            Ok(()) => "clear",
+            Err(Block::Revoked) => "revoked",
+            Err(Block::Unavailable) => "unavailable",
+        };
+        if previous != Some(status) {
+            println!(
+                "{}",
+                serde_json::json!({ "status": status, "head": replica.head() })
+            );
+            previous = Some(status);
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Args::parse().command {
+        Command::InitKey { secret, public } => {
+            ensure!(
+                !secret.exists() && !public.exists() && secret != public,
+                "key paths must be distinct and unused"
+            );
+            let mut seed = Zeroizing::new([0; 32]);
+            getrandom::fill(seed.as_mut())
+                .map_err(|error| anyhow::anyhow!("OS entropy unavailable: {error}"))?;
+            let key = SigningKey::from_bytes(&seed);
+            write_new(&secret, seed.as_ref()).context("write private signing key")?;
+            write_new(&public, key.verifying_key().as_bytes()).context("write verification key")?;
+        }
+        Command::InitJournal { journal } => Authority::initialize(&journal)?,
+        Command::Serve {
+            dir,
+            journal,
+            cluster,
+            key,
+        } => {
+            let authority = Authority::open(&journal, &cluster, signing_key(&key)?)?;
+            transport::serve(&dir, authority).await?;
+        }
+        Command::Kill {
+            dir,
+            selector,
+            owner,
+            reason_code,
+        } => {
+            let mut io =
+                BufReader::new(UnixStream::connect(transport::socket_path(&dir, true)).await?);
+            transport::write(
+                io.get_mut(),
+                &Kill {
+                    selector: selector.into(),
+                    owner,
+                    reason_code,
+                },
+            )
+            .await?;
+            let Frame::Committed(record) = transport::read(&mut io).await? else {
+                bail!("authority did not acknowledge a commit");
+            };
+            println!("{}", serde_json::to_string(&record)?);
+        }
+        Command::Watch {
+            dir,
+            cluster,
+            key,
+            selector,
+        } => {
+            watch(&dir, &cluster, verifying_key(&key)?, selector.into()).await?;
+        }
+        Command::ReceiptAppend {
+            spool,
+            node,
+            key,
+            input,
+        } => {
+            let entry: DecisionReceipt = read_json(&input)?;
+            let record = Spool::open(&spool, &node, signing_key(&key)?)?.append(entry)?;
+            let head = receipt::Head {
+                sequence: record.body.sequence,
+                hash: Some(record.hash),
+            };
+            println!("{}", serde_json::to_string(&head)?);
+        }
+        Command::ReceiptVerify {
+            spool,
+            node,
+            key,
+            expected_head,
+        } => {
+            let expected: Option<receipt::Head> =
+                expected_head.as_deref().map(read_json).transpose()?;
+            let head = receipt::verify(&spool, &node, &verifying_key(&key)?, expected.as_ref())?;
+            println!("{}", serde_json::to_string(&head)?);
+        }
+    }
+    Ok(())
+}
