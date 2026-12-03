@@ -1,0 +1,19 @@
+[package]
+name = "tatarusctl"
+description = "TatarusGate operator CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
+tatarus-pin.workspace = true
+tatarus-receipt.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

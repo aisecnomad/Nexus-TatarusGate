@@ -1,0 +1,19 @@
+[package]
+name = "tatarus-canon"
+description = "Strict JSON parsing (duplicate keys, limits) and RFC 8785 canonicalisation for TatarusGate gate 4."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = { workspace = true, optional = true }
+
+[features]
+# Converts serde_json values built by trusted code. Never a parser for untrusted bytes.
+serde = ["dep:serde_json"]
+
+[lints]
+workspace = true

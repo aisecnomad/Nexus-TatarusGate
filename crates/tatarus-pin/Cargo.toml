@@ -1,0 +1,17 @@
+[package]
+name = "tatarus-pin"
+description = "Tool definition pinning, scheme rfc8785-jcs-v2, compatible with Nexus-Symbiote."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

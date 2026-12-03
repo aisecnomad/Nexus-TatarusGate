@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tatarus-canon",
+    "crates/tatarus-crypto",
+    "crates/tatarus-pin",
+    "crates/tatarus-token",
+    "crates/tatarus-policy",
+    "crates/tatarus-dataflow",
+    "crates/tatarus-approval",
+    "crates/tatarus-receipt",
+    "crates/tatarus-revocation",
+    "crates/tatarus-engine",
+    "crates/tatarusctl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/aisecnomad/Nexus-TatarusGate"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+tatarus-canon = { path = "crates/tatarus-canon" }
+tatarus-crypto = { path = "crates/tatarus-crypto" }
+tatarus-pin = { path = "crates/tatarus-pin" }
+tatarus-token = { path = "crates/tatarus-token" }
+tatarus-policy = { path = "crates/tatarus-policy" }
+tatarus-dataflow = { path = "crates/tatarus-dataflow" }
+tatarus-approval = { path = "crates/tatarus-approval" }
+tatarus-receipt = { path = "crates/tatarus-receipt" }
+tatarus-revocation = { path = "crates/tatarus-revocation" }
+tatarus-engine = { path = "crates/tatarus-engine" }
+
+# Third-party. Every entry is reviewed: licence on the permissive allowlist
+# (deny.toml), exact version, and Cargo.lock pins the checksum.
+aws-lc-rs = "=1.19.0"
+base64 = "=0.23.1"
+cedar-policy = "=4.15.0"
+clap = { version = "=4.6.10", features = ["derive"] }
+hex = "=0.4.3"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+thiserror = "=2.0.21"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"
+dbg_macro = "deny"
+todo = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+overflow-checks = true

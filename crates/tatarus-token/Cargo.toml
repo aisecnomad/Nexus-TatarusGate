@@ -1,0 +1,18 @@
+[package]
+name = "tatarus-token"
+description = "Delegation token profile (RFC 9068 at+jwt, RFC 8693 exchange rules) for TatarusGate."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
+base64.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

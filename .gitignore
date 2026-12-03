@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.profraw
+/.idea
+/.vscode
+.DS_Store
+# Local secrets and keys must never be committed.
+*.pem
+*.key
+!testdata/**/*.pem
+.env
+.env.*

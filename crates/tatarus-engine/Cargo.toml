@@ -1,0 +1,24 @@
+[package]
+name = "tatarus-engine"
+description = "TatarusGate Engine: gates 4-8, error taxonomy and dispatch ordering."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
+tatarus-pin.workspace = true
+tatarus-token.workspace = true
+tatarus-policy.workspace = true
+tatarus-dataflow.workspace = true
+tatarus-approval.workspace = true
+tatarus-receipt.workspace = true
+tatarus-revocation.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

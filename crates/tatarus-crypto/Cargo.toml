@@ -1,0 +1,17 @@
+[package]
+name = "tatarus-crypto"
+description = "The only crate that touches cryptographic primitives: SHA-256, HMAC, HKDF, Ed25519, ES256 via aws-lc-rs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true
