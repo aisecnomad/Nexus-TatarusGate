@@ -21,8 +21,9 @@ pub(crate) fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut out = [0u8; N];
-    for (slot, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
-        let [hi, lo] = pair else { return None };
+    // The length is 2 * N, so there are N pairs and no remainder.
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    for (slot, [hi, lo]) in out.iter_mut().zip(pairs) {
         *slot = (nibble(*hi)? << 4) | nibble(*lo)?;
     }
     Some(out)

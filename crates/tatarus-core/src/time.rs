@@ -164,13 +164,21 @@ impl ManualClock {
     /// Moves the clock forward.
     pub fn advance(&self, d: Duration) {
         let millis = i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
-        // `fetch_update` with a saturating add never fails: the closure always
-        // returns `Some`.
-        let _previous = self
-            .0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                Some(v.saturating_add(millis))
-            });
+        // A compare-exchange loop and not `fetch_update`, which newer toolchains
+        // deprecate under another name. The saturating add never fails, so the
+        // loop ends as soon as no other thread moved the clock in between.
+        let mut current = self.0.load(Ordering::SeqCst);
+        loop {
+            match self.0.compare_exchange_weak(
+                current,
+                current.saturating_add(millis),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(seen) => current = seen,
+            }
+        }
     }
 }
 
@@ -275,6 +283,35 @@ mod tests {
                 (expected.0 + 1, 1, 1)
             };
         }
+    }
+
+    #[test]
+    fn concurrent_advances_are_all_counted() {
+        // No advance may be lost to a race, and one near the top of the range
+        // saturates and does not wrap. The threads start together, so that a
+        // read-modify-write that is not atomic loses updates on every run.
+        const THREADS: usize = 16;
+        let clock = std::sync::Arc::new(ManualClock::new(UnixMillis(0)));
+        let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let clock = std::sync::Arc::clone(&clock);
+                let start = std::sync::Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    for _ in 0..5_000 {
+                        clock.advance(Duration::from_millis(1));
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(clock.now(), UnixMillis(80_000));
+        clock.set(UnixMillis(i64::MAX - 1));
+        clock.advance(Duration::from_millis(10));
+        assert_eq!(clock.now(), UnixMillis(i64::MAX));
     }
 
     #[test]

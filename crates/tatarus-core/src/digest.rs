@@ -47,12 +47,10 @@ impl Sha256Digest {
             return Err(DigestParseError);
         }
         let mut out = [0u8; 32];
-        for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-            let (hi, lo) = match pair {
-                [hi, lo] => (nibble(*hi)?, nibble(*lo)?),
-                _ => return Err(DigestParseError),
-            };
-            *slot = (hi << 4) | lo;
+        // The length is 64, so there are 32 pairs and no remainder.
+        let (pairs, _) = bytes.as_chunks::<2>();
+        for (slot, [hi, lo]) in out.iter_mut().zip(pairs) {
+            *slot = (nibble(*hi)? << 4) | nibble(*lo)?;
         }
         Ok(Self(out))
     }

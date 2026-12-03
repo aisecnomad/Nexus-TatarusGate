@@ -264,24 +264,36 @@ charset_id!(
     ///
     /// The form is an RFC 1123 DNS label: 1 to 63 characters of lowercase
     /// letters, digits and hyphens, starting and ending with a letter or digit.
-    Namespace, "namespace", 1..=63,
-    |b, i, len| b.is_ascii_lowercase() || b.is_ascii_digit() || (b == b'-' && i != 0 && i.saturating_add(1) != len),
+    Namespace,
+    "namespace",
+    1..=63,
+    |b, i, len| b.is_ascii_lowercase()
+        || b.is_ascii_digit()
+        || (b == b'-' && i != 0 && i.saturating_add(1) != len),
     "must be an RFC 1123 label: lowercase letters, digits and inner hyphens"
 );
 
 charset_id!(
     /// The name of a Registry entry: an agent, a tool server or another
     /// backend. Same form as [`Namespace`].
-    BackendName, "backend name", 1..=63,
-    |b, i, len| b.is_ascii_lowercase() || b.is_ascii_digit() || (b == b'-' && i != 0 && i.saturating_add(1) != len),
+    BackendName,
+    "backend name",
+    1..=63,
+    |b, i, len| b.is_ascii_lowercase()
+        || b.is_ascii_digit()
+        || (b == b'-' && i != 0 && i.saturating_add(1) != len),
     "must be an RFC 1123 label: lowercase letters, digits and inner hyphens"
 );
 
 charset_id!(
     /// The name of a route on an enforcement point. Same form as
     /// [`Namespace`].
-    RouteId, "route id", 1..=63,
-    |b, i, len| b.is_ascii_lowercase() || b.is_ascii_digit() || (b == b'-' && i != 0 && i.saturating_add(1) != len),
+    RouteId,
+    "route id",
+    1..=63,
+    |b, i, len| b.is_ascii_lowercase()
+        || b.is_ascii_digit()
+        || (b == b'-' && i != 0 && i.saturating_add(1) != len),
     "must be an RFC 1123 label: lowercase letters, digits and inner hyphens"
 );
 
@@ -293,7 +305,9 @@ charset_id!(
     /// outside it cannot be registered, which is the intended result: the name
     /// is shown to approvers and written into receipts, and must not be able to
     /// carry markup, whitespace or look-alike characters.
-    ToolName, "tool name", 1..=128,
+    ToolName,
+    "tool name",
+    1..=128,
     |b, i, len| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.',
     "must be ASCII letters, digits, '_', '-' or '.'"
 );
@@ -302,7 +316,9 @@ charset_id!(
     /// A key identifier, as it appears in a JOSE `kid` header and in a DSSE
     /// `keyid`. 1 to 128 characters of ASCII letters, digits, `_`, `-`, `.`
     /// and `:`.
-    KeyId, "key id", 1..=128,
+    KeyId,
+    "key id",
+    1..=128,
     |b, i, len| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b':',
     "must be ASCII letters, digits, '_', '-', '.' or ':'"
 );
@@ -314,8 +330,12 @@ charset_id!(
     /// The form is an RFC 1123 DNS label (a Kubernetes UID is a lowercase
     /// UUID, which is one), because the instance travels in the certificate as
     /// a DNS name: see [`PodUid::to_dns_san`].
-    PodUid, "pod uid", 1..=63,
-    |b, i, len| b.is_ascii_lowercase() || b.is_ascii_digit() || (b == b'-' && i != 0 && i.saturating_add(1) != len),
+    PodUid,
+    "pod uid",
+    1..=63,
+    |b, i, len| b.is_ascii_lowercase()
+        || b.is_ascii_digit()
+        || (b == b'-' && i != 0 && i.saturating_add(1) != len),
     "must be an RFC 1123 label: lowercase letters, digits and inner hyphens"
 );
 
@@ -350,7 +370,9 @@ impl PodUid {
 
 charset_id!(
     /// A W3C trace ID: 32 lowercase hexadecimal characters, not all zero.
-    TraceId, "trace id", 32..=32,
+    TraceId,
+    "trace id",
+    32..=32,
     |b, i, len| is_lower_hex(b),
     "must be 32 lowercase hexadecimal characters"
 );
@@ -364,8 +386,12 @@ charset_id!(
     /// scope of a backend to the tools it covers, and the Token Service
     /// narrows authority on typed grants (backend and scope together), never
     /// by comparing scope strings across audiences.
-    ScopeName, "scope name", 1..=64,
-    |b, i, len| b.is_ascii_lowercase() || b.is_ascii_digit() || (i != 0 && (b == b':' || b == b'.' || b == b'_' || b == b'-')),
+    ScopeName,
+    "scope name",
+    1..=64,
+    |b, i, len| b.is_ascii_lowercase()
+        || b.is_ascii_digit()
+        || (i != 0 && (b == b':' || b == b'.' || b == b'_' || b == b'-')),
     "must be lowercase letters, digits, ':', '.', '_' or '-', starting with a letter or digit"
 );
 
@@ -376,7 +402,9 @@ charset_id!(
     ///
     /// It is never an e-mail address or a name. Two-person rules count
     /// distinct values of this type, so one person with two keys counts once.
-    PersonId, "person id", 1..=128,
+    PersonId,
+    "person id",
+    1..=128,
     |b, i, len| b.is_ascii_alphanumeric() || b == b':' || b == b'.' || b == b'_' || b == b'-',
     "must be ASCII letters, digits, ':', '.', '_' or '-'"
 );
@@ -384,8 +412,12 @@ charset_id!(
 charset_id!(
     /// The name of an approver group or of a rota. Same form as
     /// [`Namespace`].
-    GroupName, "group name", 1..=63,
-    |b, i, len| b.is_ascii_lowercase() || b.is_ascii_digit() || (b == b'-' && i != 0 && i.saturating_add(1) != len),
+    GroupName,
+    "group name",
+    1..=63,
+    |b, i, len| b.is_ascii_lowercase()
+        || b.is_ascii_digit()
+        || (b == b'-' && i != 0 && i.saturating_add(1) != len),
     "must be an RFC 1123 label: lowercase letters, digits and inner hyphens"
 );
 

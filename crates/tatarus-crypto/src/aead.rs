@@ -100,15 +100,21 @@ impl SealingKey {
     pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, AeadError> {
         // Count before sealing, so that concurrent callers cannot pass the
         // limit together.
-        self.seals
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                if count < MAX_SEALS_PER_KEY {
-                    Some(count.saturating_add(1))
-                } else {
-                    None
-                }
-            })
-            .map_err(|_| AeadError::KeyExhausted)?;
+        let mut count = self.seals.load(Ordering::Relaxed);
+        loop {
+            if count >= MAX_SEALS_PER_KEY {
+                return Err(AeadError::KeyExhausted);
+            }
+            match self.seals.compare_exchange_weak(
+                count,
+                count.saturating_add(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(seen) => count = seen,
+            }
+        }
 
         // The buffer holds the plaintext until it is encrypted in place. It
         // is allocated at its final size so it never moves, and is erased if
@@ -320,6 +326,33 @@ mod tests {
         );
         assert_eq!(key.seals.load(Ordering::Relaxed), MAX_SEALS_PER_KEY);
         assert_eq!(key.open(b"aad", &sealed).unwrap().as_slice(), b"plaintext");
+    }
+
+    #[test]
+    fn concurrent_callers_cannot_seal_past_the_limit() {
+        // Eight threads start together and keep sealing until the key refuses.
+        // The count is taken before sealing, so each success owns one slot and
+        // exactly `LEFT` succeed in all. A read-modify-write that is not atomic
+        // lets two threads take one slot: the successes then exceed `LEFT` and
+        // the counter ends below the limit.
+        const LEFT: u64 = 20_000;
+        const THREADS: usize = 8;
+        let key = std::sync::Arc::new(key(9));
+        key.seals.store(MAX_SEALS_PER_KEY - LEFT, Ordering::Relaxed);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let key = std::sync::Arc::clone(&key);
+                let start = std::sync::Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    std::iter::from_fn(|| key.seal(b"aad", b"x").ok()).count()
+                })
+            })
+            .collect();
+        let sealed: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(u64::try_from(sealed).unwrap(), LEFT);
+        assert_eq!(key.seals.load(Ordering::Relaxed), MAX_SEALS_PER_KEY);
     }
 
     #[test]
