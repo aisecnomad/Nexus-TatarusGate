@@ -1,0 +1,401 @@
+//! Shared scaffolding: a certificate authority for node audit keys, builders
+//! for each kind of statement, and signing helpers.
+//!
+//! Everything runs against a manual clock fixed at [`NOW`], so no test
+//! depends on the date.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tatarus_core::{
+    BackendName, Clock, Jti, KeyCustody, ManualClock, OperationId, Outcome, PersonId, PodUid,
+    ResourceUri, ScopeName, Sha256Digest, SpiffeId, Subject, TicketId, ToolName, TrustDomain, Txn,
+    UnixMillis, UserHandle,
+};
+use tatarus_crypto::{
+    AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
+    Signer, SignatureAlgorithm, SigningKey, SoftwareKeyStore, sha256,
+};
+use tatarus_trust::{
+    CertificateRequest, NodeCertificateRequest, NodeChain, TrustRoot, TrustRoots,
+    TrustRootsDocument, WorkingKeyClass, issue_key_certificate, issue_node_certificate,
+};
+use tatarus_wal::reconcile::VerifiedRecords;
+use tatarus_wal::statement::{
+    ApprovalUse, Approver, Approvers, BackendReference, BundleVersions, DispatchIntent,
+    DispatchOutcome, MintKind, MintRecord, RevocationAccepted, RevocationTarget, Scopes,
+};
+use tatarus_wal::{NodeSigner, Statement, VerifiedRecord, WalRecord};
+use tempfile::TempDir;
+
+/// The time every test starts at, as milliseconds since the epoch.
+pub(crate) const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
+/// A long wait that no test is meant to reach: a test that does has hung.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
+
+pub(crate) const DOMAIN: &str = "dev.example";
+
+pub(crate) fn trust_domain() -> TrustDomain {
+    TrustDomain::parse(DOMAIN).unwrap()
+}
+
+pub(crate) fn spiffe(namespace: &str, account: &str) -> SpiffeId {
+    SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/{namespace}/sa/{account}")).unwrap()
+}
+
+/// The workload of the node that writes intents and outcomes.
+pub(crate) fn engine() -> SpiffeId {
+    spiffe("gateway", "engine")
+}
+
+/// The workload of the Token Service.
+pub(crate) fn token_service() -> SpiffeId {
+    spiffe("tatarus-system", "token-service")
+}
+
+pub(crate) fn pod(n: u8) -> PodUid {
+    PodUid::parse(&format!("8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c{n:02}")).unwrap()
+}
+
+pub(crate) fn clock() -> Arc<ManualClock> {
+    Arc::new(ManualClock::new(NOW))
+}
+
+// ---- A key manager that says it holds keys in hardware --------------------
+
+/// A key manager that holds the same keys as a software store and says its
+/// custody is hardware. Only tests can build one: the software store reports
+/// evaluation custody and cannot be configured to say otherwise.
+struct HardwareManager<'a>(&'a SoftwareKeyStore);
+
+impl KeyManager for HardwareManager<'_> {
+    fn custody(&self) -> KeyCustody {
+        KeyCustody::Hardware
+    }
+
+    fn root_public_key(&self, class: RootKeyClass) -> Result<PublicKey, KeyManagerError> {
+        self.0.root_public_key(class)
+    }
+
+    fn sign_with_root(
+        &self,
+        class: RootKeyClass,
+        caller: &SpiffeId,
+        message: &[u8],
+    ) -> Result<Vec<u8>, KeyManagerError> {
+        self.0.sign_with_root(class, caller, message)
+    }
+
+    fn derive(
+        &self,
+        master: DerivationMaster,
+        caller: &SpiffeId,
+        info: &[&[u8]],
+    ) -> Result<Secret<32>, KeyManagerError> {
+        self.0.derive(master, caller, info)
+    }
+}
+
+fn access_policy() -> AccessPolicy {
+    let named = |name: &str| spiffe("tatarus-system", name);
+    AccessPolicy {
+        issuer: named("issuer"),
+        revocation: named("revocation"),
+        freshness: named("freshness"),
+        enrolment: named("enrolment"),
+        ledger_checkpoint: named("ledger"),
+        agent_card: named("registry"),
+        argument_hash: named("gateway-hash"),
+        session_seal: named("gateway-session"),
+        approval_code: named("approvals"),
+        subject_map: named("subject-map"),
+    }
+}
+
+// ---- The authority --------------------------------------------------------
+
+/// A certificate authority for node audit keys: pinned roots, an enrolment
+/// signing key and its certificate.
+pub(crate) struct Pki {
+    _dir: TempDir,
+    pub(crate) roots: Arc<TrustRoots>,
+    pub(crate) custody: KeyCustody,
+    enrolment_key: SigningKey,
+    enrolment_cert: tatarus_crypto::dsse::Envelope,
+}
+
+/// A node: its audit key and the chain that certifies it.
+pub(crate) struct Node {
+    pub(crate) key: Arc<SigningKey>,
+    pub(crate) chain: NodeChain,
+    pub(crate) subject: SpiffeId,
+}
+
+impl Pki {
+    /// An authority whose key manager reports `custody` (hardware or
+    /// evaluation).
+    pub(crate) fn new(custody: KeyCustody) -> Self {
+        let dir = TempDir::new().unwrap();
+        let policy = access_policy();
+        let store = SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap();
+        let hardware = HardwareManager(&store);
+        let manager: &dyn KeyManager = match custody {
+            KeyCustody::Hardware => &hardware,
+            _ => &store,
+        };
+        let day = Duration::from_secs(24 * 60 * 60);
+        let roots: Vec<TrustRoot> = [
+            RootKeyClass::Issuer,
+            RootKeyClass::Revocation,
+            RootKeyClass::Freshness,
+            RootKeyClass::Enrolment,
+        ]
+        .into_iter()
+        .map(|class| TrustRoot {
+            class,
+            key: manager.root_public_key(class).unwrap(),
+            not_before: NOW.minus(day),
+            not_after: NOW.plus(day.saturating_mul(100)),
+        })
+        .collect();
+        let document = TrustRootsDocument::new(trust_domain(), 1, custody, roots, Vec::new());
+        let bytes = document.to_canonical_bytes().unwrap();
+        let roots = Arc::new(TrustRoots::load(&bytes, &sha256(&bytes)).unwrap());
+
+        let hour = Duration::from_secs(60 * 60);
+        let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let enrolment_cert = issue_key_certificate(
+            manager,
+            RootKeyClass::Enrolment,
+            &policy.enrolment,
+            CertificateRequest {
+                class: WorkingKeyClass::EnrolmentSigning,
+                key: enrolment_key.public_key(),
+                subject: spiffe("tatarus-system", "enrolment"),
+                pod_uid: None,
+                issued_at: NOW.minus(hour.saturating_mul(2)),
+                not_before: NOW.minus(hour.saturating_mul(2)),
+                not_after: NOW.plus(hour.saturating_mul(10)),
+            },
+        )
+        .unwrap();
+        Self {
+            _dir: dir,
+            roots,
+            custody,
+            enrolment_key,
+            enrolment_cert,
+        }
+    }
+
+    /// A node audit key for `subject`, valid from an hour before [`NOW`] for
+    /// ten hours.
+    pub(crate) fn node(&self, subject: &SpiffeId) -> Node {
+        self.node_with(subject, None, NOW.minus(HOUR), NOW.plus(HOUR.saturating_mul(9)))
+    }
+
+    /// A node audit key with an explicit pod instance and window.
+    pub(crate) fn node_with(
+        &self,
+        subject: &SpiffeId,
+        pod_uid: Option<PodUid>,
+        not_before: UnixMillis,
+        not_after: UnixMillis,
+    ) -> Node {
+        let key = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+        self.node_for_key(key, subject, pod_uid, not_before, not_after)
+    }
+
+    /// A chain for a key the caller made, which may be of any algorithm.
+    pub(crate) fn node_for_key(
+        &self,
+        key: Arc<SigningKey>,
+        subject: &SpiffeId,
+        pod_uid: Option<PodUid>,
+        not_before: UnixMillis,
+        not_after: UnixMillis,
+    ) -> Node {
+        let chain = issue_node_certificate(
+            &self.enrolment_key,
+            &self.enrolment_cert,
+            NodeCertificateRequest {
+                key: key.public_key(),
+                subject: subject.clone(),
+                pod_uid,
+                issued_at: NOW.minus(HOUR),
+                not_before,
+                not_after,
+            },
+        )
+        .unwrap();
+        Node {
+            key,
+            chain,
+            subject: subject.clone(),
+        }
+    }
+
+    /// The key certified by the enrolment certificate, which is not a node
+    /// audit key.
+    pub(crate) fn enrolment_certified(&self) -> tatarus_trust::CertifiedKey {
+        tatarus_trust::verify_key_certificate(
+            &self.enrolment_cert,
+            &self.roots,
+            WorkingKeyClass::EnrolmentSigning,
+            NOW,
+        )
+        .unwrap()
+    }
+
+    /// The signer a node uses to write records.
+    pub(crate) fn signer(&self, node: &Node) -> NodeSigner {
+        let key: Arc<dyn Signer> = node.key.clone();
+        NodeSigner::new(key, node.chain.clone(), &self.roots, NOW).unwrap()
+    }
+
+    /// Signs `statement` as `node`, with the chain attached, as a writer
+    /// would.
+    pub(crate) fn sign(&self, node: &Node, statement: &Statement) -> WalRecord {
+        let clock: &dyn Clock = &ManualClock::new(NOW);
+        self.signer(node).sign(statement, clock).unwrap()
+    }
+
+    /// Signs and verifies, through the path a reader uses.
+    pub(crate) fn verified(&self, node: &Node, statement: &Statement) -> VerifiedRecord {
+        self.sign(node, statement)
+            .verify_with_chain(&node.chain, &self.roots, NOW)
+            .unwrap()
+    }
+}
+
+pub(crate) const HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// Sorts verified records for the reconciliation tests.
+pub(crate) fn sorted(records: impl IntoIterator<Item = VerifiedRecord>) -> VerifiedRecords {
+    VerifiedRecords::from_verified(records)
+}
+
+// ---- Statements -----------------------------------------------------------
+
+pub(crate) fn op(n: u8) -> OperationId {
+    OperationId::parse(&format!("op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a{n:04x}")).unwrap()
+}
+
+pub(crate) fn jti(n: u8) -> Jti {
+    Jti::parse(&format!("5b1d7a20-61e8-4d1f-8c2b-7e3f1a5b{n:04x}")).unwrap()
+}
+
+pub(crate) fn txn(n: u8) -> Txn {
+    Txn::parse(&format!("del-6c3e8b30-72f9-4e20-9d3c-8f4a2b6c{n:04x}")).unwrap()
+}
+
+pub(crate) fn digest(n: u8) -> Sha256Digest {
+    Sha256Digest::from_bytes([n; 32])
+}
+
+pub(crate) fn subject() -> Subject {
+    Subject::User(UserHandle::from_bytes([7; 8]))
+}
+
+fn bundles() -> BundleVersions {
+    let platform = tatarus_core::Namespace::parse("platform").unwrap();
+    BundleVersions::new(std::iter::once((platform, 4)).collect()).unwrap()
+}
+
+/// An intent for operation `n`, written by `node` at `time`, whose call must
+/// end at `time` plus one minute.
+pub(crate) fn intent(node: &SpiffeId, n: u8, time: UnixMillis) -> DispatchIntent {
+    DispatchIntent {
+        operation_id: op(n),
+        node: node.clone(),
+        time,
+        txn: txn(1),
+        sub: subject(),
+        actor: spiffe("agents", "assistant"),
+        backend: BackendName::parse("payments").unwrap(),
+        tool: ToolName::parse("pay.create").unwrap(),
+        target: ResourceUri::parse("https://payments.example/v1/pay").unwrap(),
+        request_digest: digest(n),
+        idempotency_key_digest: Some(digest(n.wrapping_add(100))),
+        tool_pin: digest(50),
+        registry_version: 3,
+        policy_bundle_versions: bundles(),
+        revocation_seq: 12,
+        call_deadline: time.plus(Duration::from_secs(60)),
+        high_impact: false,
+        approval_h: None,
+    }
+}
+
+/// As [`intent`], for a high-impact call with an approval.
+pub(crate) fn high_impact_intent(node: &SpiffeId, n: u8, time: UnixMillis) -> DispatchIntent {
+    DispatchIntent {
+        high_impact: true,
+        approval_h: Some(digest(n.wrapping_add(200))),
+        ..intent(node, n, time)
+    }
+}
+
+pub(crate) fn outcome(node: &SpiffeId, n: u8, time: UnixMillis, result: Outcome) -> DispatchOutcome {
+    DispatchOutcome {
+        operation_id: op(n),
+        node: node.clone(),
+        time,
+        outcome: result,
+        backend_reference: Some(BackendReference::parse("pay_0001").unwrap()),
+        response_withheld: false,
+        resolved_by: None,
+    }
+}
+
+pub(crate) fn mint(node: &SpiffeId, token: u8, operation: Option<u8>, time: UnixMillis) -> MintRecord {
+    MintRecord {
+        operation_id: operation.map(op),
+        jti: jti(token),
+        txn: txn(1),
+        node: node.clone(),
+        time,
+        kind: MintKind::Exchange,
+        sub: subject(),
+        actor: spiffe("agents", "assistant"),
+        audience: ResourceUri::parse("https://payments.example/v1").unwrap(),
+        scope: Scopes::new(std::iter::once(ScopeName::parse("payments:write").unwrap()).collect())
+            .unwrap(),
+        hops_left: 1,
+        approval_h: None,
+        request_digest: operation.map(digest),
+    }
+}
+
+pub(crate) fn approval_use(n: u8, time: UnixMillis, key_id: tatarus_core::KeyId) -> ApprovalUse {
+    ApprovalUse {
+        ticket_id: TicketId::parse("apr-7d4f9c40-83a0-4f31-8e4d-9a5b3c7d0001").unwrap(),
+        h: digest(n.wrapping_add(200)),
+        txn: txn(1),
+        approvers: Approvers::new(vec![Approver {
+            person: PersonId::parse("person:alice").unwrap(),
+            key_id,
+        }])
+        .unwrap(),
+        time,
+        operation_id: op(n),
+    }
+}
+
+pub(crate) fn revocation(time: UnixMillis) -> RevocationAccepted {
+    RevocationAccepted {
+        entry_digest: digest(77),
+        sequence: 41,
+        target: RevocationTarget::Txn(txn(1)),
+        time,
+        stored_in_database: false,
+    }
+}
+
+/// A key identifier, for the places that need one.
+pub(crate) fn key_id() -> tatarus_core::KeyId {
+    SigningKey::generate(SignatureAlgorithm::Es256)
+        .unwrap()
+        .public_key()
+        .key_id()
+}
