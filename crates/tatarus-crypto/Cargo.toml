@@ -1,0 +1,29 @@
+[package]
+name = "tatarus-crypto"
+description = "The one cryptography module of Nexus TatarusGate: digests, MACs, signatures, DSSE, JWS and the key manager interface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

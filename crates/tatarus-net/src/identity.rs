@@ -1,0 +1,569 @@
+//! This workload's own identity: its certificate, its private key and the
+//! trust bundle it verifies peers against.
+//!
+//! A workload certificate lives for one hour, so the identity is replaced many
+//! times in the life of a process. [`IdentitySource`] holds the current one,
+//! and every TLS handshake reads it afresh. A replacement is accepted only as
+//! a whole and only when it is valid; otherwise the previous identity stays in
+//! place until it expires, after which the node stops serving (Architecture
+//! specification, "Identity and trust", identity rule 7).
+
+use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use rustls::RootCertStore;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::ClientCertVerifier;
+use rustls::sign::CertifiedKey;
+use tatarus_core::{Clock, PodUid, Sha256Digest, SpiffeId, UnixMillis};
+use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+use crate::peer::{PeerIdentity, PeerIdentityError};
+use crate::tls::provider;
+
+/// The largest identity file that is read, in bytes. A certificate chain or a
+/// trust bundle of this size is already far beyond anything an issuer writes.
+pub const MAX_IDENTITY_FILE_BYTES: usize = 1024 * 1024;
+/// The most certificates in the chain a workload presents: the leaf and its
+/// intermediates.
+pub const MAX_CHAIN_CERTIFICATES: usize = 8;
+/// The most trust anchors in a bundle.
+pub const MAX_BUNDLE_CERTIFICATES: usize = 64;
+/// The shortest interval at which [`IdentitySource::spawn_reloader`] polls.
+pub const MIN_RELOAD_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Which of the three parts of an identity an error is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityPart {
+    /// The certificate chain the workload presents.
+    CertificateChain,
+    /// The private key of the leaf certificate.
+    PrivateKey,
+    /// The trust bundle peers are verified against.
+    TrustBundle,
+}
+
+impl fmt::Display for IdentityPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::CertificateChain => "certificate chain",
+            Self::PrivateKey => "private key",
+            Self::TrustBundle => "trust bundle",
+        })
+    }
+}
+
+/// Why identity material was not accepted.
+///
+/// No variant carries file contents. A message names the part and, for a
+/// file, its path from configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum IdentityError {
+    /// A file could not be opened or read.
+    #[error("cannot read the {part} file {path:?}")]
+    Read {
+        /// Which part the file holds.
+        part: IdentityPart,
+        /// The path from configuration.
+        path: PathBuf,
+        /// The operating system's error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A path does not name a regular file.
+    #[error("the {part} path {path:?} is not a regular file")]
+    NotAFile {
+        /// Which part the file holds.
+        part: IdentityPart,
+        /// The path from configuration.
+        path: PathBuf,
+    },
+    /// The private key file can be read by its group or by everyone.
+    #[error(
+        "the private key file {path:?} has mode {mode:03o}; group and others must have no access"
+    )]
+    KeyFilePermissions {
+        /// The path from configuration.
+        path: PathBuf,
+        /// The permission bits that were found.
+        mode: u32,
+    },
+    /// A file or a PEM document is larger than [`MAX_IDENTITY_FILE_BYTES`].
+    #[error("the {part} is larger than {MAX_IDENTITY_FILE_BYTES} bytes")]
+    TooLarge {
+        /// Which part is too large.
+        part: IdentityPart,
+    },
+    /// A PEM document is malformed.
+    #[error("the {part} is not valid PEM")]
+    Pem {
+        /// Which part is malformed.
+        part: IdentityPart,
+    },
+    /// A PEM document holds no item of the expected kind.
+    #[error("the {part} is empty")]
+    Empty {
+        /// Which part is empty.
+        part: IdentityPart,
+    },
+    /// A PEM document holds more items than the limit for its kind, or more
+    /// than one private key.
+    #[error("the {part} holds too many items")]
+    TooMany {
+        /// Which part holds too many items.
+        part: IdentityPart,
+    },
+    /// The private key is not of a supported type.
+    #[error("the private key is not a supported RSA, ECDSA or EdDSA key")]
+    UnsupportedKey,
+    /// The private key does not belong to the leaf certificate, or the two
+    /// could not be compared.
+    #[error("the private key does not match the leaf certificate")]
+    KeyMismatch,
+    /// A certificate in the trust bundle is not a usable trust anchor.
+    #[error("certificate {index} of the trust bundle is not a usable trust anchor")]
+    BadTrustAnchor {
+        /// The position of the certificate in the bundle, from zero.
+        index: usize,
+    },
+    /// The leaf certificate is not an X.509-SVID.
+    #[error("the leaf certificate is not a workload certificate")]
+    NotAWorkloadCertificate(#[source] PeerIdentityError),
+    /// The source was built from an identity in memory and has no files to
+    /// read again.
+    #[error("this identity source is not backed by files")]
+    NotFileBacked,
+}
+
+/// Where the three parts of an identity are on disk, as PEM files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityPaths {
+    /// The certificate chain: the leaf first, then any intermediates.
+    pub certificate_chain: PathBuf,
+    /// The private key of the leaf. Group and others must have no access.
+    pub private_key: PathBuf,
+    /// The trust bundle: the certificate authorities peers are verified
+    /// against.
+    pub trust_bundle: PathBuf,
+}
+
+/// One generation of this workload's identity.
+///
+/// A value exists only when the certificate chain parsed, the private key
+/// matches the leaf, the leaf is a well-formed X.509-SVID and the trust bundle
+/// holds at least one usable anchor.
+pub struct WorkloadIdentity {
+    certified_key: Arc<CertifiedKey>,
+    roots: Arc<RootCertStore>,
+    client_chain_verifier: Arc<dyn ClientCertVerifier>,
+    bundle: Vec<CertificateDer<'static>>,
+    own: PeerIdentity,
+}
+
+impl WorkloadIdentity {
+    /// Parses an identity from three PEM documents.
+    ///
+    /// The private key is used for signing only and is never returned. The
+    /// decoded copy made here is wiped before this function returns; the
+    /// caller remains responsible for its own buffer.
+    ///
+    /// # Errors
+    /// Returns [`IdentityError`] when a document is not valid PEM, is empty
+    /// or too large, the key does not match the leaf certificate, the leaf is
+    /// not a workload certificate, or the bundle has no usable anchor.
+    pub fn from_pem(cert_chain: &[u8], key: &[u8], bundle: &[u8]) -> Result<Self, IdentityError> {
+        let chain = certificates(
+            cert_chain,
+            IdentityPart::CertificateChain,
+            MAX_CHAIN_CERTIFICATES,
+        )?;
+        let bundle = certificates(bundle, IdentityPart::TrustBundle, MAX_BUNDLE_CERTIFICATES)?;
+        let signing_key = signing_key(key)?;
+
+        let certified_key = CertifiedKey::new(chain, signing_key);
+        // `keys_match` compares the public key of the leaf with the public
+        // key derived from the private key. Any failure, including "could not
+        // compare", is a refusal: an identity whose key is unproven would
+        // only fail later, in every handshake.
+        certified_key
+            .keys_match()
+            .map_err(|_| IdentityError::KeyMismatch)?;
+        let leaf = certified_key.cert.first().ok_or(IdentityError::Empty {
+            part: IdentityPart::CertificateChain,
+        })?;
+        // The leaf is this workload's own certificate, read from its own
+        // configuration, so its contents are trusted here without a chain
+        // check. Peers validate the chain when it is presented to them.
+        let own = PeerIdentity::from_validated_leaf(leaf)
+            .map_err(IdentityError::NotAWorkloadCertificate)?;
+
+        let mut roots = RootCertStore::empty();
+        for (index, anchor) in bundle.iter().enumerate() {
+            roots
+                .add(anchor.clone())
+                .map_err(|_| IdentityError::BadTrustAnchor { index })?;
+        }
+        let roots = Arc::new(roots);
+        // rustls' own verifier does the chain validation of client
+        // certificates. It is built here, once per generation, because it is
+        // tied to the bundle. Client authentication is mandatory: only
+        // `allow_unauthenticated` would relax that, and it is not called.
+        let client_chain_verifier =
+            WebPkiClientVerifier::builder_with_provider(roots.clone(), provider())
+                .build()
+                .map_err(|_| IdentityError::Empty {
+                    part: IdentityPart::TrustBundle,
+                })?;
+
+        Ok(Self {
+            certified_key: Arc::new(certified_key),
+            roots,
+            client_chain_verifier,
+            bundle,
+            own,
+        })
+    }
+
+    /// Reads and parses an identity from three PEM files.
+    ///
+    /// # Errors
+    /// Returns [`IdentityError::KeyFilePermissions`] when the private key
+    /// file is accessible to its group or to others, and otherwise as
+    /// [`WorkloadIdentity::from_pem`] or for a file that cannot be read.
+    pub fn from_files(paths: &IdentityPaths) -> Result<Self, IdentityError> {
+        let chain = read_bounded(&paths.certificate_chain, IdentityPart::CertificateChain)?;
+        let bundle = read_bounded(&paths.trust_bundle, IdentityPart::TrustBundle)?;
+        let key = read_bounded(&paths.private_key, IdentityPart::PrivateKey)?;
+        Self::from_pem(&chain, &key, &bundle)
+    }
+
+    /// The SPIFFE ID in this workload's own certificate.
+    #[must_use]
+    pub fn spiffe_id(&self) -> &SpiffeId {
+        self.own.spiffe_id()
+    }
+
+    /// The pod instance in this workload's own certificate, if it names one.
+    #[must_use]
+    pub fn pod_uid(&self) -> Option<&PodUid> {
+        self.own.pod_uid()
+    }
+
+    /// SHA-256 over this workload's own leaf certificate: the value a
+    /// certificate-bound token issued to this workload is bound to.
+    #[must_use]
+    pub fn certificate_thumbprint(&self) -> &Sha256Digest {
+        self.own.certificate_thumbprint()
+    }
+
+    /// When this workload's own certificate expires.
+    #[must_use]
+    pub fn not_after(&self) -> UnixMillis {
+        self.own.not_after()
+    }
+
+    pub(crate) fn roots(&self) -> &RootCertStore {
+        &self.roots
+    }
+
+    pub(crate) fn client_chain_verifier(&self) -> &dyn ClientCertVerifier {
+        self.client_chain_verifier.as_ref()
+    }
+
+    /// Whether the public parts are the same as `other`'s: the certificate
+    /// chain and the trust bundle.
+    fn same_public_material(
+        &self,
+        chain: &[CertificateDer<'_>],
+        bundle: &[CertificateDer<'_>],
+    ) -> bool {
+        self.certified_key.cert.as_slice() == chain && self.bundle.as_slice() == bundle
+    }
+}
+
+impl fmt::Debug for WorkloadIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkloadIdentity")
+            .field("spiffe_id", self.own.spiffe_id())
+            .field("pod_uid", &self.own.pod_uid())
+            .field("certificate_thumbprint", self.own.certificate_thumbprint())
+            .field("not_after", &self.own.not_after())
+            .field("chain_certificates", &self.certified_key.cert.len())
+            .field("trust_anchors", &self.bundle.len())
+            .field("private_key", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Holds the current [`WorkloadIdentity`] and replaces it on reload.
+///
+/// The TLS configurations built by this crate keep a reference to the source
+/// and read the current identity at every handshake, so a reload takes effect
+/// on the next connection without a restart.
+pub struct IdentitySource {
+    current: watch::Sender<Arc<WorkloadIdentity>>,
+    paths: Option<IdentityPaths>,
+    clock: Arc<dyn Clock>,
+}
+
+impl IdentitySource {
+    /// A source that holds one identity and has no files to reload from.
+    /// For tests, and for a caller that fetches identities some other way and
+    /// builds a new source for each.
+    #[must_use]
+    pub fn fixed(identity: WorkloadIdentity, clock: Arc<dyn Clock>) -> Arc<Self> {
+        let (current, _) = watch::channel(Arc::new(identity));
+        Arc::new(Self {
+            current,
+            paths: None,
+            clock,
+        })
+    }
+
+    /// Loads the identity from files and remembers the paths for reloading.
+    ///
+    /// `clock` is the time every certificate is judged against: this
+    /// workload's own, before it is presented, and each peer's, when it is
+    /// verified.
+    ///
+    /// # Errors
+    /// As [`WorkloadIdentity::from_files`]. A node that cannot load its
+    /// identity at start-up must exit.
+    pub fn from_files(
+        paths: IdentityPaths,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Arc<Self>, IdentityError> {
+        let identity = WorkloadIdentity::from_files(&paths)?;
+        let (current, _) = watch::channel(Arc::new(identity));
+        Ok(Arc::new(Self {
+            current,
+            paths: Some(paths),
+            clock,
+        }))
+    }
+
+    /// The identity in use now.
+    #[must_use]
+    pub fn current(&self) -> Arc<WorkloadIdentity> {
+        self.current.borrow().clone()
+    }
+
+    /// A receiver that is notified each time the identity is replaced.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<Arc<WorkloadIdentity>> {
+        self.current.subscribe()
+    }
+
+    /// The clock certificates are judged against.
+    #[must_use]
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// The current certificate and key, unless the certificate has expired.
+    ///
+    /// An expired certificate is never presented. A peer would refuse it
+    /// anyway; declining here makes "a node whose rotation lapses stops
+    /// serving" a property of this node and not of its peers' diligence.
+    pub(crate) fn presentable(&self) -> Option<Arc<CertifiedKey>> {
+        let identity = self.current();
+        if identity.own.is_expired_at(self.clock.now()) {
+            tracing::error!(
+                spiffe_id = %identity.spiffe_id(),
+                not_after = identity.not_after().as_millis(),
+                "own workload certificate has expired; refusing to present it"
+            );
+            return None;
+        }
+        Some(identity.certified_key.clone())
+    }
+
+    /// Reads the files again and replaces the identity.
+    ///
+    /// The replacement happens only when all three files parse, the key
+    /// matches the certificate and the bundle is usable. On any error the
+    /// previous identity stays in use and the error is returned. Blocking
+    /// file I/O: call it from a blocking context.
+    ///
+    /// # Errors
+    /// Returns [`IdentityError::NotFileBacked`] for a source built with
+    /// [`IdentitySource::fixed`], and otherwise as
+    /// [`WorkloadIdentity::from_files`].
+    pub fn reload(&self) -> Result<(), IdentityError> {
+        let paths = self.paths.as_ref().ok_or(IdentityError::NotFileBacked)?;
+        let identity = Arc::new(WorkloadIdentity::from_files(paths)?);
+        tracing::info!(
+            spiffe_id = %identity.spiffe_id(),
+            certificate_thumbprint = %identity.certificate_thumbprint(),
+            not_after = identity.not_after().as_millis(),
+            "workload identity replaced"
+        );
+        self.current.send_replace(identity);
+        Ok(())
+    }
+
+    /// Reloads when the certificate chain or the trust bundle on disk differs
+    /// from the one in use. Returns whether the identity was replaced.
+    ///
+    /// The private key is not read to decide this: a key that changes while
+    /// its certificate stays the same can no longer match it.
+    fn reload_if_changed(&self) -> Result<bool, IdentityError> {
+        let paths = self.paths.as_ref().ok_or(IdentityError::NotFileBacked)?;
+        let chain = certificates(
+            &read_bounded(&paths.certificate_chain, IdentityPart::CertificateChain)?,
+            IdentityPart::CertificateChain,
+            MAX_CHAIN_CERTIFICATES,
+        )?;
+        let bundle = certificates(
+            &read_bounded(&paths.trust_bundle, IdentityPart::TrustBundle)?,
+            IdentityPart::TrustBundle,
+            MAX_BUNDLE_CERTIFICATES,
+        )?;
+        if self.current().same_public_material(&chain, &bundle) {
+            return Ok(false);
+        }
+        self.reload().map(|()| true)
+    }
+
+    /// Starts a task that polls the files every `interval` and reloads when
+    /// they have changed. Must be called inside a Tokio runtime.
+    ///
+    /// A failed reload is logged and the previous identity stays in use; the
+    /// next poll tries again. The task ends when the last reference to the
+    /// source is dropped, or when the returned handle is aborted. Intervals
+    /// shorter than [`MIN_RELOAD_INTERVAL`] are raised to it.
+    pub fn spawn_reloader(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let source: Weak<Self> = Arc::downgrade(self);
+        let period = interval.max(MIN_RELOAD_INTERVAL);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(source) = source.upgrade() else {
+                    return;
+                };
+                // File I/O blocks, so it runs off the async worker threads.
+                let outcome = tokio::task::spawn_blocking(move || source.reload_if_changed()).await;
+                match outcome {
+                    Ok(Ok(_replaced)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "identity reload failed; keeping the previous identity");
+                    }
+                    Err(join_error) => {
+                        tracing::error!(%join_error, "identity reload task failed");
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl fmt::Debug for IdentitySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdentitySource")
+            .field("current", &*self.current.borrow())
+            .field("paths", &self.paths)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parses every certificate in a PEM document, up to `max`.
+fn certificates(
+    pem: &[u8],
+    part: IdentityPart,
+    max: usize,
+) -> Result<Vec<CertificateDer<'static>>, IdentityError> {
+    if pem.len() > MAX_IDENTITY_FILE_BYTES {
+        return Err(IdentityError::TooLarge { part });
+    }
+    let mut out = Vec::new();
+    for item in CertificateDer::pem_slice_iter(pem) {
+        // The parser's own error can quote a line of the input, so it is not
+        // carried along.
+        let certificate = item.map_err(|_| IdentityError::Pem { part })?;
+        if out.len() >= max {
+            return Err(IdentityError::TooMany { part });
+        }
+        out.push(certificate);
+    }
+    if out.is_empty() {
+        return Err(IdentityError::Empty { part });
+    }
+    Ok(out)
+}
+
+/// Parses the one private key in a PEM document into a signing key.
+fn signing_key(pem: &[u8]) -> Result<Arc<dyn rustls::sign::SigningKey>, IdentityError> {
+    let part = IdentityPart::PrivateKey;
+    if pem.len() > MAX_IDENTITY_FILE_BYTES {
+        return Err(IdentityError::TooLarge { part });
+    }
+    let mut keys = PrivateKeyDer::pem_slice_iter(pem);
+    // The decoded key is wiped when this binding goes out of scope. The
+    // signing key built from it lives inside the cryptographic library, which
+    // clears its own copy when the key is freed.
+    let key = Zeroizing::new(
+        keys.next()
+            .ok_or(IdentityError::Empty { part })?
+            .map_err(|_| IdentityError::Pem { part })?,
+    );
+    // Exactly one key: with two, which one is "the" key would depend on the
+    // reader.
+    if let Some(extra) = keys.next() {
+        drop(extra.map(Zeroizing::new));
+        return Err(IdentityError::TooMany { part });
+    }
+    rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
+        .map_err(|_| IdentityError::UnsupportedKey)
+}
+
+/// Reads a whole file, refusing one that is not a regular file, is too large
+/// or, for the private key, is accessible to anyone but its owner.
+fn read_bounded(path: &Path, part: IdentityPart) -> Result<Zeroizing<Vec<u8>>, IdentityError> {
+    let read_error = |source| IdentityError::Read {
+        part,
+        path: path.to_owned(),
+        source,
+    };
+    let file = File::open(path).map_err(read_error)?;
+    // The checks use the metadata of the open handle, so they describe the
+    // file that is then read and not whatever the path names a moment later.
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(IdentityError::NotAFile {
+            part,
+            path: path.to_owned(),
+        });
+    }
+    if part == IdentityPart::PrivateKey {
+        let mode = metadata.mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(IdentityError::KeyFilePermissions {
+                path: path.to_owned(),
+                mode,
+            });
+        }
+    }
+    // One byte more than the limit is read so that "exactly at the limit"
+    // and "over it" can be told apart without trusting the reported size.
+    let limit = u64::try_from(MAX_IDENTITY_FILE_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut contents = Zeroizing::new(Vec::new());
+    file.take(limit)
+        .read_to_end(&mut contents)
+        .map_err(read_error)?;
+    if contents.len() > MAX_IDENTITY_FILE_BYTES {
+        return Err(IdentityError::TooLarge { part });
+    }
+    Ok(contents)
+}

@@ -1,0 +1,4 @@
+# Test vectors are compared byte for byte. Several are deliberately not valid
+# UTF-8, end without a newline or use CR line endings, so Git must never
+# normalise them.
+* -text

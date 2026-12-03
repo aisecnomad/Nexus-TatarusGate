@@ -1,0 +1,63 @@
+# Deviations from the architecture specification
+
+This is the reference list of places where the Rust workspace does something
+other than what the architecture specification prescribes, and of what the
+specification asks for that this release does not build. Each deviation
+links to the decision record that argues for it. If something here is wrong,
+the code is what runs. Read the code and fix this page.
+
+## Where the implementation differs
+
+| # | Specification says | This release does | Why | Record |
+| --- | --- | --- | --- | --- |
+| D1 | The gateway is a thin fork of agentgateway, or unmodified Envoy with its external-authorization and external-processing filters. | A native Rust reverse proxy for MCP over Streamable HTTP, the Standalone topology. | The fork needs hooks that are not upstream, and neither data plane could be built and tested to the standard of the rest of the product. | [0003](../adr/0003-native-reference-enforcement-point.md) |
+| D2 | The Engine is a separate process in the same pod, reached over a local socket. | The Engine is a library linked into the gateway. | One consumer; the interface is ready for a socket. The process boundary is absent, which is a security cost. | [0003](../adr/0003-native-reference-enforcement-point.md) |
+| D3 | The Token Service and the Revocation service are replicated services on PostgreSQL, and a mint reads the revocation table in its own transaction. | One instance each, state in memory and made durable by a checksummed journal. The Token Service follows the signed revocation stream and checks its copy inside every mint. | No database driver in the two most sensitive processes; single-cluster scope. | [0017](../adr/0017-trust-service-state.md) |
+| D4 | The token exchange is RFC 8693 (form-encoded). | RFC 8693 parameter names in a JSON body, on an internal endpoint. | The request carries structured values that have no natural form encoding. | [0015](../adr/0015-internal-apis.md) |
+| D5 | Tool input schemas are checked as JSON Schema Draft 2020-12. | A documented subset. A schema that uses anything outside it, `pattern` included, does not compile and the tool cannot be registered. | A silently ignored keyword is an unenforced constraint, and a general library adds about fifty crates and a backtracking regex engine to the decision path. | [0014](../adr/0014-argument-schema-validation.md) |
+| D6 | The receipt envelope is compatible with `nexus-symbiote/runtime-receipt/v1` and carries the specification's fields. | A receipt is a v1 record whose `request_digest` commits to a TatarusGate detail record that holds the other fields. | The Nexus-Symbiote verifier accepts exactly the 28 v1 members. | [0009](../adr/0009-receipts.md) |
+| D7 | Receipts and kill entries are verified by the Audit Ledger service. | Offline verification and reconciliation in `tatarusctl`. | The service is not built. | [0002](../adr/0002-scope-of-the-first-release.md) |
+| D8 | Node audit keys are enrolled through the SPIRE-attested path. | The Revocation service issues node certificates to the identity on the mutual-TLS connection. | SPIRE was not available. Enrolment authority sits with a service that is already protected. | [0004](../adr/0004-cryptography-and-key-custody.md) |
+| D9 | Keys live in an HSM or a managed key service. | Only a software key store, which always reports `Evaluation` custody. Binaries built from this repository refuse every high-impact call. | No HSM or KMS to build against. A deployment adds a `KeyManager` adapter. | [0004](../adr/0004-cryptography-and-key-custody.md) |
+| D10 | The identity provider's keys are fetched and refreshed. | A static, pinned JWK set from configuration. | Fetching is a network trust decision that is not built. | [0006](../adr/0006-delegation-tokens-at-a-gateway.md) |
+| D11 | The Approval Verifier signs users in through the identity provider. | The approval link is a bearer capability to view and to start signing. Approving needs the registered authenticator with user verification. | Not built. | [0012](../adr/0012-human-approval.md) |
+| D12 | Delegation of kill authority per namespace. | Kill authority is global, by role. | Not built. | [0011](../adr/0011-revocation-and-freshness.md) |
+| D13 | Publish-time proofs by a solver. | Not built. Cedar's `forbid`-overrides-`permit` semantics carry the floor property, and a bundle with a `permit` in the floor is refused on load. | No solver available. | [0008](../adr/0008-policy-evaluation.md) |
+| D14 | JSON-RPC error `-32080` for refusals. | Emitted, from one constant. MCP 2026-07-28 reserves that range. | The product specification is the contract. | [0013](../adr/0013-mcp-mediation.md) |
+| D15 | The Core licence is MIT (capability table) and Apache-2.0 (licences section). | MIT. | The repository's licence. Pending the maintainer. | [0016](../adr/0016-licence.md) |
+
+## What the specification asks for that is not built
+
+Each item below has requirements in the register under
+`docs/traceability/requirements/` whose status says so.
+
+- Content inspection: classifiers, spotlighting, the deep path and auditor,
+  the content cache, DLP, redaction and tokenisation, MNPI barriers. Receipts
+  record `inspection: not_built`, and a route that requires inspection is
+  refused.
+- A2A mediation, LLM routes and model budgets, semantic caches, OpenAPI
+  translation.
+- The sidecar, middleware, tool-hook and offline-workstation enforcement
+  modes, and the Envoy data plane.
+- The Token Vault, memory mediation and the sandbox runtime, call handles
+  and operation templates beyond the typed-grant and taint rules the kernel
+  enforces.
+- The Approval Broker's delivery integrations (only the `Notifier` interface
+  exists), Secure Payment Confirmation, and approval lanes beyond the
+  state-machine and throughput rules.
+- The Audit Ledger service, search, the administration console, OCSF export
+  and compliance evidence packs.
+- The Kubernetes controller, admission webhooks and the Helm and image
+  packaging.
+- Multi-cluster revocation and the global tier.
+- The OPA advisor and the relationship store.
+- Valkey-backed counters (rate limits and bulkheads are in-process).
+- AgentBOM compilation and the discovery scanner.
+
+## What is not measured
+
+The specification sets performance targets (for example 5 ms p99 for the WAL
+write, a one-second kill, a policy decision budget). The code implements the
+deadlines. Measured numbers, where this repository has them, are in
+`docs/kernel/measurements.md` with the machine they came from. A number that
+is not there has not been measured.

@@ -1,0 +1,25 @@
+[package]
+name = "tatarus-canon"
+description = "Strict JSON parsing and RFC 8785 canonical JSON for Nexus TatarusGate."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ryu-js.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

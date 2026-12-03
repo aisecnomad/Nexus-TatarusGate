@@ -1,0 +1,38 @@
+[package]
+name = "tatarus-net"
+description = "Mutual TLS with SPIFFE identities, and the HTTP server and client plumbing every Nexus TatarusGate service shares."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-webpki.workspace = true
+rustls-pki-types.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+http.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tatarus-devpki.workspace = true
+x509-parser.workspace = true
+tempfile.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

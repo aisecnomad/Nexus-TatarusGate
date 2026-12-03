@@ -1,0 +1,25 @@
+[package]
+name = "tatarus-policy"
+description = "Policy evaluation for Nexus TatarusGate: the Cedar platform floor and team policy, approval holds, and the rule that an error is a deny."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+cedar-policy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

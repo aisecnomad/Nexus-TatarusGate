@@ -1,0 +1,212 @@
+//! Removing the headers a caller could use to claim an identity or a network
+//! position it has not proved.
+//!
+//! Identity comes from the TLS session and from verified tokens. A header
+//! that says who the caller is, or where the request came from, is a claim by
+//! whoever wrote the request (Architecture specification, "Identity and
+//! trust", identity rule 4: "Headers are not identity"). An enforcement point
+//! removes such headers on arrival, before any gate reads the request, and
+//! later sets the ones it vouches for itself.
+
+use http::header::{HeaderMap, HeaderName};
+
+/// The prefix of the forwarding headers a proxy adds: `X-Forwarded-For`,
+/// `-Host`, `-Proto`, `-Port`, `-Prefix`, `-User`, `-Email`, `-Groups`,
+/// `-Client-Cert` and whatever comes next.
+const FORWARDED_PREFIX: &str = "x-forwarded-";
+
+/// The prefix of this product's own headers. A request that arrives with one
+/// either carries a value the receiving service is meant to read, which the
+/// caller of [`strip_untrusted_headers`] names, or is trying to plant a value
+/// that a later hop would take for the gateway's.
+const TATARUS_PREFIX: &str = "x-tatarus-";
+
+/// Headers removed by exact name: the standard forwarding header, and the
+/// headers common proxies and CDNs use to pass on a client address or a
+/// client certificate.
+const EXACT_NAMES: &[&str] = &[
+    "forwarded",
+    "x-real-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "x-original-forwarded-for",
+    "x-envoy-external-address",
+    "x-envoy-peer-metadata",
+    "x-envoy-peer-metadata-id",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "x-client-cert",
+    "x-ssl-client-cert",
+    "ssl-client-cert",
+];
+
+/// Whether a header is removed, given the product headers the caller keeps.
+fn is_untrusted(name: &HeaderName, keep: &[HeaderName]) -> bool {
+    // `HeaderName` is always lower case, so plain comparison is exact.
+    let text = name.as_str();
+    if text.starts_with(TATARUS_PREFIX) {
+        return !keep.contains(name);
+    }
+    text.starts_with(FORWARDED_PREFIX) || EXACT_NAMES.contains(&text)
+}
+
+/// Removes caller-supplied identity and forwarding headers from a request and
+/// returns how many header names were removed.
+///
+/// Removed are `Forwarded`, every `X-Forwarded-*`, `X-Real-IP`, the other
+/// client-address and client-certificate headers listed in this module, and
+/// every `X-Tatarus-*` header that is not in `keep`.
+///
+/// `keep` is the per-call allowlist of product headers the receiving route
+/// reads from its caller, for example the approval ticket header on a retry.
+/// It applies to `X-Tatarus-*` only: a forwarding header cannot be kept.
+///
+/// `Authorization` is not touched. It carries a token that a later gate
+/// verifies, which is the opposite of a claim taken on trust.
+///
+/// A fixed list cannot name every header some proxy somewhere invents. What
+/// makes this safe is the other half of the rule: nothing in this product
+/// reads identity from a header.
+pub fn strip_untrusted_headers(headers: &mut HeaderMap, keep: &[HeaderName]) -> usize {
+    let untrusted: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| is_untrusted(name, keep))
+        .cloned()
+        .collect();
+    for name in &untrusted {
+        // `remove` takes every value of a repeated header with it.
+        headers.remove(name);
+    }
+    untrusted.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use http::HeaderValue;
+
+    use super::*;
+
+    fn map(names: &[&'static str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for name in names {
+            headers.append(
+                HeaderName::from_static(name),
+                HeaderValue::from_static("value"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn each_named_forwarding_header_is_removed() {
+        let named = [
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-forwarded-port",
+            "x-forwarded-prefix",
+            "x-forwarded-user",
+            "x-forwarded-email",
+            "x-forwarded-groups",
+            "x-forwarded-client-cert",
+            "x-forwarded-anything-new",
+            "x-real-ip",
+            "x-client-ip",
+            "x-cluster-client-ip",
+            "x-original-forwarded-for",
+            "x-envoy-external-address",
+            "x-envoy-peer-metadata",
+            "x-envoy-peer-metadata-id",
+            "true-client-ip",
+            "cf-connecting-ip",
+            "x-client-cert",
+            "x-ssl-client-cert",
+            "ssl-client-cert",
+            "x-tatarus-spiffe-id",
+            "x-tatarus-approval-ticket",
+        ];
+        for name in named {
+            let mut headers = map(&[name, "content-type"]);
+            assert_eq!(strip_untrusted_headers(&mut headers, &[]), 1, "{name}");
+            assert!(!headers.contains_key(name), "{name} must be removed");
+            assert!(headers.contains_key("content-type"));
+        }
+    }
+
+    #[test]
+    fn other_headers_are_kept() {
+        let kept = [
+            "authorization",
+            "content-type",
+            "content-length",
+            "accept",
+            "host",
+            "traceparent",
+            "tracestate",
+            "mcp-method",
+            "mcp-session-id",
+            "dpop",
+            "x-request-id",
+            "x-forwardedfor",
+            "x-tatarus",
+            "forwarded-for",
+        ];
+        let mut headers = map(&kept);
+        assert_eq!(strip_untrusted_headers(&mut headers, &[]), 0);
+        assert_eq!(headers.len(), kept.len());
+    }
+
+    #[test]
+    fn a_header_written_in_another_case_is_removed() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_bytes(b"X-FORWARDED-For").unwrap(),
+            HeaderValue::from_static("203.0.113.9"),
+        );
+        headers.insert(
+            HeaderName::from_bytes(b"X-Tatarus-Actor").unwrap(),
+            HeaderValue::from_static("someone"),
+        );
+        assert_eq!(strip_untrusted_headers(&mut headers, &[]), 2);
+        assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn every_value_of_a_repeated_header_is_removed() {
+        let mut headers = map(&[
+            "x-forwarded-for",
+            "x-forwarded-for",
+            "x-forwarded-for",
+            "accept",
+        ]);
+        assert_eq!(strip_untrusted_headers(&mut headers, &[]), 1);
+        assert_eq!(headers.len(), 1);
+        assert!(headers.contains_key("accept"));
+    }
+
+    #[test]
+    fn a_product_header_on_the_allowlist_is_kept_and_the_rest_are_removed() {
+        let keep = [HeaderName::from_static("x-tatarus-approval-ticket")];
+        let mut headers = map(&[
+            "x-tatarus-approval-ticket",
+            "x-tatarus-expected-preview-digest",
+            "x-tatarus-approval-ticket-2",
+        ]);
+        assert_eq!(strip_untrusted_headers(&mut headers, &keep), 2);
+        assert_eq!(headers.len(), 1);
+        assert!(headers.contains_key("x-tatarus-approval-ticket"));
+    }
+
+    #[test]
+    fn the_allowlist_cannot_keep_a_forwarding_header() {
+        let keep = [
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderName::from_static("forwarded"),
+            HeaderName::from_static("x-real-ip"),
+        ];
+        let mut headers = map(&["x-forwarded-for", "forwarded", "x-real-ip"]);
+        assert_eq!(strip_untrusted_headers(&mut headers, &keep), 3);
+        assert!(headers.is_empty());
+    }
+}
