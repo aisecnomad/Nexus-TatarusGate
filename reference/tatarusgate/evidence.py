@@ -18,6 +18,8 @@ def initialize(path):
         conn.executescript("""
             CREATE TABLE receipt(seq INTEGER PRIMARY KEY, body BLOB NOT NULL, signature BLOB NOT NULL,
                                  wire BLOB NOT NULL);
+            CREATE TABLE active(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                                generation INTEGER NOT NULL, id TEXT NOT NULL);
             CREATE TABLE revoked(txn TEXT PRIMARY KEY NOT NULL);
         """)
 

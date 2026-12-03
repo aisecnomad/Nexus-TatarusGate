@@ -17,14 +17,14 @@ from .transport import TLSServer
 
 
 class Egress:
-    def __init__(self, state, port):
+    def __init__(self, state, port, expected):
         self.port = port
         self.tls = ssl.create_default_context(cafile=str(state / "ca.pem"))
         self.tls.minimum_version = ssl.TLSVersion.TLSv1_3
         self.tls.load_cert_chain(str(state / "egress.pem"), str(state / "egress.key"))
         cert = x509.load_pem_x509_certificate((state / "egress.pem").read_bytes())
         self.binding = thumbprint(cert.public_bytes(serialization.Encoding.DER))
-        self.expected = (state / "backend.thumbprint").read_text().strip()
+        self.expected = expected
         self.signer = serialization.load_pem_private_key((state / "exchange.key").read_bytes(), None)
 
     def exchange(self, parent):

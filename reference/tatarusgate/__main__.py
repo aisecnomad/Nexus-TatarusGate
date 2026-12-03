@@ -59,7 +59,8 @@ def main():
         key = serialization.load_pem_private_key((node / "audit.key").read_bytes(), None)
         with evidence.transaction(node / "evidence.db", write=True) as conn:
             conn.execute("INSERT OR IGNORE INTO revoked VALUES (?)", (args.txn,))
-            print(evidence.append(conn, key, {"reason": "local_revocation", "txn": args.txn}))
+            receipt = evidence.append(conn, key, {"reason": "local_revocation", "txn": args.txn})
+        print(receipt)
     elif args.command == "export":
         with evidence.transaction(node / "evidence.db") as conn:
             for wire, in conn.execute("SELECT wire FROM receipt ORDER BY seq"):

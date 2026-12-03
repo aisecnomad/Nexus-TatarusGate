@@ -15,10 +15,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+import rfc8785
+
 from . import evidence
+from .config import sign
 from .identity import ACTOR, AUDIENCE, CLIENT, EGRESS, ISSUER, POD, thumbprint
-from .policy import TEAM
-from .protocol import TOOL, VERSION, descriptor_pin
+from .policy import FLOOR, TEAM
+from .protocol import TOOL, VERSION, descriptor_pin, digest
 
 PEM = serialization.Encoding.PEM
 
@@ -71,7 +74,7 @@ def init(root):
         (directory / (role + ".pem")).write_bytes(cert.public_bytes(PEM))
         (directory / "ca.pem").write_bytes(ca.public_bytes(PEM))
     leaf = x509.load_pem_x509_certificate((backend / "server.pem").read_bytes())
-    (node / "backend.thumbprint").write_text(thumbprint(leaf.public_bytes(serialization.Encoding.DER)))
+    backend_pin = thumbprint(leaf.public_bytes(serialization.Encoding.DER))
     exchange = ec.generate_private_key(ec.SECP256R1())
     write_key(node / "exchange.key", exchange)
     (backend / "exchange.pub").write_bytes(pub(exchange))
@@ -82,8 +85,14 @@ def init(root):
     write_key(node / "audit.key", signer)
     (root / "audit.pub").write_bytes(pub(signer))
     (node / "arguments.key").write_bytes(os.urandom(32))
-    (node / "team.cedar").write_text(TEAM + "\n")
-    (node / "tool.sha256").write_text(descriptor_pin(TOOL) + "\n")
+    payload = {"route": "/mcp/catalog", "generation": 1, "expires": int(time.time()) + 86400,
+               "floor": digest(FLOOR), "team": TEAM, "pin": descriptor_pin(TOOL), "backend": backend_pin}
+    signatures = []
+    for i in (1, 2):
+        reviewer = ed25519.Ed25519PrivateKey.generate()
+        (node / f"reviewer-{i}.pub").write_bytes(pub(reviewer))
+        signatures.append(sign(payload, reviewer))
+    (node / "route.json").write_bytes(rfc8785.dumps({"payload": payload, "signatures": signatures}))
     evidence.initialize(node / "evidence.db")
 
 

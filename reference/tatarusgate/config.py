@@ -1,0 +1,74 @@
+"""Review and activate a signed read-only route snapshot."""
+
+import base64
+import hashlib
+import re
+import time
+
+import rfc8785
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from . import evidence
+from .policy import FLOOR, Policy
+from .protocol import Refusal, digest, parse
+
+DOMAIN = b"nexus-tatarusgate/reference-route/v1\x00"
+
+
+def key_id(key):
+    return hashlib.sha256(key.public_bytes_raw()).hexdigest()
+
+
+def sign(payload, key):
+    return {"key": key_id(key.public_key()), "signature": base64.b64encode(
+        key.sign(DOMAIN + rfc8785.dumps(payload))).decode()}
+
+
+def verify(envelope, roots, now):
+    if set(envelope) != {"payload", "signatures"}:
+        raise ValueError("invalid route envelope")
+    payload = envelope["payload"]
+    if set(payload) != {"route", "generation", "expires", "floor", "team", "pin", "backend"}:
+        raise ValueError("invalid route payload")
+    if (payload["route"] != "/mcp/catalog" or type(payload["generation"]) is not int
+            or payload["generation"] < 1 or type(payload["expires"]) is not int
+            or payload["expires"] <= now or payload["floor"] != digest(FLOOR)
+            or not isinstance(payload["team"], str)
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", payload["pin"])
+            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", payload["backend"])):
+        raise ValueError("invalid or expired route")
+    signers = {key_id(k): k for k in roots if isinstance(k, Ed25519PublicKey)}
+    if len(signers) != 2 or len(envelope["signatures"]) != 2:
+        raise ValueError("two independent signatures required")
+    message = DOMAIN + rfc8785.dumps(payload)
+    for item in envelope["signatures"]:
+        key = signers.pop(item["key"], None)
+        if key is None:
+            raise ValueError("untrusted or repeated signer")
+        key.verify(base64.b64decode(item["signature"], validate=True), message)
+    return payload
+
+
+class Snapshot:
+    def __init__(self, state, db):
+        roots = [serialization.load_pem_public_key((state / f"reviewer-{i}.pub").read_bytes())
+                 for i in (1, 2)]
+        envelope = parse((state / "route.json").read_bytes())
+        payload = verify(envelope, roots, time.time())
+        self.id = digest(payload)
+        self.policy = Policy(payload["team"])
+        self.expires = payload["expires"]
+        self.pin = payload["pin"]
+        self.backend = payload["backend"]
+        self.generation = payload["generation"]
+        with evidence.transaction(db, write=True) as conn:
+            old = conn.execute("SELECT generation,id FROM active WHERE singleton=1").fetchone()
+            if old and (old[0] > self.generation or old[0] == self.generation and old[1] != self.id):
+                raise ValueError("route rollback or equivocation")
+            conn.execute("INSERT OR REPLACE INTO active VALUES (1,?,?)", (self.generation, self.id))
+
+    def current(self, conn):
+        row = conn.execute("SELECT id FROM active WHERE singleton=1").fetchone()
+        if self.expires <= time.time() or row != (self.id,):
+            raise Refusal(503, "stale_configuration")

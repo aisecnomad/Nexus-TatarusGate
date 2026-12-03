@@ -15,24 +15,24 @@ from . import evidence
 from .identity import authenticate
 from .backend import Egress
 from .transport import TLSServer
-from .policy import FLOOR, Policy
-from .protocol import MAX_BODY, TOOL, VERSION, Refusal, descriptor_pin, digest, rpc
+from .config import Snapshot
+from .protocol import MAX_BODY, TOOL, VERSION, Refusal, descriptor_pin, rpc
 
 
 class Node:
     def __init__(self, state, backend_port=9444):
-        self.egress = Egress(state, backend_port)
         self.db = state / "evidence.db"
         self.signer = serialization.load_pem_private_key((state / "audit.key").read_bytes(), None)
         self.issuer = serialization.load_pem_public_key((state / "issuer.pub").read_bytes())
         self.mac_key = (state / "arguments.key").read_bytes()
         if len(self.mac_key) != 32:
             raise ValueError("invalid arguments key")
-        self.pin = (state / "tool.sha256").read_text().strip()
-        team = (state / "team.cedar").read_text()
-        self.policy = Policy(team)
-        self.bundle = digest([FLOOR, team])
         evidence.verify(self.db, self.signer.public_key())
+        self.snapshot = Snapshot(state, self.db)
+        self.pin = self.snapshot.pin
+        self.policy = self.snapshot.policy
+        self.bundle = self.snapshot.id
+        self.egress = Egress(state, backend_port, self.snapshot.backend)
 
     def decide(self, read_request, headers, peer, path):
         event = {"policy": self.bundle, "pin": self.pin, "mode": "reference", "trace": os.urandom(16).hex()}
@@ -72,6 +72,7 @@ class Node:
                 event["arguments_mac"] = hmac.new(day_key, rfc8785.dumps(args), hashlib.sha256).hexdigest()
             def mint():
                 with evidence.transaction(self.db, write=True) as conn:
+                    self.snapshot.current(conn)
                     if conn.execute("SELECT 1 FROM revoked WHERE txn=?", (claims["txn"],)).fetchone():
                         raise Refusal(401, "revoked_or_expired")
                     token = self.egress.exchange(claims)
@@ -84,6 +85,11 @@ class Node:
         except Refusal as denied:
             status, reason = denied.status, denied.reason
         with evidence.transaction(self.db, write=True) as conn:
+            if status == 200:
+                try:
+                    self.snapshot.current(conn)
+                except Refusal as stale:
+                    status, reason = stale.status, stale.reason
             if claims and (claims["exp"] <= time.time() or
                            conn.execute("SELECT 1 FROM revoked WHERE txn=?", (claims["txn"],)).fetchone()):
                 status, reason = 401, "revoked_or_expired"
