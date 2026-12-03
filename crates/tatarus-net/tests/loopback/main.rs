@@ -5,6 +5,8 @@
 //! beyond the loopback interface.
 
 #[cfg(test)]
+mod adversarial;
+#[cfg(test)]
 mod client_semantics;
 #[cfg(test)]
 mod common;

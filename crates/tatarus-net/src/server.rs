@@ -29,7 +29,7 @@ use tokio::time::Instant;
 
 use crate::body::empty_response;
 use crate::peer::PeerIdentity;
-use crate::tls::{Lapse, Protocol, ServerTls, server_protocol};
+use crate::tls::{Lapse, Protocol, ServerTls, Vouching, server_protocol};
 
 /// How long the accept loop pauses after the operating system refuses to
 /// hand over a connection, typically because the process is out of file
@@ -724,15 +724,19 @@ where
 {
     let mut connection = pin!(connection);
     let mut shutting_down = false;
-    let mut closing_by: Option<Instant> = None;
+    // `None` while the connection is open. Once it is closing, the moment it
+    // is dropped if it has not finished; `Some(None)` when the time allowed
+    // is too long to add to the clock, which is no limit and not a limit of
+    // zero.
+    let mut closing: Option<Option<Instant>> = None;
     loop {
         let now = Instant::now();
-        let wake = if let Some(hard) = closing_by {
-            if now >= hard {
+        let wake = if let Some(hard) = closing {
+            if hard.is_some_and(|hard| now >= hard) {
                 tracing::debug!("the connection did not finish closing in time; dropped");
                 return Ok(());
             }
-            Some(hard)
+            hard
         } else {
             match lifetime.verdict(&state, credentials_left(), now) {
                 Verdict::Wait(next) => next,
@@ -742,7 +746,7 @@ where
                         state.abort();
                     }
                     connection.as_mut().graceful_shutdown();
-                    closing_by = Some(now.checked_add(limit).unwrap_or(now));
+                    closing = Some(now.checked_add(limit));
                     continue;
                 }
             }
@@ -881,6 +885,30 @@ where
     connections.drain(limits.shutdown_grace).await
 }
 
+/// The status a request is refused with before the handler sees it, if the
+/// connection's authentication no longer holds.
+///
+/// The authentication is judged first and the connection's own state second.
+/// The supervisor may have noticed the lapse and begun closing the connection
+/// before this request arrived; a caller whose certificate ended is told so
+/// (`401`), and not that the server is unavailable, whichever of the two
+/// reached it first.
+fn refusal(
+    tls: &ServerTls,
+    peer: &PeerIdentity,
+    vouching: &Vouching,
+    state: &ConnState,
+) -> Option<StatusCode> {
+    match tls.lapse(peer, vouching) {
+        Some(Lapse::OwnCertificate) => Some(StatusCode::SERVICE_UNAVAILABLE),
+        Some(Lapse::PeerCertificate | Lapse::TrustBundle) => Some(StatusCode::UNAUTHORIZED),
+        // A connection that is being cut takes no new work, whatever the
+        // clock says now.
+        None if state.is_aborted() => Some(StatusCode::SERVICE_UNAVAILABLE),
+        None => None,
+    }
+}
+
 /// Serves one connection from handshake to close.
 ///
 /// Everything the connection holds that a limit counts (the global permit,
@@ -912,7 +940,7 @@ async fn connection<H, Fut, B>(
         tracing::debug!(%error, "could not disable Nagle's algorithm");
     }
 
-    // The bundle in force before the handshake: see `ServerTls::lapse`.
+    // The bundle in force before the handshake: see `Vouching`.
     let trust = tls.trust_bundle_digest();
     let handshake = tokio::time::timeout(limits.tls_handshake_timeout, tls.accept(tcp)).await;
     let (stream, peer) = match handshake {
@@ -938,32 +966,26 @@ async fn connection<H, Fut, B>(
         return;
     };
     let protocol = server_protocol(&stream);
+    let vouching = Arc::new(tls.vouching(trust, &stream));
     let peer = Arc::new(peer);
     let state = ConnState::new();
 
     let service = {
         let tls = tls.clone();
         let peer = peer.clone();
+        let vouching = vouching.clone();
         let state = state.clone();
         service_fn(move |request| {
             let guard = state.begin();
             let cutting = state.abort_signal();
             // The handshake authenticated this connection once. Each request
             // is served only while that authentication still holds, and the
-            // handler is not even called otherwise.
-            let admitted = if state.is_aborted() {
-                Err(StatusCode::SERVICE_UNAVAILABLE)
-            } else {
-                match tls.lapse(&peer, &trust) {
-                    // The supervisor is woken by this request beginning and
-                    // looks at the same credentials, so the connection is
-                    // closed once this refusal is out.
-                    Some(Lapse::OwnCertificate) => Err(StatusCode::SERVICE_UNAVAILABLE),
-                    Some(Lapse::PeerCertificate | Lapse::TrustBundle) => {
-                        Err(StatusCode::UNAUTHORIZED)
-                    }
-                    None => Ok(handler(request, peer.clone())),
-                }
+            // handler is not even called otherwise. The supervisor is woken
+            // by this request beginning and looks at the same credentials,
+            // so the connection is closed once the refusal is out.
+            let admitted = match refusal(&tls, &peer, &vouching, &state) {
+                Some(status) => Err(status),
+                None => Ok(handler(request, peer.clone())),
             };
             respond(limits.request_timeout, guard, cutting, admitted)
         })
@@ -971,7 +993,7 @@ async fn connection<H, Fut, B>(
     let credentials = {
         let tls = tls.clone();
         let peer = peer.clone();
-        move || Some(tls.authentication_left(&peer, &trust))
+        move || Some(tls.authentication_left(&peer, &vouching))
     };
     let lifetime = Lifetime::from(&limits);
     let io = TokioIo::new(stream);

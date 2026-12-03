@@ -276,26 +276,35 @@ pub enum FindingKind {
         "permit is unscoped: principal, action and resource are unconstrained and no condition restricts it"
     )]
     UnscopedPermit,
-    /// A forbid or approval rule is guaranteed not to match when the
+    /// A forbid or approval rule is guaranteed not to match when some of the
     /// attributes it tests with `has` are missing, so a request that leaves
     /// them out is not stopped by it. Strict validation accepts
     /// `has x && read x` because the read is guarded; this check refuses it.
     /// Write the read as `if x has a then <condition on x.a> else true`, as
     /// the architecture specification prescribes.
     ///
-    /// What is decided: every attribute that the rule tests with `has` is
-    /// assumed missing at once, and the rule is refused if some `when`
-    /// condition is then certainly false or some `unless` condition certainly
-    /// true. The evaluation understands `!`, `&&`, `||`, `if`, `has`, `==`
-    /// and `!=` and comparisons of literals. Whatever else it meets is
-    /// "unknown", and unknown never refuses. It refuses no rule that matches
-    /// a request with every tested attribute missing, and it refuses a rule
-    /// that fails open only when the rule's own structure shows that, so:
+    /// What is decided: for every way in which the attributes that the rule
+    /// tests with `has` can be present or missing, except the one in which
+    /// none is missing, the rule is refused if some `when` condition is
+    /// certainly false or some `unless` condition certainly true. All the
+    /// ways are covered, not only the one in which everything is missing:
+    /// `(has a && a > 5) || !(has b)` matches when both are missing and does
+    /// not match a request that leaves out `a` and keeps `b`. The evaluation
+    /// understands `!`, `&&`, `||`, `if`, `has`, `==` and `!=` and
+    /// comparisons of literals. Whatever else it meets is "unknown", and
+    /// unknown never refuses. It refuses no rule that matches a request that
+    /// leaves out any of the tested attributes, whatever else the request
+    /// holds, and it refuses a rule that fails open only when the rule's own
+    /// structure shows that, so:
     ///
     /// - A rule that fails open only through a comparison the evaluation
     ///   cannot see through is not refused. Example: a rule that is
     ///   `when { x }` for a Boolean `x` that the request builder happens never
     ///   to set to true.
+    /// - A rule that fails open only when some other fact has some value is
+    ///   not refused, because the other facts are unknown. Example:
+    ///   `(has a && a > 5) || context.boundary` does not stop a request that
+    ///   leaves out `a` unless `boundary` is true. Pinned by a unit test.
     /// - A rule that is inert when a *required* attribute (one without `?` in
     ///   the schema) is tested with `has` is refused too, although that
     ///   attribute can never be missing. The schema is not consulted.
@@ -305,7 +314,13 @@ pub enum FindingKind {
     /// - The check is about one rule. A missing value that another rule
     ///   catches does not excuse this one.
     /// - A `has` test whose subject is not a variable or a chain of attribute
-    ///   reads is [`NotInspectable`](FindingKind::NotInspectable).
+    ///   reads is [`NotInspectable`](FindingKind::NotInspectable), and so is
+    ///   a rule that tests more than ten distinct attributes.
+    /// - Permits are not checked. A permit that does not match when a value
+    ///   is missing grants nothing, which is the safe side. A permit that
+    ///   *does* match then, by a limit that is written as `unless { has x &&
+    ///   x > 100 }`, grants a call that leaves `x` out. Write the limit as
+    ///   `when { if has x then x <= 100 else false }`. Pinned by a unit test.
     #[error(
         "restricting rule does not match when an attribute it tests with `has` is missing; write `if x has a then ... else true`"
     )]

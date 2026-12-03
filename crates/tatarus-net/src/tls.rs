@@ -11,7 +11,8 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -26,10 +27,10 @@ use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, OtherError, PeerIncompatible,
     SignatureScheme,
 };
-use tatarus_core::{Clock, Sha256Digest, SpiffeId, TrustDomain};
+use tatarus_core::{Clock, Sha256Digest, SpiffeId, TrustDomain, UnixMillis};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::identity::IdentitySource;
+use crate::identity::{IdentitySource, WorkloadIdentity};
 use crate::peer::{PeerIdentity, PeerIdentityError};
 
 /// The ALPN protocol identifier of HTTP/2.
@@ -214,10 +215,15 @@ struct ClockTime(Arc<dyn Clock>);
 
 impl TimeProvider for ClockTime {
     fn current_time(&self) -> Option<UnixTime> {
-        // A clock before 1970 yields no time, which fails the handshake.
-        let seconds = u64::try_from(self.0.now().as_secs()).ok()?;
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(seconds)))
+        unix_time(self.0.now())
     }
+}
+
+/// `now` as the TLS library reads time. A moment before 1970 has none, which
+/// fails whatever is being judged.
+fn unix_time(now: UnixMillis) -> Option<UnixTime> {
+    let seconds = u64::try_from(now.as_secs()).ok()?;
+    Some(UnixTime::since_unix_epoch(Duration::from_secs(seconds)))
 }
 
 /// Presents the current certificate of an [`IdentitySource`], on either side
@@ -467,24 +473,104 @@ pub(crate) enum Lapse {
     OwnCertificate,
     /// The certificate the peer proved at the handshake has expired.
     PeerCertificate,
-    /// The trust bundle has changed since the peer was verified against it.
+    /// The trust bundle was replaced by one that no longer vouches for the
+    /// chain the peer proved.
     TrustBundle,
+}
+
+/// What vouches for the peer of one connection: the chain it proved at the
+/// handshake, and the trust bundle that chain was last judged against.
+///
+/// A replaced trust bundle is not a reason by itself to stop serving a peer.
+/// Rotating authorities starts by adding the next one, and every peer is
+/// still vouched for by the authority that signed it. So when the bundle
+/// differs from the one the chain was judged against, the chain is judged
+/// again against the new bundle: if it still verifies, the connection carries
+/// on under the new bundle; if it does not, the authority that vouched for
+/// the peer is gone, and the connection lapses for good. A lapse is never
+/// undone, so a bundle that comes back does not revive a connection that was
+/// already refused.
+pub(crate) struct Vouching {
+    /// The leaf first, then the intermediates, as the peer sent them.
+    chain: Vec<CertificateDer<'static>>,
+    judged_against: Mutex<Sha256Digest>,
+    withdrawn: AtomicBool,
+}
+
+impl Vouching {
+    /// `judged_against` is the bundle digest read before the handshake began;
+    /// see [`ServerTls::trust_bundle_digest`].
+    pub(crate) fn new(chain: Vec<CertificateDer<'static>>, judged_against: Sha256Digest) -> Self {
+        Self {
+            chain,
+            judged_against: Mutex::new(judged_against),
+            withdrawn: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the bundle of `identity` still vouches for the chain, judging
+    /// the chain again if the bundle is not the one it was last judged
+    /// against. `now` is the time the chain is judged at.
+    fn holds(&self, identity: &WorkloadIdentity, now: UnixMillis) -> bool {
+        if self.withdrawn.load(Ordering::Acquire) {
+            return false;
+        }
+        let current = *identity.trust_bundle_digest();
+        // The lock is held through the check so that two callers do not both
+        // judge the same chain; the check is a few signatures.
+        let mut judged = self
+            .judged_against
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *judged == current {
+            return true;
+        }
+        let verifies = match (self.chain.split_first(), unix_time(now)) {
+            (Some((leaf, intermediates)), Some(time)) => identity
+                .client_chain_verifier()
+                .verify_client_cert(leaf, intermediates, time)
+                .is_ok(),
+            // No chain, or no time to judge it at: nothing vouches for it.
+            _ => false,
+        };
+        if verifies {
+            *judged = current;
+        } else {
+            self.withdrawn.store(true, Ordering::Release);
+        }
+        verifies
+    }
 }
 
 impl ServerTls {
     /// The trust bundle in force now, to be read before a handshake begins
-    /// and handed back to [`ServerTls::lapse`] for the connection it makes.
+    /// and handed to [`Vouching::new`] for the connection it makes.
     ///
     /// Read before and not after: if the bundle is replaced while the
-    /// handshake runs, the connection then looks older than it may be and is
-    /// retired early, never late.
+    /// handshake runs, the connection then looks older than it may be, and
+    /// is judged again at its first check, never late.
     pub(crate) fn trust_bundle_digest(&self) -> Sha256Digest {
         *self.source.current().trust_bundle_digest()
     }
 
+    /// The chain the peer of `stream` proved, with the bundle digest read
+    /// before its handshake.
+    pub(crate) fn vouching<IO>(
+        &self,
+        judged_against: Sha256Digest,
+        stream: &tokio_rustls::server::TlsStream<IO>,
+    ) -> Vouching {
+        let chain = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .map(<[CertificateDer<'static>]>::to_vec)
+            .unwrap_or_default();
+        Vouching::new(chain, judged_against)
+    }
+
     /// Whether the authentication a connection completed at its handshake
-    /// still holds. `trust` is the value [`ServerTls::trust_bundle_digest`]
-    /// returned before that handshake.
+    /// still holds.
     ///
     /// The handshake judges both certificates once. An HTTP/2 connection can
     /// stay open for days, and the product's only revocation is a short
@@ -496,7 +582,7 @@ impl ServerTls {
     /// the connection open. The same holds for the trust bundle: a peer that
     /// was verified against an authority that has since left the bundle is
     /// not served on the strength of that verification.
-    pub(crate) fn lapse(&self, peer: &PeerIdentity, trust: &Sha256Digest) -> Option<Lapse> {
+    pub(crate) fn lapse(&self, peer: &PeerIdentity, vouching: &Vouching) -> Option<Lapse> {
         let now = self.source.clock().now();
         let identity = self.source.current();
         if now > identity.not_after() {
@@ -505,7 +591,7 @@ impl ServerTls {
         if peer.is_expired_at(now) {
             return Some(Lapse::PeerCertificate);
         }
-        if identity.trust_bundle_digest() != trust {
+        if !vouching.holds(&identity, now) {
             return Some(Lapse::TrustBundle);
         }
         None
@@ -520,9 +606,9 @@ impl ServerTls {
     pub(crate) fn authentication_left(
         &self,
         peer: &PeerIdentity,
-        trust: &Sha256Digest,
+        vouching: &Vouching,
     ) -> Duration {
-        if self.lapse(peer, trust).is_some() {
+        if self.lapse(peer, vouching).is_some() {
             return Duration::ZERO;
         }
         let now = self.source.clock().now();

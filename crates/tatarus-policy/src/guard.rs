@@ -130,6 +130,15 @@ impl Mask {
     fn is_empty(&self) -> bool {
         self.0.iter().all(|word| *word == 0)
     }
+
+    /// Whether the combination is in the set.
+    #[cfg(test)]
+    fn contains(&self, combination: usize) -> bool {
+        u32::try_from(combination % 64)
+            .ok()
+            .and_then(|position| self.0.get(combination / 64)?.checked_shr(position))
+            .is_some_and(|rest| rest % 2 == 1)
+    }
 }
 
 /// What an expression is guaranteed to be, for each combination: `t` holds
@@ -683,6 +692,137 @@ mod tests {
         for _ in 0..=MAX_EXPRESSION_DEPTH {
             expression = serde_json::json!({ "!": { "arg": expression } });
         }
-        assert!(matches!(truth(&expression, &Space::nothing(), 0), Err(Fault::TooDeep)));
+        assert!(matches!(
+            truth(&expression, &Space::nothing(), 0),
+            Err(Fault::TooDeep)
+        ));
+    }
+
+    // ---- The evaluator against a direct evaluation ---------------------------
+
+    use proptest::prelude::*;
+
+    /// A boolean expression over two unknown facts, three optional
+    /// attributes that it tests with `has`, and constants.
+    #[derive(Debug, Clone)]
+    enum Expr {
+        Const(bool),
+        Fact(u8),
+        Has(u8),
+        Not(Box<Expr>),
+        And(Box<Expr>, Box<Expr>),
+        Or(Box<Expr>, Box<Expr>),
+        Equal(Box<Expr>, Box<Expr>),
+        NotEqual(Box<Expr>, Box<Expr>),
+        If(Box<Expr>, Box<Expr>, Box<Expr>),
+    }
+
+    fn expr() -> impl Strategy<Value = Expr> {
+        let leaf = prop_oneof![
+            any::<bool>().prop_map(Expr::Const),
+            (0_u8..2).prop_map(Expr::Fact),
+            (0_u8..3).prop_map(Expr::Has),
+        ];
+        leaf.prop_recursive(5, 40, 3, |inner| {
+            prop_oneof![
+                inner.clone().prop_map(|e| Expr::Not(Box::new(e))),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| Expr::And(a.into(), b.into())),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| Expr::Or(a.into(), b.into())),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| Expr::Equal(a.into(), b.into())),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| Expr::NotEqual(a.into(), b.into())),
+                (inner.clone(), inner.clone(), inner).prop_map(|(c, t, e)| Expr::If(
+                    c.into(),
+                    t.into(),
+                    e.into()
+                )),
+            ]
+        })
+    }
+
+    fn name(prefix: &str, n: u8) -> String {
+        format!("{prefix}{n}")
+    }
+
+    /// The expression in Cedar's JSON policy form.
+    fn json_of(expr: &Expr) -> Value {
+        use serde_json::json;
+        let read = |left: Value, attr: String| json!({ ".": { "left": left, "attr": attr } });
+        match expr {
+            Expr::Const(value) => json!({ "Value": value }),
+            Expr::Fact(n) => read(json!({ "Var": "context" }), name("fact", *n)),
+            Expr::Has(n) => json!({ "has": {
+                "left": read(json!({ "Var": "context" }), "input".to_owned()),
+                "attr": name("k", *n),
+            } }),
+            Expr::Not(a) => json!({ "!": { "arg": json_of(a) } }),
+            Expr::And(a, b) => json!({ "&&": { "left": json_of(a), "right": json_of(b) } }),
+            Expr::Or(a, b) => json!({ "||": { "left": json_of(a), "right": json_of(b) } }),
+            Expr::Equal(a, b) => json!({ "==": { "left": json_of(a), "right": json_of(b) } }),
+            Expr::NotEqual(a, b) => json!({ "!=": { "left": json_of(a), "right": json_of(b) } }),
+            Expr::If(c, t, e) => json!({ "if-then-else": {
+                "if": json_of(c), "then": json_of(t), "else": json_of(e),
+            } }),
+        }
+    }
+
+    /// The value of the expression when the attributes in `missing` are
+    /// missing and the unknown facts are `facts`.
+    fn direct(expr: &Expr, missing: &[u8], facts: [bool; 2]) -> bool {
+        match expr {
+            Expr::Const(value) => *value,
+            Expr::Fact(n) => facts[usize::from(*n)],
+            Expr::Has(n) => !missing.contains(n),
+            Expr::Not(a) => !direct(a, missing, facts),
+            Expr::And(a, b) => direct(a, missing, facts) && direct(b, missing, facts),
+            Expr::Or(a, b) => direct(a, missing, facts) || direct(b, missing, facts),
+            Expr::Equal(a, b) => direct(a, missing, facts) == direct(b, missing, facts),
+            Expr::NotEqual(a, b) => direct(a, missing, facts) != direct(b, missing, facts),
+            Expr::If(c, t, e) => {
+                if direct(c, missing, facts) {
+                    direct(t, missing, facts)
+                } else {
+                    direct(e, missing, facts)
+                }
+            }
+        }
+    }
+
+    proptest! {
+        /// What the evaluator guarantees about a combination holds for every
+        /// value of the unknown facts. The converse is not required: an
+        /// expression may be decided in fact and not by the evaluator.
+        #[test]
+        fn a_guarantee_holds_for_every_value_of_the_unknown_facts(expr in expr()) {
+            let json = json_of(&expr);
+            let conditions = Conditions { when: vec![&json], unless: vec![] };
+            let tested = conditions.tested_paths().unwrap();
+            let space = Space::of_paths(&tested);
+            let tri = truth(&json, &space, 0).unwrap();
+            // The tested paths, in the order that numbers the combinations,
+            // as the numbers `k0`, `k1`, `k2` they were built from.
+            let numbers: Vec<u8> = tested
+                .iter()
+                .map(|path| path.last().and_then(|name| name.strip_prefix('k')).unwrap().parse().unwrap())
+                .collect();
+            for combination in 0..(1_usize << numbers.len()) {
+                let missing: Vec<u8> = numbers
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| (combination >> index) & 1 == 1)
+                    .map(|(_, number)| *number)
+                    .collect();
+                for facts in [[false, false], [false, true], [true, false], [true, true]] {
+                    let value = direct(&expr, &missing, facts);
+                    if tri.t.contains(combination) {
+                        prop_assert!(value, "{expr:?} claimed true for {missing:?} {facts:?}");
+                    }
+                    if tri.f.contains(combination) {
+                        prop_assert!(!value, "{expr:?} claimed false for {missing:?} {facts:?}");
+                    }
+                }
+                prop_assert!(!(tri.t.contains(combination) && tri.f.contains(combination)));
+            }
+        }
     }
 }
