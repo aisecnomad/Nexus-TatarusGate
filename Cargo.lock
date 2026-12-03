@@ -1491,6 +1491,7 @@ dependencies = [
 name = "tatarus-revocation"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "tatarus-canon",
  "tatarus-crypto",
  "thiserror",
