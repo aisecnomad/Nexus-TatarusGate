@@ -137,6 +137,11 @@ pub enum IdentityError {
     /// The leaf certificate is not an X.509-SVID.
     #[error("the leaf certificate is not a workload certificate")]
     NotAWorkloadCertificate(#[source] PeerIdentityError),
+    /// The leaf certificate's validity period has already ended, by the
+    /// source's clock. An identity that could not be presented is not a
+    /// replacement for one that can.
+    #[error("the leaf certificate has already expired")]
+    Expired,
     /// The source was built from an identity in memory and has no files to
     /// read again.
     #[error("this identity source is not backed by files")]
@@ -342,6 +347,7 @@ impl IdentitySource {
         clock: Arc<dyn Clock>,
     ) -> Result<Arc<Self>, IdentityError> {
         let identity = WorkloadIdentity::from_files(&paths)?;
+        ensure_not_expired(&identity, clock.as_ref())?;
         let (current, _) = watch::channel(Arc::new(identity));
         Ok(Arc::new(Self {
             current,
@@ -399,7 +405,11 @@ impl IdentitySource {
     /// [`WorkloadIdentity::from_files`].
     pub fn reload(&self) -> Result<(), IdentityError> {
         let paths = self.paths.as_ref().ok_or(IdentityError::NotFileBacked)?;
-        let identity = Arc::new(WorkloadIdentity::from_files(paths)?);
+        let identity = WorkloadIdentity::from_files(paths)?;
+        // Checked here and not in `from_pem`, which has no clock: the clock
+        // of this source is the one the certificate will be presented under.
+        ensure_not_expired(&identity, self.clock.as_ref())?;
+        let identity = Arc::new(identity);
         tracing::info!(
             spiffe_id = %identity.spiffe_id(),
             certificate_thumbprint = %identity.certificate_thumbprint(),
@@ -473,6 +483,16 @@ impl fmt::Debug for IdentitySource {
             .field("current", &*self.current.borrow())
             .field("paths", &self.paths)
             .finish_non_exhaustive()
+    }
+}
+
+/// Refuses an identity whose certificate has already ended. Such an identity
+/// would be installed in place of a working one and then never presented.
+fn ensure_not_expired(identity: &WorkloadIdentity, clock: &dyn Clock) -> Result<(), IdentityError> {
+    if identity.own.is_expired_at(clock.now()) {
+        Err(IdentityError::Expired)
+    } else {
+        Ok(())
     }
 }
 

@@ -1858,7 +1858,6 @@ version = "0.1.0"
 dependencies = [
  "http",
  "proptest",
- "serde",
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
@@ -1907,7 +1906,6 @@ name = "tatarus-schema"
 version = "0.1.0"
 dependencies = [
  "proptest",
- "serde",
  "serde_json",
  "tatarus-canon",
  "tatarus-core",

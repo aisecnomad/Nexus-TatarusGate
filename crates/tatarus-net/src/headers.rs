@@ -41,10 +41,24 @@ const EXACT_NAMES: &[&str] = &[
 ];
 
 /// Whether a header is removed, given the product headers the caller keeps.
+///
+/// A name is compared with `_` read as `-`. Many servers and CGI-style
+/// gateways map `X_Forwarded_For` and `X-Forwarded-For` to the same variable,
+/// so a header that survives here under the underscore spelling would be read
+/// downstream as the one that was stripped.
 fn is_untrusted(name: &HeaderName, keep: &[HeaderName]) -> bool {
     // `HeaderName` is always lower case, so plain comparison is exact.
-    let text = name.as_str();
+    let spelled = name.as_str();
+    let hyphenated;
+    let text = if spelled.contains('_') {
+        hyphenated = spelled.replace('_', "-");
+        hyphenated.as_str()
+    } else {
+        spelled
+    };
     if text.starts_with(TATARUS_PREFIX) {
+        // The allowlist names a header exactly. The underscore spelling of a
+        // kept header is a different name and is not kept.
         return !keep.contains(name);
     }
     text.starts_with(FORWARDED_PREFIX) || EXACT_NAMES.contains(&text)
@@ -135,6 +149,31 @@ mod tests {
     }
 
     #[test]
+    fn the_underscore_spelling_of_a_claim_is_removed_too() {
+        let spellings = [
+            "x_forwarded_for",
+            "x_forwarded_client_cert",
+            "x_real_ip",
+            "x_tatarus_spiffe_id",
+            "x-forwarded_for",
+            "true_client_ip",
+            "ssl_client_cert",
+        ];
+        for name in spellings {
+            let mut headers = map(&[name, "content-type"]);
+            assert_eq!(strip_untrusted_headers(&mut headers, &[]), 1, "{name}");
+            assert!(!headers.contains_key(name), "{name} must be removed");
+        }
+        // The allowlist is exact: keeping the hyphenated header does not keep
+        // the underscore spelling of it.
+        let keep = [HeaderName::from_static("x-tatarus-approval-ticket")];
+        let mut headers = map(&["x-tatarus-approval-ticket", "x_tatarus_approval_ticket"]);
+        assert_eq!(strip_untrusted_headers(&mut headers, &keep), 1);
+        assert!(headers.contains_key("x-tatarus-approval-ticket"));
+        assert!(!headers.contains_key("x_tatarus_approval_ticket"));
+    }
+
+    #[test]
     fn other_headers_are_kept() {
         let kept = [
             "authorization",
@@ -151,6 +190,8 @@ mod tests {
             "x-forwardedfor",
             "x-tatarus",
             "forwarded-for",
+            "x_request_id",
+            "content_type",
         ];
         let mut headers = map(&kept);
         assert_eq!(strip_untrusted_headers(&mut headers, &[]), 0);

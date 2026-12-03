@@ -15,7 +15,6 @@ categories.workspace = true
 tatarus-core.workspace = true
 tatarus-canon.workspace = true
 tatarus-crypto.workspace = true
-serde.workspace = true
 thiserror.workspace = true
 http.workspace = true
 

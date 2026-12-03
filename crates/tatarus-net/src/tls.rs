@@ -459,6 +459,40 @@ impl ServerTls {
     }
 }
 
+/// Why a request on a connection that was authenticated earlier is no longer
+/// served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lapse {
+    /// This listener's own certificate has expired.
+    OwnCertificate,
+    /// The certificate the peer proved at the handshake has expired.
+    PeerCertificate,
+}
+
+impl ServerTls {
+    /// Whether the authentication a connection completed at its handshake
+    /// still holds.
+    ///
+    /// The handshake judges both certificates once. An HTTP/2 connection can
+    /// stay open for days, and the product's only revocation is a short
+    /// certificate lifetime, so a request is served only while both
+    /// certificates are still inside their validity period (Architecture
+    /// specification, "Identity and trust", identity rule 7: a node whose
+    /// rotation lapses stops serving). Without this check an expired or
+    /// revoked-by-expiry caller keeps its authority for as long as it keeps
+    /// the connection open.
+    pub(crate) fn lapse(&self, peer: &PeerIdentity) -> Option<Lapse> {
+        let now = self.source.clock().now();
+        if now > self.source.current().not_after() {
+            return Some(Lapse::OwnCertificate);
+        }
+        if peer.is_expired_at(now) {
+            return Some(Lapse::PeerCertificate);
+        }
+        None
+    }
+}
+
 impl fmt::Debug for ServerTls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerTls")

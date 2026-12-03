@@ -11,7 +11,7 @@ use http::{HeaderName, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use rustls::pki_types::ServerName;
-use tatarus_core::SpiffeId;
+use tatarus_core::{ManualClock, SpiffeId};
 use tatarus_net::{
     BodyError, Client, ClientError, ClientTls, IdentitySource, PeerIdentity, ServerLimits,
     empty_response, json_response, read_limited, strip_untrusted_headers,
@@ -21,8 +21,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::common::{
-    PATIENCE, Pki, TestServer, client_tls, describe, destination, field, get, pod, post,
-    server_tls, spiffe, text,
+    DAY, HOUR, NOW, PATIENCE, Pki, TestServer, client_tls, describe, destination, field, get, pod,
+    post, server_tls, spiffe, template, text,
 };
 
 /// A client, a server, and what is needed to talk to the server by hand.
@@ -279,6 +279,99 @@ async fn an_announced_length_over_the_limit_is_refused_before_the_body_arrives()
     assert_eq!(&head, b"HTTP/1.1 413");
     drop(stream);
     rig.stop().await;
+}
+
+// ---- A connection does not outlive the certificates behind it ------------
+
+/// A client whose certificate lives a day, and whose clock stays at [`NOW`]
+/// while the server's moves on, so that the client keeps using a connection
+/// that the server has reason to distrust.
+fn long_lived_agent(pki: &Pki) -> Client {
+    let mut long = template("agent");
+    long.not_after = NOW.plus(DAY);
+    Client::new(pki.source(&pki.ca.issue_unchecked(&long).unwrap()))
+}
+
+#[tokio::test]
+async fn a_request_on_an_open_connection_is_refused_once_the_clients_certificate_has_expired() {
+    // An identity is a one-hour certificate, and a short lifetime is the only
+    // revocation this design has. An HTTP/2 connection that lasts for days
+    // must not carry a caller past the end of the certificate it proved.
+    let pki = Pki::new();
+    let server_clock = Arc::new(ManualClock::new(NOW));
+    let mut long = template("backend");
+    long.not_after = NOW.plus(DAY);
+    let server_source = IdentitySource::fixed(
+        pki.identity(&pki.ca.issue_unchecked(&long).unwrap()),
+        server_clock.clone(),
+    );
+    let server = TestServer::describing(server_tls(&server_source, false)).await;
+    // Ordinary workload certificate: valid for one hour from NOW.
+    let client = Client::new(pki.workload("agent", None));
+
+    let first = client
+        .send(
+            &destination(server.addr, &spiffe("backend")),
+            get("/one"),
+            PATIENCE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(server.calls(), 1);
+
+    // The server's clock passes the end of the client's certificate. The
+    // client's own clock has not moved, so it reuses the connection.
+    server_clock.advance(HOUR * 2);
+    let second = client
+        .send(
+            &destination(server.addr, &spiffe("backend")),
+            get("/two"),
+            PATIENCE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 401);
+    assert_eq!(server.calls(), 1, "the handler must not see the request");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_request_on_an_open_connection_is_refused_once_the_servers_own_certificate_has_expired() {
+    // "A node whose rotation lapses stops serving" (Architecture
+    // specification, "Identity and trust", identity rule 7) holds for the
+    // connections already open as well as for new ones.
+    let pki = Pki::new();
+    let server_clock = Arc::new(ManualClock::new(NOW));
+    let server_source = IdentitySource::fixed(
+        pki.identity(&pki.issue(&spiffe("backend"), None)),
+        server_clock.clone(),
+    );
+    let server = TestServer::describing(server_tls(&server_source, false)).await;
+    let client = long_lived_agent(&pki);
+
+    let first = client
+        .send(
+            &destination(server.addr, &spiffe("backend")),
+            get("/one"),
+            PATIENCE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+
+    server_clock.advance(HOUR * 2);
+    let second = client
+        .send(
+            &destination(server.addr, &spiffe("backend")),
+            get("/two"),
+            PATIENCE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 503);
+    assert_eq!(server.calls(), 1, "the handler must not see the request");
+    server.stop().await;
 }
 
 // ---- Header stripping through the server ---------------------------------

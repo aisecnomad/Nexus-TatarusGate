@@ -108,8 +108,9 @@ impl PeerIdentity {
 
     /// The end of the certificate's validity period.
     ///
-    /// The handshake checked the period once. A connection can outlive it, so
-    /// a caller that keeps a connection open checks again with
+    /// The handshake checked the period once. A connection can outlive it.
+    /// [`serve`](crate::server::serve) checks again for every request; a
+    /// caller that drives a connection itself checks with
     /// [`PeerIdentity::is_expired_at`] before it relies on the identity.
     #[must_use]
     pub fn not_after(&self) -> UnixMillis {

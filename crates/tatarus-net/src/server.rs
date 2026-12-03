@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 
 use crate::body::empty_response;
 use crate::peer::PeerIdentity;
-use crate::tls::{Protocol, ServerTls, server_protocol};
+use crate::tls::{Lapse, Protocol, ServerTls, server_protocol};
 
 /// How long the accept loop pauses after the operating system refuses to
 /// hand over a connection, typically because the process is out of file
@@ -222,6 +222,15 @@ where
 /// identity the peer proved in that handshake; there is no path to the
 /// handler that bypasses it.
 ///
+/// Authentication is not a one-time event. A request is handed to the handler
+/// only while this listener's own certificate and the one the peer proved are
+/// both inside their validity period, judged by the clock of the identity
+/// source. A peer whose certificate has expired gets `401`, and a listener
+/// whose own certificate has expired answers `503` (Architecture
+/// specification, "Identity and trust", identity rule 7). The connection is
+/// not closed by this check, so a peer that reconnects meets the full
+/// handshake again.
+///
 /// The handler returns a response and cannot fail: a service turns its own
 /// errors into refusals. The server does not strip headers by itself, because
 /// which product headers a route reads is the route's knowledge; a handler
@@ -318,7 +327,20 @@ async fn connection<H, Fut, B>(
     let peer = Arc::new(peer);
     let caller = peer.spiffe_id().clone();
     let service = service_fn(move |request| {
-        respond_within(limits.request_timeout, handler(request, peer.clone()))
+        // The handshake authenticated this connection once. Each request is
+        // served only while that authentication still holds, and the handler
+        // is not even called otherwise.
+        let admitted = match tls.lapse(&peer) {
+            Some(Lapse::OwnCertificate) => Err(StatusCode::SERVICE_UNAVAILABLE),
+            Some(Lapse::PeerCertificate) => Err(StatusCode::UNAUTHORIZED),
+            None => Ok(handler(request, peer.clone())),
+        };
+        async move {
+            match admitted {
+                Ok(response) => respond_within(limits.request_timeout, response).await,
+                Err(status) => Ok(empty_response(status).map(Either::Right)),
+            }
+        }
     });
     let io = TokioIo::new(stream);
     let served = match protocol {

@@ -380,6 +380,42 @@ async fn a_reload_that_does_not_parse_or_match_keeps_the_old_identity() {
     assert_eq!(seen.pod_uid(), Some(&pod(2)));
 }
 
+#[test]
+fn a_replacement_that_has_already_expired_is_not_installed() {
+    // A stale certificate written by a faulty rotation would replace an
+    // identity that is still good, and the node would stop serving at once
+    // instead of when the good certificate ends.
+    let pki = Pki::new();
+    let first = pki.issue(&spiffe("backend"), Some(&pod(1)));
+    let files = Files::with(&first, pki.ca.bundle_pem());
+    let source = files.source(&pki);
+    let first_thumbprint = *source.current().certificate_thumbprint();
+
+    let stale = pki
+        .ca
+        .issue_expired(&spiffe("backend"), Some(&pod(2)), NOW)
+        .unwrap();
+    files.put(&stale, pki.ca.bundle_pem());
+    assert!(matches!(source.reload(), Err(IdentityError::Expired)));
+    assert_eq!(source.current().certificate_thumbprint(), &first_thumbprint);
+
+    // The same holds at start-up: a node that cannot obtain a usable
+    // identity exits instead of starting without one.
+    assert!(matches!(
+        IdentitySource::from_files(files.paths.clone(), pki.clock.clone()),
+        Err(IdentityError::Expired)
+    ));
+
+    // The boundary: a certificate that ends exactly now is still valid.
+    let ends_now = {
+        let mut leaf = crate::common::template("backend");
+        leaf.not_after = NOW;
+        pki.ca.issue_unchecked(&leaf).unwrap()
+    };
+    files.put(&ends_now, pki.ca.bundle_pem());
+    source.reload().unwrap();
+}
+
 #[tokio::test]
 async fn the_trust_bundle_is_read_afresh_at_each_handshake() {
     let pki = Pki::new();
