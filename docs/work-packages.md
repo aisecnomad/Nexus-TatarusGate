@@ -18,7 +18,7 @@ This file defines the `WP-…`, `Q-…` and `D-…` identifiers used in [`tracea
 | WP-PO2 | 2 | Publish-time floor proofs (SMT) on the Engine's own evaluation code. | `tatarus-policy` |
 | WP-PO3 | 2 | PAP: signed bundles, the two-signer rule for platform bundles, shadow and canary; advisor deadlines. | `tatarus-policy` |
 | WP-PO4 | 2 | Relationship and task-scope checks (OpenFGA adapter, 50 ms deadline). Must land with or after WP-EN1. | `tatarus-engine` |
-| WP-AP1 | 3a | Approval Verifier on its own origin: WebAuthn ceremony, compare and entry modes, SPC for payments. Language and library are open (ADR-2): `webauthn-rs` uses RustCrypto; `go-webauthn` would put the ceremony in Go's FIPS module but adds a second implementation of `H`. | `tatarus-approval` |
+| WP-AP1 | 3a | Approval Verifier on its own origin: WebAuthn ceremony, compare and entry modes, SPC for payments. Language and library are open (ADR-2): `webauthn-rs` uses RustCrypto; `go-webauthn` would put the ceremony in Go's FIPS module but adds another implementation of `H`. Either way the Token Service verifies every assertion itself (spec lines 845, 873), so it needs an assertion verifier on `aws-lc-rs` with conformance vectors. | `tatarus-approval` |
 | WP-AP2 | 3a | Durable ticket and governor state. | `tatarus-approval` |
 | WP-AP3 | 3a | Approval Broker: routing, rota, independent notices, drill tickets. | WP-AP1 |
 | WP-RV1 | 0–2 | Revocation service: durable store, push stream, snapshots, global tier, partition-mode declaration. | `tatarus-revocation` |

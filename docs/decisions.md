@@ -25,10 +25,17 @@ Format: **ADR-n: Title.** Status · Context · Decision · Consequences.
     - The workspace pins `aws-lc-rs =1.19.0`. Its `fips` feature pulls `aws-lc-fips-sys` 0.14.x, which bundles AWS-LC 4.2.0 (checked in the crate source).
     - AWS's own `FIPS.md` lists the 4.x module as "in process" and lists v3 under certificates #5298 and #5314. The `aws-lc-rs` 1.17.x line links the v3 module (`aws-lc-fips-sys` 0.13.17 bundles 3.6.0).
     - These certificate facts come from vendor documents, not from NIST. Check them on the CMVP site before a release names a certificate.
-  - The decision core has no TLS, so its FIPS build can pin the 1.17.x line now.
-  - Any crate that links `rustls` 0.23.44 or later needs `aws-lc-rs` 1.18 or later. This includes the agentgateway fork. Such a crate either holds its TLS stack back or waits for the 4.x certificate. Re-decide this at the start of Release 2.
+  - The fork and the Engine share one FIPS plan. The decision crates link no TLS today, but the deployed Engine process is a TLS client: it pulls bundles and the freshness timestamp, registers approval tickets, and calls the policy advisor, over mutual TLS 1.3 (specification lines 327, 336–337, 438, 745 and 863).
+  - `rustls` 0.23.44 and later need `aws-lc-rs` 1.18 or later. The options are:
+    - a custom `rustls` crypto provider on `aws-lc-rs` 1.17.x (untested; needs a spike);
+    - waiting for the 4.x certificate;
+    - holding `rustls` at 0.23.43, which is not acceptable for a gateway. It misses RUSTSEC-2026-0285 (handshake messages accepted across encryption levels, fixed in 0.23.45) and RUSTSEC-2026-0349 (an unauthenticated ServerHello downgrades later connections to classical key exchange, fixed in 0.23.46).
+
+    Re-decide at the start of Release 2.
   - No CI job builds the FIPS variant yet (WP-KM2).
-  - The WebAuthn library for the Approval Verifier is open under this decision (WP-AP1). `webauthn-rs` does its cryptography with RustCrypto crates, which this ADR does not allow.
+  - WebAuthn is open under this decision (WP-AP1).
+    - `webauthn-rs` does its cryptography with RustCrypto crates, which this ADR does not allow.
+    - The Token Service verifies every assertion itself before it mints (specification lines 845 and 873). So whatever language the Approval Verifier's ceremony uses, the Token Service needs an assertion verifier built on `aws-lc-rs`, with conformance vectors.
 
 ## ADR-3: Two receipt chains, native and v1
 
