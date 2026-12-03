@@ -534,6 +534,32 @@ mod tests {
         );
     }
 
+    /// A signer that claims success and returns no signature.
+    struct EmptySigner(SigningKey);
+
+    impl Signer for EmptySigner {
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.0.algorithm()
+        }
+        fn key_id(&self) -> tatarus_core::KeyId {
+            self.0.key_id()
+        }
+        fn public_key(&self) -> PublicKey {
+            self.0.public_key()
+        }
+        fn sign(&self, _message: &[u8]) -> Result<Vec<u8>, SignError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn a_signer_that_returns_no_signature_does_not_yield_a_token() {
+        assert_eq!(
+            sign_compact(b"{}", b"{}", &EmptySigner(es256())),
+            Err(JwsError::Sign(SignError::Failed))
+        );
+    }
+
     #[test]
     fn signing_refuses_an_empty_header_or_payload() {
         let key = ed25519();

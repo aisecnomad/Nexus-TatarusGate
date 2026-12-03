@@ -190,18 +190,6 @@ impl Value {
                 }
             })
     }
-
-    /// What kind of value this is, for an error message.
-    pub(crate) const fn kind(&self) -> &'static str {
-        match self {
-            Self::Null => "null",
-            Self::Bool(_) => "boolean",
-            Self::Number(_) => "number",
-            Self::String(_) => "string",
-            Self::Array(_) => "array",
-            Self::Object(_) => "object",
-        }
-    }
 }
 
 /// Turns one reference token of a JSON Pointer back into the name it stands
@@ -341,8 +329,6 @@ mod tests {
             Value::Array(vec![]),
             Value::Object(Object::new()),
         ];
-        let kinds: Vec<&str> = values.iter().map(Value::kind).collect();
-        assert_eq!(kinds, ["null", "boolean", "number", "string", "array", "object"]);
         assert_eq!(values.iter().filter(|v| v.is_null()).count(), 1);
         assert_eq!(values.iter().filter(|v| v.as_bool().is_some()).count(), 1);
         assert_eq!(values.iter().filter(|v| v.as_number().is_some()).count(), 1);

@@ -24,8 +24,20 @@
 //! are standard base64 **with padding**, and only that: the URL-safe alphabet
 //! and missing padding are refused when an envelope is read. The DSSE
 //! specification lets a reader accept either alphabet; this crate accepts
-//! the one form its peers emit, so an envelope has one spelling. Unknown
-//! members are refused, because nothing outside the three members is signed.
+//! the one form its peers emit, so an envelope has one spelling. Nexus
+//! Symbiote's signer writes standard padded base64 (its reader also takes the
+//! URL-safe alphabet, but nothing in that product writes it), so every
+//! envelope that tool produces is accepted here, as the Symbiote test vector
+//! in this module's tests shows. Unknown members are refused, because nothing
+//! outside the three members is signed.
+//!
+//! Symbiote names keys by the hex SHA-256 of the DER SubjectPublicKeyInfo and
+//! this crate names them by RFC 7638 thumbprint. Both are valid [`KeyId`]
+//! values, and the resolver passed to [`verify`] is where a deployment maps
+//! the identifiers it accepts to the keys it trusts.
+//!
+//! Reading decodes the whole payload before [`verify`] can apply its limit,
+//! so the caller bounds the size of the JSON text it hands to the parser.
 //!
 //! ES256 signatures are the 64-byte `r || s` form, as everywhere in this
 //! crate. Tools that put DER-encoded ECDSA signatures in DSSE envelopes are
@@ -796,6 +808,23 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Envelope>(&json).is_err(), "{json}");
         }
+    }
+
+    #[test]
+    fn reading_refuses_arrays_in_place_of_objects() {
+        // A derived `Deserialize` also fills a struct from a JSON array by
+        // position. Every other DSSE reader requires an object, so an array
+        // would be one envelope here and none elsewhere.
+        let envelope = r#"["application/x","aGk=",[]]"#;
+        assert!(serde_json::from_str::<Envelope>(envelope).is_err());
+        let signature = r#"["abc","aGk="]"#;
+        assert!(serde_json::from_str::<EnvelopeSignature>(signature).is_err());
+        let nested = format!(
+            r#"{{"payloadType":"application/x","payload":"aGk=","signatures":[{signature}]}}"#
+        );
+        assert!(serde_json::from_str::<Envelope>(&nested).is_err());
+        let ok = r#"{"payloadType":"application/x","payload":"aGk=","signatures":[{"keyid":"abc","sig":"aGk="}]}"#;
+        assert!(serde_json::from_str::<Envelope>(ok).is_ok());
     }
 
     #[test]

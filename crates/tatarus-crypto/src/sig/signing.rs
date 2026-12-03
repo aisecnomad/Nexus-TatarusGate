@@ -57,8 +57,9 @@ enum Inner {
 /// A private signing key held in this process.
 ///
 /// The private key cannot be formatted, cloned or serialised. `Debug` prints
-/// the algorithm and the key identifier only. The library erases the key when
-/// the value is dropped.
+/// the algorithm and the key identifier only. This crate keeps no copy of the
+/// private key outside the library's key object, and relies on the library to
+/// clear that memory when it frees it; it does not check that.
 ///
 /// The one way out for the private key is [`SigningKey::to_pkcs8`], which
 /// exists so the evaluation key store can write a key to disk. Production

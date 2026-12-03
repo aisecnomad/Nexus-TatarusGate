@@ -21,7 +21,8 @@ use tatarus_policy::{
 };
 
 /// A condition that passes strict validation and raises an integer overflow
-/// when it is evaluated, for every request: `hops_left` is never negative.
+/// when it is evaluated, for a request whose `hops_left` is at least 1: the
+/// test requests carry 2, and a count of hops is never negative.
 const OVERFLOWS: &str = "context.hops_left + 9223372036854775807 > 0";
 
 fn assert_evaluation_error(decision: &Decision, failing_rule: &str) {

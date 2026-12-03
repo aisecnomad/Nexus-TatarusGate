@@ -445,6 +445,11 @@ fn check_mode(meta: &fs::Metadata, what: &'static str) -> Result<(), KeyStoreErr
     Ok(())
 }
 
+/// Whether two sets of metadata describe one file on one device.
+fn is_same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
 /// Reads a file of the store after checking that it is a regular file that
 /// only its owner can access. The result is erased when dropped.
 fn read_private_file(
@@ -466,7 +471,7 @@ fn read_private_file(
     // the open file too, and that it is the file that was examined, so that
     // swapping the name for a link in between gains nothing.
     let meta = file.metadata().map_err(io_error)?;
-    if !meta.file_type().is_file() || meta.dev() != before.dev() || meta.ino() != before.ino() {
+    if !meta.file_type().is_file() || !is_same_file(&before, &meta) {
         return Err(KeyStoreError::NotPlain { what });
     }
     check_mode(&meta, what)?;
@@ -632,6 +637,15 @@ mod tests {
     }
 
     #[test]
+    fn a_file_swapped_between_the_check_and_the_open_is_a_different_file() {
+        let (_guard, dir, _store) = new_store();
+        let a = fs::metadata(dir.join("manifest.json")).unwrap();
+        let b = fs::metadata(dir.join("root.issuer.p8")).unwrap();
+        assert!(is_same_file(&a, &a));
+        assert!(!is_same_file(&a, &b));
+    }
+
+    #[test]
     fn custody_is_evaluation() {
         let (_parent, _dir, store) = new_store();
         assert_eq!(store.custody(), KeyCustody::Evaluation);
@@ -779,6 +793,29 @@ mod tests {
                 what: "store directory"
             })
         ));
+    }
+
+    #[test]
+    fn open_refuses_a_symlink_to_the_directory_even_with_a_trailing_separator() {
+        // The kernel follows a link when the path ends in a separator or a
+        // dot component, so a check on the raw path would see the target.
+        let (parent, dir, _store) = new_store();
+        let link = parent.path().join("link-to-keys");
+        symlink(&dir, &link).unwrap();
+        for spelling in ["link-to-keys/", "link-to-keys//", "link-to-keys/."] {
+            let path = parent.path().join(spelling);
+            assert!(
+                matches!(
+                    SoftwareKeyStore::open(&path),
+                    Err(KeyStoreError::NotPlain {
+                        what: "store directory"
+                    })
+                ),
+                "{spelling}"
+            );
+        }
+        // The real directory still opens with a trailing separator.
+        SoftwareKeyStore::open(&parent.path().join("keys/")).unwrap();
     }
 
     #[test]

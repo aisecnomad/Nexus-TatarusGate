@@ -242,6 +242,8 @@ mod tests {
     use super::*;
     use crate::canonical::to_canonical_string;
 
+    type Check = fn(&ParseError) -> bool;
+
     fn strict(text: &str) -> Result<Value, ParseError> {
         parse(text.as_bytes(), &Limits::DEFAULT)
     }
@@ -264,7 +266,7 @@ mod tests {
     fn both_readings_report_the_same_refusals() {
         // The second reading happens only when a large double is present.
         // The prefix forces it, and the refusal must not depend on it.
-        let cases: [(&str, fn(&ParseError) -> bool); 6] = [
+        let cases: [(&str, Check); 6] = [
             ("{\"a\":1,\"a\":2}", |e| matches!(e, ParseError::DuplicateKey { .. })),
             ("9007199254740993", |e| matches!(e, ParseError::NumberOutOfRange { .. })),
             ("1E400", |e| matches!(e, ParseError::NumberOutOfRange { .. })),

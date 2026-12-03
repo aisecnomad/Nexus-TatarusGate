@@ -1955,6 +1955,30 @@ mod tests {
             );
         }
 
+        // The refusal does not depend on the spelling of the negation or on
+        // the order of the operands: what the validator cannot prove is that
+        // a positive `has` of the same path comes before the read.
+        for refused in [
+            r#"(context.input has amount_usd) == false || context.input.amount_usd.greaterThan(decimal("500.0000"))"#,
+            r#"context.input.amount_usd.greaterThan(decimal("500.0000")) || !(context.input has amount_usd)"#,
+        ] {
+            let text = format!(
+                r#"@id("or-guard") forbid (principal, action == Tatarus::Action::"tools/call", resource) when {{ {refused} }};"#
+            );
+            assert!(load_team(&text).is_err(), "{refused}");
+        }
+        // A disjunction whose read stays behind a positive `has` is safe, and
+        // the validator accepts it.
+        for accepted in [
+            r#"(context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("500.0000"))) || !(context.input has amount_usd)"#,
+            r#"!(context.input has amount_usd) || (context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("500.0000")))"#,
+        ] {
+            let text = format!(
+                r#"@id("or-guard") forbid (principal, action == Tatarus::Action::"tools/call", resource) when {{ {accepted} }};"#
+            );
+            assert!(load_team(&text).is_ok(), "{accepted}");
+        }
+
         // The guarded form the specification prescribes loads.
         let guarded = r#"
             @id("if-guard")

@@ -32,12 +32,39 @@ pub enum Decision {
 /// `Default`, `Clone` nor `Deserialize`, so code that holds a `Permit` holds
 /// the result of an evaluation and not a value assembled from parts.
 ///
-/// A struct literal does not compile outside this crate:
+/// A struct literal does not compile outside this crate, because the fields
+/// are private:
 ///
-/// ```compile_fail
-/// use tatarus_policy::Permit;
-/// fn forge(principal: tatarus_core::SpiffeId, trace: tatarus_policy::Trace) -> Permit {
-///     Permit { principal, rules: Vec::new(), trace }
+/// ```compile_fail,E0451
+/// use tatarus_policy::{Permit, PolicyAction, Trace};
+/// fn forge(
+///     principal: tatarus_core::SpiffeId,
+///     backend: tatarus_core::BackendName,
+///     tool: tatarus_core::ToolName,
+///     trace: Trace,
+/// ) -> Permit {
+///     Permit {
+///         principal,
+///         action: PolicyAction::ToolsCall,
+///         backend,
+///         tool,
+///         rules: Vec::new(),
+///         trace,
+///     }
+/// }
+/// ```
+///
+/// The constructor is private to the crate as well:
+///
+/// ```compile_fail,E0624
+/// use tatarus_policy::{Permit, PolicyAction, Trace};
+/// fn forge(
+///     principal: tatarus_core::SpiffeId,
+///     backend: tatarus_core::BackendName,
+///     tool: tatarus_core::ToolName,
+///     trace: Trace,
+/// ) -> Permit {
+///     Permit::new(principal, PolicyAction::ToolsCall, backend, tool, Vec::new(), trace)
 /// }
 /// ```
 ///
