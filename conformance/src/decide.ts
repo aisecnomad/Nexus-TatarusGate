@@ -1,0 +1,436 @@
+import { checkApproval, approvalDigest, type ApprovalSubject } from "./approval.ts";
+import { canonicalize } from "./canonical.ts";
+import { exchange, verifyTokenHeader, type ExchangeInput, type Token, type TokenHeader } from "./delegation.ts";
+import { evaluatePolicy, type Advisor, type PolicyInput, type Rule } from "./policy.ts";
+import { GENESIS, reserve, sealReceipt, type SealedReceipt, type Velocity } from "./receipt.ts";
+import { sha256Hex } from "./sha256.ts";
+
+export type Mode = "gateway" | "sidecar" | "middleware";
+export type FastPath = "ok" | "block" | "unsure" | "down";
+export type DeepPath = "ok" | "not_aligned" | "unsure" | "down" | "slow" | "skipped";
+
+export interface PresentedToken {
+  header: TokenHeader;
+  exp: number;
+  aud: string;
+  expectedAud: string;
+  cnfProof: boolean;
+}
+
+export interface Call {
+  now: number;
+  traceId: string;
+  txn: string;
+  sub: string;
+  actor: string;
+  tool: string;
+  actionClass: string;
+  authenticated: boolean;
+  treeRevoked: boolean;
+  presented: PresentedToken | null;
+  rateLimited: boolean;
+  budgetOk: boolean;
+  bytes: number;
+  limit: number;
+  duplicateKeys: boolean;
+  headerAgrees: boolean;
+  schemaOk: boolean;
+  pinOk: boolean;
+  mode: Mode;
+  freshnessAgeSeconds: number;
+  highImpact: boolean;
+  newDelegation: boolean;
+  externalEgress: boolean;
+  memoryWrite: boolean;
+  modelRoute: boolean;
+  mnpi: boolean;
+  trustTier: 0 | 1 | 2 | 3;
+  passTainted: boolean;
+  taintRecordPresent: boolean;
+  tainted: boolean;
+  sensitive: boolean;
+  zones: Array<{ zone: 1 | 2 | 3; text: string }>;
+  spotlightSeed: string;
+  fastPath: FastPath;
+  deepPath: DeepPath;
+  approvalQueueFull: boolean;
+  arguments: Record<string, unknown>;
+  rules: Rule[];
+  advisor?: Advisor | "down";
+  exchange?: ExchangeInput;
+  approval?: {
+    toolPin: string;
+    idempotencyKey?: string;
+    target: string;
+    policyVersion: string;
+    nonce: string;
+    expiry: number;
+    previewDigest?: string;
+    presentedDigest?: string;
+    used: boolean;
+    challengeAgeSeconds: number;
+    code?: { key: string; presented: string };
+    actorChain: ApprovalSubject["actorChain"];
+  };
+  velocity?: { window: Velocity; amountMinor: number };
+  wal: "ok" | "down";
+  /** What the backend did after a send. Absent when nothing was sent. */
+  dispatch?: "committed" | "rejected" | "unknown";
+  prevHash?: string;
+  seq?: number;
+}
+
+export interface GateStep {
+  gate: number;
+  name: string;
+  status: "pass" | "hold" | "stop" | "skip";
+  reason: string;
+  detail: string;
+}
+
+export interface Decision {
+  steps: GateStep[];
+  decision: "allow" | "deny" | "require_approval" | "unavailable" | "unknown";
+  http: number;
+  reason: string;
+  rule?: string;
+  token?: Token;
+  digest?: string;
+  receipt: SealedReceipt;
+  notes: string[];
+  tainted: boolean;
+  spotlighted: string[];
+  holds: string[];
+  outcome?: string;
+}
+
+const GATE_NAMES = [
+  "Authenticate",
+  "Verify tokens",
+  "Admit",
+  "Validate",
+  "Authorize",
+  "Inspect",
+  "Approve and dispatch",
+  "Record",
+] as const;
+
+export function freshnessLimit(mode: Mode): number {
+  if (mode === "gateway") return 5;
+  if (mode === "sidecar") return 60;
+  return 15 * 60;
+}
+
+export function spotlight(text: string, seed: string): string {
+  const tag = seed.slice(0, 8);
+  const open = `<<Z3:${tag}>>`;
+  const close = `<</Z3:${tag}>>`;
+  const stripped = text.split(open).join("").split(close).join("");
+  return `${open}${stripped}${close}`;
+}
+
+export function approvalSubjectFor(call: Call, holds: string[]): ApprovalSubject | undefined {
+  if (!call.approval) return undefined;
+  return {
+    tool: call.tool,
+    toolPin: call.approval.toolPin,
+    arguments: argumentsJson(call.arguments),
+    idempotencyKey: call.approval.idempotencyKey,
+    target: call.approval.target,
+    sub: call.sub,
+    actorChain: call.approval.actorChain,
+    txn: call.txn,
+    policyVersion: call.approval.policyVersion,
+    holdingRules: holds,
+    nonce: call.approval.nonce,
+    expiry: call.approval.expiry,
+    previewDigest: call.approval.previewDigest,
+  };
+}
+
+function argumentsJson(args: Record<string, unknown>): ApprovalSubject["arguments"] {
+  const out: { [key: string]: ApprovalSubject["arguments"] } = {};
+  for (const key of Object.keys(args).sort()) {
+    const value = args[key];
+    if (typeof value === "number") {
+      if (!Number.isSafeInteger(value)) throw new Error("arguments must be normalized to integers before H");
+      out[key] = value;
+    } else if (typeof value === "string" || typeof value === "boolean" || value === null) {
+      out[key] = value;
+    } else {
+      throw new Error(`argument ${key} is not in the digest domain`);
+    }
+  }
+  return out;
+}
+
+function criticalInspection(call: Call): boolean {
+  return (
+    call.highImpact ||
+    call.externalEgress ||
+    call.modelRoute ||
+    call.memoryWrite ||
+    call.trustTier >= 2 ||
+    call.mnpi
+  );
+}
+
+export function decide(call: Call): Decision {
+  const steps: GateStep[] = [];
+  const notes: string[] = [];
+  const tainted = !call.taintRecordPresent || call.tainted;
+  if (!call.taintRecordPresent) notes.push("No taint record. A missing record counts as tainted.");
+  const spotlighted: string[] = [];
+  let holds: string[] = [];
+  let rule: string | undefined;
+  let token: Token | undefined;
+  let digest: string | undefined;
+  let outcome: string | undefined;
+
+  const receiptFor = (decision: Decision["decision"], http: number, reason: string): SealedReceipt =>
+    sealReceipt({
+      seq: call.seq ?? 1,
+      prev: call.prevHash ?? GENESIS,
+      time: call.now,
+      traceId: call.traceId,
+      txn: call.txn,
+      sub: call.sub,
+      actor: call.actor,
+      tool: call.tool,
+      decision,
+      reason,
+      http,
+      rule,
+      outcome,
+    });
+
+  const finish = (
+    upto: number,
+    status: GateStep["status"],
+    reason: string,
+    detail: string,
+    decision: Decision["decision"],
+    http: number,
+  ): Decision => {
+    steps.push({ gate: upto, name: GATE_NAMES[upto - 1]!, status, reason, detail });
+    for (let gate = upto + 1; gate <= 8; gate++) {
+      steps.push({ gate, name: GATE_NAMES[gate - 1]!, status: "skip", reason: "not_reached", detail: "Not evaluated." });
+    }
+    return {
+      steps,
+      decision,
+      http,
+      reason,
+      rule,
+      token,
+      digest,
+      receipt: receiptFor(decision, http, reason),
+      notes,
+      tainted,
+      spotlighted,
+      holds,
+      outcome,
+    };
+  };
+
+  const pass = (gate: number, detail: string) => {
+    steps.push({ gate, name: GATE_NAMES[gate - 1]!, status: "pass", reason: "ok", detail });
+  };
+
+  if (!call.authenticated) {
+    return finish(1, "stop", "unauthenticated", "No workload identity and no user token.", "deny", 401);
+  }
+  pass(1, "Peer identity bound. Caller-supplied identity headers are not trusted.");
+
+  if (call.treeRevoked) {
+    return finish(2, "stop", "revoked", "The delegation tree is on the in-memory revocation list.", "deny", 401);
+  }
+  if (call.presented) {
+    const header = verifyTokenHeader(call.presented.header);
+    if (!header.ok) {
+      return finish(2, "stop", header.reason, "Token header is not an access token signed with a pinned algorithm.", "deny", 401);
+    }
+    if (call.now >= call.presented.exp) {
+      return finish(2, "stop", "expired", "Delegation tokens live at most 60 seconds.", "deny", 401);
+    }
+    if (call.presented.aud !== call.presented.expectedAud) {
+      return finish(2, "stop", "audience", "The token names a different audience.", "deny", 401);
+    }
+    if (!call.presented.cnfProof) {
+      return finish(2, "stop", "unbound", "The presenter did not prove the key in cnf.", "deny", 401);
+    }
+  }
+  pass(2, "Signature, audience, expiry, key binding and the revocation set all hold.");
+
+  if (call.rateLimited || !call.budgetOk) {
+    return finish(3, "stop", "budget", "Rate, bulkhead or call budget exhausted.", "deny", 429);
+  }
+  pass(3, "Bulkhead, rate and call budget reserved.");
+
+  if (call.bytes > call.limit) {
+    return finish(4, "stop", "too_large", "The body is over the route limit.", "deny", 413);
+  }
+  if (call.duplicateKeys || !call.headerAgrees) {
+    return finish(4, "stop", "malformed", "Duplicate keys, or a header that disagrees with the body.", "deny", 400);
+  }
+  if (!call.schemaOk) {
+    return finish(4, "stop", "schema", "Arguments do not match the pinned schema.", "deny", 400);
+  }
+  if (!call.pinOk) {
+    return finish(4, "stop", "pin_mismatch", "The tool definition drifted from the approved pin. It is hidden.", "deny", 403);
+  }
+  pass(4, "Canonical request, schema and pin agree.");
+
+  const attributes: Record<string, unknown> = { ...call.arguments, tainted: tainted ? 1 : 0, sensitive: call.sensitive ? 1 : 0 };
+  const policyInput: PolicyInput = { tool: call.tool, action_class: call.actionClass, attributes };
+  const policy = evaluatePolicy(policyInput, call.rules, call.advisor);
+  if (policy.kind === "deny") {
+    rule = policy.ruleId;
+    return finish(5, "stop", policy.reason, "A permit did not survive the floor, team policy and the advisor. An evaluation error is a deny.", "deny", 403);
+  }
+  if (policy.kind === "unavailable") {
+    return finish(5, "stop", policy.reason, "The policy advisor missed its deadline. This is an outage, not a refusal.", "unavailable", 503);
+  }
+  if (policy.kind === "require_approval") holds = [...policy.holds];
+  pass(5, holds.length ? `Held by ${holds.join(", ")}. A permit exists, so the hold is not in vain.` : "Floor, team policy and advisor all let the call through.");
+
+  for (const block of call.zones) {
+    if (block.zone === 3) spotlighted.push(spotlight(block.text, call.spotlightSeed));
+  }
+  if (spotlighted.length) notes.push("Zone 3 content is spotlighted. It cannot instruct.");
+
+  if (call.fastPath === "block") {
+    return finish(6, "stop", "inspection_block", "The fast path blocked the content.", "deny", 403);
+  }
+  if (call.fastPath === "down") {
+    if (criticalInspection(call)) {
+      return finish(6, "stop", "fast_path_unavailable", "The fast path is down on a route that cannot skip it. Retry-After applies. This is not a refusal.", "unavailable", 503);
+    }
+    if (!call.passTainted) {
+      return finish(6, "stop", "fast_path_unavailable", "The route did not set pass_tainted.", "unavailable", 503);
+    }
+    notes.push("Fast path missed. The route set pass_tainted, so the tree is tainted and the call continues.");
+  }
+  if (call.fastPath === "unsure") holds = [...holds, "fast_path_unsure"];
+  if (call.deepPath === "not_aligned") {
+    return finish(6, "stop", "not_aligned", "The auditor model is not aligned with the user's verified goal. A model cannot grant.", "deny", 403);
+  }
+  if (call.deepPath === "unsure") holds = [...holds, "deep_path_unsure"];
+  if (call.deepPath === "down" && call.highImpact) {
+    if (call.approvalQueueFull) {
+      return finish(6, "stop", "deep_path_unavailable", "The auditor is down and the approval queue is at its limit.", "unavailable", 503);
+    }
+    holds = [...holds, "deep_path_down"];
+    notes.push("The auditor is down. The high-impact call is held for a person. It is not waved through.");
+  }
+  if (call.deepPath === "slow" && call.highImpact) {
+    holds = [...holds, "audit_pending"];
+  }
+  pass(6, spotlighted.length ? "Zone 3 spotlighted. Inspection did not grant anything." : "Inspection did not restrict the call.");
+
+  if ((call.highImpact || call.newDelegation) && call.freshnessAgeSeconds > freshnessLimit(call.mode)) {
+    return finish(7, "stop", "stale_freshness", `The signed freshness timestamp is older than ${freshnessLimit(call.mode)}s for ${call.mode} mode.`, "unavailable", 503);
+  }
+
+  if (call.velocity) {
+    const reserved = reserve(call.velocity.window, call.velocity.amountMinor);
+    if (!reserved.ok) {
+      return finish(7, "stop", "cumulative_ceiling", "The running total would pass the window. Splitting a transfer does not.", "deny", 403);
+    }
+  }
+
+  if (holds.length > 0) {
+    const subject = approvalSubjectFor(call, holds);
+    if (!call.approval || call.approval.presentedDigest === undefined || !subject) {
+      digest = subject ? approvalDigest(subject) : sha256Hex(canonicalize({ holds, tool: call.tool, txn: call.txn }));
+      notes.push("The ticket pauses the call. The approver signs H, not a paraphrase.");
+      steps.push({ gate: 7, name: GATE_NAMES[6], status: "hold", reason: "approval_pending", detail: `Waiting on ${holds.join(", ")}.` });
+      steps.push({ gate: 8, name: GATE_NAMES[7], status: "skip", reason: "not_reached", detail: "Nothing is dispatched until the approval is checked." });
+      return {
+        steps,
+        decision: "require_approval",
+        http: 403,
+        reason: "approval_pending",
+        rule: holds[0],
+        digest,
+        receipt: receiptFor("require_approval", 403, "approval_pending"),
+        notes,
+        tainted,
+        spotlighted,
+        holds,
+      };
+    }
+    const verdict = checkApproval({
+      subject,
+      presentedDigest: call.approval.presentedDigest,
+      used: call.approval.used,
+      challengeAgeSeconds: call.approval.challengeAgeSeconds,
+      code: call.approval.code,
+    });
+    if (!verdict.ok) {
+      return finish(7, "stop", verdict.reason, "The signature is not an approval of this exact request.", "deny", 403);
+    }
+    digest = verdict.digest;
+    notes.push("Approval checked again at the mint. H matches the stored request.");
+  }
+
+  if (call.exchange) {
+    const exchanged = exchange(call.exchange);
+    if (!exchanged.ok) {
+      return finish(7, "stop", exchanged.error, "The token exchange refused. Authority did not narrow.", "deny", exchanged.http);
+    }
+    token = exchanged.token;
+    notes.push(`Minted a ${token.exp - token.iat}s token for one audience, hops_left ${token.hops_left}.`);
+  }
+
+  if (call.wal !== "ok" && (call.highImpact || digest)) {
+    return finish(7, "stop", "wal_unavailable", "The dispatch intent could not be made durable. Nothing was sent.", "unavailable", 503);
+  }
+
+  if (call.dispatch === "unknown") {
+    outcome = "unknown";
+    pass(7, "The request was sent. No answer came back. There is no automatic retry.");
+    steps.push({
+      gate: 8,
+      name: GATE_NAMES[7],
+      status: "stop",
+      reason: "outcome_unknown",
+      detail: "The receipt records unknown, with the operation id. It is not reported as an outage to retry.",
+    });
+    return {
+      steps,
+      decision: "unknown",
+      http: 504,
+      reason: "outcome_unknown",
+      rule,
+      token,
+      digest,
+      receipt: receiptFor("unknown", 504, "outcome_unknown"),
+      notes,
+      tainted,
+      spotlighted,
+      holds,
+      outcome,
+    };
+  }
+
+  if (call.dispatch === "rejected") outcome = "rejected";
+  if (call.dispatch === "committed") outcome = "committed";
+  pass(7, token ? "Intent durable, token minted, stored request forwarded byte for byte." : "No mint was required. The stored request is what will be sent.");
+  pass(8, "Response path closed the intent and sealed the receipt.");
+  return {
+    steps,
+    decision: "allow",
+    http: 200,
+    reason: outcome ?? "forwarded",
+    rule,
+    token,
+    digest,
+    receipt: receiptFor("allow", 200, outcome ?? "forwarded"),
+    notes,
+    tainted,
+    spotlighted,
+    holds,
+    outcome,
+  };
+}
