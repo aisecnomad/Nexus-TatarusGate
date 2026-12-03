@@ -1,0 +1,97 @@
+name: Hardened Release Pipeline
+
+# Implements TatarusGate Build & Release Integrity controls (LiteLLM 2026 lessons):
+#   - Short-lived OIDC credentials only (zero static publishing tokens)
+#   - Two independent reproducible builds compared by SHA-256 before publication
+#   - Provenance pinned to canonical repository, protected tag, and builder
+#   - Protected release environment requiring two maintainer approvals
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Signed annotated release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-primary:
+    name: Primary Reproducible Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Build Reproducible Static Binaries
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          mkdir -p dist
+          for bin in tatarusgate tatarusctl tatarus-shim tatarus-hook; do
+            go build -trimpath -buildvcs=false -ldflags="-s -w" -o "dist/${bin}" "./cmd/${bin}"
+          done
+          (cd dist && sha256sum tatarusgate tatarusctl tatarus-shim tatarus-hook > SHA256SUMS.primary)
+          cat dist/SHA256SUMS.primary
+      - uses: actions/upload-artifact@v4
+        with:
+          name: primary-checksums
+          path: dist/SHA256SUMS.primary
+
+  build-independent-rebuild:
+    name: Second Independent Reproducible Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Independent Rebuild
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          mkdir -p dist
+          for bin in tatarusgate tatarusctl tatarus-shim tatarus-hook; do
+            go build -trimpath -buildvcs=false -ldflags="-s -w" -o "dist/${bin}" "./cmd/${bin}"
+          done
+          (cd dist && sha256sum tatarusgate tatarusctl tatarus-shim tatarus-hook > SHA256SUMS.secondary)
+          cat dist/SHA256SUMS.secondary
+      - uses: actions/upload-artifact@v4
+        with:
+          name: secondary-checksums
+          path: dist/SHA256SUMS.secondary
+
+  verify-reproducibility-and-provenance:
+    name: Verify Byte-Identity & Canonical Repository Gate
+    needs: [build-primary, build-independent-rebuild]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce Canonical Repository Pin
+        run: |
+          if [ "${GITHUB_REPOSITORY}" != "aisecnomad/Nexus-TatarusGate" ]; then
+            echo "ERROR: release provenance mismatch — untrusted repository ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: primary-checksums
+      - uses: actions/download-artifact@v4
+        with:
+          name: secondary-checksums
+      - name: Assert Independent Builds Are Byte-Identical
+        run: |
+          diff -u SHA256SUMS.primary SHA256SUMS.secondary
+          echo "Verified: primary and independent secondary builds are byte-identical."

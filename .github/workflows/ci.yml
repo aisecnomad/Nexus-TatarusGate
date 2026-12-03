@@ -1,0 +1,49 @@
+name: Verified CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  go-verify:
+    name: Go Vet, Race Tests, Benchmarks & Drills
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Static analysis (go vet)
+        run: go vet ./...
+      - name: Unit, Adversarial & Golden-Vector Tests (-race)
+        run: go test -race -v ./...
+      - name: Policy Evaluation <100us Performance Gate
+        run: go test -bench=BenchmarkPolicyEvaluationUnder100us -benchmem ./pkg/policy
+      - name: Build All Binaries
+        run: |
+          go build ./cmd/tatarusgate
+          go build ./cmd/tatarusctl
+          go build ./cmd/tatarus-shim
+          go build ./cmd/tatarus-hook
+      - name: Run Live Kill-Switch & Control Canary Drills
+        run: |
+          ./tatarusctl drill kill
+          ./tatarusctl drill canary
+          ./tatarusctl policy prove deploy/standalone/policy-bundle.json
+
+  python-sdk-verify:
+    name: Python Middleware SDK Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Middleware SDK Unit Tests
+        run: python3 -m unittest discover -s sdk/python/tests -v

@@ -1,0 +1,94 @@
+# Nexus-TatarusGate Hardened Sandbox Profile & Default-Deny Egress NetworkPolicy
+# Enforces: Kata Containers (third-party MCP) / gVisor (first-party MCP),
+# read-only rootfs, dropped capabilities, zero mounted SA token, seccomp,
+# and default-deny egress allowing traffic ONLY to the TatarusGate Egress PEP.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: tatarus-kata
+handler: kata
+scheduling:
+  nodeSelector:
+    tatarusgate.io/sandbox-pool: kata
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: tatarus-gvisor
+handler: runsc
+scheduling:
+  nodeSelector:
+    tatarusgate.io/sandbox-pool: gvisor
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tatarus-default-deny-egress
+  namespace: tatarus-sandboxes
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tatarus-gateway
+  egress:
+    # Sandbox pods CANNOT reach cluster DNS or external hosts directly;
+    # the Egress PEP is their sole egress path and DNS resolver.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tatarus-egress
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: example-sandboxed-mcp
+  namespace: tatarus-sandboxes
+  annotations:
+    tatarusgate.io/call-handle-propagation: proxy_shim
+    tatarusgate.io/max-concurrency: "1"
+spec:
+  runtimeClassName: tatarus-kata
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: tatarus-shim
+      image: ghcr.io/aisecnomad/nexus-tatarusgate-shim@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      args:
+        - --inbound=0.0.0.0:9001
+        - --outbound=127.0.0.1:9002
+        - --backend=http://127.0.0.1:8080
+        - --egress-pep=https://egress-pep.tatarus-egress.svc:8443
+      securityContext:
+        runAsUser: 10001
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+    - name: mcp-server
+      image: ghcr.io/example/third-party-mcp@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      env:
+        - name: HTTP_PROXY
+          value: http://127.0.0.1:9002
+        - name: HTTPS_PROXY
+          value: http://127.0.0.1:9002
+      securityContext:
+        runAsUser: 10002 # Distinct OS UID from tatarus-shim!
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        limits:
+          cpu: "500m"
+          memory: "512Mi"

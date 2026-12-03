@@ -1,0 +1,13 @@
+bin/
+dist/
+*.out
+*.prof
+*.test
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.sock
+*.wal
+*.spool
