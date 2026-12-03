@@ -50,9 +50,12 @@ Format: **ADR-n: Title.** Status · Context · Decision · Consequences.
 ## ADR-4: Tool pins refuse `description: null`
 
 - **Status:** accepted; this diverges from Symbiote.
-- **Context:** Symbiote hashes a missing or `null` description as `""`. The specification says a descriptor with a field outside the list is refused, never hashed around.
-- **Decision:** a missing description hashes as `""`, matching Symbiote and its vectors. An explicit `null` is refused, because a type change is drift, not equivalence.
-- **Consequences:** one documented divergence. Every other Symbiote vector matches byte for byte.
+- **Context:** Symbiote hashes a missing description as `""`, but passes an explicit `null` through, so it hashes as JSON `null` (`runtime.py`: `definition.get("description", "")`, Nexus-Symbiote `76c28be`). Its 14 shared vectors include neither case. The specification says a descriptor with a field outside the list is refused, never hashed around.
+- **Decision:** a missing description hashes as `""`, matching Symbiote. An explicit `null` is refused, because a type change is drift, not equivalence. `title: null` hashes like an absent title, and `annotations` that are `null`, `{}` or absent hash alike, both matching Symbiote.
+- **Consequences:**
+  - One documented divergence. A descriptor with `description: null` has a Symbiote digest but no TatarusGate pin, so the tool stays hidden. This fails closed.
+  - Every Symbiote vector matches byte for byte.
+  - Any other implementation of this digest must also pass the null and absent-field cases in `crates/tatarus-pin/tests/pinning.rs`, because the shared vectors do not exercise them.
 
 ## ADR-5: Delegation token details the specification leaves open
 
