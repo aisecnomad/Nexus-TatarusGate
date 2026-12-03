@@ -485,18 +485,14 @@ impl Rig {
 
 // ---- Shutdown -------------------------------------------------------------
 
+/// The future a [`gated`] handler returns.
+type Gated = std::pin::Pin<Box<dyn Future<Output = Response<Full<Bytes>>> + Send>>;
+
 /// A handler that reports that it started and then waits to be released.
 fn gated(
     started: Arc<Notify>,
     gate: Arc<Semaphore>,
-) -> impl Fn(
-    Request<Incoming>,
-    Arc<PeerIdentity>,
-) -> std::pin::Pin<Box<dyn Future<Output = Response<Full<Bytes>>> + Send>>
-+ Clone
-+ Send
-+ Sync
-+ 'static {
+) -> impl Fn(Request<Incoming>, Arc<PeerIdentity>) -> Gated + Clone + Send + Sync + 'static {
     move |_request, _peer| {
         let started = started.clone();
         let gate = gate.clone();

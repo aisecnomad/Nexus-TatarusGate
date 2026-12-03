@@ -45,8 +45,10 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::marker::PhantomData;
 
-use serde::de::{Deserializer, Error as _, SeqAccess, Visitor};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 use tatarus_core::KeyId;
@@ -65,8 +67,10 @@ pub const MAX_PAYLOAD_TYPE_LEN: usize = 256;
 
 /// A DSSE envelope as it is stored and sent. Nothing in it has been checked:
 /// pass it to [`verify`] and use the [`VerifiedEnvelope`] that comes back.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Reading accepts a JSON object and nothing else. Unknown and repeated
+/// members are refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Envelope {
     /// What kind of document the payload is, for example
     /// `application/vnd.in-toto+json`. It is covered by every signature.
@@ -76,13 +80,11 @@ pub struct Envelope {
     #[serde(with = "base64_standard")]
     pub payload: Vec<u8>,
     /// The signatures. Their order carries no meaning.
-    #[serde(deserialize_with = "bounded_signatures")]
     pub signatures: Vec<EnvelopeSignature>,
 }
 
 /// One signature in an [`Envelope`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EnvelopeSignature {
     /// The identifier of the key that is claimed to have signed. It is a
     /// hint for finding the key and is not itself signed: it proves nothing
@@ -91,6 +93,77 @@ pub struct EnvelopeSignature {
     /// The signature over [`pae`] of the envelope's type and payload.
     #[serde(with = "base64_standard")]
     pub sig: Vec<u8>,
+}
+
+/// The members of an [`Envelope`] as they are read from JSON.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEnvelope {
+    #[serde(rename = "payloadType")]
+    payload_type: String,
+    #[serde(with = "base64_standard")]
+    payload: Vec<u8>,
+    #[serde(deserialize_with = "bounded_signatures")]
+    signatures: Vec<EnvelopeSignature>,
+}
+
+/// The members of an [`EnvelopeSignature`] as they are read from JSON.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSignature {
+    keyid: KeyId,
+    #[serde(with = "base64_standard")]
+    sig: Vec<u8>,
+}
+
+/// Reads a `T` from a JSON object and from nothing else.
+///
+/// A derived `Deserialize` for a struct also accepts a JSON array and fills
+/// the members by position, so `["type","aGk=",[]]` would be an envelope
+/// here while every other DSSE reader refuses it. Asking for a map makes any
+/// other shape an error, so two readers of the same bytes cannot disagree
+/// about whether they hold an envelope.
+fn from_object<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct ObjectVisitor<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ObjectVisitor(PhantomData))
+}
+
+impl<'de> Deserialize<'de> for Envelope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawEnvelope = from_object(deserializer)?;
+        Ok(Self {
+            payload_type: raw.payload_type,
+            payload: raw.payload,
+            signatures: raw.signatures,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for EnvelopeSignature {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawSignature = from_object(deserializer)?;
+        Ok(Self {
+            keyid: raw.keyid,
+            sig: raw.sig,
+        })
+    }
 }
 
 /// Bytes as standard padded base64 text, strictly.

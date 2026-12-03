@@ -4,8 +4,12 @@
 //! Everything runs on the loopback interface with ports chosen by the
 //! operating system and a manual clock, so no test depends on the date.
 
+use std::fs;
 use std::future::Future;
+use std::io::Write;
 use std::net::SocketAddr;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -34,6 +38,8 @@ pub(crate) const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
 /// An upper bound on how long any single wait in a test may take. It is never
 /// the thing a test measures; a test that reaches it has hung.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
+/// A day, for certificates that must outlive a test's clock moves.
+pub(crate) const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// The lifetime of the certificates tests issue.
 pub(crate) const HOUR: Duration = Duration::from_secs(60 * 60);
 
@@ -93,13 +99,6 @@ impl Pki {
     pub(crate) fn workload(&self, name: &str, pod_n: Option<u8>) -> Arc<IdentitySource> {
         let pod = pod_n.map(pod);
         self.source(&self.issue(&spiffe(name), pod.as_ref()))
-    }
-
-    /// A source whose own certificate comes from `issued` (maybe another
-    /// authority's) while it trusts this authority's bundle: a rogue peer
-    /// that is willing to talk to this authority's workloads.
-    pub(crate) fn rogue_source(&self, issued: &IssuedIdentity) -> Arc<IdentitySource> {
-        self.source(issued)
     }
 }
 
@@ -344,6 +343,49 @@ pub(crate) fn rogue_server(issued: &IssuedIdentity) -> Arc<rustls::ServerConfig>
     Arc::new(config)
 }
 
+/// A certified key that pairs the certificate of `victim` with the private
+/// key of `thief`: what an attacker who copied a public certificate can offer.
+/// The TLS library's own consistency check is deliberately not applied.
+fn stolen_certificate(
+    victim: &IssuedIdentity,
+    thief: &IssuedIdentity,
+) -> Arc<rustls::sign::SingleCertAndKey> {
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_of(thief)).unwrap();
+    let certified = rustls::sign::CertifiedKey::new(chain_of(victim), signing_key);
+    Arc::new(rustls::sign::SingleCertAndKey::from(certified))
+}
+
+/// A client that presents `victim`'s certificate and signs with `thief`'s key.
+pub(crate) fn rogue_client_with_stolen_certificate(
+    bundle_pem: &str,
+    victim: &IssuedIdentity,
+    thief: &IssuedIdentity,
+) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    for anchor in CertificateDer::pem_slice_iter(bundle_pem.as_bytes()) {
+        roots.add(anchor.unwrap()).unwrap();
+    }
+    let config = rustls::ClientConfig::builder_with_details(provider(), Arc::new(FixedTime))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_cert_resolver(stolen_certificate(victim, thief));
+    Arc::new(config)
+}
+
+/// A server that presents `victim`'s certificate and signs with `thief`'s key.
+pub(crate) fn rogue_server_with_stolen_certificate(
+    victim: &IssuedIdentity,
+    thief: &IssuedIdentity,
+) -> Arc<rustls::ServerConfig> {
+    let config = rustls::ServerConfig::builder_with_details(provider(), Arc::new(FixedTime))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(stolen_certificate(victim, thief));
+    Arc::new(config)
+}
+
 /// A certificate for the template, with `localhost` added so that hand-built
 /// clients can check the name. The SPIFFE rules never look at the name.
 pub(crate) fn with_localhost(pki: &Pki, mut template: LeafTemplate) -> IssuedIdentity {
@@ -505,4 +547,14 @@ pub(crate) async fn handshake_rogue_server(
         client,
         established,
     }
+}
+
+/// Writes a file with exactly `mode`, whether or not it existed.
+pub(crate) fn write_file(path: &Path, contents: &[u8], mode: u32) {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true).mode(mode);
+    let mut file = options.open(path).unwrap();
+    file.write_all(contents).unwrap();
+    // The mode given at creation applies to new files only.
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }

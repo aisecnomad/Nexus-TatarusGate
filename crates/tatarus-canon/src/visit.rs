@@ -19,6 +19,21 @@ use crate::value::Value;
 /// spelling of a number can no longer change how it is treated.
 const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
 
+/// The member name under which `serde_json` hands a number to a visitor when
+/// its `arbitrary_precision` feature is on.
+///
+/// Cargo unifies features across the whole build, so a dependency of some
+/// other crate in the gateway can switch that feature on without any change
+/// here. The tokenizer then reports every number that is not a small integer
+/// as a one-member object with this name, holding the digits as a string.
+/// Left alone, this visitor would store that object as the value: `1e400`
+/// would be "accepted" as a string, and every number rule in
+/// [`parse`](crate::parse) would be skipped. Refusing the name turns that silent
+/// corruption into a refusal of every such number. The cost is that a
+/// document which really uses this name as a member is refused too, which
+/// no legitimate document does.
+const RESERVED_NUMBER_NAME: &str = "$serde_json::private::Number";
+
 /// Where the events come from, which decides how numbers are judged.
 #[derive(Clone, Copy)]
 pub(crate) enum Source<'a> {
@@ -55,6 +70,9 @@ pub(crate) enum Failure {
     NeedsTokenText,
     /// The text found for a number is not what the tokenizer reported.
     TokenMismatch,
+    /// A member has the name `serde_json` uses internally to hand over a
+    /// number. See [`RESERVED_NUMBER_NAME`].
+    ReservedName,
 }
 
 impl Failure {
@@ -68,6 +86,7 @@ impl Failure {
             Self::NumberOutOfRange => "a number is outside the range that can be read without loss",
             Self::NeedsTokenText => "a number needs to be read again with its spelling",
             Self::TokenMismatch => "the spelling of a number could not be established",
+            Self::ReservedName => "a member has a name that is reserved for the tokenizer",
         }
     }
 }
@@ -319,11 +338,17 @@ impl Visitor<'_> for NameSeed<'_, '_> {
     // while costing a map entry each.
     fn visit_str<E: DeError>(self, s: &str) -> Result<String, E> {
         self.session.count_node()?;
+        if s == RESERVED_NUMBER_NAME {
+            return Err(self.session.fail(Failure::ReservedName));
+        }
         Ok(s.to_owned())
     }
 
     fn visit_string<E: DeError>(self, s: String) -> Result<String, E> {
         self.session.count_node()?;
+        if s == RESERVED_NUMBER_NAME {
+            return Err(self.session.fail(Failure::ReservedName));
+        }
         Ok(s)
     }
 }
@@ -339,7 +364,10 @@ mod tests {
         Session::new(4, 16, Source::Typed)
     }
 
-    fn read<'de, D: Deserializer<'de>>(session: &Session<'_>, deserializer: D) -> Result<Value, D::Error> {
+    fn read<'de, D: Deserializer<'de>>(
+        session: &Session<'_>,
+        deserializer: D,
+    ) -> Result<Value, D::Error> {
         ValueSeed::root(session).deserialize(deserializer)
     }
 
@@ -347,18 +375,35 @@ mod tests {
     fn a_typed_integer_must_be_within_the_safe_range() {
         let session = typed();
         let value = read(&session, 9_007_199_254_740_991_u64.into_deserializer());
-        assert_eq!(value, Ok::<_, ValueError>(Value::Number(Number::from_u64(9_007_199_254_740_991).unwrap())));
+        assert_eq!(
+            value,
+            Ok::<_, ValueError>(Value::Number(
+                Number::from_u64(9_007_199_254_740_991).unwrap()
+            ))
+        );
 
         // 2^53 is exact as a double, but a typed integer promises exactness
         // for its whole type, and a double cannot keep that promise.
         for n in [9_007_199_254_740_992_u64, u64::MAX] {
             let session = typed();
-            assert!(read::<serde::de::value::U64Deserializer<ValueError>>(&session, n.into_deserializer()).is_err());
+            assert!(
+                read::<serde::de::value::U64Deserializer<ValueError>>(
+                    &session,
+                    n.into_deserializer()
+                )
+                .is_err()
+            );
             assert_eq!(session.failure(), Some(Failure::NumberOutOfRange));
         }
         for n in [-9_007_199_254_740_992_i64, i64::MIN] {
             let session = typed();
-            assert!(read::<serde::de::value::I64Deserializer<ValueError>>(&session, n.into_deserializer()).is_err());
+            assert!(
+                read::<serde::de::value::I64Deserializer<ValueError>>(
+                    &session,
+                    n.into_deserializer()
+                )
+                .is_err()
+            );
             assert_eq!(session.failure(), Some(Failure::NumberOutOfRange));
         }
     }
@@ -366,11 +411,20 @@ mod tests {
     #[test]
     fn a_typed_double_must_be_finite() {
         let session = typed();
-        let value = read::<serde::de::value::F64Deserializer<ValueError>>(&session, 1e300.into_deserializer());
+        let value = read::<serde::de::value::F64Deserializer<ValueError>>(
+            &session,
+            1e300.into_deserializer(),
+        );
         assert_eq!(value.unwrap().as_f64(), Some(1e300));
         for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let session = typed();
-            assert!(read::<serde::de::value::F64Deserializer<ValueError>>(&session, x.into_deserializer()).is_err());
+            assert!(
+                read::<serde::de::value::F64Deserializer<ValueError>>(
+                    &session,
+                    x.into_deserializer()
+                )
+                .is_err()
+            );
             assert_eq!(session.failure(), Some(Failure::NumberOutOfRange));
         }
     }
@@ -378,12 +432,21 @@ mod tests {
     #[test]
     fn text_without_positions_asks_for_a_second_reading_of_large_doubles() {
         let session = Session::new(4, 16, Source::Text);
-        assert!(read::<serde::de::value::F64Deserializer<ValueError>>(&session, 1e30.into_deserializer()).is_err());
+        assert!(
+            read::<serde::de::value::F64Deserializer<ValueError>>(
+                &session,
+                1e30.into_deserializer()
+            )
+            .is_err()
+        );
         assert_eq!(session.failure(), Some(Failure::NeedsTokenText));
         // Below 2^53 the spelling cannot matter and no second reading is
         // needed.
         let session = Session::new(4, 16, Source::Text);
-        let value = read::<serde::de::value::F64Deserializer<ValueError>>(&session, 1.5.into_deserializer());
+        let value = read::<serde::de::value::F64Deserializer<ValueError>>(
+            &session,
+            1.5.into_deserializer(),
+        );
         assert_eq!(value.unwrap().as_f64(), Some(1.5));
         assert_eq!(session.failure(), None);
     }
@@ -402,7 +465,13 @@ mod tests {
                 consumed: &consumed,
             },
         );
-        assert!(read::<serde::de::value::F64Deserializer<ValueError>>(&session, 1e30.into_deserializer()).is_err());
+        assert!(
+            read::<serde::de::value::F64Deserializer<ValueError>>(
+                &session,
+                1e30.into_deserializer()
+            )
+            .is_err()
+        );
         assert_eq!(session.failure(), Some(Failure::TokenMismatch));
 
         // No number at that place at all.
@@ -415,7 +484,13 @@ mod tests {
                 consumed: &consumed,
             },
         );
-        assert!(read::<serde::de::value::F64Deserializer<ValueError>>(&session, 1e30.into_deserializer()).is_err());
+        assert!(
+            read::<serde::de::value::F64Deserializer<ValueError>>(
+                &session,
+                1e30.into_deserializer()
+            )
+            .is_err()
+        );
         assert_eq!(session.failure(), Some(Failure::TokenMismatch));
     }
 
@@ -423,7 +498,10 @@ mod tests {
     fn duplicate_names_from_a_typed_source_are_refused() {
         let session = typed();
         let pairs = vec![("a", 1u8), ("b", 2u8), ("a", 3u8)];
-        let result = read(&session, MapDeserializer::<_, ValueError>::new(pairs.into_iter()));
+        let result = read(
+            &session,
+            MapDeserializer::<_, ValueError>::new(pairs.into_iter()),
+        );
         assert!(result.is_err());
         assert_eq!(session.failure(), Some(Failure::DuplicateKey));
     }
@@ -432,7 +510,10 @@ mod tests {
     fn a_member_name_that_is_not_a_string_is_refused() {
         let session = typed();
         let pairs = vec![(1u8, 1u8)];
-        let result = read(&session, MapDeserializer::<_, ValueError>::new(pairs.into_iter()));
+        let result = read(
+            &session,
+            MapDeserializer::<_, ValueError>::new(pairs.into_iter()),
+        );
         assert!(result.is_err());
         // Refused by the name visitor's type, not by one of the limits.
         assert_eq!(session.failure(), None);
@@ -443,17 +524,41 @@ mod tests {
         // Depth: [[1]] is two levels.
         let nested = vec![vec![1u8]];
         let session = Session::new(2, 16, Source::Typed);
-        assert!(read(&session, SeqDeserializer::<_, ValueError>::new(nested.clone().into_iter())).is_ok());
+        assert!(
+            read(
+                &session,
+                SeqDeserializer::<_, ValueError>::new(nested.clone().into_iter())
+            )
+            .is_ok()
+        );
         let session = Session::new(1, 16, Source::Typed);
-        assert!(read(&session, SeqDeserializer::<_, ValueError>::new(nested.into_iter())).is_err());
+        assert!(
+            read(
+                &session,
+                SeqDeserializer::<_, ValueError>::new(nested.into_iter())
+            )
+            .is_err()
+        );
         assert_eq!(session.failure(), Some(Failure::TooDeep));
 
         // Nodes: [1,2,3] is four values.
         let flat = vec![1u8, 2, 3];
         let session = Session::new(4, 4, Source::Typed);
-        assert!(read(&session, SeqDeserializer::<_, ValueError>::new(flat.clone().into_iter())).is_ok());
+        assert!(
+            read(
+                &session,
+                SeqDeserializer::<_, ValueError>::new(flat.clone().into_iter())
+            )
+            .is_ok()
+        );
         let session = Session::new(4, 3, Source::Typed);
-        assert!(read(&session, SeqDeserializer::<_, ValueError>::new(flat.into_iter())).is_err());
+        assert!(
+            read(
+                &session,
+                SeqDeserializer::<_, ValueError>::new(flat.into_iter())
+            )
+            .is_err()
+        );
         assert_eq!(session.failure(), Some(Failure::TooManyNodes));
     }
 
@@ -474,6 +579,7 @@ mod tests {
             Failure::NumberOutOfRange,
             Failure::NeedsTokenText,
             Failure::TokenMismatch,
+            Failure::ReservedName,
         ] {
             assert!(failure.message().is_ascii());
             assert!(!failure.message().is_empty());

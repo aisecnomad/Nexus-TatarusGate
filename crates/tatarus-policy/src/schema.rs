@@ -403,6 +403,68 @@ mod tests {
         }
     }
 
+    /// The attribute lines of the entities, the context and the types it uses,
+    /// as they stand in [`BASE_SCHEMA`], before the action declaration.
+    fn attribute_lines() -> Vec<&'static str> {
+        let declarations = BASE_SCHEMA.split("  action ").next().unwrap_or_default();
+        declarations
+            .lines()
+            .filter(|line| line.starts_with("    ") && line.trim_end().ends_with(','))
+            .collect()
+    }
+
+    #[test]
+    fn every_fixed_attribute_is_required_and_cannot_be_dropped_or_made_optional() {
+        // The conformance probe is the only thing that stops a richer schema
+        // from omitting an attribute that requests always carry, or from
+        // declaring it optional, which would let a policy read it behind a
+        // `has` guard whose else branch the request never exercises. Each
+        // attribute is removed and relaxed on its own, so that a term deleted
+        // from the probe fails here.
+        let lines = attribute_lines();
+        // Two entities, the tree type and the context type declare 8 + 4 + 2 +
+        // 13 attributes.
+        assert_eq!(lines.len(), 27, "{lines:?}");
+        for line in lines {
+            let dropped = BASE_SCHEMA.replacen(&format!("{line}\n"), "", 1);
+            assert_ne!(dropped, BASE_SCHEMA, "{line:?}");
+            assert!(
+                matches!(
+                    PolicySchema::parse(&dropped),
+                    Err(SchemaError::DoesNotCoverBase(_))
+                ),
+                "schema without {line:?} must be refused"
+            );
+
+            let (name, rest) = line.split_once(':').unwrap();
+            let relaxed = BASE_SCHEMA.replacen(line, &format!("{name}?:{rest}"), 1);
+            assert_ne!(relaxed, BASE_SCHEMA, "{line:?}");
+            assert!(
+                matches!(
+                    PolicySchema::parse(&relaxed),
+                    Err(SchemaError::DoesNotCoverBase(_))
+                ),
+                "schema with {line:?} made optional must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_schema_that_raises_only_a_warning_is_refused() {
+        // `decimal` is not used by the base schema, so the shadowing
+        // declaration changes no fixed attribute. Cedar accepts the text and
+        // warns that the name now hides a built-in type.
+        let shadow = BASE_SCHEMA.replace(
+            "  type Tree = {",
+            "  type decimal = String;\n  type Tree = {",
+        );
+        assert!(
+            matches!(PolicySchema::parse(&shadow), Err(SchemaError::Warning(_))),
+            "{:?}",
+            PolicySchema::parse(&shadow).map(|_| ())
+        );
+    }
+
     #[test]
     fn a_schema_with_another_action_or_a_missing_action_is_refused() {
         let extra = BASE_SCHEMA.replace(

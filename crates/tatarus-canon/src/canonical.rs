@@ -173,14 +173,19 @@ mod tests {
         assert_eq!(string("\"\""), "\"\\\"\\\"\"");
         assert_eq!(string("ab\n"), "\"ab\\n\"");
         assert_eq!(string("\nab"), "\"\\nab\"");
-        assert_eq!(string("\u{e9}\\\u{1f600}\u{1}z"), "\"\u{e9}\\\\\u{1f600}\\u0001z\"");
+        assert_eq!(
+            string("\u{e9}\\\u{1f600}\u{1}z"),
+            "\"\u{e9}\\\\\u{1f600}\\u0001z\""
+        );
     }
 
     #[test]
     fn arrays_keep_their_order_and_objects_are_sorted() {
         let mut object = Object::new();
         object.insert("b", Value::from(2u8)).unwrap();
-        object.insert("a", Value::Array(vec![Value::from(3u8), Value::from(1u8)])).unwrap();
+        object
+            .insert("a", Value::Array(vec![Value::from(3u8), Value::from(1u8)]))
+            .unwrap();
         object.insert("", Value::Null).unwrap();
         assert_eq!(
             to_canonical_string(&Value::Object(object)),
@@ -191,7 +196,10 @@ mod tests {
     #[test]
     fn member_names_are_escaped_like_strings() {
         let object = Object::single("a\"\n", Value::Bool(true));
-        assert_eq!(to_canonical_string(&Value::Object(object)), "{\"a\\\"\\n\":true}");
+        assert_eq!(
+            to_canonical_string(&Value::Object(object)),
+            "{\"a\\\"\\n\":true}"
+        );
     }
 
     #[test]

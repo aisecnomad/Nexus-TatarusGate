@@ -9,6 +9,7 @@
 //! facts that contradict each other.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
 
 use cedar_policy::{Context, Entities, Entity, EntityId, EntityUid, Request, RestrictedExpression};
 use serde_json::{Map, Value, json};
@@ -68,7 +69,11 @@ pub struct Tool {
 }
 
 /// The facts about one request that policy may read.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// The `Debug` output names the arguments and their types and never shows a
+/// value: tool arguments can carry credentials and personal data, and a
+/// `{:?}` of this type is an easy thing to put into a log line.
+#[derive(Clone, PartialEq)]
 pub struct CallContext {
     /// Who the delegation tree acts for.
     pub sub: Subject,
@@ -100,6 +105,72 @@ pub struct CallContext {
     pub key_custody: KeyCustody,
     /// The rules for which a verified approval of this exact request exists.
     pub approved_rules: VerifiedApprovals,
+}
+
+/// The most argument names that `Debug` output lists, and the longest name it
+/// shows in full. An argument name comes from the caller, so the output is
+/// bounded and `Debug` for `str` escapes control characters in it.
+const DEBUG_MAX_NAMES: usize = 16;
+const DEBUG_MAX_NAME_CHARS: usize = 48;
+
+impl fmt::Debug for CallContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallContext")
+            .field("sub", &self.sub)
+            .field("scope", &self.scope)
+            .field("tree", &self.tree)
+            .field("input", &Shape(&self.input))
+            .field("arg_zones", &Shape(&self.arg_zones))
+            .field("record_in_task_scope", &self.record_in_task_scope)
+            .field("mode", &self.mode)
+            .field("high_assurance", &self.high_assurance)
+            .field("hops_left", &self.hops_left)
+            .field("key_custody", &self.key_custody)
+            .field("approved_rules", &self.approved_rules)
+            .finish()
+    }
+}
+
+/// A JSON value shown by its shape: the names and kinds of an object's
+/// members, never the values.
+struct Shape<'a>(&'a Value);
+
+/// A kind name printed without quotes.
+struct Kind(&'static str);
+
+impl fmt::Debug for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+fn kind_of(value: &Value) -> Kind {
+    Kind(match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    })
+}
+
+impl fmt::Debug for Shape<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Value::Object(members) = self.0 else {
+            return kind_of(self.0).fmt(f);
+        };
+        let mut map = f.debug_map();
+        for (name, value) in members.iter().take(DEBUG_MAX_NAMES) {
+            let shown: String = name.chars().take(DEBUG_MAX_NAME_CHARS).collect();
+            map.entry(&shown, &kind_of(value));
+        }
+        if members.len() > DEBUG_MAX_NAMES {
+            map.finish_non_exhaustive()
+        } else {
+            map.finish()
+        }
+    }
 }
 
 /// Everything one decision is made from.
@@ -321,6 +392,57 @@ mod tests {
             value = json!({ "a": value });
         }
         value
+    }
+
+    fn context_with(input: Value, arg_zones: Value) -> CallContext {
+        CallContext {
+            sub: Subject::parse("usr_3f9a1c2b7d4e5f60").unwrap(),
+            scope: BTreeSet::new(),
+            tree: TaintView::Unknown,
+            input,
+            arg_zones,
+            record_in_task_scope: true,
+            mode: EnforcementMode::Gateway,
+            high_assurance: false,
+            hops_left: 2,
+            key_custody: KeyCustody::Hardware,
+            approved_rules: VerifiedApprovals::none(),
+        }
+    }
+
+    #[test]
+    fn debug_output_names_the_arguments_but_never_shows_their_values() {
+        // Tool arguments can carry credentials and personal data, and a
+        // `{:?}` of a decision input is an easy thing to put in a log line.
+        let secret = "sk-live-0123456789abcdef";
+        let context = context_with(
+            json!({
+                "api_key": secret,
+                "nested": { "token": secret },
+                "list": [secret],
+                "amount": 5,
+            }),
+            json!({ "api_key": 3 }),
+        );
+        let shown = format!("{context:?}");
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(!shown.contains("sk-live"), "{shown}");
+        // The names are what an operator needs to see which call this was.
+        for name in ["api_key", "nested", "list", "amount"] {
+            assert!(shown.contains(name), "{name} missing from {shown}");
+        }
+    }
+
+    #[test]
+    fn debug_output_is_bounded_and_escapes_hostile_argument_names() {
+        let mut members = Map::new();
+        for i in 0..1_000 {
+            members.insert(format!("name{i}\u{1b}[31m{}", "x".repeat(500)), json!(i));
+        }
+        let context = context_with(Value::Object(members), json!({}));
+        let shown = format!("{context:?}");
+        assert!(shown.len() < 4_096, "{} bytes", shown.len());
+        assert!(!shown.contains('\u{1b}'), "raw escape character in output");
     }
 
     #[test]

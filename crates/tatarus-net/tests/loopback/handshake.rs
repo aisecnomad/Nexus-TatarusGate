@@ -16,9 +16,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::common::{
-    HOUR, NOW, PATIENCE, Pki, TestServer, client_tls, der_of, handshake, handshake_rogue_client,
-    handshake_rogue_server, identity_trusting, pod, policy, rogue_client, rogue_server, server_tls,
-    spiffe, template, trust_domain, with_localhost,
+    DAY, HOUR, NOW, PATIENCE, Pki, TestServer, client_tls, der_of, handshake,
+    handshake_rogue_client, handshake_rogue_server, identity_trusting, pod, policy, rogue_client,
+    rogue_client_with_stolen_certificate, rogue_server, rogue_server_with_stolen_certificate,
+    server_tls, spiffe, template, trust_domain, with_localhost,
 };
 
 fn is_certificate_refusal(error: &HandshakeError) -> bool {
@@ -287,7 +288,7 @@ async fn a_certificate_that_expires_between_issue_and_handshake_is_refused_by_th
 
 fn with_localhost_long_lived(pki: &Pki) -> tatarus_devpki::IssuedIdentity {
     let mut long = template("server");
-    long.not_after = NOW.plus(HOUR * 24);
+    long.not_after = NOW.plus(DAY);
     with_localhost(pki, long)
 }
 
@@ -652,6 +653,69 @@ async fn dns_names_play_no_part_in_who_a_server_is() {
             PeerIdentityError::UnexpectedServer
         ))
     ));
+}
+
+// ---- Proof of possession -------------------------------------------------
+
+#[tokio::test]
+async fn a_client_that_copied_a_certificate_but_does_not_hold_its_key_is_refused() {
+    // The certificate is genuine, from the trusted authority, names an
+    // allowed SPIFFE ID, and is valid. Certificates are public, so this is
+    // what anyone who has seen the real client's handshake can present. Only
+    // the signature over the handshake, made with the private key, tells the
+    // real client from the copy.
+    let pki = Pki::new();
+    let server = server_for_rogue_clients(&pki, false);
+    let victim = pki.issue(&spiffe("agent"), Some(&pod(1)));
+    let thief = pki.issue(&spiffe("attacker"), None);
+
+    let result = handshake_rogue_client(
+        rogue_client_with_stolen_certificate(pki.ca.bundle_pem(), &victim, &thief),
+        &server,
+    )
+    .await;
+    assert!(
+        matches!(
+            result.server,
+            Err(HandshakeError::Certificate(_) | HandshakeError::Tls(_))
+        ),
+        "{:?}",
+        result.server
+    );
+    assert!(!result.established);
+
+    // The control: the same certificate with its own key is accepted.
+    let result =
+        handshake_rogue_client(rogue_client(pki.ca.bundle_pem(), Some(&victim)), &server).await;
+    assert_eq!(result.server.unwrap().spiffe_id(), &spiffe("agent"));
+    assert!(result.established);
+}
+
+#[tokio::test]
+async fn a_server_that_copied_a_certificate_but_does_not_hold_its_key_is_refused() {
+    let pki = Pki::new();
+    let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+    let victim = pki.issue(&spiffe("backend"), None);
+    let thief = pki.issue(&spiffe("attacker"), None);
+
+    let result = handshake_rogue_server(
+        &client,
+        rogue_server_with_stolen_certificate(&victim, &thief),
+    )
+    .await;
+    assert!(
+        matches!(
+            result.client,
+            Err(HandshakeError::Certificate(_) | HandshakeError::Tls(_))
+        ),
+        "{:?}",
+        result.client
+    );
+    assert!(!result.established);
+
+    // The control: the real server, holding its key, is accepted.
+    let result = handshake_rogue_server(&client, rogue_server(&victim)).await;
+    assert_eq!(result.client.unwrap().spiffe_id(), &spiffe("backend"));
 }
 
 // ---- Configuration -------------------------------------------------------

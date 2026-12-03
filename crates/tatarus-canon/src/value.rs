@@ -223,8 +223,14 @@ fn unescape_token(token: &str) -> Option<Cow<'_, str>> {
 /// digits that do not start with `0`.
 fn array_index(token: &str) -> Option<usize> {
     let well_formed = token == "0"
-        || (!token.starts_with('0') && !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()));
-    if well_formed { token.parse().ok() } else { None }
+        || (!token.starts_with('0')
+            && !token.is_empty()
+            && token.bytes().all(|b| b.is_ascii_digit()));
+    if well_formed {
+        token.parse().ok()
+    } else {
+        None
+    }
 }
 
 impl fmt::Debug for Value {
@@ -308,6 +314,11 @@ mod tests {
         inner.insert("~1", Value::from(3u8)).unwrap();
         inner.insert("01", Value::from(4u8)).unwrap();
         inner.insert("-", Value::from(5u8)).unwrap();
+        // Members a lenient unescaper would reach through a malformed
+        // escape: "~2" kept literally, "~2" dropped, and a trailing "~".
+        inner.insert("a~2b", Value::from(6u8)).unwrap();
+        inner.insert("a~b", Value::from(7u8)).unwrap();
+        inner.insert("a~", Value::from(8u8)).unwrap();
         let mut root = Object::new();
         root.insert(
             "list",
@@ -423,7 +434,10 @@ mod tests {
             .and_then(Value::as_array_mut)
             .unwrap()
             .push(Value::from(1u8));
-        assert_eq!(value.get("list").and_then(Value::as_array).unwrap().len(), 4);
+        assert_eq!(
+            value.get("list").and_then(Value::as_array).unwrap().len(),
+            4
+        );
         value
             .as_object_mut()
             .unwrap()

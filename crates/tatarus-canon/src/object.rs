@@ -141,7 +141,9 @@ impl<'a> Iterator for Iter<'a> {
     type Item = (&'a str, &'a Value);
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(name, value)| (name.0.as_str(), value))
+        self.inner
+            .next()
+            .map(|(name, value)| (name.0.as_str(), value))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -297,7 +299,15 @@ mod tests {
     fn lookup_finds_names_on_both_sides_of_the_surrogate_range() {
         // The map is ordered by UTF-16 code unit. A lookup that compared by
         // bytes would walk the tree the wrong way for these names.
-        let names = ["\u{1f600}", "\u{fb33}", "\u{e000}", "\u{d7ff}", "a", "", "\u{10ffff}"];
+        let names = [
+            "\u{1f600}",
+            "\u{fb33}",
+            "\u{e000}",
+            "\u{d7ff}",
+            "a",
+            "",
+            "\u{10ffff}",
+        ];
         let mut object = Object::new();
         for (index, name) in names.iter().enumerate() {
             object
@@ -328,8 +338,14 @@ mod tests {
             backward.insert(*name, Value::Null).unwrap();
         }
         let expected = vec!["", "a", "b", "\u{1f600}", "\u{fb33}"];
-        assert_eq!(forward.iter().map(|(name, _)| name).collect::<Vec<_>>(), expected);
-        assert_eq!(backward.iter().map(|(name, _)| name).collect::<Vec<_>>(), expected);
+        assert_eq!(
+            forward.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            backward.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            expected
+        );
         assert_eq!(forward, backward);
         assert_eq!(forward.iter().len(), 5);
         let owned: Vec<String> = forward.into_iter().map(|(name, _)| name).collect();

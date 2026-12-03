@@ -59,9 +59,7 @@ pub enum ParseError {
     },
     /// A number is too large for a double, or is an integer that a double
     /// cannot hold exactly.
-    #[error(
-        "a number cannot be read without loss as a double, near line {line} column {column}"
-    )]
+    #[error("a number cannot be read without loss as a double, near line {line} column {column}")]
     NumberOutOfRange {
         /// The line the parser had reached, counted from 1.
         line: usize,
@@ -70,7 +68,10 @@ pub enum ParseError {
     },
     /// The input is not one well-formed JSON value. This covers every
     /// violation of the JSON grammar, including an escape that names half of
-    /// a surrogate pair and an input that ends too early.
+    /// a surrogate pair and an input that ends too early. It also covers a
+    /// member named `$serde_json::private::Number`, which is refused so that
+    /// a build in which `serde_json` has `arbitrary_precision` switched on
+    /// fails closed instead of reading numbers as objects.
     #[error("the input is not well-formed JSON, near line {line} column {column}")]
     Syntax {
         /// The line the parser had reached, counted from 1.
@@ -167,7 +168,11 @@ pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Value, ParseError> {
                 },
             );
             let reader = TrackedReader::new(text.as_bytes(), &consumed);
-            match read_document(serde_json::Deserializer::from_reader(reader), &session, limits) {
+            match read_document(
+                serde_json::Deserializer::from_reader(reader),
+                &session,
+                limits,
+            ) {
                 Reading::Done(result) => result,
                 // The second reading has the spelling, so it cannot ask for
                 // it. If it did, the document is refused.
@@ -224,7 +229,7 @@ fn refusal(session: &Session<'_>, limits: &Limits, error: &serde_json::Error) ->
         Some(Failure::NumberOutOfRange) => ParseError::NumberOutOfRange { line, column },
         // The spelling of a number could not be confirmed. That happens
         // when the bytes after a number are themselves malformed.
-        Some(Failure::TokenMismatch) => ParseError::Syntax { line, column },
+        Some(Failure::TokenMismatch | Failure::ReservedName) => ParseError::Syntax { line, column },
         // The tokenizer refused the input by itself. It has one refusal that
         // is not about grammar: a number beyond the range of a double. It
         // offers no code for it, only this text. If a later version words it
@@ -259,7 +264,10 @@ mod tests {
         // differently, this test says so.
         let error = serde_json::from_str::<f64>("1E400").unwrap_err();
         assert!(error.is_syntax());
-        assert!(error.to_string().starts_with("number out of range"), "{error}");
+        assert!(
+            error.to_string().starts_with("number out of range"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -267,11 +275,19 @@ mod tests {
         // The second reading happens only when a large double is present.
         // The prefix forces it, and the refusal must not depend on it.
         let cases: [(&str, Check); 6] = [
-            ("{\"a\":1,\"a\":2}", |e| matches!(e, ParseError::DuplicateKey { .. })),
-            ("9007199254740993", |e| matches!(e, ParseError::NumberOutOfRange { .. })),
-            ("1E400", |e| matches!(e, ParseError::NumberOutOfRange { .. })),
+            ("{\"a\":1,\"a\":2}", |e| {
+                matches!(e, ParseError::DuplicateKey { .. })
+            }),
+            ("9007199254740993", |e| {
+                matches!(e, ParseError::NumberOutOfRange { .. })
+            }),
+            ("1E400", |e| {
+                matches!(e, ParseError::NumberOutOfRange { .. })
+            }),
             ("[[[[1]]]]", |e| matches!(e, ParseError::TooDeep { max: 3 })),
-            ("[1,2,3,4,5,6,7,8]", |e| matches!(e, ParseError::TooManyNodes { max: 8 })),
+            ("[1,2,3,4,5,6,7,8]", |e| {
+                matches!(e, ParseError::TooManyNodes { max: 8 })
+            }),
             ("[1,]", |e| matches!(e, ParseError::Syntax { .. })),
         ];
         let limits = Limits::new(1024, 3, 8);
@@ -307,21 +323,21 @@ mod tests {
         // tokenizer can report such a number, and whether or not the digits
         // are the canonical spelling of a double.
         for text in [
-            "9007199254740992",            // u64: 2^53, exact as a double
-            "-9007199254740992",           // i64
-            "9007199254740993",            // u64
-            "9223372036854775807",         // u64, i64::MAX
-            "9223372036854775808",         // u64: 2^63 written exactly
-            "18446744073709551615",        // u64::MAX
-            "-9007199254740993",           // i64
-            "-9223372036854775808",        // i64::MIN
-            "18446744073709551616",        // double, one past u64::MAX
-            "-9223372036854775809",        // double, one before i64::MIN
-            "295147905179352825856",       // double: 2^68 written exactly
-            "295147905179352830000",       // double: 2^68 in its canonical spelling
-            "100000000000000000000",       // double: 10^20 in its canonical spelling
-            "999999999999999900000",       // double, canonical spelling
-            "1000000000000000000000",      // double: 10^21, canonically 1e+21
+            "9007199254740992",               // u64: 2^53, exact as a double
+            "-9007199254740992",              // i64
+            "9007199254740993",               // u64
+            "9223372036854775807",            // u64, i64::MAX
+            "9223372036854775808",            // u64: 2^63 written exactly
+            "18446744073709551615",           // u64::MAX
+            "-9007199254740993",              // i64
+            "-9223372036854775808",           // i64::MIN
+            "18446744073709551616",           // double, one past u64::MAX
+            "-9223372036854775809",           // double, one before i64::MIN
+            "295147905179352825856",          // double: 2^68 written exactly
+            "295147905179352830000",          // double: 2^68 in its canonical spelling
+            "100000000000000000000",          // double: 10^20 in its canonical spelling
+            "999999999999999900000",          // double, canonical spelling
+            "1000000000000000000000",         // double: 10^21, canonically 1e+21
             "100000000000000000000000000000", // double: 10^29
         ] {
             assert!(
@@ -350,7 +366,11 @@ mod tests {
             "[\"1e999\",1e30]",
             "\t100000000000000000000e0\r\n",
         ] {
-            assert!(strict(accepted).is_ok(), "{accepted}: {:?}", strict(accepted));
+            assert!(
+                strict(accepted).is_ok(),
+                "{accepted}: {:?}",
+                strict(accepted)
+            );
         }
         for refused in [
             "[1,100000000000000000001,2]",
@@ -372,10 +392,20 @@ mod tests {
 
     #[test]
     fn malformed_bytes_after_a_large_number_are_a_refusal() {
-        for text in ["[1e30.5]", "1e30-", "[1e30e]", "1e30 1e30", "[1e30 1]", "1e30,"] {
+        for text in [
+            "[1e30.5]",
+            "1e30-",
+            "[1e30e]",
+            "1e30 1e30",
+            "[1e30 1]",
+            "1e30,",
+        ] {
             assert!(strict(text).is_err(), "{text}");
         }
-        assert!(matches!(strict("1e30 x"), Err(ParseError::TrailingData { .. })));
+        assert!(matches!(
+            strict("1e30 x"),
+            Err(ParseError::TrailingData { .. })
+        ));
     }
 
     #[test]

@@ -3,12 +3,10 @@
 //! connections keep arriving is the normal case.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use tatarus_core::{ManualClock, UnixMillis};
+use tatarus_core::ManualClock;
 use tatarus_devpki::{DevCa, IssuedIdentity};
 use tatarus_net::{
     HandshakeError, IdentityError, IdentityPart, IdentityPaths, IdentitySource, PeerIdentityError,
@@ -24,15 +22,6 @@ use crate::common::{
 struct Files {
     _dir: TempDir,
     paths: IdentityPaths,
-}
-
-fn write(path: &Path, contents: &[u8], mode: u32) {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true).mode(mode);
-    let mut file = options.open(path).unwrap();
-    file.write_all(contents).unwrap();
-    // The mode given at creation applies to new files only.
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
 impl Files {
@@ -60,15 +49,15 @@ impl Files {
     }
 
     fn put_cert(&self, pem: &str) {
-        write(&self.paths.certificate_chain, pem.as_bytes(), 0o644);
+        crate::common::write_file(&self.paths.certificate_chain, pem.as_bytes(), 0o644);
     }
 
     fn put_key(&self, pem: &str) {
-        write(&self.paths.private_key, pem.as_bytes(), 0o600);
+        crate::common::write_file(&self.paths.private_key, pem.as_bytes(), 0o600);
     }
 
     fn put_bundle(&self, pem: &str) {
-        write(&self.paths.trust_bundle, pem.as_bytes(), 0o644);
+        crate::common::write_file(&self.paths.trust_bundle, pem.as_bytes(), 0o644);
     }
 
     fn source(&self, pki: &Pki) -> std::sync::Arc<IdentitySource> {
@@ -92,10 +81,11 @@ fn a_private_key_readable_by_group_or_others_is_refused() {
     }
     for bad in [0o640, 0o604, 0o644, 0o660, 0o666, 0o610, 0o601, 0o440] {
         fs::set_permissions(&files.paths.private_key, fs::Permissions::from_mode(bad)).unwrap();
-        match load_error(&files) {
-            IdentityError::KeyFilePermissions { mode, .. } => assert_eq!(mode, bad),
-            other => panic!("{bad:o}: {other:?}"),
-        }
+        let error = load_error(&files);
+        assert!(
+            matches!(error, IdentityError::KeyFilePermissions { mode, .. } if mode == bad),
+            "{bad:o}: {error:?}"
+        );
     }
     // The same check guards a reload, so a key that becomes readable later is
     // never picked up.
@@ -205,7 +195,7 @@ fn files_that_are_not_usable_identity_material_are_refused() {
 
     // A file larger than anything an issuer writes is not read to the end.
     let files = Files::with(&issued, pki.ca.bundle_pem());
-    write(
+    crate::common::write_file(
         &files.paths.trust_bundle,
         &vec![b'#'; 1024 * 1024 + 1],
         0o644,

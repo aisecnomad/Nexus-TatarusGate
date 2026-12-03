@@ -27,6 +27,12 @@ pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, EncodeError> 
 
 /// Turns a [`Value`] into a Rust value.
 ///
+/// Numbers are handed to `T` as `serde` converts them, and `serde` narrows
+/// a double to an `f32` with `as`: `1e300` becomes infinity and `1e-60`
+/// becomes zero, without an error. A type that must not lose a number this
+/// way has to use `f64`, or [`Decimal4`](crate::Decimal4) for an amount. An
+/// integer field is safe: `serde` refuses a number that does not fit it.
+///
 /// # Errors
 /// Returns [`DecodeError::Mismatch`] when the value does not have the shape
 /// the type asks for, and [`DecodeError::TooDeep`] for a value nested deeper

@@ -604,6 +604,36 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_that_needs_two_approvers_holds_in_entry_mode_whatever_its_spec_says() {
+        // The loader raises the mode of such a rule to entry. The evaluator
+        // raises it again, so that a rule that got past the loader cannot
+        // ask for the weaker mode.
+        let two_with_compare = RuleKind::Hold(HoldSpec {
+            approvers: Approvers::Group {
+                group: tatarus_core::GroupName::parse("finance-leads").unwrap(),
+                rota: tatarus_core::GroupName::parse("finance-oncall").unwrap(),
+            },
+            approver_count: ApproverCount::Two,
+            code_mode: CodeMode::Compare,
+        });
+        let text = r#"forbid (principal, action, resource)
+            unless { context.approved_rules.contains("finance::two") };"#;
+        let store = store(
+            &[],
+            &[
+                ("allow", RuleKind::Permit, PERMIT),
+                ("two", two_with_compare, text),
+            ],
+        );
+        match evaluate(&store, &input()) {
+            Decision::RequireApproval(holds) => {
+                assert_eq!(holds.first().code_mode(), CodeMode::Entry);
+            }
+            other @ (Decision::Allow(_) | Decision::Deny(_)) => panic!("expected holds: {other:?}"),
+        }
+    }
+
+    #[test]
     fn the_unchecked_fixture_allows_when_nothing_is_wrong() {
         let store = store(&[], &[("allow", RuleKind::Permit, PERMIT)]);
         assert!(matches!(evaluate(&store, &input()), Decision::Allow(_)));

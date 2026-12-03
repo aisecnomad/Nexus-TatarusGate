@@ -504,6 +504,58 @@ fn derived_facts_follow_from_the_typed_input() {
 }
 
 #[test]
+fn every_remaining_fact_of_the_request_reaches_policy_with_its_own_value() {
+    // One forbid per fact, each true only for a value that differs from the
+    // default request. If the evaluator wrote a constant for a fact, or the
+    // value of another one, the rule for it would not fire.
+    let team = format!(
+        r#"{PERMIT_REFUNDS}
+        @id("trust-tier") forbid (principal, action, resource) when {{ principal.trust_tier == 2 }};
+        @id("autonomy") forbid (principal, action, resource) when {{ principal.autonomy_level == 5 }};
+        @id("server-tier") forbid (principal, action, resource) when {{ resource.server_trust_tier == 3 }};
+        @id("agentic") forbid (principal, action, resource) when {{ resource.agentic }};
+        @id("mode") forbid (principal, action, resource) when {{ context.mode == "middleware" }};
+        @id("assurance") forbid (principal, action, resource) when {{ context.high_assurance }};
+        @id("scope") forbid (principal, action, resource) when {{ !context.scope.contains("ledger:write") }};
+        @id("record-scope") forbid (principal, action, resource) when {{ !context.record_in_task_scope }};"#
+    );
+    let store = finance_store(&team);
+    expect_allow(evaluate(&store, &input()));
+
+    type Change = fn(&mut tatarus_policy::DecisionInput);
+    let cases: [(&str, Change); 8] = [
+        ("trust-tier", |call| {
+            call.principal.trust_tier = tatarus_core::TrustTier::new(2).unwrap();
+        }),
+        ("autonomy", |call| {
+            call.principal.autonomy_level = tatarus_core::AutonomyLevel::L5;
+        }),
+        ("server-tier", |call| {
+            call.resource.server_trust_tier = tatarus_core::TrustTier::new(3).unwrap();
+        }),
+        ("agentic", |call| call.resource.agentic = true),
+        ("mode", |call| {
+            call.context.mode = tatarus_core::EnforcementMode::Middleware;
+        }),
+        ("assurance", |call| call.context.high_assurance = true),
+        ("scope", |call| call.context.scope.clear()),
+        ("record-scope", |call| {
+            call.context.record_in_task_scope = false
+        }),
+    ];
+    for (name, change) in cases {
+        let mut call = input();
+        change(&mut call);
+        let denial = expect_deny(evaluate(&store, &call));
+        assert_eq!(
+            denial.deciding_rule(),
+            Some(&rule(&format!("finance::{name}"))),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn the_trace_lists_every_stage_with_its_rules_and_versions() {
     let floor = r#"
         @id("never") forbid (principal, action, resource) when { context.hops_left > 3 };

@@ -4,7 +4,15 @@
 //! system chooses and a manual clock. None depends on the date or on anything
 //! beyond the loopback interface.
 
+#[cfg(test)]
+mod client_semantics;
+#[cfg(test)]
 mod common;
+#[cfg(test)]
 mod handshake;
+#[cfg(test)]
 mod http_server;
+#[cfg(test)]
 mod rotation;
+#[cfg(test)]
+mod unix_sockets;

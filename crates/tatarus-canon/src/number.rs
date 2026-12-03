@@ -172,7 +172,8 @@ fn safe_integer(x: f64) -> Option<i64> {
     // shifted out below are all zero.
     let bits = x.abs().to_bits();
     let shift = EXPONENT_OF_UNIT_ULP.checked_sub(bits >> 52)?;
-    let magnitude = (IMPLICIT_BIT | (bits & FRACTION_BITS)).checked_shr(u32::try_from(shift).ok()?)?;
+    let magnitude =
+        (IMPLICIT_BIT | (bits & FRACTION_BITS)).checked_shr(u32::try_from(shift).ok()?)?;
     let magnitude = i64::try_from(magnitude).ok()?;
     if x.is_sign_negative() {
         magnitude.checked_neg()
@@ -255,7 +256,10 @@ mod tests {
             Err(NumberError::OutOfSafeRange)
         );
         assert_eq!(Number::from_u64(u64::MAX), Err(NumberError::OutOfSafeRange));
-        assert_eq!(Number::try_from(MAX_SAFE + 1), Err(NumberError::OutOfSafeRange));
+        assert_eq!(
+            Number::try_from(MAX_SAFE + 1),
+            Err(NumberError::OutOfSafeRange)
+        );
     }
 
     #[test]
@@ -285,7 +289,17 @@ mod tests {
 
     #[test]
     fn other_doubles_stay_doubles() {
-        for x in [0.5, -1.5, 5e-324, 1e-7, TWO_POW_53, -TWO_POW_53, 1e21, 1e300, f64::MAX] {
+        for x in [
+            0.5,
+            -1.5,
+            5e-324,
+            1e-7,
+            TWO_POW_53,
+            -TWO_POW_53,
+            1e21,
+            1e300,
+            f64::MAX,
+        ] {
             let number = Number::from_f64(x).unwrap();
             assert!(!number.is_integer(), "{x}");
             assert_eq!(number.as_i64(), None, "{x}");
@@ -307,7 +321,10 @@ mod tests {
         assert_eq!(Number::from_f64(-0.0).unwrap().to_string(), "0");
         assert_eq!(Number::from_f64(1e21).unwrap().to_string(), "1e+21");
         assert_eq!(Number::from_f64(4.5).unwrap().to_string(), "4.5");
-        assert_eq!(format!("{:?}", Number::from_f64(1e-7).unwrap()), "Number(1e-7)");
+        assert_eq!(
+            format!("{:?}", Number::from_f64(1e-7).unwrap()),
+            "Number(1e-7)"
+        );
     }
 
     proptest! {

@@ -194,7 +194,9 @@ fn parse_shortest(text: &str) -> Result<Decimal4, DecimalError> {
     let (mantissa, exponent) = match unsigned.split_once('e') {
         Some((mantissa, exponent)) => (
             mantissa,
-            exponent.parse::<i64>().map_err(|_| DecimalError::OutOfRange)?,
+            exponent
+                .parse::<i64>()
+                .map_err(|_| DecimalError::OutOfRange)?,
         ),
         None => (unsigned, 0),
     };
@@ -315,7 +317,10 @@ mod tests {
     #[test]
     fn integers_are_decimals_too() {
         let number = Number::from(42u8);
-        assert_eq!(Decimal4::from_number(&number).unwrap().to_string(), "42.0000");
+        assert_eq!(
+            Decimal4::from_number(&number).unwrap().to_string(),
+            "42.0000"
+        );
         let number = Number::from_i64(-9_007_199_254_740_991).unwrap();
         // 16 digits: more than a double can carry unambiguously.
         assert_eq!(
@@ -329,7 +334,10 @@ mod tests {
         );
         // 15 digits, but 10^4 times it is beyond 2^63.
         let number = Number::from_i64(922_337_203_685_478).unwrap();
-        assert_eq!(Decimal4::from_number(&number), Err(DecimalError::OutOfRange));
+        assert_eq!(
+            Decimal4::from_number(&number),
+            Err(DecimalError::OutOfRange)
+        );
     }
 
     #[test]
@@ -365,7 +373,16 @@ mod tests {
 
     #[test]
     fn values_beyond_the_range_are_refused() {
-        for x in [1e300, 1e21, 1e19, 1e15, -1e15, 9.3e14, -1e300, 1e-300 * 1e300 * 1e300] {
+        for x in [
+            1e300,
+            1e21,
+            1e19,
+            1e15,
+            -1e15,
+            9.3e14,
+            -1e300,
+            1e-300 * 1e300 * 1e300,
+        ] {
             assert_eq!(from_f64(x), Err(DecimalError::OutOfRange), "{x}");
         }
         // The largest whole amount of 15 digits that fits.
@@ -374,7 +391,10 @@ mod tests {
         // One digit passes the digit rule, but 10^15 x 10^4 is beyond 2^63.
         assert_eq!(from_f64(1e15), Err(DecimalError::OutOfRange));
         // The largest double has 17 digits, so the digit rule comes first.
-        assert_eq!(from_f64(f64::MAX), Err(DecimalError::TooManySignificantDigits));
+        assert_eq!(
+            from_f64(f64::MAX),
+            Err(DecimalError::TooManySignificantDigits)
+        );
     }
 
     #[test]
@@ -402,7 +422,10 @@ mod tests {
         assert_eq!(Decimal4::MIN.to_string(), "-922337203685477.5808");
         assert_eq!(Decimal4::ZERO.to_string(), "0.0000");
         assert_eq!(Decimal4::from_ten_thousandths(-100).to_string(), "-0.0100");
-        assert_eq!(format!("{:?}", Decimal4::from_ten_thousandths(5)), "Decimal4(0.0005)");
+        assert_eq!(
+            format!("{:?}", Decimal4::from_ten_thousandths(5)),
+            "Decimal4(0.0005)"
+        );
     }
 
     #[test]
@@ -418,13 +441,28 @@ mod tests {
     #[test]
     fn arithmetic_is_checked() {
         let one = Decimal4::from_ten_thousandths(10_000);
-        assert_eq!(one.checked_add(one), Some(Decimal4::from_ten_thousandths(20_000)));
+        assert_eq!(
+            one.checked_add(one),
+            Some(Decimal4::from_ten_thousandths(20_000))
+        );
         assert_eq!(one.checked_sub(one), Some(Decimal4::ZERO));
-        assert_eq!(Decimal4::MAX.checked_add(Decimal4::from_ten_thousandths(1)), None);
-        assert_eq!(Decimal4::MIN.checked_sub(Decimal4::from_ten_thousandths(1)), None);
+        assert_eq!(
+            Decimal4::MAX.checked_add(Decimal4::from_ten_thousandths(1)),
+            None
+        );
+        assert_eq!(
+            Decimal4::MIN.checked_sub(Decimal4::from_ten_thousandths(1)),
+            None
+        );
         assert_eq!(Decimal4::MIN.checked_neg(), None);
-        assert_eq!(one.checked_neg(), Some(Decimal4::from_ten_thousandths(-10_000)));
-        assert_eq!(one.checked_mul_int(3), Some(Decimal4::from_ten_thousandths(30_000)));
+        assert_eq!(
+            one.checked_neg(),
+            Some(Decimal4::from_ten_thousandths(-10_000))
+        );
+        assert_eq!(
+            one.checked_mul_int(3),
+            Some(Decimal4::from_ten_thousandths(30_000))
+        );
         assert_eq!(Decimal4::MAX.checked_mul_int(2), None);
     }
 
@@ -439,11 +477,18 @@ mod tests {
             ("1e-7", Err(DecimalError::TooManyFractionalDigits)),
             ("1.5e+3", Ok(15_000_000)),
             ("1e+21", Err(DecimalError::OutOfRange)),
-            ("123456789012345680000", Err(DecimalError::TooManySignificantDigits)),
+            (
+                "123456789012345680000",
+                Err(DecimalError::TooManySignificantDigits),
+            ),
             ("100000", Ok(1_000_000_000)),
             ("1e+14", Ok(1_000_000_000_000_000_000)),
         ] {
-            assert_eq!(parse_shortest(text).map(Decimal4::ten_thousandths), expected, "{text}");
+            assert_eq!(
+                parse_shortest(text).map(Decimal4::ten_thousandths),
+                expected,
+                "{text}"
+            );
         }
         assert_eq!(
             parse_shortest("1e+99999999999999999999"),
@@ -459,7 +504,11 @@ mod tests {
             "the amount must fit in an i64",
             |(significand, zeros, negative)| {
                 let units = significand.checked_mul(10_i64.pow(zeros))?;
-                Some(if negative { -units } else { units })
+                if negative {
+                    units.checked_neg()
+                } else {
+                    Some(units)
+                }
             },
         )
     }

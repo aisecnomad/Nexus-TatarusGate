@@ -145,7 +145,9 @@ impl ser::Serializer for ValueSerializer {
         // As an array of numbers, as `serde_json` writes bytes. JSON has no
         // byte string, and choosing base64 here would be the type's decision.
         self.enter()?;
-        Ok(Value::Array(v.iter().map(|byte| Value::from(*byte)).collect()))
+        Ok(Value::Array(
+            v.iter().map(|byte| Value::from(*byte)).collect(),
+        ))
     }
 
     fn serialize_none(self) -> Result<Value, EncodeError> {
@@ -281,7 +283,8 @@ pub(crate) struct SeqBuilder {
 
 impl SeqBuilder {
     fn push<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), EncodeError> {
-        self.items.push(value.serialize(ValueSerializer { depth: self.depth })?);
+        self.items
+            .push(value.serialize(ValueSerializer { depth: self.depth })?);
         Ok(())
     }
 }
@@ -378,9 +381,10 @@ impl SerializeMap for MapBuilder {
     fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), EncodeError> {
         // A value without a key is a bug in the type's `Serialize`. It is
         // refused rather than written under a made-up name.
-        let name = self.key.take().ok_or_else(|| {
-            <EncodeError as ser::Error>::custom("a map value came without a key")
-        })?;
+        let name = self
+            .key
+            .take()
+            .ok_or_else(|| <EncodeError as ser::Error>::custom("a map value came without a key"))?;
         self.insert(name, value)
     }
 

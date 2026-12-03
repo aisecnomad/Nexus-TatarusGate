@@ -298,7 +298,12 @@ impl SoftwareKeyStore {
     /// oversized or does not hold a valid key.
     pub fn open(dir: &Path) -> Result<Self, KeyStoreError> {
         // `symlink_metadata` does not follow a link in the last component,
-        // so a link placed where the store should be is seen as a link.
+        // so a link placed where the store should be is seen as a link. The
+        // kernel does follow it when the path ends in a separator or a `.`
+        // component (`link/`, `link/.`), so those are removed first: a path
+        // spelling must not turn the symbolic-link refusal off.
+        let dir: PathBuf = dir.components().collect();
+        let dir = dir.as_path();
         let meta = fs::symlink_metadata(dir).map_err(|source| KeyStoreError::Io {
             what: "store directory",
             source,

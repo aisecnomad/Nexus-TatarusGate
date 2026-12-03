@@ -82,6 +82,13 @@ const ED25519_SMALL_ORDER: [[u8; FIELD_LEN]; 7] = [
     ],
 ];
 
+/// The prime 2^255 - 19, little-endian. An Ed25519 public key is a value of
+/// `y` below this prime and one sign bit.
+const ED25519_FIELD_PRIME: [u8; FIELD_LEN] = [
+    0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+];
+
 /// The key bytes, by algorithm.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Repr {
@@ -156,6 +163,9 @@ impl PublicKey {
                     <[u8; FIELD_LEN]>::try_from(bytes).map_err(|_| KeyError::InvalidLength)?;
                 if is_small_order_ed25519(&key) {
                     return Err(KeyError::WeakKey);
+                }
+                if !is_canonical_ed25519(&key) {
+                    return Err(KeyError::InvalidEncoding);
                 }
                 Repr::Ed25519(key)
             }
@@ -334,6 +344,24 @@ fn thumbprint(repr: &Repr) -> Result<KeyId, KeyError> {
     // 43 characters of base64url are always a valid key identifier, so this
     // does not fail; the error is mapped instead of unwrapped.
     KeyId::parse(&b64url_encode(digest.as_bytes())).map_err(|_| KeyError::Internal)
+}
+
+/// Whether the `y` coordinate of an Ed25519 public key is below the field
+/// prime, which is the one spelling RFC 8032 section 5.1.3 allows.
+///
+/// The library reduces `y` modulo the prime when it decodes a key and does
+/// not refuse a value at or above it, so `y` and `y + p` (possible for `y`
+/// below 19) would both be accepted as the same key. They would then be two
+/// different [`PublicKey`] values with two different key identifiers, and a
+/// signer counted by key could be counted twice. Refusing the second spelling
+/// keeps one key to one identifier, as for P-256.
+fn is_canonical_ed25519(key: &[u8; FIELD_LEN]) -> bool {
+    let mut y = *key;
+    if let Some(last) = y.last_mut() {
+        *last &= 0x7f;
+    }
+    // Compare as big-endian numbers by walking both from the last byte.
+    y.iter().rev().cmp(ED25519_FIELD_PRIME.iter().rev()).is_lt()
 }
 
 /// Whether an Ed25519 public key is a point of small order.
@@ -639,6 +667,36 @@ mod tests {
                 PublicKey::from_bytes(SignatureAlgorithm::Ed25519, &with_sign).unwrap_err(),
                 KeyError::WeakKey
             );
+        }
+    }
+
+    #[test]
+    fn a_non_canonical_ed25519_y_coordinate_is_refused() {
+        // y and y + p decode to one point, so a key whose y is at or above
+        // the prime is a second spelling of another key.
+        let prime = ED25519_FIELD_PRIME;
+        // y = p + 2: not small order, and not below p.
+        let mut above = prime;
+        above[0] = 0xef;
+        for sign in [0x00u8, 0x80] {
+            let mut key = above;
+            key[31] |= sign;
+            assert_eq!(
+                PublicKey::from_bytes(SignatureAlgorithm::Ed25519, &key).unwrap_err(),
+                KeyError::InvalidEncoding,
+                "sign bit {sign:#x}"
+            );
+        }
+        // y = p - 2 is below the prime and is not refused on this ground.
+        let mut below = prime;
+        below[0] = 0xeb;
+        assert!(is_canonical_ed25519(&below));
+        assert!(!is_canonical_ed25519(&prime));
+        assert!(!is_canonical_ed25519(&above));
+        // The two keys in the test vectors are canonical.
+        for hex_key in [ED_PUBLIC, RFC8032_PUBLIC] {
+            let bytes = hex::decode(hex_key).unwrap();
+            assert!(PublicKey::from_bytes(SignatureAlgorithm::Ed25519, &bytes).is_ok());
         }
     }
 
