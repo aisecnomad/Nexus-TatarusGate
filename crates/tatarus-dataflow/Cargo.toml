@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 tatarus-canon.workspace = true
 tatarus-crypto.workspace = true
+base64.workspace = true
 thiserror.workspace = true
 
 [lints]
