@@ -10,3 +10,6 @@
 !testdata/**/*.pem
 .env
 .env.*
+
+# Local agent worktrees and session state
+/.claude/worktrees/
