@@ -877,6 +877,40 @@ async fn a_server_that_is_not_the_replica_is_not_sent_the_record() {
     assert!(cluster.held(0).await.is_empty());
 }
 
+/// The TLS session proves who a server is. A body that names another replica
+/// is a replica speaking for someone else, and its acknowledgement is not
+/// taken, so one lying replica cannot fill the slot of an honest one.
+#[tokio::test]
+async fn an_acknowledgement_that_names_another_replica_is_not_counted() {
+    let mut cluster = Cluster::new(3).await;
+    cluster.replicas[0].stop().await;
+    // Its certificate still says replica 0; its answers now say replica 1.
+    cluster.replicas[0].config.identity = cluster.replicas[1].id.clone();
+    cluster.replicas[0].restart().await;
+    let transport = cluster.transport(&engine(), None);
+    let record = cluster.intent(1);
+
+    let result = transport
+        .append(&cluster.replicas[0].spec(), &record, soon())
+        .await;
+    assert!(
+        matches!(result, Err(TransportError::BadResponse)),
+        "{result:?}"
+    );
+
+    // Two honest replicas are a quorum; the third's answer is a failed slot.
+    let writer = cluster.client(&engine(), DEADLINE);
+    let durable = writer.append(&record).await.unwrap();
+    assert!(
+        durable
+            .acks
+            .iter()
+            .all(|ack| ack.replica != cluster.replicas[0].id),
+        "the replica that answered for another was counted"
+    );
+    assert_eq!(durable.acks.len(), 2);
+}
+
 // ---- Custody, time and contradiction ---------------------------------------------------------
 
 #[tokio::test]

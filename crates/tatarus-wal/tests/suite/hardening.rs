@@ -4,12 +4,13 @@
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
+use proptest::prelude::*;
 use tatarus_core::KeyCustody;
 use tatarus_core::UnixMillis;
-use tatarus_wal::framed::{FramedLog, FramedLogOptions, LogError};
+use tatarus_wal::framed::{FRAME_HEADER_LEN, FramedLog, FramedLogOptions, LogError};
 use tatarus_wal::statement::Statement;
 use tatarus_wal::store::default_log_options;
-use tatarus_wal::{VerifiedRecord, WalStore};
+use tatarus_wal::{StatementKind, VerifiedRecord, WalRecord, WalStore};
 use tempfile::TempDir;
 
 use crate::common::{NOW, PATIENCE, Pki, engine, intent, op};
@@ -127,7 +128,10 @@ async fn a_read_from_the_middle_of_a_long_segment_returns_the_records_at_those_p
     let path = dir.path().join("log");
     let options = FramedLogOptions::default();
     let total: u64 = 700;
-    let record = |seq: u64| seq.to_le_bytes().repeat(usize::try_from(seq % 7).unwrap() + 1);
+    let record = |seq: u64| {
+        seq.to_le_bytes()
+            .repeat(usize::try_from(seq % 7).unwrap() + 1)
+    };
     let (log, _) = FramedLog::open(&path, options, &mut |_, _| {}).unwrap();
     for seq in 1..=total {
         assert_eq!(log.append(record(seq)).await.unwrap(), seq);
@@ -151,4 +155,151 @@ async fn a_read_from_the_middle_of_a_long_segment_returns_the_records_at_those_p
     let (log, report) = FramedLog::open(&path, options, &mut |_, _| {}).unwrap();
     assert_eq!(report.segments, 1);
     check(log).await;
+}
+
+// ---- The rotation boundary ----------------------------------------------------
+
+/// A segment may be filled to exactly its limit and not past it.
+#[tokio::test]
+async fn a_segment_is_filled_to_its_limit_before_the_log_rotates() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("log");
+    let frame = u64::try_from(FRAME_HEADER_LEN).unwrap() + 10;
+    let options = FramedLogOptions {
+        max_segment_bytes: frame * 2,
+        max_record_bytes: 10,
+    };
+    let (log, _) = FramedLog::open(&path, options, &mut |_, _| {}).unwrap();
+    for seq in 1..=3_u64 {
+        assert_eq!(log.append(vec![9; 10]).await.unwrap(), seq);
+    }
+    let sizes: Vec<u64> = {
+        let mut files: Vec<_> = std::fs::read_dir(&path)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .map(|f| std::fs::metadata(f).unwrap().len())
+            .collect()
+    };
+    assert_eq!(sizes, vec![frame * 2, frame]);
+}
+
+// ---- Hostile bytes ------------------------------------------------------------
+
+/// Reaching this call means the parser returned instead of panicking. Which
+/// answer it gave is not the question here, so the answer is dropped.
+fn answered<T, E>(result: Result<T, E>) {
+    drop(result);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// Whatever the bytes are, reading them as a stored record or as the
+    /// payload of any kind of statement returns an answer and does not panic.
+    #[test]
+    fn arbitrary_bytes_are_refused_or_read_and_never_panic(
+        bytes in proptest::collection::vec(any::<u8>(), 0..2048),
+    ) {
+        answered(WalRecord::from_stored_bytes(&bytes));
+        for kind in StatementKind::ALL {
+            answered(Statement::parse(kind, &bytes));
+        }
+    }
+
+    /// Bytes that resemble a statement more closely: JSON objects with the
+    /// right member names and arbitrary values.
+    #[test]
+    fn json_that_looks_like_a_statement_never_panics(
+        a in "[ -~]{0,40}",
+        b in any::<i64>(),
+        c in any::<bool>(),
+    ) {
+        let text = format!(
+            r#"{{"operation_id":"{a}","node":"{a}","time":{b},"high_impact":{c},"outcome":"{a}","jti":"{a}"}}"#
+        );
+        for kind in StatementKind::ALL {
+            answered(Statement::parse(kind, text.as_bytes()));
+        }
+    }
+}
+
+// ---- Readers while writers rotate the log -----------------------------------------
+
+/// Readers that run while several writers append across many small segments
+/// see only whole, consecutive, final records, and never an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_readers_see_only_whole_consecutive_records_while_writers_rotate() {
+    let dir = TempDir::new().unwrap();
+    let options = FramedLogOptions {
+        max_segment_bytes: 600,
+        max_record_bytes: 64,
+    };
+    let (log, _) = FramedLog::open(&dir.path().join("log"), options, &mut |_, _| {}).unwrap();
+    let writers = 4_u8;
+    let per_writer = 60_u8;
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let mut tasks = Vec::new();
+    for w in 0..writers {
+        let log = log.clone();
+        let done = done.clone();
+        tasks.push(tokio::spawn(async move {
+            for i in 0..per_writer {
+                log.append(vec![w, i, w ^ i, 7, 7, 7]).await.unwrap();
+            }
+            done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+    }
+    let reader = {
+        let log = log.clone();
+        let done = done.clone();
+        tokio::spawn(async move {
+            let mut seen: Vec<(u64, Vec<u8>)> = Vec::new();
+            let mut from = 1_u64;
+            loop {
+                let finished =
+                    done.load(std::sync::atomic::Ordering::SeqCst) == usize::from(writers);
+                let entries = log.read(from, 7, usize::MAX).await.unwrap();
+                for (offset, entry) in entries.iter().enumerate() {
+                    assert_eq!(entry.seq, from + u64::try_from(offset).unwrap());
+                }
+                if let Some(last) = entries.last() {
+                    from = last.seq + 1;
+                }
+                seen.extend(entries.into_iter().map(|e| (e.seq, e.bytes)));
+                if finished && log.last_seq() < from {
+                    return seen;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let seen = tokio::time::timeout(PATIENCE, reader)
+        .await
+        .unwrap()
+        .unwrap();
+    let total = u64::from(writers) * u64::from(per_writer);
+    assert_eq!(seen.len() as u64, total);
+    // What the reader saw while the log was moving is what the log holds.
+    let all = log.read(1, usize::MAX, usize::MAX).await.unwrap();
+    assert_eq!(all.len() as u64, total);
+    for ((seq, bytes), entry) in seen.iter().zip(&all) {
+        assert_eq!((*seq, bytes), (entry.seq, &entry.bytes));
+    }
+    // Each writer's records are in the order it wrote them.
+    for w in 0..writers {
+        let mine: Vec<u8> = all
+            .iter()
+            .filter(|e| e.bytes.first() == Some(&w))
+            .map(|e| e.bytes[1])
+            .collect();
+        assert_eq!(mine, (0..per_writer).collect::<Vec<_>>());
+    }
 }

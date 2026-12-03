@@ -152,7 +152,7 @@ impl WalRecord {
             return Err(RecordError::SignatureCount);
         }
         let bytes = canonical_bytes_of(&envelope).map_err(|_| RecordError::Encode)?;
-        if false && bytes.len() > MAX_ENVELOPE_BYTES {
+        if bytes.len() > MAX_ENVELOPE_BYTES {
             return Err(RecordError::Encode);
         }
         let digest = sha256(&bytes);

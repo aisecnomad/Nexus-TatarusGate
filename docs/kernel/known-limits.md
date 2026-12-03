@@ -56,6 +56,22 @@ development CA signs any pod UID, so the cap is not a security control there.
 | M5 | Info | Debug redaction is a convention. `Cursor`, `TraceContext` and `ModernMeta` still derive `Debug`. Implementation names reject control characters only. | Do not log these types raw. | Hand-written `Debug`; stricter name check. |
 | M6 | Info | The refusal code `-32080` lies inside MCP's reserved `-32020..-32099` range (spec issue S4). | None. | Pick a code outside the reserved range. |
 
+## tatarus-wal
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| W1 | Medium | `reconcile` joins statements by operation ID but does not compare the transaction, the request digest or the approval hash across the joined statements (inferred from the code, not shown by a test). | Treat a finding as a lead; compare those fields in the caller. | Compare them in the join and add findings for a mismatch. |
+| W2 | Medium | Single use of an approval ticket is neither enforced by the WAL nor reconciled. The Token Service must enforce it. | Rely on the Token Service ticket state machine only. | A reconcile finding for two uses of one ticket. |
+| W3 | Low | `reconcile` reports nothing for contradictory outcomes, and accepts a "resolution" outcome when nothing was unknown. | None. | Add the two findings. |
+| W4 | Low | `call_deadline` on an intent is unbounded. `NodeSigner::sign` does not apply the 60 s skew check that the replica applies, and a writer whose clock is more than 60 s off is refused with the same reason as a malformed request. | Keep node clocks synchronised. | Bound the deadline; add a distinct reason. |
+| W5 | Low | Whether a Mint is high-impact depends on the `approval_h` field the writer sets. | The Token Service must set it. | Derive it from the token. |
+| W6 | Low | There is no revocation lookup for a node chain on the write path. | None. | Check the revocation set in `verify_with_chain`. |
+| W7 | Low | Reopening a log with a smaller `max_record_bytes` truncates valid tail records as if they were torn. | Never lower the limit on an existing log. | Refuse to open instead of truncating. |
+| W8 | Info | The 15 ms write deadline was never measured on real storage or against a first TLS handshake. If `fdatasync` or the handshake exceeds it, the writer fails closed with 503. Writers should keep connections warm. | Measure before relying on the target. | Replica-side cache of verified node chains. |
+| W9 | Info | The in-memory index grows with every record and is rebuilt by a full scan at open. There is no compaction, retention, snapshot catch-up or anti-entropy between replicas. A poisoned replica recovers only by being reopened. | Size disks and restarts for it. | Design retention and catch-up. |
+| W10 | Info | A torn tail truncated at open can drop acknowledged records when the damage is mid-file on the last segment. With `Replication::single` that risk is accepted. The directory lock is advisory and may not be honoured on network file systems. | Use a quorum; use local disks. | None in this release. |
+| W11 | Info | There is no multi-replica reader that merges all replicas for `reconcile`. Callers page through `MtlsTransport::read_page`. | None. | Add the union reader. |
+
 ## What a reader should do with this page
 
 If you depend on a property of a crate and an entry here weakens it, the

@@ -56,7 +56,10 @@
 //! [`LogError::Poisoned`] until the log is opened again. After a failed
 //! `fsync` the kernel may have discarded the dirty pages and may report
 //! success on the next call, so no further acknowledgement could be trusted.
-//! Opening again reads what is really on disk and repairs the tail.
+//! Opening again reads what is really on disk and repairs the tail. Every
+//! clone of the poisoned handle must be dropped first: an open handle keeps
+//! the directory locked, and [`LogError::InUse`] is the answer until it is
+//! gone.
 //!
 //! # Group commit
 //!

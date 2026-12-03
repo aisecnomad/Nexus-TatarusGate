@@ -28,3 +28,8 @@ __pycache__/
 /fuzz/artifacts/
 /fuzz/corpus/
 /fuzz/target/
+
+# Scratch files left by mutation testing must never be committed
+*.mutbak
+*.orig
+*.rej
