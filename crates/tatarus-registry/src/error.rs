@@ -379,9 +379,25 @@ pub enum ValidationError {
         /// The second holder.
         person: String,
     },
+    /// An approver names a user handle that another approver already names. Two person
+    /// identifiers for one user would let one human count as two approvers.
+    #[error("approver {person}: the user handle belongs to another approver")]
+    ApproverUserShared {
+        /// The second approver to name the handle.
+        person: String,
+    },
     /// A group names a person who is not an approver.
     #[error("group {group}: the member {person} is not an approver")]
     GroupUnknownPerson {
+        /// The group.
+        group: String,
+        /// The person.
+        person: String,
+    },
+    /// A group names one person twice. A group's size is the number of its members, and a
+    /// repeated entry would make one person count as two.
+    #[error("group {group}: the member {person} is listed more than once")]
+    GroupDuplicateMember {
         /// The group.
         group: String,
         /// The person.

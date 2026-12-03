@@ -8,14 +8,16 @@ use tatarus_core::{
     ToolName, TrustDomain, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
+#[cfg(unix)]
+use tatarus_trust::VersionGuard;
 use tatarus_trust::{
     MAX_STATEMENT_BYTES, Role, StatementSigner, TrustRoots, VerifiedStatement, verify_and_parse,
 };
-#[cfg(unix)]
-use tatarus_trust::VersionGuard;
 
 use crate::agent::{AgentEntry, EdgeEntry};
-use crate::approval::{ApproverEntry, Credential, CredentialId, GroupEntry, RotaEntry, RotaSchedule};
+use crate::approval::{
+    ApproverEntry, Credential, CredentialId, GroupEntry, RotaEntry, RotaSchedule,
+};
 use crate::backend::{BackendEntry, RouteEntry, ToolEntry};
 use crate::error::RegistryError;
 use crate::file::RegistryFile;
@@ -417,7 +419,12 @@ impl Registry {
         self.agent_by_name(agent)
             .into_iter()
             .flat_map(|entry| &entry.grants)
-            .flat_map(|grant| grant.scopes.iter().map(move |scope| (&grant.backend, scope)))
+            .flat_map(|grant| {
+                grant
+                    .scopes
+                    .iter()
+                    .map(move |scope| (&grant.backend, scope))
+            })
             .collect()
     }
 }

@@ -7,8 +7,18 @@
 #[cfg(test)]
 mod common;
 #[cfg(test)]
+mod defaults;
+#[cfg(test)]
+mod drift;
+#[cfg(test)]
+mod lint;
+#[cfg(test)]
 mod load;
 #[cfg(test)]
 mod pin_vectors;
+#[cfg(test)]
+mod properties;
+#[cfg(test)]
+mod resource;
 #[cfg(test)]
 mod validation;

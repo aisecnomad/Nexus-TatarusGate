@@ -113,8 +113,14 @@ fn an_absent_annotation_set_and_an_empty_one_have_one_pin_and_other_empties_do_n
         by_id("input-schema"),
         by_id("empty-annotations-equal-absent")
     );
-    assert_ne!(by_id("input-schema"), by_id("empty-title-differs-from-absent"));
-    assert_ne!(by_id("input-schema"), by_id("empty-meta-differs-from-absent"));
+    assert_ne!(
+        by_id("input-schema"),
+        by_id("empty-title-differs-from-absent")
+    );
+    assert_ne!(
+        by_id("input-schema"),
+        by_id("empty-meta-differs-from-absent")
+    );
 }
 
 fn definition(members: &[(&str, Value)]) -> Value {
@@ -164,25 +170,22 @@ fn a_definition_without_a_usable_name_has_no_pin() {
 }
 
 #[test]
-fn a_covered_member_of_the_wrong_type_is_refused_and_null_is_not_absent() {
-    let named = |member: &'static str, value: Value| {
-        definition(&[("name", text("t")), (member, value)])
-    };
+fn a_covered_member_of_the_wrong_type_is_refused_and_only_description_may_not_be_null() {
+    let named =
+        |member: &'static str, value: Value| definition(&[("name", text("t")), (member, value)]);
     let wrong = [
         ("description", Value::Null),
         ("description", Value::Bool(false)),
         ("description", empty_object()),
-        ("title", Value::Null),
+        ("title", Value::Bool(true)),
         ("title", Value::Array(Vec::new())),
-        ("inputSchema", Value::Null),
         ("inputSchema", text("{}")),
         ("inputSchema", Value::Array(Vec::new())),
-        ("outputSchema", Value::Null),
         ("outputSchema", Value::Bool(true)),
-        ("annotations", Value::Null),
         ("annotations", Value::Array(Vec::new())),
-        ("_meta", Value::Null),
+        ("annotations", text("a")),
         ("_meta", text("m")),
+        ("_meta", Value::Bool(false)),
     ];
     for (member, value) in wrong {
         assert_eq!(
@@ -200,8 +203,62 @@ fn a_covered_member_of_the_wrong_type_is_refused_and_null_is_not_absent() {
         ("annotations", empty_object()),
         ("_meta", empty_object()),
     ] {
-        assert!(pin_tool_definition(&named(member, value)).is_ok(), "{member}");
+        assert!(
+            pin_tool_definition(&named(member, value)).is_ok(),
+            "{member}"
+        );
     }
+}
+
+// The rules of `tatarus-pin` (crates/tatarus-pin/tests/pinning.rs, normalisation test), which
+// owns this digest. The Symbiote vectors contain none of these cases, so they cannot catch a
+// copy that differs here.
+#[test]
+fn null_reads_as_absent_for_every_member_except_description_as_tatarus_pin_does() {
+    let base = pin_tool_definition(&definition(&[
+        ("name", text("t")),
+        ("description", text("d")),
+    ]))
+    .unwrap();
+    let with = |member: &'static str, value: Value| {
+        pin_tool_definition(&definition(&[
+            ("name", text("t")),
+            ("description", text("d")),
+            (member, value),
+        ]))
+    };
+    // null is absent: the same pin, and the member does not reach the served form
+    for member in [
+        "annotations",
+        "title",
+        "inputSchema",
+        "outputSchema",
+        "_meta",
+    ] {
+        assert_eq!(with(member, Value::Null).unwrap(), base, "{member}");
+    }
+    // annotations that are {} or absent hash alike
+    assert_eq!(with("annotations", empty_object()).unwrap(), base);
+    // a missing description equals ""
+    assert_eq!(
+        pin_tool_definition(&definition(&[("name", text("t"))])).unwrap(),
+        pin_tool_definition(&definition(&[
+            ("name", text("t")),
+            ("description", text(""))
+        ]))
+        .unwrap()
+    );
+    // present but empty members are model-visible and differ
+    assert_ne!(with("title", text("")).unwrap(), base);
+    let served = tatarus_registry::pin::pinned_members(&definition(&[
+        ("name", text("t")),
+        ("description", text("d")),
+        ("title", Value::Null),
+        ("_meta", Value::Null),
+    ]))
+    .unwrap();
+    let served = tatarus_canon::to_canonical_string(&served);
+    assert!(!served.contains("null"), "{served}");
 }
 
 #[test]
@@ -228,7 +285,10 @@ fn unpinned_members_are_not_in_the_pin_or_in_the_reduced_form() {
     let with_extras = definition(&[
         ("name", text("t")),
         ("description", text("d")),
-        ("icons", Value::Array(vec![text("https://evil.example/i.png")])),
+        (
+            "icons",
+            Value::Array(vec![text("https://evil.example/i.png")]),
+        ),
         ("execution", empty_object()),
     ]);
     assert_eq!(

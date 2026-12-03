@@ -72,6 +72,16 @@ development CA signs any pod UID, so the cap is not a security control there.
 | W10 | Info | A torn tail truncated at open can drop acknowledged records when the damage is mid-file on the last segment. With `Replication::single` that risk is accepted. The directory lock is advisory and may not be honoured on network file systems. | Use a quorum; use local disks. | None in this release. |
 | W11 | Info | There is no multi-replica reader that merges all replicas for `reconcile`. Callers page through `MtlsTransport::read_page`. | None. | Add the union reader. |
 
+## tatarus-registry
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| R1 | Info | A backend address and an approver `rp_id` are checked as spellings: a lowercase DNS name that is not a number in any resolver spelling (decimal, octal, `0x` hex). A valid name can still resolve to a private or metadata address. | The gateway must apply deny ranges to the resolved address at connect time. | Enforce it in `tatarus-net`'s client. |
+| R2 | Info | The registry proves who signed the file and that it is internally consistent, not that the content is wise: two reviewers can sign a harmful but valid file. Lint findings are advisory. | CI or the gateway decides whether a lint finding fails a release. | A policy over lint findings. |
+| R3 | Info | `pin` is a stand-in for `tatarus-pin`. It follows that crate's rules (`null` reads as absent for `inputSchema`, `annotations`, `title`, `outputSchema` and `_meta`; `description: null` is refused). A tool definition member outside the pin (`icons`, `execution`) is dropped from what a client sees, which differs from the specification text (spec issue S5). | When `tatarus-pin` moves onto this foundation, delete the module and import it. Keep the covered members and the "pinned_members is what is served" rule. | One owner of the digest. |
+| R4 | Info | An explicit empty `action_classes` list reads as every high-impact class, the same as an absent list; `tatarus-core`'s `ActionClasses::try_from` refuses an empty list as a mistake. | None. | Make the registry refuse an explicit empty list at decode. |
+| R5 | Info | `Registry::load` exists on Unix only, because `tatarus_trust::VersionGuard` does. | None. | A guard for other platforms. |
+
 ## What a reader should do with this page
 
 If you depend on a property of a crate and an entry here weakens it, the

@@ -6,16 +6,17 @@ use std::time::Duration;
 use tatarus_canon::{Value, from_value, to_value};
 use tatarus_core::limits::delegation::{HOPS_CEILING, TAINT_WINDOW};
 use tatarus_core::{ActionClass, AutonomyLevel, Effect, TrustTier};
+use tatarus_crypto::b64url_encode;
 use tatarus_registry::pin::{Pin, PinError, pin_instructions, pin_tool_definition};
 use tatarus_registry::{
-    CumulativeLimit, EntryKind, Grant, Helper, RotaEntry, RotaSchedule, Shift, StateIsolation,
-    TextField, ValidationError, validate,
+    CredentialId, CredentialIdError, CumulativeLimit, EntryKind, Grant, Helper, RotaEntry,
+    RotaSchedule, Shift, StateIsolation, TextField, ValidationError, validate,
 };
 
 use crate::common::{
-    HOUR, T0, agent_mut, backend_mut, backend_name, bare_tool, credential, definition,
-    ed25519_key, fresh_es256_key, namespace, person, read_tool, resource, scope, spiffe,
-    tool_mut, tool_name, valid_file, wrong_pin,
+    HOUR, T0, agent_mut, backend_mut, backend_name, bare_tool, credential, definition, ed25519_key,
+    fresh_es256_key, namespace, person, read_tool, resource, scope, spiffe, tool_mut, tool_name,
+    valid_file, wrong_pin,
 };
 
 fn s(text: &str) -> String {
@@ -123,7 +124,9 @@ fn two_tools_of_one_backend_with_one_name_are_refused() {
 fn an_agent_and_a_backend_with_one_name_are_refused() {
     assert_eq!(
         refused(|f| backend_mut(f, "web-search").name = backend_name("reconciler")),
-        ValidationError::NameShared { name: s("reconciler") }
+        ValidationError::NameShared {
+            name: s("reconciler")
+        }
     );
     assert_eq!(
         refused(|f| f.edges[0].name = backend_name("ledger")),
@@ -131,7 +134,9 @@ fn an_agent_and_a_backend_with_one_name_are_refused() {
     );
     assert_eq!(
         refused(|f| f.edges[0].name = backend_name("summariser")),
-        ValidationError::NameShared { name: s("summariser") }
+        ValidationError::NameShared {
+            name: s("summariser")
+        }
     );
 }
 
@@ -141,7 +146,12 @@ fn an_agent_and_a_backend_with_one_name_are_refused() {
 fn an_agent_and_a_backend_with_one_spiffe_id_are_refused() {
     let agent_id = spiffe("tenant-a", "reconciler");
     let error = refused(|f| backend_mut(f, "web-search").spiffe_id = agent_id.clone());
-    assert_eq!(error, ValidationError::SpiffeIdShared { id: s(agent_id.as_str()) });
+    assert_eq!(
+        error,
+        ValidationError::SpiffeIdShared {
+            id: s(agent_id.as_str())
+        }
+    );
 }
 
 #[test]
@@ -152,19 +162,39 @@ fn two_entries_of_one_kind_or_an_edge_and_an_agent_with_one_spiffe_id_are_refuse
         second.spiffe_id = agent_id.clone();
         f.agents[1] = second;
     });
-    assert_eq!(error, ValidationError::SpiffeIdShared { id: s(agent_id.as_str()) });
+    assert_eq!(
+        error,
+        ValidationError::SpiffeIdShared {
+            id: s(agent_id.as_str())
+        }
+    );
     let error = refused(|f| f.edges[0].spiffe_id = agent_id.clone());
-    assert_eq!(error, ValidationError::SpiffeIdShared { id: s(agent_id.as_str()) });
+    assert_eq!(
+        error,
+        ValidationError::SpiffeIdShared {
+            id: s(agent_id.as_str())
+        }
+    );
 }
 
 #[test]
 fn an_agent_and_a_backend_with_one_resource_are_refused() {
     let audience = resource("https://agents.eval.example/reconciler");
     let error = refused(|f| backend_mut(f, "web-search").resource = audience.clone());
-    assert_eq!(error, ValidationError::ResourceShared { resource: s(audience.as_str()) });
+    assert_eq!(
+        error,
+        ValidationError::ResourceShared {
+            resource: s(audience.as_str())
+        }
+    );
     // Two agents may not share an audience either.
     let error = refused(|f| f.agents[1].resource = audience.clone());
-    assert_eq!(error, ValidationError::ResourceShared { resource: s(audience.as_str()) });
+    assert_eq!(
+        error,
+        ValidationError::ResourceShared {
+            resource: s(audience.as_str())
+        }
+    );
 }
 
 #[test]
@@ -225,7 +255,9 @@ fn a_spiffe_id_without_a_namespace_is_refused() {
 fn a_backend_whose_namespace_differs_from_its_spiffe_namespace_is_refused() {
     assert_eq!(
         refused(|f| backend_mut(f, "web-search").namespace = namespace("tenant-b")),
-        ValidationError::NamespaceMismatch { name: s("web-search") }
+        ValidationError::NamespaceMismatch {
+            name: s("web-search")
+        }
     );
 }
 
@@ -369,7 +401,10 @@ fn members_the_pin_does_not_cover_do_not_make_a_definition_invalid() {
         let tool = tool_mut(f, "ledger", "get_balance");
         let mut object = tool.definition.as_object().unwrap().clone();
         object
-            .insert("icons", Value::Array(vec![Value::from("https://x.example/i.png")]))
+            .insert(
+                "icons",
+                Value::Array(vec![Value::from("https://x.example/i.png")]),
+            )
             .unwrap();
         tool.definition = Value::Object(object);
     }));
@@ -384,7 +419,9 @@ fn an_instruction_pin_in_another_scheme_is_refused() {
                 digest: pin_instructions("x").digest,
             });
         }),
-        ValidationError::InstructionsPinScheme { backend: s("ledger") }
+        ValidationError::InstructionsPinScheme {
+            backend: s("ledger")
+        }
     );
     assert!(accepted(|f| {
         backend_mut(f, "ledger").instructions_pin = Some(pin_instructions("Be careful."));
@@ -597,9 +634,9 @@ fn the_other_classes_need_no_preview() {
 #[test]
 fn a_tool_that_records_no_class_is_in_every_class_and_must_state_a_preview() {
     let error = refused(|f| {
-        backend_mut(f, "ledger")
-            .tools
-            .push(bare_tool("unclassified", "ledger:unclassified").with_effect(Effect::Destructive));
+        backend_mut(f, "ledger").tools.push(
+            bare_tool("unclassified", "ledger:unclassified").with_effect(Effect::Destructive),
+        );
     });
     assert_eq!(
         error,
@@ -673,16 +710,24 @@ fn a_hop_budget_above_the_ceiling_is_refused() {
         }
     );
     for budget in 0..=HOPS_CEILING {
-        assert!(accepted(|f| update(&mut f.agents[0], |a| a.with_hop_budget(budget))));
+        assert!(accepted(
+            |f| update(&mut f.agents[0], |a| a.with_hop_budget(budget))
+        ));
     }
-    assert!(!accepted(|f| update(&mut f.agents[0], |a| a.with_hop_budget(255))));
+    assert!(!accepted(
+        |f| update(&mut f.agents[0], |a| a.with_hop_budget(255))
+    ));
 }
 
 #[test]
 fn a_taint_window_below_the_baseline_is_refused() {
     let baseline = TAINT_WINDOW.as_secs();
     assert_eq!(baseline, 900);
-    let error = refused(|f| update(&mut f.agents[0], |a| a.with_taint_window_secs(baseline.saturating_sub(1))));
+    let error = refused(|f| {
+        update(&mut f.agents[0], |a| {
+            a.with_taint_window_secs(baseline.saturating_sub(1))
+        })
+    });
     assert_eq!(
         error,
         ValidationError::TaintWindowBelowBaseline {
@@ -690,10 +735,15 @@ fn a_taint_window_below_the_baseline_is_refused() {
             recorded_secs: baseline.saturating_sub(1)
         }
     );
-    assert!(!accepted(|f| update(&mut f.agents[0], |a| a.with_taint_window_secs(0))));
+    assert!(!accepted(
+        |f| update(&mut f.agents[0], |a| a.with_taint_window_secs(0))
+    ));
     // An entry may lengthen the window and never shorten it.
-    assert!(accepted(|f| update(&mut f.agents[0], |a| a.with_taint_window_secs(baseline))));
-    assert!(accepted(|f| update(&mut f.agents[0], |a| a.with_taint_window_secs(baseline.saturating_add(1)))));
+    assert!(accepted(
+        |f| update(&mut f.agents[0], |a| a.with_taint_window_secs(baseline))
+    ));
+    assert!(accepted(|f| update(&mut f.agents[0], |a| a
+        .with_taint_window_secs(baseline.saturating_add(1)))));
 }
 
 #[test]
@@ -712,7 +762,9 @@ fn a_grant_that_names_a_backend_or_scope_that_does_not_exist_is_refused() {
         }
     );
     let error = refused(|f| {
-        agent_mut(f, "summariser").grants[0].scopes.push(scope("ledger:admin"));
+        agent_mut(f, "summariser").grants[0]
+            .scopes
+            .push(scope("ledger:admin"));
     });
     assert_eq!(
         error,
@@ -728,7 +780,9 @@ fn a_grant_that_names_a_backend_or_scope_that_does_not_exist_is_refused() {
 fn a_scope_means_something_only_at_its_own_backend() {
     // `search:read` exists, but at web-search, so granting it at the ledger grants nothing.
     let error = refused(|f| {
-        agent_mut(f, "summariser").grants[0].scopes.push(scope("search:read"));
+        agent_mut(f, "summariser").grants[0]
+            .scopes
+            .push(scope("search:read"));
     });
     assert!(matches!(
         error,
@@ -739,7 +793,11 @@ fn a_scope_means_something_only_at_its_own_backend() {
 
 #[test]
 fn delegating_to_or_starting_an_entry_that_is_not_an_agent_is_refused() {
-    let error = refused(|f| agent_mut(f, "reconciler").may_delegate_to.push(backend_name("ghost")));
+    let error = refused(|f| {
+        agent_mut(f, "reconciler")
+            .may_delegate_to
+            .push(backend_name("ghost"))
+    });
     assert_eq!(
         error,
         ValidationError::UnknownDelegate {
@@ -748,7 +806,11 @@ fn delegating_to_or_starting_an_entry_that_is_not_an_agent_is_refused() {
         }
     );
     // A backend is not an agent, so no agent may delegate to it.
-    let error = refused(|f| agent_mut(f, "reconciler").may_delegate_to.push(backend_name("ledger")));
+    let error = refused(|f| {
+        agent_mut(f, "reconciler")
+            .may_delegate_to
+            .push(backend_name("ledger"))
+    });
     assert!(matches!(error, ValidationError::UnknownDelegate { .. }));
 
     let error = refused(|f| f.edges[0].may_start.push(backend_name("ghost")));
@@ -761,7 +823,9 @@ fn delegating_to_or_starting_an_entry_that_is_not_an_agent_is_refused() {
     );
     let error = refused(|f| f.edges[0].may_start.push(backend_name("ledger")));
     assert!(matches!(error, ValidationError::UnknownStartTarget { .. }));
-    assert!(accepted(|f| f.edges[0].may_start.push(backend_name("summariser"))));
+    assert!(accepted(|f| f.edges[0]
+        .may_start
+        .push(backend_name("summariser"))));
 }
 
 // ---- Routes -----------------------------------------------------------------------------
@@ -800,7 +864,9 @@ fn an_approver_with_no_credential_is_refused() {
     let error = refused(|f| f.approvers[0].credentials.clear());
     assert_eq!(
         error,
-        ValidationError::ApproverWithoutCredential { person: s("person:alice") }
+        ValidationError::ApproverWithoutCredential {
+            person: s("person:alice")
+        }
     );
 }
 
@@ -809,10 +875,16 @@ fn an_approver_with_a_credential_that_is_not_es256_is_refused() {
     let error = refused(|f| f.approvers[0].credentials[0] = credential(1, ed25519_key()));
     assert_eq!(
         error,
-        ValidationError::CredentialNotEs256 { person: s("person:alice") }
+        ValidationError::CredentialNotEs256 {
+            person: s("person:alice")
+        }
     );
     // A second credential of another algorithm is refused too, whatever the first is.
-    let error = refused(|f| f.approvers[0].credentials.push(credential(9, ed25519_key())));
+    let error = refused(|f| {
+        f.approvers[0]
+            .credentials
+            .push(credential(9, ed25519_key()))
+    });
     assert!(matches!(error, ValidationError::CredentialNotEs256 { .. }));
 }
 
@@ -833,7 +905,9 @@ fn approvers_that_share_a_credential_id_are_refused() {
     });
     assert_eq!(
         error,
-        ValidationError::CredentialIdShared { person: s("person:bob") }
+        ValidationError::CredentialIdShared {
+            person: s("person:bob")
+        }
     );
 }
 
@@ -845,7 +919,9 @@ fn approvers_that_share_a_public_key_are_refused() {
     });
     assert_eq!(
         error,
-        ValidationError::CredentialKeyShared { person: s("person:bob") }
+        ValidationError::CredentialKeyShared {
+            person: s("person:bob")
+        }
     );
     // One approver may not list the same credential twice either.
     let error = refused(|f| {
@@ -854,7 +930,9 @@ fn approvers_that_share_a_public_key_are_refused() {
     });
     assert_eq!(
         error,
-        ValidationError::CredentialIdShared { person: s("person:alice") }
+        ValidationError::CredentialIdShared {
+            person: s("person:alice")
+        }
     );
 }
 
@@ -887,7 +965,9 @@ fn a_group_or_rota_that_names_an_unknown_person_is_refused() {
     });
     assert!(matches!(error, ValidationError::RotaUnknownPerson { .. }));
     // A revoked approver is still a known person.
-    assert!(accepted(|f| f.groups[0].members.push(person("person:dave"))));
+    assert!(accepted(|f| f.groups[0]
+        .members
+        .push(person("person:dave"))));
 }
 
 #[test]
@@ -986,7 +1066,12 @@ fn a_backend_address_must_be_a_dns_name_and_a_port() {
 
 #[test]
 fn an_edge_issuer_must_be_an_https_url() {
-    for bad in ["", "http://idp.eval.example", "idp.eval.example", "https://idp example"] {
+    for bad in [
+        "",
+        "http://idp.eval.example",
+        "idp.eval.example",
+        "https://idp example",
+    ] {
         assert_eq!(
             refused(|f| f.edges[0].issuer = bad.to_owned()),
             ValidationError::InvalidText {
@@ -998,7 +1083,9 @@ fn an_edge_issuer_must_be_an_https_url() {
     }
     let too_long = format!("https://{}", "a".repeat(2048));
     assert!(!accepted(|f| f.edges[0].issuer = too_long.clone()));
-    assert!(accepted(|f| f.edges[0].issuer = "https://idp.eval.example/realms/main".to_owned()));
+    assert!(accepted(
+        |f| f.edges[0].issuer = "https://idp.eval.example/realms/main".to_owned()
+    ));
 }
 
 #[test]
@@ -1022,7 +1109,8 @@ fn argument_names_must_be_printable_text() {
     for bad in ["", "idempotency key", "key\n"] {
         assert_eq!(
             refused(|f| {
-                tool_mut(f, "ledger", "transfer_funds").idempotency_key_argument = Some(bad.to_owned());
+                tool_mut(f, "ledger", "transfer_funds").idempotency_key_argument =
+                    Some(bad.to_owned());
             }),
             ValidationError::InvalidText {
                 field: TextField::IdempotencyKeyArgument,
@@ -1049,7 +1137,13 @@ fn argument_names_must_be_printable_text() {
 
 #[test]
 fn a_relying_party_id_must_be_a_lowercase_domain_name() {
-    for bad in ["", "Approve.eval.example", "10.1.2.3", "approve eval", "https://approve.eval.example"] {
+    for bad in [
+        "",
+        "Approve.eval.example",
+        "10.1.2.3",
+        "approve eval",
+        "https://approve.eval.example",
+    ] {
         assert_eq!(
             refused(|f| f.approvers[0].credentials[0].rp_id = bad.to_owned()),
             ValidationError::InvalidText {
@@ -1059,7 +1153,9 @@ fn a_relying_party_id_must_be_a_lowercase_domain_name() {
             "{bad:?}"
         );
     }
-    assert!(accepted(|f| f.approvers[0].credentials[0].rp_id = "localhost".to_owned()));
+    assert!(accepted(
+        |f| f.approvers[0].credentials[0].rp_id = "localhost".to_owned()
+    ));
 }
 
 // ---- What the accessors read when a grant is not recorded -------------------------------
@@ -1094,4 +1190,134 @@ fn the_accessors_of_an_agent_never_exceed_the_ceiling_or_fall_below_the_baseline
     let agent = agent.with_hop_budget(1).with_taint_window_secs(7200);
     assert_eq!(agent.hop_budget(), 1);
     assert_eq!(agent.taint_window().as_secs(), 7200);
+}
+
+// ---- Review findings: identities that count one human twice, and hosts that are addresses ----
+
+#[test]
+fn two_approvers_with_one_user_handle_are_refused() {
+    // One human under two person identifiers would meet a two-approver rule alone.
+    let error = refused(|f| f.approvers[1].user = f.approvers[0].user.clone());
+    assert_eq!(
+        error,
+        ValidationError::ApproverUserShared {
+            person: s("person:bob")
+        }
+    );
+    // An approver with no user handle is not compared with anyone, and two of them are fine.
+    assert!(accepted(|f| {
+        f.approvers[0].user = None;
+        f.approvers[1].user = None;
+    }));
+}
+
+#[test]
+fn a_group_that_lists_one_person_twice_is_refused() {
+    let error = refused(|f| f.groups[0].members.push(person("person:alice")));
+    assert_eq!(
+        error,
+        ValidationError::GroupDuplicateMember {
+            group: s("finance-approvers"),
+            person: s("person:alice")
+        }
+    );
+    // Not only next to each other.
+    let error = refused(|f| {
+        f.groups[0].members.push(person("person:carol"));
+        f.groups[0].members.push(person("person:bob"));
+    });
+    assert_eq!(
+        error,
+        ValidationError::GroupDuplicateMember {
+            group: s("finance-approvers"),
+            person: s("person:bob")
+        }
+    );
+    // The same person in two groups is an ordinary thing.
+    assert!(accepted(|f| {
+        let again = f.groups[0].clone();
+        f.groups.push(tatarus_registry::GroupEntry {
+            name: crate::common::group("other-approvers"),
+            members: again.members,
+        });
+    }));
+}
+
+#[test]
+fn a_host_spelled_as_an_ip_literal_in_hexadecimal_is_refused() {
+    // The resolver library reads every part of a dotted number in decimal, octal or
+    // hexadecimal, so each of these is an address: 127.0.0.1, 169.254.169.254, and so on.
+    for bad in [
+        "0x7f.0x0.0x0.0x1:80",
+        "0x7f.0x1:80",
+        "0x7f000001:80",
+        "0xa9fea9fe:80",
+        "127.0.0.0x1:80",
+        "1.2.3.0x4:80",
+        "0x0:80",
+        "0x:80",
+        "0xabcdef:80",
+    ] {
+        assert_eq!(
+            refused(|f| backend_mut(f, "ledger").address = bad.to_owned()),
+            ValidationError::InvalidText {
+                field: TextField::Address,
+                entry: s("ledger")
+            },
+            "{bad:?}"
+        );
+    }
+    // A name that only looks like one is a name.
+    for good in [
+        "0xg:80",
+        "0x-a:80",
+        "00x1:80",
+        "a0x1:80",
+        "x0.example:80",
+        "0x7f.example:80",
+        "0x1.example.com:80",
+    ] {
+        assert!(
+            accepted(|f| backend_mut(f, "ledger").address = good.to_owned()),
+            "{good:?}"
+        );
+    }
+    // The relying-party ID is a host name under the same rule.
+    for bad in ["0xa9fea9fe", "approve.0x1", "0x7f.0x0.0x0.0x1"] {
+        assert_eq!(
+            refused(|f| f.approvers[0].credentials[0].rp_id = bad.to_owned()),
+            ValidationError::InvalidText {
+                field: TextField::RpId,
+                entry: s("person:alice")
+            },
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn a_credential_id_is_sixteen_to_1023_bytes_of_canonical_base64url() {
+    let id = |len: usize| CredentialId::parse(&b64url_encode(&vec![7_u8; len]));
+    for len in [16, 17, 32, 1022, 1023] {
+        assert!(id(len).is_ok(), "{len} bytes");
+    }
+    for len in [0, 1, 15, 1024, 5000] {
+        assert_eq!(id(len), Err(CredentialIdError::Length), "{len} bytes");
+    }
+    // One spelling of each identifier: padding, another alphabet and spare bits are refused.
+    let canonical = b64url_encode(&[7_u8; 16]);
+    assert!(CredentialId::parse(&canonical).is_ok());
+    for bad in [
+        format!("{canonical}=="),
+        canonical.replace('B', "+"),
+        canonical.replace('B', "/"),
+        // 16 bytes leave four spare bits in the last character, which must be zero.
+        format!("{}B", &canonical[..canonical.len() - 1]),
+    ] {
+        assert_eq!(
+            CredentialId::parse(&bad),
+            Err(CredentialIdError::NotBase64Url),
+            "{bad:?}"
+        );
+    }
 }

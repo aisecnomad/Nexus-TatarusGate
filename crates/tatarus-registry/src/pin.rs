@@ -22,12 +22,13 @@
 //! | `annotations` | always: the definition's, or `{}` when it has none |
 //! | `title`, `outputSchema`, `_meta` | only when the definition has them |
 //!
-//! A member that is present with the wrong type is refused, and so is `null`
-//! in the place of a string or an object. The reference tool's gateway path
-//! reads `null` as absent for `inputSchema`, `annotations`, `title`,
-//! `outputSchema` and `_meta`; this module does not, because "could not tell
-//! what was meant" must not become "checked". A definition that spells an
-//! absent member as `null` is refused until its author omits the member.
+//! A member that is present with the wrong type is refused. `null` is read as
+//! absent for `inputSchema`, `annotations`, `title`, `outputSchema` and
+//! `_meta`, as the reference tool's gateway path does and as `tatarus-pin`
+//! does, so that the Registry and the Engine never disagree about one
+//! definition. The reduced form that [`pinned_members`] returns never carries
+//! a `null`. `description: null` is refused: the reference tool would hash a
+//! JSON `null` there, and MCP defines `description` as a string.
 //!
 //! Every other top-level member of a definition (`icons`, `execution` and
 //! whatever a later protocol revision adds) is not in the digest and is not in
@@ -95,7 +96,7 @@ pub enum PinError {
     /// `name` is missing, not a string, or empty.
     #[error("the tool definition has no usable name")]
     Name,
-    /// A member that the pin covers has the wrong type, `null` included.
+    /// A member that the pin covers has the wrong type. `null` counts only for `description`.
     #[error("the tool definition member {member} has the wrong type")]
     WrongType {
         /// The member's name in the definition.
@@ -128,9 +129,9 @@ fn put_object(
     member: &'static str,
 ) -> Result<(), PinError> {
     match definition.get(member) {
-        None => Ok(()),
+        None | Some(Value::Null) => Ok(()),
         Some(Value::Object(object)) => put(covered, member, Value::Object(object.clone())),
-        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_)) => {
+        Some(Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_)) => {
             Err(PinError::WrongType { member })
         }
     }
@@ -153,7 +154,9 @@ fn covered_members(definition: &Value) -> Result<(Value, String), PinError> {
     let description = match definition.get("description") {
         None => "",
         Some(Value::String(text)) => text.as_str(),
-        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
+        Some(
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_),
+        ) => {
             return Err(PinError::WrongType {
                 member: "description",
             });
@@ -165,11 +168,11 @@ fn covered_members(definition: &Value) -> Result<(Value, String), PinError> {
 
     // Absent and empty annotations have one digest for the same reason.
     match definition.get("annotations") {
-        None => put(&mut covered, "annotations", Value::Object(Object::new()))?,
+        None | Some(Value::Null) => put(&mut covered, "annotations", Value::Object(Object::new()))?,
         Some(Value::Object(object)) => {
             put(&mut covered, "annotations", Value::Object(object.clone()))?;
         }
-        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_)) => {
+        Some(Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_)) => {
             return Err(PinError::WrongType {
                 member: "annotations",
             });
@@ -177,9 +180,9 @@ fn covered_members(definition: &Value) -> Result<(Value, String), PinError> {
     }
 
     match definition.get("title") {
-        None => {}
+        None | Some(Value::Null) => {}
         Some(Value::String(title)) => put(&mut covered, "title", Value::String(title.clone()))?,
-        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
+        Some(Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
             return Err(PinError::WrongType { member: "title" });
         }
     }

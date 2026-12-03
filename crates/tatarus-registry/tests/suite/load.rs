@@ -55,10 +55,12 @@ fn one_signature_is_refused() {
     let bytes = world.sign(&valid_file(), &[&world.alice]);
     assert!(matches!(
         world.load(&bytes),
-        Err(RegistryError::Statement(StatementError::InsufficientSigners {
-            required: 2,
-            found: 1
-        }))
+        Err(RegistryError::Statement(
+            StatementError::InsufficientSigners {
+                required: 2,
+                found: 1
+            }
+        ))
     ));
 }
 
@@ -68,10 +70,12 @@ fn two_signatures_by_one_person_are_refused() {
     let bytes = world.sign(&valid_file(), &[&world.alice, &world.alice_second]);
     assert!(matches!(
         world.load(&bytes),
-        Err(RegistryError::Statement(StatementError::InsufficientSigners {
-            required: 2,
-            found: 1
-        }))
+        Err(RegistryError::Statement(
+            StatementError::InsufficientSigners {
+                required: 2,
+                found: 1
+            }
+        ))
     ));
 }
 
@@ -81,10 +85,12 @@ fn a_signer_without_the_registry_reviewer_role_does_not_count() {
     let bytes = world.sign(&valid_file(), &[&world.alice, &world.pat]);
     assert!(matches!(
         world.load(&bytes),
-        Err(RegistryError::Statement(StatementError::InsufficientSigners {
-            required: 2,
-            found: 1
-        }))
+        Err(RegistryError::Statement(
+            StatementError::InsufficientSigners {
+                required: 2,
+                found: 1
+            }
+        ))
     ));
 }
 
@@ -94,10 +100,12 @@ fn a_signer_who_is_not_in_the_roots_does_not_count() {
     let bytes = world.sign(&valid_file(), &[&world.alice, &world.stranger]);
     assert!(matches!(
         world.load(&bytes),
-        Err(RegistryError::Statement(StatementError::InsufficientSigners {
-            required: 2,
-            found: 1
-        }))
+        Err(RegistryError::Statement(
+            StatementError::InsufficientSigners {
+                required: 2,
+                found: 1
+            }
+        ))
     ));
 }
 
@@ -109,10 +117,12 @@ fn a_signer_whose_key_has_expired_at_the_given_time_does_not_count() {
     assert!(Registry::load(&bytes, &world.roots, &world.guard, T0).is_ok());
     assert!(matches!(
         Registry::load(&bytes, &world.roots, &world.guard, T0.plus(HOUR * 2)),
-        Err(RegistryError::Statement(StatementError::InsufficientSigners {
-            required: 2,
-            found: 1
-        }))
+        Err(RegistryError::Statement(
+            StatementError::InsufficientSigners {
+                required: 2,
+                found: 1
+            }
+        ))
     ));
 }
 
@@ -272,11 +282,7 @@ fn an_envelope_with_a_duplicate_member_is_refused() {
     let world = World::new();
     let signed = world.sign_by_two(&valid_file());
     let text = String::from_utf8(signed).unwrap();
-    let doubled = text.replacen(
-        "{\"payload\"",
-        "{\"payloadType\":\"x\",\"payload\"",
-        1,
-    );
+    let doubled = text.replacen("{\"payload\"", "{\"payloadType\":\"x\",\"payload\"", 1);
     assert_ne!(text, doubled);
     assert!(matches!(
         world.load(doubled.as_bytes()),
@@ -319,7 +325,9 @@ fn another_file_with_the_same_version_is_refused() {
     other.generated_at = T0.plus(HOUR);
     assert!(matches!(
         world.load_file(&other),
-        Err(RegistryError::Version(RollbackError::ConflictingDigest { version: 1 }))
+        Err(RegistryError::Version(RollbackError::ConflictingDigest {
+            version: 1
+        }))
     ));
 }
 
@@ -331,7 +339,9 @@ fn a_file_that_fails_validation_does_not_advance_the_version() {
     broken.agents.push(broken.agents[0].clone());
     assert!(matches!(
         world.load_file(&broken),
-        Err(RegistryError::Invalid(ValidationError::DuplicateName { .. }))
+        Err(RegistryError::Invalid(
+            ValidationError::DuplicateName { .. }
+        ))
     ));
     assert!(
         world

@@ -210,7 +210,12 @@ fn identities(file: &RegistryFile, index: &mut Index) -> Result<(), ValidationEr
     let mut seen: BTreeSet<&SpiffeId> = BTreeSet::new();
 
     for (position, agent) in file.agents.iter().enumerate() {
-        spiffe_rules(EntryKind::Agent, agent.name.as_str(), &agent.spiffe_id, file)?;
+        spiffe_rules(
+            EntryKind::Agent,
+            agent.name.as_str(),
+            &agent.spiffe_id,
+            file,
+        )?;
         if !seen.insert(&agent.spiffe_id) {
             return Err(shared(&agent.spiffe_id));
         }
@@ -272,12 +277,29 @@ fn acceptable_text(text: &str, max: usize) -> bool {
     !text.is_empty() && text.len() <= max && text.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+/// Whether a label is a number as the resolver library reads one inside an IPv4 literal:
+/// decimal digits only (an octal part is a run of digits with a leading zero, so it is
+/// covered), or `0x` and hexadecimal digits. `0x` with no digit counts, because it is read
+/// as zero.
+///
+/// The label is already known to be lowercase, so the prefix and the digits need no case
+/// folding.
+fn is_numeric_label(label: &[u8]) -> bool {
+    match label.strip_prefix(b"0x") {
+        Some(digits) => digits.iter().all(u8::is_ascii_hexdigit),
+        None => label.iter().all(u8::is_ascii_digit),
+    }
+}
+
 /// Whether a text is a lowercase DNS name that is not an address.
 ///
-/// The last label is never all digits: such a name is an IPv4 address, or is read as one
-/// by a resolver, in one of several spellings. Registry entries name hosts, never
-/// addresses, so that a signed file cannot point a backend at a metadata endpoint under
-/// a spelling that a reviewer would not recognise.
+/// The last label is never a number: such a name is an IPv4 address, or is read as one by
+/// the resolver, in one of several spellings. `inet_aton` and the `getaddrinfo` built on it
+/// take every part in decimal, octal or hexadecimal, so `0x7f.0x0.0x0.0x1` and
+/// `0xa9fea9fe` are 127.0.0.1 and the cloud metadata address, and `127.0.0.1`, `127.1` and
+/// `2130706433` are the same address in the decimal spellings. Registry entries name hosts,
+/// never addresses, so that a signed file cannot point a backend at a metadata endpoint
+/// under a spelling that a reviewer would not recognise.
 fn is_dns_name(text: &str) -> bool {
     if text.is_empty() || text.len() > MAX_DNS_NAME_BYTES {
         return false;
@@ -285,9 +307,8 @@ fn is_dns_name(text: &str) -> bool {
     let mut last_label_numeric = false;
     for label in text.split('.') {
         let bytes = label.as_bytes();
-        let edge_ok = |byte: Option<&u8>| {
-            byte.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        };
+        let edge_ok =
+            |byte: Option<&u8>| byte.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
         let ok = bytes.len() <= MAX_DNS_LABEL_BYTES
             && edge_ok(bytes.first())
             && edge_ok(bytes.last())
@@ -297,7 +318,7 @@ fn is_dns_name(text: &str) -> bool {
         if !ok {
             return false;
         }
-        last_label_numeric = bytes.iter().all(u8::is_ascii_digit);
+        last_label_numeric = is_numeric_label(bytes);
     }
     !last_label_numeric
 }
@@ -399,12 +420,13 @@ fn backend_rules(backend: &BackendEntry, index: &mut Index) -> Result<(), Valida
 /// A tool's stored definition, its name and its pin agree.
 fn tool_pin_rules(backend: &str, tool: &ToolEntry) -> Result<(), ValidationError> {
     let at = || (backend.to_owned(), tool.name.as_str().to_owned());
-    let (computed, _) =
-        pin_and_members(&tool.definition).map_err(|source| ValidationError::DefinitionNotPinnable {
+    let (computed, _) = pin_and_members(&tool.definition).map_err(|source| {
+        ValidationError::DefinitionNotPinnable {
             backend: backend.to_owned(),
             tool: tool.name.as_str().to_owned(),
             source,
-        })?;
+        }
+    })?;
     // Names are compared as the entry's identifier and the definition's own text, so that
     // a definition cannot be filed under the name of another tool.
     if tool.definition.get("name").and_then(|name| name.as_str()) != Some(tool.name.as_str()) {
@@ -435,7 +457,12 @@ fn helper_rules(
         let Some(named) = named else {
             continue;
         };
-        let at = || (backend.name.as_str().to_owned(), tool.name.as_str().to_owned());
+        let at = || {
+            (
+                backend.name.as_str().to_owned(),
+                tool.name.as_str().to_owned(),
+            )
+        };
         if *named == tool.name {
             let (backend, tool) = at();
             return Err(ValidationError::HelperToolIsSelf {
@@ -628,10 +655,21 @@ fn routes(file: &RegistryFile, index: &Index) -> Result<(), ValidationError> {
 /// Approvers: at least one ES256 credential each, and no credential held twice.
 fn approvers(file: &RegistryFile, index: &mut Index) -> Result<(), ValidationError> {
     let mut keys = BTreeSet::new();
+    let mut users = BTreeSet::new();
     for (position, approver) in file.approvers.iter().enumerate() {
         let person = approver.person.as_str();
         if approver.credentials.is_empty() {
             return Err(ValidationError::ApproverWithoutCredential {
+                person: person.to_owned(),
+            });
+        }
+        // Two-person rules count distinct people, and "the approver is the user in sub" is
+        // decided on this handle. One handle under two person identifiers would be one
+        // human counted twice, and the only place that can see it is this file.
+        if let Some(user) = &approver.user
+            && !users.insert(user)
+        {
+            return Err(ValidationError::ApproverUserShared {
                 person: person.to_owned(),
             });
         }
@@ -649,7 +687,10 @@ fn approvers(file: &RegistryFile, index: &mut Index) -> Result<(), ValidationErr
             }
             if index
                 .credentials
-                .insert(credential.credential_id.clone(), (position, credential_position))
+                .insert(
+                    credential.credential_id.clone(),
+                    (position, credential_position),
+                )
                 .is_some()
             {
                 return Err(ValidationError::CredentialIdShared {
@@ -670,9 +711,16 @@ fn approvers(file: &RegistryFile, index: &mut Index) -> Result<(), ValidationErr
 /// Groups and rotas name only approvers, and a shift has a length.
 fn groups_and_rotas(file: &RegistryFile, index: &Index) -> Result<(), ValidationError> {
     for group in &file.groups {
+        let mut seen = BTreeSet::new();
         for person in &group.members {
             if !index.approvers_by_person.contains_key(person) {
                 return Err(ValidationError::GroupUnknownPerson {
+                    group: group.name.as_str().to_owned(),
+                    person: person.as_str().to_owned(),
+                });
+            }
+            if !seen.insert(person) {
+                return Err(ValidationError::GroupDuplicateMember {
                     group: group.name.as_str().to_owned(),
                     person: person.as_str().to_owned(),
                 });

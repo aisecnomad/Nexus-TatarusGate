@@ -80,7 +80,13 @@ pub struct Finding {
 
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({}): {}", self.code.as_str(), self.subject, self.code.describe())
+        write!(
+            f,
+            "{} ({}): {}",
+            self.code.as_str(),
+            self.subject,
+            self.code.describe()
+        )
     }
 }
 
@@ -147,7 +153,10 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
     for group in &file.groups {
         let distinct: BTreeSet<&PersonId> = group.members.iter().collect();
         if distinct.len() < 2 {
-            warn(FindingCode::SmallApproverGroup, group.name.as_str().to_owned());
+            warn(
+                FindingCode::SmallApproverGroup,
+                group.name.as_str().to_owned(),
+            );
         }
     }
 

@@ -644,6 +644,17 @@ string_id_common!(RuleId);
 #[serde(try_from = "String", into = "String")]
 pub struct ResourceUri(String);
 
+/// Whether a DNS label is a number as the resolver library reads one inside an IPv4 literal:
+/// decimal digits only (an octal part is a run of digits with a leading zero, so it is
+/// covered), or `0x` and hexadecimal digits. `0x` alone counts, because it reads as zero. The
+/// label is already known to be lowercase.
+fn is_resolver_number(label: &[u8]) -> bool {
+    match label.strip_prefix(b"0x") {
+        Some(digits) => digits.iter().all(u8::is_ascii_hexdigit),
+        None => label.iter().all(u8::is_ascii_digit),
+    }
+}
+
 impl ResourceUri {
     const KIND: &'static str = "resource uri";
 
@@ -730,10 +741,12 @@ impl ResourceUri {
             if !ok {
                 return Err(shape("host must be a lowercase DNS name"));
             }
-            last_label_numeric = bytes.iter().all(u8::is_ascii_digit);
+            last_label_numeric = is_resolver_number(bytes);
         }
-        // A host whose last label is all digits is an IPv4 literal, or would be
-        // read as one by a resolver. Audiences are names, never addresses.
+        // A host whose last label is a number is an IPv4 literal, or would be read as one by
+        // the resolver. `inet_aton` and the `getaddrinfo` built on it read every part in
+        // decimal, octal or hexadecimal, so `127.0.0.0x1` and `0xa9fea9fe` are 127.0.0.1 and
+        // the cloud metadata address. Audiences are names, never addresses.
         if last_label_numeric {
             return Err(shape("host must be a DNS name, not an IP address"));
         }
@@ -891,8 +904,25 @@ mod tests {
             "https://[::1]/mcp",
             "https://erp.example/a%2fb",
             "https:///mcp",
+            // Spellings that the resolver library reads as an IPv4 address: a hexadecimal
+            // part, a part with a leading zero, and the whole address as one integer.
+            "https://127.0.0.0x1/mcp",
+            "https://0x7f.0x0.0x0.0x1/mcp",
+            "https://0xa9fea9fe/mcp",
+            "https://2130706433/mcp",
+            "https://127.1/mcp",
+            "https://127.0.0.01/mcp",
+            "https://a.0x/mcp",
         ] {
             assert!(ResourceUri::parse(bad).is_err(), "{bad:?}");
+        }
+        // A last label that only looks numeric is still a name.
+        for ok in [
+            "https://a.0xg/mcp",
+            "https://a.0x1g/mcp",
+            "https://a.x0/mcp",
+        ] {
+            assert!(ResourceUri::parse(ok).is_ok(), "{ok:?}");
         }
         assert_eq!(
             ResourceUri::parse("https://a.example:8443/v1")

@@ -3,16 +3,10 @@
 //! that a value the file does record is read as recorded.
 
 use tatarus_canon::{Limits, Value, canonical_bytes_of, from_value, parse_as, to_value};
-use tatarus_core::{
-    ActionClass, AutonomyLevel, DataZone, Effect, TaintFlags, TrustTier,
-};
-use tatarus_registry::{
-    AgentEntry, BackendEntry, SourceLabels, StateIsolation, ToolEntry,
-};
+use tatarus_core::{ActionClass, AutonomyLevel, DataZone, Effect, TaintFlags, TrustTier};
+use tatarus_registry::{AgentEntry, BackendEntry, SourceLabels, StateIsolation, ToolEntry};
 
-use crate::common::{
-    World, backend_mut, bare_tool, valid_file, backend_name, tool_name,
-};
+use crate::common::{World, backend_mut, backend_name, bare_tool, tool_name, valid_file};
 
 /// The JSON of a tool entry that records nothing but what is mandatory: exactly what a
 /// file looks like when its author leaves the grants out.
@@ -77,11 +71,7 @@ fn a_grant_that_is_recorded_is_read_as_recorded() {
         .with_idempotent(true)
         .with_source_labels(SourceLabels::new(false, false))
         .with_output_zone(DataZone::Zone1);
-    let tool: ToolEntry = parse_as(
-        &canonical_bytes_of(&tool).unwrap(),
-        &Limits::DEFAULT,
-    )
-    .unwrap();
+    let tool: ToolEntry = parse_as(&canonical_bytes_of(&tool).unwrap(), &Limits::DEFAULT).unwrap();
     assert!(!tool.action_classes().is_high_impact());
     assert!(tool.action_classes().contains(ActionClass::InternalRecord));
     assert_eq!(tool.effect(), Effect::ReadOnly);
@@ -96,8 +86,16 @@ fn a_source_label_that_is_not_recorded_is_set_whatever_the_other_says() {
         (r#"{}"#, true, true),
         (r#"{"untrusted_content":false}"#, false, true),
         (r#"{"sensitive_data":false}"#, true, false),
-        (r#"{"untrusted_content":false,"sensitive_data":false}"#, false, false),
-        (r#"{"untrusted_content":true,"sensitive_data":false}"#, true, false),
+        (
+            r#"{"untrusted_content":false,"sensitive_data":false}"#,
+            false,
+            false,
+        ),
+        (
+            r#"{"untrusted_content":true,"sensitive_data":false}"#,
+            true,
+            false,
+        ),
     ] {
         let labels: SourceLabels = parse_as(json.as_bytes(), &Limits::DEFAULT).unwrap();
         assert_eq!(
@@ -117,7 +115,10 @@ fn an_agent_that_does_not_record_its_grants_reads_as_tier_three_level_one_and_sh
     let mut value = to_value(&valid_file().agents[0]).unwrap();
     let members = value.as_object_mut().unwrap();
     for member in ["trust_tier", "autonomy_level", "state_isolation"] {
-        assert!(members.remove(member).is_some(), "{member} is in the valid file");
+        assert!(
+            members.remove(member).is_some(),
+            "{member} is in the valid file"
+        );
     }
     let agent: AgentEntry = from_value(&value).unwrap();
     assert_eq!(agent.trust_tier(), TrustTier::UNTRUSTED);
@@ -130,7 +131,10 @@ fn a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three() {
     let mut value = to_value(&valid_file().backends[0]).unwrap();
     let members = value.as_object_mut().unwrap();
     for member in ["agentic", "trust_tier"] {
-        assert!(members.remove(member).is_some(), "{member} is in the valid file");
+        assert!(
+            members.remove(member).is_some(),
+            "{member} is in the valid file"
+        );
     }
     let backend: BackendEntry = from_value(&value).unwrap();
     assert!(backend.agentic());
@@ -149,14 +153,21 @@ fn a_value_that_is_not_a_valid_grant_is_an_error_and_never_a_default() {
         ("effect", Value::from("Destructive")),
         ("effect", Value::from(1_i32)),
         ("action_classes", Value::from("external_sink")),
-        ("action_classes", Value::Array(vec![Value::from("everything")])),
+        (
+            "action_classes",
+            Value::Array(vec![Value::from("everything")]),
+        ),
         ("idempotent", Value::from("yes")),
         ("output_zone", Value::from(4_i32)),
         ("output_zone", Value::from("zone3")),
         ("source_labels", Value::Bool(true)),
     ] {
         let mut value = base.clone();
-        value.as_object_mut().unwrap().insert(member, bad.clone()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert(member, bad.clone())
+            .unwrap();
         assert!(
             from_value::<ToolEntry>(&value).is_err(),
             "{member} = {bad:?} was read"
@@ -202,12 +213,26 @@ fn a_member_that_the_type_does_not_have_is_an_error_and_never_dropped() {
 
 #[test]
 fn a_member_that_is_mandatory_cannot_be_left_out() {
-    for member in ["name", "definition", "pin", "scope", "backend_enforces_preview_digest"] {
+    for member in [
+        "name",
+        "definition",
+        "pin",
+        "scope",
+        "backend_enforces_preview_digest",
+    ] {
         let mut value = to_value(&bare_tool("t", "s:t")).unwrap();
         assert!(value.as_object_mut().unwrap().remove(member).is_some());
         assert!(from_value::<ToolEntry>(&value).is_err(), "{member}");
     }
-    for member in ["name", "spiffe_id", "resource", "owner", "scheduled", "hop_budget", "grants"] {
+    for member in [
+        "name",
+        "spiffe_id",
+        "resource",
+        "owner",
+        "scheduled",
+        "hop_budget",
+        "grants",
+    ] {
         let mut value = to_value(&valid_file().agents[0]).unwrap();
         assert!(value.as_object_mut().unwrap().remove(member).is_some());
         assert!(from_value::<AgentEntry>(&value).is_err(), "{member}");
@@ -238,7 +263,10 @@ fn a_loaded_registry_gives_a_tool_that_records_nothing_the_most_dangerous_readin
     // The destructive tool has the scope to itself.
     assert_eq!(
         registry
-            .tools_in_scope(&backend_name("ledger"), &crate::common::scope("ledger:unrecorded"))
+            .tools_in_scope(
+                &backend_name("ledger"),
+                &crate::common::scope("ledger:unrecorded")
+            )
             .len(),
         1
     );

@@ -72,9 +72,7 @@ pub(crate) fn definition(name: &str, description: &str) -> Value {
         .unwrap();
     let mut schema = Object::new();
     schema.insert("type", Value::from("object")).unwrap();
-    object
-        .insert("inputSchema", Value::Object(schema))
-        .unwrap();
+    object.insert("inputSchema", Value::Object(schema)).unwrap();
     Value::Object(object)
 }
 
@@ -476,6 +474,13 @@ impl World {
     pub(crate) fn registry(&self) -> Registry {
         self.load_file(&valid_file()).unwrap()
     }
+}
+
+/// The loaded valid file, built once for the whole test binary. A loaded Registry cannot
+/// be changed, so the tests that only look things up in it share one.
+pub(crate) fn shared_registry() -> &'static Registry {
+    static REGISTRY: OnceLock<Registry> = OnceLock::new();
+    REGISTRY.get_or_init(|| World::new().registry())
 }
 
 /// The bytes of an envelope, in the form that is stored on disk.
