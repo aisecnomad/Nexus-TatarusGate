@@ -8,6 +8,7 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -325,9 +326,11 @@ func (r *Registry) Admit(entry Entry) error {
 		return fmt.Errorf("%w: promotions frozen in %s due to incomplete discovery scan", ErrAdmissionRejected, entry.TenantNamespace)
 	}
 	// Verify two-person signed grants & monotonic version.
-	if err := r.verifyGrantsLocked(entry.ID, entry.Grants); err != nil {
+	signed, err := r.verifyGrantsLocked(entry.ID, entry.Grants)
+	if err != nil {
 		return err
 	}
+	entry.Grants = signed
 
 	switch entry.Track {
 	case TrackWorkload:
@@ -412,24 +415,91 @@ func (r *Registry) Admit(entry Entry) error {
 	return nil
 }
 
-func (r *Registry) verifyGrantsLocked(entryID string, g SignedGrants) error {
-	if existing, ok := r.entries[entryID]; ok && g.Version <= existing.Grants.Version {
-		return fmt.Errorf("%w: incoming %d <= current %d", ErrGrantRollback, g.Version, existing.Grants.Version)
-	}
+// GrantsPayload is the signed wire shape of a grants document: exactly the
+// fields the two security reviewers sign, and nothing else. The Registry does
+// not define these bytes; it decodes whatever the verified envelope carries and
+// refuses any field it does not know (see verifyGrantsLocked). A shared schema
+// and vector for this shape is still outstanding on the ledger.
+type GrantsPayload struct {
+	Version              uint64         `json:"version"`
+	TrustTier            int            `json:"trust_tier"`
+	AutonomyLevel        AutonomyLevel  `json:"autonomy_level"`
+	DataZone             DataZone       `json:"data_zone"`
+	ProcessingDomain     string         `json:"processing_domain"`
+	StateIsolation       StateIsolation `json:"state_isolation"`
+	PermittedEgress      []string       `json:"permitted_egress"`
+	SandboxProfileDigest string         `json:"sandbox_profile_digest"`
+	CallHandleMode       string         `json:"call_handle_propagation"`
+}
+
+const maxGrantsPayloadBytes = 64 << 10
+
+var grantsPayloadFields = [...]string{
+	"version", "trust_tier", "autonomy_level", "data_zone", "processing_domain",
+	"state_isolation", "permitted_egress", "sandbox_profile_digest", "call_handle_propagation",
+}
+
+// verifyGrantsLocked verifies the two-reviewer envelope and returns the grants
+// exactly as signed. The signed payload is the only authority: every grant field
+// on the caller's unsigned struct is ignored and replaced, and the rollback guard
+// compares the SIGNED version, never the caller-supplied one.
+func (r *Registry) verifyGrantsLocked(entryID string, g SignedGrants) (SignedGrants, error) {
 	if g.Envelope == nil {
-		return fmt.Errorf("%w: unsigned grants rejected", ErrAdmissionRejected)
+		return SignedGrants{}, fmt.Errorf("%w: unsigned grants rejected", ErrAdmissionRejected)
 	}
-	payload, _, err := dsse.Verify(g.Envelope, r.reviewerKeys, 2)
+	raw, _, err := dsse.Verify(g.Envelope, r.reviewerKeys, 2)
 	if err != nil {
-		return fmt.Errorf("%w: two-reviewer grant signature check failed: %v", ErrAdmissionRejected, err)
+		return SignedGrants{}, fmt.Errorf("%w: two-reviewer grant signature check failed: %v", ErrAdmissionRejected, err)
 	}
-	cp := g
-	cp.Envelope = nil
-	canon, err := jcs.Canonicalize(cp)
-	if err != nil || string(payload) != string(canon) {
-		return fmt.Errorf("%w: signed grants payload mismatch", ErrAdmissionRejected)
+	// Duplicate keys, lone surrogates, depth and unsafe numbers are refused here,
+	// before the typed decode that would otherwise let the last duplicate win.
+	tree, err := jcs.ParseStrict(raw, jcs.ParseOptions{MaxBytes: maxGrantsPayloadBytes})
+	if err != nil {
+		return SignedGrants{}, fmt.Errorf("%w: signed grants payload is not strict json: %v", ErrAdmissionRejected, err)
 	}
-	return nil
+	// A typed decode treats `null` as a no-op and a missing field as its zero
+	// value. A grants document is a decision, so every field must be present.
+	obj, isObj := tree.(map[string]any)
+	if !isObj {
+		return SignedGrants{}, fmt.Errorf("%w: signed grants payload must be a json object", ErrAdmissionRejected)
+	}
+	for _, f := range grantsPayloadFields {
+		if v, present := obj[f]; !present || v == nil {
+			return SignedGrants{}, fmt.Errorf("%w: signed grants payload is missing or null for %q", ErrAdmissionRejected, f)
+		}
+	}
+	var p GrantsPayload
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil {
+		return SignedGrants{}, fmt.Errorf("%w: signed grants payload does not match the grants schema: %v", ErrAdmissionRejected, err)
+	}
+	if p.Version == 0 || p.TrustTier < 1 || p.TrustTier > 3 ||
+		p.AutonomyLevel < AutonomyL1 || p.AutonomyLevel > AutonomyL5 || p.DataZone < Zone1 || p.DataZone > Zone3 {
+		return SignedGrants{}, fmt.Errorf("%w: signed grants payload has an out-of-range version, tier, autonomy level or data zone", ErrAdmissionRejected)
+	}
+	if existing, ok := r.entries[entryID]; ok && p.Version <= existing.Grants.Version {
+		return SignedGrants{}, fmt.Errorf("%w: incoming %d <= current %d", ErrGrantRollback, p.Version, existing.Grants.Version)
+	}
+	return SignedGrants{
+		Version: p.Version, TrustTier: p.TrustTier, AutonomyLevel: p.AutonomyLevel,
+		DataZone: p.DataZone, ProcessingDomain: p.ProcessingDomain, StateIsolation: p.StateIsolation,
+		PermittedEgress: p.PermittedEgress, SandboxProfileDigest: p.SandboxProfileDigest,
+		CallHandleMode: p.CallHandleMode, Envelope: g.Envelope,
+	}, nil
+}
+
+// Grants returns a copy of the verified grants currently held for an entry.
+func (r *Registry) Grants(entryID string) (SignedGrants, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, ok := r.entries[entryID]
+	if !ok {
+		return SignedGrants{}, false
+	}
+	g := e.Grants
+	g.PermittedEgress = append([]string(nil), g.PermittedEgress...)
+	return g, true
 }
 
 // VerifyLiveToolPin checks a server's live tool descriptor against its pinned rfc8785-jcs-v2 digest.

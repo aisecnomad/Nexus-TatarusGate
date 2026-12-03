@@ -6,8 +6,8 @@
 // compare canonical bytes that the Rust trust services define and sign. It is a
 // second implementation checked against the shared vectors, never the
 // authority. It therefore refuses, rather than normalises, every input whose
-// canonical form is ambiguous: integers that IEEE-754 would round, and lone
-// surrogates.
+// canonical form is ambiguous: numbers above 2^53 that IEEE-754 would round (rule
+// R, see parseSafeNumber) and lone surrogates.
 package jcs
 
 import (
@@ -47,7 +47,7 @@ var (
 	ErrMalformedJSON   = errors.New("jcs: malformed json")
 	ErrNonFiniteNumber = errors.New("jcs: non-finite float cannot be canonicalized")
 	ErrUnknownField    = errors.New("jcs: unknown top-level field in tool descriptor")
-	ErrUnsafeInteger   = errors.New("jcs: integer would be rounded by IEEE-754 serialisation")
+	ErrUnsafeInteger   = errors.New("jcs: number above 2^53 whose canonical spelling differs from what was written")
 	ErrLoneSurrogate   = errors.New("jcs: lone surrogate escape")
 	ErrInvalidUTF8     = errors.New("jcs: string is not valid UTF-8")
 )
@@ -306,7 +306,7 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 }
 
 func writeSafeInt(buf *bytes.Buffer, v int64) error {
-	if (v > MaxSafeInteger || v < -MaxSafeInteger) && !exactInt64(v) {
+	if (v > MaxSafeInteger || v < -MaxSafeInteger) && !integerIsFaithful(strconv.FormatInt(v, 10), float64(v)) {
 		return fmt.Errorf("%w: %d", ErrUnsafeInteger, v)
 	}
 	buf.WriteString(strconv.FormatInt(v, 10))
@@ -314,55 +314,63 @@ func writeSafeInt(buf *bytes.Buffer, v int64) error {
 }
 
 func writeSafeUint(buf *bytes.Buffer, v uint64) error {
-	if v > MaxSafeInteger && !exactUint64(v) {
+	if v > MaxSafeInteger && !integerIsFaithful(strconv.FormatUint(v, 10), float64(v)) {
 		return fmt.Errorf("%w: %d", ErrUnsafeInteger, v)
 	}
 	buf.WriteString(strconv.FormatUint(v, 10))
 	return nil
 }
 
-// exactInt64 and exactUint64 report whether v survives a round trip through a
-// double, i.e. whether serialising it as a number loses nothing.
-func exactInt64(v int64) bool {
-	f := float64(v)
-	return f >= -(1<<63) && f < 1<<63 && int64(f) == v
-}
-
-func exactUint64(v uint64) bool {
-	f := float64(v)
-	return f < 1<<64 && uint64(f) == v
-}
-
 // parseSafeNumber parses a JSON number into the double RFC 8785 serialises and
-// refuses any integer that would be silently rounded to a different integer.
-// Below 2^53 every integer is exact. Above it, a value is accepted only if its
-// decimal digits equal the double exactly, whatever the spelling (9007199254740994,
-// 1e17 and 1e+21 are exact; 9007199254740993, 9007199254740993.0 and 1e23 are
-// not). One rule for every spelling keeps the canonical output a fixed point of
-// the parser, and the pinned Nexus-Symbiote vectors require 1e+21 to be accepted.
+// applies rule R from the ledger (015EESHw and zealous-bardeen, 2026-12-03):
+// below 2^53 in magnitude every integer is exact and nothing is refused. At or
+// above it, a number is accepted only if its canonical spelling means exactly
+// what was written, and a number written as plain digits must also be its own
+// canonical spelling. Accepted input therefore re-parses to the same bytes (the
+// canonical form is a fixed point), the pinned Nexus-Symbiote vector (1e+21) and
+// the RFC 8785 test input (1E30, 1e23, 1e300) are accepted, and no reader, whether
+// it keeps integers exact or reads doubles, can see a different value.
 func parseSafeNumber(s string) (float64, error) {
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0, fmt.Errorf("%w: invalid number %q", ErrMalformedJSON, s)
 	}
-	if f == math.Trunc(f) && math.Abs(f) > MaxSafeInteger && !exactDecimal(s, f) {
+	if math.Abs(f) < 1<<53 {
+		return f, nil
+	}
+	if !spellingIsFaithful(s, f) {
 		return 0, fmt.Errorf("%w: %q", ErrUnsafeInteger, s)
 	}
 	return f, nil
 }
 
-// exactDecimal reports whether the decimal literal s is exactly equal to f. The
-// length bound keeps big.Rat work constant for hostile input.
-func exactDecimal(s string, f float64) bool {
+// spellingIsFaithful implements the at-or-above-2^53 half of rule R. The length
+// bound keeps big.Rat work constant for hostile input.
+func spellingIsFaithful(s string, f float64) bool {
 	if len(s) > 64 {
 		return false
 	}
-	lit, ok := new(big.Rat).SetString(s)
-	if !ok {
+	var canon bytes.Buffer
+	if writeCanonicalFloat(&canon, f) != nil {
 		return false
 	}
-	exact := new(big.Rat).SetFloat64(f)
-	return exact != nil && lit.Cmp(exact) == 0
+	c := canon.String()
+	if !strings.ContainsAny(s, ".eE") && s != c {
+		return false
+	}
+	written, ok1 := new(big.Rat).SetString(s)
+	spelled, ok2 := new(big.Rat).SetString(c)
+	return ok1 && ok2 && written.Cmp(spelled) == 0
+}
+
+// integerIsFaithful applies the same rule to a Go integer: at or above 2^53 in
+// magnitude, its digits must be the canonical spelling of its double.
+func integerIsFaithful(digits string, v float64) bool {
+	var canon bytes.Buffer
+	if writeCanonicalFloat(&canon, v) != nil {
+		return false
+	}
+	return canon.String() == digits
 }
 
 // rejectLoneSurrogates scans raw JSON text and refuses any \uD800-\uDBFF not
@@ -574,10 +582,16 @@ func HashToolDefinition(descriptor map[string]any) (canonical []byte, digest str
 	}
 	norm := make(map[string]any, len(descriptor)+1)
 	norm["name"] = name
-	if desc, exists := descriptor["description"]; exists && desc != nil {
-		norm["description"] = desc
-	} else {
-		norm["description"] = ""
+	// Absent means "", as in Nexus-Symbiote (descriptor.get("description", "")).
+	// A present description must be a string: an explicit null or any other type
+	// is refused rather than hashed as a third behaviour, matching tatarus-pin.
+	norm["description"] = ""
+	if desc, exists := descriptor["description"]; exists {
+		str, ok := desc.(string)
+		if !ok {
+			return nil, "", fmt.Errorf("%w: description must be a string when present", ErrMalformedJSON)
+		}
+		norm["description"] = str
 	}
 	// Omitted or nil annotations are normalized to an empty object {}.
 	if ann, exists := descriptor["annotations"]; exists && ann != nil {

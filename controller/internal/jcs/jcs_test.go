@@ -3,6 +3,7 @@ package jcs_test
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,19 +105,23 @@ func canon(t *testing.T, in string) (string, error) {
 	return string(out), err
 }
 
-// Finding 015EESHw, 2026-12-03 21:37 UTC: integers beyond 2^53-1 were rounded,
-// so different documents shared one canonical form and one signature.
-func TestUnsafeIntegersAreRefused(t *testing.T) {
+// Rule R (ledger, 2026-12-03 23:38 and 23:48 UTC). Below 2^53 nothing is refused.
+// At or above it a number is accepted only if its canonical spelling means what
+// was written, and plain digits must be their own canonical spelling.
+func TestRuleRRefusesNumbersTheCanonicalSpellingWouldChange(t *testing.T) {
 	refused := []string{
 		`[9007199254740993]`,  // would round to 2^53
 		`[9007199254740995]`,  // would round to ...996
 		`[-9007199254740993]`, //
-		`[18446744073709551615]`,
-		`[99999999999999999999999999]`,
-		`[1E+300]`, // not exactly a double
-		`[1e23]`,   // 1e23 is not exactly a double
 		`[9007199254740993.0]`,
 		`[9007199254740993.5]`,
+		`[1152921504606846976]`,        // 2^60 prints as 1152921504606847000
+		`[1180591620717411303424]`,     // 2^70
+		`[12345678901234567890]`,       //
+		`[18446744073709551615]`,       //
+		`[99999999999999999999999999]`, // canonical 1e+26
+		`[1000000000000000000000]`,     // plain digits must be the canonical spelling (1e+21)
+		`[1.23456789012345678e30]`,     // canonical 1.2345678901234568e+30 means something else
 		`{"amount":9007199254740993}`,
 		`[` + strings.Repeat("9", 65) + `]`, // over the literal length bound
 	}
@@ -126,34 +131,112 @@ func TestUnsafeIntegersAreRefused(t *testing.T) {
 		}
 	}
 	accepted := map[string]string{
-		`[9007199254740991]`:  `[9007199254740991]`,
-		`[-9007199254740991]`: `[-9007199254740991]`,
-		`[9007199254740992]`:  `[9007199254740992]`, // 2^53 is exact, and ...993 is refused
-		`[9007199254740994]`:  `[9007199254740994]`,
-		`[0,-0,1.5,1e-7,0.1]`: `[0,0,1.5,1e-7,0.1]`,
-		`[100,100.0,1e2]`:     `[100,100,100]`,
-		`[1e17]`:              `[100000000000000000]`,
-		`[1e20]`:              `[100000000000000000000]`,
-		`[1e21,1E+21]`:        `[1e+21,1e+21]`, // required by the pinned Symbiote vectors
+		`[9007199254740991]`:        `[9007199254740991]`,
+		`[-9007199254740991]`:       `[-9007199254740991]`,
+		`[9007199254740992]`:        `[9007199254740992]`, // 2^53 is its own canonical spelling
+		`[9007199254740994]`:        `[9007199254740994]`,
+		`[0,-0,1.5,1e-7,0.1]`:       `[0,0,1.5,1e-7,0.1]`,
+		`[100,100.0,1e2]`:           `[100,100,100]`,
+		`[0.10000000000000001]`:     `[0.1]`, // below 2^53 nothing changes
+		`[1e17]`:                    `[100000000000000000]`,
+		`[100000000000000000]`:      `[100000000000000000]`,
+		`[1e20]`:                    `[100000000000000000000]`,
+		`[1e21,1E+21]`:              `[1e+21,1e+21]`, // pinned Nexus-Symbiote vector
+		`[1E30]`:                    `[1e+30]`,       // RFC 8785 test input
+		`[1e23]`:                    `[1e+23]`,
+		`[1e300]`:                   `[1e+300]`,
+		`[1152921504606847000]`:     `[1152921504606847000]`,
+		`[1.1805916207174113e+21]`:  `[1.1805916207174113e+21]`,
+		`[1.7976931348623157e+308]`: `[1.7976931348623157e+308]`,
 	}
 	for in, want := range accepted {
 		got, err := canon(t, in)
 		if err != nil || got != want {
 			t.Errorf("%s: got %q err=%v, want %q", in, got, err, want)
+			continue
+		}
+		again, err := canon(t, got)
+		if err != nil || again != got {
+			t.Errorf("%s: canonical output %q is not a fixed point (%q, %v)", in, got, again, err)
 		}
 	}
 }
 
-func TestUnsafeIntegersAreRefusedFromGoValues(t *testing.T) {
-	for _, v := range []any{int64(1)<<53 + 1, -(int64(1)<<53 + 1), uint64(1)<<53 + 1, uint64(1<<64 - 1), int64(1<<63 - 1), json.Number("9007199254740993")} {
+func TestRuleRForGoIntegers(t *testing.T) {
+	for _, v := range []any{int64(1)<<53 + 1, -(int64(1)<<53 + 1), uint64(1)<<53 + 1, uint64(1<<64 - 1), int64(1<<63 - 1), int64(-1) << 63, int64(1) << 60, json.Number("9007199254740993")} {
 		if out, err := jcs.Canonicalize(v); !errors.Is(err, jcs.ErrUnsafeInteger) {
 			t.Errorf("%v (%T): want ErrUnsafeInteger, got out=%q err=%v", v, v, out, err)
 		}
 	}
-	for v, want := range map[any]string{int64(1)<<53 - 1: "9007199254740991", int64(1) << 53: "9007199254740992", uint64(1) << 53: "9007199254740992", int64(-1) << 63: "-9223372036854775808"} {
+	for v, want := range map[any]string{int64(1)<<53 - 1: "9007199254740991", int64(1) << 53: "9007199254740992", uint64(1) << 53: "9007199254740992", int64(1e17): "100000000000000000"} {
 		if out, err := jcs.Canonicalize(v); err != nil || string(out) != want {
 			t.Errorf("%v (%T): out=%q err=%v, want %q", v, v, out, err, want)
 		}
+	}
+}
+
+// RFC 8785 Appendix B: IEEE-754 doubles and their required serialisation.
+func TestRFC8785AppendixBNumberSerialisation(t *testing.T) {
+	cases := []struct {
+		bits uint64
+		want string
+	}{
+		{0x0000000000000000, "0"},
+		{0x8000000000000000, "0"},
+		{0x0000000000000001, "5e-324"},
+		{0x8000000000000001, "-5e-324"},
+		{0x7fefffffffffffff, "1.7976931348623157e+308"},
+		{0xffefffffffffffff, "-1.7976931348623157e+308"},
+		{0x4340000000000000, "9007199254740992"},
+		{0xc340000000000000, "-9007199254740992"},
+		{0x4430000000000000, "295147905179352830000"},
+		{0x44b52d02c7e14af5, "9.999999999999997e+22"},
+		{0x44b52d02c7e14af6, "1e+23"},
+		{0x44b52d02c7e14af7, "1.0000000000000001e+23"},
+		{0x444b1ae4d6e2ef4e, "999999999999999700000"},
+		{0x444b1ae4d6e2ef4f, "999999999999999900000"},
+		{0x444b1ae4d6e2ef50, "1e+21"},
+		{0x3eb0c6f7a0b5ed8c, "9.999999999999997e-7"},
+		{0x3eb0c6f7a0b5ed8d, "0.000001"},
+		{0x41b3de4355555553, "333333333.3333332"},
+		{0x41b3de4355555554, "333333333.33333325"},
+		{0x41b3de4355555555, "333333333.3333333"},
+		{0x41b3de4355555556, "333333333.3333334"},
+		{0x41b3de4355555557, "333333333.33333343"},
+		{0xbecbf647612f3696, "-0.0000033333333333333333"},
+		{0x43143ff3c1cb0959, "1424953923781206.2"},
+	}
+	for _, c := range cases {
+		out, err := jcs.Canonicalize(math.Float64frombits(c.bits))
+		if err != nil || string(out) != c.want {
+			t.Errorf("%#016x: got %q err=%v, want %q", c.bits, out, err, c.want)
+		}
+	}
+}
+
+// Ledger 23:38 UTC (zealous-bardeen): an explicit null description was hashed as
+// "", so a change from "" to null was invisible to drift checks.
+func TestToolDefinitionDescriptionMustBeAStringWhenPresent(t *testing.T) {
+	base := func(d map[string]any) map[string]any {
+		d["name"] = "t"
+		d["inputSchema"] = map[string]any{}
+		return d
+	}
+	for name, desc := range map[string]any{"null": nil, "number": json.Number("1"), "object": map[string]any{}, "bool": false} {
+		if _, _, err := jcs.HashToolDefinition(base(map[string]any{"description": desc})); !errors.Is(err, jcs.ErrMalformedJSON) {
+			t.Errorf("description %s: want refusal, got %v", name, err)
+		}
+	}
+	_, absent, err := jcs.HashToolDefinition(base(map[string]any{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, empty, err := jcs.HashToolDefinition(base(map[string]any{"description": ""}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if absent != empty {
+		t.Fatalf("absent and empty description must share one digest (Symbiote: descriptor.get(\"description\", \"\")): %s vs %s", absent, empty)
 	}
 }
 

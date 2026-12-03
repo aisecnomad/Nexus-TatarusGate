@@ -25,9 +25,7 @@ func signEnvelope(payloadType string, payload []byte, keyID string, priv ed25519
 
 func signGrants(t *testing.T, g *registry.SignedGrants, id1 string, k1 ed25519.PrivateKey, id2 string, k2 ed25519.PrivateKey) {
 	t.Helper()
-	cp := *g
-	cp.Envelope = nil
-	canon, err := jcs.Canonicalize(cp)
+	canon, err := jcs.Canonicalize(payloadOf(*g))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,4 +33,24 @@ func signGrants(t *testing.T, g *registry.SignedGrants, id1 string, k1 ed25519.P
 	e := signEnvelope(pt, canon, id1, k1)
 	e.Signatures = append(e.Signatures, signEnvelope(pt, canon, id2, k2).Signatures[0])
 	g.Envelope = e
+}
+
+func payloadOf(g registry.SignedGrants) registry.GrantsPayload {
+	if g.PermittedEgress == nil {
+		g.PermittedEgress = []string{} // a signed grants document never carries null
+	}
+	return registry.GrantsPayload{
+		Version: g.Version, TrustTier: g.TrustTier, AutonomyLevel: g.AutonomyLevel,
+		DataZone: g.DataZone, ProcessingDomain: g.ProcessingDomain, StateIsolation: g.StateIsolation,
+		PermittedEgress: g.PermittedEgress, SandboxProfileDigest: g.SandboxProfileDigest,
+		CallHandleMode: g.CallHandleMode,
+	}
+}
+
+// signRawGrants signs arbitrary payload bytes as a two-reviewer grants envelope.
+func signRawGrants(payload []byte, k1, k2 ed25519.PrivateKey) *dsse.Envelope {
+	const pt = "application/vnd.tatarusgate.grants+json"
+	e := signEnvelope(pt, payload, "rev1", k1)
+	e.Signatures = append(e.Signatures, signEnvelope(pt, payload, "rev2", k2).Signatures[0])
+	return e
 }
