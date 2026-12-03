@@ -122,7 +122,7 @@ Generic hardening is offered to agentgateway before the fork carries it. If upst
 
 ## Licensing
 
-- **TatarusGate's own code:** Apache-2.0
+- **TatarusGate's own code:** MIT (see [LICENSE](LICENSE))
 - **Dependencies:** Constrained to a permissive allowlist enforced in CI. Nothing under AGPL, SSPL, RSAL, or BUSL may ship or be the only way to meet a runtime need.
 - **Model weights:** The default bundle holds Apache-2.0 and MIT models. Models under Llama or Gemma terms are opt-in adapters.
 
