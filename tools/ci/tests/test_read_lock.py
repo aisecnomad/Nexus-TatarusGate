@@ -44,6 +44,8 @@ class ReadLock(unittest.TestCase):
             "A_X=$(id)\n", "A_X=`id`\n", "A_X=1; id\n", "A_X=1;id\n", "A_X='x'\n", 'A_X="x"\n', "A_X=x y\n",
             "A_X =1\n", "A_X= 1\n", "A_X=~/x\n", "A_X=x\\\n", "A_X=x\r\n", "a_x=1\n", "A_X\n", "A_X=\n",
             "export A_X=1\n", "\u00a0# c\n", "\u2003# c\n", "\u3000# c\n", "A_X=caf\u00e9\n", "A_X=\uff21\n",
+            # bash drops a NUL, so it would read A_X=1 and git would show the file as binary
+            "A_X=1\x00\n", "A_X=\x001\n", "# c\x00\n",
         ):
             with self.subTest(bad=bad):
                 result = run(bad, then="echo reached")
@@ -116,6 +118,7 @@ class TheTwoReadersAgree(unittest.TestCase):
             f"{name}={value}", f"  {name}={value}  ", f"{name} ={value}", f"{name}= {value}",
             f"{name}={value} x", f"{name}={value};id", f"{name}=$(id)", f"{name}={value}\\", f"{name}={value}\r",
             f'{name}="{value}"', f"export {name}={value}", f"{name}={value}\u00a0",
+            f"{name}={value}\x00", f"{name}=so\x00urce.tar.gz", "# a\x00b",
         )
         base = "".join(line + "\n" for line in self.BODY.split("\n") if not line.startswith(name + "="))
         for line in candidates:
