@@ -182,6 +182,20 @@ impl<'c> Verified<'c> {
 
     /// Gate 3, first half: limits and the budget reservation.
     ///
+    /// The limiter reserves when it answers, and this crate learns of the
+    /// reservation only when that answer is passed in here. Until then no
+    /// step holds it: if the adapter's wait on the limiter is cancelled,
+    /// as it is when the caller hangs up, the answer is lost with the wait,
+    /// no sink is told and [`abandoned`](crate::abandoned) does not move.
+    /// A caller could tie up its tree's budget that way until the
+    /// reservations expire. So the wait on the limiter must not be one
+    /// that a caller can cancel. Either run the request to the limiter
+    /// detached from the caller's connection, and release a reservation
+    /// that arrives after the caller has gone, or use a limiter that ties
+    /// the reservation to the request and releases it when the request is
+    /// cancelled. From the returned [`Reserved`] on, this crate tracks the
+    /// reservation.
+    ///
     /// # Errors
     /// Returns the limit that was hit. Admission that is down, late or
     /// unreadable is `dependency_unavailable`, an outage.
@@ -234,7 +248,7 @@ impl<'c> Reserved<'c> {
     ///
     /// The sink stays with the call through every later step, up to the end
     /// of gate 8. If any of those values is dropped first, the sink receives
-    /// an [`Orphan`](crate::Orphan) that says what to do with the
+    /// an [`Orphan`] that says what to do with the
     /// reservation and which operation to close, and the drop is not counted
     /// by [`abandoned`](crate::abandoned). An adapter that waits on its
     /// dependencies asynchronously should call this before the first wait:
@@ -332,6 +346,14 @@ pub struct Admitted<'c> {
 impl<'c> Admitted<'c> {
     /// The tag to send with the Engine request. The Engine's reply must
     /// carry it back.
+    ///
+    /// Send the request once. A client that sends it again after a broken
+    /// connection, as a transport-level retry does, can make the Engine
+    /// decide the call twice and open two operations under one tag. Either
+    /// reply matches here, and the operation of the other is never closed.
+    /// Turn automatic retries off for this request. A request that failed
+    /// is a [`PortFailure`]: the call is refused as an outage, and the
+    /// caller's retry is a new call with a new tag.
     #[must_use]
     pub const fn tag(&self) -> CallTag {
         self.tag

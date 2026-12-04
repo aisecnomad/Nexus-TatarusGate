@@ -19,12 +19,12 @@ use common::{
     copy_in, dangerous_tool, echo, edge_user, engine_then, facts, harmless_tool, operation,
     ordinary_call, trace, workload,
 };
-use tatarus_core::{Outcome, Reason, Refusal, Stage};
+use tatarus_core::{ActionClass, ActionClasses, Effect, Outcome, Reason, Refusal, Stage};
 use tatarus_pep::{
     AdmissionAnswer, Admitted, Answered, Authenticated, Budget, Cleared, Completion, Decider,
     Delivery, Dispatched, EchoedTag, EngineReply, Forward, Freshness, Orphan, Paused, PortFailure,
-    Refused, Reserved, RevocationView, RouteRules, Ruling, TokenAnswer, TokenChecked, Verdict,
-    Verified, authenticate,
+    Refused, Reserved, RevocationView, RouteRules, Ruling, Target, TargetKind, TokenAnswer,
+    TokenChecked, Verdict, Verified, authenticate,
 };
 
 fn invalid_token(refused: &Refused) {
@@ -330,6 +330,56 @@ fn the_second_look_judges_the_engines_target_and_the_tree_as_it_is_now() {
     let step = cleared(admitted_in(&call, Freshness::Restricted), dangerous_tool());
     let refused = step.revocation(now(Freshness::Fresh, true)).unwrap_err();
     stopped_at_dispatch(&refused, Reason::StaleFreshness);
+}
+
+#[test]
+fn a_model_request_that_enables_a_hosted_tool_is_judged_as_the_tool() {
+    // The adapter saw a model route. The Engine found that the request
+    // enables a registered hosted tool that fetches from the internet, and
+    // resolved the call as `Allowed::target` says it must: a tool, in the
+    // classes of the route and of the hosted tool together.
+    let model_route = Target {
+        kind: TargetKind::Model,
+        classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
+        effect: Effect::ReadOnly,
+    };
+    let with_hosted_fetch = Target {
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[
+            ActionClass::InternalRecord,
+            ActionClass::ExternalSink,
+        ])),
+        effect: Effect::ReadOnly,
+    };
+    let call = call(Some(workload()), true, model_route.clone());
+
+    for stale in [
+        Freshness::Restricted,
+        Freshness::SustainedPartition,
+        Freshness::Contained,
+    ] {
+        // The model alone still answers a live tree on a node past its
+        // budget.
+        let step = cleared(admitted_in(&call, stale), model_route.clone());
+        let forward = step.revocation(copy_in(stale)).unwrap();
+        let _closed = forward.dispatch().1.not_sent();
+
+        // With the hosted tool it does not: the provider would run a
+        // high-impact tool for a node that cannot hear a kill.
+        let step = cleared(admitted_in(&call, stale), with_hosted_fetch.clone());
+        let refused = step.revocation(copy_in(stale)).unwrap_err();
+        stopped_at_dispatch(&refused, Reason::StaleFreshness);
+
+        // Why the Engine must not resolve it as a model route: the same
+        // classes under that kind pass the ladder. This crate cannot tell
+        // the two apart, and the rule on `Allowed::target` is what does.
+        let mislabelled = Target {
+            kind: TargetKind::Model,
+            ..with_hosted_fetch.clone()
+        };
+        assert!(stale.permits(&mislabelled, true), "{stale:?}");
+        assert!(!stale.permits(&with_hosted_fetch, true), "{stale:?}");
+    }
 }
 
 #[test]

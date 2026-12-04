@@ -92,7 +92,9 @@
 //!   ladder row is the specific one, and ledger round 6 left it to the
 //!   maintainer. Its effect is honoured like a tool's: no destructive
 //!   effect past the budget, and no write once contained. See
-//!   [`Target::is_high_impact`] and [`Freshness::permits`].
+//!   [`Target::is_high_impact`] and [`Freshness::permits`]. The exception
+//!   is for the model itself. A request that enables a registered
+//!   provider-hosted tool is judged as that tool: see [`Allowed::target`].
 //! - **The ladder's "on live trees".** It limits every entry of the
 //!   restricted row as well as the contained row, so a node past its budget
 //!   starts no new tree. The other reading, in which only additive writes

@@ -23,6 +23,14 @@ use tatarus_core::{ActionClasses, Effect, PodUid, RouteId, SpiffeId, Subject, Tr
 /// made by `fork` does not continue its parent's tags, even though it
 /// inherits the parent's memory. Two children of one parent could share
 /// tags only if the system gave the second the process id of the first.
+///
+/// Two processes restored from one snapshot of a running process are not
+/// covered: they hold the same random number and may have the same process
+/// id. That is harmless while no reply is routed from one process to
+/// another, which no adapter does today.
+///
+/// A tag names one request to the Engine. See [`Admitted::tag`](crate::Admitted::tag)
+/// for why that request is sent once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CallTag {
     boot: u64,
@@ -56,6 +64,14 @@ impl CallTag {
 ///
 /// It is a keyed hash of the process id. The key is random and chosen at
 /// first use. A forked child inherits the key and has another process id.
+///
+/// That makes tags unique among the processes that grew from one start by
+/// forking, and not among copies of one memory image: two processes
+/// restored from the same snapshot after the key was chosen hold the same
+/// key, can have the same process id, and then mint the same tags. Nothing
+/// routes an Engine reply from one process to another today, so the tags
+/// of two processes never meet. A design that does route replies between
+/// processes has to add its own node identity to the match.
 fn boot_nonce() -> u64 {
     static KEY: OnceLock<RandomState> = OnceLock::new();
     nonce_for(KEY.get_or_init(RandomState::new), process_id())
@@ -155,7 +171,9 @@ impl fmt::Debug for PresentedToken<'_> {
 /// Registry entry of the route's backend, never from the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetKind {
-    /// A model route.
+    /// A model route, for a request that enables no provider-hosted tool.
+    /// One that does is a [`TargetKind::Tool`]: see
+    /// [`Allowed::target`](crate::Allowed::target).
     Model,
     /// A tool on a plain tool server. Calling it spends no hop.
     Tool,
