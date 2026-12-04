@@ -38,7 +38,7 @@ export type PolicyResult =
   | { kind: "unavailable"; http: 503; reason: "advisor_timeout" };
 
 function lookup(input: PolicyInput, path: string): unknown {
-  return input.attributes[path];
+  return Object.hasOwn(input.attributes, path) ? input.attributes[path] : undefined;
 }
 
 function matches(rule: Rule, input: PolicyInput): boolean {

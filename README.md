@@ -88,7 +88,7 @@ Every agent-to-agent or agent-to-tool call uses [RFC 8693](https://www.rfc-edito
 - **60-second max lifetime** — a missed revocation is bounded by token expiry
 - **Single audience** — a token works at exactly one destination
 - **Key-bound** (`cnf` claim) — stolen tokens cannot be replayed from another workload
-- **Hop budget** — platform ceiling of 3 hops; a hop is spent only when the callee is an agent or a tool server the Registry marks `agentic: true`. A plain tool server or a model spends none
+- **Hop budget** — platform ceiling of 3 hops. An agent spends one, and so does a tool server the Registry marks `agentic: true`. A tool server and a model do not spend a hop
 - **Taint propagation** — `untrusted_content` and `sensitive_data` flags travel with the delegation tree
 
 ## Data Zones
