@@ -1,8 +1,33 @@
-"""Bounded loopback TLS listener shared by the two reference processes."""
+"""Bounded loopback TLS listener and authenticated MCP request entry."""
 import ssl
 import threading
+import time
+from contextlib import contextmanager
 from http.server import HTTPServer
 from socketserver import ThreadingMixIn
+
+from opentelemetry.trace import SpanKind
+
+from .identity import authenticate
+from .protocol import Refusal, check_request_headers
+
+
+@contextmanager
+def traced_request(tracing, path, headers, peer, issuer, *, leaf=False):
+    """Verify the peer before accepting a remote parent. Include verification in span timing."""
+    started = time.time_ns()
+    try:
+        if path != "/mcp/catalog":
+            raise Refusal(404, "unknown_route")
+        check_request_headers(headers)
+        identity = authenticate(headers.get("Authorization", ""), peer, issuer, leaf=leaf)
+    except Refusal as denied:
+        with tracing.http_span(SpanKind.SERVER, start_time=started) as span:
+            yield span, denied
+        return
+    with tracing.http_span(SpanKind.SERVER, headers, start_time=started) as span:
+        span.set_attribute("user.id", identity["sub"])
+        yield span, identity
 
 
 class TLSServer(ThreadingMixIn, HTTPServer):
