@@ -2135,6 +2135,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarusgate-engine"
+version = "0.1.0"
+dependencies = [
+ "tatarusgate-policy",
+ "tatarusgate-token",
+ "tatarusgate-types",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarusgate-policy"
+version = "0.1.0"
+dependencies = [
+ "tatarusgate-types",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarusgate-token"
+version = "0.1.0"
+dependencies = [
+ "tatarusgate-types",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarusgate-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
