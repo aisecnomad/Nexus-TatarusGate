@@ -13,4 +13,5 @@ __pycache__/
 *.wal
 *.spool
 
-/target/
+# Cargo output, at the root and in any nested workspace (tools/ci/check_tracked_output.py guards the index).
+target/
