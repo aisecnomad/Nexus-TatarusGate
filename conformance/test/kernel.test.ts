@@ -157,6 +157,23 @@ test("receipt chain detects a rewritten decision", () => {
   assert.equal(first.prev, GENESIS);
 });
 
+test("canonical strings and object keys require paired surrogates", () => {
+  for (const text of [String.fromCharCode(0xd800), String.fromCharCode(0xdc00)]) {
+    assert.throws(() => canonicalize(text), /paired Unicode surrogates/);
+    assert.throws(() => canonicalize({ [text]: 0 }), /paired Unicode surrogates/);
+  }
+  const symbol = String.fromCodePoint(0x1f680);
+  assert.equal(canonicalize({ [symbol]: symbol }), JSON.stringify({ [symbol]: symbol }));
+});
+
+test("a pending hold without an approval subject has no request digest", () => {
+  const call = scenarios.find((scenario) => scenario.id === "refund-hold")!.call;
+  const held = decide({ ...call, approval: undefined });
+  assert.equal(held.decision, "require_approval");
+  assert.equal(held.reason, "approval_pending");
+  assert.equal(Object.hasOwn(held, "digest"), false);
+});
+
 test("H is the request, whether or not it has been signed yet", () => {
   const paid = runScenario("refund-paid");
   const held = runScenario("refund-hold");
