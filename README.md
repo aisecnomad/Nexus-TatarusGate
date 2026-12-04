@@ -12,7 +12,7 @@ Agents get hijacked. Models get talked into things. TatarusGate ensures that whe
 
 AI gateways hold provider keys, cloud credentials, and a view of every prompt — and in 2026, they were [compromised twice](docs/security-model.md#real-world-context) through their own supply chains. An AI gateway is a prime target. TatarusGate is built from that premise: **assume the model is compromised, assume any single component can be compromised**, then ask what still holds.
 
-What holds: deterministic policy evaluation, cryptographic delegation, hardware-rooted key management, human approval of exact actions, signed audit trails, and a kill switch that works in under a second.
+What holds: deterministic policy evaluation, cryptographic delegation, hardware-rooted key management, human approval of exact actions, signed audit trails, and a kill switch with a target of under one second at the 99th percentile within a cluster (not yet built or measured).
 
 ## Architecture at a Glance
 
@@ -33,25 +33,28 @@ What holds: deterministic policy evaluation, cryptographic delegation, hardware-
                     └─────────────────────────────────────────────┘
 ```
 
-Every request passes through an **eight-gate lifecycle**: authenticate, verify tokens, admit, validate, authorize, inspect, preview/approve/dispatch, inspect/record response. Each gate is a deterministic check. A failure at any gate is a deny.
+Every request passes through an **eight-gate lifecycle**: authenticate, verify tokens, admit, validate, authorize, inspect, preview/approve/dispatch, inspect/record response. Gates 1 to 5 and 7 are deterministic checks; gates 6 and 8 include probabilistic inspection. A policy refusal is a deny. A dependency that is down or late is a 503 with `Retry-After`, never an allow.
 
 ## Core Capabilities
 
-| # | Capability | What It Does |
+The numbers are the specification's own and are the ones the [roadmap](docs/roadmap.md) refers to.
+
+| # | Capability | How TatarusGate Delivers It |
 |---|-----------|-------------|
-| 1 | **Prompt Injection Defence** | Data zones classify every input by origin. Zone 3 (untrusted) content is spotlighted, scanned by fast-path classifiers (<100 ms), and escalated to a deep-path auditor model for high-impact actions. |
-| 2 | **Data Loss Prevention** | Taint tracking across delegation trees. PII and secrets are detected, masked, or denied at egress. Reversible tokens replace sensitive values and restore them only toward cleared destinations. |
-| 3 | **Tool & Agent Governance** | Every tool is pinned by definition digest. Action classes (code execution, financial, production write, external sink) determine policy. AgentBOM-based admission with signed provenance. |
-| 4 | **Human Approval** | WebAuthn signatures over the exact request digest. Compare mode and code-entry mode. Rate limits, lanes, rotas, and drills that measure approver reliability. |
-| 5 | **Guardrails** | A two-stage inspection pipeline — fast-path open classifiers and deep-path auditor (different model family) — with configurable risk routing between them. |
-| 6 | **Memory Protection** | Procedural, episodic, and semantic memory partitioned by owner and trust. A memory guard on every read/write enforces provenance, scope, and expiry. Taint follows memory. |
-| 7 | **Compliance Automation** | Signed decision receipts, OCSF export, evidence packs for SOC 2 / ISO 27001 / EU AI Act / NIST AI RMF. MNPI barriers and processing-domain controls for financial services. |
-| 8 | **Kill Switch** | <1 s p99 in-cluster, 5 s cross-cluster. Push path over authenticated streams plus mint-time check. Revoke a tree, a workload, a user, a tool, or an entire tenant. |
-| 9 | **Identity & Delegation** | SPIFFE/SPIRE workload identity. RFC 8693 token exchange at every hop. 60 s max token lifetime, single audience, key-bound. Hop budgets enforce delegation depth. |
-| 10 | **Protocol Mediation** | MCP (revisions 2025-06-18 through 2026-07-28), A2A v1.0, and model provider APIs. Tool definitions pinned, server instructions pinned, hosted tools stripped. |
-| 11 | **Policy Engine** | Cedar policy with formal verification via SMT solver. Platform floor (forbid-only, two signers) + team policy. OPA/Rego as external advisor (restrict-only). Errors always deny. |
-| 12 | **Observability** | Signed, hash-chained receipts per decision. Receipt WAL for high-impact actions. OpenTelemetry traces across LLM/MCP/A2A hops. Behaviour detection. No personal data in telemetry by default. |
-| 13 | **Multi-Tenancy** | Namespace-scoped policies, budgets, caches, taint state, keys, vault entries, and audit partitions. Separate enforcement pools per trust tier. |
+| 1 | **System-prompt spotlighting** | Labels every input with its data zone, marks Zone 3 content with cache-stable markers and adds matching rules to the system prompt. |
+| 2 | **Open-source classifiers on a fast path** (under 50 to 100 ms) | Open-weight classifiers and local pattern detectors screen inspected messages for injected instructions, personal data, secrets and unsafe code. |
+| 3 | **Alignment auditor on a deep path** | An auditor model from a different family checks a proposed action against the user's verified goal, enterprise policy and the zone of everything the agent read. |
+| 4 | **Policy rules for high-impact actions** | A Cedar platform floor and team policy in Cedar or JSON gate code execution, payments and production data. An external OPA advisor may restrict further. An error is a deny. |
+| 5 | **Routing between fast path and deep path** | A risk router sends inspected traffic through the fast path and only risky actions to the deep path, with capacity reserved per reason and per tenant. |
+| 6 | **Multimodal: text, image, audio, video** | Conversion workers run OCR, transcription and frame sampling in the request's processing domain. Converted content keeps its source's zone. |
+| 7 | **Data loss prevention for personal data and MNPI** | Personal data is detected and labelled, redacted or tokenised by route. MNPI is caught by label, restricted list and information barrier. |
+| 8 | **OpenTelemetry, W3C trace context and signed receipts** | One trace across LLM, MCP and A2A hops, and a signed, hash-chained receipt per decision. |
+| 9 | **SPIFFE/SPIRE, STS and Entra identity** | Workload identity resolves to one principal per agent, bound to the image digest and the pod instance. |
+| 10 | **RFC 8693 on-behalf-of, OAuth 2.1 and OIDC** | The Token Service exchanges a token at every hop and brokers third-party credentials that agents never read. Tokens live at most 60 s, name one audience and are key-bound. |
+| 11 | **Envoy and agentgateway** | Two open-source data planes: a thin agentgateway fork, and unmodified Envoy through its external authorization and processing filters. |
+| 12 | **Four deployment modes** | One engine behind a gateway, a sidecar, framework middleware and coding-agent hooks. |
+| 13 | **Persistent memory: procedural, episodic, semantic** | Skills and rule files are scanned, signed and pinned. Memory reads and writes pass a memory guard with separate curated and scratchpad partitions. |
+| n/a | **Operations** | Kill switch, administration and builds. Revocation target: under 1 s at the 99th percentile within a cluster. Cross-cluster revocation uses the Enterprise global tier. |
 
 ## Enforcement Modes
 
@@ -62,7 +65,7 @@ TatarusGate runs the same Engine across four deployment modes. Choose the one th
 | **Gateway** | Standalone proxy or agentgateway fork | Highest — agent cannot bypass | Production Kubernetes, explicit gateway |
 | **Boundary Sidecar** | Pod-level sidecar with network policy | High — agent sees the proxy but egress is locked | Kubernetes workloads needing per-pod enforcement |
 | **Middleware** | In-process with the agent framework | Medium — advisory without a gateway | LangGraph, OpenAI Agents SDK integration |
-| **Tool Hook** | Pre/post hooks on tool invocations | Medium — advisory without a gateway | Claude Code, Codex CLI, Cursor, IDE agents |
+| **Tool Hook** | Pre/post hooks on tool invocations | Medium — advisory without a gateway | Claude Code and Codex CLI first (Phase 4); other agents through a devcontainer boundary sidecar until native translators follow |
 
 High-impact actions always require confirmation from a gateway or boundary sidecar, regardless of which mode originated the request.
 
@@ -79,7 +82,7 @@ Request ──► Gate 1: Authenticate (mTLS / OAuth)
          ──► Gate 8: Inspect response + Record receipt
 ```
 
-A failure at any gate returns a deny. An error in policy evaluation is a deny. There is no fallback to permissive.
+A refusal at a gate returns its own status: for example 401 at gate 1, 429 at gate 3 and 403 at gate 5. An error in policy evaluation is a deny. A dependency that is down or misses its deadline is a 503. There is no fallback to permissive.
 
 ## Delegation Model
 
@@ -88,7 +91,7 @@ Every agent-to-agent or agent-to-tool call uses [RFC 8693](https://www.rfc-edito
 - **60-second max lifetime** — a missed revocation is bounded by token expiry
 - **Single audience** — a token works at exactly one destination
 - **Key-bound** (`cnf` claim) — stolen tokens cannot be replayed from another workload
-- **Hop budget** — platform ceiling of 3 hops; each callee kind (agent, tool, model) spends one
+- **Hop budget** — platform ceiling of 3 hops; a hop is spent only when the callee is an agent or a tool server registered as agentic. A plain tool server or a model spends none
 - **Taint propagation** — `untrusted_content` and `sensitive_data` flags travel with the delegation tree
 
 ## Data Zones
@@ -112,12 +115,14 @@ Zone 3 content is spotlighted with per-tree markers, scanned, and tracked throug
 | Kill switch (single cluster) | Yes | Yes |
 | Token Service, delegation, SPIFFE identity | Yes | Yes |
 | Fast-path inspection | Yes | Yes |
+| Deep-path auditor (open-weight model) | Yes | Yes |
+| Native Token Vault | Yes | Yes |
 | Human approval | Yes | Yes |
 | Evidence export (`tatarusctl evidence export`) | Yes | Yes |
 | Multi-cluster revocation (global tier) | — | Yes |
-| Deep-path auditor model | — | Yes |
+| Customer-supplied auditor model | — | Yes |
 | MNPI barriers and processing domains | — | Yes |
-| Native Token Vault | — | Yes |
+| HSM-backed multi-tenant vault federation | — | Yes |
 | Admin console | — | Yes |
 | Countersigned Audit Ledger in object-lock storage | — | Yes |
 

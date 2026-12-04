@@ -31,7 +31,7 @@ Three parts of TatarusGate's design answer these incidents directly:
 - Admission checks **where** an artifact was built from (source repository, builder identity) as well as who signed it
 - A running component whose digest changes is hidden and denied automatically
 
-See [Build and Release Integrity](architecture.md#build-and-release-integrity) for the full pipeline controls.
+See [Build and Release Integrity](../SECURITY.md#build-and-release-integrity) for the full pipeline controls.
 
 ---
 
@@ -112,30 +112,30 @@ A compromised Token Service is **not contained at all, only detected**, which is
 
 | Attack | How It Is Closed | Reference |
 |--------|-----------------|-----------|
-| **Stolen delegation token replay** | Token is bound to its sender's key (`cnf` claim). Only the designated audience can exchange it. | [Delegation](architecture.md#delegation) |
-| **Enforcement point replays agent's proof** | High-assurance proof is bound to one request: target, body, the token presented with it, time, and nonce. | [Delegation](architecture.md#delegation) |
-| **Hop budget bypass via protocol alternation** | A hop is spent by what the callee *is* (agent, tool, model), never by how it is reached (MCP, A2A, HTTP). | [Delegation](architecture.md#delegation) |
-| **Parser differential** (backend parses differently from Engine) | The enforcement point forwards the canonical form that the Engine evaluated. | [Architecture](architecture.md#protocol-mediation) |
-| **Tool description/instruction change after approval** | The pin covers each field. The gateway serves the approved text, not the server's current text. | [Architecture](architecture.md#protocol-mediation) |
+| **Stolen delegation token replay** | Token is bound to its sender's key (`cnf` claim). Only the designated audience can exchange it. | [Delegation](architecture.md#identity-and-delegation) |
+| **Enforcement point replays agent's proof** | High-assurance proof is bound to one request: target, body, the token presented with it, time, and nonce. | [Delegation](architecture.md#identity-and-delegation) |
+| **Hop budget bypass via protocol alternation** | A hop is spent by what the callee *is* in the Registry (an agent, or a tool server registered as agentic), never by how it is reached (MCP, A2A, HTTP). | [Delegation](architecture.md#identity-and-delegation) |
+| **Parser differential** (backend parses differently from Engine) | The enforcement point forwards the canonical form that the Engine evaluated. | [Architecture](architecture.md#tool-mcp-and-a2a-mediation) |
+| **Tool description/instruction change after approval** | The pin covers each field. The gateway serves the approved text, not the server's current text. | [Architecture](architecture.md#tool-mcp-and-a2a-mediation) |
 | **Tool action class spoofing** (server marks destructive tool as read-only) | Policy reads the action class approved in the Registry, never the server's hint. | [Policy Guide](policy-guide.md) |
 | **Approval display attack** (show one request, sign another) | The approval signs a digest of the stored request, which runs byte-for-byte. Code-entry mode binds the signature to the Token Service's independent notice display. | [Architecture](architecture.md#human-approval) |
 | **State change between approval and dispatch** | The preview is part of the signed digest and is checked again at dispatch. A backend enforcing expected-preview-digest fails a write whose target changed. Where it doesn't, the signing page discloses the gap. | [Architecture](architecture.md#human-approval) |
 | **Approval flood** (fatigue approvers into rubber-stamping) | Rate limits, lanes, duplicate suppression, rotas, the pressure alert, and drills that measure false-accept rate. | [Architecture](architecture.md#human-approval) |
 | **Split transfer** (stay under per-txn approval limit) | Cumulative limits per user, agent, and time window, never multiplied across clusters. | [Policy Guide](policy-guide.md) |
-| **Taint laundering** (via memory, new session, second agent) | Taint follows memory partitions and the workload's declared state. A root a workload starts is linked to the trees it serves. | [Architecture](architecture.md#data-protection) |
+| **Taint laundering** (via memory, new session, second agent) | Taint follows memory partitions and the workload's declared state. A root a workload starts is linked to the trees it serves. | [Architecture](architecture.md#data-zones) |
 | **Trusted value impersonation** (untrusted value matches a trusted one) | Short and low-entropy values and schema literals never inherit trust. | [Architecture](architecture.md#inspection-pipeline) |
 | **Injection via user paste** | Input-method metadata, demotion to Zone 3 per route, and a flag for the approver. **A residual remains** — pasted text counts as the user's words unless a route demotes it. | [Architecture](architecture.md#inspection-pipeline) |
 | **Spotlighting marker forgery** | Markers derive from a per-tree seed. Marker-shaped text is stripped. | [Architecture](architecture.md#inspection-pipeline) |
-| **Reversible token exfiltration** | A reversible token is restored only toward a destination cleared for that data class and that user. | [Architecture](architecture.md#data-protection) |
-| **A2A webhook exfiltration** | Push notifications are off by default and count as an external sink (requires approval). | [Architecture](architecture.md#protocol-mediation) |
-| **Hosted tool bypass** (model calls a provider tool no enforcement point sees) | Unregistered hosted tools are stripped from the request. A response that used one is treated as untrusted. | [Architecture](architecture.md#protocol-mediation) |
-| **Shell command obfuscation** | The command rules are advice. The sandbox is the boundary — egress-deny, no ambient credentials. | [Architecture](architecture.md#sandboxed-execution) |
-| **Connection/credential sharing** between users in an unmodified server | One call at a time behind the proxy shim. Connection pool flushed between calls. | [Architecture](architecture.md#sandboxed-execution) |
-| **Revocation service DoS** | Two delivery paths (push + pull), reserved capacity, the degradation ladder, and partition mode. | [Deployment](deployment.md#revocation-and-kill-switch) |
-| **Clock manipulation** (stretch token or approval lifetime) | Authenticated time (RFC 8915), checked against the signed heartbeat. Beyond 500 ms of skew the node is marked stale and the degradation ladder applies. | [Deployment](deployment.md#revocation-and-kill-switch) |
+| **Reversible token exfiltration** | A reversible token is restored only toward a destination cleared for that data class and that user. | [Architecture](architecture.md#data-zones) |
+| **A2A webhook exfiltration** | Push notifications are off by default and count as an external sink (requires approval). | [Architecture](architecture.md#tool-mcp-and-a2a-mediation) |
+| **Hosted tool bypass** (model calls a provider tool no enforcement point sees) | Unregistered hosted tools are stripped from the request. A response that used one is treated as untrusted. | [Architecture](architecture.md#tool-mcp-and-a2a-mediation) |
+| **Shell command obfuscation** | The command rules are advice. The sandbox is the boundary — egress-deny, no ambient credentials. | [Architecture](architecture.md#enforcement-modes) |
+| **Connection/credential sharing** between users in an unmodified server | One call at a time behind the proxy shim. Connection pool flushed between calls. | [Architecture](architecture.md#enforcement-modes) |
+| **Revocation service DoS** | Two delivery paths (push + pull), reserved capacity, the degradation ladder, and partition mode. | [Deployment](deployment.md#revocation-freshness-and-the-degradation-ladder) |
+| **Clock manipulation** (stretch token or approval lifetime) | Authenticated time (RFC 8915), checked against the signed heartbeat. Beyond 500 ms of skew the node is marked stale and the degradation ladder applies. | [Deployment](deployment.md#revocation-freshness-and-the-degradation-ladder) |
 | **State store write** (clear taint, raise budget) | The authoritative watermark is in the Token Service. Node records are signed, and only the Token Service can write permissive state. Any enrolled node can raise taint or consume a budget; none can lower them. | [Architecture](architecture.md#key-management) |
-| **Look-alike repository build** | Provenance must name the pinned source repository and the pinned builder. An independent rebuild must match. | [Architecture](architecture.md#build-and-release-integrity) |
-| **Policy probing** (map rules via denial patterns) | Callers get a generic reason. The detail stays in the receipt. A burst of denials raises an alert. | [Architecture](architecture.md#request-lifecycle) |
+| **Look-alike repository build** | Provenance must name the pinned source repository and the pinned builder. An independent rebuild must match. | [Architecture](../SECURITY.md#build-and-release-integrity) |
+| **Policy probing** (map rules via denial patterns) | Callers get a generic reason. The detail stays in the receipt. A burst of denials raises an alert. | [Architecture](architecture.md#the-eight-gate-request-lifecycle) |
 | **Protocol downgrade** | Each route lists the revisions and transports it accepts. Nothing falls back silently. Every downgrade is logged. | [Architecture](architecture.md) |
 
 ---
@@ -155,7 +155,7 @@ A compromised Token Service is **not contained at all, only detected**, which is
 | **ASI09 — Human-agent trust exploitation** | Approval of raw arguments on a dedicated origin, an independent notice, code-entry mode, rate limits, drills. | A human who approves a harmful request that was shown accurately. A lying signing page for approvals in compare mode. |
 | **ASI10 — Rogue agents** | A named owner and an expiry for every agent, behaviour detection, the kill switch, discovery scans. | Agents that never touch an enforcement point, until discovery. Work that a backend accepted before the kill. |
 
-The [Control Matrix](compliance.md) names the evidence an auditor can ask for under each risk and maps to NIST SP 800-53.
+The specification's control matrix, which is not yet published in this repository (see [Compliance](compliance.md)), names the evidence an auditor can ask for under each risk and maps to NIST SP 800-53.
 
 ---
 

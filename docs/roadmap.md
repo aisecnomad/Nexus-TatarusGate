@@ -4,7 +4,7 @@ Three releases over seven phases. The order follows one rule: **the means to dep
 
 Every new tunable control ships off, runs in audit mode for two weeks, then enforces — with automatic rollback if availability budgets burn. The foundations have no audit mode: authentication, token checks, default deny, pins, revocation, receipts, and the Receipt WAL enforce from the first request.
 
-> Capability numbers refer to the [Core Capabilities](../README.md#core-capabilities) table.
+> Capability numbers refer to the [Core Capabilities](../README.md#core-capabilities) table, which uses the specification's numbering.
 
 ---
 
@@ -295,7 +295,7 @@ A deployment that handles regulated data does not pass Step 1 before Release 2 �
 | Source | Scope | Estimate |
 |--------|-------|----------|
 | Three earlier independent reviews | A reduced first version | 26–40 weeks, 8–10 engineers |
-| The same reviews | The full gateway | 15–18 months |
+| The same reviews | The base gateway | 15–18 months |
 | Baseline and revision B | First release, then all 13 capabilities | ~Month 9, then ~Month 17 |
 | Revision A (adopted) | Release 1a → 1b → 2 | ~Months 9, 12, 20 |
 | **This plan, after review remediations** | **The same three releases** | **Re-estimated at the Phase 0 exit** |

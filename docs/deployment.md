@@ -14,8 +14,8 @@
 | **Kubernetes + Istio ambient** | Preview until qualified | A waypoint per namespace. Upstream takes workload certs from Istio's CA; Istio's built-in waypoint class does not apply TatarusGate policy. Qualified after first release. | Organisations already on Istio ambient |
 | **Existing Envoy estate** | Beside the Envoy fleet | TatarusGate's external authorization and external processing servers, with the same Engine and trust services | Organisations running Envoy, Envoy Gateway, or Agent Router |
 | **Sidecar** | VMs, batch, other clusters | One enforcement point and Engine beside the agent, with policy pulled from the administration point | Agents outside Kubernetes |
-| **Developer machines / CI** | Workstations, CI runners | Hook program + local Engine daemon, installed and locked through device management | Coding agents (Claude Code, Codex CLI, Cursor, etc.) |
-| **Standalone** | Air-gapped, edge, evaluation | One static binary + a YAML file, a local signed policy bundle, and only the services the site needs. Each release ships a parity table for Kubernetes and file-configured modes. | Air-gapped sites, edge deployments, evaluation |
+| **Developer machines / CI** | Workstations, CI runners | Hook program + local Engine daemon, installed and locked through device management | Coding agents (Claude Code and Codex CLI first; others follow) |
+| **Standalone** | Air-gapped, edge, evaluation | One static binary + a YAML file, a local signed policy bundle, and only the services the site needs. Each release is specified to ship a parity table for Kubernetes and file-configured modes. | Air-gapped sites, edge deployments, evaluation |
 
 ---
 
@@ -104,7 +104,7 @@ Availability is **derived from dependencies**, not asserted. A call succeeds onl
 
 ## Dependency Failure Behaviour
 
-Every dependency has a deadline and a defined behaviour when it misses it. Each row has a fault-injection test that runs on every release.
+Every dependency has a deadline and a defined behaviour when it misses it. Each row is specified to have a fault-injection test that runs on every release. None exists yet.
 
 | Dependency | Deadline | When Down |
 |-----------|----------|-----------|
@@ -232,7 +232,7 @@ Where **lambda** is the call rate:
 
 ## Runbooks
 
-Each runbook is a versioned document in the repository with its trigger, owner, steps as commands, and exit check. The times below are targets — a drill confirms each, and a missed target is changed or fixed, never left standing.
+Each runbook will be a versioned document in the repository with its trigger, owner, steps as commands, and exit check. None has been written yet. The times below are targets — a drill confirms each, and a missed target is changed or fixed, never left standing.
 
 | Runbook | Trigger | Owner | Target | What Stops |
 |---------|---------|-------|--------|-----------|

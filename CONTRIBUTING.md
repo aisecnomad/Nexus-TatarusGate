@@ -2,56 +2,15 @@
 
 ## Code of Conduct
 
-All contributors are expected to follow our Code of Conduct. Be respectful, constructive, and professional.
+Be respectful, constructive, and professional. The project has not yet adopted a written code of conduct.
 
 ## Development Setup
 
-TatarusGate is a polyglot project. Each component has its own toolchain:
-
-| Component | Language | Build |
-|-----------|----------|-------|
-| Enforcement point (agentgateway fork) | Rust | `cargo build` |
-| Engine (policy evaluation, pins, taint) | Rust | `cargo build` |
-| Token Service, Revocation Service | Go 1.23+ | `go build` |
-| Admin console | TypeScript | `npm run build` |
-| CLI (`tatarusctl`) | Go | `go build` |
-| Inspection services | Python 3.12+ | `uv sync` |
-
-### Prerequisites
-
-```bash
-# Rust (stable)
-rustup update stable
-
-# Go
-go version  # 1.23+
-
-# Node.js (for admin console)
-node --version  # 20+
-
-# Development cluster
-kind create cluster --name tatarusgate-dev
-```
-
-### Running Tests
-
-```bash
-# Rust components
-cargo test --workspace
-
-# Go components
-go test ./...
-
-# Full integration suite (requires a running cluster)
-make integration-test
-
-# Security regression pack
-make security-test
-```
+No build exists on `main` yet: there is no workspace, Makefile or CI configuration, so there is nothing to compile or test from a fresh clone. Implementation languages, the workspace layout and the landing order of the open branches are being settled in the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1). Read it, and claim your paths there, before starting work. Build and test instructions will be added here with the first code that lands.
 
 ## Architecture Decision Records
 
-Design decisions are proposed and recorded as ADRs in `docs/adr/`. Each ADR follows the format:
+Design decisions are proposed and recorded as ADRs. They will live in `docs/adr/`, which has not been created yet. Each ADR follows the format:
 
 1. **Context** — the forces at play
 2. **Decision** — what was decided and why
@@ -70,7 +29,7 @@ To propose a design change, open a pull request with a new ADR. Discussion happe
 
 ### CI Gates
 
-Every PR runs these checks. All must pass before merge.
+No CI is configured on `main` yet. The specification requires the following gates once code lands, and all of them must then pass before merge.
 
 | Gate | What It Checks |
 |------|---------------|

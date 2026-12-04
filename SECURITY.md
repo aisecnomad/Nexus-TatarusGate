@@ -14,7 +14,7 @@ Include:
 - The component affected (Engine, Token Service, enforcement point, etc.)
 - Your assessment of severity, if you have one
 
-We will acknowledge your report within **48 hours** and provide an initial triage within **5 business days**.
+Reports are handled on a best-effort basis while the project is at the design stage. Response targets will be published before the first release.
 
 ## Scope
 
@@ -28,7 +28,7 @@ The following are in scope for security reports:
 - Registry, AgentBOM admission, and tool pin verification
 - Human approval flow (Approval Verifier, Approval Broker, Token Service tickets)
 - Inspection pipeline (fast-path and deep-path services)
-- The release pipeline, Sigstore signatures, and SLSA provenance
+- The release pipeline, once one exists
 - Supply-chain governance (admission, drift detection, findings API)
 - Configuration and policy bundle handling
 
@@ -40,51 +40,41 @@ The following are in scope for security reports:
 - Third-party model provider APIs
 - Vulnerabilities in unmodified upstream agentgateway (report those to [agentgateway](https://github.com/agentgateway/agentgateway/security))
 
-## Response Timeline
+## Response and Disclosure
 
-| Stage | Target |
-|-------|--------|
-| Acknowledgement | 48 hours |
-| Initial triage | 5 business days |
-| Fix for critical/high severity | 30 days |
-| Fix for medium/low severity | 90 days |
-| Public disclosure | Coordinated with the reporter after the fix ships |
+The project has not yet committed to response or fix times. Disclosure is coordinated with the reporter. No release has been published, so there is no supported version to patch; once releases exist, fixes will ship as patch releases with a signed advisory.
 
-Fixes ship as a patch release with a signed advisory, Sigstore signature, and SLSA provenance.
+## Good-Faith Research
 
-## Safe Harbor
+We welcome security research conducted in good faith that:
 
-We consider security research conducted in good faith to be authorized if it:
-
-- Is performed against your own deployment or the project's designated test environment
+- Is performed against your own deployment. The project runs no test environment, and no hosted system is authorised for testing
 - Does not access, modify, or destroy another user's data
 - Does not disrupt production services
 - Is reported to us before any public disclosure
 - Complies with applicable law
 
-We will not pursue legal action against researchers who follow these guidelines.
+This section states the project's intent. It is not a legal undertaking.
 
 ## Build and Release Integrity
 
-Every TatarusGate release is:
+No release has been published and no release pipeline exists yet. The specification requires every release to be:
 
 - **Signed** with [Sigstore](https://www.sigstore.dev/) on every image and binary
-- **Accompanied by SLSA provenance** naming the canonical source repository and pinned builder
-- **Reproduced** by a second builder under a different administrative domain — publication waits until digests match
-- **Verifiable** by the customer:
+- **Accompanied by SLSA provenance** naming the canonical source repository and pinned builder (the target is Build L3)
+- **Reproduced** by a second builder under a different administrative domain, with publication waiting until digests match
+- **Verifiable** by the customer: a `tatarusctl verify release` command is specified to check the signature, the source named in the provenance and the bill of materials. It is not implemented
 
-```bash
-tatarusctl verify release --version <version>
-```
-
-This checks the signature, the source named in the provenance, and the bill of materials. If you believe a release artifact has been tampered with, report it immediately using the process above.
+Until then, anything offered as a TatarusGate image, chart, package or binary did not come from this project.
 
 ## Dependencies
 
-- Dependencies are pinned by hash and constrained to a permissive license allowlist
-- Third-party CI actions are pinned by digest
-- New dependency versions observe a 72-hour quarantine before adoption (waivable by two maintainers for security fixes)
-- Build jobs run with default-deny egress
+Planned controls, from the specification. None is in force on `main` yet:
+
+- Dependencies will be pinned by hash and constrained to a permissive license allowlist
+- Third-party CI actions will be pinned by digest
+- New dependency versions will observe a 72-hour quarantine before adoption, which two maintainers can waive for a security fix
+- Build jobs will run with default-deny egress
 
 ---
 
