@@ -1,0 +1,7 @@
+# Pin to the Rust toolchain of the agentgateway release being forked.
+# This moves with each upstream rebase, never to the crate MSRV.
+# See: ADR-M001, vote V5 (accepted).
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy", "rust-src"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]

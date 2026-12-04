@@ -1,0 +1,34 @@
+# Build hardening for TatarusGate.
+# Security-critical code on the request path must not rely on undefined behaviour.
+
+[build]
+# Abort on panic in release builds — no unwinding through FFI boundaries
+rustflags = ["-C", "overflow-checks=on"]
+
+[profile.release]
+# Strip debug info from release binaries
+strip = "symbols"
+# Link-time optimisation for smaller, faster binaries
+lto = "thin"
+# Single codegen unit for better optimisation at the cost of compile time
+codegen-units = 1
+# Abort on panic — deterministic failure, no unwinding
+panic = "abort"
+
+[profile.dev]
+# Keep overflow checks in dev builds too
+overflow-checks = true
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+    "-C", "overflow-checks=on",
+    "-C", "link-arg=-Wl,-z,relro,-z,now",  # Full RELRO
+    "-C", "link-arg=-Wl,-z,noexecstack",    # Non-executable stack
+]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = [
+    "-C", "overflow-checks=on",
+    "-C", "link-arg=-Wl,-z,relro,-z,now",
+    "-C", "link-arg=-Wl,-z,noexecstack",
+]
