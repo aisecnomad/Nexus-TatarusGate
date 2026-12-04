@@ -221,12 +221,12 @@ fn only_a_value_dropped_with_an_unread_reservation_is_counted() {
 
     // Every way of finishing a call through the crate, with the adapter
     // reading what it owes.
-    assert_eq!(reserved(&call).abandon(), RESERVATION);
-    assert_eq!(admitted(&call).abandon(), RESERVATION);
-    assert_eq!(
-        cleared(admitted(&call), harmless_tool()).abandon(),
-        (RESERVATION, operation())
-    );
+    let release = Budget::Release(RESERVATION);
+    assert_eq!(reserved(&call).abandon().budget(), release);
+    assert_eq!(admitted(&call).abandon().budget(), release);
+    let given_up = cleared(admitted(&call), harmless_tool()).abandon();
+    assert_eq!(given_up.budget(), release);
+    assert_eq!(given_up.operation(), Some(&operation()));
     for (name, refused, budget) in refusals_that_owe(&call) {
         assert_eq!(refused.budget(), budget, "{name}");
         drop(refused);

@@ -11,7 +11,7 @@ use tatarus_core::{OperationId, Outcome, Reason, ReasonKind, Refusal, Stage, Tra
 
 use crate::call::{Call, CallTag, Caller, Target};
 use crate::freshness::Freshness;
-use crate::obligation::{Duty, OrphanSink};
+use crate::obligation::{Duty, Orphan, OrphanSink};
 use crate::ports::{
     AdmissionAnswer, Allowed, EngineAnswer, EngineReply, Port, PortFailure, Ports, Reservation,
     RevocationView, RouteRules, TokenAnswer, TokenFacts,
@@ -307,11 +307,12 @@ impl<'c> Reserved<'c> {
     }
 
     /// Gives the call up: the caller went away, or the adapter is shutting
-    /// down. Returns the reservation to release.
-    #[must_use = "the reservation must be released"]
-    pub fn abandon(self) -> Reservation {
+    /// down. Returns what the call owes, which is what its sink would have
+    /// been told had the step been dropped: the reservation to release. The
+    /// Engine cannot have been asked, so there is no outcome to report.
+    pub fn abandon(self) -> Orphan {
         drop(self.obligation.discharge());
-        self.reservation
+        Orphan::given_up(self.tag, &self.call.trace_id, self.reservation, None, None)
     }
 }
 
@@ -358,12 +359,25 @@ impl<'c> Admitted<'c> {
         self.tree_live
     }
 
-    /// Gives the call up before the Engine was asked. Returns the
-    /// reservation to release.
-    #[must_use = "the reservation must be released"]
-    pub fn abandon(self) -> Reservation {
+    /// Gives the call up, whether or not the Engine request has gone out.
+    /// Returns what the call owes, which is what its sink would have been
+    /// told had the step been dropped: the reservation to release, and
+    /// "not sent" to report to the Engine under [`Orphan::tag`].
+    ///
+    /// Report it even if the request may not have reached the Engine. This
+    /// step is the same value before and after the request goes out, so
+    /// this crate cannot tell which it was, and an Engine that allowed a
+    /// call nobody is waiting for has opened an operation that only this
+    /// report closes.
+    pub fn abandon(self) -> Orphan {
         drop(self.obligation.discharge());
-        self.reservation
+        Orphan::given_up(
+            self.tag,
+            &self.call.trace_id,
+            self.reservation,
+            Some(Outcome::NotSent),
+            None,
+        )
     }
 
     /// Gates 4 to 7: the Engine's reply.
@@ -522,12 +536,18 @@ impl<P> Cleared<'_, P> {
     }
 
     /// Gives the call up: the caller went away, or the adapter is shutting
-    /// down. Returns the reservation to release and the operation to close
-    /// as not sent.
-    #[must_use = "the reservation must be released and the operation closed as not sent"]
-    pub fn abandon(self) -> (Reservation, OperationId) {
+    /// down. Returns what the call owes, which is what its sink would have
+    /// been told had the step been dropped: the reservation to release and
+    /// the operation to close as not sent.
+    pub fn abandon(self) -> Orphan {
         drop(self.obligation.discharge());
-        (self.reservation, self.allowed.operation)
+        Orphan::given_up(
+            self.tag,
+            self.trace_id,
+            self.reservation,
+            Some(Outcome::NotSent),
+            Some(self.allowed.operation),
+        )
     }
 
     /// Gate 7, before the send: the node's revocation copy as it is now.

@@ -17,9 +17,9 @@
 //!   operation to close. See [`Reserved::watched`](crate::Reserved::watched)
 //!   and [`Forward::watched`](crate::Forward::watched).
 //! - **It counts what nobody was told about.** A value dropped with no sink,
-//!   or with a sink that panicked, adds one to [`abandoned`]. So does a
-//!   refusal or a pause whose reservation was never read: those are results,
-//!   handed over in one piece, and have no sink.
+//!   or with a sink that did not take the debt, adds one to [`abandoned`].
+//!   So does a refusal or a pause whose reservation was never read: those
+//!   are results, handed over in one piece, and have no sink.
 //!
 //! A value passed to [`std::mem::forget`] is never dropped, so it is neither
 //! handed on nor counted. Nothing in safe Rust can prevent that.
@@ -40,8 +40,8 @@ static ABANDONED: AtomicU64 = AtomicU64::new(0);
 /// How many values in this process were dropped while they still held a
 /// budget reservation nobody had been told about: a step or a forward with
 /// no [`OrphanSink`] that was not continued or ended, a step or a forward
-/// whose sink panicked, or a refusal or pause whose reservation was never
-/// read.
+/// whose sink gave the debt back or panicked, or a refusal or pause whose
+/// reservation was never read.
 ///
 /// A correct adapter keeps this at zero. Export it as a metric and alert on
 /// any increase: each count is a reservation that was not released and may
@@ -53,10 +53,15 @@ pub fn abandoned() -> u64 {
 
 /// What a call still owed when the value that held it was dropped.
 ///
-/// An [`OrphanSink`] receives one for each such call. Whoever receives it
-/// does what the adapter would have done had the call ended through this
-/// crate: deal with the reservation as [`Orphan::budget`] says, and report
+/// An [`OrphanSink`] receives one for each such call, and a step that is
+/// given up on purpose returns one: see
+/// [`Admitted::abandon`](crate::Admitted::abandon). Whoever holds it does
+/// what the adapter would have done had the call ended through this crate:
+/// deal with the reservation as [`Orphan::budget`] says, and report
 /// [`Orphan::outcome`] to the Engine.
+///
+/// A debt is paid once. An `Orphan` cannot be cloned, so that a sink which
+/// hands it to two workers has to do so on purpose.
 ///
 /// | The call was dropped | Budget | Outcome | Operation |
 /// |---|---|---|---|
@@ -69,7 +74,8 @@ pub fn abandoned() -> u64 {
 /// nothing. This crate cannot know that: once the payload has left a
 /// [`Forward`](crate::Forward), only [`Dispatched::not_sent`](crate::Dispatched::not_sent)
 /// says so.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "this is a reservation to deal with and an outcome to report"]
 pub struct Orphan {
     tag: CallTag,
     trace_id: TraceId,
@@ -79,6 +85,24 @@ pub struct Orphan {
 }
 
 impl Orphan {
+    /// What a step that is given up on purpose owes. Nothing of the call
+    /// can have been sent to a backend, so the reservation is released.
+    pub(crate) fn given_up(
+        tag: CallTag,
+        trace_id: &TraceId,
+        reservation: Reservation,
+        outcome: Option<Outcome>,
+        operation: Option<OperationId>,
+    ) -> Self {
+        Self {
+            tag,
+            trace_id: trace_id.clone(),
+            budget: Budget::Release(reservation),
+            outcome,
+            operation,
+        }
+    }
+
     /// The tag the call carried to the Engine, if the Engine was asked. An
     /// Engine that is still working on the request knows the call by it.
     #[must_use]
@@ -119,10 +143,22 @@ impl Orphan {
 /// The sink is called from a destructor, on whatever thread dropped the
 /// call, and possibly while that thread is unwinding from a panic. It must
 /// return quickly and must not block: push the [`Orphan`] onto a queue that
-/// a task of the adapter drains. If it panics, the panic is caught and the
-/// call is counted by [`abandoned`] instead. A build that aborts on a panic
-/// aborts here too.
-pub type OrphanSink = Arc<dyn Fn(Orphan) + Send + Sync>;
+/// a task of the adapter drains.
+///
+/// **A sink that cannot take the debt gives it back.** Return
+/// `Err(orphan)` when the queue is full or closed, or when its lock is
+/// poisoned. The call is then counted by [`abandoned`], so the metric moves
+/// exactly when debts are being lost: at shutdown, or after the task that
+/// drains the queue has died. A sink that swallows the failure and returns
+/// `Ok(())` hides the loss.
+///
+/// **A sink must never panic.** The release profile of this workspace
+/// aborts on a panic, so a sink that panics there takes the node down, and
+/// every other call in flight with it, told or not. Where a panic unwinds
+/// instead, it is caught and the call is counted, but anything the sink
+/// held locked stays poisoned. Use `try_send` and `try_lock` and return
+/// the error; do not `unwrap` either.
+pub type OrphanSink = Arc<dyn Fn(Orphan) -> Result<(), Orphan> + Send + Sync>;
 
 /// A sink together with what it is to be told.
 struct Watch {
@@ -277,7 +313,15 @@ impl Drop for Duty {
         }
         let told = self.watch.take().is_some_and(|watch| {
             let Watch { sink, orphan } = *watch;
-            catch_unwind(AssertUnwindSafe(|| sink(orphan))).is_ok()
+            match catch_unwind(AssertUnwindSafe(|| sink(orphan))) {
+                Ok(taken) => taken.is_ok(),
+                Err(payload) => {
+                    // Dropping a panic's payload runs code the sink's author
+                    // chose, and a second panic in a destructor aborts.
+                    std::mem::forget(payload);
+                    false
+                }
+            }
         });
         if !told {
             ABANDONED.fetch_add(1, Ordering::Relaxed);

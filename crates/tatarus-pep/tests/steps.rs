@@ -100,7 +100,7 @@ fn the_steps_carry_the_token_facts_and_the_freshness_to_the_engine_request() {
     assert_eq!(step.token(), Some(&facts()));
     assert_eq!(step.freshness(), Freshness::Warning);
     assert!(step.tree_is_live());
-    assert_eq!(step.abandon(), RESERVATION);
+    assert_eq!(step.abandon().budget(), Budget::Release(RESERVATION));
 }
 
 #[test]
@@ -116,8 +116,10 @@ fn every_call_gets_its_own_tag_and_no_tag_is_zero() {
         assert_eq!(tag.wire() >> 127, 1);
     }
     assert_eq!(first.tag().wire() >> 64, second.tag().wire() >> 64);
-    assert_eq!(first.abandon(), RESERVATION);
-    assert_eq!(second.abandon(), RESERVATION);
+    let (first_tag, second_tag) = (first.tag(), second.tag());
+    // A call given up names itself by the tag the Engine was sent.
+    assert_eq!(first.abandon().tag(), first_tag);
+    assert_eq!(second.abandon().tag(), second_tag);
 }
 
 fn policy_error(refused: &Refused) {
@@ -259,7 +261,10 @@ fn an_allowed_call_names_what_the_node_must_look_up_again() {
     assert_eq!(step.target(), &dangerous_tool());
     assert_eq!(step.token(), Some(&facts()));
     assert!(!format!("{step:?}").contains(PAYLOAD));
-    assert_eq!(step.abandon(), (RESERVATION, operation()));
+    let given_up = step.abandon();
+    assert_eq!(given_up.budget(), Budget::Release(RESERVATION));
+    assert_eq!(given_up.outcome(), Some(Outcome::NotSent));
+    assert_eq!(given_up.operation(), Some(&operation()));
 }
 
 #[test]
@@ -379,6 +384,9 @@ fn giving_a_call_up_returns_the_reservation_to_release() {
         .unwrap()
         .admit(Ok(AdmissionAnswer::Admitted(RESERVATION)))
         .unwrap();
-    assert_eq!(reserved.abandon(), RESERVATION);
-    assert_eq!(admitted(&call).abandon(), RESERVATION);
+    assert_eq!(reserved.abandon().budget(), Budget::Release(RESERVATION));
+    assert_eq!(
+        admitted(&call).abandon().budget(),
+        Budget::Release(RESERVATION)
+    );
 }

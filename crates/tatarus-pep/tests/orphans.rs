@@ -32,7 +32,10 @@ fn recorder() -> (OrphanSink, Arc<Mutex<Vec<Orphan>>>) {
     let told = Arc::new(Mutex::new(Vec::new()));
     let sink: OrphanSink = {
         let told = Arc::clone(&told);
-        Arc::new(move |orphan| told.lock().unwrap().push(orphan))
+        Arc::new(move |orphan| {
+            told.lock().unwrap().push(orphan);
+            Ok(())
+        })
     };
     (sink, told)
 }
@@ -40,6 +43,11 @@ fn recorder() -> (OrphanSink, Arc<Mutex<Vec<Orphan>>>) {
 /// Takes everything the sink was told so far.
 fn take(told: &Mutex<Vec<Orphan>>) -> Vec<Orphan> {
     std::mem::take(&mut *told.lock().unwrap())
+}
+
+/// Takes the tags of the calls a sink was asked about so far.
+fn take_tags(asked: &Mutex<Vec<CallTag>>) -> Vec<CallTag> {
+    std::mem::take(&mut *asked.lock().unwrap())
 }
 
 /// Gates 1 to 3, first half, with the call watched from the reservation on.
@@ -103,7 +111,18 @@ fn assert_told(
 ) {
     let orphans = take(told);
     assert_eq!(orphans.len(), 1, "{what}: {orphans:?}");
-    let orphan = &orphans[0];
+    assert_owes(&orphans[0], what, tag, budget, outcome, named);
+}
+
+/// What `orphan` must say about the call tagged `tag`.
+fn assert_owes(
+    orphan: &Orphan,
+    what: &str,
+    tag: CallTag,
+    budget: Budget,
+    outcome: Option<Outcome>,
+    named: bool,
+) {
     assert_eq!(orphan.tag(), tag, "{what}");
     assert_eq!(orphan.trace_id(), &trace(), "{what}");
     assert_eq!(orphan.budget(), budget, "{what}");
@@ -208,12 +227,20 @@ fn a_dropped_call_tells_its_sink_once_and_a_finished_call_tells_it_nothing() {
 
     // ---- Every way a watched call ends through the crate. The sink hears
     // nothing: the result carries the debt, and the adapter reads it.
-    assert_eq!(reserved(&call, &sink).abandon(), RESERVATION);
-    assert_eq!(admitted(&call, &sink).abandon(), RESERVATION);
-    assert_eq!(
-        cleared(admitted(&call, &sink), harmless_tool()).abandon(),
-        (RESERVATION, operation())
-    );
+
+    // A step given up on purpose hands back what a drop of the same step
+    // tells the sink, so the two paths owe the same.
+    let given_up = reserved(&call, &sink).abandon();
+    assert_ne!(given_up.tag(), first_tag, "each call has its own tag");
+    assert_owes(&given_up, "reserved", given_up.tag(), release, None, false);
+    let step = admitted(&call, &sink);
+    let tag = step.tag();
+    let not_sent = Some(Outcome::NotSent);
+    assert_owes(&step.abandon(), "admitted", tag, release, not_sent, false);
+    let step = admitted(&call, &sink);
+    let tag = step.tag();
+    let given_up = cleared(step, harmless_tool()).abandon();
+    assert_owes(&given_up, "cleared", tag, release, not_sent, true);
 
     let failed_rules = reserved(&call, &sink)
         .route_rules(Ok(RouteRules::Fail))
@@ -318,11 +345,51 @@ fn a_dropped_call_tells_its_sink_once_and_a_finished_call_tells_it_nothing() {
     assert_eq!(take(&told), []);
     assert_eq!(abandoned(), 1);
 
-    // A sink that panics has not been told. The panic stops there.
+    // A sink that cannot take the debt gives it back, and the call is
+    // counted: a queue that is full or closed must move the metric.
+    let returned = Arc::new(Mutex::new(Vec::new()));
+    let closed: OrphanSink = {
+        let returned = Arc::clone(&returned);
+        Arc::new(move |orphan: Orphan| {
+            returned.lock().unwrap().push(orphan.tag());
+            Err(orphan)
+        })
+    };
+    let step = admitted(&call, &closed);
+    let tag = step.tag();
+    drop(step);
+    assert_eq!(take_tags(&returned), [tag], "the sink was asked once");
+    assert_eq!(abandoned(), 2);
+    let (_payload, held) = forward_to(harmless_tool())
+        .watched(Arc::clone(&closed))
+        .dispatch();
+    drop(held);
+    assert_eq!(take_tags(&returned).len(), 1);
+    assert_eq!(abandoned(), 3);
+
+    // A sink that takes the debt after one that could not is not counted.
+    drop(reserved(&call, &closed).watched(Arc::clone(&sink)));
+    assert_eq!(take(&told).len(), 1);
+    assert_eq!(take_tags(&returned), []);
+    assert_eq!(abandoned(), 3);
+
+    // A sink that panics has not been told. Where a panic unwinds, it
+    // stops there and the call is counted.
     let failing: OrphanSink = Arc::new(|_| panic!("the queue is gone"));
     drop(reserved(&call, &failing));
-    assert_eq!(abandoned(), 2);
+    assert_eq!(abandoned(), 4);
     let (_payload, held) = forward_to(harmless_tool()).watched(failing).dispatch();
     drop(held);
-    assert_eq!(abandoned(), 3);
+    assert_eq!(abandoned(), 5);
+
+    // The same while the thread that dropped the call is itself unwinding:
+    // the thread's own panic goes on, and the call is counted.
+    let worker = std::thread::spawn(|| {
+        let failing: OrphanSink = Arc::new(|_| panic!("the queue is gone"));
+        let call = ordinary_call();
+        let _held = reserved(&call, &failing);
+        panic!("the adapter failed while it held the call");
+    });
+    assert!(worker.join().is_err());
+    assert_eq!(abandoned(), 6);
 }

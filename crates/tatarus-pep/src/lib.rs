@@ -74,9 +74,11 @@
 //!    [`Refused::operation`]. A step or a forward that is dropped before the
 //!    call ended, as a cancelled future drops it, hands what it owed to the
 //!    [`OrphanSink`] the adapter named: see [`Reserved::watched`] and
-//!    [`Orphan`]. One dropped with no sink is counted by [`abandoned`], and
-//!    so is a refusal or a pause whose reservation nobody read. A value
-//!    passed to [`std::mem::forget`] escapes both.
+//!    [`Orphan`]. A step given up on purpose returns the same debt: see
+//!    [`Admitted::abandon`]. One dropped with no sink, or with a sink that
+//!    could not take the debt, is counted by [`abandoned`], and so is a
+//!    refusal or a pause whose reservation nobody read. A value passed to
+//!    [`std::mem::forget`] escapes both.
 //!
 //! # Where the specification leaves a choice
 //!
