@@ -1,0 +1,14 @@
+# TatarusGate code ownership
+# Changes to these paths require review from the named owners.
+
+# Platform floor, trust services, key management, release pipeline
+# Require two reviewers (enforced by branch protection).
+/deny.toml                    @aisecnomad
+/.github/workflows/release.yml @aisecnomad
+/rust-toolchain.toml          @aisecnomad
+
+# Security regression pack
+/tests/security/              @aisecnomad
+
+# CI/CD
+/.github/                     @aisecnomad

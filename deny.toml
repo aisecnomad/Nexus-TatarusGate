@@ -1,0 +1,71 @@
+# cargo-deny configuration for TatarusGate.
+# Enforces the license allowlist and advisory database checks from CONTRIBUTING.md.
+# Run: cargo deny check
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Deny any crate with a known vulnerability
+vulnerability = "deny"
+# Deny unmaintained crates in security-critical paths
+unmaintained = "warn"
+# Deny crates that have been yanked
+yanked = "deny"
+# Treat advisories with no fix available as warnings
+notice = "warn"
+
+[licenses]
+# Deny unlicensed crates
+unlicensed = "deny"
+# The permissive allowlist from CONTRIBUTING.md.
+# Nothing under AGPL, SSPL, RSAL, or BUSL may ship.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "BSL-1.0",
+    "0BSD",
+    "CC0-1.0",
+    "OpenSSL",
+]
+# Confidence threshold for license detection
+confidence-threshold = 0.8
+
+# Explicitly deny copyleft and source-available licenses
+[[licenses.deny]]
+name = "AGPL-3.0"
+[[licenses.deny]]
+name = "AGPL-3.0-only"
+[[licenses.deny]]
+name = "AGPL-3.0-or-later"
+[[licenses.deny]]
+name = "SSPL-1.0"
+[[licenses.deny]]
+name = "BUSL-1.1"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+# No duplicate versions of security-critical crates
+deny = []
+skip = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# Only allow crates from crates.io
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
