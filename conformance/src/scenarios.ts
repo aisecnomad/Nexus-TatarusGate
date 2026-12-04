@@ -1,6 +1,8 @@
 import { approvalCode } from "./sha256.ts";
 import { approvalDigest } from "./approval.ts";
 import { decide, approvalSubjectFor, type Call, type Decision } from "./decide.ts";
+import { encodeCall } from "./fixture.ts";
+import type { Json } from "./canonical.ts";
 import type { ExchangeInput, Token, Tree } from "./delegation.ts";
 import type { Rule } from "./policy.ts";
 
@@ -534,6 +536,7 @@ export function decisionVectors(): Array<{
   id: string;
   group: string;
   expect: Scenario["expect"];
+  input: Json;
   result: { decision: string; http: number; reason: string; tainted: boolean; holds: string[] };
 }> {
   return scenarios.map((scenario) => {
@@ -542,6 +545,7 @@ export function decisionVectors(): Array<{
       id: scenario.id,
       group: scenario.group,
       expect: scenario.expect,
+      input: encodeCall(scenario.call),
       result: {
         decision: decision.decision,
         http: decision.http,

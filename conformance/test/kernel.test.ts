@@ -9,6 +9,7 @@ import { evaluatePolicy } from "../src/policy.ts";
 import { GENESIS, reserve, verifyChain } from "../src/receipt.ts";
 import { hmacSha256, sha256Hex, toHex } from "../src/sha256.ts";
 import { decide, spotlight } from "../src/decide.ts";
+import { decodeCall, FixtureError } from "../src/fixture.ts";
 import {
   ALICE,
   FINOPS,
@@ -213,6 +214,24 @@ test("the published JSON vectors match the kernel", () => {
   const published = JSON.parse(readFileSync(new URL("../vectors/decisions.json", import.meta.url), "utf8"));
   assert.equal(published.profile, "safe-integer");
   assert.deepEqual(published.vectors, decisionVectors());
+});
+
+test("a parsed vector decides the same way as the scenario that wrote it", () => {
+  for (const vector of decisionVectors()) {
+    const parsed = JSON.parse(JSON.stringify(vector.input));
+    const decision = decide(decodeCall(parsed));
+    assert.equal(decision.decision, vector.result.decision, vector.id);
+    assert.equal(decision.http, vector.result.http, vector.id);
+    assert.equal(decision.reason, vector.result.reason, vector.id);
+    assert.equal(decision.tainted, vector.result.tainted, vector.id);
+    assert.deepEqual(decision.holds, vector.result.holds, vector.id);
+  }
+});
+
+test("a vector with an unknown field is refused", () => {
+  const input = decisionVectors()[0]?.input;
+  assert.ok(input && typeof input === "object" && !Array.isArray(input));
+  assert.throws(() => decodeCall({ ...input, grant: true }), FixtureError);
 });
 
 test("every published scenario meets its expected verdict", () => {

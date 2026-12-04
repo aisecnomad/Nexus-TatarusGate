@@ -28,10 +28,10 @@ The rules are the ones the architecture pins down outside the model.
 - Every decision seals a hash-chained receipt. Rewriting the decision breaks the chain.
 
 `npm test` in this directory runs the vectors. `conformance/vectors/decisions.json`
-is the same verdicts as JSON, so a Rust or Go test can replay them without Node.
-Numbers in those vectors stay inside the safe-integer range. The shared rule for
-values at or above 2^53 is ballot V9 and is not frozen here until that ballot
-is approved.
+holds each scenario's full call and its verdict. A Rust or Go implementation
+parses `input`, runs its own decision function, and compares `result`. The
+parser refuses unknown keys. Numbers stay inside the safe-integer range until
+ballot V9 is approved.
 
 The repository `LICENSE` is MIT. The architecture document also says the
 product's own code is Apache-2.0. This package follows the licence file already

@@ -6,3 +6,4 @@ export * from "./approval.ts";
 export * from "./receipt.ts";
 export * from "./decide.ts";
 export * from "./scenarios.ts";
+export * from "./fixture.ts";
