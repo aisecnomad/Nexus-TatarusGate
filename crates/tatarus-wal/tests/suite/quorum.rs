@@ -465,6 +465,53 @@ async fn a_replica_task_that_panics_is_a_failure_and_not_a_hang() {
     assert!(started.elapsed() < Duration::from_millis(GENEROUS_MS / 2));
 }
 
+#[tokio::test]
+async fn a_replica_task_that_panics_fails_its_own_slot_and_no_other() {
+    // The panic is the second replica's. Charged to the first slot still
+    // waiting, it would drop the first replica's acknowledgement and leave the
+    // panicked slot waiting, so the quorum of two would be missed until the
+    // deadline although two replicas answer.
+    let (client, _) = quorum_client(
+        vec![
+            Script::Ack { delay_ms: 40 },
+            Script::Panic { delay_ms: 1 },
+            Script::Ack { delay_ms: 40 },
+        ],
+        GENEROUS_MS,
+    );
+    let started = std::time::Instant::now();
+    let durable = client.append(&a_record()).await.unwrap();
+    assert!(started.elapsed() < Duration::from_millis(GENEROUS_MS / 2));
+    assert_eq!(
+        acked(&durable),
+        [replica_id(0), replica_id(2)].into_iter().collect()
+    );
+}
+
+#[tokio::test]
+async fn two_panics_among_three_replicas_make_the_quorum_impossible_at_once() {
+    // A panic is a failure of its own slot. Counted for nobody, the two slots
+    // would go on waiting and the client would take the third replica's
+    // acknowledgement into a count that is already lost.
+    let (client, _) = quorum_client(
+        vec![
+            Script::Panic { delay_ms: 1 },
+            Script::Panic { delay_ms: 1 },
+            Script::Ack { delay_ms: 300 },
+        ],
+        GENEROUS_MS,
+    );
+    let error = client.append(&a_record()).await.unwrap_err();
+    assert!(matches!(
+        error,
+        WalError::NoQuorum {
+            acked: 0,
+            needed: 2,
+            cause: NoQuorumCause::TooManyFailures
+        }
+    ));
+}
+
 // ---- Single replica -------------------------------------------------------
 
 #[tokio::test]

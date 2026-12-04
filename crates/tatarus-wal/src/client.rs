@@ -36,7 +36,7 @@
 //! The deadline is a monotonic duration measured from the call, not a
 //! wall-clock comparison: nothing here depends on what the date is.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -611,17 +611,23 @@ impl WalClient {
         );
         let record = Arc::new(record.clone());
         let mut tasks: JoinSet<(usize, Result<ReplicaAck, TransportError>)> = JoinSet::new();
+        // A task that panics returns no slot of its own, so the slot is kept
+        // by the task's identity. Charging the panic to some other slot would
+        // drop that replica's acknowledgement and leave the panicked slot
+        // waiting.
+        let mut slot_of_task: HashMap<tokio::task::Id, usize> = HashMap::new();
         for (slot, replica) in replicas.iter().enumerate() {
             let transport = self.transport.clone();
             let replica = replica.clone();
             let record = record.clone();
-            tasks.spawn(async move {
+            let task = tasks.spawn(async move {
                 let call = transport.append(&replica, &record, deadline);
                 let result = tokio::time::timeout_at(deadline, call)
                     .await
                     .unwrap_or(Err(TransportError::Deadline));
                 (slot, result)
             });
+            slot_of_task.insert(task.id(), slot);
         }
         let outcome = loop {
             match tally.status() {
@@ -650,7 +656,12 @@ impl WalClient {
                 }
                 Ok(Some(Err(error))) => {
                     tracing::warn!(%error, "a replica task ended abnormally");
-                    tally.fail_unattributed();
+                    match slot_of_task.get(&error.id()) {
+                        Some(&slot) => tally.fail(slot),
+                        // Every task was entered above, so this cannot
+                        // happen. The count can only go down.
+                        None => tally.fail_unattributed(),
+                    }
                 }
             }
         };
