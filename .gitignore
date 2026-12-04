@@ -44,5 +44,3 @@ dist/
 *.sock
 *.wal
 *.spool
-
-/target/
