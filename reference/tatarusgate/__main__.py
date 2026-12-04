@@ -1,7 +1,6 @@
 import argparse
 import json
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -11,7 +10,16 @@ from opentelemetry.sdk.trace.export import ConsoleSpanExporter
 from . import evidence, lab
 from .backend import CatalogServer
 from .gateway import Server
+from .identity import is_canonical_txn
 from .tracing import Tracing
+
+DEMO_TXN = "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+
+
+def transaction_argument(value: str) -> str:
+    if not is_canonical_txn(value):
+        raise argparse.ArgumentTypeError("expected del- followed by a canonical lowercase UUID")
+    return value
 
 
 def main():
@@ -29,10 +37,10 @@ def main():
                              help="write OpenTelemetry spans as JSON lines to standard error")
     call = cmd.add_parser("call")
     call.add_argument("--port", type=int, default=9443)
-    call.add_argument("--txn", default="demo")
+    call.add_argument("--txn", type=transaction_argument, default=DEMO_TXN)
     call.add_argument("--protocol", choices=["MCP", "A2A"], default="MCP")
     call.add_argument("--list", action="store_true")
-    cmd.add_parser("revoke").add_argument("txn")
+    cmd.add_parser("revoke").add_argument("txn", type=transaction_argument)
     cmd.add_parser("export")
     verify = cmd.add_parser("verify")
     verify.add_argument("--public-key", type=Path)
@@ -69,8 +77,6 @@ def main():
         print(json.dumps({"status": status, "response": response, "receipt": receipt}))
         return int(status != 200)
     elif args.command == "revoke":
-        if not re.fullmatch("[a-zA-Z0-9_-]{1,96}", args.txn):
-            parser.error("invalid transaction identifier")
         key = serialization.load_pem_private_key((node / "audit.key").read_bytes(), None)
         with evidence.transaction(node / "evidence.db", write=True) as conn:
             conn.execute("INSERT OR IGNORE INTO revoked VALUES (?)", (args.txn,))
