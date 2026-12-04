@@ -6,18 +6,18 @@ check it yourself. Numbers come from runs in one container (4 CPUs, Rust
 hardware key store. If this page and the code disagree, the code is right: fix
 the page.
 
-**Verified on commit 2871a1f, on Rust 1.97.0 (the workspace minimum) and on
+**Verified on commit d21e80c, on Rust 1.97.0 (the workspace minimum) and on
 Rust 1.100.0 (the version pinned by the `rust-toolchain.toml` of upstream
 agentgateway at its commit `b22a72a`):** `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets --locked -- -D warnings` and
-`cargo test --workspace --locked` pass on both, with 1,668 tests on each, none
-ignored and no failures. (The 25 tests since 10c4062 are the large-number rule
+`cargo test --workspace --locked` pass on both, with 1,669 tests on each, none
+ignored and no failures. (The 26 tests since 10c4062 are the large-number rule
 below, 14 in `tatarus-canon` and 1 in `tatarus-policy`, the 7 identifier
-properties and the trust-tier test of `tatarus-core` and the 2 HTTP/2 reset-flood tests of `tatarus-net`, both described in the [security review](security-review.md).
-The commits after 2871a1f change documents only.) On the same tree `python3 tools/traceability/validate.py`
+properties and the trust-tier test of `tatarus-core` and the 3 HTTP/2 flood tests of `tatarus-net`, both described in the [security review](security-review.md).
+The commits after d21e80c change documents only.) On the same tree `python3 tools/traceability/validate.py`
 accepts the requirements register (3,889 requirements in 23 files),
 `coverage.py --check` finds the coverage report current, and the 29 unit tests
-of the traceability tools pass (run on the tree of the commit that follows 2871a1f; the tools were not changed by it).
+of the traceability tools pass (run on the tree of the commit that follows d21e80c; the tools were not changed by it).
 
 ## Reproduce
 
@@ -171,7 +171,7 @@ reviewer found and nobody fixed is in [known limits](known-limits.md).
 | `tatarus-canon` | Strict JSON parser and RFC 8785 canonical form | 156 | 4,448 |
 | `tatarus-crypto` | Signing, verification, hashing and key custody classes over aws-lc-rs | 197 | 6,944 |
 | `tatarus-trust` | Signed statements (DSSE), pinned roots, thresholds of distinct people, rollback protection | 109 | 5,230 |
-| `tatarus-net` | Mutual TLS 1.3 with SPIFFE identities, bounded HTTP server and client, Unix sockets | 192 | 6,896 |
+| `tatarus-net` | Mutual TLS 1.3 with SPIFFE identities, bounded HTTP server and client, Unix sockets | 193 | 6,896 |
 | `tatarus-devpki` | Development-only certificate authority for tests | 12 | 903 |
 | `tatarus-policy` | Cedar evaluation; a verified permit is a type only an evaluation can build | 209 | 7,799 |
 | `tatarus-schema` | Fail-closed JSON Schema subset and the typed projection policy reads | 147 | 3,425 |
@@ -179,7 +179,7 @@ reviewer found and nobody fixed is in [known limits](known-limits.md).
 | `tatarus-wal` | Framed log, signed statements, replica server, quorum client, reconciliation | 211 | 5,311 |
 | `tatarus-registry` | The signed Registry: entries, two-reviewer load, drift verdicts | 203 | 3,335 |
 
-The test counts are what `cargo test -p <crate>` reports at 2871a1f (`tatarus-core`, `tatarus-net` and `tatarus-mcp` recounted there; the other rows at 7c3f23f, which later commits did not change), unit, integration and documentation tests together; they add up to the 1,668 above. (Two entries, `tatarus-core` and `tatarus-crypto`, were one behind before this recount.) The source-line counts were taken before the large-number rule and are not recounted: `tatarus-canon` has since gained `src/spelling.rs` and its source is now 4,835 lines by `cat crates/tatarus-canon/src/*.rs | wc -l`, a method that counts more than the column does.
+The test counts are what `cargo test -p <crate>` reports at d21e80c (`tatarus-core`, `tatarus-net` and `tatarus-mcp` recounted there; the other rows at 7c3f23f, which later commits did not change), unit, integration and documentation tests together; they add up to the 1,669 above. (Two entries, `tatarus-core` and `tatarus-crypto`, were one behind before this recount.) The source-line counts were taken before the large-number rule and are not recounted: `tatarus-canon` has since gained `src/spelling.rs` and its source is now 4,835 lines by `cat crates/tatarus-canon/src/*.rs | wc -l`, a method that counts more than the column does.
 
 ## What is not on this branch
 
