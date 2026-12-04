@@ -103,36 +103,31 @@ TatarusGate uses [Cedar](https://www.cedarpolicy.com/) for policy. A policy bund
 
 ### A simple team policy
 
-```cedar
-// tg:scenario read-only-permit
-// Allow the assistant agent to call read-only tools.
-// The action class is the Registry grant in context, not the tool's own metadata.
-permit(
-  principal == Agent::"assistant-v1",
-  action == Action::"tool_call",
-  resource
-)
-when {
-  context has action_class &&
-  context.action_class == "read_only"
-};
+The example below is one team bundle, loaded under the namespace `demo`. Its names are those of the policy schema in the [Policy Guide](policy-guide.md#the-tatarusgate-policy-model). A rule that needs approval is a `forbid` annotated `@effect("require_approval")`. A restricting rule applies when a fact is missing: a tool with no recorded class is in every high-impact class, so the second rule holds it.
 
-// tg:scenario financial-requires-approval
-// Require approval for any financial action.
-// Stock Cedar skips a forbid whose condition errors, so a missing approval
-// record must make this condition true. It must not be an attribute error.
-forbid(
-  principal,
-  action == Action::"tool_call",
-  resource
+```cedar
+// Team bundle, namespace demo.
+// Allow the assistant agent to call read-only tools.
+@id("assistant-read-only")
+permit (
+    principal == Tatarus::Agent::"spiffe://prod.example/ns/demo/sa/assistant",
+    action == Tatarus::Action::"tools/call",
+    resource
 )
-when {
-  context has action_class &&
-  context.action_class == "financial" &&
-  (if context has approval && context.approval has status
-   then context.approval.status != "approved"
-   else true)
-};
+when { resource.effect == "read_only" };
+
+// Hold every financial transaction for approval by the finance leads on duty.
+@id("financial-needs-approval")
+@effect("require_approval")
+@approvers("group:finance-leads")
+@rota("finance-oncall")
+forbid (
+    principal,
+    action == Tatarus::Action::"tools/call",
+    resource
+)
+when { resource.classes.contains("financial_transaction") }
+unless { context.approved_rules.contains("demo::financial-needs-approval") };
 ```
 
 ### Deploy the policy

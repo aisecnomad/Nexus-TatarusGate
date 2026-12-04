@@ -47,7 +47,7 @@ class PublishedStatements(unittest.TestCase):
         body = read("docs/policy-guide.md")
         for name in (
             "code_execution",
-            "financial",
+            "financial_transaction",
             "production_filesystem",
             "production_database",
             "external_sink",

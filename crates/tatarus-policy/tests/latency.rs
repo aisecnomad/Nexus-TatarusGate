@@ -48,8 +48,8 @@ use tatarus_core::{
 };
 use tatarus_policy::{
     ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleSource, BundleVersion, CallContext, Decision,
-    DecisionInput, PlatformFloor, PolicyAction, PolicySchema, PolicyStore, Principal, TeamPolicy,
-    Tool, VerifiedApprovals, evaluate,
+    DecisionInput, Denial, DenialDetail, PlatformFloor, PolicyAction, PolicySchema, PolicyStore,
+    Principal, TeamPolicy, Tool, VerifiedApprovals, evaluate,
 };
 
 /// A bundle size: how many rules the floor has, and how many each team has.
@@ -447,18 +447,19 @@ fn the_denials_that_are_timed_are_decisions_and_not_errors() {
     // deny, and a fast one. Each timed denial names the rule that made it,
     // or the team none of whose permits matched.
     let store = store(SIZES[0]);
-    let denied_by = |name: &str| {
+    let denial_of = |name: &str| -> Denial {
         let (_, _, input) = requests()
             .into_iter()
             .find(|(request, _, _)| *request == name)
             .unwrap();
         match evaluate(&store, &input) {
-            Decision::Deny(denial) => format!("{denial:?}"),
+            Decision::Deny(denial) => denial,
             other @ (Decision::Allow(_) | Decision::RequireApproval(_)) => {
                 panic!("{name}: {other:?}")
             }
         }
     };
+    let denied_by = |name: &str| format!("{:?}", denial_of(name));
     assert!(
         denied_by("refund over the team's limit, denied").contains("refund-limit"),
         "{}",
@@ -469,9 +470,14 @@ fn the_denials_that_are_timed_are_decisions_and_not_errors() {
         "{}",
         denied_by("taint unknown, denied by the floor")
     );
-    let no_permit = denied_by("no permit matches, denied");
-    assert!(!no_permit.contains("PolicyError"), "{no_permit}");
-    assert!(!no_permit.contains("RequestInvalid"), "{no_permit}");
+    // The detail is required, not only the absence of an error: a request
+    // that never reached a rule, for a namespace with no bundle say, is also
+    // a deny, and it takes a fraction of the time.
+    let no_permit = denial_of("no permit matches, denied");
+    assert!(
+        matches!(no_permit.detail(), DenialDetail::NoPermit { .. }),
+        "{no_permit:?}"
+    );
 }
 
 fn setting(name: &str, default: u64) -> u64 {
