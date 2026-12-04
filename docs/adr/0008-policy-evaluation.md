@@ -55,10 +55,16 @@ re-checked. The OPA advisor is also not built.
 
 The loader's analysis is sound for the cases it checks and says so when it
 cannot check one: at most 10 optional-attribute paths per rule, all
-combinations checked. Two fail-open forms are accepted and pinned by tests
-(a permit limited by an `unless` clause, and a forbid with an unrelated
-alternative). A `Permit` is bound to its request by `covers`, which the
-dispatcher must call. See [known limits](../kernel/known-limits.md).
+combinations checked. A call chooses which optional arguments it carries, so
+a rule that tests one with `has` loads only in a form where leaving the
+argument out cannot make a forbid or an approval rule match less, or a permit
+match more. Both directions are refused (`FailsOpenOnMissingValue` and
+`GrantsOnMissingValue`) and pinned by tests, including a forbid with an
+unrelated alternative and a permit limited by an `unless` clause. The cost is
+that some correct rules are refused, and that a permit meant to grant a call
+because an argument is absent cannot be written. A `Permit` is bound to its
+request by `covers`, which the dispatcher must call. See
+[known limits](../kernel/known-limits.md).
 
 ## Consequences
 
