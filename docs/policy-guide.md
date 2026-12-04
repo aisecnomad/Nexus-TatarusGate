@@ -53,6 +53,8 @@ Cedar has three policy effects:
 
 **Evaluation rule:** a request is allowed only if at least one `permit` matches and **zero** `forbid` rules match. An error during evaluation — a malformed request, a missing attribute, an exception in a condition — is treated as a **deny**, in every mode, always.
 
+Stock Cedar does not do that by itself. A policy whose condition errors is skipped, and a skipped `forbid` does not forbid. If any `permit` still matches, the decision is **Allow**. Every example below is written so the restrictive outcome is a condition that evaluates to `true`, including when the optional attribute is absent. The Engine also denies when evaluation reports an error. Both are required: a guarded condition, and deny-on-error. Do not write `||` as a guard. When its left side is false, Cedar evaluates the right side, so `context has approval || context.approval.status == "approved"` errors on a missing record.
+
 ### The TatarusGate Policy Model
 
 Cedar's `principal`, `action`, `resource` triple maps to TatarusGate as follows:
@@ -71,8 +73,9 @@ context.taint.sensitive_data       // bool — tree carries sensitive data
 context.data_zones                 // set of zones present in the request
 context.delegation.hop_count       // int — current hop depth
 context.delegation.hop_budget      // int — remaining hops
-context.cost.accumulated_usd       // decimal — spend so far in this tree
-context.cost.this_call_usd         // decimal — estimated cost of this call
+context.cost.currency              // string — ISO 4217 code. A cap names one currency
+context.cost.accumulated_minor     // long — spend so far, in integer minor units
+context.cost.this_call_minor       // long — this call, in integer minor units
 context.action_class               // string — from the Registry entry
 context.trust_tier                 // int 0-3 — granted tier of the caller
 context.autonomy_level             // int 1-5 — granted level of the caller
@@ -149,13 +152,16 @@ A high-impact call has a durable dispatch intent in the Receipt WAL before it is
 ### Allow a Specific Agent to Call a Read-Only Tool
 
 ```cedar
-// Team policy: the inventory-reader agent may query the product catalog
+// tg:scenario catalog-read-permit
+// Team policy: the inventory-reader agent may query the product catalog.
+// `has` keeps a missing method from becoming an evaluation error.
 permit (
     principal == Agent::"spiffe://prod/ns/commerce/sa/inventory-reader",
     action == Action::"tool_call",
     resource == Tool::"product-catalog/search"
 )
 when {
+    resource has method &&
     resource.method == "read"
 };
 ```
@@ -163,75 +169,111 @@ when {
 ### Require Approval for Financial Tool Calls
 
 ```cedar
-// Team policy: any financial tool call requires human approval
+// tg:scenario financial-requires-approval
+// Team policy: any financial tool call requires human approval.
+// A missing approval record forbids. The condition does not read an
+// optional attribute unless `has` has already confirmed it.
 forbid (
     principal,
     action == Action::"tool_call",
     resource
 )
 when {
+    context has action_class &&
     context.action_class == "financial" &&
-    context.approval.status != "approved"
+    (if context has approval && context.approval has status
+     then context.approval.status != "approved"
+     else true)
 };
 ```
 
 ### Deny External Sink When Tree Is Tainted
 
 ```cedar
-// Team policy: no external sink access when carrying sensitive data
+// tg:scenario tainted-external-sink
+// Team policy: no external sink access when carrying sensitive data.
+// A missing taint record counts as tainted, so the forbid fires.
 forbid (
     principal,
     action == Action::"tool_call",
     resource
 )
 when {
+    context has action_class &&
     context.action_class == "external_sink" &&
-    context.taint.sensitive_data
+    (if context has taint && context.taint has sensitive_data
+     then context.taint.sensitive_data
+     else true)
 };
 ```
 
 ### Enforce Per-User Spend Limits
 
 ```cedar
-// Team policy: cap per-tree spend at $50
+// tg:scenario spend-cap
+// Team policy: cap per-tree financial spend at 5000 minor units (50.00 USD).
+// Cedar has no `+` or `>` on decimals; those operators error, the forbid is
+// skipped, and a matching permit allows the call. Money is integer minor units.
+// A financial call with no cost record is forbidden.
 forbid (
     principal,
     action == Action::"tool_call",
     resource
 )
 when {
-    context.cost.accumulated_usd + context.cost.this_call_usd > decimal("50.00")
+    context has action_class &&
+    context.action_class == "financial" &&
+    (if context has cost &&
+        context.cost has currency &&
+        context.cost.currency == "USD" &&
+        context.cost has accumulated_minor &&
+        context.cost has this_call_minor
+     then context.cost.accumulated_minor + context.cost.this_call_minor > 5000
+     else true)
 };
 ```
 
 ### Require Approval When Zone 3 Content Targets an External Destination
 
 ```cedar
-// Team policy: when untrusted content is present and target is external, require approval
+// tg:scenario zone3-external-approval
+// Team policy: Zone 3 content aimed at an external sink requires approval.
+// A missing zone set or a missing approval record forbids.
 forbid (
     principal,
     action == Action::"tool_call",
     resource
 )
 when {
-    context.data_zones.contains(Zone::"zone_3") &&
+    context has action_class &&
     context.action_class == "external_sink" &&
-    context.approval.status != "approved"
+    (if context has data_zones
+     then context.data_zones.contains(Zone::"zone_3")
+     else true) &&
+    (if context has approval && context.approval has status
+     then context.approval.status != "approved"
+     else true)
 };
 ```
 
 ### Limit Delegation Depth for a Specific Agent Class
 
 ```cedar
-// Team policy: research agents get at most 2 hops
+// tg:scenario hop-limit
+// Team policy: trust tier 2 and above get at most 2 hops.
+// A missing tier or hop count forbids. The tier is the Registry grant in
+// context, not an attribute the caller entity asserts.
 forbid (
     principal,
     action == Action::"delegation",
     resource
 )
 when {
-    principal.trust_tier >= 2 &&
-    context.delegation.hop_count >= 2
+    (if context has trust_tier &&
+        context has delegation &&
+        context.delegation has hop_count
+     then context.trust_tier >= 2 && context.delegation.hop_count >= 2
+     else true)
 };
 ```
 
@@ -248,14 +290,19 @@ Policy can inspect tool arguments when the route enables it. Each argument carri
 ### Argument-Level Conditions
 
 ```cedar
-// Deny a database write where the WHERE clause came from Zone 3
+// tg:scenario argument-zone
+// Deny a database write where the query's zone is missing or is Zone 3.
 forbid (
     principal,
     action == Action::"tool_call",
     resource == Tool::"postgres/execute"
 )
 when {
-    context.arguments["query"].zone == Zone::"zone_3"
+    (if context has arguments &&
+        context.arguments has query &&
+        context.arguments["query"] has zone
+     then context.arguments["query"].zone == Zone::"zone_3"
+     else true)
 };
 ```
 
@@ -264,14 +311,19 @@ when {
 For tools that operate on records (database rows, documents), policy can check ownership at the record level through the relationship store:
 
 ```cedar
-// Allow updates only to records the user owns
+// tg:scenario record-owner-permit
+// Allow updates only when the relationship store has already answered that
+// the user owns the contact. Cedar has no method calls. A missing answer
+// does not match this permit, so the default is deny.
 permit (
     principal,
     action == Action::"tool_call",
     resource == Tool::"crm/update-contact"
 )
 when {
-    context.relationships.check(principal.user, "owner", context.arguments["contact_id"])
+    context has relationships &&
+    context.relationships has user_owns_contact &&
+    context.relationships.user_owns_contact
 };
 ```
 
