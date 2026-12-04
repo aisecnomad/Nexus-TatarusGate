@@ -1,6 +1,8 @@
-//! What the loader's check for rules that fail open on a missing value
-//! decides, decided through the public interface: which rules load, and what a
-//! request that leaves an argument out gets from the rules that do.
+//! What the loader's checks for rules that fail open on a missing value
+//! decide, decided through the public interface: which rules load, and what a
+//! request that leaves an argument out gets from the rules that do. A
+//! restricting rule must not stop matching when an argument is left out, and a
+//! permit must not start to.
 
 // See the note in `permit_binding.rs`.
 #![cfg(test)]
@@ -13,7 +15,7 @@ use common::{
 use serde_json::json;
 use tatarus_core::EnforcementMode;
 use tatarus_policy::{
-    BundleOwner, DecisionInput, DenialDetail, FindingKind, TeamPolicy, evaluate, lint,
+    BundleOwner, Decision, DecisionInput, DenialDetail, FindingKind, TeamPolicy, evaluate, lint,
 };
 
 /// Whether the team bundle is refused for failing open on a missing value.
@@ -25,6 +27,19 @@ fn refused_as_fail_open(policies: &str) -> bool {
             .findings()
             .iter()
             .any(|finding| finding.kind == FindingKind::FailsOpenOnMissingValue),
+    }
+}
+
+/// Whether the team bundle is refused because a permit can match a request
+/// that leaves an argument out and not the same request with it.
+fn refused_as_grant_on_missing(policies: &str) -> bool {
+    let schema = schema();
+    match TeamPolicy::load(namespace("finance"), &source(&schema, policies, 2)) {
+        Ok(_) => false,
+        Err(error) => error
+            .findings()
+            .iter()
+            .any(|finding| finding.kind == FindingKind::GrantsOnMissingValue),
     }
 }
 
@@ -132,50 +147,119 @@ fn a_forbid_with_an_unrelated_alternative_is_refused_so_the_argument_cannot_be_l
     }
 }
 
-#[test]
-fn known_limit_a_permit_limited_by_an_unless_clause_grants_a_request_without_the_argument() {
-    // A permit is not checked: one that does not match when a value is
-    // missing grants nothing. This permit matches then, because its limit is
-    // the `unless` clause of a guarded read, so the limit is not applied to a
-    // request that leaves the amount out.
-    let permit = r#"
+/// A permit that grants a refund call, with the given conditions.
+fn refund_permit(conditions: &str) -> String {
+    format!(
+        r#"
         @id("refunds-up-to-100")
         permit (principal, action == Tatarus::Action::"tools/call", resource)
-        when { resource.name == "issue_refund" }
-        unless {
-          context.input has amount_usd &&
-          context.input.amount_usd.greaterThan(decimal("100.0000"))
-        };
-    "#;
+        {conditions};
+    "#
+    )
+}
+
+/// What a refund permit grants: an amount of 50, an amount of 900, and a call
+/// with no amount at all, in the gateway mode.
+fn grants(permit: &str) -> [bool; 3] {
     let store = store("", &[("finance", permit)]);
     let gateway = EnforcementMode::Gateway;
-    expect_allow(evaluate(
-        &store,
-        &call(json!({ "amount_usd": decimal("50.0000") }), gateway),
-    ));
-    expect_deny(evaluate(
-        &store,
-        &call(json!({ "amount_usd": decimal("900.0000") }), gateway),
-    ));
-    expect_allow(evaluate(&store, &call(json!({}), gateway)));
+    [
+        json!({ "amount_usd": decimal("50.0000") }),
+        json!({ "amount_usd": decimal("900.0000") }),
+        json!({}),
+    ]
+    .map(|arguments| {
+        matches!(
+            evaluate(&store, &call(arguments, gateway)),
+            Decision::Allow(_)
+        )
+    })
+}
 
-    // The form that applies the limit to every request.
-    let limited = r#"
-        @id("refunds-up-to-100")
-        permit (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
-          resource.name == "issue_refund" &&
-          (if context.input has amount_usd
-           then context.input.amount_usd.lessThanOrEqual(decimal("100.0000"))
-           else false)
-        };
-    "#;
-    let store = common::store("", &[("finance", limited)]);
-    expect_allow(evaluate(
-        &store,
-        &call(json!({ "amount_usd": decimal("50.0000") }), gateway),
-    ));
-    expect_deny(evaluate(&store, &call(json!({}), gateway)));
+#[test]
+fn a_permit_limited_by_an_unless_clause_is_refused_so_the_argument_cannot_be_left_out() {
+    // The limit is the `unless` clause of a guarded read, and the clause is
+    // false for a request that leaves the amount out, so the permit matches
+    // it. Whoever composes a call chooses which arguments it carries, so the
+    // limit applied to nobody who left the amount out: this loaded, and
+    // allowed a refund with no amount while it denied one of 900.
+    let permit = refund_permit(
+        r#"when { resource.name == "issue_refund" }
+           unless {
+             context.input has amount_usd &&
+             context.input.amount_usd.greaterThan(decimal("100.0000"))
+           }"#,
+    );
+    assert!(refused_as_grant_on_missing(&permit));
+}
+
+#[test]
+fn the_fail_closed_forms_of_a_permit_limit_load_and_grant_only_a_call_that_carries_the_amount() {
+    // The form the guide prescribes, the same limit written with `&&`, and the
+    // `unless` clause whose `else` is `true`. Each grants 50 and not 900, and
+    // each denies the call that leaves the amount out.
+    for conditions in [
+        r#"when {
+             resource.name == "issue_refund" &&
+             (if context.input has amount_usd
+              then context.input.amount_usd.lessThanOrEqual(decimal("100.0000"))
+              else false)
+           }"#,
+        r#"when {
+             resource.name == "issue_refund" &&
+             context.input has amount_usd &&
+             context.input.amount_usd.lessThanOrEqual(decimal("100.0000"))
+           }"#,
+        r#"when { resource.name == "issue_refund" }
+           unless {
+             if context.input has amount_usd
+             then context.input.amount_usd.greaterThan(decimal("100.0000"))
+             else true
+           }"#,
+    ] {
+        let permit = refund_permit(conditions);
+        assert!(!refused_as_grant_on_missing(&permit), "{conditions}");
+        assert_eq!(grants(&permit), [true, false, false], "{conditions}");
+    }
+}
+
+#[test]
+fn a_permit_that_a_missing_argument_can_widen_is_refused_in_every_spelling() {
+    // Each of these matches a call that leaves out the amount or the note and
+    // does not match the same call with it, for some other values of the
+    // request. The first four match only because of what is missing.
+    for conditions in [
+        // The permit is granted by the note's absence.
+        r#"when { !(context.input has note) }"#,
+        r#"unless { context.input has note }"#,
+        // The forbid form: a missing amount matches.
+        r#"when {
+             if context.input has amount_usd
+             then context.input.amount_usd.lessThanOrEqual(decimal("100.0000"))
+             else true
+           }"#,
+        r#"when {
+             (context.input has amount_usd &&
+              context.input.amount_usd.lessThanOrEqual(decimal("100.0000"))) ||
+             !(context.input has note)
+           }"#,
+        // A missing amount is decided by some other fact of the request.
+        r#"when {
+             if context.input has amount_usd
+             then context.input.amount_usd.lessThanOrEqual(decimal("100.0000"))
+             else context.boundary
+           }"#,
+        r#"unless {
+             (context.input has amount_usd &&
+              context.input.amount_usd.greaterThan(decimal("100.0000"))) ||
+             context.boundary
+           }"#,
+        // One clause in the wrong form is enough.
+        r#"when { context.input has amount_usd } unless { context.input has note }"#,
+    ] {
+        let permit = refund_permit(conditions);
+        assert!(refused_as_grant_on_missing(&permit), "{conditions}");
+    }
 }
 
 // ---- Names the schema does not declare ----------------------------------------

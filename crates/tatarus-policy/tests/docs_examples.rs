@@ -221,11 +221,11 @@ fn hold(rule: &str) -> Got {
 fn every_example_loads_without_a_finding() {
     let schema = schema();
     let all = examples();
-    // Ten on the policy guide and one on the getting-started page. A page that
-    // loses its examples must not pass by having nothing to check.
+    // Eleven on the policy guide and one on the getting-started page. A page
+    // that loses its examples must not pass by having nothing to check.
     assert_eq!(
         all.len(),
-        11,
+        12,
         "{:?}",
         all.iter().map(|e| (e.page, e.line)).collect::<Vec<_>>()
     );
@@ -375,6 +375,50 @@ fn the_refund_limit_denies_above_the_limit_and_without_an_amount() {
         }
         other @ (Decision::Allow(_) | Decision::RequireApproval(_)) => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn the_small_refunds_permit_grants_up_to_the_limit_and_nothing_without_an_amount() {
+    // No harness permit: this permit alone decides, so a refund that leaves
+    // the amount out is a deny because nothing grants it.
+    let store = store_of(&example("payments", "small-refunds"), false);
+    let refund = || {
+        call(
+            "payments",
+            "erp",
+            "issue_refund",
+            ActionClass::FinancialTransaction,
+            Effect::Additive,
+        )
+    };
+    assert_eq!(
+        decide(&store, &with_amount(refund(), "50.0000")),
+        Got::Allow
+    );
+    assert_eq!(
+        decide(&store, &with_amount(refund(), "100.0000")),
+        Got::Allow
+    );
+    assert_eq!(
+        decide(&store, &with_amount(refund(), "100.0001")),
+        Got::Deny(None)
+    );
+    assert_eq!(
+        decide(&store, &with_amount(refund(), "900.0000")),
+        Got::Deny(None)
+    );
+    // The call that leaves the amount out is not granted.
+    assert_eq!(decide(&store, &refund()), Got::Deny(None));
+
+    // Another tool is not what the permit grants.
+    let other = call(
+        "payments",
+        "erp",
+        "list_refunds",
+        ActionClass::InternalRecord,
+        Effect::ReadOnly,
+    );
+    assert_eq!(decide(&store, &other), Got::Deny(None));
 }
 
 #[test]

@@ -83,11 +83,29 @@ when {
 Four rules follow from the specification:
 
 - **A missing value restricts.** The `else` branch of a restricting rule is `true`. A rule that reads a value it cannot find must hold or deny, not pass.
-- **Guard with `if … then … else true`, and with nothing else.** `context.input has x && <condition on x>` passes strict validation, and it does not match a call that leaves `x` out. Neither does `(context.input has x && <condition on x>) || <other>`, nor `if context.input has x then <condition on x> else <other>`: a call without `x` is stopped only when `<other>` holds. The loader refuses a `forbid` or an approval rule that tests an argument with `has` in any form except the condition of an `if` whose `else` is `true` (`false` in an `unless` clause). You may join that `if` to other conditions with `&&` and `||`. The loader also refuses some correct rules, such as `(context.input has x && <condition on x>) || !(context.input has x)`, which means what the `if` means: telling that it is correct takes a solver. The validator rejects `!(context.input has x) || <condition on x>`.
+- **Guard with `if … then … else true`.** `context.input has x && <condition on x>` in a `when` clause passes strict validation, and it does not match a call that leaves `x` out. Neither does `(context.input has x && <condition on x>) || <other>`, nor `if context.input has x then <condition on x> else <other>`: a call without `x` is stopped only when `<other>` holds. Write the guard as `if … then … else true`, and as `if … then … else false` in an `unless` clause. The loader accepts a `has` test only in a form where leaving the argument out cannot stop the rule from matching, whatever else the call holds, and it refuses a `forbid` or an approval rule that tests an argument in any other form. The forms it accepts are that `if` joined to other conditions with `&&`, `||` and `!`, `!(context.input has x)` in a `when` clause, and `context.input has x && <condition on x>` in an `unless` clause. The loader also refuses some correct rules, such as `(context.input has x && <condition on x>) || !(context.input has x)`, which means what the `if` means: telling that it is correct takes a solver. The validator rejects `!(context.input has x) || <condition on x>`.
 - **Guards cover absence, not type.** A value of the wrong type never reaches a condition. The request is checked against the schema before any policy runs, and a mismatch is a deny with the reason `policy_error`.
 - **Check the spelling of a guarded name.** The loader refuses a rule that tests a name the schema does not declare with `has`, and the finding names the path, such as `context.input.amuont_usd`. (A plain read of such a name is a validation error already.) Cedar's validator accepts the `has` test and reads it as false for every call, so a restricting rule written `if context.input has amuont_usd then … else true` would apply to every call, and a rule that holds a call for approval would ask an approver about each one. Fix the spelling, or declare the argument in the schema.
 
-A `permit` is the other way round: a missing value must not grant. Write a limit in a permit as `when { if context.input has x then <the allowed case> else false }`.
+A `permit` is the other way round: a missing value must not grant. Whoever composes a call chooses which arguments it carries, so a permit must not match a call that leaves an argument out when it does not match the same call with the argument. A limit written as `unless { context.input has x && <the refused case> }` is false for a call without `x`, which gives that call the grant, and the loader refuses it. Write the limit in a `when` clause:
+
+```cedar
+// Team bundle, namespace payments.
+// Allow a refund of up to 100.00 USD. A refund that names no amount is not allowed.
+@id("small-refunds")
+permit (
+    principal,
+    action == Tatarus::Action::"tools/call",
+    resource == Tatarus::Tool::"erp/issue_refund"
+)
+when {
+    if context.input has amount_usd
+    then context.input.amount_usd.lessThanOrEqual(decimal("100.0000"))
+    else false
+};
+```
+
+The loader accepts a `has` test in a permit only in a form where leaving the argument out cannot make the permit match, and it refuses every other form. `context.input has x && <the allowed case>` in a `when` clause passes, and so does `if context.input has x then <the refused case> else true` in an `unless` clause. `!(context.input has x)` in a `when` clause and `context.input has x` in an `unless` clause do not: they grant a call because an argument is absent, and a permit cannot do that.
 
 ### How a rule asks for approval
 

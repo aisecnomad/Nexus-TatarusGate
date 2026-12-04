@@ -41,6 +41,13 @@
 //! cannot show. The cost is that some rules that are correct are refused, such
 //! as `(has a && c) || !(has a)`: they are written as
 //! `if has a then c else true`.
+//!
+//! A permit is asked the same question the other way round: can it match
+//! *more* when an attribute is left out? One that can grants a call to
+//! whoever leaves the argument out. The same three facts answer it, read in
+//! the opposite direction, so the forms differ. A restricting rule is written
+//! `if has a then c else true`, which matches a request without `a`, and a
+//! permit `if has a then c else false`, which does not.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -391,6 +398,42 @@ impl<'a> Conditions<'a> {
         }
         for body in &self.unless {
             closed &= shape(body, 0)?.stays_false;
+        }
+        Ok(!closed)
+    }
+
+    /// Whether a permit can match a request that leaves out an attribute it
+    /// tests with `has`, although the same request with the attribute does not
+    /// match, so that leaving an argument out grants a call.
+    ///
+    /// This is
+    /// [`can_match_less_when_an_attribute_is_missing`](Self::can_match_less_when_an_attribute_is_missing)
+    /// with the polarity reversed. A permit matches when every `when` body is
+    /// true and every `unless` body is false, so leaving an attribute out must
+    /// never turn a `when` body from false to true, or an `unless` body from
+    /// true to false: a `when` body has to keep its falsehood and an `unless`
+    /// body its truth. [`shape`] says which forms do. A condition that was
+    /// true may stop being true without the attribute, and for a permit that
+    /// only narrows what it grants: `when { has a }` and
+    /// `when { has a && a <= 100 }` pass, and `unless { has a && a > 100 }`
+    /// does not, because its body is false for a request without `a` and the
+    /// permit then matches.
+    ///
+    /// An evaluation error needs no case of its own here: a permit that errors
+    /// grants nothing, and the evaluator denies on any error.
+    ///
+    /// The cost is the same as for the other check: a correct permit outside
+    /// the forms of [`shape`] is refused, and a permit that is meant to grant a
+    /// call *because* an argument is absent cannot be written.
+    pub(crate) fn can_match_more_when_an_attribute_is_missing(&self) -> Result<bool, Fault> {
+        // Every body is read, so that a body the analysis cannot finish is a
+        // fault whatever the bodies before it were.
+        let mut closed = true;
+        for body in &self.when {
+            closed &= shape(body, 0)?.stays_false;
+        }
+        for body in &self.unless {
+            closed &= shape(body, 0)?.stays_true;
         }
         Ok(!closed)
     }
@@ -963,6 +1006,114 @@ mod tests {
         }
     }
 
+    fn can_match_more(condition: &str) -> bool {
+        let json = conditions_of(&format!(
+            "permit (principal, action, resource) {condition};"
+        ));
+        Conditions::of(&json)
+            .unwrap()
+            .can_match_more_when_an_attribute_is_missing()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_permit_in_the_closed_forms_cannot_match_more_when_an_attribute_is_left_out() {
+        for condition in [
+            "",
+            "when { true }",
+            "when { context.boundary }",
+            "unless { context.boundary }",
+            // A `has` test in a `when` clause: only a call that carries the
+            // attribute is granted.
+            "when { context.input has a }",
+            "when { context.input has a && context.input.a == 1 }",
+            "when { context.input.a == 1 && context.input has a }",
+            "when { context.input has a && context.input has b }",
+            "when { context.input has a || context.input has b }",
+            "when { (context.input has a && context.input.a == 1) || context.boundary }",
+            "when { context.input has a } when { context.input has b }",
+            "when { true } when { context.input has a && context.input.a == 1 }",
+            // The form the guide prescribes for a limit, and its nestings.
+            "when { if context.input has a then context.input.a == 1 else false }",
+            r#"when { resource.name == "x" && (if context.input has a then context.input.a == 1 else false) }"#,
+            "when { if context.input has a then (if context.input has b then context.input.b == 1 else false) else false }",
+            "when { if context.boundary then (if context.input has a then context.input.a == 1 else false) else false }",
+            "when { if context.input has a && context.input has b then context.input.a == context.input.b else false }",
+            // `unless` is the mirror image: the clause has to stay true.
+            "unless { if context.input has a then context.input.a > 1 else true }",
+            "unless { !(context.input has a) }",
+            "unless { !(context.input has a) } unless { !(context.input has b) }",
+            // The read on the right is unguarded, and the validator refuses
+            // it. This check judges the `has` tests only, and the clause is
+            // true whenever `a` is left out.
+            "unless { !(context.input has a) || context.input.a > 1 }",
+            // Both kinds of clause together.
+            "when { context.input has a } unless { if context.input has b then context.input.b > 1 else true }",
+        ] {
+            assert!(!can_match_more(condition), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_permit_outside_the_closed_forms_can_match_more_when_an_attribute_is_left_out() {
+        for condition in [
+            // A limit written as an `unless` clause around a guarded read is
+            // false when the attribute is left out, and the permit matches.
+            "unless { context.input has a && context.input.a > 1 }",
+            "unless { context.input has a }",
+            "unless { (context.input has a && context.input.a > 1) || context.boundary }",
+            "unless { if context.input has a then context.input.a > 1 else context.boundary }",
+            "unless { if context.input has a then context.input.a > 1 else false }",
+            // A `when` clause that is true when the attribute is left out.
+            "when { !(context.input has a) }",
+            "when { !(context.input has a) || context.input.a == 1 }",
+            "when { if context.input has a then context.input.a == 1 else true }",
+            "when { if context.input has a then context.input.a == 1 else context.boundary }",
+            "when { (context.input has a && context.input.a == 1) || !(context.input has b) }",
+            "when { !(if context.input has a then context.input.a == 1 else false) }",
+            // An `if` whose condition can gain its truth when `a` is left out.
+            "when { if !(context.input has a) then true else false }",
+            "when { if context.boundary then !(context.input has a) else false }",
+            // A `then` that can gain its truth.
+            "when { if context.input has a then !(context.input has b) else false }",
+            // A `has` test that this check has no rule for is refused, even
+            // where it is correct.
+            "when { [context.input has a].contains(true) }",
+            "unless { [context.input has a].contains(true) }",
+            // One clause that is not closed is enough.
+            "when { context.input has a } when { !(context.input has b) }",
+            "when { true } unless { context.input has b && context.input.b > 1 }",
+            "unless { !(context.input has a) } unless { context.input has b }",
+        ] {
+            assert!(can_match_more(condition), "{condition}");
+        }
+    }
+
+    #[test]
+    fn the_two_checks_ask_opposite_questions_of_the_same_rule() {
+        // A rule that the check for restricting rules accepts is one that
+        // matches at least as much with an attribute left out, and one that the
+        // check for permits accepts matches at most as much. Neither rule
+        // below passes both, and each passes the one written for it.
+        let restricting = "when { if context.input has a then context.input.a == 1 else true }";
+        let granting = "when { if context.input has a then context.input.a == 1 else false }";
+        assert!(!can_match_less(restricting) && can_match_more(restricting));
+        assert!(can_match_less(granting) && !can_match_more(granting));
+    }
+
+    #[test]
+    fn a_has_test_that_holds_no_attribute_path_is_a_fault_for_the_permit_check_too() {
+        let json = conditions_of(
+            "permit (principal, action, resource) when { (if context.hops_left == 0 then context.input else context.input) has a };",
+        );
+        assert_eq!(
+            Conditions::of(&json)
+                .unwrap()
+                .can_match_more_when_an_attribute_is_missing(),
+            Err(Fault::UntrackedHas)
+        );
+    }
+
     #[test]
     fn a_has_test_that_holds_no_attribute_path_is_a_fault_for_the_shape_check_too() {
         let json = conditions_of(
@@ -1200,6 +1351,109 @@ mod tests {
         assert!(stays_true > 2_000, "{stays_true}");
         assert!(stays_false > 2_000, "{stays_false}");
         assert!(tested_and_closed > 1_000, "{tested_and_closed}");
+    }
+
+    /// The conditions of a policy in Cedar's JSON policy form, from `when`
+    /// and `unless` bodies given as models.
+    fn conditions_json(when: &[Model], unless: &[Model]) -> Value {
+        let clause =
+            |kind: &str, body: &Model| serde_json::json!({ "kind": kind, "body": body.json() });
+        let list: Vec<Value> = when
+            .iter()
+            .map(|body| clause("when", body))
+            .chain(unless.iter().map(|body| clause("unless", body)))
+            .collect();
+        serde_json::json!({ "conditions": list })
+    }
+
+    /// Whether a rule matches: every `when` body is true and every `unless`
+    /// body is false.
+    fn rule_matches(
+        when: &[Model],
+        unless: &[Model],
+        present: &[bool; ATTRIBUTES],
+        facts: &[bool; FACTS],
+    ) -> bool {
+        when.iter().all(|body| body.eval(present, facts))
+            && unless.iter().all(|body| !body.eval(present, facts))
+    }
+
+    #[test]
+    fn a_rule_that_either_check_accepts_matches_the_safe_way_when_an_attribute_is_left_out() {
+        // The checks judge whole rules, which are several `when` and `unless`
+        // bodies, and each body is judged by `shape`. For every rule that the
+        // check for restricting rules accepts, a request that leaves an
+        // attribute out matches whenever the same request with the attribute
+        // does. For every rule that the check for permits accepts it is the
+        // other way round: a request that leaves an attribute out and matches
+        // is one that matches with the attribute too, so that leaving an
+        // argument out grants nothing that the argument would have kept back.
+        let mut rng = Rng(0x5EED_2026);
+        let mut kept = [0_usize; 2]; // accepted by the restricting check, by the permit check
+        let mut kept_and_tested = [0_usize; 2];
+        let mut refused = [0_usize; 2];
+        let mut only_one = 0_usize;
+        for _ in 0..20_000 {
+            let when: Vec<Model> = (0..rng.below(3))
+                .map(|_| random_model(&mut rng, 3))
+                .collect();
+            let unless: Vec<Model> = (0..rng.below(3))
+                .map(|_| random_model(&mut rng, 3))
+                .collect();
+            let json = conditions_json(&when, &unless);
+            let conditions = Conditions::of(&json).unwrap();
+            let restricting_ok = !conditions
+                .can_match_less_when_an_attribute_is_missing()
+                .unwrap();
+            let permit_ok = !conditions
+                .can_match_more_when_an_attribute_is_missing()
+                .unwrap();
+            for attributes in 0..(1_u32 << ATTRIBUTES) {
+                for facts in 0..(1_u32 << FACTS) {
+                    let present: [bool; ATTRIBUTES] =
+                        std::array::from_fn(|i| attributes >> i & 1 == 1);
+                    let facts: [bool; FACTS] = std::array::from_fn(|i| facts >> i & 1 == 1);
+                    let with = rule_matches(&when, &unless, &present, &facts);
+                    for left_out in 0..ATTRIBUTES {
+                        let mut without = present;
+                        if let Some(slot) = without.get_mut(left_out) {
+                            *slot = false;
+                        }
+                        let after = rule_matches(&when, &unless, &without, &facts);
+                        if restricting_ok {
+                            assert!(!with || after, "{when:?} {unless:?} {present:?} {facts:?}");
+                        }
+                        if permit_ok {
+                            assert!(!after || with, "{when:?} {unless:?} {present:?} {facts:?}");
+                        }
+                    }
+                }
+            }
+            let tested = when.iter().chain(&unless).any(Model::tests_attributes);
+            for (index, accepted) in [restricting_ok, permit_ok].into_iter().enumerate() {
+                if let (Some(kept), Some(kept_and_tested), Some(refused)) = (
+                    kept.get_mut(index),
+                    kept_and_tested.get_mut(index),
+                    refused.get_mut(index),
+                ) {
+                    *kept += usize::from(accepted);
+                    *kept_and_tested += usize::from(accepted && tested);
+                    *refused += usize::from(!accepted);
+                }
+            }
+            only_one += usize::from(restricting_ok != permit_ok);
+        }
+        // Not vacuous: each check accepts rules that test attributes, each
+        // refuses rules, and the two do not agree.
+        for index in 0..2 {
+            assert!(kept.get(index).copied() > Some(2_000), "{kept:?}");
+            assert!(
+                kept_and_tested.get(index).copied() > Some(500),
+                "{kept_and_tested:?}"
+            );
+            assert!(refused.get(index).copied() > Some(2_000), "{refused:?}");
+        }
+        assert!(only_one > 2_000, "{only_one}");
     }
 
     #[test]

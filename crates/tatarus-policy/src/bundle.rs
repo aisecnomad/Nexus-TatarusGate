@@ -351,15 +351,48 @@ pub enum FindingKind {
     /// - A `has` test whose subject is not a variable or a chain of attribute
     ///   reads is [`NotInspectable`](FindingKind::NotInspectable), and so is
     ///   a rule that tests more than ten distinct attributes.
-    /// - Permits are not checked. A permit that does not match when a value
-    ///   is missing grants nothing, which is the safe side. A permit that
-    ///   *does* match then, by a limit that is written as `unless { has x &&
-    ///   x > 100 }`, grants a call that leaves `x` out. Write the limit as
-    ///   `when { if has x then x <= 100 else false }`. Pinned by a unit test.
+    /// - Permits are not judged by this check, which is about rules that
+    ///   restrict. A permit that does not match when a value is missing
+    ///   grants nothing, which is the safe side, and one that *does* match
+    ///   then is refused as [`GrantsOnMissingValue`](FindingKind::GrantsOnMissingValue).
     #[error(
         "restricting rule can fail to match when an attribute it tests with `has` is missing; write `if x has a then ... else true`"
     )]
     FailsOpenOnMissingValue,
+    /// A permit can match a request that leaves out an attribute it tests
+    /// with `has`, although the same request with the attribute does not
+    /// match, so a caller can be granted a call by leaving an argument out.
+    /// This is [`FailsOpenOnMissingValue`](FindingKind::FailsOpenOnMissingValue)
+    /// the other way round, and it is decided by shape alone.
+    ///
+    /// A permit matches when every `when` clause is true and every `unless`
+    /// clause is false. Leaving an attribute out must never turn a `when`
+    /// clause from false to true, nor an `unless` clause from true to false.
+    /// So a `when` clause may hold a `has` test as it stands, and in any
+    /// form that leaves a false clause false (`has a && a <= 100`, or
+    /// `if has a then a <= 100 else false`); an `unless` clause has to be
+    /// true whenever it is true with the attribute (`if has a then a > 100
+    /// else true`). A limit written as `unless { has a && a > 100 }` is
+    /// refused: the clause is false for a request without `a`, and the permit
+    /// then matches, so the limit applies to nobody who leaves the argument
+    /// out.
+    ///
+    /// What the check leaves, and what it costs:
+    ///
+    /// - A permit whose clause can lose a `has` test to a missing value in a
+    ///   form the shape check has no rule for is refused, even where a
+    ///   solver could show that it is correct. Write the forms above.
+    /// - A permit that is meant to grant a call *because* an argument is
+    ///   absent, such as `unless { has a }`, cannot be written. Whoever
+    ///   composes a call chooses which arguments it carries.
+    /// - A clause that holds no `has` test is not judged here, and neither
+    ///   is a read of a required attribute.
+    /// - A `has` test whose subject is not a variable or a chain of
+    ///   attribute reads is [`NotInspectable`](FindingKind::NotInspectable).
+    #[error(
+        "permit can match when an attribute it tests with `has` is missing, which grants a call that leaves the argument out; write `if x has a then ... else false` in a `when` clause"
+    )]
+    GrantsOnMissingValue,
     /// A `has` test names an attribute that the schema does not declare, so the
     /// test is false for every request. The validator accepts it, and a rule
     /// written the fail-closed way, `if context.input has amout_usd then ...
@@ -432,6 +465,7 @@ impl FindingKind {
             | Self::WholeContextUse
             | Self::UnscopedPermit
             | Self::FailsOpenOnMissingValue
+            | Self::GrantsOnMissingValue
             | Self::UndeclaredAttribute(_)
             | Self::NotInspectable(_)
             | Self::Validation(_)
@@ -1285,6 +1319,20 @@ fn inspect_structure(
                 }
                 Err(fault) => kinds.push(not_analysable(fault)),
             }
+        }
+    }
+
+    // A permit that matches when an optional attribute is missing grants a
+    // call to whoever leaves the argument out. A limit written as
+    // `unless { has x && x > 100 }` is such a permit: the clause is false
+    // without `x`. Strict validation accepts it, because the read is guarded.
+    // The check does not depend on the owner: a permit in the floor is refused
+    // as `PermitInFloor` whatever its conditions are.
+    if policy.effect() == CedarEffect::Permit {
+        match conditions.can_match_more_when_an_attribute_is_missing() {
+            Ok(true) => kinds.push(FindingKind::GrantsOnMissingValue),
+            Ok(false) => {}
+            Err(fault) => kinds.push(not_analysable(fault)),
         }
     }
 }
@@ -2314,6 +2362,82 @@ mod tests {
             when { context.input has note && context.input.note == "x" };"#;
         assert_eq!(errors(&lint_team(text)), Vec::<&FindingKind>::new());
         assert!(load_team(text).is_ok());
+    }
+
+    const PERMIT_HEAD: &str =
+        r#"permit (principal, action == Tatarus::Action::"tools/call", resource)"#;
+
+    #[test]
+    fn a_permit_that_a_missing_value_can_widen_is_refused() {
+        // Strict validation accepts each of these: every read is guarded. Each
+        // permit matches a request that leaves `amount_usd` or `note` out for
+        // some values of the rest, and does not match the same request with
+        // them, so an argument that is not sent grants a call.
+        for condition in [
+            r#"unless { context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("100.0000")) }"#,
+            r#"unless { context.input has note }"#,
+            r#"when { !(context.input has note) }"#,
+            r#"when { if context.input has amount_usd then context.input.amount_usd.lessThanOrEqual(decimal("100.0000")) else true }"#,
+            r#"when { if context.input has amount_usd then context.input.amount_usd.lessThanOrEqual(decimal("100.0000")) else context.boundary }"#,
+            r#"when { (context.input has amount_usd && context.input.amount_usd.lessThanOrEqual(decimal("100.0000"))) || !(context.input has note) }"#,
+            r#"unless { (context.input has amount_usd && context.input.amount_usd.greaterThan(decimal("100.0000"))) || context.boundary }"#,
+            r#"when { context.input has note } unless { context.input has amount_usd }"#,
+        ] {
+            let text = format!(r#"@id("p") {PERMIT_HEAD} {condition};"#);
+            let findings = lint_team(&text);
+            assert_eq!(
+                errors(&findings),
+                [&FindingKind::GrantsOnMissingValue],
+                "{condition}: {findings:?}"
+            );
+            assert!(load_team(&text).is_err(), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_permit_that_a_missing_value_cannot_widen_loads() {
+        for condition in [
+            r#"when { if context.input has amount_usd then context.input.amount_usd.lessThanOrEqual(decimal("100.0000")) else false }"#,
+            r#"when { context.input has amount_usd && context.input.amount_usd.lessThanOrEqual(decimal("100.0000")) }"#,
+            r#"when { context.input has note }"#,
+            r#"when { (context.input has amount_usd && context.input.amount_usd.lessThanOrEqual(decimal("100.0000"))) || context.boundary }"#,
+            r#"unless { if context.input has amount_usd then context.input.amount_usd.greaterThan(decimal("100.0000")) else true }"#,
+            r#"unless { !(context.input has note) }"#,
+            r#"when { resource.name == "issue_refund" } unless { context.boundary }"#,
+            r#"when { context.boundary }"#,
+        ] {
+            let text = format!(r#"@id("p") {PERMIT_HEAD} {condition};"#);
+            assert_eq!(
+                errors(&lint_team(&text)),
+                Vec::<&FindingKind>::new(),
+                "{condition}"
+            );
+            assert!(load_team(&text).is_ok(), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_permit_with_a_has_test_the_analysis_cannot_follow_is_refused_once() {
+        // The subject of the `has` test is not a path, so the check cannot
+        // read the rule, and a rule it cannot read is not one it may accept.
+        // The finding is reported once, whether or not the permit is scoped.
+        for head in [
+            "permit (principal, action, resource)",
+            PERMIT_HEAD,
+            r#"permit (principal, action, resource == Tatarus::Tool::"erp/issue_refund")"#,
+        ] {
+            let text = format!(
+                r#"@id("p") {head}
+                   when {{ (if context.boundary then context.input else context.input) has note }};"#
+            );
+            let kinds = lint_team(&text);
+            let not_inspectable = kinds
+                .iter()
+                .filter(|kind| matches!(kind, FindingKind::NotInspectable(_)))
+                .count();
+            assert_eq!(not_inspectable, 1, "{head}: {kinds:?}");
+            assert!(load_team(&text).is_err(), "{head}");
+        }
     }
 
     #[test]
