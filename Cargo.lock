@@ -1451,6 +1451,7 @@ dependencies = [
  "tatarus-policy",
  "tatarus-receipt",
  "tatarus-revocation",
+ "tatarus-token",
  "thiserror",
 ]
 

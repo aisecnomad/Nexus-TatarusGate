@@ -7,11 +7,13 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use tatarus_approval::{
-    ApproverStanding, EntryCodeKey, HoldingRule, MintRequest, PrincipalKind, Ticket, TicketSpec,
-    VerifiedAssertion,
+    ApprovalError, ApproverStanding, EntryCodeKey, HoldingRule, MintRequest, PrincipalKind, Ticket,
+    TicketSpec, TicketState, VerifiedAssertion,
 };
 use tatarus_canon::{Limits, Value, canonical_bytes, parse};
 use tatarus_crypto::{Ed25519Signer, KeyedHasher, MasterKey, Sha256Digest, sha256};
@@ -21,7 +23,14 @@ use tatarus_policy::{
     ANNOTATION_SEMANTICS_V1, Advisor, AdvisorOutcome, BundleSource, BundleStore, NoAdvisor,
     PolicyBundle, PolicyInput, RuleId, VerifiedApprovals,
 };
-use tatarus_receipt::{ChainStart, DispatchIntent, KeyRing, MintHold, Outcome, verify_chain};
+use tatarus_receipt::{
+    ChainStart, DispatchIntent, Event, KeyRing, MintHold, Outcome, ReceiptFields, verify_chain,
+};
+use tatarus_token::{
+    Ceiling, ClusterRole, Counter, DurableIntent, IntentLog, IntentLogUnavailable, LimitError,
+    LimitRule, MintCall, MintLedger, MintRefusal, PresentedApproval, RunningTotals, SettleError,
+    Spend,
+};
 
 const SERVER: &str = "payments-mcp";
 const T0: u64 = 1_800_000_000_000;
@@ -1266,5 +1275,350 @@ fn an_autonomy_refusal_is_not_turned_into_an_outage_by_staleness() {
     assert_eq!(
         (reason_of(&h), fail(&h).http_status()),
         (Some(Reason::PolicyDenied), 403)
+    );
+}
+
+// ------------------------------------- against the reference mint transaction
+
+/// Intent receipts by operation id: the index the Receipt WAL keeps for the
+/// Token Service.
+type IntentIndex = Rc<RefCell<HashMap<String, ReceiptFields>>>;
+
+/// The node's WAL, indexing each intent receipt the Engine makes durable.
+/// The Token Service reads intents from here, so it sees exactly what the
+/// Engine wrote and nothing the Engine only held in memory.
+struct IndexedWal<'a> {
+    chain: &'a mut ChainWal,
+    intents: IntentIndex,
+}
+
+impl AuditWal for IndexedWal<'_> {
+    fn append(&mut self, fields: &ReceiptFields) -> Result<String, WalUnavailable> {
+        let hash = self.chain.append(fields)?;
+        if let (Event::DispatchIntent, Some(op)) = (fields.event, &fields.op_id) {
+            self.intents.borrow_mut().insert(op.clone(), fields.clone());
+        }
+        Ok(hash)
+    }
+}
+
+struct Durable(IntentIndex);
+
+impl IntentLog for Durable {
+    fn durable_intent(&self, op_id: &str) -> Result<Option<DurableIntent>, IntentLogUnavailable> {
+        Ok(self
+            .0
+            .borrow()
+            .get(op_id)
+            .and_then(DurableIntent::from_receipt))
+    }
+}
+
+/// A Token Service on the reference mint transaction. Nodes share one, as
+/// they share the real service.
+struct LedgerTokens {
+    ledger: MintLedger,
+    intents: IntentIndex,
+    /// The daily limit on wires.
+    rule: LimitRule,
+    /// The amount the next wire spends, in cents. Where the amount comes
+    /// from is left open by the specification; the tests keep it equal to
+    /// the amount in the request.
+    amount: u64,
+    /// The Token Service's clock.
+    now_ms: u64,
+    refusals: Vec<MintRefusal>,
+    settled: Vec<(String, Outcome, Result<(), SettleError>)>,
+}
+
+impl LedgerTokens {
+    fn new() -> Self {
+        let mut ledger = MintLedger::new();
+        ledger.open_totals("acme", RunningTotals::new());
+        let day = Ceiling {
+            amount: 100_000,
+            window_ms: 86_400_000,
+        };
+        Self {
+            ledger,
+            intents: IntentIndex::default(),
+            rule: LimitRule::new("payments::daily-wires", "EUR", day, day).unwrap(),
+            amount: 25_000,
+            now_ms: T0,
+            refusals: Vec::new(),
+            settled: Vec::new(),
+        }
+    }
+
+    fn spent(&self) -> u64 {
+        self.ledger
+            .totals("acme")
+            .unwrap()
+            .running_total(&self.rule, Counter::User, "acme", "usr_1", self.now_ms)
+            .unwrap()
+    }
+
+    /// Moves a ticket from the test's approval helper into the ledger.
+    fn register(&mut self, w: &mut World, nonce: [u8; 32]) {
+        let ticket = w.tokens.tickets.remove(&nonce).unwrap();
+        self.ledger.register_ticket(ticket).unwrap();
+    }
+}
+
+impl TokenService for LedgerTokens {
+    fn mint(&mut self, intent: &DispatchIntent, approval: Option<&MintApproval<'_>>) -> MintAnswer {
+        let digest = |s: &str| Sha256Digest::parse_prefixed(s).ok();
+        let (Some(pin), Some(shape), Some(request)) = (
+            digest(&intent.tool_pin),
+            digest(&intent.shape_digest),
+            digest(&intent.request_digest),
+        ) else {
+            return MintAnswer::Refused;
+        };
+        // From the verified parent token in a real exchange.
+        let parent = caller();
+        let bundle = intent.bundle_version.to_string();
+        // The Token Service's own Registry copy and policy: a wire is
+        // high-impact, always needs an approval and spends against the limit.
+        let wire = intent.tool_name == "wire";
+        let call = MintCall {
+            op_id: &intent.op_id,
+            tenant: &parent.tenant,
+            agent: "agent:planner",
+            sub: &parent.sub,
+            actor_chain: &parent.actor_chain,
+            txn: &intent.txn,
+            target: &intent.target,
+            tool_name: &intent.tool_name,
+            tool_pin: &pin,
+            shape_digest: &shape,
+            request_digest: &request,
+            idempotency_key: intent.idempotency_key.as_deref(),
+            registry_entry_version: intent.registry_entry_version,
+            policy_bundle_version: &bundle,
+            deadline_ms: intent.deadline_ms,
+            high_impact: wire,
+            approval_required: wire,
+            approval: approval.map(|a| PresentedApproval {
+                ticket_nonce: a.ticket_nonce,
+                h: a.h,
+                preview_now: None,
+            }),
+            spend: wire.then_some(Spend {
+                rule: &self.rule,
+                amount: self.amount,
+                currency: "EUR",
+                role: ClusterRole::Home,
+            }),
+            revoked: false,
+        };
+        let intents = Durable(Rc::clone(&self.intents));
+        let refusal = match self.ledger.mint(&call, &intents, &|_| true, self.now_ms) {
+            Ok(_) => return MintAnswer::Minted(CallHandle(format!("handle-{}", intent.op_id))),
+            Err(e) => e,
+        };
+        self.refusals.push(refusal.clone());
+        match refusal {
+            MintRefusal::Held(hold) => MintAnswer::Held(hold),
+            e if e.is_dependency() => MintAnswer::Unavailable,
+            _ => MintAnswer::Refused,
+        }
+    }
+
+    fn report(&mut self, op_id: &str, outcome: Outcome) {
+        let settled = self.ledger.settle(op_id, outcome);
+        self.settled.push((op_id.to_owned(), outcome, settled));
+    }
+}
+
+impl World {
+    /// A call whose mint goes to `tokens`, the reference transaction.
+    fn call_minting(
+        &mut self,
+        tokens: &mut LedgerTokens,
+        body: &[u8],
+        approval: Option<ApprovalEvidence>,
+    ) -> Handled {
+        let call = ToolCall {
+            server: SERVER,
+            body,
+            header_method: Some("tools/call"),
+            header_name: None,
+            caller: Caller {
+                autonomy: self.autonomy,
+                ..caller()
+            },
+            approval,
+            security: self.security,
+            deadline_ms: T0 + 30_000,
+        };
+        let mut wal = IndexedWal {
+            chain: &mut self.wal,
+            intents: Rc::clone(&tokens.intents),
+        };
+        let mut ports = Ports {
+            fast_path: &mut self.fast,
+            wal: &mut wal,
+            tokens,
+            backend: &mut self.backend,
+            advisor: &mut NoAdvisor,
+        };
+        self.engine.handle_tool_call(&call, &mut ports, T0)
+    }
+
+    /// Holds `wire`, approves it under `nonce` and registers the ticket.
+    fn approved(
+        &mut self,
+        tokens: &mut LedgerTokens,
+        wire: &[u8],
+        nonce: [u8; 32],
+    ) -> ApprovalEvidence {
+        let held = self.call_minting(tokens, wire, None);
+        let evidence = approve(&mut self.tokens, &held, nonce, T0 + 900_000);
+        tokens.register(self, nonce);
+        evidence
+    }
+}
+
+fn wire_to(amount: &str, payee: &str, key: &str) -> Vec<u8> {
+    body(
+        "wire",
+        &format!(r#"{{"amount":"{amount}","payee":"{payee}","idempotencyKey":"{key}"}}"#),
+    )
+}
+
+#[test]
+fn the_engine_mints_against_the_intent_it_made_durable() {
+    // The Token Service sees only the intent receipt in the WAL, which holds
+    // no shape digest and no deadline. The mint still binds the call to it,
+    // redeems the approval once across nodes and reserves the amount.
+    let mut tokens = LedgerTokens::new();
+    let mut a = world(false);
+    let wire = wire_to("250.00", "GB82WEST12345698765432", "k-1");
+    let evidence = a.approved(&mut tokens, &wire, [1; 32]);
+    let h = a.call_minting(&mut tokens, &wire, Some(evidence.clone()));
+    assert!(
+        matches!(
+            h.answer,
+            Answer::Forward {
+                outcome: Outcome::Committed,
+                ..
+            }
+        ),
+        "{:?}",
+        h.answer
+    );
+    assert_eq!(a.backend.sent.len(), 1);
+    let op = tokens.settled[0].0.clone();
+    assert_eq!(
+        tokens.settled,
+        vec![(op.clone(), Outcome::Committed, Ok(()))]
+    );
+    let indexed = tokens.intents.borrow()[&op].clone();
+    assert!(a.wal.jsonl().contains(&format!("\"op_id\":\"{op}\"")));
+    assert_eq!(indexed.event, Event::DispatchIntent);
+    assert_eq!(tokens.spent(), 25_000);
+    a.chain_verifies();
+
+    // Another node with no memory of the approval: the ledger refuses it.
+    let mut b = world(false);
+    let again = b.call_minting(&mut tokens, &wire, Some(evidence));
+    assert_eq!(fail(&again).reason, Reason::TokenRefused);
+    assert_eq!(
+        tokens.refusals,
+        vec![MintRefusal::Approval(ApprovalError::AlreadyUsed)]
+    );
+    assert!(b.backend.sent.is_empty());
+    assert_eq!(tokens.spent(), 25_000);
+    assert!(b.wal.jsonl().contains("\"outcome\":\"not_sent\""));
+    b.chain_verifies();
+}
+
+#[test]
+fn a_wire_with_no_answer_holds_its_target_on_every_node_until_resolved() {
+    let mut tokens = LedgerTokens::new();
+    let mut a = world(false);
+    let first = wire_to("250.00", "GB82WEST12345698765432", "k-1");
+    let evidence = a.approved(&mut tokens, &first, [1; 32]);
+    a.backend.answer = BackendAnswer::NoAnswer;
+    let e = fail(&a.call_minting(&mut tokens, &first, Some(evidence))).clone();
+    assert_eq!(e.reason, Reason::OutcomeUnknown);
+    let open = e.op_id.clone().unwrap();
+    assert_eq!(
+        tokens.settled,
+        vec![(open.clone(), Outcome::Unknown, Ok(()))]
+    );
+    assert_eq!(tokens.spent(), 25_000, "sent with no answer: still counted");
+
+    // Before the deadline, on another node: the same wire with a new
+    // idempotency key, approved afresh, is a possible duplicate.
+    let mut b = world(false);
+    let retry = wire_to("250.00", "GB82WEST12345698765432", "k-2");
+    let evidence = b.approved(&mut tokens, &retry, [2; 32]);
+    let e = fail(&b.call_minting(&mut tokens, &retry, Some(evidence))).clone();
+    assert_eq!(
+        (e.reason, e.op_id.as_deref()),
+        (Reason::OutcomeUnknown, Some(open.as_str()))
+    );
+    assert_eq!(
+        tokens.refusals.pop(),
+        Some(MintRefusal::Held(MintHold::PossibleDuplicate {
+            op_id: open.clone()
+        }))
+    );
+    // Past the deadline: any wire to that target is held.
+    tokens.now_ms = T0 + 30_001;
+    let other = wire_to("250.00", "DE89370400440532013000", "k-3");
+    let evidence = b.approved(&mut tokens, &other, [3; 32]);
+    let e = fail(&b.call_minting(&mut tokens, &other, Some(evidence.clone()))).clone();
+    assert_eq!(e.op_id.as_deref(), Some(open.as_str()));
+    assert_eq!(
+        tokens.refusals.pop(),
+        Some(MintRefusal::Held(MintHold::UnresolvedUnknown {
+            op_id: open.clone()
+        }))
+    );
+    assert!(b.backend.sent.is_empty());
+
+    // A person resolves the first as committed; the held approval was not
+    // spent, so the other wire now goes out.
+    tokens.ledger.settle(&open, Outcome::Committed).unwrap();
+    let h = b.call_minting(&mut tokens, &other, Some(evidence));
+    assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+    assert_eq!(b.backend.sent.len(), 1);
+    assert_eq!(tokens.spent(), 50_000);
+}
+
+#[test]
+fn a_wire_over_the_daily_limit_is_refused_and_keeps_its_approval() {
+    let mut tokens = LedgerTokens::new();
+    let mut w = world(false);
+    tokens.amount = 60_000;
+    let first = wire_to("600.00", "GB82WEST12345698765432", "k-1");
+    let evidence = w.approved(&mut tokens, &first, [1; 32]);
+    let h = w.call_minting(&mut tokens, &first, Some(evidence));
+    assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+
+    // 600.00 + 600.00 is over 1,000.00 a day, on this node or another.
+    let second = wire_to("600.00", "DE89370400440532013000", "k-2");
+    let evidence = w.approved(&mut tokens, &second, [2; 32]);
+    let mut b = world(false);
+    for node in [&mut w, &mut b] {
+        let e = fail(&node.call_minting(&mut tokens, &second, Some(evidence.clone()))).clone();
+        assert_eq!((e.reason, e.http_status()), (Reason::TokenRefused, 403));
+        assert_eq!(
+            tokens.refusals.pop(),
+            Some(MintRefusal::Limit(LimitError::CeilingExceeded))
+        );
+        assert!(node.wal.jsonl().contains("\"outcome\":\"not_sent\""));
+        node.chain_verifies();
+    }
+    assert_eq!((w.backend.sent.len(), b.backend.sent.len()), (1, 0));
+    assert_eq!(tokens.spent(), 60_000);
+    // Refused mints spend no approval: the ticket is still good for the day
+    // the limit allows it.
+    assert_eq!(
+        tokens.ledger.ticket_mut(&[2; 32]).unwrap().state(T0),
+        TicketState::Approved
     );
 }

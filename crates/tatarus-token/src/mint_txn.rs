@@ -15,11 +15,11 @@
 //! 2. The tree is not revoked. The caller reads the revocation list inside
 //!    the transaction.
 //! 3. A recorded call has a durable dispatch intent for the same request:
-//!    the same operation, tree, target, tool, tool pin, shape digest,
-//!    idempotency key and policy bundle version. A call is recorded when
-//!    the caller says it is high-impact, or when it presents or needs an
-//!    approval, or spends against a limit. A log that cannot answer is a
-//!    dependency failure.
+//!    the same operation, tree, target, tool, tool pin, request digest,
+//!    idempotency key, Registry entry version and policy bundle version. A
+//!    call is recorded when the caller says it is high-impact, or when it
+//!    presents or needs an approval, or spends against a limit. A log that
+//!    cannot answer is a dependency failure.
 //! 4. No open recorded operation of the tree toward the same target holds
 //!    it (`tatarus_receipt::OpenOperations::check_mint`): one past its
 //!    deadline with no final outcome, or one still open for the same tool
@@ -33,6 +33,15 @@
 //! one exception that rule 11 requires: an approval that does not match its
 //! request voids its ticket.
 //!
+//! The intent receipt in the WAL holds the fields the specification lists
+//! for an intent ([`DurableIntent`]). It holds no shape digest and no
+//! deadline. Those come from the mint request and are kept with the open
+//! operation, as the specification keeps them in the txn record. The
+//! request digest already binds the durable record to the exact bytes, so
+//! it covers the shape. The deadline is capped at the longest a token
+//! lives ([`crate::MAX_TOKEN_LIFETIME_SECS`]): a caller that names a later
+//! one cannot delay the hold that a call with no answer puts on its target.
+//!
 //! Not here: the taint watermark, which decides `approval_required`
 //! upstream ([`crate::ExchangeContext`]); signing the token
 //! ([`crate::exchange()`] and [`crate::mint()`]); and where a call's amount comes
@@ -42,14 +51,68 @@ use std::collections::BTreeMap;
 
 use tatarus_approval::{ApprovalError, MintRequest, Ticket};
 use tatarus_crypto::Sha256Digest;
-use tatarus_receipt::{DispatchIntent, MintHold, OpenOperations, Outcome};
+use tatarus_receipt::{DispatchIntent, Event, MintHold, OpenOperations, Outcome, ReceiptFields};
 use thiserror::Error;
 
+use crate::MAX_TOKEN_LIFETIME_SECS;
 use crate::limits::{ClusterRole, LimitError, LimitRule, Reservation, RunningTotals};
 
 /// The Receipt WAL could not say whether an intent is durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntentLogUnavailable;
+
+/// A dispatch intent as the Receipt WAL holds it: the fields an intent
+/// receipt carries (specification, *Intent*), and no others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurableIntent {
+    /// Operation id.
+    pub op_id: String,
+    /// Delegation tree.
+    pub txn: String,
+    /// Target audience.
+    pub target: String,
+    /// Tool name.
+    pub tool_name: String,
+    /// Tool pin in force, `sha256:`-prefixed.
+    pub tool_pin: String,
+    /// Digest of the canonical request to be forwarded, `sha256:`-prefixed.
+    pub request_digest: String,
+    /// Idempotency key, when the request has one.
+    pub idempotency_key: Option<String>,
+    /// Registry entry version the decision used.
+    pub registry_entry_version: u64,
+    /// Policy bundle version the decision used.
+    pub bundle_version: u64,
+    /// Revocation list sequence the node held.
+    pub revocation_list_seq: u64,
+}
+
+impl DurableIntent {
+    /// Reads an intent from the fields of a dispatch-intent receipt.
+    ///
+    /// The caller has verified the receipt's signature and its place in the
+    /// chain; this only reads it. `None` when the receipt is not a dispatch
+    /// intent or lacks a field an intent must have, which the mint treats
+    /// as no intent.
+    #[must_use]
+    pub fn from_receipt(fields: &ReceiptFields) -> Option<Self> {
+        if fields.event != Event::DispatchIntent {
+            return None;
+        }
+        Some(Self {
+            op_id: fields.op_id.clone()?,
+            txn: fields.txn.clone()?,
+            target: fields.target.clone()?,
+            tool_name: fields.tool_name.clone()?,
+            tool_pin: fields.tool_pin.clone()?,
+            request_digest: fields.request_digest.clone()?,
+            idempotency_key: fields.idempotency_key.clone(),
+            registry_entry_version: fields.registry_entry_version?,
+            bundle_version: fields.bundle_version?,
+            revocation_list_seq: fields.revocation_list_seq?,
+        })
+    }
+}
 
 /// Read access to durable dispatch intents.
 pub trait IntentLog {
@@ -58,7 +121,7 @@ pub trait IntentLog {
     /// # Errors
     /// [`IntentLogUnavailable`] when the log cannot answer. That is a
     /// dependency failure: it is never read as "no intent".
-    fn durable_intent(&self, op_id: &str) -> Result<Option<DispatchIntent>, IntentLogUnavailable>;
+    fn durable_intent(&self, op_id: &str) -> Result<Option<DurableIntent>, IntentLogUnavailable>;
 }
 
 /// An approval presented with the call: the ticket it names and the `H`
@@ -109,10 +172,16 @@ pub struct MintCall<'a> {
     pub tool_pin: &'a Sha256Digest,
     /// The request's shape digest.
     pub shape_digest: &'a Sha256Digest,
+    /// The digest of the canonical request about to be forwarded.
+    pub request_digest: &'a Sha256Digest,
     /// The request's idempotency key.
     pub idempotency_key: Option<&'a str>,
+    /// The Registry entry version the decision used.
+    pub registry_entry_version: u64,
     /// The policy bundle version the decision used.
     pub policy_bundle_version: &'a str,
+    /// The call's deadline, unix milliseconds.
+    pub deadline_ms: u64,
     /// The call is high-impact.
     pub high_impact: bool,
     /// The Token Service has determined this mint needs an approval.
@@ -285,26 +354,44 @@ impl MintLedger {
         let recorded = call.recorded();
         let mut opened: Option<DispatchIntent> = None;
         if recorded {
-            let intent = intents
+            let durable = intents
                 .durable_intent(call.op_id)
                 .map_err(|IntentLogUnavailable| MintRefusal::IntentLogUnavailable)?
                 .ok_or(MintRefusal::NoIntent)?;
-            let shape = call.shape_digest.prefixed();
-            let matches = intent.op_id == call.op_id
-                && intent.txn == call.txn
-                && intent.target == call.target
-                && intent.tool_name == call.tool_name
-                && intent.tool_pin == call.tool_pin.prefixed()
-                && intent.shape_digest == shape
-                && intent.idempotency_key.as_deref() == call.idempotency_key
-                && intent.bundle_version.to_string() == call.policy_bundle_version;
+            let matches = durable.op_id == call.op_id
+                && durable.txn == call.txn
+                && durable.target == call.target
+                && durable.tool_name == call.tool_name
+                && durable.tool_pin == call.tool_pin.prefixed()
+                && durable.request_digest == call.request_digest.prefixed()
+                && durable.idempotency_key.as_deref() == call.idempotency_key
+                && durable.registry_entry_version == call.registry_entry_version
+                && durable.bundle_version.to_string() == call.policy_bundle_version;
             if !matches {
                 return Err(MintRefusal::IntentMismatch);
             }
+            let shape = call.shape_digest.prefixed();
             self.open
                 .check_mint(call.txn, call.target, call.tool_name, &shape, None, now_ms)
                 .map_err(MintRefusal::Held)?;
-            opened = Some(intent);
+            // The open operation keeps what the WAL does not: the shape, and
+            // a deadline no later than the token minted for the call can
+            // live.
+            let latest = now_ms.saturating_add(MAX_TOKEN_LIFETIME_SECS.saturating_mul(1000));
+            opened = Some(DispatchIntent {
+                op_id: durable.op_id,
+                txn: durable.txn,
+                target: durable.target,
+                tool_name: durable.tool_name,
+                tool_pin: durable.tool_pin,
+                request_digest: durable.request_digest,
+                shape_digest: shape,
+                idempotency_key: durable.idempotency_key,
+                registry_entry_version: durable.registry_entry_version,
+                bundle_version: durable.bundle_version,
+                revocation_list_seq: durable.revocation_list_seq,
+                deadline_ms: call.deadline_ms.min(latest),
+            });
         }
 
         // Approval (rule 11), on a copy of the ticket: it is written back

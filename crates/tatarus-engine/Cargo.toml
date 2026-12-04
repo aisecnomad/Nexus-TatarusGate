@@ -19,5 +19,9 @@ tatarus-receipt.workspace = true
 tatarus-revocation.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+# The reference mint transaction, to test the Engine against it end to end.
+tatarus-token.workspace = true
+
 [lints]
 workspace = true

@@ -17,10 +17,10 @@ use tatarus_approval::{
 };
 use tatarus_canon::{Limits, parse};
 use tatarus_crypto::{MasterKey, Sha256Digest, sha256};
-use tatarus_receipt::{DispatchIntent, MintHold, Outcome};
+use tatarus_receipt::{DispatchIntent, EnforcementMode, Event, MintHold, Outcome, ReceiptFields};
 use tatarus_token::{
-    Ceiling, ClusterRole, IntentLog, IntentLogUnavailable, LimitError, LimitRule, MintCall,
-    MintLedger, MintRefusal, PresentedApproval, RunningTotals, SettleError, Spend,
+    Ceiling, ClusterRole, DurableIntent, IntentLog, IntentLogUnavailable, LimitError, LimitRule,
+    MintCall, MintLedger, MintRefusal, PresentedApproval, RunningTotals, SettleError, Spend,
 };
 
 const T0: u64 = 1_700_000_000_000;
@@ -104,20 +104,33 @@ fn daily() -> LimitRule {
     LimitRule::new("payments::daily", "EUR", c, c).unwrap()
 }
 
-/// The Receipt WAL as the Token Service sees it.
+/// The Receipt WAL as the Token Service sees it. It keeps the receipt the
+/// Engine wrote for each intent, so the mint sees only what a receipt
+/// carries: no shape digest and no deadline.
 #[derive(Default)]
 struct Wal {
-    intents: HashMap<String, DispatchIntent>,
+    receipts: HashMap<String, ReceiptFields>,
     down: Cell<bool>,
 }
 
 impl IntentLog for Wal {
-    fn durable_intent(&self, op_id: &str) -> Result<Option<DispatchIntent>, IntentLogUnavailable> {
+    fn durable_intent(&self, op_id: &str) -> Result<Option<DurableIntent>, IntentLogUnavailable> {
         if self.down.get() {
             return Err(IntentLogUnavailable);
         }
-        Ok(self.intents.get(op_id).cloned())
+        Ok(self
+            .receipts
+            .get(op_id)
+            .and_then(DurableIntent::from_receipt))
     }
+}
+
+fn receipt(intent: &DispatchIntent) -> ReceiptFields {
+    intent.receipt_fields(
+        "2023-11-14T22:15:20.000Z".to_owned(),
+        "node-a".to_owned(),
+        EnforcementMode::Gateway,
+    )
 }
 
 /// One edit to an intent.
@@ -128,7 +141,9 @@ struct World {
     rule: LimitRule,
     tool_pin: Sha256Digest,
     shape: Sha256Digest,
+    request: Sha256Digest,
     other_shape: Sha256Digest,
+    other_request: Sha256Digest,
     h: Sha256Digest,
     chain: Vec<String>,
 }
@@ -173,17 +188,19 @@ impl World {
             rule: daily(),
             tool_pin: sha256(b"descriptor"),
             shape: shape_digest(&subject().arguments).unwrap(),
-            other_shape: sha256(b"another request"),
+            request: sha256(b"canonical request"),
+            other_shape: sha256(b"another shape"),
+            other_request: sha256(b"another request"),
             h,
             chain: subject().actor_chain,
         };
         for op in ["op-1", "op-2", "op-3", "op-4"] {
-            w.put(w.intent_for(op));
+            w.put(&w.intent_for(op));
         }
         w
     }
 
-    /// The durable intent the Engine wrote for `call(op)`, due in 30 s.
+    /// The intent the Engine wrote for `call(op)`, due in 30 s.
     fn intent_for(&self, op: &str) -> DispatchIntent {
         DispatchIntent {
             op_id: op.to_owned(),
@@ -191,7 +208,7 @@ impl World {
             target: TARGET.to_owned(),
             tool_name: "payments.transfer".to_owned(),
             tool_pin: self.tool_pin.prefixed(),
-            request_digest: sha256(b"canonical request").prefixed(),
+            request_digest: self.request.prefixed(),
             shape_digest: self.shape.prefixed(),
             idempotency_key: Some("idem-1".to_owned()),
             registry_entry_version: 1,
@@ -201,8 +218,13 @@ impl World {
         }
     }
 
-    fn put(&mut self, intent: DispatchIntent) {
-        self.wal.intents.insert(intent.op_id.clone(), intent);
+    fn put(&mut self, intent: &DispatchIntent) {
+        self.put_as(&intent.op_id.clone(), intent);
+    }
+
+    /// Writes `intent`'s receipt under `op`, whatever op id it names.
+    fn put_as(&mut self, op: &str, intent: &DispatchIntent) {
+        self.wal.receipts.insert(op.to_owned(), receipt(intent));
     }
 
     /// A recorded, approved 600.00 transfer.
@@ -218,8 +240,11 @@ impl World {
             tool_name: "payments.transfer",
             tool_pin: &self.tool_pin,
             shape_digest: &self.shape,
+            request_digest: &self.request,
             idempotency_key: Some("idem-1"),
+            registry_entry_version: 1,
             policy_bundle_version: "42",
+            deadline_ms: NOW + 30_000,
             high_impact: true,
             approval_required: true,
             approval: Some(PresentedApproval {
@@ -253,6 +278,24 @@ impl World {
             approval: None,
             spend: None,
             ..self.call(op_id)
+        }
+    }
+
+    /// Records the intent of a different request to the same tool and
+    /// target under `op_id`; [`World::as_other`] changes a call to match.
+    fn other(&mut self, op_id: &str) -> DispatchIntent {
+        let mut intent = self.intent_for(op_id);
+        intent.request_digest = self.other_request.prefixed();
+        intent.shape_digest = self.other_shape.prefixed();
+        self.put(&intent);
+        intent
+    }
+
+    fn as_other<'a>(&'a self, base: MintCall<'a>) -> MintCall<'a> {
+        MintCall {
+            shape_digest: &self.other_shape,
+            request_digest: &self.other_request,
+            ..base
         }
     }
 }
@@ -302,7 +345,7 @@ fn a_recorded_call_needs_a_durable_intent_for_the_same_request() {
     assert_eq!(e, MintRefusal::IntentLogUnavailable);
     assert!(e.is_dependency());
     w.wal.down.set(false);
-    // An intent that differs from the request in any field it shares.
+    // An intent that differs from the request in any field the WAL holds.
     let changes: Vec<(&str, Change)> = vec![
         ("op id", Box::new(|i| i.op_id = "op-other".into())),
         ("tree", Box::new(|i| i.txn = "del-0002".into())),
@@ -316,9 +359,10 @@ fn a_recorded_call_needs_a_durable_intent_for_the_same_request() {
             Box::new(|i| i.tool_pin = sha256(b"other").prefixed()),
         ),
         (
-            "shape",
-            Box::new(|i| i.shape_digest = sha256(b"other").prefixed()),
+            "request",
+            Box::new(|i| i.request_digest = sha256(b"other").prefixed()),
         ),
+        ("entry version", Box::new(|i| i.registry_entry_version = 2)),
         (
             "key",
             Box::new(|i| i.idempotency_key = Some("idem-2".into())),
@@ -329,7 +373,7 @@ fn a_recorded_call_needs_a_durable_intent_for_the_same_request() {
     for (what, change) in &changes {
         let mut intent = w.intent_for("op-5");
         change(&mut intent);
-        w.wal.intents.insert("op-5".to_owned(), intent);
+        w.put_as("op-5", &intent);
         assert_eq!(
             mint(&mut l, &w, &w.call("op-5")),
             Err(MintRefusal::IntentMismatch),
@@ -357,10 +401,11 @@ fn an_open_operation_past_its_deadline_holds_recorded_calls_to_its_target() {
     let mut w = World::new();
     let mut l = ledger();
     // op-1 was due a minute ago.
-    let mut due = w.intent_for("op-1");
-    due.deadline_ms = NOW - MIN;
-    w.put(due);
-    assert_eq!(mint(&mut l, &w, &w.plain("op-1")), Ok(None));
+    let due = MintCall {
+        deadline_ms: NOW - MIN,
+        ..w.plain("op-1")
+    };
+    assert_eq!(mint(&mut l, &w, &due), Ok(None));
     l.settle("op-1", Outcome::Unknown).unwrap();
 
     let held = Err(MintRefusal::Held(MintHold::UnresolvedUnknown {
@@ -368,14 +413,8 @@ fn an_open_operation_past_its_deadline_holds_recorded_calls_to_its_target() {
     }));
     // The same request, and another request to the same target, are held.
     assert_eq!(mint(&mut l, &w, &w.plain("op-2")), held);
-    let other_shape = w.other_shape;
-    let mut other = w.intent_for("op-5");
-    other.shape_digest = other_shape.prefixed();
-    w.put(other);
-    let other = MintCall {
-        shape_digest: &other_shape,
-        ..w.plain("op-5")
-    };
+    w.other("op-5");
+    let other = w.as_other(w.plain("op-5"));
     assert_eq!(mint(&mut l, &w, &other), held);
     // An unrecorded call to that target, and a recorded call elsewhere, are
     // not held.
@@ -386,7 +425,7 @@ fn an_open_operation_past_its_deadline_holds_recorded_calls_to_its_target() {
     assert_eq!(mint(&mut l, &w, &low), Ok(None));
     let mut elsewhere = w.intent_for("op-6");
     elsewhere.target = "https://other.example/mcp".into();
-    w.put(elsewhere);
+    w.put(&elsewhere);
     let elsewhere = MintCall {
         target: "https://other.example/mcp",
         ..w.plain("op-6")
@@ -407,19 +446,14 @@ fn an_open_operation_past_its_deadline_holds_recorded_calls_to_its_target() {
 fn an_operation_that_never_answered_holds_once_its_deadline_passes() {
     let mut w = World::new();
     let mut l = ledger();
-    let mut due = w.intent_for("op-1");
-    due.deadline_ms = NOW - 1;
-    w.put(due);
-    // Minted, sent, and no outcome ever recorded.
-    assert_eq!(mint(&mut l, &w, &w.plain("op-1")), Ok(None));
-    let other_shape = w.other_shape;
-    let mut other = w.intent_for("op-5");
-    other.shape_digest = other_shape.prefixed();
-    w.put(other);
-    let other = MintCall {
-        shape_digest: &other_shape,
-        ..w.plain("op-5")
+    let due = MintCall {
+        deadline_ms: NOW - 1,
+        ..w.plain("op-1")
     };
+    // Minted, sent, and no outcome ever recorded.
+    assert_eq!(mint(&mut l, &w, &due), Ok(None));
+    w.other("op-5");
+    let other = w.as_other(w.plain("op-5"));
     assert_eq!(
         mint(&mut l, &w, &other),
         Err(MintRefusal::Held(MintHold::UnresolvedUnknown {
@@ -512,14 +546,8 @@ fn outcomes_release_or_keep_the_reservation() {
     let mut l = ledger();
     assert_eq!(mint(&mut l, &w, &w.spend_only("op-1")), Ok(None));
     // A second payment to another payee: 600.00 + 600.00 is over 1,000.00.
-    let other_shape = w.other_shape;
-    let mut second = w.intent_for("op-2");
-    second.shape_digest = other_shape.prefixed();
-    w.put(second);
-    let second = MintCall {
-        shape_digest: &other_shape,
-        ..w.spend_only("op-2")
-    };
+    w.other("op-2");
+    let second = w.as_other(w.spend_only("op-2"));
     assert_eq!(
         mint(&mut l, &w, &second),
         Err(MintRefusal::Limit(LimitError::CeilingExceeded))
@@ -578,4 +606,88 @@ fn a_ticket_nonce_registers_once() {
     // The stored ticket was not replaced by the newcomer.
     let h = w.h;
     assert_eq!(mint(&mut l, &w, &w.call("op-1")), Ok(Some(h)));
+}
+
+#[test]
+fn the_open_operation_keeps_the_shape_and_deadline_the_wal_does_not_hold() {
+    // Regression: the mint compared the shape digest with the durable
+    // intent and took the deadline from it, but an intent receipt carries
+    // neither, so every recorded mint against a real WAL was refused.
+    let mut w = World::new();
+    let mut l = ledger();
+    let r = &w.wal.receipts["op-1"];
+    assert_eq!(r.event, Event::DispatchIntent);
+    let h = w.h;
+    assert_eq!(mint(&mut l, &w, &w.call("op-1")), Ok(Some(h)));
+    // The shape came from the call: the same request under another
+    // operation is a possible duplicate, not a past-deadline hold.
+    assert_eq!(
+        mint(&mut l, &w, &w.plain("op-2")),
+        Err(MintRefusal::Held(MintHold::PossibleDuplicate {
+            op_id: "op-1".to_owned()
+        }))
+    );
+    // The deadline came from the call: a different request to the target
+    // mints before it and is held after it.
+    w.other("op-5");
+    let other = w.as_other(w.plain("op-5"));
+    assert_eq!(
+        l.mint(&other, &w.wal, &|_| true, NOW + 30_000)
+            .map(|g| g.approval),
+        Ok(None)
+    );
+    w.other("op-6");
+    let late = w.as_other(w.plain("op-6"));
+    assert_eq!(
+        l.mint(&late, &w.wal, &|_| true, NOW + 30_001)
+            .map(|g| g.approval),
+        Err(MintRefusal::Held(MintHold::UnresolvedUnknown {
+            op_id: "op-1".to_owned()
+        }))
+    );
+}
+
+#[test]
+fn a_far_deadline_holds_no_later_than_the_token_could_live() {
+    // A caller that names a deadline an hour away cannot delay, past the
+    // token's lifetime, the hold that a call with no answer puts on its
+    // target.
+    let mut w = World::new();
+    let mut l = ledger();
+    let far = MintCall {
+        deadline_ms: NOW + 60 * MIN,
+        ..w.plain("op-1")
+    };
+    assert_eq!(mint(&mut l, &w, &far), Ok(None));
+    w.other("op-5");
+    let other = w.as_other(w.plain("op-5"));
+    let at = |l: &mut MintLedger, now| l.mint(&other, &w.wal, &|_| true, now).map(|g| g.approval);
+    let lifetime = tatarus_token::MAX_TOKEN_LIFETIME_SECS * 1000;
+    assert_eq!(
+        at(&mut l, NOW + lifetime + 1),
+        Err(MintRefusal::Held(MintHold::UnresolvedUnknown {
+            op_id: "op-1".to_owned()
+        }))
+    );
+    assert_eq!(at(&mut l, NOW + lifetime), Ok(None));
+}
+
+#[test]
+fn only_a_complete_intent_receipt_is_a_durable_intent() {
+    let w = World::new();
+    let full = receipt(&w.intent_for("op-1"));
+    let intent = DurableIntent::from_receipt(&full).unwrap();
+    assert_eq!(
+        (intent.request_digest, intent.revocation_list_seq),
+        (w.request.prefixed(), 7)
+    );
+    let mut outcome = full.clone();
+    outcome.event = Event::DispatchOutcome;
+    assert_eq!(DurableIntent::from_receipt(&outcome), None);
+    let mut no_digest = full.clone();
+    no_digest.request_digest = None;
+    assert_eq!(DurableIntent::from_receipt(&no_digest), None);
+    let mut no_entry = full;
+    no_entry.registry_entry_version = None;
+    assert_eq!(DurableIntent::from_receipt(&no_entry), None);
 }

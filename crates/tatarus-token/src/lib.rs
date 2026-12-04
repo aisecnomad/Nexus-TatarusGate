@@ -45,7 +45,7 @@ pub use limits::{
     RunningTotals,
 };
 pub use mint_txn::{
-    IntentLog, IntentLogUnavailable, MintCall, MintGrant, MintLedger, MintRefusal,
+    DurableIntent, IntentLog, IntentLogUnavailable, MintCall, MintGrant, MintLedger, MintRefusal,
     PresentedApproval, SettleError, Spend,
 };
 pub use revocation_keys::{RevocationKeys, RevocationSubject};
