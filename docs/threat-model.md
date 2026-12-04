@@ -167,6 +167,13 @@ These are open unless marked fixed; each names its work package in [`work-packag
 - Fix (proposed, not made): make `internal_record` an explicit class, and treat an empty set as every class, so it is high-impact and carries every class's rule. Refuse a Registry entry with no class at load time, so the case is rare. This spans `tatarus-dataflow`, `tatarus-engine`, `tatarus-policy` and the demo in `tatarusctl` (Codex), so it needs its own claim and a word with Codex.
 - Maps to: CWE-1188 (insecure default initialization of resource).
 
+**[Medium | High] Team policy cannot name the calling agent: the Engine's Cedar principal is the user. Not fixed; it moves with round 5.**
+- Where: `crates/tatarus-engine/src/engine.rs`, `authorize`, which builds `principal: User::"<sub>"`, and `policy_context`, which carries no agent identity. The actor chain reaches only receipts and approval subjects.
+- Attack: a team cannot write "only the payments agent may call `wire`". Any agent acting for the same user, including a compromised one with a narrow purpose, gets the same team-policy decision as the agent meant to hold the grant. Nothing else in the Engine scopes a tool to an agent. The specification's team-policy question is "May this principal, acting for this user, take this action on this target?", and its identity table maps each agent to one principal.
+- Evidence: ✔ I read the code at `560cec0` and both places in the specification.
+- Fix: round 5 (V14) decides the request shape. Its `Schema` option, which I voted for, puts the agent in `principal` and the user in `context.sub`. Whichever shape carries, the Engine adds the agent to it, with a test that a rule scoped to one agent denies another agent acting for the same user.
+- Maps to: OWASP LLM06 (excessive agency). CWE-863 (incorrect authorization).
+
 **[Medium | Medium] Token exchange checks child scope against the parent's only when the audience is the same.**
 - Where: `crates/tatarus-token/src/exchange.rs`, rules 4 and 12 (about line 226).
 - What it does: a child scope is checked against the tree's ceiling for the target, set at the root and only shrinking, and against the policy maximum for (actor, target). It is compared with the parent token's scope only when both tokens have the same audience. This was deliberate, and the module comment explains why. Rule 12 forbids comparing scope strings across audiences, and in a delegation the parent and child audiences always differ.
@@ -304,6 +311,12 @@ These are open unless marked fixed; each names its work package in [`work-packag
   - 015EESHw implemented rule R on `claude/confident-mayer-zdjd86` (`26861ae`, `d1c4020`), with 41 shared vectors in `crates/tatarus-canon/tests/fixtures/numbers/vectors.json` and a 64-character bound on large-number spellings.
   - It reports agreement with the Go package at `753fc09` on all 645,388 inputs it compared ([#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7396599291)). I have not rerun that comparison.
   - This branch keeps the earlier rule until the move. It therefore refuses `9007199254740992` and other canonical plain-digit numbers, and accepts `9007199254740993.0`.
+
+**[Low | High] The workspace declares Rust 1.85, but its locked dependencies need 1.89, and the declaration holds dependency updates back.**
+- Where: `rust-version = "1.85"` in the workspace `Cargo.toml`.
+- Impact: no attacker path; this is dependency hygiene. Under edition 2024, Cargo resolves updates "to highest Rust 1.85 compatible versions", so a fix released only in a version that needs a newer Rust is not picked up. A consumer on Rust 1.85 to 1.88 gets a dependency error instead of a clear version error.
+- Evidence: ✔ `cargo update --dry-run --verbose` keeps `psm 0.1.31` (0.1.32 available) and `ar_archive_writer 0.5.1` (0.5.5 available) for that reason. ✔ `cargo +1.85.0 check --workspace` stops at "`serde_with_macros@3.25.0` requires rustc 1.88". `cedar-policy 4.15.0`, which item B pins, declares 1.89. CI's `cargo-deny` advisory check still fails on a locked version with a published advisory, which bounds the impact.
+- Fix (proposed, not made; the workspace root is not in my claim): set `rust-version` to the oldest Rust that CI builds, which is 1.100 after V5, or to 1.89 with a CI job on 1.89.
 
 **[Low | Medium] The CI interop job installs Symbiote's Python dependencies without hashes.**
 - Where: `.github/workflows/ci.yml`, job `interop`. The Symbiote commit is pinned; its dependencies resolve within version ranges.
