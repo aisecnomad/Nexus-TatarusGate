@@ -17,9 +17,10 @@ use tatarus_core::{
     Txn,
 };
 use tatarus_pep::{
-    AdmissionAnswer, Admitted, Allowed, Call, CallTag, Caller, EngineAnswer, EngineReply, Forward,
-    Freshness, Port, PortFailure, Ports, PresentedToken, Reservation, RevocationView, RouteRules,
-    Target, TargetKind, TokenAnswer, TokenFacts, Verdict, decide,
+    AdmissionAnswer, Admitted, Allowed, Call, CallTag, Caller, EchoedTag, EngineAnswer,
+    EngineReply, Forward, Freshness, Port, PortFailure, Ports, PresentedToken, Reservation,
+    RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts, Verdict, authenticate,
+    decide,
 };
 
 pub(crate) const TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
@@ -47,6 +48,26 @@ pub(crate) const ALL_STATES: [Freshness; 6] = [
     Freshness::Contained,
     Freshness::Unverified,
 ];
+
+/// What the Engine sends back for a request that carried `tag`.
+pub(crate) fn echo(tag: CallTag) -> EchoedTag {
+    EchoedTag::from_wire(tag.wire())
+}
+
+/// The tag of a reply about some other call.
+pub(crate) fn not_echo(tag: CallTag) -> EchoedTag {
+    EchoedTag::from_wire(tag.wire().wrapping_add(1))
+}
+
+/// A copy in `freshness` that lists nothing and knew the call's tree before
+/// it went quiet.
+pub(crate) fn copy_in(freshness: Freshness) -> Port<RevocationView> {
+    Ok(RevocationView {
+        listed: false,
+        freshness,
+        tree_predates_heartbeat: true,
+    })
+}
 
 pub(crate) fn trace() -> TraceId {
     TraceId::parse(TRACE).unwrap()
@@ -165,6 +186,8 @@ pub(crate) struct Script {
     /// Whether the Engine's reply carries the tag of the call it was asked
     /// about. `false` scripts a reply about some other call.
     pub(crate) echo: bool,
+    /// The state of the revocation copy when the Engine's reply arrives.
+    pub(crate) now: Freshness,
     pub(crate) asked: Vec<&'static str>,
 }
 
@@ -172,14 +195,12 @@ impl Script {
     pub(crate) fn allowing() -> Self {
         Self {
             token: Ok(TokenAnswer::Valid(facts())),
-            revocation: Ok(RevocationView {
-                listed: false,
-                freshness: Freshness::Fresh,
-            }),
+            revocation: copy_in(Freshness::Fresh),
             admission: Ok(AdmissionAnswer::Admitted(RESERVATION)),
             rules: Ok(RouteRules::Pass),
             engine: Ok(allow(harmless_tool())),
             echo: true,
+            now: Freshness::Fresh,
             asked: Vec::new(),
         }
     }
@@ -231,16 +252,49 @@ impl Ports<&'static str> for Script {
             self.revocation.map(|view| view.freshness),
             "the Engine is told the freshness gate 2 saw"
         );
+        assert_eq!(
+            Ok(admitted.tree_is_live()),
+            self.revocation
+                .map(|view| admitted.token().is_some() && view.tree_predates_heartbeat),
+            "the Engine is told whether the tree counts as live"
+        );
         self.asked.push("engine");
         let tag = if self.echo {
-            admitted.tag()
+            echo(admitted.tag())
         } else {
-            CallTag::echoed(admitted.tag().value().wrapping_add(1))
+            not_echo(admitted.tag())
         };
         self.engine
             .clone()
             .map(|answer| EngineReply { tag, answer })
     }
+
+    fn freshness_now(&mut self, _: &Call<'_>) -> Freshness {
+        assert_eq!(
+            self.asked.last(),
+            Some(&"engine"),
+            "the current state is read once the Engine has replied"
+        );
+        self.now
+    }
+}
+
+/// Gates 1 to 3 for a workload call with a token, every answer allowing.
+pub(crate) fn admitted_in<'c>(call: &'c Call<'c>, freshness: Freshness) -> Admitted<'c> {
+    authenticate(call)
+        .unwrap()
+        .token(Some(Ok(TokenAnswer::Valid(facts()))))
+        .unwrap()
+        .revocation(copy_in(freshness))
+        .unwrap()
+        .admit(Ok(AdmissionAnswer::Admitted(RESERVATION)))
+        .unwrap()
+        .route_rules(Ok(RouteRules::Pass))
+        .unwrap()
+}
+
+pub(crate) fn admitted<'c>(call: &'c Call<'c>) -> Admitted<'c> {
+    admitted_in(call, Freshness::Fresh)
 }
 
 pub(crate) fn run(

@@ -21,17 +21,18 @@ use std::time::Duration;
 
 use common::{
     ALL_STATES, FAILURES, ORDER, OTHER_TRACE, PAYLOAD, RESERVATION, Script, TOKEN, allow, call,
-    dangerous_tool, edge_user, every_target, facts, forward_to, harmless_tool, operation,
-    ordinary_call, other_operation, run, ticket, trace, workload,
+    copy_in, dangerous_tool, echo, edge_user, every_target, facts, forward_to, harmless_tool,
+    not_echo, operation, ordinary_call, other_operation, run, ticket, trace, workload,
 };
 use proptest::prelude::*;
 use tatarus_core::{
-    ActionClass, ActionClasses, Effect, Outcome, Reason, ReasonKind, Refusal, Stage, TraceId,
+    ActionClass, ActionClasses, Effect, OperationId, Outcome, Reason, ReasonKind, Refusal, Stage,
+    TraceId,
 };
 use tatarus_pep::{
-    AdmissionAnswer, Budget, Call, Caller, Completion, Decider, EngineAnswer, Freshness, Pending,
-    Port, PortFailure, ResponseAnswer, ResponseReply, RevocationView, RouteRules, Target,
-    TargetKind, TokenAnswer, Verdict,
+    AdmissionAnswer, Answered, Budget, Call, Caller, Completion, Decider, EchoedTag, EngineAnswer,
+    Freshness, Pending, Port, PortFailure, ResponseAnswer, ResponseReply, RevocationView,
+    RouteRules, Target, TargetKind, TokenAnswer, Verdict,
 };
 
 /// What a refused call looked like.
@@ -42,6 +43,7 @@ struct Seen {
     decider: Decider,
     budget: Budget,
     outcome: Option<Outcome>,
+    operation: Option<OperationId>,
     asked: Vec<&'static str>,
 }
 
@@ -56,6 +58,7 @@ fn refused(call: &Call<'_>, script: Script) -> Seen {
                 decider: refused.decider(),
                 budget: refused.budget(),
                 outcome: refused.outcome(),
+                operation: refused.operation().cloned(),
                 asked,
             }
         }
@@ -72,12 +75,14 @@ fn local(reason: Reason, stage: Stage, budget: Budget, asked: usize) -> Seen {
         decider: Decider::EnforcementPoint,
         budget,
         outcome: None,
+        operation: None,
         asked: ORDER[..asked].to_vec(),
     }
 }
 
-/// A refusal the enforcement point decided on the Engine's reply. The
-/// reservation is released and the Engine is told that nothing was sent.
+/// A refusal the enforcement point decided on the Engine's reply, when that
+/// reply opened no operation for this call. The reservation is released and
+/// the Engine is told that nothing was sent.
 fn after_engine(reason: Reason, stage: Stage) -> Seen {
     Seen {
         reason,
@@ -85,6 +90,7 @@ fn after_engine(reason: Reason, stage: Stage) -> Seen {
         decider: Decider::EnforcementPoint,
         budget: Budget::Release(RESERVATION),
         outcome: Some(Outcome::NotSent),
+        operation: None,
         asked: ORDER.to_vec(),
     }
 }
@@ -203,6 +209,7 @@ fn a_listed_call_is_revoked_whatever_the_freshness() {
             revocation: Ok(RevocationView {
                 listed: true,
                 freshness,
+                tree_predates_heartbeat: true,
             }),
             ..Script::allowing()
         };
@@ -238,10 +245,7 @@ fn a_revocation_copy_that_cannot_be_read_is_an_outage_for_every_call() {
 #[test]
 fn a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage() {
     let script = Script {
-        revocation: Ok(RevocationView {
-            listed: false,
-            freshness: Freshness::Restricted,
-        }),
+        revocation: copy_in(Freshness::Restricted),
         ..Script::allowing()
     };
     let seen = refused(
@@ -382,10 +386,7 @@ fn an_allow_for_a_target_the_ladder_refuses_is_not_forwarded() {
         if !the_table_says_it_runs(freshness, &harmless_tool(), true) {
             // Gate 2 already refuses the target the adapter read.
             let script = Script {
-                revocation: Ok(RevocationView {
-                    listed: false,
-                    freshness,
-                }),
+                revocation: copy_in(freshness),
                 ..Script::allowing()
             };
             assert_eq!(
@@ -403,10 +404,7 @@ fn an_allow_for_a_target_the_ladder_refuses_is_not_forwarded() {
         }
         for resolved in every_target() {
             let script = Script {
-                revocation: Ok(RevocationView {
-                    listed: false,
-                    freshness,
-                }),
+                revocation: copy_in(freshness),
                 engine: Ok(allow(resolved.clone())),
                 ..Script::allowing()
             };
@@ -418,14 +416,122 @@ fn an_allow_for_a_target_the_ladder_refuses_is_not_forwarded() {
                 assert_eq!(forward.target(), &resolved);
                 let _closed = forward.dispatch().1.not_sent();
             } else {
+                // The Engine allowed the call and so opened an operation.
+                // It must hear that the operation was not sent.
                 assert_eq!(
                     refused(&ordinary_call(), script),
-                    after_engine(Reason::StaleFreshness, Stage::Dispatch),
+                    Seen {
+                        operation: Some(operation()),
+                        ..after_engine(Reason::StaleFreshness, Stage::Dispatch)
+                    },
                     "{freshness:?} {resolved:?}"
                 );
             }
         }
     }
+}
+
+#[test]
+fn a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_refuses() {
+    for at_gate_2 in ALL_STATES {
+        if at_gate_2 == Freshness::Unverified {
+            continue;
+        }
+        for now in ALL_STATES {
+            for resolved in every_target() {
+                let script = Script {
+                    revocation: copy_in(at_gate_2),
+                    now,
+                    engine: Ok(allow(resolved.clone())),
+                    ..Script::allowing()
+                };
+                // Each state is asked on its own: the call runs only if the
+                // table lets it run in both.
+                let runs = the_table_says_it_runs(at_gate_2, &resolved, true)
+                    && the_table_says_it_runs(now, &resolved, true);
+                let (verdict, _) = run(&ordinary_call(), script.clone());
+                if runs {
+                    let Verdict::Forward(forward) = verdict else {
+                        panic!("{at_gate_2:?} then {now:?} {resolved:?}: {verdict:?}");
+                    };
+                    let _closed = forward.dispatch().1.not_sent();
+                } else {
+                    assert_eq!(
+                        refused(&ordinary_call(), script),
+                        Seen {
+                            operation: Some(operation()),
+                            ..after_engine(Reason::StaleFreshness, Stage::Dispatch)
+                        },
+                        "{at_gate_2:?} then {now:?} {resolved:?}"
+                    );
+                }
+            }
+        }
+    }
+    // The case the gate-2 snapshot alone would miss.
+    let script = Script {
+        revocation: copy_in(Freshness::Warning),
+        now: Freshness::Restricted,
+        engine: Ok(allow(dangerous_tool())),
+        ..Script::allowing()
+    };
+    assert_eq!(
+        refused(&ordinary_call(), script).reason,
+        Reason::StaleFreshness
+    );
+}
+
+#[test]
+fn a_tree_that_began_after_the_copy_went_quiet_is_a_new_tree() {
+    // The token verifies. The stale copy still cannot say whether the tree
+    // should exist.
+    for freshness in ALL_STATES {
+        let script = Script {
+            revocation: Ok(RevocationView {
+                listed: false,
+                freshness,
+                tree_predates_heartbeat: false,
+            }),
+            ..Script::allowing()
+        };
+        let (verdict, _) = run(&ordinary_call(), script.clone());
+        if matches!(freshness, Freshness::Fresh | Freshness::Warning) {
+            let Verdict::Forward(forward) = verdict else {
+                panic!("{freshness:?}: {verdict:?}");
+            };
+            let _closed = forward.dispatch().1.not_sent();
+        } else {
+            assert_eq!(
+                refused(&ordinary_call(), script),
+                local(
+                    Reason::StaleFreshness,
+                    Stage::VerifyTokens,
+                    Budget::Untouched,
+                    2
+                ),
+                "{freshness:?}"
+            );
+        }
+    }
+
+    // A user at the edge has no tree yet, whatever the view claims.
+    let script = Script {
+        revocation: copy_in(Freshness::Restricted),
+        ..Script::allowing()
+    };
+    assert_eq!(
+        refused(&call(Some(edge_user()), false, harmless_tool()), script),
+        Seen {
+            // Nobody verifies a token for a user at the edge.
+            asked: vec!["revocation"],
+            ..local(
+                Reason::StaleFreshness,
+                Stage::VerifyTokens,
+                Budget::Untouched,
+                2
+            )
+        }
+    );
 }
 
 #[test]
@@ -445,6 +551,7 @@ fn a_refusal_from_the_engine_is_passed_on_with_the_calls_own_trace() {
             decider: Decider::Engine,
             budget: Budget::Release(RESERVATION),
             outcome: None,
+            operation: None,
             asked: ORDER.to_vec(),
         }
     );
@@ -481,13 +588,26 @@ fn only_what_fits_the_reason_survives_from_an_engine_refusal() {
     // usable one, the default if it gave none or zero.
     let default = Refusal::new(Reason::DependencyUnavailable, Stage::Authorize).retry_after_secs;
     assert!(default.is_some_and(|secs| secs > 0));
-    for (given, expected) in [(Some(30), Some(30)), (None, default), (Some(0), default)] {
-        let mut outage = Refusal::new(Reason::DependencyUnavailable, Stage::Authorize);
-        outage.retry_after_secs = given;
-        outage.operation_id = Some(operation());
-        let seen = passed_on(outage);
-        assert_eq!(seen.retry_after_secs, expected, "{given:?}");
-        assert_eq!(seen.operation_id, None);
+    // A throttle is treated the same way. Neither passes on more than five
+    // minutes.
+    let delays = [
+        (Some(30), Some(30)),
+        (None, default),
+        (Some(0), default),
+        (Some(300), Some(300)),
+        (Some(301), Some(300)),
+        (Some(u32::MAX), Some(300)),
+    ];
+    for reason in [Reason::DependencyUnavailable, Reason::RateLimited] {
+        for (given, expected) in delays {
+            let mut retryable = Refusal::new(reason, Stage::Authorize);
+            retryable.retry_after_secs = given;
+            retryable.operation_id = Some(operation());
+            let seen = passed_on(retryable);
+            assert_eq!(seen.reason, reason);
+            assert_eq!(seen.retry_after_secs, expected, "{reason} {given:?}");
+            assert_eq!(seen.operation_id, None);
+        }
     }
 }
 
@@ -516,6 +636,11 @@ fn a_refusal_the_engine_cannot_have_made_is_a_policy_error() {
         Refusal::new(Reason::RouteForbidden, Stage::Authorize),
         Refusal::new(Reason::BackendUnavailable, Stage::Dispatch),
         Refusal::new(Reason::ResponseWithheld, Stage::InspectRequest),
+        // Reasons of a gate that has not run yet.
+        Refusal::new(Reason::PolicyDenied, Stage::Validate),
+        Refusal::new(Reason::InspectionBlocked, Stage::Authorize),
+        Refusal::new(Reason::ApprovalDenied, Stage::Validate),
+        Refusal::new(Reason::ApprovalVoid, Stage::InspectRequest),
         // "Held" without a ticket.
         Refusal::new(Reason::ApprovalRequired, Stage::Dispatch),
         Refusal::new(Reason::ApprovalPendingGroup, Stage::Dispatch),
@@ -542,8 +667,10 @@ fn a_refusal_the_engine_cannot_have_made_is_a_policy_error() {
 
 #[test]
 fn a_pause_carries_the_ticket_and_releases_the_reservation() {
-    for reason in [Reason::ApprovalRequired, Reason::ApprovalPendingGroup] {
-        let mut refusal = Refusal::new(reason, Stage::Dispatch)
+    let held = [Reason::ApprovalRequired, Reason::ApprovalPendingGroup];
+    let stages = [Stage::Authorize, Stage::InspectRequest, Stage::Dispatch];
+    for (reason, stage) in held.into_iter().flat_map(|r| stages.map(|s| (r, s))) {
+        let mut refusal = Refusal::new(reason, stage)
             .with_trace(TraceId::parse(OTHER_TRACE).unwrap())
             .with_operation(operation());
         refusal.retry_after_secs = Some(5);
@@ -561,7 +688,7 @@ fn a_pause_carries_the_ticket_and_releases_the_reservation() {
         };
         assert_eq!(
             paused.refusal(),
-            &Refusal::new(reason, Stage::Dispatch).with_trace(trace())
+            &Refusal::new(reason, stage).with_trace(trace())
         );
         assert_eq!(paused.ticket(), &ticket());
         assert_eq!(paused.release(), RESERVATION);
@@ -593,11 +720,14 @@ fn a_pause_whose_reason_is_not_held_for_approval_is_a_policy_error() {
 }
 
 #[test]
-fn a_pause_from_a_gate_the_engine_does_not_run_is_a_policy_error() {
+fn a_pause_from_a_gate_that_cannot_require_approval_is_a_policy_error() {
+    // Gates 1 to 3 and gate 8 are not the Engine's on a request, and gate 4
+    // only validates.
     let stages = [
         Stage::Authenticate,
         Stage::VerifyTokens,
         Stage::Admit,
+        Stage::Validate,
         Stage::InspectAndRecord,
     ];
     for stage in stages {
@@ -619,18 +749,19 @@ fn a_pause_from_a_gate_the_engine_does_not_run_is_a_policy_error() {
 }
 
 #[test]
-fn what_counts_as_high_impact_state_changing_and_a_new_delegation() {
+fn what_counts_as_high_impact_as_needing_resolution_and_as_a_new_delegation() {
     for target in every_target() {
         let in_a_high_impact_class = target.classes.iter().any(ActionClass::is_high_impact);
-        let (high_impact, state_changing) = match target.kind {
-            // A model route has no action class of its own and changes nothing.
-            TargetKind::Model => (false, false),
-            TargetKind::Tool | TargetKind::Agent => {
-                (in_a_high_impact_class, target.effect != Effect::ReadOnly)
-            }
-        };
+        // A model route is not high-impact on the ladder, whatever its classes.
+        let high_impact = target.kind != TargetKind::Model && in_a_high_impact_class;
+        // Anything that can change state, and anything high-impact.
+        let must_resolve = target.effect != Effect::ReadOnly || high_impact;
         assert_eq!(target.is_high_impact(), high_impact, "{target:?}");
-        assert_eq!(target.is_state_changing(), state_changing, "{target:?}");
+        assert_eq!(
+            target.outcome_must_be_resolved(),
+            must_resolve,
+            "{target:?}"
+        );
         assert_eq!(
             target.is_new_delegation(),
             target.kind == TargetKind::Agent,
@@ -639,7 +770,7 @@ fn what_counts_as_high_impact_state_changing_and_a_new_delegation() {
     }
     let unknown = Target::unknown();
     assert!(unknown.is_high_impact());
-    assert!(unknown.is_state_changing());
+    assert!(unknown.outcome_must_be_resolved());
     assert!(unknown.is_new_delegation());
     assert_eq!(unknown.effect, Effect::Destructive);
 }
@@ -690,15 +821,24 @@ fn writing() -> Target {
     target
 }
 
+/// A model route that only reads, in every high-impact class.
 fn model() -> Target {
     let mut target = dangerous_tool();
     target.kind = TargetKind::Model;
+    target.effect = Effect::ReadOnly;
+    target
+}
+
+/// A tool that only reads, in a high-impact class.
+fn sensitive_read() -> Target {
+    let mut target = dangerous_tool();
+    target.effect = Effect::ReadOnly;
     target
 }
 
 #[test]
 fn a_backend_that_was_not_reached_may_be_retried_and_releases_the_reservation() {
-    for target in [read_only(), writing(), model()] {
+    for target in [read_only(), writing(), model(), sensitive_read()] {
         let refused = forward_to(target).dispatch().1.not_sent();
         assert_eq!(
             refused.refusal(),
@@ -707,24 +847,32 @@ fn a_backend_that_was_not_reached_may_be_retried_and_releases_the_reservation() 
         assert_eq!(refused.refusal().http_status(), 503);
         assert_eq!(refused.budget(), Budget::Release(RESERVATION));
         assert_eq!(refused.outcome(), Some(Outcome::NotSent));
+        assert_eq!(
+            refused.operation(),
+            Some(&operation()),
+            "the Engine opened an operation and must hear that nothing was sent"
+        );
         assert_eq!(refused.decider(), Decider::EnforcementPoint);
     }
 }
 
 #[test]
-fn a_state_changing_call_that_got_no_answer_names_its_operation_and_must_not_be_retried() {
-    let refused = forward_to(writing()).dispatch().1.no_answer();
-    assert_eq!(
-        refused.refusal(),
-        &Refusal::new(Reason::OutcomeUnknown, Stage::Dispatch)
-            .with_trace(trace())
-            .with_operation(operation())
-    );
-    assert_eq!(refused.refusal().http_status(), 504);
-    assert_eq!(refused.refusal().retry_after_secs, None);
-    assert_eq!(refused.budget(), Budget::Hold(RESERVATION));
-    assert_eq!(refused.outcome(), Some(Outcome::Unknown));
-    assert_eq!(refused.decider(), Decider::EnforcementPoint);
+fn a_call_whose_outcome_matters_and_got_no_answer_names_its_operation_and_must_not_be_retried() {
+    for target in [writing(), sensitive_read(), dangerous_tool()] {
+        let refused = forward_to(target).dispatch().1.no_answer();
+        assert_eq!(
+            refused.refusal(),
+            &Refusal::new(Reason::OutcomeUnknown, Stage::Dispatch)
+                .with_trace(trace())
+                .with_operation(operation())
+        );
+        assert_eq!(refused.refusal().http_status(), 504);
+        assert_eq!(refused.refusal().retry_after_secs, None);
+        assert_eq!(refused.budget(), Budget::Hold(RESERVATION));
+        assert_eq!(refused.outcome(), Some(Outcome::Unknown));
+        assert_eq!(refused.operation(), Some(&operation()));
+        assert_eq!(refused.decider(), Decider::EnforcementPoint);
+    }
 }
 
 #[test]
@@ -733,7 +881,8 @@ fn a_call_that_changes_nothing_and_got_no_answer_may_be_retried() {
         let refused = forward_to(target).dispatch().1.no_answer();
         assert_eq!(
             refused.refusal(),
-            &Refusal::new(Reason::BackendUnavailable, Stage::Dispatch).with_trace(trace())
+            &Refusal::new(Reason::BackendUnavailable, Stage::Dispatch).with_trace(trace()),
+            "the caller is not told an operation it has nothing to resolve for"
         );
         assert_eq!(refused.refusal().http_status(), 503);
         assert!(refused.refusal().retry_after_secs.is_some());
@@ -743,23 +892,38 @@ fn a_call_that_changes_nothing_and_got_no_answer_may_be_retried() {
             "the backend may have done the work"
         );
         assert_eq!(refused.outcome(), Some(Outcome::Unknown));
+        assert_eq!(
+            refused.operation(),
+            Some(&operation()),
+            "the Engine still hears how its operation ended"
+        );
         assert_eq!(refused.decider(), Decider::EnforcementPoint);
     }
 }
 
-fn release(response: &'static str) -> Port<ResponseReply<&'static str>> {
+/// A call to `target` whose backend answered.
+fn answered(target: Target) -> Answered {
+    forward_to(target).dispatch().1.answered()
+}
+
+fn reply_to(
+    answered: &Answered,
+    answer: ResponseAnswer<&'static str>,
+) -> Port<ResponseReply<&'static str>> {
     Ok(ResponseReply {
-        operation: operation(),
-        answer: ResponseAnswer::Release(response),
+        tag: echo(answered.tag()),
+        operation: answered.operation().clone(),
+        answer,
     })
 }
 
 #[test]
-fn a_response_is_delivered_only_on_an_explicit_release_of_this_operation() {
+fn a_response_is_delivered_only_on_an_explicit_release_for_this_call_and_operation() {
     for target in [read_only(), writing()] {
-        let answered = forward_to(target).dispatch().1.answered();
+        let answered = answered(target);
         assert_eq!(answered.operation(), &operation());
-        let Completion::Deliver(delivery) = answered.record(release("masked response")) else {
+        let reply = reply_to(&answered, ResponseAnswer::Release("masked response"));
+        let Completion::Deliver(delivery) = answered.record(reply) else {
             panic!("an explicit release was not delivered");
         };
         assert_eq!(delivery.operation(), &operation());
@@ -769,15 +933,24 @@ fn a_response_is_delivered_only_on_an_explicit_release_of_this_operation() {
 }
 
 #[test]
+fn the_response_side_carries_the_tag_the_request_side_minted() {
+    let call = ordinary_call();
+    let mut script = Script::allowing();
+    let step = common::admitted(&call);
+    let tag = step.tag();
+    let reply = tatarus_pep::Ports::engine(&mut script, &call, &step);
+    let Verdict::Forward(forward) = step.engine(reply, Freshness::Fresh) else {
+        panic!("not forwarded");
+    };
+    assert_eq!(forward.dispatch().1.answered().tag(), tag);
+}
+
+#[test]
 fn a_response_the_engine_withholds_is_recorded_and_settled_by_the_engine() {
     for target in [read_only(), writing()] {
-        let reply = Ok(ResponseReply::<&str> {
-            operation: operation(),
-            answer: ResponseAnswer::Withhold,
-        });
-        let Completion::Withhold(refused) =
-            forward_to(target).dispatch().1.answered().record(reply)
-        else {
+        let answered = answered(target);
+        let reply = reply_to(&answered, ResponseAnswer::Withhold);
+        let Completion::Withhold(refused) = answered.record(reply) else {
             panic!("delivered a withheld response");
         };
         assert_eq!(
@@ -787,11 +960,22 @@ fn a_response_the_engine_withholds_is_recorded_and_settled_by_the_engine() {
         assert_eq!(refused.decider(), Decider::Engine);
         assert_eq!(refused.budget(), Budget::Settled(RESERVATION));
         assert_eq!(refused.outcome(), None);
+        assert_eq!(refused.operation(), Some(&operation()));
     }
 }
 
-/// Every reply at gate 8 that is not a usable answer about this operation.
-fn unusable_replies() -> Vec<(Port<ResponseReply<&'static str>>, Reason)> {
+/// Every reply at gate 8 that is not a usable answer about this call, with
+/// what the caller of a call that changed nothing is told.
+fn unusable_replies(answered: &Answered) -> Vec<(Port<ResponseReply<&'static str>>, Reason)> {
+    let reply = |tag, operation, answer| {
+        Ok(ResponseReply {
+            tag,
+            operation,
+            answer,
+        })
+    };
+    let (this, other) = (echo(answered.tag()), not_echo(answered.tag()));
+    let release = || ResponseAnswer::Release("another call's response");
     vec![
         (Err(PortFailure::Unavailable), Reason::DependencyUnavailable),
         (
@@ -801,17 +985,26 @@ fn unusable_replies() -> Vec<(Port<ResponseReply<&'static str>>, Reason)> {
         (Err(PortFailure::Malformed), Reason::ResponseWithheld),
         // A release, and a withhold, of some other operation's response.
         (
-            Ok(ResponseReply {
-                operation: other_operation(),
-                answer: ResponseAnswer::Release("another call's response"),
-            }),
+            reply(this, other_operation(), release()),
             Reason::ResponseWithheld,
         ),
         (
-            Ok(ResponseReply {
-                operation: other_operation(),
-                answer: ResponseAnswer::Withhold,
-            }),
+            reply(this, other_operation(), ResponseAnswer::Withhold),
+            Reason::ResponseWithheld,
+        ),
+        // The right operation in a reply about another send of it. An
+        // operation that is sent again keeps its ID.
+        (
+            reply(other, operation(), release()),
+            Reason::ResponseWithheld,
+        ),
+        (
+            reply(other, operation(), ResponseAnswer::Withhold),
+            Reason::ResponseWithheld,
+        ),
+        // A reply whose tag field was never filled in.
+        (
+            reply(EchoedTag::from_wire(0), operation(), release()),
             Reason::ResponseWithheld,
         ),
     ]
@@ -819,15 +1012,13 @@ fn unusable_replies() -> Vec<(Port<ResponseReply<&'static str>>, Reason)> {
 
 #[test]
 fn without_a_usable_reply_at_gate_8_nothing_is_delivered() {
-    for (reply, reason_when_nothing_changed) in unusable_replies() {
+    let cases = unusable_replies(&answered(read_only())).len();
+    for case in 0..cases {
         // A call that changed nothing: an outage may be retried, an unusable
         // reply is a refusal.
-        let Completion::Withhold(refused) = forward_to(read_only())
-            .dispatch()
-            .1
-            .answered()
-            .record(reply.clone())
-        else {
+        let plain = answered(read_only());
+        let (reply, reason_when_nothing_changed) = unusable_replies(&plain).swap_remove(case);
+        let Completion::Withhold(refused) = plain.record(reply.clone()) else {
             panic!("delivered a response on {reply:?}");
         };
         assert_eq!(
@@ -835,29 +1026,31 @@ fn without_a_usable_reply_at_gate_8_nothing_is_delivered() {
             &Refusal::new(reason_when_nothing_changed, Stage::InspectAndRecord).with_trace(trace()),
             "{reply:?}"
         );
+        assert_eq!(refused.budget(), Budget::Hold(RESERVATION), "{reply:?}");
+        assert_eq!(refused.outcome(), Some(Outcome::Unknown), "{reply:?}");
+        assert_eq!(refused.operation(), Some(&operation()), "{reply:?}");
+        assert_eq!(refused.decider(), Decider::EnforcementPoint, "{reply:?}");
 
-        // A call that may have changed state: the caller is told the outcome
-        // is unknown and which operation to resolve.
-        let Completion::Withhold(unknown) = forward_to(writing())
-            .dispatch()
-            .1
-            .answered()
-            .record(reply.clone())
-        else {
-            panic!("delivered a response on {reply:?}");
-        };
-        assert_eq!(
-            unknown.refusal(),
-            &Refusal::new(Reason::OutcomeUnknown, Stage::InspectAndRecord)
-                .with_trace(trace())
-                .with_operation(operation()),
-            "{reply:?}"
-        );
-
-        for refused in [refused, unknown] {
-            assert_eq!(refused.decider(), Decider::EnforcementPoint, "{reply:?}");
-            assert_eq!(refused.budget(), Budget::Hold(RESERVATION), "{reply:?}");
-            assert_eq!(refused.outcome(), Some(Outcome::Unknown), "{reply:?}");
+        // A call that may have changed state, and a high-impact read: the
+        // caller is told the outcome is unknown and which operation to
+        // resolve.
+        for target in [writing(), sensitive_read()] {
+            let risky = answered(target);
+            let (reply, _) = unusable_replies(&risky).swap_remove(case);
+            let Completion::Withhold(unknown) = risky.record(reply.clone()) else {
+                panic!("delivered a response on {reply:?}");
+            };
+            assert_eq!(
+                unknown.refusal(),
+                &Refusal::new(Reason::OutcomeUnknown, Stage::InspectAndRecord)
+                    .with_trace(trace())
+                    .with_operation(operation()),
+                "{reply:?}"
+            );
+            assert_eq!(unknown.budget(), Budget::Hold(RESERVATION), "{reply:?}");
+            assert_eq!(unknown.outcome(), Some(Outcome::Unknown), "{reply:?}");
+            assert_eq!(unknown.operation(), Some(&operation()), "{reply:?}");
+            assert_eq!(unknown.decider(), Decider::EnforcementPoint, "{reply:?}");
         }
     }
 }
@@ -877,12 +1070,17 @@ fn a_presented_token_is_never_printed() {
 fn the_payload_and_the_response_are_never_printed() {
     let answer = allow(harmless_tool());
     let verdict = run(&ordinary_call(), Script::allowing()).0;
-    let reply = release("response-with-customer-data");
-    let printed = format!("{answer:?} {verdict:?} {reply:?}");
+    let printed = format!("{answer:?} {verdict:?}");
     let Verdict::Forward(forward) = verdict else {
         panic!("not forwarded: {verdict:?}");
     };
-    let completion = forward.dispatch().1.answered().record(reply);
+    let answered = forward.dispatch().1.answered();
+    let reply = reply_to(
+        &answered,
+        ResponseAnswer::Release("response-with-customer-data"),
+    );
+    let printed = format!("{printed} {reply:?}");
+    let completion = answered.record(reply);
     let printed = format!("{printed} {completion:?}");
     assert!(!printed.contains("next-hop-credential"), "{printed}");
     assert!(!printed.contains("customer-data"), "{printed}");
@@ -1073,7 +1271,7 @@ fn any_refusal() -> impl Strategy<Value = Refusal> {
     (
         prop::sample::select(Reason::ALL.to_vec()),
         stage,
-        prop::option::of(0_u32..3),
+        prop::option::of(prop_oneof![0_u32..3, Just(300), Just(301), Just(u32::MAX)]),
         any::<bool>(),
     )
         .prop_map(|(reason, stage, retry_after, names_operation)| {
@@ -1111,9 +1309,17 @@ fn any_script(claimed: Target) -> impl Strategy<Value = Script> {
         ALL_STATES
             .iter()
             .flat_map(|freshness| {
-                [false, false, false, true].map(|listed| RevocationView {
+                [
+                    (false, true),
+                    (false, true),
+                    (false, true),
+                    (false, false),
+                    (true, true),
+                ]
+                .map(|(listed, tree_predates_heartbeat)| RevocationView {
                     listed,
                     freshness: *freshness,
+                    tree_predates_heartbeat,
                 })
             })
             .collect(),
@@ -1135,15 +1341,20 @@ fn any_script(claimed: Target) -> impl Strategy<Value = Script> {
         rules,
         any_engine_answer(claimed),
         prop::bool::weighted(0.9),
+        prop_oneof![
+            3 => Just(Freshness::Fresh),
+            2 => prop::sample::select(ALL_STATES.to_vec()),
+        ],
     )
         .prop_map(
-            |(token, revocation, admission, rules, engine, echo)| Script {
+            |(token, revocation, admission, rules, engine, echo, now)| Script {
                 token,
                 revocation,
                 admission,
                 rules,
                 engine,
                 echo,
+                now,
                 asked: Vec::new(),
             },
         )
@@ -1165,24 +1376,30 @@ fn any_case() -> impl Strategy<Value = (Call<'static>, Script)> {
 
 /// Whether every step allows this call, computed from the inputs alone.
 fn every_step_allows(call: &Call<'_>, script: &Script) -> bool {
-    let tree_live = match (&call.caller, call.token.is_some()) {
+    let has_token = match (&call.caller, call.token.is_some()) {
         (Some(Caller::Workload { .. }), true) => true,
         (Some(Caller::EdgeUser { .. }), false) => false,
         _ => return false,
     };
     // A workload's token must verify. Nobody verifies a token for a user at
     // the edge, who presents none.
-    if tree_live && !matches!(script.token, Ok(TokenAnswer::Valid(_))) {
+    if has_token && !matches!(script.token, Ok(TokenAnswer::Valid(_))) {
         return false;
     }
     let Ok(view) = script.revocation else {
         return false;
     };
+    // A tree is live to this node if the call proved it belongs to one and
+    // the node's copy knew that tree before it went quiet.
+    let tree_live = has_token && view.tree_predates_heartbeat;
     let allowed_by_engine = match &script.engine {
-        // An allow counts only if it is about this call and the ladder still
-        // permits the target the Engine resolved.
+        // An allow counts only if it is about this call and the table lets
+        // the target the Engine resolved run, both in the state gate 2 saw
+        // and in the state when the reply arrived.
         Ok(EngineAnswer::Allow(allowed)) => {
-            script.echo && the_table_says_it_runs(view.freshness, &allowed.target, tree_live)
+            script.echo
+                && the_table_says_it_runs(view.freshness, &allowed.target, tree_live)
+                && the_table_says_it_runs(script.now, &allowed.target, tree_live)
         }
         Ok(EngineAnswer::Refuse(_) | EngineAnswer::Pause(_)) | Err(_) => false,
     };
@@ -1191,6 +1408,23 @@ fn every_step_allows(call: &Call<'_>, script: &Script) -> bool {
         && matches!(script.admission, Ok(AdmissionAnswer::Admitted(_)))
         && matches!(script.rules, Ok(RouteRules::Pass))
         && allowed_by_engine
+}
+
+/// A reply at gate 8, described by what is right and wrong about it.
+#[derive(Debug, Clone)]
+struct ResponseCase {
+    target: Target,
+    reply: Result<(bool, bool, bool), PortFailure>,
+}
+
+fn any_response_case() -> impl Strategy<Value = ResponseCase> {
+    let reply = prop_oneof![
+        4 => (prop::bool::weighted(0.8), prop::bool::weighted(0.8), prop::bool::weighted(0.7))
+            .prop_map(Ok),
+        1 => failure().prop_map(Err),
+    ];
+    (prop::sample::select(every_target()), reply)
+        .prop_map(|(target, reply)| ResponseCase { target, reply })
 }
 
 proptest! {
@@ -1251,6 +1485,16 @@ proptest! {
                     refusal.reason.carries_retry_after()
                 );
                 prop_assert_ne!(refusal.retry_after_secs, Some(0));
+                prop_assert!(refusal.retry_after_secs.is_none_or(|secs| secs <= 300));
+                // The refusal names an operation to close exactly when the
+                // Engine opened one for this call and the call then stopped
+                // here.
+                prop_assert_eq!(
+                    refused.operation().is_some(),
+                    engine_asked
+                        && script.echo
+                        && matches!(script.engine, Ok(EngineAnswer::Allow(_)))
+                );
                 // Only an unknown outcome names an operation, and only the
                 // Engine's dispatch gate can report one before a send.
                 prop_assert_eq!(
@@ -1273,11 +1517,61 @@ proptest! {
                 let refusal = paused.refusal();
                 prop_assert_eq!(refusal.reason.kind(), ReasonKind::Pending);
                 prop_assert!(ENGINE_STAGES.contains(&refusal.stage));
+                prop_assert!(refusal.stage.gate() >= 5, "gate 4 cannot require approval");
                 prop_assert_eq!(refusal.trace_id.as_ref(), Some(&trace()));
                 prop_assert_eq!(refusal.retry_after_secs, None);
                 prop_assert_eq!(&refusal.operation_id, &None);
                 prop_assert_eq!(paused.release(), RESERVATION);
                 prop_assert!(engine_asked);
+            }
+        }
+    }
+
+    #[test]
+    fn a_response_is_delivered_exactly_on_a_release_for_this_call_and_operation(
+        case in any_response_case(),
+    ) {
+        let answered = answered(case.target.clone());
+        let must_resolve = case.target.effect != Effect::ReadOnly
+            || (case.target.kind != TargetKind::Model
+                && case.target.classes.iter().any(ActionClass::is_high_impact));
+        let reply = case.reply.map(|(this_call, this_operation, release)| ResponseReply {
+            tag: if this_call { echo(answered.tag()) } else { not_echo(answered.tag()) },
+            operation: if this_operation { operation() } else { other_operation() },
+            answer: if release {
+                ResponseAnswer::Release("released")
+            } else {
+                ResponseAnswer::Withhold
+            },
+        });
+        let about_this_call = matches!(case.reply, Ok((true, true, _)));
+        match answered.record(reply) {
+            Completion::Deliver(delivery) => {
+                prop_assert_eq!(case.reply, Ok((true, true, true)));
+                prop_assert_eq!(delivery.operation(), &operation());
+                prop_assert_eq!(delivery.into_response(), "released");
+            }
+            Completion::Withhold(refused) => {
+                prop_assert_ne!(case.reply, Ok((true, true, true)));
+                let refusal = refused.refusal();
+                prop_assert_eq!(refusal.stage, Stage::InspectAndRecord);
+                prop_assert_eq!(refused.operation(), Some(&operation()));
+                if about_this_call {
+                    // The Engine withheld it, recorded it and settled it.
+                    prop_assert_eq!(refusal.reason, Reason::ResponseWithheld);
+                    prop_assert_eq!(refused.decider(), Decider::Engine);
+                    prop_assert_eq!(refused.budget(), Budget::Settled(RESERVATION));
+                    prop_assert_eq!(refused.outcome(), None);
+                } else {
+                    prop_assert_eq!(refused.decider(), Decider::EnforcementPoint);
+                    prop_assert_eq!(refused.budget(), Budget::Hold(RESERVATION));
+                    prop_assert_eq!(refused.outcome(), Some(Outcome::Unknown));
+                    prop_assert_eq!(
+                        refusal.reason == Reason::OutcomeUnknown,
+                        must_resolve
+                    );
+                    prop_assert_eq!(refusal.operation_id.is_some(), must_resolve);
+                }
             }
         }
     }

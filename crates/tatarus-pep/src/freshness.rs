@@ -22,8 +22,8 @@ pub enum Freshness {
     Fresh,
     /// Past half the budget. Everything runs and an alert fires.
     Warning,
-    /// Past the budget. High-impact calls, new delegations and new trees are
-    /// refused.
+    /// Past the budget. High-impact calls, destructive writes, new
+    /// delegations and new trees are refused.
     Restricted,
     /// Still partitioned after the paging threshold. Same limits as
     /// [`Freshness::Restricted`].
@@ -61,8 +61,9 @@ impl Freshness {
 
     /// Whether a call to `target` still runs in this state.
     ///
-    /// `tree_live` says whether the call belongs to a delegation tree that
-    /// already exists: it arrived with a valid delegation token.
+    /// `tree_live` says whether the call belongs to a delegation tree this
+    /// node already knew when its copy was last current: the call carries a
+    /// verified token, and the tree began before the copy's last heartbeat.
     ///
     /// The specification's table lists what still runs, and this function
     /// permits exactly that list, read the narrower way wherever the wording

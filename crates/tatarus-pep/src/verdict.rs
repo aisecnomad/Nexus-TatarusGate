@@ -5,7 +5,7 @@ use std::fmt;
 
 use tatarus_core::{OperationId, Outcome, Reason, Refusal, Stage, TicketId, TraceId};
 
-use crate::call::Target;
+use crate::call::{CallTag, Target};
 use crate::obligation::Obligation;
 use crate::ports::{Allowed, Port, PortFailure, Reservation, ResponseAnswer, ResponseReply};
 
@@ -39,13 +39,19 @@ pub enum Budget {
 }
 
 /// A call that is not served.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A refusal that still holds a reservation counts as
+/// [`abandoned`](crate::abandoned) if it is dropped before
+/// [`Refused::budget`] was read.
+#[derive(Debug)]
 #[must_use = "a refusal must be sent to the caller, and its budget dealt with"]
 pub struct Refused {
     refusal: Refusal,
     decider: Decider,
     budget: Budget,
     outcome: Option<Outcome>,
+    operation: Option<OperationId>,
+    obligation: Obligation,
 }
 
 impl Refused {
@@ -56,6 +62,8 @@ impl Refused {
             decider: Decider::EnforcementPoint,
             budget: Budget::Untouched,
             outcome: None,
+            operation: None,
+            obligation: Obligation::none(),
         }
     }
 
@@ -66,16 +74,20 @@ impl Refused {
             decider: Decider::Engine,
             budget: Budget::Untouched,
             outcome: None,
+            operation: None,
+            obligation: Obligation::none(),
         }
     }
 
-    pub(crate) const fn releasing(mut self, reservation: Reservation) -> Self {
+    pub(crate) fn releasing(mut self, reservation: Reservation) -> Self {
         self.budget = Budget::Release(reservation);
+        self.obligation = Obligation::open();
         self
     }
 
-    pub(crate) const fn holding(mut self, reservation: Reservation) -> Self {
+    pub(crate) fn holding(mut self, reservation: Reservation) -> Self {
         self.budget = Budget::Hold(reservation);
+        self.obligation = Obligation::open();
         self
     }
 
@@ -94,8 +106,17 @@ impl Refused {
         self
     }
 
-    pub(crate) fn naming(mut self, operation: OperationId) -> Self {
-        self.refusal = self.refusal.with_operation(operation);
+    /// Records the operation the Engine opened for the call.
+    pub(crate) fn for_operation(mut self, operation: OperationId) -> Self {
+        self.operation = Some(operation);
+        self
+    }
+
+    /// Also names the operation to the caller.
+    pub(crate) fn naming_it_to_the_caller(mut self) -> Self {
+        if let Some(operation) = self.operation.clone() {
+            self.refusal = self.refusal.with_operation(operation);
+        }
         self
     }
 
@@ -111,29 +132,45 @@ impl Refused {
         self.decider
     }
 
-    /// What to do with the budget reserved at gate 3.
+    /// What to do with the budget reserved at gate 3. Reading it is how the
+    /// adapter takes that duty on.
     #[must_use]
-    pub const fn budget(&self) -> Budget {
+    pub fn budget(&self) -> Budget {
+        self.obligation.acknowledge();
         self.budget
     }
 
     /// What the enforcement point knows about how the call ended, for the
-    /// Engine to close a dispatch intent with if it opened one. `None` when
-    /// the Engine was never asked, or when the Engine made the decision and
-    /// so already knows.
+    /// Engine to close [`Refused::operation`] with. `None` when the Engine
+    /// was never asked, or when the Engine made the decision and so already
+    /// knows.
     #[must_use]
     pub const fn outcome(&self) -> Option<Outcome> {
         self.outcome
     }
+
+    /// The operation the Engine opened for this call, when it had allowed
+    /// the call before the call ended here. The adapter reports
+    /// [`Refused::outcome`] to the Engine against it, whether or not the
+    /// caller is told the operation: the Token Service keeps the mint open
+    /// until it hears.
+    #[must_use]
+    pub const fn operation(&self) -> Option<&OperationId> {
+        self.operation.as_ref()
+    }
 }
 
 /// A call held for approval.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A pause counts as [`abandoned`](crate::abandoned) if it is dropped before
+/// [`Paused::release`] was read.
+#[derive(Debug)]
 #[must_use = "a pause must be sent to the caller, and its reservation released"]
 pub struct Paused {
     refusal: Refusal,
     ticket: TicketId,
     release: Reservation,
+    obligation: Obligation,
 }
 
 impl Paused {
@@ -142,6 +179,7 @@ impl Paused {
             refusal,
             ticket,
             release,
+            obligation: Obligation::open(),
         }
     }
 
@@ -158,9 +196,10 @@ impl Paused {
     }
 
     /// The reservation to release. A held call is not sent, and its retry
-    /// reserves again.
+    /// reserves again. Reading it is how the adapter takes that duty on.
     #[must_use]
-    pub const fn release(&self) -> Reservation {
+    pub fn release(&self) -> Reservation {
+        self.obligation.acknowledge();
         self.release
     }
 }
@@ -168,23 +207,42 @@ impl Paused {
 /// What a forwarded call carries from the allow to its end.
 #[derive(Debug)]
 struct InFlight {
+    tag: CallTag,
     operation: OperationId,
-    state_changing: bool,
+    must_resolve: bool,
     reservation: Reservation,
     trace_id: TraceId,
     obligation: Obligation,
 }
 
+/// What is left of a forwarded call once it has ended.
+struct Ended {
+    tag: CallTag,
+    operation: OperationId,
+    must_resolve: bool,
+    reservation: Reservation,
+    trace_id: TraceId,
+}
+
 impl InFlight {
-    /// The call ended through this crate. Returns what the ending needs.
-    fn end(self) -> (OperationId, bool, Reservation, TraceId) {
-        self.obligation.discharge();
-        (
-            self.operation,
-            self.state_changing,
-            self.reservation,
-            self.trace_id,
-        )
+    /// The call ended through this crate.
+    fn end(self) -> Ended {
+        let Self {
+            tag,
+            operation,
+            must_resolve,
+            reservation,
+            trace_id,
+            obligation,
+        } = self;
+        obligation.discharge();
+        Ended {
+            tag,
+            operation,
+            must_resolve,
+            reservation,
+            trace_id,
+        }
     }
 }
 
@@ -238,7 +296,12 @@ impl<P> fmt::Debug for Forward<P> {
 }
 
 impl<P> Forward<P> {
-    pub(crate) fn new(allowed: Allowed<P>, reservation: Reservation, trace_id: &TraceId) -> Self {
+    pub(crate) fn new(
+        allowed: Allowed<P>,
+        tag: CallTag,
+        reservation: Reservation,
+        trace_id: &TraceId,
+    ) -> Self {
         let Allowed {
             operation,
             target,
@@ -247,8 +310,9 @@ impl<P> Forward<P> {
         Self {
             payload,
             flight: InFlight {
+                tag,
                 operation,
-                state_changing: target.is_state_changing(),
+                must_resolve: target.outcome_must_be_resolved(),
                 reservation,
                 trace_id: trace_id.clone(),
                 obligation: Obligation::open(),
@@ -298,29 +362,40 @@ impl Dispatched {
     }
 
     /// Nothing left the enforcement point: the backend could not be reached,
-    /// or the caller went away first. The caller may retry.
+    /// or the caller went away first. The caller may retry. The refusal
+    /// names the operation to close as not sent.
     pub fn not_sent(self) -> Refused {
-        let (_, _, reservation, trace_id) = self.flight.end();
-        Refused::local(Reason::BackendUnavailable, Stage::Dispatch, &trace_id)
-            .releasing(reservation)
+        let ended = self.flight.end();
+        Refused::local(Reason::BackendUnavailable, Stage::Dispatch, &ended.trace_id)
+            .releasing(ended.reservation)
             .closing(Outcome::NotSent)
+            .for_operation(ended.operation)
     }
 
     /// The call was sent, in whole or in part, and no answer came.
     ///
-    /// For a call that can change state the caller is told `outcome_unknown`
-    /// with the operation to resolve, and must not retry. For any other call
-    /// the backend is reported as unavailable and the caller may retry.
-    /// Either way the reservation stays held: the backend may have done the
-    /// work.
+    /// For a call that can change state, and for a high-impact call, the
+    /// caller is told `outcome_unknown` with the operation to resolve, and
+    /// must not retry. For any other call the backend is reported as
+    /// unavailable and the caller may retry. Either way the reservation
+    /// stays held, because the backend may have done the work, and the
+    /// refusal names the operation to close as unknown.
     pub fn no_answer(self) -> Refused {
-        let (operation, state_changing, reservation, trace_id) = self.flight.end();
-        let refused = if state_changing {
-            Refused::local(Reason::OutcomeUnknown, Stage::Dispatch, &trace_id).naming(operation)
+        let ended = self.flight.end();
+        let reason = if ended.must_resolve {
+            Reason::OutcomeUnknown
         } else {
-            Refused::local(Reason::BackendUnavailable, Stage::Dispatch, &trace_id)
+            Reason::BackendUnavailable
         };
-        refused.holding(reservation).closing(Outcome::Unknown)
+        let refused = Refused::local(reason, Stage::Dispatch, &ended.trace_id)
+            .holding(ended.reservation)
+            .closing(Outcome::Unknown)
+            .for_operation(ended.operation);
+        if ended.must_resolve {
+            refused.naming_it_to_the_caller()
+        } else {
+            refused
+        }
     }
 
     /// The backend answered. Nothing may return to the caller until gate 8
@@ -341,6 +416,14 @@ pub struct Answered {
 }
 
 impl Answered {
+    /// The tag to send with the request to inspect the response. The
+    /// Engine's reply must carry it back. It is the tag the call's request
+    /// carried.
+    #[must_use]
+    pub const fn tag(&self) -> CallTag {
+        self.flight.tag
+    }
+
     /// The operation this call is recorded under. The Engine's reply on the
     /// response must name it.
     #[must_use]
@@ -350,50 +433,66 @@ impl Answered {
 
     /// Applies the Engine's reply on the response.
     ///
-    /// The response is delivered only on an explicit release that names this
-    /// call's operation, and what is delivered is the response the Engine
-    /// released, not the one the backend sent.
+    /// The response is delivered only on an explicit release in a reply that
+    /// carries this call's tag and names its operation. What is delivered is
+    /// the response inside that reply.
     ///
     /// - When the Engine withholds the response, the caller gets
     ///   `response_withheld`. The Engine has recorded the call and settled
     ///   its cost.
     /// - When the Engine gives no usable reply, nothing has recorded what
-    ///   the backend did. For a call that can change state the caller gets
-    ///   `outcome_unknown` with the operation to resolve. For any other call
-    ///   an Engine that is down or late is an outage, and an unreadable reply
-    ///   or a reply about another operation is `response_withheld`. The
-    ///   reservation stays held in each of these cases.
+    ///   the backend did. For a call that can change state, and for a
+    ///   high-impact call, the caller gets `outcome_unknown` with the
+    ///   operation to resolve. For any other call an Engine that is down or
+    ///   late is an outage, and an unreadable reply or a reply about another
+    ///   call or operation is `response_withheld`. The reservation stays
+    ///   held in each of these cases, and the refusal names the operation to
+    ///   close as unknown.
     pub fn record<R>(self, reply: Port<ResponseReply<R>>) -> Completion<R> {
-        let (operation, state_changing, reservation, trace_id) = self.flight.end();
-        let local = |reason: Reason| Refused::local(reason, Stage::InspectAndRecord, &trace_id);
+        let ended = self.flight.end();
+        let local =
+            |reason: Reason| Refused::local(reason, Stage::InspectAndRecord, &ended.trace_id);
         let unusable = match reply {
-            Ok(reply) if reply.operation == operation => match reply.answer {
-                ResponseAnswer::Release(response) => {
-                    return Completion::Deliver(Delivery {
-                        response,
-                        operation,
-                        settled: reservation,
-                    });
+            Ok(reply)
+                if ended.tag.is_echoed_by(reply.tag) && reply.operation == ended.operation =>
+            {
+                match reply.answer {
+                    ResponseAnswer::Release(response) => {
+                        return Completion::Deliver(Delivery {
+                            response,
+                            operation: ended.operation,
+                            settled: ended.reservation,
+                        });
+                    }
+                    ResponseAnswer::Withhold => {
+                        return Completion::Withhold(
+                            local(Reason::ResponseWithheld)
+                                .decided_by(Decider::Engine)
+                                .settled(ended.reservation)
+                                .for_operation(ended.operation),
+                        );
+                    }
                 }
-                ResponseAnswer::Withhold => {
-                    return Completion::Withhold(
-                        local(Reason::ResponseWithheld)
-                            .decided_by(Decider::Engine)
-                            .settled(reservation),
-                    );
-                }
-            },
+            }
             Ok(_) | Err(PortFailure::Malformed) => Reason::ResponseWithheld,
             Err(PortFailure::Unavailable | PortFailure::DeadlineExceeded) => {
                 Reason::DependencyUnavailable
             }
         };
-        let refused = if state_changing {
-            local(Reason::OutcomeUnknown).naming(operation)
+        let reason = if ended.must_resolve {
+            Reason::OutcomeUnknown
         } else {
-            local(unusable)
+            unusable
         };
-        Completion::Withhold(refused.holding(reservation).closing(Outcome::Unknown))
+        let refused = local(reason)
+            .holding(ended.reservation)
+            .closing(Outcome::Unknown)
+            .for_operation(ended.operation);
+        Completion::Withhold(if ended.must_resolve {
+            refused.naming_it_to_the_caller()
+        } else {
+            refused
+        })
     }
 }
 

@@ -9,7 +9,7 @@ use std::fmt;
 
 use tatarus_core::{OperationId, Refusal, Subject, TicketId, Txn};
 
-use crate::call::{Call, CallTag, Target};
+use crate::call::{Call, EchoedTag, Target};
 use crate::freshness::Freshness;
 use crate::pipeline::Admitted;
 
@@ -24,16 +24,16 @@ use crate::pipeline::Admitted;
 /// | Admission | outage, `dependency_unavailable` | outage, `dependency_unavailable` |
 /// | Route rules | outage, `dependency_unavailable` | deny, `route_forbidden` |
 /// | Engine, on the request | outage, `dependency_unavailable` | deny, `policy_error` |
-/// | Engine, on the response to a state-changing call | `outcome_unknown` | `outcome_unknown` |
+/// | Engine, on the response to a call whose outcome must be resolved | `outcome_unknown` | `outcome_unknown` |
 /// | Engine, on the response to any other call | outage, `dependency_unavailable` | deny, `response_withheld` |
 ///
 /// A dependency that is down or late is always an outage, which the caller
 /// may retry. A decision that could not be computed is a deny. The two
 /// exceptions are state: an unreadable revocation copy or admission counter
-/// is not a decision, so it stays an outage. Once a state-changing call has
-/// been sent, neither a retry nor a denial is honest, and the caller is told
-/// the outcome is unknown. None of the fourteen cells forwards the call or
-/// delivers the response.
+/// is not a decision, so it stays an outage. Once a call that can change
+/// state, or a high-impact call, has been sent, neither a retry nor a denial
+/// is honest, and the caller is told the outcome is unknown. None of the
+/// fourteen cells forwards the call or delivers the response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PortFailure {
     /// The dependency could not be reached.
@@ -91,6 +91,15 @@ pub struct RevocationView {
     pub listed: bool,
     /// How current the copy is.
     pub freshness: Freshness,
+    /// Whether the call's delegation tree began before the last heartbeat
+    /// this copy verified. The adapter compares the tree's start time in the
+    /// verified token with the signed time of that heartbeat.
+    ///
+    /// A stale copy says nothing about a tree that began after it went
+    /// quiet: the user or the workload behind that tree may have been killed
+    /// in between. Such a tree is a new tree to this node. Set `false` when
+    /// the call has no verified token or the comparison cannot be made.
+    pub tree_predates_heartbeat: bool,
 }
 
 /// A budget reservation made at gate 3. The value is the adapter's own
@@ -183,9 +192,10 @@ impl<P> fmt::Debug for EngineAnswer<P> {
 /// The Engine's answer on a request, with the tag of the call it is about.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EngineReply<P> {
-    /// The tag the request carried: [`Admitted::tag`]. The adapter copies it
-    /// from the Engine's reply, not from the step it is about to finish.
-    pub tag: CallTag,
+    /// The tag field of the Engine's reply. The request carried
+    /// [`Admitted::tag`]; a reply about this call carries the same value
+    /// back.
+    pub tag: EchoedTag,
     /// The answer.
     pub answer: EngineAnswer<P>,
 }
@@ -222,9 +232,20 @@ impl<R> fmt::Debug for ResponseAnswer<R> {
     }
 }
 
-/// The Engine's answer on a response, with the operation it is about.
+/// The Engine's answer on a response, with the call and the operation it is
+/// about.
+///
+/// The crate cannot tell a response the Engine released from the bytes the
+/// backend sent: both are an `R`. The adapter must build
+/// [`ResponseAnswer::Release`] from the Engine's reply and from nothing
+/// else.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResponseReply<R> {
+    /// The tag field of the Engine's reply. The request to inspect the
+    /// response carried [`Answered::tag`](crate::Answered::tag). An
+    /// operation that is sent again keeps its ID, so the operation alone
+    /// does not say which send a reply is about.
+    pub tag: EchoedTag,
     /// The operation whose response the Engine inspected. An answer about any
     /// other operation is not an answer about this call.
     pub operation: OperationId,
@@ -235,6 +256,7 @@ pub struct ResponseReply<R> {
 impl<R> fmt::Debug for ResponseReply<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResponseReply")
+            .field("tag", &self.tag)
             .field("operation", &self.operation)
             .field("answer", &self.answer)
             .finish()
@@ -262,7 +284,11 @@ pub trait Ports<P> {
     fn route_rules(&mut self, call: &Call<'_>) -> Port<RouteRules>;
 
     /// Gates 4 to 7: ask the Engine. `admitted` holds what the request must
-    /// carry: the call's tag, the verified token facts and the freshness
-    /// state gate 2 saw.
+    /// carry: the call's tag, the verified token facts, the freshness state
+    /// gate 2 saw and whether the tree counts as live.
     fn engine(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> Port<EngineReply<P>>;
+
+    /// The state of the node's revocation copy now that the Engine has
+    /// replied. Report [`Freshness::Unverified`] if it cannot be read.
+    fn freshness_now(&mut self, call: &Call<'_>) -> Freshness;
 }
