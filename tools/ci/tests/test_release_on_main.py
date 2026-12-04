@@ -161,5 +161,100 @@ class TheWorkflowCallsTheScript(unittest.TestCase):
             self.assertLess(condition, text.index(later), later)
 
 
+def code_lines(text):
+    """Lines without blank lines and comments, which cannot change what a
+    step runs."""
+    return [line for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+
+
+CONDITION_STEP = [
+    "        env:",
+    "          IS_TAG: ${{ github.ref_type == 'tag' }}",
+    "        run: |",
+    "          set -euo pipefail",
+    "          git fetch --no-tags --quiet origin main",
+    '          tools/ci/release_on_main.sh "$GITHUB_SHA" "$IS_TAG"',
+]
+
+DRILL_STEP = [
+    "        run: |",
+    "          set -euo pipefail",
+    "          fake=$(git -c user.name=drill -c user.email=drill@invalid"
+    ' commit-tree "HEAD^{tree}" -p HEAD -m "drill: not on main")',
+    "          status=0",
+    '          tools/ci/release_on_main.sh "$fake" true >"$RUNNER_TEMP/condition.out" 2>&1 || status=$?',
+    '          if [ "$status" != 1 ]; then',
+    '            echo "::error::release_on_main.sh exited $status'
+    ' for a release on off-main commit $fake; 1 was required"',
+    '            cat "$RUNNER_TEMP/condition.out"; exit 1',
+    "          fi",
+    '          grep -q "REFUSED" "$RUNNER_TEMP/condition.out"',
+    """          echo "refused as expected:"; sed 's/^/  /' "$RUNNER_TEMP/condition.out\"""",
+    '          tools/ci/release_on_main.sh "$fake" false | tee "$RUNNER_TEMP/condition.out"',
+    '          grep -q "would be refused" "$RUNNER_TEMP/condition.out"',
+]
+
+
+class TheReleaseStepsAreExactlyThese(unittest.TestCase):
+    """The tests above pin single lines. An `exit 0` before the call, a
+    reassigned IS_TAG or GITHUB_SHA, a shell `if` around the call or a
+    `shell:` key keeps those lines and still skips the check, so the two
+    steps are pinned whole, comments aside. Change this text together with
+    the steps."""
+
+    def test_the_release_condition_step(self):
+        step = workflow_step("Release condition — the commit is on main")
+        self.assertEqual(code_lines(step), CONDITION_STEP)
+
+    def test_the_drill(self):
+        step = workflow_step("Drill — a release on a commit that is not on main is refused")
+        self.assertEqual(code_lines(step), DRILL_STEP)
+
+    def test_no_defaults_block_can_change_their_shell(self):
+        # `defaults: run: shell:` at the workflow or job level changes how
+        # both steps run without changing their text.
+        lines = code_lines(WORKFLOW.read_text(encoding="utf-8"))
+        keys = [line.split(":", 1)[0].strip().strip("'\"") for line in lines]
+        self.assertNotIn("defaults", keys)
+
+
+class NothingBeforeTheConditionCanChangeWhatItRuns(unittest.TestCase):
+    """release_on_main.sh calls git by name. A step that writes GITHUB_PATH
+    puts another git first on PATH for every later step, and GITHUB_ENV can
+    set variables such as BASH_ENV or GIT_DIR. Neither is written anywhere in
+    the release path, and in the gate job only the pinned checkout runs
+    before the condition."""
+
+    RELEASE_PATH = (
+        WORKFLOW,
+        SCRIPT,
+        SCRIPT.parent / "fetch_slsa_verifier.sh",
+        SCRIPT.parent / "release_gate.py",
+    )
+
+    def test_no_file_of_the_release_path_writes_the_runner_path_or_environment(self):
+        for path in self.RELEASE_PATH:
+            text = path.read_text(encoding="utf-8")
+            for name in ("GITHUB_PATH", "GITHUB_ENV"):
+                with self.subTest(file=path.name, name=name):
+                    self.assertNotIn(name, text)
+
+    def test_in_the_gate_job_only_checkout_runs_before_the_condition(self):
+        lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+        start = lines.index("  gate:")
+        job = []
+        for line in lines[start + 1:]:
+            if line and not line.startswith("    "):
+                break
+            job.append(line)
+        steps = [line for line in job if line.startswith("      - ")]
+        self.assertGreaterEqual(len(steps), 2, steps)
+        self.assertTrue(
+            steps[0].startswith("      - uses: actions/checkout@") and "# v" in steps[0],
+            steps[0],
+        )
+        self.assertEqual(steps[1], "      - name: Release condition — the commit is on main")
+
+
 if __name__ == "__main__":
     unittest.main()
