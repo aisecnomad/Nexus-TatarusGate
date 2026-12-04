@@ -86,6 +86,8 @@ def read_lock(path: Path) -> dict[str, str]:
         text = path.read_bytes().decode("utf-8")
     except UnicodeDecodeError as exc:
         raise LockError(f"{path}: not UTF-8: {exc}") from exc
+    if "\x00" in text:
+        raise LockError(f"{path}: has a NUL byte")
     for number, raw in enumerate(text.split("\n"), start=1):
         line = raw.strip(" \t")
         if not line or line.startswith("#"):
