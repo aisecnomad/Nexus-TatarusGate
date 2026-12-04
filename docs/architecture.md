@@ -1,5 +1,7 @@
 # Architecture
 
+> **Status: design stage.** This document describes the specified target architecture, not shipped behaviour. Implementation status is tracked per workstream in the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
+
 TatarusGate is a security gateway for AI agents. It sits on the request path between agents and everything they reach — models, tools, other agents, memory, and external systems — and enforces deterministic controls that no prompt can override.
 
 ## Design Principles
