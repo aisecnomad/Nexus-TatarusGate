@@ -243,6 +243,20 @@ class RefusedEnvelope(GateHarness):
         self.assert_refused(envelope(good_statement(), signatures=[]), "no signature")
         self.assert_refused(envelope(good_statement(), signatures=[{"keyid": "", "sig": ""}]), "no signature")
 
+    def test_a_payload_that_is_not_strict_base64_is_refused(self) -> None:
+        # b64decode without validate=True drops every character outside the
+        # alphabet, so a payload that another decoder refuses would be read here.
+        good = json.loads(envelope(good_statement()))
+        payload = good["payload"]
+        for name, glued in (
+            ("a space", payload[:12] + " " + payload[12:]),
+            ("a line feed", payload[:12] + "\n" + payload[12:]),
+            ("an exclamation mark", payload[:12] + "!" + payload[12:]),
+        ):
+            with self.subTest(inserted=name):
+                raw = json.dumps({**good, "payload": glued}).encode()
+                self.assert_refused(raw, "not strict base64")
+
     def test_wrong_payload_type_is_refused(self) -> None:
         self.assert_refused(envelope(good_statement(), payload_type="application/json"), "payloadType")
 

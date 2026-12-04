@@ -327,6 +327,54 @@ GATE_JOB_HEADER = [
 ]
 
 
+# The two jobs the gate's inputs come from: the archive that is hashed and
+# signed (`git archive` of the checked-out commit, no `ref:`), and the
+# permissions and inputs of the generator. A different ref, a wider permission or
+# `upload-assets: true` changes what the attestation is about or lets the
+# workflow publish, and the gate cannot see either.
+BUILD_AND_PROVENANCE_JOBS = [
+    '  build:',
+    '    name: Archive the source and hash it',
+    '    runs-on: ubuntu-24.04',
+    '    timeout-minutes: 10',
+    '    permissions:',
+    '      contents: read',
+    '    outputs:',
+    '      hashes: ${{ steps.hash.outputs.hashes }}',
+    '    steps:',
+    '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+    '        with:',
+    '          persist-credentials: false',
+    '      - name: Archive the source',
+    '        run: git archive --format=tar.gz --output "$RUNNER_TEMP/source.tar.gz" HEAD',
+    '      - name: Hash the archive',
+    '        id: hash',
+    '        run: |',
+    '          set -euo pipefail',
+    '          cd "$RUNNER_TEMP"',
+    '          echo "hashes=$(sha256sum source.tar.gz | base64 -w0)" >> "$GITHUB_OUTPUT"',
+    '      - name: Keep the archive for the gate',
+    '        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2',
+    '        with:',
+    '          name: source.tar.gz',
+    '          path: ${{ runner.temp }}/source.tar.gz',
+    '          if-no-files-found: error',
+    '          retention-days: 7',
+    '  provenance:',
+    '    name: Sign the provenance (pinned SLSA generic generator)',
+    '    needs: [build]',
+    '    permissions:',
+    "      actions: read # the generator reads the build job's artifact",
+    '      id-token: write # Sigstore keyless signing of the attestation',
+    '      contents: read # the generator checks out nothing else',
+    '    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0 # zizmor: ignore[unpinned-uses]',
+    '    with:',
+    '      base64-subjects: ${{ needs.build.outputs.hashes }}',
+    '      provenance-name: source.tar.gz.intoto.jsonl',
+    '      upload-assets: false',
+]
+
+
 class TheReleaseStepsAreExactlyThese(unittest.TestCase):
     """The tests above pin single lines. An `exit 0` before the call, a
     reassigned IS_TAG or GITHUB_SHA, a shell `if` around the call or a
@@ -392,6 +440,20 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         )
         self.assertEqual(code[start:end], expected)
 
+    def test_no_step_of_the_gate_job_can_fail_and_pass(self):
+        # The drills after the second check are pinned by name only, so these
+        # three things are what no step may do: ignore its own failure, be
+        # skipped by a condition the list below does not know, or ignore the
+        # status of a command.
+        code = code_lines(WORKFLOW.read_text(encoding="utf-8"))
+        job = code[code.index("  gate:"):]
+        self.assertEqual([line for line in job if "continue-on-error" in line], [])
+        self.assertEqual(
+            [line.strip() for line in job if line.strip().startswith("if:")],
+            ["if: github.ref_type == 'tag'", "if: github.ref_type == 'tag'", "if: github.ref_type != 'tag'"],
+        )
+        self.assertEqual([line for line in job if "|| true" in line or "|| :" in line], [])
+
     def test_the_steps_of_the_gate_job(self):
         lines = WORKFLOW.read_text(encoding="utf-8").split("\n")
         start = lines.index("  gate:")
@@ -403,6 +465,22 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         # Any line at a step's indentation that starts with `-` is a step,
         # whatever follows the dash.
         self.assertEqual([line for line in job if line.startswith("      -")], GATE_STEPS)
+
+    def test_the_build_and_provenance_jobs_are_exactly_this(self):
+        code = code_lines(WORKFLOW.read_text(encoding="utf-8"))
+        self.assertEqual(code[code.index("  build:"):code.index("  gate:")], BUILD_AND_PROVENANCE_JOBS)
+
+    def test_nothing_in_the_workflow_can_publish_or_write_to_the_repository(self):
+        # The header says the workflow does not publish a release. With
+        # `upload-assets: true` and `contents: write` on the generator's job it
+        # would attach the attestation to one, and `contents: write` on any job
+        # is a token that can push. The only write the workflow needs is the
+        # OIDC token the generator signs with.
+        code = code_lines(WORKFLOW.read_text(encoding="utf-8"))
+        grants = [re.sub(r"\s*#.*$", "", line).strip() for line in code if re.search(r":\s*write\b", line)]
+        self.assertEqual(grants, ["id-token: write"])
+        self.assertIn("      upload-assets: false", code)
+        self.assertNotIn("      upload-assets: true", code)
 
     def test_no_defaults_block_can_change_their_shell(self):
         # `defaults: run: shell:` at the workflow or job level changes how
