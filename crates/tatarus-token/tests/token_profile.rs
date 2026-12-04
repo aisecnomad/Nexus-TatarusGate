@@ -230,6 +230,30 @@ fn the_decoder_refuses_every_other_shape() {
             ClaimsError::Missing("sub"),
         ),
         (
+            "no iss",
+            replace_once(&good, r#""iss":"https://tokens.tatarusgate.example","#, ""),
+            ClaimsError::Missing("iss"),
+        ),
+        (
+            "no iat",
+            replace_once(&good, r#""iat":1795478400,"#, ""),
+            ClaimsError::Missing("iat"),
+        ),
+        (
+            "no exp",
+            replace_once(&good, r#""exp":1795478460,"#, ""),
+            ClaimsError::Missing("exp"),
+        ),
+        (
+            "no jti",
+            replace_once(
+                &good,
+                r#""jti":"7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6","#,
+                "",
+            ),
+            ClaimsError::Missing("jti"),
+        ),
+        (
             "no cnf",
             replace_once(
                 &good,
@@ -480,6 +504,7 @@ fn the_header_is_exactly_alg_kid_and_typ() {
     let payload = payload_text(&example());
     let headers = [
         format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"JWT"}}"#),
+        format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"id_token+jwt"}}"#),
         format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"application/at+jwt"}}"#),
         format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"AT+JWT"}}"#),
         format!(r#"{{"alg":"ES256","kid":"{kid}"}}"#),

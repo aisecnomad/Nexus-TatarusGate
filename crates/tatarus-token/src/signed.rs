@@ -20,7 +20,9 @@
 //! 4. The authenticated header is exactly `alg` `ES256`, that `kid` and `typ`
 //!    `at+jwt`: no other member, none twice, no `crit`. RFC 9068 requires a
 //!    resource server to check `typ`, so a JWT of another kind cannot pass as
-//!    an access token.
+//!    an access token. RFC 9068 would also let a reader take the long form
+//!    `application/at+jwt`; these readers take only the one spelling that
+//!    [`sign`] writes, since no other issuer's tokens are read.
 //! 5. The payload is exactly the claims of a delegation token
 //!    ([`DelegationClaims::from_json`]).
 //! 6. `iss` is the pinned issuer, the token lived between one and sixty
@@ -362,7 +364,7 @@ pub fn verify(
 
 /// The bounds every token keeps, whoever checks them: a lifetime of one to
 /// sixty seconds and no more hops than the platform's ceiling.
-fn within_bounds(claims: &DelegationClaims) -> bool {
+pub(crate) fn within_bounds(claims: &DelegationClaims) -> bool {
     let max_secs = i64::try_from(TOKEN_MAX_TTL.as_secs()).unwrap_or(i64::MAX);
     claims.iat > 0
         && claims.exp > claims.iat

@@ -17,6 +17,7 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use proptest::prelude::*;
@@ -25,10 +26,12 @@ use tatarus_core::{
     BackendName, Jti, PodUid, Reason, ReasonKind, Refusal, ResourceUri, ScopeName, Sha256Digest,
     SpiffeId, Stage, Subject, TaintFlags, TaintView, Txn, UnixMillis, UserHandle,
 };
+use tatarus_crypto::jws::sign_compact;
+use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller, Confirmation, DelegationClaims, ExchangeContext,
-    ExchangeError, ExchangeRequest, MAX_ACTOR_DEPTH, Minted, Scope, Target, TreeRecord, TreeSpec,
-    exchange,
+    ExchangeError, ExchangeRequest, IssuerKeys, MAX_ACTOR_DEPTH, Minted, Scope, SigningError,
+    Target, TokenError, TreeRecord, TreeSpec, VerifiedToken, exchange, sign, verify,
 };
 
 /// The example token's `iat`.
@@ -65,6 +68,30 @@ fn txn() -> Txn {
 
 fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
+}
+
+/// The Token Service's signing key for these tests, made once.
+fn signing_key() -> &'static SigningKey {
+    static KEY: OnceLock<SigningKey> = OnceLock::new();
+    KEY.get_or_init(|| SigningKey::generate(SignatureAlgorithm::Es256).unwrap())
+}
+
+/// The keys a reader pins for `issuer`: the test key.
+fn pinned_for(issuer: &ResourceUri) -> IssuerKeys {
+    let key = signing_key();
+    IssuerKeys::new(issuer.clone(), [(key.key_id(), key.public_key())]).unwrap()
+}
+
+/// A parent as the Token Service holds it once the token it was shown has
+/// passed `verify`: signed for the issuer it names, checked at its `iat`.
+fn verified(claims: &DelegationClaims) -> VerifiedToken {
+    let token = sign(claims, &claims.iss, signing_key()).unwrap();
+    verify(
+        &token,
+        &pinned_for(&claims.iss),
+        UnixMillis::from_secs(claims.iat),
+    )
+    .unwrap()
 }
 
 /// A workload the Registry knows: its resource, identity and pod.
@@ -280,7 +307,7 @@ impl World {
             taint: self.taint,
             revoked: self.revoked,
         };
-        exchange(parent, request, &ctx, now)
+        exchange(&verified(parent), request, &ctx, now)
     }
 
     /// The coordinator delegating to the reconciler, in default mode.
@@ -526,11 +553,10 @@ fn a_parent_these_rules_could_not_have_minted_is_refused() {
     let world = World::new();
     let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
     let request = ask(RECONCILER, "agent:invoke");
-    let edits: [fn(&mut DelegationClaims); 5] = [
+    // Authentic tokens that this tree's rules could not have minted: another
+    // issuer's, and one with more hops than the tree started with.
+    let edits: [fn(&mut DelegationClaims); 2] = [
         |p| p.iss = uri("https://tokens.elsewhere.example"),
-        |p| p.exp = p.iat + 61,
-        |p| p.iat = p.exp,
-        |p| p.iat = p.exp + 1,
         |p| p.hops_left = 3,
     ];
     for edit in edits {
@@ -539,6 +565,33 @@ fn a_parent_these_rules_could_not_have_minted_is_refused() {
         assert_eq!(
             refused(world.run(&coordinator, &parent, &request, NOW)),
             ExchangeError::ParentOutOfBounds,
+            "{parent:?}"
+        );
+    }
+    // A lifetime outside one to sixty seconds is never signed, and a token
+    // that carries one anyway is refused before it can become a parent.
+    let edits: [fn(&mut DelegationClaims); 3] = [
+        |p| p.exp = p.iat + 61,
+        |p| p.iat = p.exp,
+        |p| p.iat = p.exp + 1,
+    ];
+    let key = signing_key();
+    let header = format!(
+        r#"{{"alg":"ES256","kid":"{}","typ":"at+jwt"}}"#,
+        key.key_id().as_str()
+    );
+    for edit in edits {
+        let mut parent = world.root();
+        edit(&mut parent);
+        assert_eq!(
+            sign(&parent, &world.issuer, key),
+            Err(SigningError::OutOfBounds),
+            "{parent:?}"
+        );
+        let forged = sign_compact(header.as_bytes(), &parent.to_json().unwrap(), key).unwrap();
+        assert_eq!(
+            verify(&forged, &pinned_for(&world.issuer), NOW),
+            Err(TokenError::OutOfBounds),
             "{parent:?}"
         );
     }
@@ -689,7 +742,12 @@ fn the_registry_record_must_be_for_the_resource_asked_for() {
         revoked: false,
     };
     assert_eq!(
-        exchange(&world.root(), &ask(RECONCILER, "agent:invoke"), &ctx, NOW),
+        exchange(
+            &verified(&world.root()),
+            &ask(RECONCILER, "agent:invoke"),
+            &ctx,
+            NOW
+        ),
         Err(ExchangeError::InvalidTarget)
     );
     let ctx = ExchangeContext {
@@ -697,7 +755,12 @@ fn the_registry_record_must_be_for_the_resource_asked_for() {
         ..ctx
     };
     assert_eq!(
-        exchange(&world.root(), &ask(RECONCILER, "agent:invoke"), &ctx, NOW),
+        exchange(
+            &verified(&world.root()),
+            &ask(RECONCILER, "agent:invoke"),
+            &ctx,
+            NOW
+        ),
         Err(ExchangeError::InvalidTarget)
     );
 }
@@ -1119,6 +1182,16 @@ const NAMES: [&str; 6] = ["a:read", "a:write", "a:list", "b:read", "b:write", "c
 
 /// The scope made of the names whose bit is set in `mask`, or `None` for no
 /// names.
+/// The text of a token's `act` member as the encoder writes it, which is just
+/// before `cnf`. A SPIFFE ID and a scope cannot hold a quote, so the first
+/// `,"act":` is the member.
+fn act_member(claims: &DelegationClaims) -> Option<String> {
+    let payload = String::from_utf8(claims.to_json().unwrap()).unwrap();
+    let start = payload.find(r#","act":"#)? + r#","act":"#.len();
+    let end = payload.find(r#","cnf":"#).unwrap();
+    Some(payload[start..end].to_owned())
+}
+
 fn subset(mask: u8) -> Option<Scope> {
     let names: Vec<ScopeName> = NAMES
         .iter()
@@ -1249,6 +1322,14 @@ proptest! {
             prop_assert_eq!(chain.current(), &caller.spiffe_id);
             let before: Vec<&SpiffeId> = parent.act.iter().flat_map(ActorChain::actors).collect();
             prop_assert_eq!(chain.earlier().iter().collect::<Vec<_>>(), before);
+            // On the wire, the parent's `act` is the child's nested `act`,
+            // byte for byte.
+            let current = caller.spiffe_id.as_str();
+            let expected = match act_member(&parent) {
+                Some(earlier) => format!(r#"{{"sub":"{current}","act":{earlier}}}"#),
+                None => format!(r#"{{"sub":"{current}"}}"#),
+            };
+            prop_assert_eq!(act_member(child), Some(expected));
             prop_assert_eq!(Some(child.cnf), caller.key);
             prop_assert_eq!(child.approval, None);
             prop_assert_eq!(minted.tree.calls_made(), world.tree.calls_made() + 1);

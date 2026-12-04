@@ -8,7 +8,10 @@ use tatarus_core::{
     BackendName, Jti, PodUid, ResourceUri, ScopeName, SpiffeId, TaintView, UnixMillis,
 };
 
-use crate::{ActorChain, Confirmation, DelegationClaims, ExchangeError, Scope, TreeRecord};
+use crate::signed::within_bounds;
+use crate::{
+    ActorChain, Confirmation, DelegationClaims, ExchangeError, Scope, TreeRecord, VerifiedToken,
+};
 
 /// The shortest lifetime a token may be asked for. A token's `exp` is in whole
 /// seconds, so anything shorter could expire at the second it was issued.
@@ -163,8 +166,11 @@ pub struct Minted {
 
 /// Applies the exchange rules to `parent` and `request` at `now`.
 ///
-/// `parent` must be the claims of a token whose signature the Token Service
-/// has already verified with its own key. The checks run in a fixed order:
+/// `parent` is a [`VerifiedToken`], which only [`crate::verify`] makes: its
+/// signature verified under a key pinned for the issuer, its header and its
+/// claims were checked, so a forged or altered parent never reaches these
+/// rules. Verify it against the Token Service's own keys. The checks run in
+/// a fixed order:
 /// first who is asking and whether the parent is a token they may exchange,
 /// then the tree's state, then the request. A caller that is not the parent's
 /// audience therefore learns nothing about the tree.
@@ -177,11 +183,12 @@ pub struct Minted {
 /// [`ExchangeError::reason`] or [`ExchangeError::oauth_error`] may reach the
 /// caller.
 pub fn exchange(
-    parent: &DelegationClaims,
+    parent: &VerifiedToken,
     request: &ExchangeRequest,
     ctx: &ExchangeContext<'_>,
     now: UnixMillis,
 ) -> Result<Minted, ExchangeError> {
+    let parent = parent.claims();
     let caller = ctx.caller;
     let tree = ctx.tree;
 
@@ -192,7 +199,7 @@ pub fn exchange(
     if now.as_secs() >= parent.exp {
         return Err(ExchangeError::ParentExpired);
     }
-    if !parent_within_bounds(parent, ctx) {
+    if !parent_within_bounds(parent, ctx.issuer, tree.hop_budget()) {
         return Err(ExchangeError::ParentOutOfBounds);
     }
     // Rule 2, only the audience exchanges. The identity compared is the
@@ -314,12 +321,13 @@ pub fn exchange(
 }
 
 /// Whether `parent` is a token these rules could have minted for this tree:
-/// this issuer, a lifetime of at most sixty seconds, and no more hops than
-/// the tree started with.
-fn parent_within_bounds(parent: &DelegationClaims, ctx: &ExchangeContext<'_>) -> bool {
-    let max_secs = i64::try_from(TOKEN_MAX_TTL.as_secs()).unwrap_or(i64::MAX);
-    let lifetime_ok = parent.exp > parent.iat && parent.exp.saturating_sub(parent.iat) <= max_secs;
-    parent.iss == *ctx.issuer && lifetime_ok && parent.hops_left <= ctx.tree.hop_budget()
+/// this issuer, no more hops than the tree started with, and the bounds every
+/// token keeps (a lifetime of one to sixty seconds, the platform's hop
+/// ceiling). [`crate::verify`] has already checked those bounds; they are
+/// checked again here, with the same function, so that this guarantee does
+/// not rest on how the parent was verified.
+fn parent_within_bounds(parent: &DelegationClaims, issuer: &ResourceUri, hop_budget: u8) -> bool {
+    parent.iss == *issuer && within_bounds(parent) && parent.hops_left <= hop_budget
 }
 
 /// The one target the request names, with the tree's ceiling there.
@@ -340,4 +348,59 @@ fn single_target<'a>(
         .ceiling(&target.resource)
         .ok_or(ExchangeError::InvalidTarget)?;
     Ok((target, ceiling))
+}
+
+#[cfg(test)]
+mod tests {
+    use tatarus_core::{Sha256Digest, Subject, Txn, UserHandle};
+
+    use super::*;
+
+    const ISSUER: &str = "https://tokens.tatarusgate.example";
+
+    fn parent() -> DelegationClaims {
+        DelegationClaims {
+            iss: ResourceUri::parse(ISSUER).unwrap(),
+            sub: Subject::User(UserHandle::parse("usr_7c1f3a9e5b2d4f08").unwrap()),
+            client_id: BackendName::parse("edge-gateway").unwrap(),
+            aud: ResourceUri::parse("https://finops-coordinator.agents.corp.example/a2a").unwrap(),
+            iat: 1_795_478_400,
+            exp: 1_795_478_460,
+            jti: Jti::parse("5a0c9e14-2b7f-4d63-8e1a-3f6b2c9d8e70").unwrap(),
+            txn: Txn::parse("del-99481a0c-3e12-4b77-88c1-0029a8f71c44").unwrap(),
+            scope: Scope::parse("agent:invoke").unwrap(),
+            hops_left: 2,
+            pod_uid: PodUid::parse("edge-gateway-4c2a").unwrap(),
+            cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0xE0; 32])),
+            act: None,
+            approval: None,
+        }
+    }
+
+    /// A parent that `verify` would refuse never reaches `exchange` through
+    /// the public API, so the second check of its bounds is tested here.
+    #[test]
+    fn a_parent_outside_the_bounds_is_refused_however_it_arrived() {
+        let issuer = ResourceUri::parse(ISSUER).unwrap();
+        assert!(parent_within_bounds(&parent(), &issuer, 2));
+        let edits: [fn(&mut DelegationClaims); 6] = [
+            |p| p.exp = p.iat + 61,
+            |p| p.exp = p.iat,
+            |p| p.iat = p.exp + 1,
+            |p| p.hops_left = 3,
+            |p| p.iss = ResourceUri::parse("https://tokens.elsewhere.example").unwrap(),
+            |p| {
+                p.iat = 0;
+                p.exp = 60;
+            },
+        ];
+        for edit in edits {
+            let mut parent = parent();
+            edit(&mut parent);
+            assert!(!parent_within_bounds(&parent, &issuer, 2), "{parent:?}");
+        }
+        let mut sixty = parent();
+        sixty.exp = sixty.iat + 60;
+        assert!(parent_within_bounds(&sixty, &issuer, 2));
+    }
 }

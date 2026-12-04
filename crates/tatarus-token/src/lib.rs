@@ -4,10 +4,11 @@
 //! the Token Service mints one only if the exchange keeps every rule in the
 //! specification's *Exchange rules* and *What spends a hop*. This crate is
 //! those rules as one pure function, [`exchange`], over values the service
-//! has already established: the parent token's claims, the caller as mutual
-//! TLS or the agent's own proof identified it, the Registry's facts about the
-//! target, the tree's record, its taint and the revocation list. It reads no
-//! clock, key, file or network, so every decision is a function of its inputs.
+//! has already established: the parent token as [`verify`] accepted it, the
+//! caller as mutual TLS or the agent's own proof identified it, the
+//! Registry's facts about the target, the tree's record, its taint and the
+//! revocation list. It reads no clock, key, file or network, so every
+//! decision is a function of its inputs.
 //!
 //! [`exchange`] gives back the child's claims together with the tree's record
 //! with the call charged, never one without the other. The service writes the

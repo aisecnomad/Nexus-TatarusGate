@@ -95,9 +95,10 @@ impl ActorChain {
 /// (RFC 9068), as the specification's *The token* lists them.
 ///
 /// The fields are public because claims are data: a value of this type
-/// carries no trust of its own. Trust comes from the signature over them,
-/// which the Token Service makes after [`crate::exchange`] and checks before
-/// it passes a parent's claims back in.
+/// carries no trust of its own. Trust comes from the signature over them:
+/// [`crate::sign`] makes it after a mint commits, and [`crate::exchange`]
+/// takes a parent only as a [`crate::VerifiedToken`], which [`crate::verify`]
+/// alone produces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegationClaims {
     /// `iss`: the Token Service.

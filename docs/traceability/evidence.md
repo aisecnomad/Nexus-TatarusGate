@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 49 of 3,889 requirements have an entry (44 of 2,757 security-critical): 3 full and 46 partial, over 95 named tests.
+Branch `claude/confident-mayer-zdjd86`. 56 of 3,889 requirements have an entry (49 of 2,757 security-critical): 5 full and 51 partial, over 112 named tests.
 
 ## By section
 
@@ -21,7 +21,7 @@ Branch `claude/confident-mayer-zdjd86`. 49 of 3,889 requirements have an entry (
 | Enforcement modes | MODE | 182 | 0 | 0 |
 | Request lifecycle | LIFE | 236 | 0 | 2 |
 | Identity and trust | IDN | 152 | 0 | 0 |
-| Delegation | DEL | 124 | 2 | 35 |
+| Delegation | DEL | 124 | 4 | 40 |
 | Authorization and policy | POL | 142 | 0 | 1 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
@@ -74,7 +74,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** `tatarus_token::exchange` mints a child for exactly one resource, named once in its canonical spelling. Along random chains of up to eleven exchanges over seven Registry targets, with scope requests that are sometimes wider than the tree allows and random lifetimes, proofs and taint, every child it mints has a scope within the tree's ceiling and the policy maximum at its audience (and within the parent's scope when the audience is the parent's), no more hops than its parent, and an `exp` between 1 and 60 seconds after its `iat` and never past the tree's end. A second property samples 512 combinations of ceiling, policy maximum, parent scope and request over six scope names: a mint succeeds exactly when the scope asked for is within every bound that applies.
 
-**Does not show.** "Never carries more scope than the token it replaces" across two audiences. Rule 12 forbids comparing scope strings across audiences, so a child for another audience is checked against the tree's ceiling for that target, fixed at the root, and not against the parent's string. The properties sample; they do not prove. Signing, the token endpoint and the stored txn record are not built, and the caller is trusted to have verified the parent's signature.
+**Does not show.** "Never carries more scope than the token it replaces" across two audiences. Rule 12 forbids comparing scope strings across audiences, so a child for another audience is checked against the tree's ceiling for that target, fixed at the root, and not against the parent's string. The properties sample; they do not prove. The token endpoint and the stored txn record are not built. `exchange` takes its parent only as a `VerifiedToken`, which `verify` alone makes, and each parent in these tests is signed and verified first; that the Token Service pins its own keys for that call is configuration that no test here reaches.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
@@ -82,13 +82,26 @@ Tests:
 - `tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach`
 - `tatarus-token::exchange_rules::a_token_lives_sixty_seconds_at_most`
 
+### DEL-010: Access tokens are RFC 9068 JWTs of type at+jwt with an actor chain, signed with ES256
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `sign` writes a compact JWS whose header is exactly `{"alg":"ES256","kid":…,"typ":"at+jwt"}`, with the signing key's id, and whose payload is the claims' one encoding. `verify` with the issuer's pinned key returns the same claims and names that key. The specification's example token is written member by member as the test spells it out, with the immediate caller in `act.sub` and the earlier actor in `act.act.sub`. Over 256 random claim sets (a user or a service subject, from no actor to the deepest chain the platform allows, either kind of `cnf`, with and without `approval`), the payload decodes to the same claims, and the signed token verifies to them at a random second of its life and is refused as expired at or after its `exp`.
+
+**Does not show.** That the Token Service signs what it mints: no endpoint calls `exchange` and then `sign`. The tests check the members and the header this profile defines, not every sentence of RFC 9068. RS256, for a backend that can verify nothing else (DEL-011), is not built.
+
+Tests:
+- `tatarus-token::token_profile::a_signed_token_verifies_to_the_same_claims`
+- `tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling`
+- `tatarus-token::token_profile::every_mintable_token_round_trips`
+
 ### DEL-012: Issuer algorithm and keys are pinned; other, symmetric or none algorithms are refused
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** A token whose header says `alg: none` has no signature segment and is refused when it is split (`EmptySegment`, or `SegmentCount` with two segments). A token that claims HS256 and carries an HMAC computed with the public key (raw bytes or SPKI) as the MAC key is refused under both the ES256 and the Ed25519 key (`InvalidLength`): verification uses the algorithm of the key the caller chose, never the header's, and the module has no MAC verification to be confused into. `verify_compact_pinned` then requires the authenticated header to name the key's algorithm. A token that is genuinely signed and whose header says `none`, `HS256`, `RS256`, `ES384`, the other key's algorithm, another spelling (`es256`, `ES256 `), no `alg`, an empty `alg` or an `alg` that is not a string is refused (`AlgMismatch`). A repeated `alg`, in either order or written with an escape, is refused (`Header`). A forged header fails on the signature before the header is read. The RFC 7515 and RFC 8037 examples and both JOSE spellings of Ed25519 are accepted. The same test file shows that the unpinned `verify_compact` accepts the header that lies.
+**Shows.** A token whose header says `alg: none` has no signature segment and is refused when it is split (`EmptySegment`, or `SegmentCount` with two segments). A token that claims HS256 and carries an HMAC computed with the public key (raw bytes or SPKI) as the MAC key is refused under both the ES256 and the Ed25519 key (`InvalidLength`): verification uses the algorithm of the key the caller chose, never the header's, and the module has no MAC verification to be confused into. `verify_compact_pinned` then requires the authenticated header to name the key's algorithm. A token that is genuinely signed and whose header says `none`, `HS256`, `RS256`, `ES384`, the other key's algorithm, another spelling (`es256`, `ES256 `), no `alg`, an empty `alg` or an `alg` that is not a string is refused (`AlgMismatch`). A repeated `alg`, in either order or written with an escape, is refused (`Header`). A forged header fails on the signature before the header is read. The RFC 7515 and RFC 8037 examples and both JOSE spellings of Ed25519 are accepted. The same test file shows that the unpinned `verify_compact` accepts the header that lies. `tatarus-token`'s `verify` is the caller that pins. It takes the key that `kid` names from the keys pinned for the issuer (`IssuerKeys`: ES256 keys only, each `kid` once, at most 64) and calls `verify_compact_pinned`. Through it, `alg: none` with an empty signature is refused as malformed, an HS256 tag keyed with the issuer's public key fails on the signature, and a genuine ES256 signature under a header naming `none`, `HS256`, `RS256`, `ES384`, `EdDSA` or `es256` is refused on the header. A token signed by a key that is not pinned, under a pinned `kid`, fails on the signature, as does one signed by one pinned key under another pinned key's `kid`. A `kid` nobody pinned is refused (`UnknownKey`), and so is the old key once a rotation unpins it. The Phase 0 corpus's `unpinned-signing-key` and `rs256-with-es256-issuer-pin` cases fail on the signature.
 
-**Does not show.** That anything calls the pinned verifier. Nothing else on this branch does, because the Token Service and the PEP, which would, are built to the level of primitives only; and `verify_compact` stays public and does not read the header, so a caller that picks it gets the gap back. Making it crate-private is the structural fix and waits for the consumers to move. Nor is it shown that an issuer's keys are pinned: choosing the key, and refusing "ES256 signed by an unpinned key", is the caller's job. On `claude/zealous-bardeen-biriqv` at `d9b5bfa`, `tatarus-token` makes its own header check (`AlgNotPinned`, `AlgRefused`); its test `profile::refuses_alg_none_and_symmetric_confusion` is not on this branch and so is not listed. I ran it there: it passes, and it fails when the pinned-algorithm check is removed.
+**Does not show.** That an enforcement point calls `verify`: gate 2 is not wired to it yet. `verify_compact` stays public and does not read the header, so a caller that picks it gets the gap back. No crate outside `tatarus-crypto` calls it, so making it crate-private is now possible; that is the structural fix.
 
 Tests:
 - `tatarus-crypto::lib::jws::tests::an_unsigned_token_is_refused_whatever_its_header_says`
@@ -98,6 +111,24 @@ Tests:
 - `tatarus-crypto::lib::jws::tests::a_header_that_does_not_name_the_algorithm_of_the_key_is_refused`
 - `tatarus-crypto::lib::jws::tests::a_repeated_alg_is_refused_whichever_comes_first_and_however_it_is_spelled`
 - `tatarus-crypto::lib::jws::tests::the_pinned_verifier_checks_the_signature_before_it_reads_the_header`
+- `tatarus-token::token_profile::the_algorithm_comes_from_the_pin_and_never_from_the_header`
+- `tatarus-token::token_profile::the_kid_chooses_a_pinned_key_and_the_signature_must_be_that_keys`
+- `tatarus-token::token_profile::only_es256_keys_are_pinned_and_each_kid_once`
+- `tatarus-token::token_profile::rotation_keeps_the_old_key_until_it_is_unpinned`
+- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check`
+
+### DEL-013: A token whose header does not give type at+jwt is refused
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `verify` refuses a correctly signed token (`Header`) whose `typ` is `JWT`, `id_token+jwt`, `application/at+jwt`, `AT+JWT` or null, is given twice, or is absent, and the same claims as `sign` writes them, with `typ` `at+jwt`, verify. RFC 9068 would let a reader also take `application/at+jwt`; this one takes only the spelling its issuer writes. The header must be exactly `alg`, `kid` and `typ`: one with `jku` or `crit`, a second `kid`, no `kid` or no `alg`, an empty `kid` or one outside the key-id grammar, or an array, is refused. The Phase 0 corpus's `wrong-token-type` case is refused on the header.
+
+**Does not show.** That a resource server refuses such a token: the enforcement point's gate 2 is not wired to `verify` yet.
+
+Tests:
+- `tatarus-token::token_profile::the_header_is_exactly_alg_kid_and_typ`
+- `tatarus-token::token_profile::a_signed_token_verifies_to_the_same_claims`
+- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check`
 
 ### DEL-015: sub is the originating principal and never changes down the tree
 
@@ -112,17 +143,46 @@ Tests:
 - `tatarus-token::exchange_rules::the_specifications_example_chain_is_minted`
 - `tatarus-token::exchange_rules::a_parent_of_another_tree_or_subject_is_refused`
 
+### DEL-016: For user-started work sub is an opaque identifier mapped once from the IdP issuer and subject
+
+Partial; security-critical; components at level library.
+
+**Shows.** A payload whose `sub` is an e-mail address is refused (`Malformed("sub")`). The Phase 0 corpus's `email-subject` and `named-subject` cases are refused at `sub`, by the decoder and through `verify`. The corpus's valid case decodes with `sub` equal to its registered subject.
+
+**Does not show.** The mapping: that the Token Service derives `sub` once from the IdP's issuer and subject, that the same user signing in twice gets the same `sub`, and that another issuer's user with the same subject string gets a different one. None of it is built.
+
+Tests:
+- `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
+- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check`
+- `tatarus-token::token_profile::the_corpus_claims_decode_once_their_ids_have_the_kernels_shape`
+
 ### DEL-018: client_id is the Registry entry of the current actor
 
 Partial; not security-critical; components at level library.
 
-**Shows.** The child's `client_id` is the Registry entry of the caller that asked for it: `reconciliation-agent` on the example's third token, while its `act` names the same workload by SPIFFE ID. A caller with no Registry entry is refused (`CallerNotRegistered`, OAuth `invalid_client`).
+**Shows.** The child's `client_id` is the Registry entry of the caller that asked for it: `reconciliation-agent` on the example's third token, while its `act` names the same workload by SPIFFE ID. A caller with no Registry entry is refused (`CallerNotRegistered`, OAuth `invalid_client`). On the wire, the Phase 0 corpus's `missing-client-id` and `empty-client-id` cases are refused at `client_id` by `verify`, and its valid case carries the registered client.
 
-**Does not show.** The lookup from the caller's verified SPIFFE ID to its entry is an input (`Caller::entry`), not a call into `tatarus-registry`. The JWT encoding that would carry the claim is not built.
+**Does not show.** The lookup from the caller's verified SPIFFE ID to its entry is an input (`Caller::entry`), not a call into `tatarus-registry`. `verify` does not check that a token's `client_id` is registered: the corpus's `unregistered-client-id` case is refused here at `jti`, because the corpus's `jti` is not a UUID (ledger finding 7419328664).
 
 Tests:
 - `tatarus-token::exchange_rules::the_specifications_example_chain_is_minted`
 - `tatarus-token::exchange_rules::an_unregistered_caller_is_refused_first`
+- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check`
+- `tatarus-token::token_profile::the_corpus_claims_decode_once_their_ids_have_the_kernels_shape`
+
+### DEL-019: act is the verified SPIFFE ID of the immediate caller with earlier actors nested inside
+
+Partial; security-critical; components at level library.
+
+**Shows.** In the specification's example chain, the first child's `act` is the coordinator alone, and on the third token the actors are the reconciliation agent, then the coordinator. Encoded, that token's `act.sub` is the reconciliation agent's SPIFFE ID and `act.act.sub` the coordinator's, as in the specification's example. A chain as deep as the platform allows decodes; one level deeper is refused, as are an actor that is not a SPIFFE ID, a level with no `sub`, a level with another member, and a null `act`.
+
+**Does not show.** That the caller's SPIFFE ID was verified: `exchange` takes it as given (`Caller`), from a mutual TLS handshake that is not built here.
+
+Tests:
+- `tatarus-token::exchange_rules::the_specifications_example_chain_is_minted`
+- `tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling`
+- `tatarus-token::token_profile::an_actor_chain_deeper_than_the_platform_allows_is_refused`
+- `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
 
 ### DEL-020: aud is exactly one backend as its canonical HTTPS resource URI
 
@@ -135,6 +195,45 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach`
 - `tatarus-token::exchange_rules::the_registry_record_must_be_for_the_resource_asked_for`
+
+### DEL-027: cnf names the key the presenter must prove
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `cnf` is written as `{"x5t#S256":…}` for an SVID thumbprint (RFC 8705) and `{"jkt":…}` for a DPoP key (RFC 9449), each 32 bytes in unpadded base64url, and decodes back to the same method and bytes. A payload with no `cnf`, with both methods, with neither, with a padded value or with 31 bytes is refused. The Phase 0 corpus's `x5t#S256` is the SHA-256 of its peer certificate's DER.
+
+**Does not show.** That the presenter must prove the key: comparing `cnf` with the connection's certificate or with the DPoP proof is gate 2's, which is not wired to `verify` yet.
+
+Tests:
+- `tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling`
+- `tatarus-token::token_profile::absent_claims_are_left_out_and_the_rest_round_trip`
+- `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
+- `tatarus-token::token_profile::the_corpus_claims_decode_once_their_ids_have_the_kernels_shape`
+
+### DEL-029: Tokens also carry the standard claims iss, iat, exp and jti
+
+Full; not security-critical; components at level library.
+
+**Shows.** The example token's payload carries `iss`, `iat`, `exp` and `jti`, and every claims value has them: the tests build each one with all four, as the type requires. Over 256 random claim sets, each signed token verifies with the four unchanged. A payload without `iss`, `iat`, `exp` or `jti` is refused, each by name, so no token lacking one verifies. `sign` refuses claims whose `exp` is more than 60 seconds after `iat`, equal to it or before it, so no token it writes lives longer than 60 seconds.
+
+Tests:
+- `tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling`
+- `tatarus-token::token_profile::every_mintable_token_round_trips`
+- `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
+- `tatarus-token::token_profile::the_service_signs_only_what_every_reader_accepts`
+
+### DEL-034: The token carries no tenant claim
+
+Partial; security-critical; components at level library.
+
+**Shows.** The example token's payload, spelled out member by member in the test, has no tenant member, and the claims type has no field that could hold one. A payload with a `tenant` member is refused (`Shape`), and so is a signed token that carries one.
+
+**Does not show.** "A tenant is a namespace": resolving the tenant from the verified route and actor namespaces is the enforcement point's (DEL-035 to DEL-037) and is not built here.
+
+Tests:
+- `tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling`
+- `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
+- `tatarus-token::token_profile::claims_outside_the_platforms_bounds_are_refused_even_when_signed`
 
 ### DEL-038: The Token Service refuses any exchange that breaks an exchange rule
 
@@ -163,11 +262,9 @@ Tests:
 
 ### DEL-040: Rule 1: the earlier chain is nested unchanged and sub is preserved
 
-Partial; security-critical; components at level library.
+Full; security-critical; components at level library.
 
-**Shows.** `ActorChain::nest_under` puts the new actor in front and keeps the earlier actors in their order. Along random chains, each child's earlier actors are exactly its parent's actors and its `sub` is the root's. The example ends with the reconciliation agent in front of the FinOps coordinator. A parent already carrying eight actors is refused (`ChainTooDeep`) rather than cut short.
-
-**Does not show.** The nested JSON form of `act` on the wire: there is no JWT encoding yet.
+**Shows.** `ActorChain::nest_under` puts the new actor in front and keeps the earlier actors in their order. Along random chains, each child's earlier actors are exactly its parent's actors and its `sub` is the root's. On the wire, along the same chains, the child's `act` member is `{"sub":<the caller>,"act":<the parent's act member>}` byte for byte, or the caller alone when the parent has none. The example ends with the reconciliation agent in front of the FinOps coordinator. A parent already carrying eight actors is refused (`ChainTooDeep`) rather than cut short.
 
 Tests:
 - `tatarus-token::lib::claims::tests::nesting_puts_the_new_actor_in_front_and_keeps_the_rest_unchanged`
@@ -229,14 +326,18 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A child lives 60 seconds when no lifetime is asked for and when an hour is asked for, 30 seconds when 30 are asked for, and 1 second when 1 is asked for. A request for less than one second is refused. Along random chains, `exp - iat` is between 1 and 60 for every minted token. A parent whose `exp` is more than 60 seconds after its `iat` is refused (`ParentOutOfBounds`).
+**Shows.** A child lives 60 seconds when no lifetime is asked for and when an hour is asked for, 30 seconds when 30 are asked for, and 1 second when 1 is asked for. A request for less than one second is refused. Along random chains, `exp - iat` is between 1 and 60 for every minted token. `sign` refuses claims whose `exp` is 61 seconds after `iat`, equal to it or before it (`SigningError::OutOfBounds`), and `verify` refuses a validly signed token that carries such claims (`TokenError::OutOfBounds`), so no such token can become a parent; `exchange` checks the parent's lifetime again with the same function. `verify` refuses a token from its `exp` on (`Expired`), and accepts it from one second before its `iat`.
 
-**Does not show.** That an enforcement point or backend refuses an expired token. That check belongs to token verification, which is not in this crate.
+**Does not show.** That an enforcement point or a backend refuses an expired token: `verify` does, and gate 2 is not wired to it yet.
 
 Tests:
 - `tatarus-token::exchange_rules::a_token_lives_sixty_seconds_at_most`
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
 - `tatarus-token::exchange_rules::a_parent_these_rules_could_not_have_minted_is_refused`
+- `tatarus-token::lib::exchange::tests::a_parent_outside_the_bounds_is_refused_however_it_arrived`
+- `tatarus-token::token_profile::the_service_signs_only_what_every_reader_accepts`
+- `tatarus-token::token_profile::claims_outside_the_platforms_bounds_are_refused_even_when_signed`
+- `tatarus-token::token_profile::a_token_is_current_from_one_second_before_its_iat_until_its_exp`
 
 ### DEL-046: Rule 5: tree lifetime follows its txn record, 15 minutes by default and 8 hours at most
 
@@ -328,13 +429,14 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `DelegationClaims::cnf` is not optional, so no claims value can lack one. A caller that proved no key is refused (`NoKeyToBind`). A child is bound to the caller's key, either an SVID thumbprint or a DPoP key, and never to its parent's key.
+**Shows.** `DelegationClaims::cnf` is not optional, so no claims value can lack one. A caller that proved no key is refused (`NoKeyToBind`). A child is bound to the caller's key, either an SVID thumbprint or a DPoP key, and never to its parent's key. The decoder that `verify` uses refuses a payload with no `cnf`, with both methods or with neither.
 
-**Does not show.** That the caller proved the key. Mutual TLS and DPoP verification happen before `exchange`, which takes `Caller::key` as given. The root token and the JWT encoding of `cnf` are not built.
+**Does not show.** That the caller proved the key. Mutual TLS and DPoP verification happen before `exchange`, which takes `Caller::key` as given. The root token is not minted here.
 
 Tests:
 - `tatarus-token::exchange_rules::an_unbound_token_is_never_issued`
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
 
 ### DEL-056: Rule 9: a child never holds more than its parent
 
