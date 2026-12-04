@@ -7,7 +7,7 @@ import os
 import sqlite3
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 import rfc8785
@@ -66,7 +66,17 @@ def require_decision(node, port, payload, label, expected):
         raise ValueError(f"{label} returned an unexpected catalog decision")
 
 
+def failure_reason(error):
+    if isinstance(error, InvalidSignature):
+        return "invalid signature"
+    if isinstance(error, (ValueError, OSError, RuntimeError, sqlite3.Error, http.client.HTTPException, Refusal)):
+        return str(error) or type(error).__name__
+    # Unexpected exceptions can carry request data. Only expose their type at the CLI.
+    return f"unexpected {type(error).__name__}"
+
+
 def run(stable, team_policy=None):
+    default_drill = team_policy is None
     if team_policy is not None:
         Policy(team_policy)  # Parse the caller's Cedar before provisioning a rig.
     reviewers = (Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate())
@@ -91,8 +101,8 @@ def run(stable, team_policy=None):
         cmd = [sys.executable, "-m", "tatarusgate", "--state"]
         backend = start_listener(stack, [*cmd, str(stable), "backend"])
 
-        def serve(root):
-            return start_listener(stack, [*cmd, str(root), "serve", "--backend-port", str(backend)])
+        def serve(root, listeners=stack):
+            return start_listener(listeners, [*cmd, str(root), "serve", "--backend-port", str(backend)])
 
         stable_v1, canary_v1 = serve(stable), serve(canary)
         require_decision(stable_node, stable_v1, original, "stable-baseline", (200, "allow"))
@@ -127,6 +137,9 @@ def run(stable, team_policy=None):
             result = {"outcome": "rolled_back", "rejected": candidate["generation"], "restored": chosen["generation"],
                       "restored_digest": digest(chosen), "recovery_health": recovery}
 
+        if default_drill and (result["outcome"] != "rolled_back" or candidate_health["denied"] != len(CATALOG)):
+            raise ValueError("default deny drill did not demonstrate the expected rollback")
+
         require_decision(canary_node, superseded, previous, "fenced-canary", (503, "stale_configuration"))
         if (canary / "node" / "route.json").read_bytes() != bundle:
             raise ValueError("qualified canary envelope changed")
@@ -142,13 +155,19 @@ def run(stable, team_policy=None):
         if evidence.verify(stable_node.db, stable_node.key) != (stable_node.count, stable_node.head):
             raise ValueError("stable history changed during qualification")
         install(stable, bundle)
-        require_decision(stable_node, serve(stable), chosen, "stable-published", (200, "allow"))
-        require_decision(stable_node, stable_v1, original, "fenced-stable", (503, "stale_configuration"))
-        if (stable / "node" / "route.json").read_bytes() != bundle:
-            raise ValueError("stable did not receive the qualified envelope")
-
-    return dict(result, baseline=generation, baseline_health=baseline_health, candidate_health=candidate_health,
-                published_generation=chosen["generation"], published_digest=digest(chosen), stable=stable_node.export())
+        try:
+            # Listener shutdown is part of verification. Stop all writers before exporting stable.
+            with stack.pop_all() as listeners:
+                require_decision(stable_node, serve(stable, listeners), chosen, "stable-published", (200, "allow"))
+                require_decision(stable_node, stable_v1, original, "fenced-stable", (503, "stale_configuration"))
+                if (stable / "node" / "route.json").read_bytes() != bundle:
+                    raise ValueError("stable did not receive the qualified envelope")
+            return dict(result, baseline=generation, baseline_health=baseline_health, candidate_health=candidate_health,
+                        published_generation=chosen["generation"], published_digest=digest(chosen),
+                        stable=stable_node.export())
+        except Exception as error:
+            raise RuntimeError(f"stable restart envelope for generation {chosen['generation']} was installed. "
+                               f"Post-publication verification failed: {failure_reason(error)}") from error
 
 
 def main():
@@ -156,6 +175,7 @@ def main():
     parser.add_argument("--team-policy", type=Path, help="qualify this UTF-8 Cedar team policy")
     parser.add_argument("new_state_directory", type=Path, nargs="?", help="keep the rig and its signed evidence")
     args = parser.parse_args()
+    result = None
     try:
         with ExitStack() as stack:
             policy = None
@@ -169,16 +189,19 @@ def main():
             if root is None:
                 root = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "rig"
             result = run(root, policy)
-        if policy is None and (result["outcome"] != "rolled_back" or result["candidate_health"]["denied"] != len(CATALOG)):
-            raise ValueError("default deny drill did not demonstrate the expected rollback")
-    except InvalidSignature:
-        parser.exit(2, "qualification failed: invalid signature\n")
-    except (ValueError, OSError, RuntimeError, sqlite3.Error, http.client.HTTPException, Refusal) as error:
-        parser.exit(2, f"qualification failed: {error}\n")
-    print(json.dumps(result, sort_keys=True))
-    if policy is None:
-        return 0
-    return 0 if result["outcome"] == "promoted" else 1
+        # Close the CLI's own buffer inside this handler. A pending write on
+        # sys.stdout would be retried at shutdown, replacing exit 2 with 120.
+        report = (open(sys.stdout.fileno(), "w", encoding="utf-8", closefd=False)
+                  if sys.stdout is sys.__stdout__ else nullcontext(sys.stdout))
+        with report as stream:
+            print(json.dumps(result, sort_keys=True), file=stream, flush=True)
+        return 1 if policy is not None and result["outcome"] == "rolled_back" else 0
+    except Exception as error:
+        detail = failure_reason(error)
+        if result is not None:
+            detail = (f"stable restart envelope for generation {result['published_generation']} was installed. "
+                      f"Could not complete reporting: {detail}")
+        parser.exit(2, f"qualification failed: {detail}\n")
 
 
 if __name__ == "__main__":
