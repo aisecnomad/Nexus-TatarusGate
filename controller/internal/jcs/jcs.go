@@ -5,9 +5,8 @@
 // Scope under ADR-0001: the Go control plane uses this package to verify and
 // compare canonical bytes that the Rust trust services define and sign. It is a
 // second implementation checked against the shared vectors, never the
-// authority. It therefore refuses, rather than normalises, every input whose
-// canonical form is ambiguous: numbers above 2^53 that IEEE-754 would round (rule
-// R, see parseSafeNumber) and lone surrogates.
+// authority. It applies the agreed numeric range (see parseSafeNumber) and
+// rejects lone surrogates.
 package jcs
 
 import (
@@ -47,7 +46,7 @@ var (
 	ErrMalformedJSON   = errors.New("jcs: malformed json")
 	ErrNonFiniteNumber = errors.New("jcs: non-finite float cannot be canonicalized")
 	ErrUnknownField    = errors.New("jcs: unknown top-level field in tool descriptor")
-	ErrUnsafeInteger   = errors.New("jcs: number above 2^53 whose canonical spelling differs from what was written")
+	ErrUnsafeInteger   = errors.New("jcs: number outside the canonical wire profile")
 	ErrLoneSurrogate   = errors.New("jcs: lone surrogate escape")
 	ErrInvalidUTF8     = errors.New("jcs: string is not valid UTF-8")
 )
@@ -306,7 +305,7 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 }
 
 func writeSafeInt(buf *bytes.Buffer, v int64) error {
-	if (v > MaxSafeInteger || v < -MaxSafeInteger) && !integerIsFaithful(strconv.FormatInt(v, 10), float64(v)) {
+	if v > MaxSafeInteger || v < -MaxSafeInteger {
 		return fmt.Errorf("%w: %d", ErrUnsafeInteger, v)
 	}
 	buf.WriteString(strconv.FormatInt(v, 10))
@@ -314,22 +313,17 @@ func writeSafeInt(buf *bytes.Buffer, v int64) error {
 }
 
 func writeSafeUint(buf *bytes.Buffer, v uint64) error {
-	if v > MaxSafeInteger && !integerIsFaithful(strconv.FormatUint(v, 10), float64(v)) {
+	if v > MaxSafeInteger {
 		return fmt.Errorf("%w: %d", ErrUnsafeInteger, v)
 	}
 	buf.WriteString(strconv.FormatUint(v, 10))
 	return nil
 }
 
-// parseSafeNumber parses a JSON number into the double RFC 8785 serialises and
-// applies rule R from the ledger (015EESHw and zealous-bardeen, 2026-12-03):
-// below 2^53 in magnitude every integer is exact and nothing is refused. At or
-// above it, a number is accepted only if its canonical spelling means exactly
-// what was written, and a number written as plain digits must also be its own
-// canonical spelling. Accepted input therefore re-parses to the same bytes (the
-// canonical form is a fixed point), the pinned Nexus-Symbiote vector (1e+21) and
-// the RFC 8785 test input (1E30, 1e23, 1e300) are accepted, and no reader, whether
-// it keeps integers exact or reads doubles, can see a different value.
+// parseSafeNumber applies the V9 Range profile before a token loses its
+// spelling. Values below 2^53 use binary64. The interval [2^53, 1e21)
+// in absolute value is refused. Larger values must denote precisely the
+// decimal value of the canonical spelling, with a 64-character limit.
 func parseSafeNumber(s string) (float64, error) {
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
@@ -344,7 +338,7 @@ func parseSafeNumber(s string) (float64, error) {
 	return f, nil
 }
 
-// spellingIsFaithful implements the at-or-above-2^53 half of rule R. The length
+// spellingIsFaithful checks the large-number range and spelling. The length
 // bound keeps big.Rat work constant for hostile input.
 func spellingIsFaithful(s string, f float64) bool {
 	if len(s) > 64 {
@@ -361,16 +355,6 @@ func spellingIsFaithful(s string, f float64) bool {
 	written, ok1 := new(big.Rat).SetString(s)
 	spelled, ok2 := new(big.Rat).SetString(c)
 	return ok1 && ok2 && written.Cmp(spelled) == 0
-}
-
-// integerIsFaithful applies the same rule to a Go integer: at or above 2^53 in
-// magnitude, its digits must be the canonical spelling of its double.
-func integerIsFaithful(digits string, v float64) bool {
-	var canon bytes.Buffer
-	if writeCanonicalFloat(&canon, v) != nil {
-		return false
-	}
-	return canon.String() == digits
 }
 
 // rejectLoneSurrogates scans raw JSON text and refuses any \uD800-\uDBFF not
@@ -487,10 +471,13 @@ func writeCanonicalString(buf *bytes.Buffer, s string) {
 	buf.WriteByte('"')
 }
 
-// writeCanonicalFloat implements ECMAScript Number::toString (ES2015 §7.1.12.1) / RFC 8785 §3.2.2.3.
+// writeCanonicalFloat applies the V9 range before RFC 8785 serialization.
 func writeCanonicalFloat(buf *bytes.Buffer, f float64) error {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return ErrNonFiniteNumber
+	}
+	if magnitude := math.Abs(f); magnitude >= 1<<53 && magnitude < 1e21 {
+		return ErrUnsafeInteger
 	}
 	if f == 0 {
 		buf.WriteByte('0')
@@ -564,10 +551,20 @@ var allowedToolDescriptorFields = map[string]struct{}{
 	"_meta":        {},
 }
 
-// HashToolDefinition computes the canonical JSON and SHA-256 pin of an MCP
-// descriptor in the verifier's rfc8785-jcs-v2 profile. It checks the covered
-// field types and rejects unknown top-level fields before producing a digest.
+// HashToolDefinition returns the pin of a descriptor that satisfies the live
+// MCP profile. Registration and drift checks use this strict entry point.
 func HashToolDefinition(descriptor map[string]any) (canonical []byte, digest string, err error) {
+	return hashToolDefinition(descriptor, false)
+}
+
+// InventoryFingerprint returns the historical Nexus-Symbiote inventory
+// fingerprint. A present null description has its own digest. Use
+// HashToolDefinition when checking a descriptor for live admission.
+func InventoryFingerprint(descriptor map[string]any) (canonical []byte, digest string, err error) {
+	return hashToolDefinition(descriptor, true)
+}
+
+func hashToolDefinition(descriptor map[string]any, allowNullDescription bool) (canonical []byte, digest string, err error) {
 	if descriptor == nil {
 		return nil, "", fmt.Errorf("%w: nil tool descriptor", ErrMalformedJSON)
 	}
@@ -582,16 +579,14 @@ func HashToolDefinition(descriptor map[string]any) (canonical []byte, digest str
 	}
 	norm := make(map[string]any, len(descriptor)+1)
 	norm["name"] = name
-	// Absent means "", as in Nexus-Symbiote (descriptor.get("description", "")).
-	// A present description must be a string: an explicit null or any other type
-	// is refused rather than hashed as a third behaviour, matching tatarus-pin.
+	// Missing descriptions hash as an empty string in both profiles.
 	norm["description"] = ""
 	if desc, exists := descriptor["description"]; exists {
-		str, ok := desc.(string)
-		if !ok {
-			return nil, "", fmt.Errorf("%w: description must be a string when present", ErrMalformedJSON)
+		_, isString := desc.(string)
+		if !isString && !(allowNullDescription && desc == nil) {
+			return nil, "", fmt.Errorf("%w: invalid description type", ErrMalformedJSON)
 		}
-		norm["description"] = str
+		norm["description"] = desc
 	}
 	if value := descriptor["title"]; value != nil {
 		title, ok := value.(string)

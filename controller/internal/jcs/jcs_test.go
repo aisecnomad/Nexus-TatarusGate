@@ -149,11 +149,18 @@ func canon(t *testing.T, in string) (string, error) {
 	return string(out), err
 }
 
-// Rule R (ledger, 2026-12-03 23:38 and 23:48 UTC). Below 2^53 nothing is refused.
-// At or above it a number is accepted only if its canonical spelling means what
-// was written, and plain digits must be their own canonical spelling.
-func TestRuleRRefusesNumbersTheCanonicalSpellingWouldChange(t *testing.T) {
+// Every admitted wire spelling must read back to the same canonical bytes.
+func TestRangeProfileNumbers(t *testing.T) {
 	refused := []string{
+		`[9007199254740992]`,
+		`[9007199254740994]`,
+		`[1e17]`,
+		`[100000000000000000]`,
+		`[1e20]`,
+		`[100000000000000000000]`,
+		`[1152921504606847000]`,
+		`[-1e20]`,
+		`[9007199254740992.0]`,
 		`[9007199254740993]`,  // would round to 2^53
 		`[9007199254740995]`,  // would round to ...996
 		`[-9007199254740993]`, //
@@ -177,19 +184,13 @@ func TestRuleRRefusesNumbersTheCanonicalSpellingWouldChange(t *testing.T) {
 	accepted := map[string]string{
 		`[9007199254740991]`:        `[9007199254740991]`,
 		`[-9007199254740991]`:       `[-9007199254740991]`,
-		`[9007199254740992]`:        `[9007199254740992]`, // 2^53 is its own canonical spelling
-		`[9007199254740994]`:        `[9007199254740994]`,
 		`[0,-0,1.5,1e-7,0.1]`:       `[0,0,1.5,1e-7,0.1]`,
 		`[100,100.0,1e2]`:           `[100,100,100]`,
-		`[0.10000000000000001]`:     `[0.1]`, // below 2^53 nothing changes
-		`[1e17]`:                    `[100000000000000000]`,
-		`[100000000000000000]`:      `[100000000000000000]`,
-		`[1e20]`:                    `[100000000000000000000]`,
+		`[0.10000000000000001]`:     `[0.1]`,         // below 2^53 nothing changes
 		`[1e21,1E+21]`:              `[1e+21,1e+21]`, // pinned Nexus-Symbiote vector
 		`[1E30]`:                    `[1e+30]`,       // RFC 8785 test input
 		`[1e23]`:                    `[1e+23]`,
 		`[1e300]`:                   `[1e+300]`,
-		`[1152921504606847000]`:     `[1152921504606847000]`,
 		`[1.1805916207174113e+21]`:  `[1.1805916207174113e+21]`,
 		`[1.7976931348623157e+308]`: `[1.7976931348623157e+308]`,
 	}
@@ -206,13 +207,23 @@ func TestRuleRRefusesNumbersTheCanonicalSpellingWouldChange(t *testing.T) {
 	}
 }
 
-func TestRuleRForGoIntegers(t *testing.T) {
-	for _, v := range []any{int64(1)<<53 + 1, -(int64(1)<<53 + 1), uint64(1)<<53 + 1, uint64(1<<64 - 1), int64(1<<63 - 1), int64(-1) << 63, int64(1) << 60, json.Number("9007199254740993")} {
+func TestRangeProfileTypedNumbers(t *testing.T) {
+	refused := []any{
+		float64(1e17), float32(1e17), int64(1e17), int64(1) << 53, uint64(1) << 53,
+		int64(1)<<53 + 1, -(int64(1)<<53 + 1), uint64(1)<<53 + 1, uint64(1<<64 - 1),
+		int64(1<<63 - 1), int64(-1) << 63, int64(1) << 60, json.Number("9007199254740993"),
+	}
+	for _, v := range refused {
 		if out, err := jcs.Canonicalize(v); !errors.Is(err, jcs.ErrUnsafeInteger) {
 			t.Errorf("%v (%T): want ErrUnsafeInteger, got out=%q err=%v", v, v, out, err)
 		}
 	}
-	for v, want := range map[any]string{int64(1)<<53 - 1: "9007199254740991", int64(1) << 53: "9007199254740992", uint64(1) << 53: "9007199254740992", int64(1e17): "100000000000000000"} {
+	accepted := map[any]string{
+		int64(jcs.MaxSafeInteger):  "9007199254740991",
+		uint64(jcs.MaxSafeInteger): "9007199254740991",
+		float64(1e21):              "1e+21",
+	}
+	for v, want := range accepted {
 		if out, err := jcs.Canonicalize(v); err != nil || string(out) != want {
 			t.Errorf("%v (%T): out=%q err=%v, want %q", v, v, out, err, want)
 		}
@@ -251,7 +262,14 @@ func TestRFC8785AppendixBNumberSerialisation(t *testing.T) {
 		{0x43143ff3c1cb0959, "1424953923781206.2"},
 	}
 	for _, c := range cases {
-		out, err := jcs.Canonicalize(math.Float64frombits(c.bits))
+		value := math.Float64frombits(c.bits)
+		out, err := jcs.Canonicalize(value)
+		if magnitude := math.Abs(value); magnitude >= 1<<53 && magnitude < 1e21 {
+			if !errors.Is(err, jcs.ErrUnsafeInteger) || out != nil {
+				t.Errorf("%#016x: expected range refusal, got %q, %v", c.bits, out, err)
+			}
+			continue
+		}
 		if err != nil || string(out) != c.want {
 			t.Errorf("%#016x: got %q err=%v, want %q", c.bits, out, err, c.want)
 		}
@@ -353,4 +371,26 @@ func FuzzCanonicalizeIsStableAndNeverPanics(f *testing.F) {
 			t.Fatalf("canonical form is not a fixed point: %q then %q", first, second)
 		}
 	})
+}
+
+func TestInventoryAndLiveDescriptorProfiles(t *testing.T) {
+	desc := map[string]any{"name": "lookup", "description": nil}
+	_, pin, err := jcs.InventoryFingerprint(desc)
+	if err != nil || pin != "sha256:ea47630d39f6d8e2b2e12e418ba4819351bb94f5a966df125520ce3b0f77c323" {
+		t.Fatalf("explicit null inventory pin = %q, %v", pin, err)
+	}
+	if raw, pin, err := jcs.HashToolDefinition(desc); !errors.Is(err, jcs.ErrMalformedJSON) || raw != nil || pin != "" {
+		t.Fatalf("live profile returned %q, %q, %v", raw, pin, err)
+	}
+	for _, test := range []struct {
+		desc     map[string]any
+		expected error
+	}{
+		{map[string]any{"name": "lookup", "description": 12}, jcs.ErrMalformedJSON},
+		{map[string]any{"name": "lookup", "extra": nil}, jcs.ErrUnknownField},
+	} {
+		if raw, pin, err := jcs.InventoryFingerprint(test.desc); !errors.Is(err, test.expected) || raw != nil || pin != "" {
+			t.Errorf("inventory profile returned %q, %q, %v", raw, pin, err)
+		}
+	}
 }
