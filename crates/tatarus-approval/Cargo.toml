@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 tatarus-canon.workspace = true
 tatarus-crypto.workspace = true
 thiserror.workspace = true

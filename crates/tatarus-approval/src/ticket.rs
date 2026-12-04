@@ -128,11 +128,14 @@ pub enum PrincipalKind {
     Workload,
 }
 
-/// The result of a WebAuthn ceremony that the Token Service has already
-/// verified: signature against the approver's Registry-recorded public key,
-/// user verification, origin and RP ID of the Approval Verifier, and a
-/// challenge derived from fresh randomness and `H`. This crate does not
-/// perform that verification; it trusts only what this value states.
+/// The result of a WebAuthn ceremony that the Token Service has verified:
+/// signature against the approver's Registry-recorded public key, user
+/// verification, origin and RP ID of the Approval Verifier, and a challenge
+/// derived from fresh randomness and `H`.
+///
+/// Build it only with [`crate::webauthn::verify_assertion`]. The ticket
+/// trusts what this value states, and the fields are still public, so code
+/// that builds one by hand bypasses every check (see the threat model).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAssertion {
     /// The challenge the assertion answered.

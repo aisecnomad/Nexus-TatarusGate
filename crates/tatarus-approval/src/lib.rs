@@ -23,6 +23,7 @@ pub mod code;
 pub mod digest;
 pub mod throughput;
 pub mod ticket;
+pub mod webauthn;
 
 pub use code::{EntryCode, EntryCodeKey};
 pub use digest::{ApprovalSubject, shape_digest};

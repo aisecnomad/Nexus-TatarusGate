@@ -38,7 +38,7 @@ The full design is in [`docs/spec/Architecture.md`](docs/spec/Architecture.md).
 ## Quickstart
 
 Prerequisites:
-- [rustup](https://rustup.rs). It installs the pinned toolchain from `rust-toolchain.toml` (Rust 1.97) on first use.
+- [rustup](https://rustup.rs). It installs the pinned toolchain from `rust-toolchain.toml` (Rust 1.100.0) on first use.
 - git.
 
 No services or network access are needed after the dependencies download.
