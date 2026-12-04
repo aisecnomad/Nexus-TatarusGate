@@ -33,8 +33,27 @@ CALL = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 class Contracts(unittest.TestCase):
     def test_upstream_pins(self):
         fixture = Path(__file__).resolve().parents[1] / "fixtures/symbiote-pins.json"
-        for vector in json.loads(fixture.read_bytes())["vectors"]:
-            self.assertEqual(descriptor_pin(vector["descriptor"]), vector["pin"])
+        sample = json.loads(fixture.read_bytes())
+        path = fixture.parent / sample["shared_fixture"]
+        contents = path.read_bytes()
+        self.assertEqual((path.parent / "SHA256SUMS").read_text(),
+                         hashlib.sha256(contents).hexdigest() + "  vectors.json\n")
+        contract = json.loads(contents)
+        for field in ("repository", "commit", "profile"):
+            self.assertEqual(sample[field], contract[field])
+        accepted = []
+        for vector in contract["vectors"]:
+            with self.subTest(case=vector["id"]):
+                if "pin" in vector:
+                    self.assertEqual(descriptor_pin(vector["descriptor"]), vector["pin"])
+                    accepted.append({"descriptor": vector["descriptor"], "pin": vector["pin"]})
+                else:
+                    self.assertIn("upstream_error", vector)
+                    with self.assertRaises(Refusal) as exc:
+                        descriptor_pin(vector["descriptor"])
+                    self.assertEqual((exc.exception.status, exc.exception.reason), (403, "invalid_descriptor"))
+        for vector in sample["vectors"]:
+            self.assertIn(vector, accepted)
 
     def test_descriptor_extensions(self):
         for change in ({"undocumented": "new"}, {"title": 1}, {"_meta": []}, {"annotations": False}):

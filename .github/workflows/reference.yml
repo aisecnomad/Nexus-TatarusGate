@@ -3,11 +3,13 @@ on:
   pull_request:
     paths:
       - 'reference/**'
+      - 'tests/fixtures/contracts/symbiote-tool-pins/**'
       - '.github/workflows/reference.yml'
   push:
     branches: [main]
     paths:
       - 'reference/**'
+      - 'tests/fixtures/contracts/symbiote-tool-pins/**'
       - '.github/workflows/reference.yml'
 permissions:
   contents: read
@@ -45,3 +47,9 @@ jobs:
           "$verifier/bin/python" -I -m pip install --isolated --only-binary=:all: --require-hashes -r "$source_tree/requirements-action.lock"
           "$verifier/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"
           "$verifier/bin/python" -I tests/verify_symbiote.py "$rig/receipts.jsonl" "$rig/audit.pub"
+      - name: Replay the shared tool pin contract with Nexus-Symbiote
+        run: |
+          fixture_dir="$GITHUB_WORKSPACE/tests/fixtures/contracts/symbiote-tool-pins"
+          revision=$(git -C "$GITHUB_WORKSPACE/.ci/symbiote" rev-parse HEAD)
+          (cd "$fixture_dir" && sha256sum --check SHA256SUMS)
+          "$RUNNER_TEMP/symbiote-venv/bin/python" -I tests/verify_pin_contract.py "$fixture_dir/vectors.json" --source-commit "$revision"
