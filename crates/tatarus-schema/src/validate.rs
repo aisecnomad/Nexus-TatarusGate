@@ -7,7 +7,7 @@ use tatarus_canon::{Limits as CanonLimits, Number, Object, Value, to_canonical_s
 
 use crate::error::{Keyword, Violation, Violations};
 use crate::model::{CompiledSchema, Node, NodeId, Rules};
-use crate::text::{MAX_POINTER_BYTES, Seg, pointer};
+use crate::text::{MAX_POINTER_BYTES, Seg, fold_key, pointer};
 
 /// Checks `instance` against the schema.
 ///
@@ -429,12 +429,14 @@ impl<'s, 'i> Run<'s, 'i> {
                 return false;
             }
         }
-        if rules.properties.is_empty() && rules.additional_properties.is_none() {
+        if rules.declared_by_fold.is_empty() && rules.additional_properties.is_none() {
             return ok;
         }
         for (name, member) in object {
             let verdict = if let Some(subschema) = rules.properties.get(name) {
                 self.member(*subschema, name, member)
+            } else if aliases_a_declared_name(rules, name) {
+                self.aliased(name)
             } else if let Some(subschema) = rules.additional_properties {
                 self.additional(subschema, name, member)
             } else {
@@ -455,6 +457,17 @@ impl<'s, 'i> Run<'s, 'i> {
         let verdict = self.check(subschema, member);
         self.path.pop();
         verdict
+    }
+
+    /// A member whose name only a reader that ignores case would take for a
+    /// declared name. It is refused whether or not the schema is open: policy
+    /// reads the declared name and never this member, and the tool server may
+    /// bind this member as the declared one.
+    fn aliased(&mut self, name: &'i str) -> bool {
+        self.path.push(Seg::Key(name));
+        self.fail(Keyword::AliasedName);
+        self.path.pop();
+        false
     }
 
     /// A member that no `properties` entry names. Where the subschema is
@@ -561,6 +574,16 @@ impl<'s, 'i> Run<'s, 'i> {
         }
         verdict
     }
+}
+
+/// Whether `name` is not a name that `rules` declares, and a reader that
+/// ignores case would take it for one. See [`fold_key`].
+fn aliases_a_declared_name(rules: &Rules, name: &str) -> bool {
+    !rules.declared_by_fold.is_empty()
+        && rules
+            .declared_by_fold
+            .get(&fold_key(name))
+            .is_some_and(|declared| declared != name)
 }
 
 /// Orders two numbers exactly: two integers as integers, anything else as the

@@ -70,3 +70,26 @@ time.
   pattern could accept at the gateway what the tool server rejects, or the
   reverse. Deferred until a translation with a proven-equivalent subset
   exists.
+
+## Addendum, 2026-12-04: names that a reader which ignores case would merge
+
+An independent review found that an argument named `PATH` passes validation
+against a schema that declares `path`, is invisible to policy, and is bound to
+`path` by Go's `encoding/json`, which matches names with `bytes.EqualFold`
+(`ſ` and the Kelvin sign included) and lets the later member win. Gate 4 says
+"reject duplicate keys"; for a gate in front of such a reader, two names that
+the reader treats as one are duplicates.
+
+Decision: `compile` refuses an object schema that declares two names with one
+fold key, and `validate` refuses a member that is not exactly a declared name
+and has a declared name's key, whatever `additionalProperties` says. The key
+is the uppercase and then the lowercase form of each character, twice, which is
+at least as coarse as Go's folding (checked against all 1,424 simple-fold
+orbits of Unicode 15.0.0) and coarser where other readers fold. A refusal is a
+deny with the reason `invalid_arguments`.
+
+Not decided here: making an object whose properties policy reads closed by
+default (`additionalProperties: false`, unless the Registry entry opts in), which
+would also answer readers that equate names in other ways. It changes which
+third-party tools can register, so it goes to a vote. Until then
+`known-limits.md` S7 records the residual risk.
