@@ -1,0 +1,72 @@
+"""Verify the local issuer's certificate-bound RFC 9068 access token."""
+
+import base64
+import hashlib
+import hmac
+import re
+
+import jwt
+from cryptography import x509
+from cryptography.x509.oid import ExtensionOID
+
+from .protocol import Refusal, parse
+
+ISSUER = "https://issuer.tatarusgate.test"
+AUDIENCE = "https://gateway.tatarusgate.test/mcp/catalog"
+ACTOR = "spiffe://tatarusgate.test/ns/reference/sa/reader"
+CLIENT = "catalog-reader"
+POD = "reference-reader-1"
+LEAF_ISSUER = "https://exchange.tatarusgate.test"
+LEAF_AUDIENCE = "https://catalog.tatarusgate.test/mcp/catalog"
+EGRESS = "spiffe://tatarusgate.test/ns/reference/sa/gateway"
+REQUIRED = ["iss", "aud", "exp", "iat", "sub", "jti", "txn", "scope", "client_id",
+            "hops_left", "pod_uid", "cnf", "act"]
+
+
+def thumbprint(der):
+    return base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip("=")
+
+
+def authenticate(authorization, der, issuer_key, *, leaf=False):
+    if leaf:
+        issuer, audience, actor, kid = LEAF_ISSUER, LEAF_AUDIENCE, EGRESS, "reference-exchange"
+        chain, client, pod = {"sub": EGRESS, "act": {"sub": ACTOR}}, "gateway", "reference-gateway-1"
+    else:
+        issuer, audience, actor, kid = ISSUER, AUDIENCE, ACTOR, "reference-issuer"
+        chain, client, pod = {"sub": ACTOR}, CLIENT, POD
+    try:
+        scheme, token = authorization.split(" ", 1)
+        if scheme.lower() != "bearer" or len(token) > 8192:
+            raise ValueError()
+        header_part, claims_part, _ = token.split(".")
+        for part in (header_part, claims_part):
+            if not re.fullmatch("[A-Za-z0-9_-]+", part):
+                raise ValueError()
+            parse(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        header = jwt.get_unverified_header(token)
+        if header != {"typ": "at+jwt", "alg": "ES256", "kid": kid}:
+            raise ValueError()
+        claims = jwt.decode(token, issuer_key, algorithms=["ES256"], issuer=issuer,
+                            audience=audience, options={"require": REQUIRED, "strict_aud": True})
+        cert = x509.load_der_x509_certificate(der)
+        sans = cert.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME).value
+        if sans.get_values_for_type(x509.UniformResourceIdentifier) != [actor]:
+            raise ValueError()
+        if claims["act"] != chain or claims["client_id"] != client or claims["pod_uid"] != pod:
+            raise ValueError()
+        if not hmac.compare_digest(claims["cnf"]["x5t#S256"], thumbprint(der)):
+            raise ValueError()
+        if any(type(claims[k]) is not int for k in ("exp", "iat", "hops_left")):
+            raise ValueError()
+        if not 0 < claims["exp"] - claims["iat"] <= 60 or claims["hops_left"] != 0:
+            raise ValueError()
+        if not re.fullmatch("usr_[a-f0-9]{16,64}", claims["sub"]):
+            raise ValueError()
+        if any(not re.fullmatch("[a-zA-Z0-9_-]{1,96}", claims[k]) for k in ("jti", "txn")):
+            raise ValueError()
+        if not isinstance(claims["scope"], str):
+            raise ValueError()
+        return claims
+    except (jwt.PyJWTError, Refusal, ValueError, TypeError, KeyError, AttributeError,
+            x509.ExtensionNotFound, OverflowError) as err:
+        raise Refusal(401, "invalid_token") from err
