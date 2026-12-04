@@ -20,6 +20,8 @@ plane, Engine, trust services) is Rust and lives under `crates/`.
 | `internal/dsse` | Verify-only DSSE v1 for Ed25519: distinct-signer counting, bounded envelopes, no zero-signer acceptance. |
 | `internal/registry` | Registry admission (workload and `remote_saas_mcp` tracks), two-reviewer grants with rollback protection, tool pin drift quarantine, review expiry, ShadowScan capability card export, DSSE findings ingestion, and a default-deny SSRF-guarded fetch client. |
 
+For differential replay, `InventoryFingerprint` preserves the upstream digest of an explicit null description. Existing registration and drift checks call `HashToolDefinition`, which requires a string when a description is present. Both functions refuse unknown top-level fields. Raw JSON and typed numbers enforce the approved range before emitting canonical bytes. [Numeric decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7403249407) · [Descriptor decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
+
 ## Run
 
 ```sh
