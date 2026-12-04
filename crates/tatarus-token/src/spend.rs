@@ -6,8 +6,8 @@
 //! The Registry records at most one cumulative limit per tool: the argument
 //! whose values are summed, a window, and a ceiling in minor units. The Token
 //! Service copies it, with the names of the tenant, backend and tool, into a
-//! [`ToolLimit`], and gives [`mint`](crate::mint) its [`limits`] and its
-//! [`amount`].
+//! [`ToolLimit`], and gives [`mint`](crate::mint) its [`limits`] and the
+//! call's [`spend`].
 //!
 //! - **The totals.** The Registry's ceiling and window apply to two running
 //!   totals: that of the user the call is for, and that of the agent that
@@ -22,16 +22,21 @@
 //!   the ceiling. Anything else is refused: a missing argument, a string, a
 //!   fraction, a negative number, an integer too large to be exact, and zero,
 //!   which some backends read as "everything".
+//! - **The request.** The spend carries the SHA-256 digest of the same bytes.
+//!   The mint refuses the call unless its dispatch intent recorded that
+//!   digest, so the amount reserved is the amount in the request the Engine
+//!   committed to before the mint.
 //!
 //! [`limits`]: ToolLimit::limits
-//! [`amount`]: ToolLimit::amount
+//! [`spend`]: ToolLimit::spend
 
 use std::time::Duration;
 
 use tatarus_canon::{Limits, Value, parse, to_canonical_bytes};
-use tatarus_core::{BackendName, Namespace, Reason, ToolName};
+use tatarus_core::{BackendName, Namespace, OperationId, Reason, ToolName};
+use tatarus_crypto::sha256;
 
-use crate::limits::{Counter, Limit, LimitError, LimitId};
+use crate::limits::{Counter, Limit, LimitError, LimitId, Spend};
 
 /// The method of the only requests a tool's limit reads.
 const TOOLS_CALL: &str = "tools/call";
@@ -74,6 +79,26 @@ impl ToolLimit<'_> {
             Limit::new(id.clone(), Counter::User, self.ceiling, self.window)?,
             Limit::new(id, Counter::Agent, self.ceiling, self.window)?,
         ])
+    }
+
+    /// What the call of `operation` spends: the [`amount`](Self::amount) in
+    /// `canonical`, the canonical bytes of its request, and the digest of
+    /// those same bytes, which the mint compares with the request digest of
+    /// the call's dispatch intent.
+    ///
+    /// # Errors
+    /// As [`amount`](Self::amount).
+    pub fn spend<'o>(
+        &self,
+        operation: &'o OperationId,
+        canonical: &[u8],
+    ) -> Result<Spend<'o>, SpendError> {
+        let amount = self.amount(canonical)?;
+        Ok(Spend {
+            operation,
+            amount,
+            request: sha256(canonical),
+        })
     }
 
     /// The amount a call spends: the limit's argument in `canonical`, the

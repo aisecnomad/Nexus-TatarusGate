@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use proptest::prelude::*;
 use tatarus_canon::{Limits, Number, Object, Value, parse, to_canonical_bytes};
-use tatarus_core::{BackendName, Namespace, Reason, ToolName};
+use tatarus_core::{BackendName, Namespace, OperationId, Reason, Sha256Digest, ToolName};
 use tatarus_token::{Counter, Limit, LimitError, SpendError, ToolLimit};
 
 /// 2^53 - 1, the largest integer every JSON reader holds exactly.
@@ -358,6 +358,49 @@ fn only_a_call_of_the_limited_tool_is_read() {
             limit.amount(&canonical(text)),
             Err(SpendError::NotThisTool),
             "{text}"
+        );
+    }
+}
+
+#[test]
+fn the_spend_carries_the_digest_of_the_very_bytes_its_amount_is_read_from() {
+    let names = Names::transfer();
+    let limit = names.limit(DAY);
+    let operation = OperationId::from_random([0x7C; 16]);
+    // Already in canonical form, so these are the bytes that are forwarded.
+    let text = r#"{"id":7,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"amount_minor":125000,"currency":"EUR"},"name":"transfer_funds"}}"#;
+    assert_eq!(canonical(text), text.as_bytes());
+
+    let spend = limit.spend(&operation, text.as_bytes()).unwrap();
+    assert_eq!(spend.operation, &operation);
+    assert_eq!(spend.amount, 125_000);
+    // SHA-256 of `text`, computed outside the crate by two tools.
+    assert_eq!(
+        spend.request,
+        Sha256Digest::from_hex("ec857e0f322524831f41862847195373520c1b9db4f1673fb82c260e84c1936f")
+            .unwrap()
+    );
+
+    // Another request for the same amount has another digest.
+    let other = call(
+        "transfer_funds",
+        r#"{"amount_minor":125000,"currency":"USD"}"#,
+    );
+    let spend_other = limit.spend(&operation, &other).unwrap();
+    assert_eq!(spend_other.amount, spend.amount);
+    assert_ne!(spend_other.request, spend.request);
+
+    // A request whose amount cannot be read has no spend, for the same
+    // reason.
+    for bytes in [
+        call("transfer_funds", r#"{"amount_minor":0}"#),
+        call("transfer_funds", r#"{"currency":"EUR"}"#),
+        call("pay", r#"{"amount_minor":1}"#),
+        br#"{ "id":7 }"#.to_vec(),
+    ] {
+        assert_eq!(
+            limit.spend(&operation, &bytes).unwrap_err(),
+            limit.amount(&bytes).unwrap_err()
         );
     }
 }

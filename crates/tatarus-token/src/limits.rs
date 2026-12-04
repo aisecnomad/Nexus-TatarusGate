@@ -41,7 +41,7 @@
 
 use std::time::Duration;
 
-use tatarus_core::{BackendName, OperationId, Outcome, Subject, UnixMillis};
+use tatarus_core::{BackendName, OperationId, Outcome, Sha256Digest, Subject, UnixMillis};
 
 use crate::Version;
 
@@ -321,6 +321,12 @@ pub struct Spend<'a> {
     /// The amount, in the minor units of the limits, as the Token Service
     /// read it from the canonical request.
     pub amount: u64,
+    /// The digest of the canonical request the amount was read from: the
+    /// bytes that will be forwarded. The mint refuses the call unless it is
+    /// the request digest of the call's dispatch intent.
+    /// [`ToolLimit::spend`](crate::ToolLimit::spend) reads the amount and
+    /// takes the digest from one slice of bytes.
+    pub request: Sha256Digest,
 }
 
 /// Why a limit could not be made.

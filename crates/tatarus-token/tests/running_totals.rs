@@ -8,7 +8,8 @@
 //! tree records and running totals with versions, lineage records, the
 //! reservations kept under each total, and a mint log. It sits behind a lock,
 //! so threads can race through different trees, as calls through two nodes
-//! do.
+//! do. Beside it is the Receipt WAL as the Token Service reads it: the
+//! dispatch intent the Engine wrote for each operation before the mint.
 
 // Integration tests assert with `unwrap` and indexing, which the workspace
 // allows in test code (clippy.toml) but cannot see as test code here, because
@@ -33,13 +34,14 @@ use tatarus_core::{
     ResourceUri, Sha256Digest, SpiffeId, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis,
     UserHandle,
 };
-use tatarus_crypto::{PublicKey, SignError, SignatureAlgorithm, Signer, SigningKey};
+use tatarus_crypto::{PublicKey, SignError, SignatureAlgorithm, Signer, SigningKey, sha256};
 use tatarus_token::{
     ActorProof, CalleeKind, Caller, Commit, Committed, Confirmation, Counter, DelegationClaims,
-    ExchangeRequest, Holder, Issued, IssuerKeys, Limit, LimitError, LimitId, Lineage,
-    MAX_LIMIT_ID_LEN, MAX_LIMITS, MintEntry, MintError, MintInputs, MintPorts, Reservation, Scope,
-    Snapshot, Spend, Standing, Step, Stored, Target, ToolLimit, Total, TotalKey, TotalsRead,
-    TreeRecord, TreeSpec, Unavailable, VerifiedToken, Version, WorkingKey, mint, sign, verify,
+    ExchangeRequest, Holder, Intent, IntentField, Issued, IssuerKeys, Limit, LimitError, LimitId,
+    Lineage, MAX_LIMIT_ID_LEN, MAX_LIMITS, MintEntry, MintError, MintInputs, MintPorts,
+    Reservation, Scope, Snapshot, Spend, Standing, Step, Stored, Target, ToolLimit, Total,
+    TotalKey, TotalsRead, TreeRecord, TreeSpec, Unavailable, VerifiedToken, Version, WorkingKey,
+    mint, sign, verify,
 };
 
 const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
@@ -140,12 +142,41 @@ fn reconciler_name() -> BackendName {
     BackendName::parse("reconciliation-agent").unwrap()
 }
 
+/// 2^53 - 1, the largest integer every JSON reader holds exactly.
+const MAX_SAFE: u64 = 9_007_199_254_740_991;
+
+/// The canonical bytes of a `tools/call` request that pays `amount`. A larger
+/// amount, which only the tests of the mint's own sums use, is written as a
+/// string: no reader would take it for an amount, and here it only names the
+/// request.
+fn payment(amount: u64) -> Vec<u8> {
+    if amount <= MAX_SAFE {
+        request(&format!(r#"{{"amount_minor":{amount},"currency":"EUR"}}"#))
+    } else {
+        request(&format!(
+            r#"{{"amount_minor":"{amount}","currency":"EUR"}}"#
+        ))
+    }
+}
+
+/// The canonical bytes of a `tools/call` request of `pay` with `arguments`.
+fn request(arguments: &str) -> Vec<u8> {
+    let text = format!(
+        r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"pay","arguments":{arguments}}}}}"#
+    );
+    to_canonical_bytes(&parse(text.as_bytes(), &Limits::DEFAULT).unwrap())
+}
+
 /// A reservation as the store keeps it, with the totals it is under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Held {
     keys: Vec<TotalKey>,
     reservation: Reservation,
 }
+
+/// What a mint log entry says a call reserved: its operation, its amount
+/// and the digest of the request the amount was read from.
+type Reserved = (OperationId, u64, Sha256Digest);
 
 /// What the Token Service's database and its mint log hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,8 +187,8 @@ struct Store {
     versions: HashMap<TotalKey, u64>,
     /// The reservations, under the operation each is for.
     held: BTreeMap<OperationId, Held>,
-    /// The mint log: the claims, and the operation and amount reserved.
-    log: Vec<(DelegationClaims, Option<(OperationId, u64)>)>,
+    /// The mint log: the claims, and what was reserved.
+    log: Vec<(DelegationClaims, Option<Reserved>)>,
     /// Whether the store serves the running totals.
     serving: bool,
 }
@@ -221,9 +252,16 @@ enum Answer {
 /// Another mint, which commits just before a commit of the mint under test.
 type Rival<'w> = Box<dyn FnOnce() + 'w>;
 
+/// The Receipt WAL as the Token Service reads it: every verified, durable
+/// dispatch intent, under the operation the index files it under. An
+/// operation has one intent; the reader gives none for an operation with
+/// two different ones.
+type Wal = HashMap<OperationId, Vec<Intent>>;
+
 /// One mint's access to the store, with the faults a test injects.
 struct Ports<'w> {
     store: &'w Mutex<Store>,
+    wal: &'w Mutex<Wal>,
     jtis: &'w AtomicU64,
     down: Option<Step>,
     rivals: Vec<Rival<'w>>,
@@ -233,12 +271,26 @@ struct Ports<'w> {
     /// Answer in a way that does not match the keys asked for.
     answer: Answer,
     yield_between: bool,
+    intent_reads: u32,
     reads: u32,
     totals_reads: u32,
     commits: u32,
 }
 
 impl MintPorts for Ports<'_> {
+    fn read_intent(&mut self, operation: &OperationId) -> Result<Option<Intent>, Unavailable> {
+        if self.down == Some(Step::Intent) {
+            return Err(Unavailable);
+        }
+        self.intent_reads += 1;
+        Ok(
+            match self.wal.lock().unwrap().get(operation).map(Vec::as_slice) {
+                Some([intent]) => Some(intent.clone()),
+                _ => None,
+            },
+        )
+    }
+
     fn read(&mut self, txn: &Txn, parent: &Jti) -> Result<Stored, Unavailable> {
         if self.down == Some(Step::Read) {
             return Err(Unavailable);
@@ -382,7 +434,7 @@ impl MintPorts for Ports<'_> {
             entry.claims.clone(),
             entry
                 .spend
-                .map(|spend| (spend.operation.clone(), spend.amount)),
+                .map(|spend| (spend.operation.clone(), spend.amount, spend.request)),
         ));
         Ok(())
     }
@@ -410,6 +462,7 @@ struct World {
     registry: BTreeMap<ResourceUri, (Caller, Target)>,
     trees: HashMap<&'static str, Tree>,
     store: Mutex<Store>,
+    wal: Mutex<Wal>,
     jtis: AtomicU64,
 }
 
@@ -511,6 +564,7 @@ impl World {
             registry,
             trees: HashMap::new(),
             store: Mutex::new(store),
+            wal: Mutex::new(HashMap::new()),
             jtis: AtomicU64::new(0x0b6e_2a51),
         };
         // The coordinator delegates to the reconciler in each tree. That call
@@ -537,12 +591,14 @@ impl World {
     fn ports(&self) -> Ports<'_> {
         Ports {
             store: &self.store,
+            wal: &self.wal,
             jtis: &self.jtis,
             down: None,
             rivals: Vec::new(),
             prune: false,
             answer: Answer::AsAsked,
             yield_between: false,
+            intent_reads: 0,
             reads: 0,
             totals_reads: 0,
             commits: 0,
@@ -613,8 +669,76 @@ impl World {
         mint(parent, &request, &inputs, &working_key(), ports, now)
     }
 
+    /// The parent token and the caller of a call by `agent` in `tree`.
+    fn party(&self, tree: &str, agent: Agent) -> (&VerifiedToken, Caller) {
+        let tree = &self.trees[tree];
+        match agent {
+            Agent::Coordinator => (&tree.root, self.caller(COORDINATOR)),
+            Agent::Reconciler => (&tree.delegated, self.caller(RECONCILER)),
+        }
+    }
+
+    /// The dispatch intent a correct Engine writes for `operation` before it
+    /// asks for the token: a call through the ERP tool by `agent` in `tree`,
+    /// whose canonical request is `request`.
+    fn intent(
+        &self,
+        tree: &str,
+        agent: Agent,
+        operation: &OperationId,
+        request: &[u8],
+        now: UnixMillis,
+    ) -> Intent {
+        let (parent, caller) = self.party(tree, agent);
+        Intent {
+            operation: operation.clone(),
+            txn: parent.claims().txn.clone(),
+            sub: parent.claims().sub.clone(),
+            actor: caller.spiffe_id,
+            target: uri(ERP),
+            request: sha256(request),
+            high_impact: true,
+            call_deadline: now.plus(Duration::from_secs(30)),
+        }
+    }
+
+    /// Writes `intent` to the Receipt WAL, durably. Writing the same intent
+    /// twice keeps one.
+    fn write(&self, intent: Intent) {
+        let mut wal = self.wal.lock().unwrap();
+        let written = wal.entry(intent.operation.clone()).or_default();
+        if !written.contains(&intent) {
+            written.push(intent);
+        }
+    }
+
+    /// A call through the ERP tool by `agent` in `tree` that spends `spend`
+    /// under `limits`.
+    #[allow(clippy::too_many_arguments)]
+    fn spend_with(
+        &self,
+        tree: &str,
+        agent: Agent,
+        limits: &[Limit],
+        spend: Spend<'_>,
+        ports: &mut Ports<'_>,
+        now: UnixMillis,
+    ) -> Result<Issued, MintError> {
+        let (parent, caller) = self.party(tree, agent);
+        self.exchange_with(
+            parent,
+            &caller,
+            ERP,
+            "ledger:write",
+            limits,
+            Some(spend),
+            ports,
+            now,
+        )
+    }
+
     /// A payment of `amount` through the ERP tool, by `agent` in `tree`, for
-    /// `operation`, under `limits`.
+    /// `operation`, under `limits`, after the Engine has written its intent.
     #[allow(clippy::too_many_arguments)]
     fn pay_with(
         &self,
@@ -626,22 +750,14 @@ impl World {
         ports: &mut Ports<'_>,
         now: UnixMillis,
     ) -> Result<Issued, MintError> {
-        let tree = &self.trees[tree];
-        let (parent, caller) = match agent {
-            Agent::Coordinator => (&tree.root, self.caller(COORDINATOR)),
-            Agent::Reconciler => (&tree.delegated, self.caller(RECONCILER)),
+        let request = payment(amount);
+        self.write(self.intent(tree, agent, operation, &request, now));
+        let spend = Spend {
+            operation,
+            amount,
+            request: sha256(&request),
         };
-        let spend = Spend { operation, amount };
-        self.exchange_with(
-            parent,
-            &caller,
-            ERP,
-            "ledger:write",
-            limits,
-            Some(spend),
-            ports,
-            now,
-        )
+        self.spend_with(tree, agent, limits, spend, ports, now)
     }
 
     fn pay(
@@ -770,7 +886,10 @@ fn a_call_reserves_what_it_spends_under_every_running_total_before_its_token_lea
     assert_eq!(store.calls_made(ALICE_1), before.calls_made(ALICE_1) + 1);
     assert_eq!(
         store.log.last(),
-        Some(&(issued.claims.clone(), Some((op(1), 600))))
+        Some(&(
+            issued.claims.clone(),
+            Some((op(1), 600, sha256(&payment(600))))
+        ))
     );
 
     // The running total an approver's page shows.
@@ -1187,6 +1306,7 @@ fn a_failure_after_the_check_and_before_the_commit_reserves_nothing() {
         lifetime: None,
     };
     let coordinator = world.caller(COORDINATOR);
+    world.write(world.intent(ALICE_1, Agent::Coordinator, &op(1), &payment(600), NOW));
     let inputs = MintInputs {
         issuer: &world.issuer,
         caller: &coordinator,
@@ -1198,6 +1318,7 @@ fn a_failure_after_the_check_and_before_the_commit_reserves_nothing() {
         spend: Some(Spend {
             operation: &op(1),
             amount: 600,
+            request: sha256(&payment(600)),
         }),
     };
     let error = mint(&tree.root, &request, &inputs, &key, &mut ports, NOW).unwrap_err();
@@ -1297,6 +1418,7 @@ fn a_call_that_cannot_be_reserved_is_refused_before_any_read() {
             Some(Spend {
                 operation: &operation,
                 amount: 0,
+                request: sha256(&payment(0)),
             }),
         ),
         // More limits than one call may be under.
@@ -1305,6 +1427,7 @@ fn a_call_that_cannot_be_reserved_is_refused_before_any_read() {
             Some(Spend {
                 operation: &operation,
                 amount: 1,
+                request: sha256(&payment(1)),
             }),
         ),
     ];
@@ -1323,7 +1446,15 @@ fn a_call_that_cannot_be_reserved_is_refused_before_any_read() {
         let error = result.unwrap_err();
         assert_eq!(error, MintError::Unreservable);
         assert_eq!(error.reason(), Reason::PolicyError);
-        assert_eq!((ports.reads, ports.totals_reads, ports.commits), (0, 0, 0));
+        assert_eq!(
+            (
+                ports.intent_reads,
+                ports.reads,
+                ports.totals_reads,
+                ports.commits
+            ),
+            (0, 0, 0, 0)
+        );
     }
     assert_eq!(world.state(), before);
 
@@ -1339,11 +1470,13 @@ fn an_operation_reserves_once() {
     let world = World::new();
     let limits = [per_user()];
     world
-        .pay(ALICE_1, Agent::Coordinator, &limits, &op(1), 600, NOW)
+        .pay(ALICE_1, Agent::Coordinator, &limits, &op(1), 400, NOW)
         .unwrap();
+    // The same call again, under the same operation and against the same
+    // intent, fits under the ceiling and is still refused.
     let before = world.state();
     let error = world
-        .pay(ALICE_2, Agent::Coordinator, &limits, &op(1), 100, NOW)
+        .pay(ALICE_1, Agent::Coordinator, &limits, &op(1), 400, NOW)
         .unwrap_err();
     assert_eq!(error, MintError::OperationReused);
     assert_eq!(error.reason(), Reason::PolicyError);
@@ -1556,6 +1689,351 @@ fn a_limit_needs_a_name_and_a_window() {
 }
 
 // ---------------------------------------------------------------------------
+// The call's dispatch intent.
+
+/// Asserts that `error` refuses a call because of its intent: told
+/// `policy_error`, never an outage.
+fn refused_for_its_intent(error: MintError, expected: MintError) {
+    assert_eq!(error, expected);
+    assert_eq!(error.reason(), Reason::PolicyError);
+    assert!(!error.is_outage());
+}
+
+#[test]
+fn a_call_under_limits_is_minted_only_against_a_durable_dispatch_intent() {
+    let world = World::new();
+    let before = world.state();
+    let limits = [per_user()];
+    let operation = op(1);
+    let bytes = payment(600);
+    let spend = Spend {
+        operation: &operation,
+        amount: 600,
+        request: sha256(&bytes),
+    };
+
+    // The Engine wrote no intent, so the call may not be sent: it gets no
+    // token, and nothing else is read.
+    let mut ports = world.ports();
+    let error = world
+        .spend_with(ALICE_1, Agent::Coordinator, &limits, spend, &mut ports, NOW)
+        .unwrap_err();
+    refused_for_its_intent(error, MintError::NoIntent);
+    assert_eq!(
+        (
+            ports.intent_reads,
+            ports.reads,
+            ports.totals_reads,
+            ports.commits
+        ),
+        (1, 0, 0, 0)
+    );
+    assert_eq!(world.state(), before);
+
+    // Once it is written, the same call is minted, and the mint log names
+    // the request it reserved for.
+    world.write(world.intent(ALICE_1, Agent::Coordinator, &operation, &bytes, NOW));
+    let mut ports = world.ports();
+    let issued = world
+        .spend_with(ALICE_1, Agent::Coordinator, &limits, spend, &mut ports, NOW)
+        .unwrap();
+    assert_eq!(ports.intent_reads, 1);
+    assert_eq!(
+        world.state().log.last(),
+        Some(&(
+            issued.claims,
+            Some((operation.clone(), 600, sha256(&bytes)))
+        ))
+    );
+}
+
+#[test]
+fn an_intent_for_another_call_is_refused_before_any_other_read() {
+    let world = World::new();
+    let before = world.state();
+    let limits = [per_user()];
+    let operation = op(1);
+    let bytes = payment(600);
+    let spend = Spend {
+        operation: &operation,
+        amount: 600,
+        request: sha256(&bytes),
+    };
+    let written = world.intent(ALICE_1, Agent::Coordinator, &operation, &bytes, NOW);
+    let usd = request(r#"{"amount_minor":600,"currency":"USD"}"#);
+    let cases = [
+        (
+            Intent {
+                txn: txn(ALICE_2),
+                ..written.clone()
+            },
+            IntentField::Txn,
+        ),
+        (
+            Intent {
+                sub: bob(),
+                ..written.clone()
+            },
+            IntentField::Sub,
+        ),
+        (
+            Intent {
+                actor: world.caller(RECONCILER).spiffe_id,
+                ..written.clone()
+            },
+            IntentField::Actor,
+        ),
+        (
+            Intent {
+                target: uri(COORDINATOR),
+                ..written.clone()
+            },
+            IntentField::Target,
+        ),
+        // Another request for the same amount.
+        (
+            Intent {
+                request: sha256(&usd),
+                ..written.clone()
+            },
+            IntentField::Request,
+        ),
+        (
+            Intent {
+                high_impact: false,
+                ..written.clone()
+            },
+            IntentField::HighImpact,
+        ),
+        // At its deadline a call may no longer be sent.
+        (
+            Intent {
+                call_deadline: NOW,
+                ..written.clone()
+            },
+            IntentField::Deadline,
+        ),
+        (
+            Intent {
+                call_deadline: at(-1),
+                ..written.clone()
+            },
+            IntentField::Deadline,
+        ),
+    ];
+    for (intent, field) in cases {
+        world.wal.lock().unwrap().clear();
+        world.write(intent);
+        let mut ports = world.ports();
+        let error = world
+            .spend_with(ALICE_1, Agent::Coordinator, &limits, spend, &mut ports, NOW)
+            .unwrap_err();
+        refused_for_its_intent(error, MintError::IntentMismatch(field));
+        assert_eq!(
+            (ports.reads, ports.totals_reads, ports.commits),
+            (0, 0, 0),
+            "{field:?}"
+        );
+        assert_eq!(world.state(), before);
+    }
+
+    // A mint for a target the Registry does not hold has no target to
+    // compare.
+    world.wal.lock().unwrap().clear();
+    world.write(written.clone());
+    let (parent, caller) = world.party(ALICE_1, Agent::Coordinator);
+    let error = world
+        .exchange_with(
+            parent,
+            &caller,
+            "https://unregistered.tools.corp.example/mcp",
+            "ledger:write",
+            &limits,
+            Some(spend),
+            &mut world.ports(),
+            NOW,
+        )
+        .unwrap_err();
+    refused_for_its_intent(error, MintError::IntentMismatch(IntentField::Target));
+    assert_eq!(world.state(), before);
+
+    // One millisecond before its deadline, the call is minted.
+    world.wal.lock().unwrap().clear();
+    world.write(Intent {
+        call_deadline: at(1),
+        ..written
+    });
+    world
+        .spend_with(
+            ALICE_1,
+            Agent::Coordinator,
+            &limits,
+            spend,
+            &mut world.ports(),
+            NOW,
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_receipt_wal_that_cannot_answer_is_an_outage_and_never_a_missing_intent() {
+    let world = World::new();
+    let before = world.state();
+    let limits = [per_user()];
+
+    // The Receipt WAL does not answer.
+    let mut ports = world.ports();
+    ports.down = Some(Step::Intent);
+    let error = world
+        .pay_with(
+            ALICE_1,
+            Agent::Coordinator,
+            &limits,
+            &op(1),
+            600,
+            &mut ports,
+            NOW,
+        )
+        .unwrap_err();
+    assert_eq!(error, MintError::Unavailable(Step::Intent));
+    assert_eq!(error.reason(), Reason::DependencyUnavailable);
+    assert!(error.is_outage());
+    assert_eq!((ports.reads, ports.totals_reads, ports.commits), (0, 0, 0));
+    assert_eq!(world.state(), before);
+
+    // It answers with another operation's intent, filed under this one.
+    let operation = op(3);
+    let bytes = payment(600);
+    let misfiled = world.intent(ALICE_1, Agent::Coordinator, &op(2), &bytes, NOW);
+    world
+        .wal
+        .lock()
+        .unwrap()
+        .insert(operation.clone(), vec![misfiled]);
+    let spend = Spend {
+        operation: &operation,
+        amount: 600,
+        request: sha256(&bytes),
+    };
+    let mut ports = world.ports();
+    let error = world
+        .spend_with(ALICE_1, Agent::Coordinator, &limits, spend, &mut ports, NOW)
+        .unwrap_err();
+    assert_eq!(error, MintError::Unavailable(Step::Intent));
+    assert!(error.is_outage());
+    assert_eq!((ports.reads, ports.totals_reads, ports.commits), (0, 0, 0));
+    assert_eq!(world.state(), before);
+}
+
+#[test]
+fn an_operation_with_two_intents_has_none() {
+    let world = World::new();
+    let limits = [per_user()];
+    world.write(world.intent(ALICE_1, Agent::Coordinator, &op(1), &payment(600), NOW));
+    let before = world.state();
+    // The same operation for 6, for 600 again, and in another tree: the
+    // Receipt WAL then holds more than one intent for it, so it has none.
+    for (tree, amount) in [(ALICE_1, 6), (ALICE_1, 600), (ALICE_2, 600)] {
+        let error = world
+            .pay(tree, Agent::Coordinator, &limits, &op(1), amount, NOW)
+            .unwrap_err();
+        refused_for_its_intent(error, MintError::NoIntent);
+    }
+    assert_eq!(world.state(), before);
+}
+
+#[test]
+fn the_intent_is_read_once_however_many_attempts_the_mint_takes() {
+    let world = World::new();
+    let big = [limit("acme/erp-billing/pay", Counter::User, 1_000_000, 30)];
+    let mut ports = world.ports();
+    for n in 0..2 {
+        ports.rivals.push(world.rival(ALICE_2, &big, op(10 + n), 1));
+    }
+    let issued = world
+        .pay_with(
+            ALICE_1,
+            Agent::Coordinator,
+            &big,
+            &op(1),
+            600,
+            &mut ports,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(issued.attempts, 3);
+    assert_eq!((ports.intent_reads, ports.reads), (1, 3));
+}
+
+#[test]
+fn the_amount_reserved_is_read_from_the_request_the_intent_names() {
+    let namespace = Namespace::parse("acme").unwrap();
+    let backend = BackendName::parse("erp-billing").unwrap();
+    let tool = ToolName::parse("pay").unwrap();
+    let registry = ToolLimit {
+        namespace: &namespace,
+        backend: &backend,
+        tool: &tool,
+        argument: "amount_minor",
+        ceiling: 1_000,
+        window: Duration::from_secs(30),
+    };
+    let limits = registry.limits().unwrap();
+    let world = World::new();
+    let before = world.state();
+    let operation = op(1);
+
+    // The Engine's intent names a payment of 900. Asked to reserve 9 for
+    // that operation, or 900 in another currency, the Token Service mints
+    // nothing.
+    let named = payment(900);
+    world.write(world.intent(ALICE_1, Agent::Coordinator, &operation, &named, NOW));
+    for other in [
+        payment(9),
+        request(r#"{"amount_minor":900,"currency":"USD"}"#),
+    ] {
+        let spend = registry.spend(&operation, &other).unwrap();
+        let mut ports = world.ports();
+        let error = world
+            .spend_with(ALICE_1, Agent::Coordinator, &limits, spend, &mut ports, NOW)
+            .unwrap_err();
+        refused_for_its_intent(error, MintError::IntentMismatch(IntentField::Request));
+        assert_eq!((ports.reads, ports.totals_reads, ports.commits), (0, 0, 0));
+    }
+    assert_eq!(world.state(), before);
+
+    // The bytes the intent names reserve what they spend.
+    let spend = registry.spend(&operation, &named).unwrap();
+    assert_eq!(spend.amount, 900);
+    let issued = world
+        .spend_with(
+            ALICE_1,
+            Agent::Coordinator,
+            &limits,
+            spend,
+            &mut world.ports(),
+            NOW,
+        )
+        .unwrap();
+    let store = world.state();
+    assert_eq!(
+        store.log.last(),
+        Some(&(
+            issued.claims,
+            Some((operation.clone(), 900, sha256(&named)))
+        ))
+    );
+    assert_eq!(
+        store.counted(
+            &key(&limits[0], Holder::User(alice())),
+            limits[0].window(),
+            NOW
+        ),
+        900
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The Registry's limit on a tool.
 
 #[test]
@@ -1576,25 +2054,23 @@ fn the_registrys_limit_on_a_tool_reserves_the_amount_in_the_request_under_the_us
         window: Duration::from_secs(30),
     };
     let limits = registry.limits().unwrap();
-    // The amount each call spends is read from the canonical bytes of its
-    // request, not given by the test.
-    let spends = |amount: &str| {
-        let text = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"pay","arguments":{{"amount_minor":{amount},"currency":"EUR"}}}}}}"#
-        );
-        let canonical = to_canonical_bytes(&parse(text.as_bytes(), &Limits::DEFAULT).unwrap());
-        registry.amount(&canonical).unwrap()
-    };
     let user = |subject: Subject| key(&limits[0], Holder::User(subject));
     let agent = |name: BackendName| key(&limits[1], Holder::Agent(name));
     let window = limits[0].window();
     let world = World::new();
+    // The amount each call spends is read from the canonical bytes of its
+    // request, not given by the test, and the Engine's intent names those
+    // bytes.
+    let pay = |tree: &str, by: Agent, operation: &OperationId, amount: &str| {
+        let bytes = request(&format!(r#"{{"amount_minor":{amount},"currency":"EUR"}}"#));
+        world.write(world.intent(tree, by, operation, &bytes, NOW));
+        let spend = registry.spend(operation, &bytes).unwrap();
+        world.spend_with(tree, by, &limits, spend, &mut world.ports(), NOW)
+    };
 
     // Alice pays 600 through the coordinator: it counts under her total and
     // the coordinator's.
-    world
-        .pay(ALICE_1, Coordinator, &limits, &op(1), spends("6e2"), NOW)
-        .unwrap();
+    pay(ALICE_1, Coordinator, &op(1), "6e2").unwrap();
     let state = world.state();
     assert_eq!(state.counted(&user(alice()), window, NOW), 600);
     assert_eq!(state.counted(&agent(coordinator_name()), window, NOW), 600);
@@ -1603,20 +2079,12 @@ fn the_registrys_limit_on_a_tool_reserves_the_amount_in_the_request_under_the_us
     // coordinator's, and Alice's through the reconciler fits the
     // reconciler's but not hers.
     let before = world.state();
-    over(
-        world.pay(BOB_1, Coordinator, &limits, &op(2), spends("600"), NOW),
-        Counter::Agent,
-    );
-    over(
-        world.pay(ALICE_2, Reconciler, &limits, &op(3), spends("600"), NOW),
-        Counter::User,
-    );
+    over(pay(BOB_1, Coordinator, &op(2), "600"), Counter::Agent);
+    over(pay(ALICE_2, Reconciler, &op(3), "600"), Counter::User);
     assert_eq!(world.state(), before);
 
     // Bob's 600 through the reconciler fits both.
-    world
-        .pay(BOB_1, Reconciler, &limits, &op(4), spends("600.0"), NOW)
-        .unwrap();
+    pay(BOB_1, Reconciler, &op(4), "600.0").unwrap();
     let state = world.state();
     assert_eq!(state.counted(&user(bob()), window, NOW), 600);
     assert_eq!(state.counted(&agent(reconciler_name()), window, NOW), 600);

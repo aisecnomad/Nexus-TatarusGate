@@ -7,15 +7,21 @@
 //! 1. Make the rules' first checks, which need nothing stored: the caller is
 //!    registered, the parent has not expired, and the caller is the parent's
 //!    audience. A caller that fails them causes no read.
-//! 2. Read the tree's record, with its version, and the parent's lineage
+//! 2. Where the call is under cumulative limits ([`Limit`]), read its
+//!    dispatch intent from the Receipt WAL ([`Intent`]), once, and refuse the
+//!    call unless the intent is durable and is for this call: the same tree,
+//!    user, workload and target, a high-impact call whose deadline has not
+//!    passed, and the digest of the very bytes the amount was read from
+//!    ([`Spend::request`]). A call that fails causes no other read.
+//! 3. Read the tree's record, with its version, and the parent's lineage
 //!    record.
-//! 3. Draw a fresh `jti` and apply the exchange rules to what was read.
-//! 4. Where the call is under cumulative limits ([`Limit`]), read the running
-//!    total each one keeps for the call, with its version, and refuse the
-//!    call if it would take any of them over its ceiling.
-//! 5. Sign the child's claims with the replica's working key. The token stays
+//! 4. Draw a fresh `jti` and apply the exchange rules to what was read.
+//! 5. Where the call is under cumulative limits, read the running total each
+//!    one keeps for the call, with its version, and refuse the call if it
+//!    would take any of them over its ceiling.
+//! 6. Sign the child's claims with the replica's working key. The token stays
 //!    here.
-//! 6. Commit, in one transaction: the tree's record with the call charged,
+//! 7. Commit, in one transaction: the tree's record with the call charged,
 //!    on the condition that it is still at the version read; the child's
 //!    lineage record under its `jti`, on the condition that no record is kept
 //!    under that `jti`; and the call's reservation under each of its running
@@ -23,8 +29,9 @@
 //!    that no reservation is kept for the call's operation. When another mint
 //!    changed the tree's record or one of the totals first, the mint starts
 //!    again from the read, at most [`MAX_ATTEMPTS`] times in all.
-//! 7. Record the mint in the mint log, durably.
-//! 8. Release the token.
+//! 8. Record the mint in the mint log, durably, with the operation, the
+//!    amount and the request digest of what it reserved.
+//! 9. Release the token.
 //!
 //! The token leaves only after the commit and the mint log, so a token that
 //! exists has been charged to its tree, has reserved what it spends, and is
@@ -47,15 +54,20 @@
 //! decision (`AGENTS.md`, invariant 1). Inputs that contradict each other or
 //! what is stored are a decision that could not be computed, and the caller
 //! is told `policy_error`: a signature refused for a reason that is not the
-//! signer's, a call under a limit with no amount, and an operation that has
-//! already reserved.
+//! signer's, a call under a limit with no amount, an operation that has
+//! already reserved, and a call under a limit with no durable dispatch intent
+//! or with an intent for another call. A Receipt WAL that cannot answer is an
+//! outage, never a missing intent.
 //!
 //! # Not in this module
 //!
 //! The stores themselves. The tree's record, the lineage records and the
 //! running totals are the Token Service's database (PostgreSQL in the
-//! specification); the mint log is the Receipt WAL's mint record, which
-//! `tatarus-wal` defines. The revocation list and the tree's taint are read
+//! specification); the mint log is the Receipt WAL's mint record, and the
+//! dispatch intent its intent record, both of which `tatarus-wal` defines.
+//! The reader of intents is not built: the WAL's replicas offer no read by
+//! operation yet, and the reader must also verify each intent's signature.
+//! The revocation list and the tree's taint are read
 //! by the caller before [`mint`] and passed in [`MintInputs`]: reading them
 //! inside the same transaction as the tree's record is not built. Releasing
 //! a reservation when its call's outcome is recorded is the store's own
@@ -64,8 +76,8 @@
 use std::fmt;
 
 use tatarus_core::{
-    BackendName, Jti, KeyId, OperationId, Reason, ReasonKind, Refusal, ResourceUri, SpiffeId,
-    Stage, Subject, TaintView, Txn, UnixMillis,
+    BackendName, Jti, KeyId, OperationId, Reason, ReasonKind, Refusal, ResourceUri, Sha256Digest,
+    SpiffeId, Stage, Subject, TaintView, Txn, UnixMillis,
 };
 
 use crate::exchange::admit;
@@ -186,6 +198,59 @@ pub struct MintEntry<'a> {
     pub spend: Option<Spend<'a>>,
 }
 
+/// A call's dispatch intent, as the Token Service reads it from the Receipt
+/// WAL: the fields the mint compares with the call it mints for.
+///
+/// The Engine writes the intent, signed with the node's audit key, before it
+/// asks for the token (specification, *Dispatch and outcomes*). The Token
+/// Service mints for a call under cumulative limits only against an intent
+/// that is durable, so the call cannot be sent without one (`AGENTS.md`,
+/// invariant 3), and whose request digest is that of the bytes it read the
+/// amount from, so the intent, the mint log and the reservation describe one
+/// request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Intent {
+    /// The operation the intent is for.
+    pub operation: OperationId,
+    /// The delegation tree the call belongs to.
+    pub txn: Txn,
+    /// The user the call is for.
+    pub sub: Subject,
+    /// The workload that makes the call.
+    pub actor: SpiffeId,
+    /// The target's resource URI.
+    pub target: ResourceUri,
+    /// The digest of the canonical request that will be sent.
+    pub request: Sha256Digest,
+    /// Whether the Engine wrote the call as high-impact.
+    pub high_impact: bool,
+    /// When the call must have ended.
+    pub call_deadline: UnixMillis,
+}
+
+/// What a call's dispatch intent says that the call being minted does not.
+/// For the operator; the caller is told `policy_error` for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntentField {
+    /// The intent is for another delegation tree.
+    Txn,
+    /// The intent is for another user.
+    Sub,
+    /// The intent is for a call by another workload.
+    Actor,
+    /// The intent is for a call to another target, or the mint has no
+    /// target.
+    Target,
+    /// The intent is for another request: its digest is not that of the bytes
+    /// the amount was read from.
+    Request,
+    /// The intent is not for a high-impact call, and only a high-impact call
+    /// is under cumulative limits.
+    HighImpact,
+    /// The call's deadline has passed, so it may no longer be sent.
+    Deadline,
+}
+
 /// A store, the mint log or the source of identifiers did not answer
 /// usably: it could not be reached, missed its deadline, or gave an answer
 /// that could not be read.
@@ -199,6 +264,21 @@ pub struct Unavailable;
 /// that cannot answer returns [`Unavailable`]; it never answers with a value
 /// in place of one it could not read.
 pub trait MintPorts {
+    /// Reads the dispatch intent written for `operation`, or `None` when the
+    /// Receipt WAL holds none.
+    ///
+    /// Only an intent that is durable and verifies is one. The reader asks
+    /// enough replicas that it sees every intent a quorum has acknowledged,
+    /// so a durable intent is never read as missing. It leaves out an intent
+    /// whose signature does not verify under a certified node audit key, and
+    /// raises an alert for it. An operation has one intent: when two
+    /// different ones are written for `operation`, the reader gives neither,
+    /// and raises an alert, since the writer said two things about one call.
+    ///
+    /// # Errors
+    /// [`Unavailable`] when the Receipt WAL cannot answer.
+    fn read_intent(&mut self, operation: &OperationId) -> Result<Option<Intent>, Unavailable>;
+
     /// Reads the tree's record kept under `txn`, with its version, and the
     /// lineage record kept under `parent`.
     ///
@@ -293,6 +373,8 @@ impl fmt::Debug for Issued {
 /// The step of the mint at which a dependency did not answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Step {
+    /// [`MintPorts::read_intent`].
+    Intent,
     /// [`MintPorts::read`].
     Read,
     /// [`MintPorts::read_totals`].
@@ -335,6 +417,15 @@ pub enum MintError {
     /// attempt at the call is a new operation.
     #[error("the operation has already reserved")]
     OperationReused,
+    /// The call is under cumulative limits and no dispatch intent is durable
+    /// for its operation. A decision that could not be computed: the call
+    /// may not be sent, so nothing else was read.
+    #[error("no dispatch intent is durable for the call's operation")]
+    NoIntent,
+    /// The call's dispatch intent is not for the call being minted. A
+    /// decision that could not be computed; nothing else was read.
+    #[error("the dispatch intent is not for this call: {0:?}")]
+    IntentMismatch(IntentField),
     /// The store does not serve the running totals now. An outage.
     #[error("the running totals are not served")]
     TotalsNotServing,
@@ -378,7 +469,7 @@ impl MintError {
         match self {
             Self::Refused(error) => error.reason(),
             Self::OverLimit(_) => Reason::BudgetExhausted,
-            Self::Unavailable(Step::Read | Step::Totals | Step::Jti)
+            Self::Unavailable(Step::Intent | Step::Read | Step::Totals | Step::Jti)
             | Self::TotalsNotServing
             | Self::TreeMissing
             | Self::LineageMissing
@@ -386,7 +477,11 @@ impl MintError {
             Self::Unavailable(Step::Commit | Step::Record) | Self::Contended | Self::JtiTaken => {
                 Reason::RecordUnavailable
             }
-            Self::Unreservable | Self::OperationReused | Self::Unsignable(_) => Reason::PolicyError,
+            Self::Unreservable
+            | Self::OperationReused
+            | Self::NoIntent
+            | Self::IntentMismatch(_)
+            | Self::Unsignable(_) => Reason::PolicyError,
         }
     }
 
@@ -433,6 +528,11 @@ pub fn mint<P: MintPorts + ?Sized>(
     let agent =
         admit(claims, inputs.caller, inputs.audience_identity, now).map_err(MintError::Refused)?;
     let plan = Plan::new(inputs, &claims.sub, agent, now)?;
+    // The intent does not change once durable, so one read serves every
+    // attempt.
+    if let Some(plan) = &plan {
+        plan.bind(claims, inputs, ports, now)?;
+    }
     for attempt in 1..=MAX_ATTEMPTS {
         let snapshot = match ports
             .read(&claims.txn, &claims.jti)
@@ -562,6 +662,45 @@ impl<'a> Plan<'a> {
             agent,
             since: now.minus(longest),
         }))
+    }
+
+    /// Reads the call's dispatch intent and checks that it is durable and is
+    /// for this call, as the module documentation says. A call that fails
+    /// causes no other read.
+    fn bind<P: MintPorts + ?Sized>(
+        &self,
+        claims: &DelegationClaims,
+        inputs: &MintInputs<'_>,
+        ports: &mut P,
+        now: UnixMillis,
+    ) -> Result<(), MintError> {
+        let intent = ports
+            .read_intent(self.spend.operation)
+            .map_err(|Unavailable| MintError::Unavailable(Step::Intent))?
+            .ok_or(MintError::NoIntent)?;
+        // An answer for another operation is not an answer, so it is an
+        // outage, never a decision about this call.
+        if intent.operation != *self.spend.operation {
+            return Err(MintError::Unavailable(Step::Intent));
+        }
+        let holds = [
+            (intent.txn == claims.txn, IntentField::Txn),
+            (intent.sub == claims.sub, IntentField::Sub),
+            (intent.actor == inputs.caller.spiffe_id, IntentField::Actor),
+            (
+                inputs
+                    .target
+                    .is_some_and(|target| target.resource == intent.target),
+                IntentField::Target,
+            ),
+            (intent.request == self.spend.request, IntentField::Request),
+            (intent.high_impact, IntentField::HighImpact),
+            (now < intent.call_deadline, IntentField::Deadline),
+        ];
+        match holds.into_iter().find(|(holds, _)| !holds) {
+            Some((_, field)) => Err(MintError::IntentMismatch(field)),
+            None => Ok(()),
+        }
     }
 
     /// Reads the running totals and checks that the spend fits under every

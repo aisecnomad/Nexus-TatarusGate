@@ -26,16 +26,16 @@ use std::sync::{Barrier, Mutex, OnceLock};
 use std::time::Duration;
 
 use tatarus_core::{
-    BackendName, Jti, KeyId, PodUid, Reason, ReasonKind, Refusal, ResourceUri, Sha256Digest,
-    SpiffeId, Stage, Subject, TaintFlags, TaintView, Txn, UnixMillis, UserHandle,
+    BackendName, Jti, KeyId, OperationId, PodUid, Reason, ReasonKind, Refusal, ResourceUri,
+    Sha256Digest, SpiffeId, Stage, Subject, TaintFlags, TaintView, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::{PublicKey, SignError, SignatureAlgorithm, Signer, SigningKey};
 use tatarus_token::{
     ActorProof, CalleeKind, Caller, Commit, Committed, Confirmation, DelegationClaims,
-    ExchangeError, ExchangeRequest, Issued, IssuerKeys, Lineage, MAX_ATTEMPTS, MintEntry,
-    MintError, MintInputs, MintPorts, Scope, SigningError, Snapshot, Step, Stored, Target,
-    TotalKey, TotalsRead, TreeRecord, TreeSpec, Unavailable, VerifiedToken, Version, WorkingKey,
-    mint, sign, verify,
+    ExchangeError, ExchangeRequest, Intent, IntentField, Issued, IssuerKeys, Lineage, MAX_ATTEMPTS,
+    MintEntry, MintError, MintInputs, MintPorts, Scope, SigningError, Snapshot, Step, Stored,
+    Target, TotalKey, TotalsRead, TreeRecord, TreeSpec, Unavailable, VerifiedToken, Version,
+    WorkingKey, mint, sign, verify,
 };
 
 const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
@@ -123,12 +123,20 @@ struct Ports<'w> {
     /// Whether to yield between the read and the commit, so that threads
     /// interleave there.
     yield_between: bool,
+    intent_reads: u32,
     reads: u32,
     drawn: u32,
     commits: u32,
 }
 
 impl MintPorts for Ports<'_> {
+    // No call here is under a cumulative limit, so the mint never asks for a
+    // dispatch intent; `running_totals.rs` tests the calls that are.
+    fn read_intent(&mut self, _operation: &OperationId) -> Result<Option<Intent>, Unavailable> {
+        self.intent_reads += 1;
+        Ok(None)
+    }
+
     fn read(&mut self, txn: &Txn, parent: &Jti) -> Result<Stored, Unavailable> {
         if self.down == Some(Step::Read) {
             return Err(Unavailable);
@@ -342,6 +350,7 @@ impl World {
             rivals: Vec::new(),
             repeat: None,
             yield_between: false,
+            intent_reads: 0,
             reads: 0,
             drawn: 0,
             commits: 0,
@@ -445,6 +454,8 @@ fn a_mint_charges_the_tree_and_records_itself_before_its_token_leaves() {
     let issued = world.delegate(&mut ports).unwrap();
     assert_eq!(issued.attempts, 1);
     assert_eq!((ports.reads, ports.drawn, ports.commits), (1, 1, 1));
+    // A call under no cumulative limit reads no dispatch intent.
+    assert_eq!(ports.intent_reads, 0);
 
     // The token carries the claims the rules allowed, and a reader accepts it.
     let child = verify(&issued.token, &pinned(), NOW).unwrap();
@@ -786,6 +797,15 @@ fn a_caller_is_told_only_the_reason_and_an_outage_never_looks_final() {
         ),
         (
             MintError::Refused(ExchangeError::JtiReused),
+            Reason::PolicyError,
+        ),
+        (
+            MintError::Unavailable(Step::Intent),
+            Reason::DependencyUnavailable,
+        ),
+        (MintError::NoIntent, Reason::PolicyError),
+        (
+            MintError::IntentMismatch(IntentField::Request),
             Reason::PolicyError,
         ),
         (

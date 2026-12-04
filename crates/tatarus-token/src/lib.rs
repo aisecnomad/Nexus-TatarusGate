@@ -90,20 +90,30 @@
 //!
 //! - **Which limits a call is under, and its amount.** [`ToolLimit`] turns
 //!   the Registry's limit on a tool into the running totals of the call's user
-//!   and agent, and reads the amount from the canonical bytes of the request.
-//!   Looking the tool's entry up in the Registry, binding those bytes to the
-//!   call's dispatch intent, and policy's own limits are the Token Service's
-//!   and are not built. Every limit a call is under sums the same amount, in
-//!   the same minor units.
+//!   and agent, and reads the amount from the canonical bytes of the request,
+//!   with their digest. [`mint`] reserves it only against a durable dispatch
+//!   intent for the same call and the same digest ([`Intent`]). Looking the
+//!   tool's entry up in the Registry, and policy's own limits, are the Token
+//!   Service's and are not built. Every limit a call is under sums the same
+//!   amount, in the same minor units.
+//! - **Intents for calls under no limit.** [`mint`] reads a dispatch intent
+//!   only for a call under cumulative limits. It is not told whether another
+//!   call is high-impact, so it does not yet refuse a high-impact call that
+//!   is under no limit and has no intent. The intent's `backend` and `tool`
+//!   are not compared: the tool is named in the bytes the digest covers, and
+//!   [`ToolLimit`] reads the amount only from a call of its own tool; the
+//!   backend's entry is the target's, whose resource URI is compared.
 //! - **Running totals across clusters.** A store that is not the tenant's
 //!   home for its totals, or has not rebuilt them from receipts, answers
 //!   [`TotalsRead::NotServing`] and the call is answered with 503. Serving a
 //!   share of a ceiling divided by `activeClusterCount`, and the rebuild
 //!   itself, are not built.
-//! - **The stores.** [`mint`] reaches the tree's record, the lineage records
-//!   and the mint log through [`MintPorts`]. The database that holds the
-//!   records and the adapter that writes the mint log to the Receipt WAL are
-//!   the Token Service's. The revocation list and the tree's taint are read
+//! - **The stores.** [`mint`] reaches the tree's record, the lineage records,
+//!   the dispatch intents and the mint log through [`MintPorts`]. The
+//!   database that holds the records, and the adapters that read intents from
+//!   and write the mint log to the Receipt WAL, are the Token Service's. The
+//!   WAL's replicas offer no read by operation yet. The revocation list and
+//!   the tree's taint are read
 //!   by the service before [`mint`], not in the same transaction as the
 //!   tree's record, so a revocation that lands between that read and the
 //!   commit takes effect at the next mint.
@@ -158,8 +168,8 @@ pub use limits::{
 };
 pub use lineage::{Lineage, LineageError, MAX_LINEAGE_AUDIENCES};
 pub use mint::{
-    Commit, Committed, Issued, MAX_ATTEMPTS, MintEntry, MintError, MintInputs, MintPorts, Reserve,
-    Snapshot, Step, Stored, Unavailable, Version, mint,
+    Commit, Committed, Intent, IntentField, Issued, MAX_ATTEMPTS, MintEntry, MintError, MintInputs,
+    MintPorts, Reserve, Snapshot, Step, Stored, Unavailable, Version, mint,
 };
 pub use scope::{MAX_SCOPE_NAMES, Scope, ScopeError};
 pub use signed::{
