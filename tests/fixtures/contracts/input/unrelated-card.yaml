@@ -1,0 +1,7 @@
+schema_version: 2
+metadata:
+  agent_id: unrelated-fixture
+  owner_team: test-fixtures
+discovery:
+  resources: ["https://unrelated.example.invalid/mcp"]
+  surfaces: [code]

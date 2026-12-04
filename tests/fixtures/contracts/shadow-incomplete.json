@@ -1,0 +1,243 @@
+{
+  "version": "0.1.4",
+  "finding_identity_schema": "shadowscan.finding-identity/v2",
+  "started_at": "2026-12-03T14:50:58+00:00",
+  "finished_at": "2026-12-03T14:50:58+00:00",
+  "inventory_size": 1,
+  "inventory_present": true,
+  "collection_scope": {
+    "schema": "shadowscan.collection-scope/v1",
+    "comparable": true,
+    "fingerprint": "f5e54de3b3aa3dfdb107e2b43bf11ddb6e8afe1f9c8e10c8ceef0328f146aba5",
+    "credential_identity_schema": "shadowscan.credential-identity/v1",
+    "credential_identity_scope": "run"
+  },
+  "summary": {
+    "complete": false,
+    "status": "incomplete",
+    "total": 1,
+    "shadow": 1,
+    "by_surface": {
+      "code": 1
+    },
+    "by_kind": {
+      "mcp-server": 1
+    },
+    "by_risk_level": {
+      "high": 1
+    },
+    "frameworks": {
+      "protocol.mcp": 1
+    },
+    "model_providers": {},
+    "errors": 0,
+    "incomplete_reasons": {
+      "subset-scan": 1
+    },
+    "declared_omissions": 0,
+    "tolerated_gaps": 0
+  },
+  "stats": [
+    {
+      "connector": "code.filesystem",
+      "started_at": "2026-12-03T14:50:58+00:00",
+      "finished_at": "2026-12-03T14:50:58+00:00",
+      "findings": 1,
+      "objects_examined": 1,
+      "errors": [],
+      "warnings": [
+        "code.filesystem: /tmp/tatarus-shadowscan/fixtures/mcp: triage scan: source analysis, credential detection and content sweeps skipped; findings are a subset of a full scan"
+      ],
+      "skipped": false,
+      "skip_reason": null,
+      "cached": false,
+      "incomplete": true,
+      "coverage": null,
+      "incomplete_reasons": {
+        "subset-scan": 1
+      },
+      "declared_omissions": 0,
+      "declared_paths": [],
+      "name": "code.filesystem"
+    }
+  ],
+  "findings": [
+    {
+      "surface": "code",
+      "connector": "code.filesystem",
+      "kind": "mcp-server",
+      "title": "MCP configuration: .mcp.json",
+      "resource": "/tmp/tatarus-shadowscan/fixtures/mcp/.mcp.json",
+      "resource_type": "mcp-config",
+      "provider": "filesystem",
+      "account": null,
+      "region": null,
+      "owner": null,
+      "frameworks": [
+        "protocol.mcp"
+      ],
+      "model_providers": [],
+      "models": [],
+      "capabilities": [
+        "tool-use"
+      ],
+      "permissions": [],
+      "evidence": [
+        {
+          "signal": "file:protocol.mcp",
+          "description": "MCP client/server configuration file .mcp.json",
+          "location": ".mcp.json",
+          "snippet": null,
+          "weight": 0.95,
+          "signature": "protocol.mcp",
+          "attributes": {}
+        }
+      ],
+      "confidence": 0.95,
+      "likelihood": "strong",
+      "risk": {
+        "score": 59,
+        "level": "high",
+        "factors": [
+          {
+            "id": "kind",
+            "description": "mcp-server finding",
+            "weight": 15
+          },
+          {
+            "id": "shadow",
+            "description": "not present in the sanctioned agent inventory",
+            "weight": 25
+          },
+          {
+            "id": "no-owner",
+            "description": "no identifiable owner",
+            "weight": 10
+          },
+          {
+            "id": "capability:tool-use",
+            "description": "calls tools / functions",
+            "weight": 5
+          },
+          {
+            "id": "vendor-notes",
+            "description": "MCP servers frequently expose local filesystem / shell / database access; verify auth and transport.; Client configs commonly embed API keys and tokens in plain text.",
+            "weight": 5
+          },
+          {
+            "id": "confidence-scaling",
+            "description": "score multiplied by 0.98 because confidence is 0.95; this only ever lowers risk",
+            "weight": -1
+          }
+        ],
+        "danger_score": 24
+      },
+      "shadow": true,
+      "registry_match": null,
+      "tags": [],
+      "first_seen": null,
+      "last_seen": null,
+      "metadata": {
+        "path": ".mcp.json",
+        "scan_root": "/tmp/tatarus-shadowscan/fixtures/mcp",
+        "servers": [
+          {
+            "name": "test-fixture",
+            "transport": "http",
+            "command": null,
+            "args": [],
+            "url": "https://tools.example.invalid/mcp",
+            "urls": [
+              "https://tools.example.invalid/mcp"
+            ],
+            "env_names": [],
+            "headers": [],
+            "auto_approve": null,
+            "secrets_inline": false,
+            "disabled": false,
+            "risks": []
+          }
+        ],
+        "server_count": 1,
+        "disabled_server_count": 0,
+        "remote_urls": [
+          "https://tools.example.invalid/mcp"
+        ],
+        "client": "Claude Code",
+        "technologies": [
+          {
+            "id": "protocol.mcp",
+            "name": "Model Context Protocol (MCP)",
+            "category": "protocol",
+            "vendor": "Anthropic / Linux Foundation (Agentic AI Foundation)"
+          }
+        ],
+        "risk_notes": [
+          "MCP servers frequently expose local filesystem / shell / database access; verify auth and transport.",
+          "Client configs commonly embed API keys and tokens in plain text."
+        ],
+        "runtime_activity": {
+          "status": "unknown",
+          "reason": "no-trusted-workload-binding",
+          "events": 0,
+          "frameworks": [],
+          "window": null,
+          "last_seen": null,
+          "production_observed": false,
+          "production_label_verified": false,
+          "sources": [],
+          "limitations": "Absence in exported telemetry does not establish that the framework is inactive."
+        },
+        "autonomy": {
+          "schema": "shadowscan.autonomy/v1",
+          "floor": 1,
+          "floor_label": "L1 Copilot",
+          "ceiling": 5,
+          "ceiling_label": "L5 Fully Autonomous",
+          "oversight": "unknown",
+          "initiation": "unknown",
+          "basis": [
+            {
+              "bound": "floor",
+              "rule": "ai-system",
+              "value": 0
+            },
+            {
+              "bound": "floor",
+              "rule": "tool-access",
+              "value": 1
+            },
+            {
+              "bound": "ceiling",
+              "rule": "no-restriction-evidence",
+              "value": 5
+            },
+            {
+              "bound": "oversight",
+              "rule": "no-oversight-evidence",
+              "value": "unknown"
+            },
+            {
+              "bound": "initiation",
+              "rule": "no-initiation-evidence",
+              "value": "unknown"
+            }
+          ]
+        },
+        "threats": [
+          "maestro-2025:L3"
+        ],
+        "controls": [
+          "aiuc-1-2026q2:E",
+          "iso-iec-42001-2023:A.3.2",
+          "iso-iec-42001-2023:A.4.2",
+          "nist-ai-rmf-1.0:GOVERN-1.6",
+          "nist-ai-rmf-1.0:GOVERN-2.1"
+        ]
+      },
+      "id": "ss-d9c4672f3cea2ab0",
+      "identity_discriminator": "mcp-config",
+      "identity_schema": "shadowscan.finding-identity/v2"
+    }
+  ]
+}

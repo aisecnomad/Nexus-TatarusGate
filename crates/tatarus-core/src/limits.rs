@@ -82,22 +82,12 @@ pub mod approval {
     pub const CODE_LENGTH: usize = 8;
 }
 
-/// Revocation, freshness and the degradation ladder.
+/// Revocation timing outside the gateway's degradation ladder.
 pub mod freshness {
     use std::time::Duration;
 
     /// How often the Revocation service signs a freshness timestamp.
     pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
-    /// Staleness at which a gateway raises a warning: half its budget.
-    pub const GATEWAY_WARNING: Duration = Duration::from_millis(2_500);
-    /// Staleness at which a gateway refuses high-impact calls and new
-    /// delegations.
-    pub const GATEWAY_RESTRICTED: Duration = Duration::from_secs(5);
-    /// Staleness at which a gateway's partition is called sustained and the
-    /// on-call operator is paged.
-    pub const GATEWAY_SUSTAINED_PARTITION: Duration = Duration::from_secs(30);
-    /// Staleness at which a gateway refuses every write and every new tree.
-    pub const GATEWAY_CONTAINED: Duration = Duration::from_secs(15 * 60);
     /// How often a node that pulls asks for the list and the timestamp.
     pub const PULL_INTERVAL: Duration = Duration::from_secs(10);
     /// Staleness budget of a sidecar that pulls.
@@ -258,20 +248,6 @@ pub mod implementation {
 // The relations between limits are checked when the crate is compiled, so a
 // change that breaks one cannot build.
 const _: () = {
-    // An alert fires at half the staleness budget.
-    assert!(
-        freshness::GATEWAY_WARNING.as_millis() * 2 == freshness::GATEWAY_RESTRICTED.as_millis()
-    );
-    // The ladder only tightens as staleness grows.
-    assert!(freshness::GATEWAY_WARNING.as_millis() < freshness::GATEWAY_RESTRICTED.as_millis());
-    assert!(
-        freshness::GATEWAY_RESTRICTED.as_millis()
-            < freshness::GATEWAY_SUSTAINED_PARTITION.as_millis()
-    );
-    assert!(
-        freshness::GATEWAY_SUSTAINED_PARTITION.as_millis()
-            < freshness::GATEWAY_CONTAINED.as_millis()
-    );
     // A token never outlives its tree, and a tree has a ceiling.
     assert!(delegation::TOKEN_MAX_TTL.as_secs() < delegation::TREE_DEFAULT_TTL.as_secs());
     assert!(delegation::TREE_DEFAULT_TTL.as_secs() <= delegation::TREE_MAX_TTL.as_secs());
