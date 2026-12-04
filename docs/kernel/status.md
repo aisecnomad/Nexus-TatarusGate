@@ -6,12 +6,13 @@ check it yourself. Numbers come from runs in one container (4 CPUs, Rust
 hardware key store. If this page and the code disagree, the code is right: fix
 the page.
 
-**Verified on commit 10c4062, on Rust 1.97.0 (the workspace minimum) and on
+**Verified on commit d1c4020, on Rust 1.97.0 (the workspace minimum) and on
 Rust 1.100.0 (the version pinned by the `rust-toolchain.toml` of upstream
 agentgateway at its commit `b22a72a`):** `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets --locked -- -D warnings` and
-`cargo test --workspace --locked` pass on both, with 1,643 tests on each, none
-ignored and no failures. On the same tree `python3 tools/traceability/validate.py`
+`cargo test --workspace --locked` pass on both, with 1,658 tests on each, none
+ignored and no failures. (The 15 tests since 10c4062 are the large-number rule
+below: 14 in `tatarus-canon` and 1 in `tatarus-policy`.) On the same tree `python3 tools/traceability/validate.py`
 accepts the requirements register (3,889 requirements in 23 files),
 `coverage.py --check` finds the coverage report current, and the 9 unit tests
 of the traceability tools pass.
@@ -77,11 +78,74 @@ tool's README; the one that matters is that the other crate accepts
 small-order Ed25519 public keys, under which a fixed signature verifies for
 every message (identity point) or for a quarter to a half of them.
 
-The same tool ran `tatarus-canon` against the Go `pkg/jcs` of pull request 3:
-they agree on every input both accept (248,399, identical bytes), and the Go
-package also accepts 29,134 that this crate refuses on purpose, because it
-rounds integers beyond 2^53 (`9007199254740993` and `9007199254740992` give one
-canonical form) and replaces lone surrogates with U+FFFD.
+The same tool ran `tatarus-canon` against the Go `pkg/jcs` of pull request 3 at
+`32a9aa5`: they agreed on every input both accept (248,399, identical bytes),
+and the Go package also accepted 29,134 that this crate refused, because it
+rounded integers beyond 2^53 (`9007199254740993` and `9007199254740992` gave one
+canonical form) and replaced lone surrogates with U+FFFD. The package has since
+been fixed on both counts, and the result of the rule below is in the next
+section.
+
+## The rule for numbers of 2^53 or more
+
+A double cannot tell `9007199254740992` from `9007199254740993`, so a reader
+that keeps integers exact and one that reads doubles can disagree about one
+document, and a signature over canonical bytes could cover two meanings. The
+rule this crate had (refuse plain digits from 2^53 up, round a fraction or an
+exponent) closed that but was not a fixed point: `[1e17]` was written as
+`[100000000000000000]`, which `parse` refused. The rule now, which the Go
+package of pull request 3 applies as well (proposed in [ledger comment
+7396022291](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7396022291),
+adopted in Go in
+[7396231178](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7396231178)):
+
+- below 2^53 in magnitude a number is read as the nearest double, as before;
+- from 2^53 up it is accepted only when the canonical spelling of its double
+  has exactly the value that was written, and a number written as plain digits
+  must be that spelling;
+- a spelling of such a number is at most 64 characters.
+
+`9007199254740992`, `1e17`, `1e+21`, `1e23`, `1E30` and
+`1.1805916207174113e+21` are accepted; `9007199254740993`,
+`9007199254740993.0`, `1152921504606846976` and `1000000000000000000000`
+(canonically `1e+21`) are refused. Every accepted number is written in a form
+that is accepted again and written the same way, so a verifier that re-reads
+the bytes it hashed hashes the same bytes. Typed integers
+(`Number::from_i64`, `to_value`) are still refused beyond 2^53 - 1: they carry
+no spelling.
+
+What backs it, all in `tatarus-canon` unless said otherwise:
+
+- 41 shared vectors (`tests/fixtures/numbers/vectors.json`), replayed by
+  `tests/number_vectors.rs`, which also checks that the canonical form of each
+  accepted vector is accepted and unchanged;
+- property tests against an oracle that is not the crate's own (Rust's exact
+  and shortest float formatting and a separate decimal comparison): the exact
+  digits of a large double are accepted exactly when they are its canonical
+  spelling, the shortest digits with an exponent are always accepted, and
+  every accepted number is a fixed point;
+- a mutation check of the judgement: 19 single-edit mutants of `visit.rs` and
+  `spelling.rs` (drop the judgement, compare by value where text is needed and
+  the reverse, skip the confirmation of the token, move the threshold or the
+  length bound, refuse or accept a typed number, and seven slips in the decimal
+  comparison) are each killed by at least one test;
+- the cross-implementation run (`tools/differential`, 645,388 inputs): against
+  the Go package at `753fc09` all 645,388 agree (426,766 accepted with
+  identical bytes, 218,622 refused by both). The other Rust crate
+  (`zealous-bardeen` at `2531328`) still has the earlier rule and differs on
+  102,653 inputs; a script written for the check, with its own statement of
+  both rules, finds each difference to be a number that the two rules judge
+  differently;
+- `tatarus-policy`: a number written at 2^53 reaches policy as a float and is
+  denied (`permit_binding.rs`).
+
+What is not established. The rule is implemented in this crate and in Go, and
+checked against each other. The other Rust crate has not adopted it, and
+the Nexus-Symbiote verifier is reported (by the Go session, not checked here)
+to refuse every plain-digit number from 2^53 up, so it also refuses some
+documents this crate accepts. Both differences fail closed. No claim of
+support for a requirement rests on the rule until the other implementations
+adopt it or the ledger records the differences as accepted.
 
 ## Traceability
 
@@ -101,16 +165,18 @@ reviewer found and nobody fixed is in [known limits](known-limits.md).
 | Crate | Purpose | Tests | Source lines |
 | --- | --- | ---: | ---: |
 | `tatarus-core` | Shared vocabulary: identifiers, outcomes, reasons, limits, the clock | 44 | 3,629 |
-| `tatarus-canon` | Strict JSON parser and RFC 8785 canonical form | 142 | 4,448 |
+| `tatarus-canon` | Strict JSON parser and RFC 8785 canonical form | 156 | 4,448 |
 | `tatarus-crypto` | Signing, verification, hashing and key custody classes over aws-lc-rs | 196 | 6,944 |
 | `tatarus-trust` | Signed statements (DSSE), pinned roots, thresholds of distinct people, rollback protection | 109 | 5,230 |
 | `tatarus-net` | Mutual TLS 1.3 with SPIFFE identities, bounded HTTP server and client, Unix sockets | 190 | 6,896 |
 | `tatarus-devpki` | Development-only certificate authority for tests | 12 | 903 |
-| `tatarus-policy` | Cedar evaluation; a verified permit is a type only an evaluation can build | 208 | 7,799 |
+| `tatarus-policy` | Cedar evaluation; a verified permit is a type only an evaluation can build | 209 | 7,799 |
 | `tatarus-schema` | Fail-closed JSON Schema subset and the typed projection policy reads | 147 | 3,425 |
 | `tatarus-mcp` | Strict MCP mediation for the 2025 and 2026 protocol eras | 179 | 7,580 |
 | `tatarus-wal` | Framed log, signed statements, replica server, quorum client, reconciliation | 211 | 5,311 |
 | `tatarus-registry` | The signed Registry: entries, two-reviewer load, drift verdicts | 203 | 3,335 |
+
+The source-line counts were taken before the large-number rule and are not recounted: `tatarus-canon` has since gained `src/spelling.rs` and its source is now 4,835 lines by `cat crates/tatarus-canon/src/*.rs | wc -l`, a method that counts more than the column does.
 
 ## What is not on this branch
 
