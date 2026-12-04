@@ -208,6 +208,13 @@ jobs:
         run: |
           test "$(go list -m all | wc -l)" -eq 1
           test ! -e go.sum
+      - name: Verify the differential module contains no command packages
+        run: |
+          commands="$(go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./...)"
+          if [ -n "$commands" ]; then
+            printf 'Unexpected command packages in the Go verifier module:\n%s\n' "$commands"
+            exit 1
+          fi
       - name: gofmt
         run: |
           unformatted="$(gofmt -l .)"
