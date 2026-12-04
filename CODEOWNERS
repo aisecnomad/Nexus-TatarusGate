@@ -1,0 +1,13 @@
+# Code owners are consulted only when branch protection requires a review
+# from them. That requirement is off. See docs/governance/branch-protection.md.
+#
+# The owner listed here is the repository owner.
+
+/.github/          @aisecnomad
+/CODEOWNERS        @aisecnomad
+/SECURITY.md       @aisecnomad
+/docs/governance/  @aisecnomad
+/docs/adr/         @aisecnomad
+/docs/spec/        @aisecnomad
+/reference/        @aisecnomad
+/contracts/        @aisecnomad

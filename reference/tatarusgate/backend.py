@@ -10,6 +10,7 @@ import jwt
 import rfc8785
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from .identity import EGRESS, LEAF_AUDIENCE, LEAF_ISSUER, authenticate, thumbprint
 from .protocol import CATALOG, MAX_BODY, TOOL, VERSION, Refusal, descriptor_pin, parse, rpc
@@ -26,6 +27,8 @@ class Egress:
         self.binding = thumbprint(cert.public_bytes(serialization.Encoding.DER))
         self.expected = expected
         self.signer = serialization.load_pem_private_key((state / "exchange.key").read_bytes(), None)
+        if not isinstance(self.signer, ec.EllipticCurvePrivateKey) or not isinstance(self.signer.curve, ec.SECP256R1):
+            raise ValueError("exchange key must be P-256")
 
     def exchange(self, parent):
         now = int(time.time())
@@ -48,11 +51,13 @@ class Egress:
             if thumbprint(conn.sock.getpeercert(binary_form=True)) != self.expected:
                 raise Refusal(403, "backend_pin_mismatch")
             headers = {"Content-Type": "application/json", "MCP-Protocol-Version": VERSION,
-                       "Mcp-Method": request["method"], "Authorization": "Bearer " + mint()}
+                       "Mcp-Method": request["method"], "Authorization": "Bearer " + mint(request["method"])}
             if request["method"] == "tools/call":
                 headers["Mcp-Name"] = TOOL["name"]
             conn.request("POST", "/mcp/catalog", body=rfc8785.dumps(request), headers=headers)
             reply = conn.getresponse()
+            if reply.status in (401, 403):
+                raise Refusal(403, "backend_credential_rejected")
             if reply.status != 200:
                 raise Refusal(503, "backend_unavailable")
             raw = reply.read(MAX_BODY + 1)

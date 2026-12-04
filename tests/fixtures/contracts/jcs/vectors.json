@@ -1,0 +1,338 @@
+{
+  "about": "Canonical JSON acceptance and RFC 8785 bytes under the V9 Range rule. A refused document has no canonical output. Each accepted output must read back byte for byte. The accompanying README identifies the decision and the independent Rust vectors.",
+  "vectors": [
+    {
+      "input": "[9007199254740991]",
+      "accepted": true,
+      "canonical": "[9007199254740991]",
+      "note": "2^53 - 1, the largest safe integer"
+    },
+    {
+      "input": "[-9007199254740991]",
+      "accepted": true,
+      "canonical": "[-9007199254740991]",
+      "note": ""
+    },
+    {
+      "input": "[9007199254740992]",
+      "accepted": false,
+      "note": "2^53: refused, whatever the digits say (V9)"
+    },
+    {
+      "input": "[-9007199254740992]",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "[9007199254740993]",
+      "accepted": false,
+      "note": "2^53 + 1: reads as the double 2^53, which prints as ...992"
+    },
+    {
+      "input": "[-9007199254740993]",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "[9007199254740994]",
+      "accepted": false,
+      "note": "2^53 + 2 is a double; refused all the same, because it is in the band"
+    },
+    {
+      "input": "[9007199254740992.0]",
+      "accepted": false,
+      "note": "in the band, so refused however it is written"
+    },
+    {
+      "input": "[9007199254740993.0]",
+      "accepted": false,
+      "note": "the fraction does not make ...993 the double it reads as"
+    },
+    {
+      "input": "[9007199254740992.5]",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "[9.007199254740992e15]",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "[9.007199254740993e15]",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "[1e17]",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "[100000000000000000]",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "[1152921504606846976]",
+      "accepted": false,
+      "note": "2^60 written exactly: the canonical spelling is ...847000"
+    },
+    {
+      "input": "[1152921504606847000]",
+      "accepted": false,
+      "note": "2^60 written as its canonical spelling: still in the band"
+    },
+    {
+      "input": "[1152921504606847000.0]",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "[1.152921504606846976e18]",
+      "accepted": false,
+      "note": "means 2^60 exactly, not the canonical spelling"
+    },
+    {
+      "input": "[12345678901234567890]",
+      "accepted": false,
+      "note": "fits an unsigned 64-bit integer"
+    },
+    {
+      "input": "[18446744073709551615]",
+      "accepted": false,
+      "note": "u64::MAX"
+    },
+    {
+      "input": "[-9223372036854775808]",
+      "accepted": false,
+      "note": "i64::MIN"
+    },
+    {
+      "input": "[1000000000000000000000]",
+      "accepted": false,
+      "note": "10^21 as plain digits: the canonical spelling is 1e+21"
+    },
+    {
+      "input": "[1e21]",
+      "accepted": true,
+      "canonical": "[1e+21]",
+      "note": ""
+    },
+    {
+      "input": "[1e+21]",
+      "accepted": true,
+      "canonical": "[1e+21]",
+      "note": "the vector pinned by the registry fixtures"
+    },
+    {
+      "input": "[1180591620717411303424]",
+      "accepted": false,
+      "note": "2^70 written exactly"
+    },
+    {
+      "input": "[1.1805916207174113e+21]",
+      "accepted": true,
+      "canonical": "[1.1805916207174113e+21]",
+      "note": "2^70 written as its canonical spelling"
+    },
+    {
+      "input": "[1e23]",
+      "accepted": true,
+      "canonical": "[1e+23]",
+      "note": "1e23 is not exact as a double; the canonical spelling is still 1e+23"
+    },
+    {
+      "input": "[1e300]",
+      "accepted": true,
+      "canonical": "[1e+300]",
+      "note": ""
+    },
+    {
+      "input": "[1E30]",
+      "accepted": true,
+      "canonical": "[1e+30]",
+      "note": "the RFC 8785 test input"
+    },
+    {
+      "input": "[-1e21]",
+      "accepted": true,
+      "canonical": "[-1e+21]",
+      "note": ""
+    },
+    {
+      "input": "[1.23456789012345678e30]",
+      "accepted": false,
+      "note": "more digits than the double keeps"
+    },
+    {
+      "input": "[123456789012345678901234567890]",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "[1.00000000000000000000000000000000000000000000000000000000000e30]",
+      "accepted": true,
+      "canonical": "[1e+30]",
+      "note": "a padded literal of exactly 64 characters"
+    },
+    {
+      "input": "[1.000000000000000000000000000000000000000000000000000000000000e30]",
+      "accepted": false,
+      "note": "65 characters: a literal of 2^53 or more is at most 64"
+    },
+    {
+      "input": "[1.7976931348623157e308]",
+      "accepted": true,
+      "canonical": "[1.7976931348623157e+308]",
+      "note": "the largest double"
+    },
+    {
+      "input": "[1e400]",
+      "accepted": false,
+      "note": "not a double"
+    },
+    {
+      "input": "[5e-324]",
+      "accepted": true,
+      "canonical": "[5e-324]",
+      "note": "the smallest double"
+    },
+    {
+      "input": "[0.10000000000000001]",
+      "accepted": true,
+      "canonical": "[0.1]",
+      "note": "below 2^53 the nearest double decides"
+    },
+    {
+      "input": "[0.30000000000000004]",
+      "accepted": true,
+      "canonical": "[0.30000000000000004]",
+      "note": ""
+    },
+    {
+      "input": "{\"a\":1e30,\"b\":[100000000000000000000,9007199254740992.0]}",
+      "accepted": false,
+      "note": "A nested value in the refused band rejects the document."
+    },
+    {
+      "input": "{\"a\":9007199254740993}",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "{\"b\":1,\"a\":2}",
+      "accepted": true,
+      "canonical": "{\"a\":2,\"b\":1}",
+      "note": "object keys sort by UTF-16 code units"
+    },
+    {
+      "input": "{ \"a\" : [ true, false, null ] }",
+      "accepted": true,
+      "canonical": "{\"a\":[true,false,null]}",
+      "note": "whitespace is not part of the canonical form"
+    },
+    {
+      "input": "{\"a\":1,\"a\":2}",
+      "accepted": false,
+      "note": "duplicate keys are refused"
+    },
+    {
+      "input": "[01]",
+      "accepted": false,
+      "note": "leading zero"
+    },
+    {
+      "input": "[+1]",
+      "accepted": false,
+      "note": "a leading plus is not JSON"
+    },
+    {
+      "input": "\"\\u0000\"",
+      "accepted": true,
+      "canonical": "\"\\u0000\"",
+      "note": "a control character stays escaped"
+    },
+    {
+      "input": "\"\\uD800\"",
+      "accepted": false,
+      "note": "lone high surrogate"
+    },
+    {
+      "input": "\"\\uDC00\"",
+      "accepted": false,
+      "note": "lone low surrogate"
+    },
+    {
+      "input": "\"\\\\uD800\"",
+      "accepted": true,
+      "canonical": "\"\\\\uD800\"",
+      "note": "an escaped backslash is not a surrogate escape"
+    },
+    {
+      "input": "\"caf\\u00e9\"",
+      "accepted": true,
+      "canonical": "\"café\"",
+      "note": "a non-control \\u escape is written as the character"
+    },
+    {
+      "input": "[1,2,]",
+      "accepted": false,
+      "note": "trailing comma"
+    },
+    {
+      "input": "1 2",
+      "accepted": false,
+      "note": "trailing data"
+    },
+    {
+      "input": "",
+      "accepted": false,
+      "note": "empty input"
+    },
+    {
+      "input": "{\"é\":1,\"a\":2}",
+      "accepted": true,
+      "canonical": "{\"a\":2,\"é\":1}",
+      "note": "UTF-16 order places the ASCII key first"
+    },
+    {
+      "input": "\"\\uD800\\uDC00\"",
+      "accepted": true,
+      "canonical": "\"𐀀\"",
+      "note": "a surrogate pair is one character, not two escapes"
+    },
+    {
+      "input": "{\"a\":1e30,\"b\":[1e+21,1e23]}",
+      "accepted": true,
+      "canonical": "{\"a\":1e+30,\"b\":[1e+21,1e+23]}",
+      "note": "wherever the number stands"
+    },
+    {
+      "input": "{\"a\":1e30,\"b\":[100000000000000000000]}",
+      "accepted": false,
+      "note": "one number in the band refuses the whole document"
+    },
+    {
+      "input": "[1e20]",
+      "accepted": false,
+      "note": "10^20 is below 10^21"
+    },
+    {
+      "input": "[-1e20]",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "[9.999999999999999e20]",
+      "accepted": false,
+      "note": "the largest double below 10^21, in its shortest form"
+    },
+    {
+      "input": "[1.0000000000000001e21]",
+      "accepted": true,
+      "canonical": "[1.0000000000000001e+21]",
+      "note": "the first double above 10^21"
+    }
+  ]
+}

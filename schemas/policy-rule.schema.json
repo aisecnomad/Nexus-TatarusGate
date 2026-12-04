@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tatarusgate.example/schemas/policy-rule.json",
+  "title": "Illustrative team or floor rule",
+  "description": "The JSON form compiled to Cedar in Phase 2. This schema is the composition contract the conformance kernel evaluates. It is not Cedar.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "layer", "effect"],
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "layer": { "enum": ["floor", "team"] },
+    "effect": { "enum": ["forbid", "permit", "require_approval"] },
+    "action_class": { "type": "string" },
+    "tool": { "type": "string" },
+    "when": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "gt": { "type": "integer" },
+          "lt": { "type": "integer" },
+          "eq": { "type": "integer" }
+        }
+      }
+    }
+  }
+}
