@@ -31,8 +31,8 @@ use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller, Confirmation, DelegationClaims, ExchangeContext,
     ExchangeError, ExchangeRequest, IssuerKeys, Lineage, MAX_ACTOR_DEPTH, MAX_TOKEN_LEN, Minted,
-    Scope, SigningError, Target, TokenError, TreeRecord, TreeSpec, VerifiedToken, exchange, sign,
-    verify,
+    Scope, SigningError, Target, TokenError, TreeRecord, TreeSpec, VerifiedToken, WorkingKey,
+    exchange, verify,
 };
 
 /// The example token's `iat`.
@@ -77,10 +77,20 @@ fn signing_key() -> &'static SigningKey {
     KEY.get_or_init(|| SigningKey::generate(SignatureAlgorithm::Es256).unwrap())
 }
 
-/// The keys a reader pins for `issuer`: the test key.
+/// The keys a reader pins for `issuer`: the test key, with no certificate.
+/// The certificate rules are tested in `certified_keys.rs`.
 fn pinned_for(issuer: &ResourceUri) -> IssuerKeys {
     let key = signing_key();
-    IssuerKeys::new(issuer.clone(), [(key.key_id(), key.public_key())]).unwrap()
+    IssuerKeys::uncertified(issuer.clone(), [(key.key_id(), key.public_key())]).unwrap()
+}
+
+/// Signs as the Token Service does, with the test key and no certificate.
+fn sign(
+    claims: &DelegationClaims,
+    issuer: &ResourceUri,
+    signer: &SigningKey,
+) -> Result<String, SigningError> {
+    tatarus_token::sign(claims, issuer, &WorkingKey::uncertified(signer)?)
 }
 
 /// A parent as the Token Service holds it once the token it was shown has

@@ -35,12 +35,19 @@
 //! # The token on the wire
 //!
 //! A delegation token is a JWT access token (RFC 9068, `typ` `at+jwt`) signed
-//! with ES256. [`sign`] writes one and [`verify`] reads one, against keys
-//! pinned for the issuer ([`IssuerKeys`]); both use the one JSON encoding of
-//! the claims in [`DelegationClaims::to_json`] and
-//! [`DelegationClaims::from_json`]. Keeping the writer and the readers in one
-//! crate is what stops them drifting apart. A token that passed [`verify`] is
-//! a [`VerifiedToken`], which nothing else can construct.
+//! with ES256. [`sign`] writes one with a replica's [`WorkingKey`] and
+//! [`verify`] reads one, against keys pinned for the issuer ([`IssuerKeys`]);
+//! both use the one JSON encoding of the claims in
+//! [`DelegationClaims::to_json`] and [`DelegationClaims::from_json`]. Keeping
+//! the writer and the readers in one crate is what stops them drifting apart.
+//! A token that passed [`verify`] is a [`VerifiedToken`], which nothing else
+//! can construct.
+//!
+//! A verifier pins the Token Service's working keys by the certificates the
+//! issuer root gave them ([`IssuerKeys::certified`]) and accepts a token only
+//! inside its key's certificate. A key that nothing certifies can still be
+//! pinned, for the conformance corpus and tests, and the tokens it verifies
+//! carry evaluation custody ([`VerifiedToken::custody`]).
 //!
 //! # Not in this crate yet
 //!
@@ -61,12 +68,25 @@
 //!   a child holds a whole name or none of it. A name cannot yet be narrowed
 //!   to one tool, resource, action or constraint, so a child can be no
 //!   narrower than a name, and never wider than its lineage held.
+//! - **A token cut short to its key's certificate.** A mint whose token would
+//!   outlive the signing key's certificate is refused by [`sign`] as a
+//!   dependency failure, answered with 503, and is not given an earlier
+//!   `exp`. A replica renews its key long before the certificate ends, so
+//!   this happens only after renewal has failed for hours (specification,
+//!   *When the key manager is unavailable*).
 //!
 //! These are left to another control until they are built here:
 //!
-//! - **The issuer's certificate for a signing key.** The key manager certifies
-//!   each replica's short-lived key. [`IssuerKeys`] takes the keys as already
-//!   trusted; checking that certificate is the caller's.
+//! - **Fetching and checking the certificates.** [`IssuerKeys::certified`]
+//!   takes certificates the verifier has already checked against its pinned
+//!   roots with [`tatarus_trust::verify_key_certificate`]. Fetching them from
+//!   the Token Service, and pinning a replica's next key before the replica
+//!   uses it, is the verifier's. So is getting the replica's own certificate
+//!   from the key manager before [`WorkingKey::certified`].
+//! - **Refusing high-impact routes on evaluation custody.**
+//!   [`VerifiedToken::custody`] gives the custody of the signing key's chain
+//!   of trust. Refusing a high-impact route on evaluation custody is gate 2's
+//!   and the router's.
 //! - **Calls made with a token.** The call budget is charged once per mint. A
 //!   token can serve more than one call in its sixty seconds; charging those
 //!   is outside this crate.
@@ -96,7 +116,7 @@ pub use lineage::{Lineage, LineageError, MAX_LINEAGE_AUDIENCES};
 pub use scope::{MAX_SCOPE_NAMES, Scope, ScopeError};
 pub use signed::{
     IssuerKeys, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TOKEN_LEN, PinError, SigningError, TOKEN_TYPE,
-    TokenError, VerifiedToken, sign, verify,
+    TokenError, VerifiedToken, WorkingKey, sign, verify,
 };
 pub use tree::{MAX_TARGETS, TreeError, TreeRecord, TreeSpec};
 pub use wire::ClaimsError;

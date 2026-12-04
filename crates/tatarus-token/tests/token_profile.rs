@@ -29,7 +29,7 @@ use tatarus_crypto::{
 };
 use tatarus_token::{
     ActorChain, ClaimsError, Confirmation, DelegationClaims, IssuerKeys, MAX_ACTOR_DEPTH,
-    MAX_PINNED_KEYS, MAX_TOKEN_LEN, PinError, Scope, SigningError, TokenError, sign, verify,
+    MAX_PINNED_KEYS, MAX_TOKEN_LEN, PinError, Scope, SigningError, TokenError, WorkingKey, verify,
 };
 
 const ISSUER: &str = "https://tokens.tatarusgate.example";
@@ -51,8 +51,19 @@ fn issuer_key() -> &'static SigningKey {
     KEY.get_or_init(|| SigningKey::generate(SignatureAlgorithm::Es256).unwrap())
 }
 
+/// Signs as the Token Service does, with a key that has no certificate. The
+/// signer's own checks (an ES256 key named by its thumbprint) are made when
+/// the working key is, so they surface here as the signing error.
+fn sign(
+    claims: &DelegationClaims,
+    issuer: &ResourceUri,
+    signer: &dyn Signer,
+) -> Result<String, SigningError> {
+    tatarus_token::sign(claims, issuer, &WorkingKey::uncertified(signer)?)
+}
+
 fn pinned(keys: &[&SigningKey]) -> IssuerKeys {
-    IssuerKeys::new(
+    IssuerKeys::uncertified(
         uri(ISSUER),
         keys.iter().map(|key| (key.key_id(), key.public_key())),
     )
@@ -661,6 +672,7 @@ fn the_service_signs_only_what_every_reader_accepts() {
         SigningError::WrongAlgorithm,
         SigningError::OutOfBounds,
         SigningError::KeyId,
+        SigningError::Certificate,
         SigningError::Encoding,
     ] {
         assert!(!error.is_dependency_failure(), "{error:?}");
@@ -746,7 +758,7 @@ fn a_signer_whose_kid_is_not_its_keys_thumbprint_signs_nothing() {
 fn a_verified_token_names_its_key_by_the_thumbprint() {
     let key = issuer_key();
     let alias = KeyId::parse("not-the-thumbprint").unwrap();
-    let keys = IssuerKeys::new(uri(ISSUER), [(alias.clone(), key.public_key())]).unwrap();
+    let keys = IssuerKeys::uncertified(uri(ISSUER), [(alias.clone(), key.public_key())]).unwrap();
     let header = r#"{"alg":"ES256","kid":"not-the-thumbprint","typ":"at+jwt"}"#;
     let token = forge(header, &payload_text(&example()), key);
     let verified = verify(&token, &keys, NOW).unwrap();
@@ -790,16 +802,17 @@ fn only_es256_keys_are_pinned_each_key_once_under_one_kid() {
     let ed25519 = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let none: Vec<(KeyId, PublicKey)> = Vec::new();
     assert_eq!(
-        IssuerKeys::new(uri(ISSUER), none).unwrap_err(),
+        IssuerKeys::uncertified(uri(ISSUER), none).unwrap_err(),
         PinError::Empty
     );
     assert_eq!(
-        IssuerKeys::new(uri(ISSUER), [(ed25519.key_id(), ed25519.public_key())]).unwrap_err(),
+        IssuerKeys::uncertified(uri(ISSUER), [(ed25519.key_id(), ed25519.public_key())])
+            .unwrap_err(),
         PinError::WrongAlgorithm
     );
     let other = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
     assert_eq!(
-        IssuerKeys::new(
+        IssuerKeys::uncertified(
             uri(ISSUER),
             [
                 (key.key_id(), key.public_key()),
@@ -811,7 +824,7 @@ fn only_es256_keys_are_pinned_each_key_once_under_one_kid() {
     );
     // One key under a second name would be reachable under an alias.
     assert_eq!(
-        IssuerKeys::new(
+        IssuerKeys::uncertified(
             uri(ISSUER),
             [
                 (key.key_id(), key.public_key()),
@@ -828,10 +841,10 @@ fn only_es256_keys_are_pinned_each_key_once_under_one_kid() {
         })
         .collect();
     assert_eq!(
-        IssuerKeys::new(uri(ISSUER), many.clone()).unwrap_err(),
+        IssuerKeys::uncertified(uri(ISSUER), many.clone()).unwrap_err(),
         PinError::TooMany
     );
-    let most = IssuerKeys::new(uri(ISSUER), many[..MAX_PINNED_KEYS].to_vec()).unwrap();
+    let most = IssuerKeys::uncertified(uri(ISSUER), many[..MAX_PINNED_KEYS].to_vec()).unwrap();
     assert!(most.contains(&many[0].0));
     assert!(!most.contains(&many[MAX_PINNED_KEYS].0));
     assert_eq!(most.issuer(), &uri(ISSUER));
@@ -886,7 +899,7 @@ fn corpus_keys(corpus: &Value) -> IssuerKeys {
     assert_eq!(pin["algorithm"], "ES256");
     let key =
         PublicKey::from_spki_der(&pem_to_der(pin["public_key_pem"].as_str().unwrap())).unwrap();
-    IssuerKeys::new(
+    IssuerKeys::uncertified(
         uri(corpus["registration"]["issuer"].as_str().unwrap()),
         [(KeyId::parse(pin["key_id"].as_str().unwrap()).unwrap(), key)],
     )

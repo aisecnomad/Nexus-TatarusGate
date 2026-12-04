@@ -26,9 +26,13 @@
 //! 5. The payload is exactly the claims of a delegation token
 //!    ([`DelegationClaims::from_json`]).
 //! 6. `iss` is the pinned issuer, the token lived between one and sixty
-//!    seconds (`exp` after `iat`), `hops_left` is at most the platform's
-//!    ceiling, and the token is current: `iat` no later than
-//!    [`MAX_CLOCK_SKEW`] after now, and now before `exp`.
+//!    seconds (`exp` after `iat`), and `hops_left` is at most the platform's
+//!    ceiling.
+//! 7. For a key pinned by its certificate, the token lies inside the
+//!    certificate: `iat` no earlier than the second the certificate starts
+//!    in, and `exp` no later than the moment it ends.
+//! 8. The token is current: `iat` no later than [`MAX_CLOCK_SKEW`] after
+//!    now, and now before `exp`.
 //!
 //! What it does not check, because it needs the request: that `aud` is the
 //! receiver, that the presenter proves the key in `cnf`, the request-bound
@@ -42,11 +46,30 @@
 //! # What [`sign`] refuses
 //!
 //! Whatever [`verify`] would refuse: another issuer, a lifetime outside one to
-//! sixty seconds, more hops than the ceiling, and a token longer than
-//! [`MAX_TOKEN_LEN`]. It also refuses a signer whose `kid` is not the
-//! thumbprint of its own key, since a reader pins each key under its
-//! thumbprint and would not find the key under another name. The issuer never
-//! makes a token that no reader accepts.
+//! sixty seconds, more hops than the ceiling, a token longer than
+//! [`MAX_TOKEN_LEN`], and a token outside its key's certificate. It signs
+//! only with a [`WorkingKey`], and none is made for a signer whose `kid` is
+//! not the thumbprint of its own key, since a reader pins each key under its
+//! thumbprint and would not find the key under another name, nor for a
+//! certificate that is not that key's. The issuer never makes a token that no
+//! reader accepts.
+//!
+//! # Certified keys
+//!
+//! Each Token Service replica signs with a working key that the issuer root
+//! in the key manager certified for at most twelve hours (specification,
+//! *Key management*). A verifier checks each certificate against its pinned
+//! roots with [`tatarus_trust::verify_key_certificate`] and pins the keys
+//! with [`IssuerKeys::certified`], which takes only token-signing keys
+//! certified for the Token Service's own workload. A key used outside its
+//! certificate then signs nothing a reader accepts: a token must lie inside
+//! the certificate (check 7) and be current (check 8), so none is accepted
+//! once the certificate has ended, whatever `iat` and `exp` it carries.
+//!
+//! [`IssuerKeys::uncertified`] pins keys that nothing vouches for, for the
+//! Phase 0 conformance corpus, a developer machine and tests. A token
+//! verified under one carries [`KeyCustody::Evaluation`], and the platform
+//! refuses high-impact routes on evaluation custody.
 //!
 //! # Nothing is keyed on a token's text
 //!
@@ -61,9 +84,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tatarus_core::limits::delegation::{HOPS_CEILING, TOKEN_MAX_TTL};
-use tatarus_core::{KeyId, Reason, Refusal, ResourceUri, Stage, UnixMillis};
+use tatarus_core::{KeyCustody, KeyId, Reason, Refusal, ResourceUri, SpiffeId, Stage, UnixMillis};
 use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_pinned};
 use tatarus_crypto::{PublicKey, SignatureAlgorithm, Signer};
+use tatarus_trust::{CertifiedKey, WorkingKeyClass};
 
 use crate::DelegationClaims;
 use crate::wire::ClaimsError;
@@ -127,6 +151,12 @@ pub enum TokenError {
     /// is above the platform's ceiling.
     #[error("the token is outside the platform's bounds")]
     OutOfBounds,
+    /// The token does not lie inside the certificate of the key that signed
+    /// it: its `iat` is before the second the certificate starts in, or its
+    /// `exp` is after the certificate ends. [`sign`] never writes one, so the
+    /// key was used outside its certificate.
+    #[error("the token is outside its key's certificate")]
+    KeyNotInForce,
     /// The token's `iat` is later than the verifier's clock allows.
     #[error("the token is not valid yet")]
     NotYetValid,
@@ -168,6 +198,19 @@ pub enum SigningError {
     /// revocation of the thumbprint would not reach.
     #[error("the signer's key id is not its key's thumbprint")]
     KeyId,
+    /// The certificate given with the signer is not a token-signing
+    /// certificate, is for another workload than the Token Service, or is for
+    /// another key than the signer's.
+    #[error("the certificate is not the signer's token-signing certificate")]
+    Certificate,
+    /// The signing key's certificate does not cover the token: it starts
+    /// after the second of the token's `iat` or ends before its `exp`, so
+    /// every verifier that pinned the key by its certificate would refuse the
+    /// token. The replica has no key to sign this token with until a new one
+    /// is certified, which is an outage of the key manager's, not a fault in
+    /// the request (specification, *When the key manager is unavailable*).
+    #[error("the signing key's certificate does not cover the token")]
+    KeyNotInForce,
     /// The claims could not be written as JSON.
     #[error("the claims could not be encoded")]
     Encoding,
@@ -178,12 +221,13 @@ pub enum SigningError {
 }
 
 impl SigningError {
-    /// Whether the failure is of a dependency rather than of the claims. A
+    /// Whether the failure is of a dependency rather than of the claims: the
+    /// signer failed, or the key's certificate does not cover the token. A
     /// dependency failure is answered with 503 and the mint may be tried
     /// again; anything else is a fault in the caller and is never retried.
     #[must_use]
     pub const fn is_dependency_failure(self) -> bool {
-        matches!(self, Self::Signer)
+        matches!(self, Self::Signer | Self::KeyNotInForce)
     }
 }
 
@@ -202,9 +246,17 @@ pub enum PinError {
     /// Two keys were pinned under one `kid`.
     #[error("a key id is pinned twice")]
     DuplicateKeyId,
-    /// One key was pinned twice, under two `kid`s.
+    /// One key was pinned twice, under two `kid`s or with two certificates.
     #[error("a key is pinned twice")]
     DuplicateKey,
+    /// A certified key's certificate is for another class of working key
+    /// than token signing.
+    #[error("a certified key is not a token-signing key")]
+    WrongClass,
+    /// A certified key's certificate is for another workload than the Token
+    /// Service.
+    #[error("a certified key is for another workload")]
+    WrongSubject,
 }
 
 /// The keys a verifier trusts for one issuer, each pinned under the `kid` its
@@ -217,19 +269,95 @@ pub enum PinError {
 /// [`sign`] writes that thumbprint as `kid`, so for the Token Service's own
 /// tokens the two are the same. Only ES256 keys can be pinned, so the
 /// algorithm is fixed by the pin and never by a token.
+///
+/// A deployment pins the keys by their certificates
+/// ([`IssuerKeys::certified`]). Keys that nothing certifies are pinned as
+/// they are ([`IssuerKeys::uncertified`]), and the tokens they verify carry
+/// evaluation custody.
 #[derive(Clone)]
 pub struct IssuerKeys {
     issuer: ResourceUri,
-    keys: BTreeMap<KeyId, PublicKey>,
+    keys: BTreeMap<KeyId, Pinned>,
+}
+
+/// One pinned key and what vouches for it.
+#[derive(Clone)]
+struct Pinned {
+    key: PublicKey,
+    /// The span the key's certificate covers, or `None` for a key pinned
+    /// without one.
+    window: Option<Window>,
+    /// The custody of the key's chain of trust: the certificate's, or
+    /// evaluation for a key pinned without one.
+    custody: KeyCustody,
 }
 
 impl IssuerKeys {
-    /// Pins `keys` for `issuer`, each under the `kid` given with it.
+    /// Pins the working keys the issuer root certified for the Token Service,
+    /// each under its RFC 7638 thumbprint, the `kid` [`sign`] writes.
+    ///
+    /// `keys` are certificates that the caller has verified against its
+    /// pinned roots with [`tatarus_trust::verify_key_certificate`] for
+    /// [`WorkingKeyClass::TokenSigning`]. Each must still be a token-signing
+    /// certificate, for `token_service`, the one workload whose signing keys
+    /// the issuer root certifies, and for an ES256 key. A token verified
+    /// under one of these keys must lie inside the key's certificate, and it
+    /// carries the certificate's custody.
+    ///
+    /// # Errors
+    /// [`PinError`] for no key, too many, a certificate of another class or
+    /// for another workload, a key that is not ES256, or one key twice.
+    pub fn certified(
+        issuer: ResourceUri,
+        token_service: &SpiffeId,
+        keys: impl IntoIterator<Item = CertifiedKey>,
+    ) -> Result<Self, PinError> {
+        let mut pinned = BTreeMap::new();
+        for certified in keys {
+            if pinned.len() >= MAX_PINNED_KEYS {
+                return Err(PinError::TooMany);
+            }
+            if certified.class() != WorkingKeyClass::TokenSigning {
+                return Err(PinError::WrongClass);
+            }
+            if certified.subject() != token_service {
+                return Err(PinError::WrongSubject);
+            }
+            if certified.public_key().algorithm() != SignatureAlgorithm::Es256 {
+                return Err(PinError::WrongAlgorithm);
+            }
+            let entry = Pinned {
+                key: certified.public_key().clone(),
+                window: Some(Window::of(&certified)),
+                custody: certified.custody(),
+            };
+            if pinned.insert(certified.key_id(), entry).is_some() {
+                return Err(PinError::DuplicateKey);
+            }
+        }
+        if pinned.is_empty() {
+            return Err(PinError::Empty);
+        }
+        Ok(Self {
+            issuer,
+            keys: pinned,
+        })
+    }
+
+    /// Pins `keys` for `issuer` with no certificate, each under the `kid`
+    /// given with it.
+    ///
+    /// Nothing vouches for these keys. This is for the Phase 0 conformance
+    /// corpus, a developer machine and tests. A token verified under one of
+    /// them has no certificate to lie inside, and it carries
+    /// [`KeyCustody::Evaluation`], on which the platform refuses high-impact
+    /// routes. A verifier in a deployment pins with
+    /// [`IssuerKeys::certified`].
     ///
     /// # Errors
     /// [`PinError`] for no key, too many, a key that is not ES256, a `kid`
     /// given twice, or a key given twice.
-    pub fn new(
+    pub fn uncertified(
         issuer: ResourceUri,
         keys: impl IntoIterator<Item = (KeyId, PublicKey)>,
     ) -> Result<Self, PinError> {
@@ -245,7 +373,12 @@ impl IssuerKeys {
             if !thumbprints.insert(key.key_id()) {
                 return Err(PinError::DuplicateKey);
             }
-            if pinned.insert(key_id, key).is_some() {
+            let entry = Pinned {
+                key,
+                window: None,
+                custody: KeyCustody::Evaluation,
+            };
+            if pinned.insert(key_id, entry).is_some() {
                 return Err(PinError::DuplicateKeyId);
             }
         }
@@ -289,6 +422,7 @@ impl std::fmt::Debug for IssuerKeys {
 pub struct VerifiedToken {
     claims: DelegationClaims,
     key_id: KeyId,
+    custody: KeyCustody,
 }
 
 impl VerifiedToken {
@@ -307,6 +441,16 @@ impl VerifiedToken {
         &self.key_id
     }
 
+    /// The custody of the signing key's chain of trust: the weakest of its
+    /// certificate's and the pinned roots', or [`KeyCustody::Evaluation`] for
+    /// a key pinned without a certificate. The platform refuses high-impact
+    /// routes unless this is [`KeyCustody::Hardware`]
+    /// ([`KeyCustody::permits_high_impact`]).
+    #[must_use]
+    pub fn custody(&self) -> KeyCustody {
+        self.custody
+    }
+
     /// The claims, giving up the proof that they were verified.
     #[must_use]
     pub fn into_claims(self) -> DelegationClaims {
@@ -314,23 +458,84 @@ impl VerifiedToken {
     }
 }
 
-/// Signs `claims` as a delegation token with `signer`'s key, which must be an
-/// ES256 key. The header is `{"alg":"ES256","kid":<the key's id>,"typ":"at+jwt"}`
-/// and the `kid` is the RFC 7638 thumbprint of the key, the identifier its
-/// revocation names.
+/// A Token Service signing key, with the certificate the issuer root gave it.
 ///
-/// `issuer` is the issuer the signer signs for; claims that name another are
-/// refused, as are claims [`verify`] would refuse for their lifetime, their
-/// hop count or the length of their token. The signer is not asked to sign
-/// until every check has passed.
-///
-/// # Errors
-/// [`SigningError`]. Only [`SigningError::Signer`] is a dependency failure.
-pub fn sign(
-    claims: &DelegationClaims,
-    issuer: &ResourceUri,
-    signer: &dyn Signer,
-) -> Result<String, SigningError> {
+/// [`sign`] signs only with one. A key with a certificate signs only tokens
+/// that lie inside it, so the issuer never makes a token that a verifier
+/// pinning the key by its certificate must refuse.
+pub struct WorkingKey<'a> {
+    signer: &'a dyn Signer,
+    key_id: KeyId,
+    window: Option<Window>,
+}
+
+impl<'a> WorkingKey<'a> {
+    /// `signer`, with its key's certificate.
+    ///
+    /// `certificate` is the replica's own certificate, verified against the
+    /// pinned roots as a verifier would. It must be a token-signing
+    /// certificate for `token_service` and for the signer's key.
+    ///
+    /// # Errors
+    /// [`SigningError::WrongAlgorithm`] for a key that is not ES256,
+    /// [`SigningError::KeyId`] for a signer whose key id is not its key's
+    /// thumbprint, and [`SigningError::Certificate`] for a certificate of
+    /// another class, for another workload or for another key.
+    pub fn certified(
+        signer: &'a dyn Signer,
+        certificate: &CertifiedKey,
+        token_service: &SpiffeId,
+    ) -> Result<Self, SigningError> {
+        let key_id = checked_key_id(signer)?;
+        if certificate.class() != WorkingKeyClass::TokenSigning
+            || certificate.subject() != token_service
+            || *certificate.public_key() != signer.public_key()
+        {
+            return Err(SigningError::Certificate);
+        }
+        Ok(Self {
+            signer,
+            key_id,
+            window: Some(Window::of(certificate)),
+        })
+    }
+
+    /// `signer` with no certificate, for the conformance corpus, a developer
+    /// machine and tests. Its tokens verify under
+    /// [`IssuerKeys::uncertified`], with evaluation custody.
+    ///
+    /// # Errors
+    /// [`SigningError::WrongAlgorithm`] for a key that is not ES256 and
+    /// [`SigningError::KeyId`] for a signer whose key id is not its key's
+    /// thumbprint.
+    pub fn uncertified(signer: &'a dyn Signer) -> Result<Self, SigningError> {
+        Ok(Self {
+            signer,
+            key_id: checked_key_id(signer)?,
+            window: None,
+        })
+    }
+
+    /// The key's identifier: its RFC 7638 thumbprint, the `kid` [`sign`]
+    /// writes and the identifier a revocation of the key names.
+    #[must_use]
+    pub fn key_id(&self) -> &KeyId {
+        &self.key_id
+    }
+}
+
+impl std::fmt::Debug for WorkingKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkingKey")
+            .field("key_id", &self.key_id)
+            .field("window", &self.window)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The key id of a signer that may sign delegation tokens: an ES256 key whose
+/// `kid` is its own thumbprint.
+fn checked_key_id(signer: &dyn Signer) -> Result<KeyId, SigningError> {
     if signer.algorithm() != SignatureAlgorithm::Es256 {
         return Err(SigningError::WrongAlgorithm);
     }
@@ -338,15 +543,71 @@ pub fn sign(
     if key_id != signer.public_key().key_id() {
         return Err(SigningError::KeyId);
     }
+    Ok(key_id)
+}
+
+/// The span a key's certificate lets it sign tokens in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Window {
+    not_before: UnixMillis,
+    not_after: UnixMillis,
+}
+
+impl Window {
+    fn of(key: &CertifiedKey) -> Self {
+        Self {
+            not_before: key.not_before(),
+            not_after: key.not_after(),
+        }
+    }
+
+    /// Whether a token with `claims` lies inside the window: issued no
+    /// earlier than the second the window starts in, and expiring no later
+    /// than the window ends.
+    ///
+    /// `iat` and `exp` are whole seconds and the window is in milliseconds.
+    /// The Token Service writes `iat` as its clock rounded down to the
+    /// second, so a token minted in the window's first, partial second is
+    /// inside it. `exp` has no such allowance: a token never outlives its
+    /// key's certificate.
+    fn covers(self, claims: &DelegationClaims) -> bool {
+        claims.iat >= self.not_before.as_secs()
+            && seconds_to_millis(claims.exp) <= self.not_after.as_millis()
+    }
+}
+
+/// Signs `claims` as a delegation token with `key`. The header is
+/// `{"alg":"ES256","kid":<the key's id>,"typ":"at+jwt"}` and the `kid` is the
+/// RFC 7638 thumbprint of the key, the identifier its revocation names.
+///
+/// `issuer` is the issuer the key signs for; claims that name another are
+/// refused, as are claims [`verify`] would refuse for their lifetime, their
+/// hop count or the length of their token, and, for a key with a
+/// certificate, claims that do not lie inside it. The signer is not asked to
+/// sign until every check has passed.
+///
+/// # Errors
+/// [`SigningError`]. [`SigningError::Signer`] and
+/// [`SigningError::KeyNotInForce`] are dependency failures.
+pub fn sign(
+    claims: &DelegationClaims,
+    issuer: &ResourceUri,
+    key: &WorkingKey<'_>,
+) -> Result<String, SigningError> {
     if claims.iss != *issuer || !within_bounds(claims) {
         return Err(SigningError::OutOfBounds);
     }
-    let header = header_json(key_id.as_str()).map_err(|_| SigningError::Encoding)?;
+    let header = header_json(key.key_id.as_str()).map_err(|_| SigningError::Encoding)?;
     let payload = claims.to_json().map_err(|_| SigningError::Encoding)?;
     if !compact_len(header.len(), payload.len()).is_some_and(|len| len <= MAX_TOKEN_LEN) {
         return Err(SigningError::OutOfBounds);
     }
-    sign_compact(&header, &payload, signer).map_err(|error| match error {
+    // The claims are checked before the key, so a request that no key could
+    // sign is refused as the caller's fault and never answered with 503.
+    if key.window.is_some_and(|window| !window.covers(claims)) {
+        return Err(SigningError::KeyNotInForce);
+    }
+    sign_compact(&header, &payload, key.signer).map_err(|error| match error {
         JwsError::Sign(_) => SigningError::Signer,
         JwsError::TooLong
         | JwsError::SegmentCount
@@ -373,8 +634,8 @@ pub fn verify(
     let parts = split_compact(token, MAX_TOKEN_LEN).map_err(|_| TokenError::Malformed)?;
     // The unauthenticated header chooses the key and nothing else.
     let chosen = HeaderIn::parse(parts.unverified_header())?;
-    let key = keys.keys.get(&chosen.kid).ok_or(TokenError::UnknownKey)?;
-    let verified = verify_compact_pinned(&parts, key).map_err(|error| match error {
+    let pinned = keys.keys.get(&chosen.kid).ok_or(TokenError::UnknownKey)?;
+    let verified = verify_compact_pinned(&parts, &pinned.key).map_err(|error| match error {
         JwsError::Signature(_) | JwsError::Sign(_) => TokenError::Signature,
         JwsError::Header | JwsError::AlgMismatch | JwsError::Critical => TokenError::Header,
         JwsError::TooLong
@@ -396,6 +657,9 @@ pub fn verify(
     if !within_bounds(&claims) {
         return Err(TokenError::OutOfBounds);
     }
+    if pinned.window.is_some_and(|window| !window.covers(&claims)) {
+        return Err(TokenError::KeyNotInForce);
+    }
     let skew = i64::try_from(MAX_CLOCK_SKEW.as_millis()).unwrap_or(i64::MAX);
     if seconds_to_millis(claims.iat) > now.as_millis().saturating_add(skew) {
         return Err(TokenError::NotYetValid);
@@ -405,7 +669,8 @@ pub fn verify(
     }
     Ok(VerifiedToken {
         claims,
-        key_id: key.key_id(),
+        key_id: pinned.key.key_id(),
+        custody: pinned.custody,
     })
 }
 
@@ -532,10 +797,53 @@ mod tests {
         assert_eq!(key.key_id().as_str().len(), THUMBPRINT_LEN);
         assert_eq!(b64url_len(32), Some(THUMBPRINT_LEN));
         let claims = claims();
-        let token = sign(&claims, &claims.iss, &key).unwrap();
+        let token = sign(
+            &claims,
+            &claims.iss,
+            &WorkingKey::uncertified(&key).unwrap(),
+        )
+        .unwrap();
         let header = header_json(key.key_id().as_str()).unwrap();
         let payload = claims.to_json().unwrap();
         assert_eq!(compact_len(header.len(), payload.len()), Some(token.len()));
+    }
+
+    /// A token lies inside its key's certificate from the second the
+    /// certificate starts in, because `iat` is the clock rounded down, and
+    /// until the very millisecond the certificate ends, because a token never
+    /// outlives it.
+    #[test]
+    fn a_window_covers_tokens_from_its_first_second_to_its_last_millisecond() {
+        let at = |iat: i64, exp: i64| DelegationClaims {
+            iat,
+            exp,
+            ..claims()
+        };
+        let window = |not_before: i64, not_after: i64| Window {
+            not_before: UnixMillis(not_before),
+            not_after: UnixMillis(not_after),
+        };
+        // A certificate on whole seconds, [1000 s, 1100 s).
+        let whole = window(1_000_000, 1_100_000);
+        assert!(whole.covers(&at(1000, 1060)));
+        assert!(whole.covers(&at(1040, 1100)));
+        assert!(!whole.covers(&at(999, 1059)));
+        assert!(!whole.covers(&at(1041, 1101)));
+        // A certificate that starts and ends inside a second,
+        // [1000.5 s, 1100.5 s). A token minted at 1000.7 s has iat 1000 and is
+        // inside; one minted at 999.9 s has iat 999 and is not. The last exp
+        // inside is 1100 s, since 1101 s is after the end.
+        let partial = window(1_000_500, 1_100_500);
+        assert!(partial.covers(&at(1000, 1060)));
+        assert!(!partial.covers(&at(999, 1059)));
+        assert!(partial.covers(&at(1040, 1100)));
+        assert!(!partial.covers(&at(1041, 1101)));
+        // The end is exclusive to the millisecond: a certificate that ends at
+        // 1099.999 s does not cover an exp of 1100 s.
+        assert!(!window(1_000_000, 1_099_999).covers(&at(1040, 1100)));
+        // Times before the epoch round down too, so -0.5 s starts in second -1.
+        assert!(window(-500, 100_000).covers(&at(-1, 59)));
+        assert!(!window(-500, 100_000).covers(&at(-2, 58)));
     }
 
     #[test]

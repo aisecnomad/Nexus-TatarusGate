@@ -2089,6 +2089,8 @@ dependencies = [
  "serde_json",
  "tatarus-core",
  "tatarus-crypto",
+ "tatarus-trust",
+ "tempfile",
  "thiserror",
 ]
 

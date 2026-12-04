@@ -13,12 +13,14 @@ categories.workspace = true
 [dependencies]
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
+tatarus-trust.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
