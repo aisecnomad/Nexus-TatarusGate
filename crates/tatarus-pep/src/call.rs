@@ -18,6 +18,11 @@ use tatarus_core::{ActionClasses, Effect, PodUid, RouteId, SpiffeId, Subject, Tr
 /// A tag is a random number chosen once per process and a counter. A reply
 /// meant for another replica, or for an earlier run of this process, does
 /// not match. The tag is not a secret.
+///
+/// On Unix the random number also depends on the process id, so a child
+/// made by `fork` does not continue its parent's tags, even though it
+/// inherits the parent's memory. Two children of one parent could share
+/// tags only if the system gave the second the process id of the first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CallTag {
     boot: u64,
@@ -48,9 +53,30 @@ impl CallTag {
 }
 
 /// The random half of every tag this process mints.
+///
+/// It is a keyed hash of the process id. The key is random and chosen at
+/// first use. A forked child inherits the key and has another process id.
 fn boot_nonce() -> u64 {
-    static BOOT: OnceLock<u64> = OnceLock::new();
-    *BOOT.get_or_init(|| never_zero(RandomState::new().hash_one(0_u8)))
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    nonce_for(KEY.get_or_init(RandomState::new), process_id())
+}
+
+/// The random half of the tags of process `id` under `key`.
+fn nonce_for(key: &RandomState, id: u32) -> u64 {
+    never_zero(key.hash_one(id))
+}
+
+/// This process's id, where a process can be forked.
+#[cfg(unix)]
+fn process_id() -> u32 {
+    std::process::id()
+}
+
+/// Elsewhere a process cannot be forked, and some targets have no process
+/// id to ask for.
+#[cfg(not(unix))]
+const fn process_id() -> u32 {
+    0
 }
 
 /// `random` with its top bit set, so that it is never zero.
@@ -232,6 +258,28 @@ mod tests {
         assert_eq!(never_zero(u64::MAX), u64::MAX);
         assert_eq!(boot_nonce(), boot_nonce());
         assert_eq!(boot_nonce() >> 63, 1);
+    }
+
+    #[test]
+    fn a_process_with_another_id_gets_another_random_half() {
+        let key = RandomState::new();
+        let mine = process_id();
+        assert_eq!(nonce_for(&key, mine), nonce_for(&key, mine));
+        // What a forked child would mint: the same key, another id.
+        let mut seen = std::collections::HashSet::new();
+        for id in 1_u32..=4_096 {
+            let nonce = nonce_for(&key, id);
+            assert_eq!(nonce >> 63, 1, "{id}");
+            assert!(seen.insert(nonce), "process {id} repeats a random half");
+        }
+        // Another run of the same process id: another key.
+        assert_ne!(nonce_for(&RandomState::new(), mine), nonce_for(&key, mine));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_random_half_depends_on_this_process() {
+        assert_eq!(process_id(), std::process::id());
     }
 
     #[test]

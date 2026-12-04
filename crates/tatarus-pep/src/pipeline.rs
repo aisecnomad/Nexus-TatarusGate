@@ -9,7 +9,7 @@ use tatarus_core::{OperationId, Outcome, Reason, ReasonKind, Refusal, Stage, Tra
 
 use crate::call::{Call, CallTag, Caller, Target};
 use crate::freshness::Freshness;
-use crate::obligation::Obligation;
+use crate::obligation::{Duty, OrphanSink};
 use crate::ports::{
     AdmissionAnswer, EngineAnswer, EngineReply, Port, PortFailure, Ports, Reservation,
     RevocationView, RouteRules, TokenAnswer, TokenFacts,
@@ -200,7 +200,7 @@ impl<'c> Verified<'c> {
                 freshness,
                 tree_live,
                 reservation,
-                obligation: Obligation::open(),
+                obligation: Duty::open(),
             }),
             Ok(AdmissionAnswer::RateLimited) => refuse(Reason::RateLimited),
             Ok(AdmissionAnswer::CallBudgetExhausted) => refuse(Reason::CallBudgetExhausted),
@@ -224,10 +224,45 @@ pub struct Reserved<'c> {
     freshness: Freshness,
     tree_live: bool,
     reservation: Reservation,
-    obligation: Obligation,
+    obligation: Duty,
 }
 
 impl<'c> Reserved<'c> {
+    /// Names who is told if this call is dropped before it has ended.
+    ///
+    /// The sink stays with the call through every later step, up to the end
+    /// of gate 8. If any of those values is dropped first, the sink receives
+    /// an [`Orphan`](crate::Orphan) that says what to do with the
+    /// reservation and which operation to close, and the drop is not counted
+    /// by [`abandoned`](crate::abandoned). An adapter that waits on its
+    /// dependencies asynchronously should call this before the first wait:
+    /// a caller that hangs up cancels the wait and drops the step.
+    ///
+    /// A refusal or a pause is handed over whole and carries no sink. Read
+    /// its reservation before the next wait.
+    #[must_use = "this call holds a reservation: continue it or abandon it"]
+    pub fn watched(self, sink: OrphanSink) -> Self {
+        let Self {
+            call,
+            tag,
+            token,
+            freshness,
+            tree_live,
+            reservation,
+            obligation,
+        } = self;
+        drop(obligation.discharge());
+        Self {
+            call,
+            tag,
+            token,
+            freshness,
+            tree_live,
+            reservation,
+            obligation: Duty::watched(sink, tag, &call.trace_id, reservation, false),
+        }
+    }
+
     /// Gate 3, second half: the route's require rules.
     ///
     /// A rule that could not be evaluated is a rule that did not hold. The
@@ -257,7 +292,7 @@ impl<'c> Reserved<'c> {
                     freshness,
                     tree_live,
                     reservation,
-                    obligation,
+                    obligation: obligation.engine_can_be_asked(),
                 });
             }
             Ok(RouteRules::Fail) | Err(PortFailure::Malformed) => Reason::RouteForbidden,
@@ -265,7 +300,7 @@ impl<'c> Reserved<'c> {
                 Reason::DependencyUnavailable
             }
         };
-        obligation.discharge();
+        drop(obligation.discharge());
         Err(Refused::local(reason, Stage::Admit, &call.trace_id).releasing(reservation))
     }
 
@@ -273,7 +308,7 @@ impl<'c> Reserved<'c> {
     /// down. Returns the reservation to release.
     #[must_use = "the reservation must be released"]
     pub fn abandon(self) -> Reservation {
-        self.obligation.discharge();
+        drop(self.obligation.discharge());
         self.reservation
     }
 }
@@ -288,7 +323,7 @@ pub struct Admitted<'c> {
     freshness: Freshness,
     tree_live: bool,
     reservation: Reservation,
-    obligation: Obligation,
+    obligation: Duty,
 }
 
 impl Admitted<'_> {
@@ -325,7 +360,7 @@ impl Admitted<'_> {
     /// reservation to release.
     #[must_use = "the reservation must be released"]
     pub fn abandon(self) -> Reservation {
-        self.obligation.discharge();
+        drop(self.obligation.discharge());
         self.reservation
     }
 
@@ -368,7 +403,7 @@ impl Admitted<'_> {
             reservation,
             obligation,
         } = self;
-        obligation.discharge();
+        let watch = obligation.discharge();
         let trace_id = &call.trace_id;
         let not_sent = |reason: Reason, stage: Stage| {
             Refused::local(reason, stage, trace_id)
@@ -397,7 +432,13 @@ impl Admitted<'_> {
                             tree_live && view.tree_predates_heartbeat,
                         ) =>
                     {
-                        return Verdict::Forward(Forward::new(allowed, tag, reservation, trace_id));
+                        return Verdict::Forward(Forward::new(
+                            allowed,
+                            tag,
+                            reservation,
+                            trace_id,
+                            watch,
+                        ));
                     }
                     Ok(_) | Err(_) => Reason::StaleFreshness,
                 };
