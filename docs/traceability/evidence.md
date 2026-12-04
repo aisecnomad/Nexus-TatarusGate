@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 75 of 3,889 requirements have an entry (63 of 2,757 security-critical): 5 full and 70 partial, over 166 named tests.
+Branch `claude/confident-mayer-zdjd86`. 75 of 3,889 requirements have an entry (63 of 2,757 security-critical): 5 full and 70 partial, over 171 named tests.
 
 ## By section
 
@@ -348,15 +348,16 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** `tatarus_token::exchange` mints a child for exactly one resource, named once in its canonical spelling. Along random chains of up to eleven exchanges over seven Registry targets, with scope requests that are sometimes wider than the tree allows and random lifetimes, proofs and taint, every child it mints has a scope within the tree's ceiling and the policy maximum at its audience (and within the parent's scope when the audience is the parent's), no more hops than its parent, and an `exp` between 1 and 60 seconds after its `iat` and never past the tree's end. A second property samples 512 combinations of ceiling, policy maximum, parent scope and request over six scope names: a mint succeeds exactly when the scope asked for is within every bound that applies.
+**Shows.** `tatarus_token::exchange` mints a child for exactly one resource, named once in its canonical spelling. Along random chains of up to eleven exchanges over seven Registry targets, with scope requests that are sometimes wider than the tree allows and random lifetimes, proofs and taint, every child it mints has a scope within the tree's ceiling and the policy maximum at its audience (and within the scope of every earlier token of its lineage at that audience, the parent's included when the audience is the parent's), no more hops than its parent, and an `exp` between 1 and 60 seconds after its `iat` and never past the tree's end. A second property samples 512 combinations of ceiling, policy maximum, parent scope and request over six scope names: a mint succeeds exactly when the scope asked for is within every bound that applies.
 
-**Does not show.** "Never carries more scope than the token it replaces" across two audiences. Rule 12 forbids comparing scope strings across audiences, so a child for another audience is checked against the tree's ceiling for that target, fixed at the root, and not against the parent's string. The properties sample; they do not prove. The token endpoint and the stored txn record are not built. `exchange` takes its parent only as a `VerifiedToken`, which `verify` alone makes, and each parent in these tests is signed and verified first; that the Token Service pins its own keys for that call is configuration that no test here reaches.
+**Does not show.** "Never carries more scope than the token it replaces" across two audiences. Rule 12 forbids comparing scope strings across audiences, so a child for another audience than its parent's is checked against the tree's ceiling and the policy maximum for that target, and against an earlier token of its lineage only if one was for that target, never against the parent's string. The properties sample; they do not prove. The token endpoint and the stored txn record are not built. `exchange` takes its parent only as a `VerifiedToken`, which `verify` alone makes, and each parent in these tests is signed and verified first; that the Token Service pins its own keys for that call is configuration that no test here reaches.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
 - `tatarus-token::exchange_rules::a_mint_succeeds_exactly_when_the_scope_is_within_every_bound`
 - `tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach`
 - `tatarus-token::exchange_rules::a_token_lives_sixty_seconds_at_most`
+- `tatarus-token::exchange_rules::a_round_trip_through_another_audience_never_widens_scope`
 
 ### DEL-010: Access tokens are RFC 9068 JWTs of type at+jwt with an actor chain, signed with ES256
 
@@ -581,14 +582,15 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** The child's scope must be within the policy maximum for the caller at the target and within the tree's ceiling there; at the parent's own audience it must also be within the parent's scope. Otherwise the mint is refused with `ScopeTooWide`, OAuth `invalid_scope`. The oracle property checks both directions over sampled combinations: no wider scope is minted, and no scope within every bound is refused.
+**Shows.** The child's scope must be within the policy maximum for the caller at the target, within the tree's ceiling there, and within the scope that the nearest earlier token of its lineage held at the target: the parent's, at the parent's own audience, or an earlier token's, when the lineage reached the target before. Otherwise the mint is refused with `ScopeTooWide`, OAuth `invalid_scope`. The oracle property checks both directions over 512 sampled combinations, including a lineage that reached the requested audience earlier: no wider scope is minted, and no scope within every bound is refused.
 
-**Does not show.** The policy maximum is an input (`Target::policy_max`). `tatarus-registry` computes the maximum grants of an agent, but this crate does not call it. Across audiences the parent's scope string is not compared (rule 12, DEL-072). The typed grants of rule 12 are not built.
+**Does not show.** The policy maximum is an input (`Target::policy_max`). `tatarus-registry` computes the maximum grants of an agent, but this crate does not call it. The lineage record is an input as well: that the Token Service stores each child's record under its `jti` and reads the parent's back is not built. The typed grants of rule 12 are not built.
 
 Tests:
 - `tatarus-token::exchange_rules::a_mint_succeeds_exactly_when_the_scope_is_within_every_bound`
 - `tatarus-token::exchange_rules::scope_never_passes_the_trees_ceiling_or_the_policy_maximum`
 - `tatarus-token::exchange_rules::at_the_same_audience_the_child_never_holds_more_than_its_parent`
+- `tatarus-token::exchange_rules::a_round_trip_through_another_audience_never_widens_scope`
 
 ### DEL-044: Rule 4: a tree's reachable target set is fixed at the root and can only shrink
 
@@ -725,14 +727,19 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Along random chains, compared with its parent, a child never has more hops, never a scope outside the tree's ceiling, and never an `exp` past the tree's end, and its `sub`, `txn` and earlier actors are unchanged. At the parent's own audience the child's scope is within the parent's. A scope the parent holds at one audience gains nothing at another.
+**Shows.** Along random chains (hop budget 2 or 3, agents with two scope names), compared with its parent, a child never has more hops, never a scope outside the tree's ceiling, and never an `exp` past the tree's end, and its `sub`, `txn` and earlier actors are unchanged. At its own audience, every child's scope is within the scope of every earlier token of its lineage at that audience, and the lineage record it is minted with equals, for each audience, the nearest token's scope as the test works it out from the tokens. A round trip through another audience gains nothing: the reconciler's token holds `agent:invoke`, the summariser delegates back, and `agent:invoke agent:admin` or `agent:admin` at the reconciler is refused (`ScopeTooWide`) although the ceiling and the policy maximum there allow both. Two children of one token do not narrow each other, and the tree's ceiling is unchanged. A lineage record kept for another `jti`, naming another scope or none at the parent's audience, or naming more audiences than the parent's actor chain allows, is refused (`LineageMismatch`); a caller that is not the audience is refused for that first. A scope the parent holds at one audience gains nothing at another. Removing any one of these checks, or the child's own entry in its record, makes at least one of these tests fail.
 
-**Does not show.** Across audiences, "more" is judged against the tree's ceiling for the target, not the parent's scope string, because rule 12 forbids comparing strings across audiences. So the statement holds only as far as the ceiling captures what the root granted. Typed grants (DEL-071) are not built.
+**Does not show.** That the Token Service stores each child's lineage record under its `jti` in the mint transaction, and answers 503 when it cannot read the parent's: the store is not built. The record is the only memory of what earlier tokens held, so a lost record treated as a new lineage would allow the widening again; the test shows that it does. Lifetime is not compared with the parent's (DEL-074 records why that cap was rejected). Typed grants (DEL-071) are not built.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
 - `tatarus-token::exchange_rules::at_the_same_audience_the_child_never_holds_more_than_its_parent`
 - `tatarus-token::exchange_rules::a_scope_string_grants_nothing_at_another_audience`
+- `tatarus-token::exchange_rules::a_round_trip_through_another_audience_never_widens_scope`
+- `tatarus-token::exchange_rules::sibling_branches_do_not_narrow_each_other`
+- `tatarus-token::exchange_rules::the_lineage_record_must_be_the_parents`
+- `tatarus-token::lib::lineage::tests::a_child_replaces_the_scope_at_its_audience_and_keeps_the_rest`
+- `tatarus-token::lib::lineage::tests::a_stored_record_is_one_scope_for_each_audience_and_never_too_many`
 
 ### DEL-068: Rule 11: no mint toward an external sink for a tainted tree holding sensitive data without approval
 
@@ -761,7 +768,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** When the requested audience is not the parent's, the parent's scope plays no part: the oracle property mints exactly when the request is within the ceiling and the policy maximum at the requested audience. A parent holding `hook:send` at one audience does not let a child have `hook:send` at the partner hook, where the tree's ceiling lacks it. Scope is never copied from the parent: a request with no scope is refused (`MalformedScope`).
+**Shows.** When the requested audience is not the parent's, the parent's scope plays no part: the oracle property mints exactly when the request is within the ceiling and the policy maximum at the requested audience. A parent holding `hook:send` at one audience does not let a child have `hook:send` at the partner hook, where the tree's ceiling lacks it. Scope is never copied from the parent: a request with no scope is refused (`MalformedScope`). A scope is compared only with scopes held at the same audience: the ceiling and the policy maximum there, and the scope an earlier token of the lineage held there, never a token's scope at another audience.
 
 **Does not show.** The typed grants that rule 12 checks narrowing on (DEL-071). The comparison here is between scope names at one audience.
 

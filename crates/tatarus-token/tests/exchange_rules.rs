@@ -30,8 +30,9 @@ use tatarus_crypto::jws::sign_compact;
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller, Confirmation, DelegationClaims, ExchangeContext,
-    ExchangeError, ExchangeRequest, IssuerKeys, MAX_ACTOR_DEPTH, MAX_TOKEN_LEN, Minted, Scope,
-    SigningError, Target, TokenError, TreeRecord, TreeSpec, VerifiedToken, exchange, sign, verify,
+    ExchangeError, ExchangeRequest, IssuerKeys, Lineage, MAX_ACTOR_DEPTH, MAX_TOKEN_LEN, Minted,
+    Scope, SigningError, Target, TokenError, TreeRecord, TreeSpec, VerifiedToken, exchange, sign,
+    verify,
 };
 
 /// The example token's `iat`.
@@ -282,11 +283,37 @@ impl World {
         }
     }
 
-    /// Runs one exchange with the context the Token Service would build.
+    /// Runs one exchange from `parent` as the first token of its lineage,
+    /// which every parent written out by hand in these tests is.
     fn run(
         &self,
         caller: &Caller,
         parent: &DelegationClaims,
+        request: &ExchangeRequest,
+        now: UnixMillis,
+    ) -> Result<Minted, ExchangeError> {
+        self.run_in(caller, parent, &Lineage::root(parent), request, now)
+    }
+
+    /// Runs one exchange from a token this world minted, with the lineage
+    /// record its mint returned.
+    fn run_from(
+        &self,
+        caller: &Caller,
+        parent: &Minted,
+        request: &ExchangeRequest,
+        now: UnixMillis,
+    ) -> Result<Minted, ExchangeError> {
+        self.run_in(caller, &parent.claims, &parent.lineage, request, now)
+    }
+
+    /// Runs one exchange with the context the Token Service would build,
+    /// with `lineage` as the record it read for the parent.
+    fn run_in(
+        &self,
+        caller: &Caller,
+        parent: &DelegationClaims,
+        lineage: &Lineage,
         request: &ExchangeRequest,
         now: UnixMillis,
     ) -> Result<Minted, ExchangeError> {
@@ -304,6 +331,7 @@ impl World {
             audience_identity: self.registry.get(&parent.aud).map(|(w, _)| &w.spiffe),
             target,
             tree: &self.tree,
+            lineage,
             taint: self.taint,
             revoked: self.revoked,
         };
@@ -358,12 +386,12 @@ fn the_specifications_example_chain_is_minted() {
     // Hop 2: the reconciler, delegated to by an agent, proves itself and
     // calls the ERP tool. A tool server spends no hop.
     let world = World {
-        tree: first.tree,
+        tree: first.tree.clone(),
         ..world
     };
     let reconciler = world.caller(RECONCILER, ActorProof::AgentProven);
     let second = world
-        .run(&reconciler, &first.claims, &ask(ERP, "ledger:read"), NOW)
+        .run_from(&reconciler, &first, &ask(ERP, "ledger:read"), NOW)
         .unwrap();
     let claims = &second.claims;
 
@@ -759,6 +787,7 @@ fn a_token_too_long_for_any_reader_is_never_minted() {
     parent.aud = uri(RECONCILER);
     parent.act = ActorChain::from_actors((1..MAX_ACTOR_DEPTH).map(long).collect());
     parent.hops_left = 1;
+    let lineage = Lineage::root(&parent);
     let parent = verified(&parent);
     let mut caller = world.caller(RECONCILER, ActorProof::AgentProven);
     caller.spiffe_id = long(0);
@@ -777,6 +806,7 @@ fn a_token_too_long_for_any_reader_is_never_minted() {
         audience_identity: Some(&caller.spiffe_id),
         target: Some(&target),
         tree: &world.tree,
+        lineage: &lineage,
         taint: world.taint,
         revoked: false,
     };
@@ -860,6 +890,7 @@ fn exactly_one_canonical_resource_the_tree_may_reach() {
 fn the_registry_record_must_be_for_the_resource_asked_for() {
     let world = World::new();
     let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let lineage = Lineage::root(&world.root());
     let ctx = ExchangeContext {
         issuer: &world.issuer,
         jti: &world.jti,
@@ -867,6 +898,7 @@ fn the_registry_record_must_be_for_the_resource_asked_for() {
         audience_identity: Some(&world.workload(COORDINATOR).spiffe),
         target: Some(world.target(ERP)),
         tree: &world.tree,
+        lineage: &lineage,
         taint: world.taint,
         revoked: false,
     };
@@ -1031,6 +1063,200 @@ fn a_scope_string_grants_nothing_at_another_audience() {
     assert_eq!(
         refused(world.run(&coordinator, &parent, &ask(PARTNER, "hook:send"), NOW)),
         ExchangeError::ScopeTooWide
+    );
+}
+
+/// Finding 3 of the read in ledger comment 7420242981. With a hop budget of
+/// three, the reconciler's token holds `agent:invoke`. The reconciler
+/// delegates to the summariser, and the summariser delegates back. The second
+/// token for the reconciler is compared with the first, which its lineage
+/// holds, and not only with its parent, which was for the summariser.
+#[test]
+fn a_round_trip_through_another_audience_never_widens_scope() {
+    let mut world = World::with_spec(|spec| {
+        spec.hop_budget = Some(3);
+        spec.targets
+            .insert(uri(RECONCILER), scope("agent:invoke agent:admin"));
+    });
+    world
+        .registry
+        .get_mut(&uri(RECONCILER))
+        .unwrap()
+        .1
+        .policy_max = scope("agent:invoke agent:admin");
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let reconciler = world.caller(RECONCILER, ActorProof::AgentProven);
+    let summariser = world.caller(SUMMARISER, ActorProof::AgentProven);
+
+    let a = world
+        .run(
+            &coordinator,
+            &world.root(),
+            &ask(RECONCILER, "agent:invoke"),
+            NOW,
+        )
+        .unwrap();
+    world.tree = a.tree.clone();
+    let b = world
+        .run_from(&reconciler, &a, &ask(SUMMARISER, "summary:create"), NOW)
+        .unwrap();
+    world.tree = b.tree.clone();
+
+    // The child's record is the parent's, with the child's own scope.
+    assert_eq!(b.lineage.jti(), &b.claims.jti);
+    assert_eq!(b.lineage.len(), 3);
+    assert_eq!(
+        b.lineage.scope_at(&uri(COORDINATOR)),
+        Some(&world.root().scope)
+    );
+    assert_eq!(
+        b.lineage.scope_at(&uri(RECONCILER)),
+        Some(&scope("agent:invoke"))
+    );
+    assert_eq!(
+        b.lineage.scope_at(&uri(SUMMARISER)),
+        Some(&scope("summary:create"))
+    );
+
+    for wider in ["agent:invoke agent:admin", "agent:admin"] {
+        assert_eq!(
+            refused(world.run_from(&summariser, &b, &ask(RECONCILER, wider), NOW)),
+            ExchangeError::ScopeTooWide,
+            "{wider}"
+        );
+    }
+    let c = world
+        .run_from(&summariser, &b, &ask(RECONCILER, "agent:invoke"), NOW)
+        .unwrap();
+    assert_eq!(c.claims.scope, scope("agent:invoke"));
+    assert_eq!(c.claims.hops_left, 0);
+
+    // The record is what refuses: the same parent as the first token of a new
+    // lineage gets the wider scope. That is why a record the Token Service
+    // cannot read is an outage and never a new lineage.
+    assert!(
+        world
+            .run(
+                &summariser,
+                &b.claims,
+                &ask(RECONCILER, "agent:invoke agent:admin"),
+                NOW
+            )
+            .is_ok()
+    );
+}
+
+/// Two children of one token are not in each other's lineage, so a narrow
+/// grant on one branch never narrows the other, and no tree-wide ceiling is
+/// lowered. Each branch stays within what its own lineage held.
+#[test]
+fn sibling_branches_do_not_narrow_each_other() {
+    let mut world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let reconciler = world.caller(RECONCILER, ActorProof::AgentProven);
+    let erp = world.caller(ERP, ActorProof::AgentProven);
+    let a = world
+        .run(
+            &coordinator,
+            &world.root(),
+            &ask(RECONCILER, "agent:invoke"),
+            NOW,
+        )
+        .unwrap();
+    world.tree = a.tree.clone();
+    let narrow = world
+        .run_from(&reconciler, &a, &ask(ERP, "ledger:read"), NOW)
+        .unwrap();
+    world.tree = narrow.tree.clone();
+    let wide = world
+        .run_from(&reconciler, &a, &ask(ERP, "ledger:read ledger:write"), NOW)
+        .unwrap();
+    world.tree = wide.tree.clone();
+    assert_eq!(wide.claims.scope, scope("ledger:read ledger:write"));
+    assert_eq!(
+        world.tree.ceiling(&uri(ERP)),
+        Some(&world.target(ERP).policy_max)
+    );
+
+    let both = ask(ERP, "ledger:read ledger:write");
+    assert_eq!(
+        refused(world.run_from(&erp, &narrow, &both, NOW)),
+        ExchangeError::ScopeTooWide
+    );
+    assert!(world.run_from(&erp, &wide, &both, NOW).is_ok());
+}
+
+#[test]
+fn the_lineage_record_must_be_the_parents() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let reconciler = world.caller(RECONCILER, ActorProof::AgentProven);
+    let a = world
+        .run(
+            &coordinator,
+            &world.root(),
+            &ask(RECONCILER, "agent:invoke"),
+            NOW,
+        )
+        .unwrap();
+    let request = ask(ERP, "ledger:read");
+    let record = |jti: &Jti, entries: &[(&str, &str)]| {
+        Lineage::new(
+            jti.clone(),
+            entries.iter().map(|(aud, held)| (uri(aud), scope(held))),
+        )
+        .unwrap()
+    };
+    let other = Jti::parse("7f4b7d20-9a11-4e82-8019-b3f2a1c0d5e6").unwrap();
+    let jti = &a.claims.jti;
+    let wrong = [
+        // Kept for another token.
+        record(
+            &other,
+            &[(COORDINATOR, "agent:invoke"), (RECONCILER, "agent:invoke")],
+        ),
+        // Another scope at the parent's own audience.
+        record(
+            jti,
+            &[
+                (COORDINATOR, "agent:invoke"),
+                (RECONCILER, "agent:invoke agent:admin"),
+            ],
+        ),
+        // Nothing at the parent's own audience.
+        record(jti, &[(COORDINATOR, "agent:invoke")]),
+        // More audiences than one exchange after the root can have reached.
+        record(
+            jti,
+            &[
+                (COORDINATOR, "agent:invoke"),
+                (RECONCILER, "agent:invoke"),
+                (ERP, "ledger:read ledger:write"),
+            ],
+        ),
+    ];
+    for lineage in &wrong {
+        assert_eq!(
+            refused(world.run_in(&reconciler, &a.claims, lineage, &request, NOW)),
+            ExchangeError::LineageMismatch,
+            "{lineage:?}"
+        );
+    }
+    assert_eq!(
+        &a.lineage,
+        &record(
+            jti,
+            &[(COORDINATOR, "agent:invoke"), (RECONCILER, "agent:invoke")]
+        )
+    );
+    assert!(world.run_from(&reconciler, &a, &request, NOW).is_ok());
+
+    // A caller that is not the parent's audience is refused for that first,
+    // and learns nothing about the record.
+    let erp = world.caller(ERP, ActorProof::AgentProven);
+    assert_eq!(
+        refused(world.run_in(&erp, &a.claims, &wrong[0], &request, NOW)),
+        ExchangeError::NotAudience
     );
 }
 
@@ -1232,9 +1458,10 @@ fn the_call_budget_is_spent_one_mint_at_a_time() {
 // ---------------------------------------------------------------------------
 // What a caller is told.
 
-const ALL_ERRORS: [ExchangeError; 20] = [
+const ALL_ERRORS: [ExchangeError; 21] = [
     ExchangeError::Revoked,
     ExchangeError::WrongTree,
+    ExchangeError::LineageMismatch,
     ExchangeError::TreeEnded,
     ExchangeError::TreeSuspended,
     ExchangeError::ParentExpired,
@@ -1262,6 +1489,7 @@ fn every_refusal_maps_to_one_reason_and_one_oauth_code() {
         match e {
             E::Revoked => (Reason::Revoked, "invalid_request"),
             E::WrongTree => (Reason::InvalidToken, "invalid_request"),
+            E::LineageMismatch => (Reason::InvalidToken, "invalid_request"),
             E::TreeEnded => (Reason::TreeExpired, "invalid_request"),
             E::TreeSuspended => (Reason::TreeSuspended, "invalid_request"),
             E::ParentExpired => (Reason::InvalidToken, "invalid_request"),
@@ -1337,8 +1565,10 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
     /// The oracle: a mint succeeds exactly when the scope asked for is within
-    /// the tree's ceiling, the policy maximum and, at the parent's own
-    /// audience, the parent's scope. Never more, and never less.
+    /// the tree's ceiling, the policy maximum and the scope the nearest
+    /// earlier token of the lineage held at the requested audience: the
+    /// parent's, at its own audience, or an earlier token's, when the lineage
+    /// reached the other audience before. Never more, and never less.
     #[test]
     fn a_mint_succeeds_exactly_when_the_scope_is_within_every_bound(
         ceiling in 1u8..64,
@@ -1346,6 +1576,7 @@ proptest! {
         held in 1u8..64,
         asked in 1u8..64,
         same_audience in any::<bool>(),
+        earlier in proptest::option::of(1u8..64),
     ) {
         let (ceiling, policy, held, asked) =
             (subset(ceiling).unwrap(), subset(policy).unwrap(), subset(held).unwrap(), subset(asked).unwrap());
@@ -1371,12 +1602,20 @@ proptest! {
         let mut parent = world.root();
         parent.aud = here.clone();
         parent.scope = held.clone();
+        // One exchange in, so the lineage may name a second audience.
+        parent.act = Some(ActorChain::new(world.workload(COORDINATOR).spiffe.clone()));
+        let earlier = earlier.map(|mask| subset(mask).unwrap());
+        let mut entries = vec![(here.clone(), held.clone())];
+        entries.extend(earlier.clone().map(|scope| (there.clone(), scope)));
+        let lineage = Lineage::new(parent.jti.clone(), entries).unwrap();
         let caller = world.caller(here.as_str(), ActorProof::AgentProven);
-        let result = world.run(&caller, &parent, &ask(requested.as_str(), &asked.to_claim()), NOW);
+        let request = ask(requested.as_str(), &asked.to_claim());
+        let result = world.run_in(&caller, &parent, &lineage, &request, NOW);
 
+        let held_there = if same_audience { Some(&held) } else { earlier.as_ref() };
         let allowed = asked.is_within(&ceiling)
             && asked.is_within(&policy)
-            && (!same_audience || asked.is_within(&held));
+            && held_there.is_none_or(|held| asked.is_within(held));
         match result {
             Ok(minted) => {
                 prop_assert!(allowed);
@@ -1400,11 +1639,26 @@ proptest! {
         ),
         untrusted_content in any::<bool>(),
         sensitive_data in any::<bool>(),
+        hop_budget in 2u8..=3,
     ) {
-        let mut world = World::with_spec(|spec| spec.lifetime = Some(secs(1800)));
+        // The agents may be given two names, so that a token for an agent can
+        // ask for more than an earlier one held there.
+        let agents = "agent:invoke agent:admin";
+        let mut world = World::with_spec(|spec| {
+            spec.lifetime = Some(secs(1800));
+            spec.hop_budget = Some(hop_budget);
+            for agent in [COORDINATOR, RECONCILER] {
+                spec.targets.insert(uri(agent), scope(agents));
+            }
+        });
+        for agent in [COORDINATOR, RECONCILER] {
+            world.registry.get_mut(&uri(agent)).unwrap().1.policy_max = scope(agents);
+        }
         world.taint = TaintView::Known(TaintFlags { untrusted_content, sensitive_data });
         let root = world.root();
         let mut parent = root.clone();
+        let mut lineage = Lineage::root(&root);
+        let mut history = vec![root.clone()];
         let mut now = NOW;
 
         for (pick, mask, widen, lifetime, proven, wait) in steps {
@@ -1430,7 +1684,7 @@ proptest! {
             let caller_resource = parent.aud.as_str().to_owned();
             let caller = world.caller(&caller_resource, proof);
 
-            let Ok(minted) = world.run(&caller, &parent, &request, now) else {
+            let Ok(minted) = world.run_in(&caller, &parent, &lineage, &request, now) else {
                 continue;
             };
             let child = &minted.claims;
@@ -1438,9 +1692,24 @@ proptest! {
             prop_assert!(child.scope.is_within(&ceiling));
             prop_assert!(child.scope.is_within(&target.policy_max));
             prop_assert!(!child.scope.contains_any(&target.destructive));
-            if child.aud == parent.aud {
-                prop_assert!(child.scope.is_within(&parent.scope));
+            // Rules 9 and 12 along the lineage: at its own audience, no token
+            // holds more than any earlier token of its lineage held there.
+            for earlier in history.iter().filter(|earlier| earlier.aud == child.aud) {
+                prop_assert!(child.scope.is_within(&earlier.scope));
             }
+            // The child's record is, for each audience, the scope of the
+            // nearest token there, worked out here from the tokens themselves.
+            let mut nearest = BTreeMap::new();
+            for token in history.iter().chain([child]) {
+                nearest.insert(token.aud.clone(), token.scope.clone());
+            }
+            let recorded: BTreeMap<ResourceUri, Scope> = minted
+                .lineage
+                .entries()
+                .map(|(aud, scope)| (aud.clone(), scope.clone()))
+                .collect();
+            prop_assert_eq!(recorded, nearest);
+            prop_assert_eq!(minted.lineage.jti(), &child.jti);
             prop_assert!(!(target.external_sink && world.taint.effective().is_exfiltration_risk()));
             let spent = u8::from(target.kind.spends_hop());
             prop_assert_eq!(child.hops_left + spent, parent.hops_left);
@@ -1465,7 +1734,9 @@ proptest! {
             prop_assert_eq!(child.approval, None);
             prop_assert_eq!(minted.tree.calls_made(), world.tree.calls_made() + 1);
 
+            history.push(minted.claims.clone());
             parent = minted.claims;
+            lineage = minted.lineage;
             world.tree = minted.tree;
         }
     }

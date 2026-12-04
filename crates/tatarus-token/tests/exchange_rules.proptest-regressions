@@ -11,3 +11,5 @@ cc 79e68378e5fd7a488befcf667656b4be0e2b6aa68ce1afa717ee73786a132750 # shrinks to
 cc 06ea5053c35e6dd39bdb093914463dffa236dee10e74713d0e3ff30d2d2fb1df # shrinks to steps = [(2, 162, false, 17, false, 0), (2, 246, false, 1, true, 0)], untrusted_content = false, sensitive_data = false
 cc 2b4b84fc6e98331431d51929c6c18b3066c44730e3e2c850129ea77d3882f814 # shrinks to ceiling = 16, policy = 16, held = 32, asked = 16, same_audience = false
 cc d7353cce266e6be93a517e6385d1f13dd4862419e33d2996f9a681c60985e7bd # shrinks to steps = [(3, 103, false, 1, false, 0)], untrusted_content = true, sensitive_data = true
+cc 7db73218e050a8f9eb14abeb460b1408e36116e3860006c4269ee4d357fb4832 # shrinks to ceiling = 43, policy = 43, held = 1, asked = 40, same_audience = false, earlier = Some(1)
+cc 5630ed75ec2f8e664d016e9624acaef89e460a0bafccab79fc982c54ef17a2f4 # shrinks to steps = [(5, 35, false, 23, false, 0), (0, 29, false, 2, true, 0)], untrusted_content = false, sensitive_data = false, hop_budget = 2

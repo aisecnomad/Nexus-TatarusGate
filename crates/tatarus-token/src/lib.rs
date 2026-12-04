@@ -6,15 +6,26 @@
 //! those rules as one pure function, [`exchange`], over values the service
 //! has already established: the parent token as [`verify`] accepted it, the
 //! caller as mutual TLS or the agent's own proof identified it, the
-//! Registry's facts about the target, the tree's record, its taint and the
-//! revocation list. It reads no clock, key, file or network, so every
-//! decision is a function of its inputs.
+//! Registry's facts about the target, the tree's record, the parent's
+//! lineage record, the tree's taint and the revocation list. It reads no
+//! clock, key, file or network, so every decision is a function of its
+//! inputs.
 //!
 //! [`exchange`] gives back the child's claims together with the tree's record
-//! with the call charged, never one without the other. The service writes the
-//! record in the same transaction as its mint log and signs the token only
-//! after that commits, so a token never exists for a call the tree's budget
-//! does not show.
+//! with the call charged and the child's lineage record, never one without
+//! the others. The service writes both records in the same transaction as its
+//! mint log and signs the token only after that commits, so a token never
+//! exists for a call the tree's budget does not show.
+//!
+//! # Scope along a lineage
+//!
+//! A scope is compared only at one audience (exchange rule 12), and a child
+//! never holds more than its parent (rule 9). A [`Lineage`] holds, for each
+//! audience a token's lineage reached, the scope its nearest token held
+//! there. A child is refused a scope wider than that, wherever in the lineage
+//! the earlier token is, so a round trip through another audience gains
+//! nothing. Sibling branches are not in each other's lineage and never narrow
+//! each other.
 //!
 //! A refusal is an [`ExchangeError`]. The variant stays in the mint log for an
 //! operator. A caller is told only the [`Reason`](tatarus_core::Reason) from
@@ -46,6 +57,10 @@
 //! - **Linked roots** (exchange rule 10), renewal without a live parent token,
 //!   the root token the edge asks for, and the namespaces an enforcement point
 //!   may exchange for. Nothing here mints any of them.
+//! - **Typed grants** (exchange rule 12). Narrowing is checked on scope names:
+//!   a child holds a whole name or none of it. A name cannot yet be narrowed
+//!   to one tool, resource, action or constraint, so a child can be no
+//!   narrower than a name, and never wider than its lineage held.
 //!
 //! These are left to another control until they are built here:
 //!
@@ -65,6 +80,7 @@ mod binding;
 mod claims;
 mod error;
 mod exchange;
+mod lineage;
 mod scope;
 mod signed;
 mod tree;
@@ -76,6 +92,7 @@ pub use error::ExchangeError;
 pub use exchange::{
     ActorProof, CalleeKind, Caller, ExchangeContext, ExchangeRequest, Minted, Target, exchange,
 };
+pub use lineage::{Lineage, LineageError, MAX_LINEAGE_AUDIENCES};
 pub use scope::{MAX_SCOPE_NAMES, Scope, ScopeError};
 pub use signed::{
     IssuerKeys, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TOKEN_LEN, PinError, SigningError, TOKEN_TYPE,

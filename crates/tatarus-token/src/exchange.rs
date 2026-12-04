@@ -10,7 +10,8 @@ use tatarus_core::{
 
 use crate::signed::{fits, within_bounds};
 use crate::{
-    ActorChain, Confirmation, DelegationClaims, ExchangeError, Scope, TreeRecord, VerifiedToken,
+    ActorChain, Confirmation, DelegationClaims, ExchangeError, Lineage, Scope, TreeRecord,
+    VerifiedToken,
 };
 
 /// The least time a token is minted to live, counted from the moment of the
@@ -148,6 +149,11 @@ pub struct ExchangeContext<'a> {
     pub target: Option<&'a Target>,
     /// The tree's record, read under the parent's `txn`.
     pub tree: &'a TreeRecord,
+    /// The parent's lineage record, read from the mint log under the parent's
+    /// `jti`. A record that could not be read is an outage, and never
+    /// [`Lineage::root`] in its place: a new lineage would forget what the
+    /// earlier tokens held.
+    pub lineage: &'a Lineage,
     /// The tree's authoritative taint record. Missing, unsigned or stale is
     /// [`TaintView::Unknown`], which counts as fully tainted.
     pub taint: TaintView,
@@ -170,6 +176,11 @@ pub struct Minted {
     /// and this one starts again from the read; signing first would let two
     /// concurrent exchanges spend one call.
     pub tree: TreeRecord,
+    /// The child's lineage record: the parent's, with the child's own scope
+    /// at its audience. The Token Service stores it under the child's `jti`
+    /// in the same transaction, and reads it back when the child is exchanged
+    /// in turn.
+    pub lineage: Lineage,
 }
 
 /// Applies the exchange rules to `parent` and `request` at `now`.
@@ -229,6 +240,18 @@ pub fn exchange(
     if parent.txn != *tree.txn() || parent.sub != *tree.sub() {
         return Err(ExchangeError::WrongTree);
     }
+    // The lineage record is the parent's: kept under its `jti`, naming its
+    // own scope at its own audience, and no longer than the parent's actor
+    // chain allows, since each exchange adds one actor and at most one
+    // audience. The last condition keeps the child's record within
+    // MAX_LINEAGE_AUDIENCES.
+    let depth = parent.act.as_ref().map_or(0, ActorChain::depth);
+    if ctx.lineage.jti() != &parent.jti
+        || ctx.lineage.scope_at(&parent.aud) != Some(&parent.scope)
+        || ctx.lineage.len() > depth.saturating_add(1)
+    {
+        return Err(ExchangeError::LineageMismatch);
+    }
 
     // The tree's state (rule 7, live lineage, and the call budget).
     if ctx.revoked {
@@ -267,14 +290,22 @@ pub fn exchange(
         parent.hops_left
     };
 
-    // Rules 4, 9 and 12: scope narrows, compared only at one audience.
+    // Rules 4, 9 and 12: scope narrows, and is compared only at one audience:
+    // with the tree's ceiling and the policy maximum at the target, and with
+    // the scope of the nearest earlier token of this lineage that was for the
+    // target. When the target is the parent's own audience, that token is the
+    // parent. A round trip through another audience therefore never widens
+    // what the lineage held at this one.
     let scope = request
         .scope
         .as_deref()
         .ok_or(ExchangeError::MalformedScope)
         .and_then(|text| Scope::parse(text).map_err(|_| ExchangeError::MalformedScope))?;
-    let within_parent = target.resource != parent.aud || scope.is_within(&parent.scope);
-    if !scope.is_within(ceiling) || !scope.is_within(&target.policy_max) || !within_parent {
+    let within_lineage = ctx
+        .lineage
+        .scope_at(&target.resource)
+        .is_none_or(|earlier| scope.is_within(earlier));
+    if !scope.is_within(ceiling) || !scope.is_within(&target.policy_max) || !within_lineage {
         return Err(ExchangeError::ScopeTooWide);
     }
 
@@ -338,10 +369,14 @@ pub fn exchange(
 
     let mut charged = tree.clone();
     charged.record_exchange(now, caller.proof == ActorProof::AgentProven);
+    let lineage = ctx
+        .lineage
+        .child(claims.jti.clone(), claims.aud.clone(), claims.scope.clone());
 
     Ok(Minted {
         claims,
         tree: charged,
+        lineage,
     })
 }
 

@@ -18,6 +18,13 @@ pub enum ExchangeError {
     /// the tree's record.
     #[error("the parent token is not of this tree")]
     WrongTree,
+    /// The lineage record read for the parent is not the parent's: it is kept
+    /// for another `jti`, names another scope at the parent's audience, or
+    /// names more audiences than the parent's actor chain allows. The mint
+    /// log disagrees with a token the issuer signed, which an operator must
+    /// look at.
+    #[error("the lineage record is not the parent token's")]
+    LineageMismatch,
     /// The tree's lifetime or the user's session has ended, or less than a
     /// second of it remains.
     #[error("the tree has ended")]
@@ -65,8 +72,9 @@ pub enum ExchangeError {
     #[error("malformed scope")]
     MalformedScope,
     /// The scope asked for is wider than the tree's ceiling at the target, the
-    /// policy maximum for this actor there, or, at the same audience, the
-    /// parent's scope.
+    /// policy maximum for this actor there, or the scope of the nearest
+    /// earlier token of the parent's lineage that was for the target (the
+    /// parent itself, when the target is its audience).
     #[error("the scope is wider than allowed")]
     ScopeTooWide,
     /// The mint needs an approval: the scope includes one the Registry marks
@@ -99,6 +107,7 @@ impl ExchangeError {
         match self {
             Self::Revoked => Reason::Revoked,
             Self::WrongTree
+            | Self::LineageMismatch
             | Self::ParentExpired
             | Self::ParentOutOfBounds
             | Self::ParentAudienceRemoved
@@ -132,6 +141,7 @@ impl ExchangeError {
             Self::CallerNotRegistered => "invalid_client",
             Self::Revoked
             | Self::WrongTree
+            | Self::LineageMismatch
             | Self::TreeEnded
             | Self::TreeSuspended
             | Self::ParentExpired
