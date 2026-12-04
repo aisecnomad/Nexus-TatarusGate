@@ -186,8 +186,8 @@ pub(crate) struct Script {
     /// Whether the Engine's reply carries the tag of the call it was asked
     /// about. `false` scripts a reply about some other call.
     pub(crate) echo: bool,
-    /// The state of the revocation copy when the Engine's reply arrives.
-    pub(crate) now: Freshness,
+    /// The current revocation answer after the Engine replies.
+    pub(crate) at_dispatch: Port<RevocationView>,
     pub(crate) asked: Vec<&'static str>,
 }
 
@@ -200,7 +200,7 @@ impl Script {
             rules: Ok(RouteRules::Pass),
             engine: Ok(allow(harmless_tool())),
             echo: true,
-            now: Freshness::Fresh,
+            at_dispatch: copy_in(Freshness::Fresh),
             asked: Vec::new(),
         }
     }
@@ -269,13 +269,21 @@ impl Ports<&'static str> for Script {
             .map(|answer| EngineReply { tag, answer })
     }
 
-    fn freshness_now(&mut self, _: &Call<'_>) -> Freshness {
-        assert_eq!(
-            self.asked.last(),
-            Some(&"engine"),
-            "the current state is read once the Engine has replied"
-        );
-        self.now
+    fn revocation_at_dispatch(
+        &mut self,
+        call: &Call<'_>,
+        token: Option<&TokenFacts>,
+        operation: &OperationId,
+        target: &Target,
+    ) -> Port<RevocationView> {
+        assert_eq!(token, self.expected_facts(call).as_ref());
+        assert_eq!(self.asked.last(), Some(&"engine"));
+        let Ok(EngineAnswer::Allow(allowed)) = &self.engine else {
+            panic!("dispatch lookup requires an allow");
+        };
+        assert_eq!(operation, &allowed.operation);
+        assert_eq!(target, &allowed.target);
+        self.at_dispatch
     }
 }
 

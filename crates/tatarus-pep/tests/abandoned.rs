@@ -71,7 +71,7 @@ fn refusals_that_owe(call: &Call<'_>) -> Vec<(&'static str, Refused, Budget)> {
             tag: not_echo(step.tag()),
             answer: allow(harmless_tool()),
         });
-        match step.engine(reply, Freshness::Fresh) {
+        match step.engine(reply, |_, _, _| copy_in(Freshness::Fresh)) {
             Verdict::Refuse(refused) => refused,
             other @ (Verdict::Forward(_) | Verdict::Pause(_)) => panic!("not refused: {other:?}"),
         }

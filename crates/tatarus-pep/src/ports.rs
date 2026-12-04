@@ -288,7 +288,14 @@ pub trait Ports<P> {
     /// gate 2 saw and whether the tree counts as live.
     fn engine(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> Port<EngineReply<P>>;
 
-    /// The state of the node's revocation copy now that the Engine has
-    /// replied. Report [`Freshness::Unverified`] if it cannot be read.
-    fn freshness_now(&mut self, call: &Call<'_>) -> Freshness;
+    /// Check the verified caller and the operation's resolved dispatch
+    /// target against the current revocation copy. An unavailable or
+    /// unverifiable lookup stops dispatch.
+    fn revocation_at_dispatch(
+        &mut self,
+        call: &Call<'_>,
+        token: Option<&TokenFacts>,
+        operation: &OperationId,
+        target: &Target,
+    ) -> Port<RevocationView>;
 }
