@@ -1,0 +1,323 @@
+use std::cell::RefCell;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use tatarus_crypto::PublicKey;
+use tatarus_revocation_state::revocation::{
+    Block, Head, Operation, Replica, Selector, monotonic_ns, unix_ms,
+};
+use tokio::io::BufReader;
+use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+
+use crate::transport::{self, Endpoint, Frame, PULL_PAGE_ENTRIES, PULL_TIMEOUT, PullRequest};
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+struct Watch {
+    push: Replica,
+    pull: Replica,
+    selector: Selector,
+    previous: Option<&'static str>,
+    drill_timing: bool,
+}
+
+impl Watch {
+    fn new(
+        cluster: &str,
+        key: PublicKey,
+        selector: Selector,
+        checkpoint: Option<Head>,
+        drill_timing: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            push: Replica::with_checkpoint(cluster, key.clone(), checkpoint.clone())?,
+            pull: Replica::with_checkpoint(cluster, key, checkpoint)?,
+            selector,
+            previous: None,
+            drill_timing,
+        })
+    }
+
+    fn check(&self, now: Instant) -> (Result<(), Block>, &Head) {
+        let (latest, other) = if self.push.head().sequence >= self.pull.head().sequence {
+            (&self.push, &self.pull)
+        } else {
+            (&self.pull, &self.push)
+        };
+        let selectors = std::slice::from_ref(&self.selector);
+        let result = latest.check(selectors, Operation::HighImpact, true, now);
+        let alternative = other.check(selectors, Operation::HighImpact, true, now);
+        // A fresh proof from a behind or forked feed cannot clear the newest head.
+        let result = if matches!(result, Err(Block::Revoked))
+            || matches!(alternative, Err(Block::Revoked))
+        {
+            Err(Block::Revoked)
+        } else if !latest.contains_head(other.head()) {
+            Err(Block::Unavailable)
+        } else if latest.head() == other.head() && alternative.is_ok() {
+            Ok(())
+        } else {
+            result
+        };
+        (result, latest.head())
+    }
+
+    fn report(&mut self) {
+        let (result, head) = self.check(Instant::now());
+        let status = match result {
+            Ok(()) => "clear",
+            Err(Block::Revoked) => "revoked",
+            Err(Block::Unavailable) => "unavailable",
+        };
+        if self.drill_timing || self.previous != Some(status) {
+            let observed_at = if self.drill_timing {
+                monotonic_ns()
+            } else {
+                None
+            };
+            let event = match observed_at {
+                Some(timestamp) => serde_json::json!({
+                    "status": status, "head": head, "monotonic_ns": timestamp
+                }),
+                None => serde_json::json!({ "status": status, "head": head }),
+            };
+            println!("{event}");
+            self.previous = Some(status);
+        }
+    }
+}
+
+pub(crate) async fn run(
+    dir: &Path,
+    cluster: &str,
+    key: PublicKey,
+    selector: Selector,
+    checkpoint: Option<Head>,
+    drill_timing: bool,
+) -> Result<()> {
+    let state = RefCell::new(Watch::new(
+        cluster,
+        key,
+        selector,
+        checkpoint,
+        drill_timing,
+    )?);
+    // Both futures run in this task and borrow state only between I/O operations.
+    tokio::join!(follow_push(dir, &state), poll_pull(dir, &state));
+    Ok(())
+}
+
+async fn follow_push(dir: &Path, state: &RefCell<Watch>) {
+    loop {
+        if let Err(error) = read_stream(dir, state).await {
+            let mut watch = state.borrow_mut();
+            watch.push.require_fresh_heartbeat();
+            watch.report();
+            eprintln!("revocation stream disconnected: {error}");
+        }
+        sleep(REFRESH_INTERVAL).await;
+    }
+}
+
+async fn read_stream(dir: &Path, state: &RefCell<Watch>) -> Result<()> {
+    let head = state.borrow().push.head().clone();
+    let mut io = transport::subscribe(dir, &head).await?;
+    loop {
+        let frame: Frame = transport::read(&mut io).await?;
+        let mut watch = state.borrow_mut();
+        match frame {
+            Frame::Entry(entry) => watch.push.apply_entry(&entry)?,
+            Frame::Heartbeat(heartbeat) => {
+                watch
+                    .push
+                    .apply_heartbeat(&heartbeat, unix_ms()?, Instant::now())?;
+            }
+            Frame::Rejected => bail!("authority rejected the verified resume head"),
+            Frame::More | Frame::Committed(_) => bail!("unexpected message on subscription"),
+        }
+        watch.report();
+    }
+}
+
+async fn poll_pull(dir: &Path, state: &RefCell<Watch>) {
+    let mut polls = interval(REFRESH_INTERVAL);
+    polls.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        polls.tick().await;
+        // Each continuation must advance by a full page of verified records.
+        loop {
+            let result = timeout(PULL_TIMEOUT, read_page(dir, state))
+                .await
+                .context("pull request timed out")
+                .and_then(|result| result);
+            match result {
+                Ok(Page::More) => continue,
+                Ok(Page::Complete) => break,
+                Err(error) => {
+                    let mut watch = state.borrow_mut();
+                    watch.pull.require_fresh_heartbeat();
+                    watch.report();
+                    eprintln!("revocation pull failed: {error}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+enum Page {
+    More,
+    Complete,
+}
+
+async fn read_page(dir: &Path, state: &RefCell<Watch>) -> Result<Page> {
+    let challenge = tatarus_crypto::random::random_array().context("OS entropy unavailable")?;
+    let request = PullRequest {
+        head: state.borrow().pull.head().clone(),
+        challenge,
+    };
+    let mut io = BufReader::new(transport::connect(dir, Endpoint::Pull).await?);
+    transport::write(io.get_mut(), &request).await?;
+    let mut count = 0usize;
+    loop {
+        let frame: Frame = transport::read(&mut io).await?;
+        let mut watch = state.borrow_mut();
+        match frame {
+            Frame::Entry(entry) => {
+                ensure!(count < PULL_PAGE_ENTRIES, "oversized revocation pull page");
+                watch.pull.apply_entry(&entry)?;
+                watch.report();
+                count = count
+                    .checked_add(1)
+                    .context("revocation pull count overflow")?;
+            }
+            Frame::Heartbeat(heartbeat) => {
+                watch.pull.apply_pull_heartbeat(
+                    &heartbeat,
+                    unix_ms()?,
+                    Instant::now(),
+                    request.challenge,
+                )?;
+                watch.report();
+                return Ok(Page::Complete);
+            }
+            Frame::More if count == PULL_PAGE_ENTRIES => return Ok(Page::More),
+            Frame::Rejected => bail!("authority rejected the verified pull head"),
+            Frame::More | Frame::Committed(_) => {
+                bail!("unexpected message in revocation pull response")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tatarus_revocation_state::revocation::{Authority, Kill, Kind};
+    use tatarus_revocation_state::signing_key_from_seed;
+
+    const CLUSTER: &str = "local";
+    const TIME: u64 = 1_796_309_511_000;
+
+    fn selector(value: &str) -> Selector {
+        Selector {
+            tenant: "drill".into(),
+            kind: Kind::Transaction,
+            value: value.into(),
+        }
+    }
+
+    fn kill(value: &str) -> Kill {
+        Kill {
+            selector: selector(value),
+            owner: "test-operator".into(),
+            reason_code: "drill".into(),
+        }
+    }
+
+    #[test]
+    fn healthy_alternative_needs_the_latest_consistent_head() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = dir.path().join("primary");
+        let fork_journal = dir.path().join("fork");
+        let key = signing_key_from_seed(&[91; 32])?;
+        Authority::initialize(&journal)?;
+        Authority::initialize(&fork_journal)?;
+        let mut primary = Authority::open(&journal, CLUSTER, signing_key_from_seed(&[91; 32])?)?;
+        let mut fork = Authority::open(&fork_journal, CLUSTER, signing_key_from_seed(&[91; 32])?)?;
+        let mut watch = Watch::new(
+            CLUSTER,
+            key.public_key(),
+            selector("protected"),
+            None,
+            false,
+        )?;
+
+        let shared = primary.kill(kill("shared"))?;
+        assert_eq!(fork.kill(kill("shared"))?.hash, shared.hash);
+        watch.push.apply_entry(&shared)?;
+        watch.pull.apply_entry(&shared)?;
+        let now = Instant::now();
+        let challenge = [1; 32];
+        watch.pull.apply_pull_heartbeat(
+            &primary.pull_heartbeat(TIME, challenge)?,
+            TIME,
+            now,
+            challenge,
+        )?;
+        assert_eq!(watch.check(now).0, Ok(()));
+
+        watch.push.apply_entry(&primary.kill(kill("primary"))?)?;
+        assert_eq!(watch.check(now).0, Err(Block::Unavailable));
+        watch
+            .push
+            .apply_heartbeat(&primary.heartbeat(TIME + 1)?, TIME + 1, now)?;
+        assert_eq!(watch.check(now).0, Ok(()));
+
+        watch.pull.apply_entry(&fork.kill(kill("fork"))?)?;
+        let challenge = [2; 32];
+        watch.pull.apply_pull_heartbeat(
+            &fork.pull_heartbeat(TIME + 2, challenge)?,
+            TIME + 2,
+            now,
+            challenge,
+        )?;
+        assert_eq!(watch.check(now).0, Err(Block::Unavailable));
+        watch.selector = selector("fork");
+        assert_eq!(watch.check(now).0, Err(Block::Revoked));
+        Ok(())
+    }
+
+    #[test]
+    fn pull_freshness_requires_the_signed_challenge() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = dir.path().join("revocations");
+        let key = signing_key_from_seed(&[92; 32])?;
+        let mut replica = Replica::new(CLUSTER, key.public_key())?;
+        Authority::initialize(&journal)?;
+        let authority = Authority::open(&journal, CLUSTER, key)?;
+        let challenge = [1; 32];
+        let now = Instant::now();
+        let push = authority.heartbeat(TIME)?;
+        let pull = authority.pull_heartbeat(TIME, challenge)?;
+        assert!(
+            replica
+                .apply_pull_heartbeat(&push, TIME, now, challenge)
+                .is_err()
+        );
+        assert!(replica.apply_heartbeat(&pull, TIME, now).is_err());
+        assert!(
+            replica
+                .apply_pull_heartbeat(&pull, TIME, now, [2; 32])
+                .is_err()
+        );
+        replica.apply_pull_heartbeat(&pull, TIME, now, challenge)?;
+        assert!(
+            replica
+                .apply_pull_heartbeat(&pull, TIME, now, challenge)
+                .is_err()
+        );
+        Ok(())
+    }
+}

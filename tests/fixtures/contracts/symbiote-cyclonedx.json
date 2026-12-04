@@ -1,0 +1,192 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "version": 1,
+  "serialNumber": "urn:uuid:cc3c6dd7-36bb-5eb5-8270-47cff0b8f29b",
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "nexus-symbiote",
+          "version": "0.2.0",
+          "publisher": "aisecnomad"
+        }
+      ]
+    },
+    "lifecycles": [
+      {
+        "phase": "pre-build"
+      }
+    ],
+    "component": {
+      "type": "application",
+      "bom-ref": "agent:repository:cdb4ee2aea69cc6a83331bbe",
+      "name": "repository",
+      "description": "Repository agent definition inferred from configuration",
+      "properties": [
+        {
+          "name": "nexus-symbiote:componentType",
+          "value": "agent"
+        },
+        {
+          "name": "nexus-symbiote:trustTier",
+          "value": "unknown"
+        },
+        {
+          "name": "nexus-symbiote:assuranceLevel",
+          "value": "observed"
+        },
+        {
+          "name": "nexus-symbiote:autonomyLevel",
+          "value": "unknown"
+        },
+        {
+          "name": "nexus-symbiote:toolRef",
+          "value": "mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562"
+        },
+        {
+          "name": "nexus-symbiote:component",
+          "value": "{\"assurance_level\":\"observed\",\"authorizations\":[],\"autonomy_level\":null,\"bom_ref\":\"agent:repository:cdb4ee2aea69cc6a83331bbe\",\"claims\":{\"deployment\":{\"assurance\":\"declared\",\"evidence_refs\":[],\"method\":\"not-collected\",\"scope\":\"runtime\",\"unknown_reason\":\"Repository scan cannot identify a running workload\"},\"repository_presence\":{\"assurance\":\"observed\",\"collector\":\"repository-assembler\",\"evidence_refs\":[],\"locator\":\".\",\"method\":\"filesystem-inventory\",\"scope\":\"repository\"}},\"component_type\":\"agent\",\"data_refs\":[],\"deployment_status\":\"unknown\",\"description\":\"Repository agent definition inferred from configuration\",\"guardrail_refs\":[],\"hashes\":{},\"memory_refs\":[],\"model_refs\":[],\"name\":\"repository\",\"prompt_refs\":[],\"properties\":{\"identity_source\":\"repository-path\",\"runtime_use\":\"unknown\"},\"risks\":[],\"skill_refs\":[],\"sub_agent_refs\":[],\"tool_refs\":[\"mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562\"],\"trust_tier\":\"unknown\"}"
+        },
+        {
+          "name": "agentbom:kind",
+          "value": "agent"
+        },
+        {
+          "name": "agentbom:claimsVerifiedByExporter",
+          "value": "false"
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "nexus-symbiote:dependency:relationship",
+        "value": "{\"conditional\":true,\"from\":\"agent:repository:cdb4ee2aea69cc6a83331bbe\",\"to\":\"mcp-client:claude-code\",\"type\":\"configured-with\"}"
+      },
+      {
+        "name": "nexus-symbiote:dependency:relationship",
+        "value": "{\"conditional\":true,\"from\":\"agent:repository:cdb4ee2aea69cc6a83331bbe\",\"to\":\"mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562\",\"type\":\"configured-with\"}"
+      },
+      {
+        "name": "nexus-symbiote:document",
+        "value": "{\"components\":[{\"assurance_level\":\"observed\",\"authorizations\":[],\"autonomy_level\":null,\"bom_ref\":\"agent:repository:cdb4ee2aea69cc6a83331bbe\",\"claims\":{\"deployment\":{\"assurance\":\"declared\",\"evidence_refs\":[],\"method\":\"not-collected\",\"scope\":\"runtime\",\"unknown_reason\":\"Repository scan cannot identify a running workload\"},\"repository_presence\":{\"assurance\":\"observed\",\"collector\":\"repository-assembler\",\"evidence_refs\":[],\"locator\":\".\",\"method\":\"filesystem-inventory\",\"scope\":\"repository\"}},\"component_type\":\"agent\",\"data_refs\":[],\"deployment_status\":\"unknown\",\"description\":\"Repository agent definition inferred from configuration\",\"guardrail_refs\":[],\"hashes\":{},\"memory_refs\":[],\"model_refs\":[],\"name\":\"repository\",\"prompt_refs\":[],\"properties\":{\"identity_source\":\"repository-path\",\"runtime_use\":\"unknown\"},\"risks\":[],\"skill_refs\":[],\"sub_agent_refs\":[],\"tool_refs\":[\"mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562\"],\"trust_tier\":\"unknown\"},{\"assurance_level\":\"declared\",\"bom_ref\":\"mcp-client:claude-code\",\"claims\":{\"repository_presence\":{\"assurance\":\"observed\",\"collector\":\"mcp\",\"evidence_refs\":[],\"locator\":\".mcp.json\",\"method\":\"filesystem-inventory\",\"scope\":\"repository\"}},\"component_type\":\"mcp-client\",\"config_path\":\".mcp.json\",\"hashes\":{},\"host_application\":\"claude-code\",\"name\":\"claude-code MCP client\",\"properties\":{\"collection_mode\":\"static-config\",\"config_paths\":[\".mcp.json\"]},\"risks\":[],\"server_refs\":[\"mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562\"],\"source_path\":\".mcp.json\",\"trust_tier\":\"internal-unverified\"},{\"args\":[],\"assurance_level\":\"declared\",\"bom_ref\":\"mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562\",\"claims\":{\"repository_presence\":{\"assurance\":\"observed\",\"collector\":\"mcp\",\"evidence_refs\":[],\"locator\":\".mcp.json\",\"method\":\"filesystem-inventory\",\"scope\":\"repository\"}},\"component_type\":\"mcp-server\",\"endpoint_url\":\"https://tools.example.invalid\",\"env\":{},\"hashes\":{},\"name\":\"test-fixture\",\"properties\":{\"collection_mode\":\"static-config\",\"declared_fields\":[\"type\",\"url\"],\"endpoint_credentials_omitted\":true,\"launch_arguments_redacted\":false,\"source_values_bound\":false,\"static_config_hash\":\"sha256:847c5cb11bda27bd1ff851e1ed74353480fefd19859163b33c3342b8f10b6752\",\"static_config_hash_profile\":\"nexus-symbiote/mcp-static-config/v4\"},\"risks\":[{\"category\":\"completeness\",\"detail\":\"MCP server 'test-fixture' values not bound in this inventory: endpoint path and query.\",\"recommendation\":\"Set NEXUS_SYMBIOTE_SOURCE_BINDING_KEY during collection to detect changes to these values.\",\"references\":[],\"severity\":\"low\"}],\"source_path\":\".mcp.json\",\"tool_count\":0,\"tool_refs\":[],\"transport\":\"streamable-http\",\"trust_tier\":\"third-party-unsigned\"}],\"dependencies\":[{\"assurance_level\":\"declared\",\"conditions\":\"repository association; runtime use and authority unobserved\",\"relationship\":\"configured-with\",\"source_ref\":\"agent:repository:cdb4ee2aea69cc6a83331bbe\",\"target_ref\":\"mcp-client:claude-code\"},{\"assurance_level\":\"declared\",\"conditions\":\"repository association; runtime use and authority unobserved\",\"relationship\":\"configured-with\",\"source_ref\":\"agent:repository:cdb4ee2aea69cc6a83331bbe\",\"target_ref\":\"mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562\"}],\"metadata\":{\"authors\":[],\"completeness\":{\"assurance_level\":\"observed\",\"collectors_completed\":[\"mcp\",\"model\",\"prompt\",\"rag\",\"registry\",\"shadowscan\",\"a2a\",\"ide_agents\"],\"collectors_requested\":[\"mcp\",\"model\",\"prompt\",\"rag\",\"registry\",\"shadowscan\",\"a2a\",\"ide_agents\"],\"discovery_verification\":{\"commit\":\"unknown\",\"method\":\"none\",\"report_time\":\"unknown\",\"repository\":\"unknown\",\"status\":\"not-applicable\"},\"exclusions\":[\"**/.git\",\"**/.venv\",\"**/__pycache__\",\"**/node_modules\",\"**/venv\",\".git\",\".venv\",\"__pycache__\",\"node_modules\"],\"scan_failures\":[],\"scanner_status\":{\"a2a\":\"complete\",\"ide_agents\":\"complete\",\"mcp\":\"complete\",\"model\":\"complete\",\"prompt\":\"complete\",\"rag\":\"complete\",\"registry\":\"complete\",\"shadowscan\":\"complete\"},\"scope\":\"repository\",\"source_unmapped_count\":0,\"source_unmapped_indexes\":[],\"surfaces_excluded\":[],\"surfaces_scanned\":[\".mcp.json\",\"a2a (no A2A configurations found)\",\"a2a: Python SDK references (heuristic)\",\"ide-agents (no IDE agent configs found)\",\"model-weights (no model files found)\",\"prompts (no instruction files found)\",\"rag (no RAG configuration found)\",\"rag: Python vector-store imports (heuristic)\",\"registry (no AI-related dependencies found)\",\"shadowscan-report (no report found)\",\"skills (no skill or command files found)\"],\"unobserved_surfaces\":[\"runtime\",\"effective-identity\",\"effective-authorization\",\"live-tools\",\"network\"]},\"policy_source\":\"built-in\",\"policy_weakened\":[],\"serial_number\":\"urn:uuid:cc3c6dd7-36bb-5eb5-8270-47cff0b8f29b\",\"spec_version\":\"1.1.0\",\"tool_name\":\"nexus-symbiote\",\"tool_vendor\":\"aisecnomad\",\"tool_version\":\"0.2.0\",\"version\":1}}"
+      },
+      {
+        "name": "nexus-symbiote:documentDigest",
+        "value": "sha256:ad673d0e26c0ccb5efe4e25f6cdc749a58f4fd0471993a1a932ec3e9ea15edb6"
+      },
+      {
+        "name": "nexus-symbiote:lossReport",
+        "value": "{\"admissionAuthority\":false,\"extensionRoundTripComplete\":true,\"itemCoverage\":\"selected-security-fields\",\"items\":[{\"path\":\"\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"agent authority, assurance, and coverage require the Nexus Symbiote extension\",\"severity\":\"info\"},{\"path\":\"/metadata/completeness\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Complete collection coverage and discovery provenance require the extension\",\"severity\":\"warning\"},{\"path\":\"/components/0/claims\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Full agent-specific field semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/components/0/trust_tier\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Full agent-specific field semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/components/0/assurance_level\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Full agent-specific field semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/components/1/claims\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Full agent-specific field semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/components/1/trust_tier\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Full agent-specific field semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/components/1/assurance_level\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Full agent-specific field semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/components/2/claims\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Full agent-specific field semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/components/2/trust_tier\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Full agent-specific field semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/components/2/assurance_level\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Full agent-specific field semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/components/2/risks\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Risk findings are not standard inventory fields; SARIF and VEX output project them separately\",\"severity\":\"warning\"},{\"path\":\"/dependencies/0/relationship\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Complete relationship semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/dependencies/0/assurance_level\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Complete relationship semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/dependencies/0/conditions\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Complete relationship semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/dependencies/1/relationship\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Complete relationship semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/dependencies/1/assurance_level\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Complete relationship semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"},{\"path\":\"/dependencies/1/conditions\",\"preservedIn\":\"nexus-symbiote:document\",\"reason\":\"Complete relationship semantics require the extension; the standard projection may omit or normalize them\",\"severity\":\"warning\"}],\"nativeSemanticsComplete\":false,\"normalizations\":[\"component and dependency collections sorted for deterministic output\",\"valid declared package URLs canonicalized\",\"standard version fields carry exact versions of registry entries and the declared versions of other kinds, up to 1024 characters\"],\"profile\":\"nexus-symbiote-export/v2\",\"sourceDigest\":\"sha256:ad673d0e26c0ccb5efe4e25f6cdc749a58f4fd0471993a1a932ec3e9ea15edb6\",\"target\":\"cyclonedx-1.7\"}"
+      },
+      {
+        "name": "nexus-symbiote:projection",
+        "value": "cyclonedx-1.7/3"
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "application",
+      "bom-ref": "mcp-client:claude-code",
+      "name": "claude-code MCP client",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": ".mcp.json"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "nexus-symbiote:componentType",
+          "value": "mcp-client"
+        },
+        {
+          "name": "nexus-symbiote:trustTier",
+          "value": "internal-unverified"
+        },
+        {
+          "name": "nexus-symbiote:assuranceLevel",
+          "value": "declared"
+        },
+        {
+          "name": "nexus-symbiote:component",
+          "value": "{\"assurance_level\":\"declared\",\"bom_ref\":\"mcp-client:claude-code\",\"claims\":{\"repository_presence\":{\"assurance\":\"observed\",\"collector\":\"mcp\",\"evidence_refs\":[],\"locator\":\".mcp.json\",\"method\":\"filesystem-inventory\",\"scope\":\"repository\"}},\"component_type\":\"mcp-client\",\"config_path\":\".mcp.json\",\"hashes\":{},\"host_application\":\"claude-code\",\"name\":\"claude-code MCP client\",\"properties\":{\"collection_mode\":\"static-config\",\"config_paths\":[\".mcp.json\"]},\"risks\":[],\"server_refs\":[\"mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562\"],\"source_path\":\".mcp.json\",\"trust_tier\":\"internal-unverified\"}"
+        },
+        {
+          "name": "agentbom:kind",
+          "value": "mcp-client"
+        },
+        {
+          "name": "agentbom:claimsVerifiedByExporter",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562",
+      "name": "test-fixture",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": ".mcp.json"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "nexus-symbiote:componentType",
+          "value": "mcp-server"
+        },
+        {
+          "name": "nexus-symbiote:trustTier",
+          "value": "third-party-unsigned"
+        },
+        {
+          "name": "nexus-symbiote:assuranceLevel",
+          "value": "declared"
+        },
+        {
+          "name": "nexus-symbiote:transport",
+          "value": "streamable-http"
+        },
+        {
+          "name": "nexus-symbiote:component",
+          "value": "{\"args\":[],\"assurance_level\":\"declared\",\"bom_ref\":\"mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562\",\"claims\":{\"repository_presence\":{\"assurance\":\"observed\",\"collector\":\"mcp\",\"evidence_refs\":[],\"locator\":\".mcp.json\",\"method\":\"filesystem-inventory\",\"scope\":\"repository\"}},\"component_type\":\"mcp-server\",\"endpoint_url\":\"https://tools.example.invalid\",\"env\":{},\"hashes\":{},\"name\":\"test-fixture\",\"properties\":{\"collection_mode\":\"static-config\",\"declared_fields\":[\"type\",\"url\"],\"endpoint_credentials_omitted\":true,\"launch_arguments_redacted\":false,\"source_values_bound\":false,\"static_config_hash\":\"sha256:847c5cb11bda27bd1ff851e1ed74353480fefd19859163b33c3342b8f10b6752\",\"static_config_hash_profile\":\"nexus-symbiote/mcp-static-config/v4\"},\"risks\":[{\"category\":\"completeness\",\"detail\":\"MCP server 'test-fixture' values not bound in this inventory: endpoint path and query.\",\"recommendation\":\"Set NEXUS_SYMBIOTE_SOURCE_BINDING_KEY during collection to detect changes to these values.\",\"references\":[],\"severity\":\"low\"}],\"source_path\":\".mcp.json\",\"tool_count\":0,\"tool_refs\":[],\"transport\":\"streamable-http\",\"trust_tier\":\"third-party-unsigned\"}"
+        },
+        {
+          "name": "agentbom:kind",
+          "value": "mcp-server"
+        },
+        {
+          "name": "agentbom:claimsVerifiedByExporter",
+          "value": "false"
+        }
+      ]
+    }
+  ],
+  "dependencies": [],
+  "compositions": [
+    {
+      "aggregate": "unknown",
+      "assemblies": [
+        "agent:repository:cdb4ee2aea69cc6a83331bbe"
+      ],
+      "dependencies": [
+        "agent:repository:cdb4ee2aea69cc6a83331bbe"
+      ]
+    }
+  ],
+  "services": [
+    {
+      "bom-ref": "service:mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562",
+      "name": "test-fixture",
+      "endpoints": [
+        "https://tools.example.invalid"
+      ]
+    }
+  ]
+}

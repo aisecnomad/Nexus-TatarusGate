@@ -111,8 +111,6 @@ fn the_public_functions_are_exactly_these() {
         "call::Target::is_new_delegation",
         "call::Target::outcome_must_be_resolved",
         "call::Target::unknown",
-        "freshness::Freshness::at_gateway",
-        "freshness::Freshness::permits",
         "obligation::Orphan::budget",
         "obligation::Orphan::operation",
         "obligation::Orphan::outcome",

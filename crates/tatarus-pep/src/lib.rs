@@ -8,7 +8,7 @@
 //!
 //! It opens no socket, verifies no signature and reads no clock. A data-plane
 //! adapter does the I/O and reports each result; this crate decides what the
-//! result means. It depends only on `tatarus-core`, and the only state it
+//! result means. It uses the shared revocation policy, and the only state it
 //! keeps is process-wide: a random key chosen at first use and a counter,
 //! which together make each [`CallTag`], and the number of calls
 //! [`abandoned`].
