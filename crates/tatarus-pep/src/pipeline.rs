@@ -1,0 +1,763 @@
+//! The gates, in order.
+//!
+//! Each step takes the value the previous step returned and the answer of
+//! one dependency, and returns either the next step or a [`Refused`]. The
+//! match in every step lists every case; none has a branch that lets an
+//! unexpected answer through.
+
+use tatarus_core::{OperationId, Outcome, Reason, ReasonKind, Refusal, Stage, TraceId};
+
+use crate::call::{Call, CallTag, Caller, Target};
+use crate::freshness::Freshness;
+use crate::obligation::{Duty, OrphanSink};
+use crate::ports::{
+    AdmissionAnswer, EngineAnswer, EngineReply, Port, PortFailure, Ports, Reservation,
+    RevocationView, RouteRules, TokenAnswer, TokenFacts,
+};
+use crate::verdict::{Forward, Paused, Refused, Verdict};
+
+/// Gate 1: the caller must be someone the transport proved.
+///
+/// # Errors
+/// Returns `unauthenticated` when the call has no proved caller.
+pub fn authenticate<'c>(call: &'c Call<'c>) -> Result<Authenticated<'c>, Refused> {
+    match &call.caller {
+        Some(caller) => Ok(Authenticated {
+            call,
+            caller,
+            tag: CallTag::mint(),
+        }),
+        None => Err(Refused::local(
+            Reason::Unauthenticated,
+            Stage::Authenticate,
+            &call.trace_id,
+        )),
+    }
+}
+
+/// A call that passed gate 1.
+#[derive(Debug)]
+#[must_use]
+pub struct Authenticated<'c> {
+    call: &'c Call<'c>,
+    caller: &'c Caller,
+    tag: CallTag,
+}
+
+impl<'c> Authenticated<'c> {
+    /// Whether the adapter has a token to hand to the verifier: the caller
+    /// is a workload and presented one.
+    #[must_use]
+    pub const fn needs_token_verification(&self) -> bool {
+        matches!(self.caller, Caller::Workload { .. }) && self.call.token.is_some()
+    }
+
+    /// Gate 2, first half: the delegation token.
+    ///
+    /// `answer` is the verifier's result, or `None` if the verifier was not
+    /// asked. A workload must present a token and it must verify. A user at
+    /// the edge starts a tree and must present none: a delegation token on
+    /// such a call was issued to somebody else.
+    ///
+    /// # Errors
+    /// Returns `invalid_token`, `proof_required` or `tree_expired`. A
+    /// verifier that was not asked when it should have been, or whose answer
+    /// cannot be read, is `invalid_token`. A verifier that is down or late
+    /// is `dependency_unavailable`, an outage.
+    pub fn token(self, answer: Option<Port<TokenAnswer>>) -> Result<TokenChecked<'c>, Refused> {
+        let Self { call, caller, tag } = self;
+        let refuse =
+            |reason: Reason| Err(Refused::local(reason, Stage::VerifyTokens, &call.trace_id));
+        match (caller, call.token.is_some(), answer) {
+            (Caller::Workload { .. }, true, Some(Ok(TokenAnswer::Valid(facts)))) => {
+                Ok(TokenChecked {
+                    call,
+                    tag,
+                    token: Some(facts),
+                })
+            }
+            (Caller::Workload { .. }, true, Some(Ok(TokenAnswer::ProofRequired))) => {
+                refuse(Reason::ProofRequired)
+            }
+            (Caller::Workload { .. }, true, Some(Ok(TokenAnswer::TreeExpired))) => {
+                refuse(Reason::TreeExpired)
+            }
+            (
+                Caller::Workload { .. },
+                true,
+                Some(Err(PortFailure::Unavailable | PortFailure::DeadlineExceeded)),
+            ) => refuse(Reason::DependencyUnavailable),
+            (
+                Caller::Workload { .. },
+                true,
+                Some(Ok(TokenAnswer::Invalid) | Err(PortFailure::Malformed)) | None,
+            )
+            | (Caller::Workload { .. }, false, _)
+            | (Caller::EdgeUser { .. }, true, _)
+            | (Caller::EdgeUser { .. }, false, Some(_)) => refuse(Reason::InvalidToken),
+            (Caller::EdgeUser { .. }, false, None) => Ok(TokenChecked {
+                call,
+                tag,
+                token: None,
+            }),
+        }
+    }
+}
+
+/// A call whose token, if it needs one, verified.
+#[derive(Debug)]
+#[must_use]
+pub struct TokenChecked<'c> {
+    call: &'c Call<'c>,
+    tag: CallTag,
+    token: Option<TokenFacts>,
+}
+
+impl<'c> TokenChecked<'c> {
+    /// What the verified token says, for the revocation lookup. `None` for a
+    /// user at the edge, whose call starts a tree.
+    #[must_use]
+    pub const fn token(&self) -> Option<&TokenFacts> {
+        self.token.as_ref()
+    }
+
+    /// Gate 2, second half: the revocation list and how current it is.
+    ///
+    /// # Errors
+    /// Returns `revoked` when the call is on the list. Returns
+    /// `stale_freshness`, an outage, when the node's copy is too stale for
+    /// this call or could not be read at all.
+    ///
+    /// The call counts as part of a live tree only if it carries a verified
+    /// token and the view says the tree began before the copy's last
+    /// heartbeat.
+    pub fn revocation(self, view: Port<RevocationView>) -> Result<Verified<'c>, Refused> {
+        let Self { call, tag, token } = self;
+        let refuse =
+            |reason: Reason| Err(Refused::local(reason, Stage::VerifyTokens, &call.trace_id));
+        match view {
+            Err(_) => refuse(Reason::StaleFreshness),
+            Ok(RevocationView { listed: true, .. }) => refuse(Reason::Revoked),
+            Ok(RevocationView {
+                listed: false,
+                freshness,
+                tree_predates_heartbeat,
+            }) => {
+                let tree_live = token.is_some() && tree_predates_heartbeat;
+                if freshness.permits(&call.target, tree_live) {
+                    Ok(Verified {
+                        call,
+                        tag,
+                        token,
+                        freshness,
+                        tree_live,
+                    })
+                } else {
+                    refuse(Reason::StaleFreshness)
+                }
+            }
+        }
+    }
+}
+
+/// A call that passed gates 1 and 2.
+#[derive(Debug)]
+#[must_use]
+pub struct Verified<'c> {
+    call: &'c Call<'c>,
+    tag: CallTag,
+    token: Option<TokenFacts>,
+    freshness: Freshness,
+    tree_live: bool,
+}
+
+impl<'c> Verified<'c> {
+    /// What the verified token says, when the call has one.
+    #[must_use]
+    pub const fn token(&self) -> Option<&TokenFacts> {
+        self.token.as_ref()
+    }
+
+    /// Gate 3, first half: limits and the budget reservation.
+    ///
+    /// # Errors
+    /// Returns the limit that was hit. Admission that is down, late or
+    /// unreadable is `dependency_unavailable`, an outage.
+    pub fn admit(self, answer: Port<AdmissionAnswer>) -> Result<Reserved<'c>, Refused> {
+        let Self {
+            call,
+            tag,
+            token,
+            freshness,
+            tree_live,
+        } = self;
+        let refuse = |reason: Reason| Err(Refused::local(reason, Stage::Admit, &call.trace_id));
+        match answer {
+            Ok(AdmissionAnswer::Admitted(reservation)) => Ok(Reserved {
+                call,
+                tag,
+                token,
+                freshness,
+                tree_live,
+                reservation,
+                obligation: Duty::open(),
+            }),
+            Ok(AdmissionAnswer::RateLimited) => refuse(Reason::RateLimited),
+            Ok(AdmissionAnswer::CallBudgetExhausted) => refuse(Reason::CallBudgetExhausted),
+            Ok(AdmissionAnswer::BudgetExhausted) => refuse(Reason::BudgetExhausted),
+            Ok(AdmissionAnswer::Overloaded) => refuse(Reason::Overloaded),
+            Err(_) => refuse(Reason::DependencyUnavailable),
+        }
+    }
+}
+
+/// A call within its limits, with budget reserved.
+///
+/// From here on the call holds a reservation. Finish it through this crate:
+/// dropping it instead is counted by [`abandoned`](crate::abandoned).
+#[derive(Debug)]
+#[must_use = "this call holds a reservation: continue it or abandon it"]
+pub struct Reserved<'c> {
+    call: &'c Call<'c>,
+    tag: CallTag,
+    token: Option<TokenFacts>,
+    freshness: Freshness,
+    tree_live: bool,
+    reservation: Reservation,
+    obligation: Duty,
+}
+
+impl<'c> Reserved<'c> {
+    /// Names who is told if this call is dropped before it has ended.
+    ///
+    /// The sink stays with the call through every later step, up to the end
+    /// of gate 8. If any of those values is dropped first, the sink receives
+    /// an [`Orphan`](crate::Orphan) that says what to do with the
+    /// reservation and which operation to close, and the drop is not counted
+    /// by [`abandoned`](crate::abandoned). An adapter that waits on its
+    /// dependencies asynchronously should call this before the first wait:
+    /// a caller that hangs up cancels the wait and drops the step.
+    ///
+    /// A refusal or a pause is handed over whole and carries no sink. Read
+    /// its reservation before the next wait.
+    #[must_use = "this call holds a reservation: continue it or abandon it"]
+    pub fn watched(self, sink: OrphanSink) -> Self {
+        let Self {
+            call,
+            tag,
+            token,
+            freshness,
+            tree_live,
+            reservation,
+            obligation,
+        } = self;
+        drop(obligation.discharge());
+        Self {
+            call,
+            tag,
+            token,
+            freshness,
+            tree_live,
+            reservation,
+            obligation: Duty::watched(sink, tag, &call.trace_id, reservation, false),
+        }
+    }
+
+    /// Gate 3, second half: the route's require rules.
+    ///
+    /// A rule that could not be evaluated is a rule that did not hold. The
+    /// upstream proxy's own deny rules fail open on an evaluation error,
+    /// which is why the result is checked here.
+    ///
+    /// # Errors
+    /// Returns `route_forbidden` when a rule does not hold or its result
+    /// cannot be read, and `dependency_unavailable`, an outage, when the
+    /// evaluator is down or late. Both carry the reservation to release.
+    pub fn route_rules(self, rules: Port<RouteRules>) -> Result<Admitted<'c>, Refused> {
+        let Self {
+            call,
+            tag,
+            token,
+            freshness,
+            tree_live,
+            reservation,
+            obligation,
+        } = self;
+        let reason = match rules {
+            Ok(RouteRules::Pass) => {
+                return Ok(Admitted {
+                    call,
+                    tag,
+                    token,
+                    freshness,
+                    tree_live,
+                    reservation,
+                    obligation: obligation.engine_can_be_asked(),
+                });
+            }
+            Ok(RouteRules::Fail) | Err(PortFailure::Malformed) => Reason::RouteForbidden,
+            Err(PortFailure::Unavailable | PortFailure::DeadlineExceeded) => {
+                Reason::DependencyUnavailable
+            }
+        };
+        drop(obligation.discharge());
+        Err(Refused::local(reason, Stage::Admit, &call.trace_id).releasing(reservation))
+    }
+
+    /// Gives the call up: the caller went away, or the adapter is shutting
+    /// down. Returns the reservation to release.
+    #[must_use = "the reservation must be released"]
+    pub fn abandon(self) -> Reservation {
+        drop(self.obligation.discharge());
+        self.reservation
+    }
+}
+
+/// A call that passed gates 1 to 3 and is ready for the Engine.
+#[derive(Debug)]
+#[must_use = "this call holds a reservation: ask the Engine or abandon it"]
+pub struct Admitted<'c> {
+    call: &'c Call<'c>,
+    tag: CallTag,
+    token: Option<TokenFacts>,
+    freshness: Freshness,
+    tree_live: bool,
+    reservation: Reservation,
+    obligation: Duty,
+}
+
+impl Admitted<'_> {
+    /// The tag to send with the Engine request. The Engine's reply must
+    /// carry it back.
+    #[must_use]
+    pub const fn tag(&self) -> CallTag {
+        self.tag
+    }
+
+    /// What the verified token says, when the call has one.
+    #[must_use]
+    pub const fn token(&self) -> Option<&TokenFacts> {
+        self.token.as_ref()
+    }
+
+    /// The freshness state gate 2 saw. The Engine needs it to refuse a call
+    /// the ladder refuses before it mints anything for that call.
+    #[must_use]
+    pub const fn freshness(&self) -> Freshness {
+        self.freshness
+    }
+
+    /// Whether the call belongs to a delegation tree this node counts as
+    /// live: it carries a verified token and the tree began before the
+    /// revocation copy's last heartbeat. The Engine needs it for the same
+    /// reason it needs the freshness state.
+    #[must_use]
+    pub const fn tree_is_live(&self) -> bool {
+        self.tree_live
+    }
+
+    /// Gives the call up before the Engine was asked. Returns the
+    /// reservation to release.
+    #[must_use = "the reservation must be released"]
+    pub fn abandon(self) -> Reservation {
+        drop(self.obligation.discharge());
+        self.reservation
+    }
+
+    /// Gates 4 to 7: the Engine's reply.
+    ///
+    /// `now` is the state of the node's revocation copy when the reply
+    /// arrived. Call this when the reply arrives and dispatch at once: the
+    /// Engine may have taken long enough for the copy to go stale.
+    ///
+    /// The call is forwarded only on [`EngineAnswer::Allow`], in a reply
+    /// that carries this call's tag, for a target the freshness ladder
+    /// permits in the staler of the state gate 2 saw and the current view.
+    /// The current lookup runs only for a correctly tagged allow. Every other
+    /// case releases the reservation:
+    ///
+    /// - An Engine that is down or late is `dependency_unavailable`, an
+    ///   outage.
+    /// - A reply that cannot be used is `policy_error`, a deny. That covers
+    ///   an unreadable reply, a reply about another call, a refusal the
+    ///   Engine cannot have made, and a pause whose reason does not mean
+    ///   "held for approval".
+    /// - A current kill is `revoked`. An unavailable lookup or an allow the
+    ///   ladder refuses is `stale_freshness`. Both close the named operation
+    ///   as not sent.
+    ///
+    /// A refusal this function makes itself reports that nothing was sent.
+    /// A refusal or a pause the Engine decided carries no outcome: the
+    /// Engine already knows.
+    pub fn engine<P>(
+        self,
+        reply: Port<EngineReply<P>>,
+        current: impl FnOnce(&OperationId, &Target, Option<&TokenFacts>) -> Port<RevocationView>,
+    ) -> Verdict<P> {
+        let Self {
+            call,
+            tag,
+            token,
+            freshness,
+            tree_live,
+            reservation,
+            obligation,
+        } = self;
+        let watch = obligation.discharge();
+        let trace_id = &call.trace_id;
+        let not_sent = |reason: Reason, stage: Stage| {
+            Refused::local(reason, stage, trace_id)
+                .releasing(reservation)
+                .closing(Outcome::NotSent)
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(PortFailure::Unavailable | PortFailure::DeadlineExceeded) => {
+                return Verdict::Refuse(not_sent(Reason::DependencyUnavailable, Stage::Authorize));
+            }
+            Err(PortFailure::Malformed) => {
+                return Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize));
+            }
+        };
+        if !tag.is_echoed_by(reply.tag) {
+            return Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize));
+        }
+        match reply.answer {
+            EngineAnswer::Allow(allowed) => {
+                let reason = match current(&allowed.operation, &allowed.target, token.as_ref()) {
+                    Ok(view) if view.listed => Reason::Revoked,
+                    Ok(view)
+                        if freshness.max(view.freshness).permits(
+                            &allowed.target,
+                            tree_live && view.tree_predates_heartbeat,
+                        ) =>
+                    {
+                        return Verdict::Forward(Forward::new(
+                            allowed,
+                            tag,
+                            reservation,
+                            trace_id,
+                            watch,
+                        ));
+                    }
+                    Ok(_) | Err(_) => Reason::StaleFreshness,
+                };
+                Verdict::Refuse(not_sent(reason, Stage::Dispatch).for_operation(allowed.operation))
+            }
+            EngineAnswer::Refuse(refusal) => match engine_refusal(refusal, trace_id) {
+                Some(refusal) => {
+                    Verdict::Refuse(Refused::from_engine(refusal).releasing(reservation))
+                }
+                None => Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize)),
+            },
+            EngineAnswer::Pause(pending) => match engine_pause(&pending.refusal, trace_id) {
+                Some(refusal) => Verdict::Pause(Paused::new(refusal, pending.ticket, reservation)),
+                None => Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize)),
+            },
+        }
+    }
+}
+
+/// The longest retry delay passed on from the Engine, in seconds. A longer
+/// one is cut to this. The specification sets no upper bound; five minutes
+/// is this crate's choice, so that one bad reply cannot park a caller for
+/// years.
+const ENGINE_RETRY_AFTER_CAP_SECS: u32 = 300;
+
+/// Whether the Engine runs this gate on the request side.
+///
+/// Every stage is listed, so a new one forces a decision here.
+const fn is_engine_request_stage(stage: Stage) -> bool {
+    match stage {
+        Stage::Validate | Stage::Authorize | Stage::InspectRequest | Stage::Dispatch => true,
+        Stage::Authenticate | Stage::VerifyTokens | Stage::Admit | Stage::InspectAndRecord => false,
+    }
+}
+
+/// The first gate at which the Engine can give this reason, or `None` when
+/// the Engine cannot give it at all.
+///
+/// A gate cannot report what a later gate checks, so a reason is accepted
+/// from its own gate and from the ones after it, which check some things
+/// again: gate 7 confirms the route, the Registry entry and the policy
+/// bundle, and on an approval retry checks the token, the revocation list
+/// and the policy once more. A missed deadline, a missing record and a stale
+/// copy or bundle can stop any gate.
+///
+/// Four reasons are the enforcement point's alone: the peer check at gate 1,
+/// the route rules at gate 3, the connection to the backend, and the
+/// response at gate 8.
+///
+/// Every reason known today is listed. The list of reasons can grow, and a
+/// reason this crate does not know is not accepted from the Engine.
+const fn earliest_engine_gate(reason: Reason) -> Option<u8> {
+    match reason {
+        Reason::Unauthenticated
+        | Reason::RouteForbidden
+        | Reason::BackendUnavailable
+        | Reason::ResponseWithheld => None,
+        Reason::InvalidToken
+        | Reason::Revoked
+        | Reason::ProofRequired
+        | Reason::TreeExpired
+        | Reason::RateLimited
+        | Reason::CallBudgetExhausted
+        | Reason::BudgetExhausted
+        | Reason::Overloaded
+        | Reason::MalformedRequest
+        | Reason::HeaderBodyMismatch
+        | Reason::TooLarge
+        | Reason::InvalidArguments
+        | Reason::ToolUnavailable
+        | Reason::UnsupportedOperation
+        | Reason::DependencyUnavailable
+        | Reason::RecordUnavailable
+        | Reason::StaleFreshness
+        | Reason::StaleBundle => Some(4),
+        Reason::PolicyDenied
+        | Reason::PolicyError
+        | Reason::InsufficientScope
+        | Reason::InvalidTarget
+        | Reason::HopBudgetExhausted
+        | Reason::TreeSuspended
+        | Reason::EvaluationKeyCustody
+        | Reason::ApprovalRequired
+        | Reason::ApprovalPendingGroup => Some(5),
+        Reason::InspectionBlocked => Some(6),
+        Reason::ApprovalDenied
+        | Reason::ApprovalExpired
+        | Reason::ApprovalVoid
+        | Reason::ApproverUnavailable
+        | Reason::ApprovalLimit
+        | Reason::ApprovalCapacity
+        | Reason::OutcomeUnknown => Some(7),
+        _ => None,
+    }
+}
+
+/// Whether the Engine can give `reason` from `stage`.
+const fn engine_can_say(reason: Reason, stage: Stage) -> bool {
+    match earliest_engine_gate(reason) {
+        Some(earliest) => is_engine_request_stage(stage) && stage.gate() >= earliest,
+        None => false,
+    }
+}
+
+/// What the caller is told when the Engine refuses, or `None` when the
+/// Engine cannot have made this refusal.
+///
+/// The refusal must come from a gate at which the Engine can give its
+/// reason. A "held" reason belongs in a pause, which carries the ticket. An
+/// unknown outcome must name an operation: it is what the Token Service
+/// reports for a second call against an unresolved one. That an operation is
+/// named is all this function can check; whether it is the open one is the
+/// Engine's to get right.
+///
+/// The refusal is built again here and not passed through. Only what fits
+/// the reason survives: the Engine's retry delay, up to five minutes, on a
+/// reason a caller may retry, the operation on an unknown outcome, and the
+/// call's own trace. A denial therefore never invites a retry, whatever the
+/// Engine sent.
+fn engine_refusal(given: Refusal, trace_id: &TraceId) -> Option<Refusal> {
+    if !engine_can_say(given.reason, given.stage) {
+        return None;
+    }
+    let rebuilt = Refusal::new(given.reason, given.stage).with_trace(trace_id.clone());
+    match given.reason.kind() {
+        ReasonKind::Refusal => Some(rebuilt),
+        ReasonKind::Throttled | ReasonKind::Outage => Some(match given.retry_after_secs {
+            Some(secs) if secs > 0 => {
+                rebuilt.with_retry_after_secs(secs.min(ENGINE_RETRY_AFTER_CAP_SECS))
+            }
+            Some(_) | None => rebuilt,
+        }),
+        ReasonKind::OutcomeUnknown => given
+            .operation_id
+            .map(|operation| rebuilt.with_operation(operation)),
+        ReasonKind::Pending => None,
+    }
+}
+
+/// What the caller is told when the Engine holds the call, or `None` when
+/// the reason does not mean "held for approval" or comes from a gate that
+/// cannot require one. Gate 4 only validates; approval is first required at
+/// gate 5.
+fn engine_pause(given: &Refusal, trace_id: &TraceId) -> Option<Refusal> {
+    if !engine_can_say(given.reason, given.stage) {
+        return None;
+    }
+    match given.reason.kind() {
+        ReasonKind::Pending => {
+            Some(Refusal::new(given.reason, given.stage).with_trace(trace_id.clone()))
+        }
+        ReasonKind::Refusal
+        | ReasonKind::Throttled
+        | ReasonKind::Outage
+        | ReasonKind::OutcomeUnknown => None,
+    }
+}
+
+/// Runs gates 1 to 7 for one call against `ports`.
+///
+/// Each port is asked at most once and only if every earlier step allowed
+/// the call. An Engine allow is checked against the current revocation
+/// view before forwarding. A refusal whose [`Refused::decider`] is the enforcement point
+/// has no receipt until the adapter spools one.
+pub fn decide<P>(call: &Call<'_>, ports: &mut impl Ports<P>) -> Verdict<P> {
+    let step = match authenticate(call) {
+        Ok(step) => step,
+        Err(refused) => return Verdict::Refuse(refused),
+    };
+    let token = step
+        .needs_token_verification()
+        .then(|| ports.verify_token(call));
+    let step = match step.token(token) {
+        Ok(step) => step,
+        Err(refused) => return Verdict::Refuse(refused),
+    };
+    let view = ports.revocation(call, step.token());
+    let step = match step.revocation(view) {
+        Ok(step) => step,
+        Err(refused) => return Verdict::Refuse(refused),
+    };
+    let admission = ports.admit(call, step.token());
+    let step = match step.admit(admission) {
+        Ok(step) => step,
+        Err(refused) => return Verdict::Refuse(refused),
+    };
+    let rules = ports.route_rules(call);
+    let step = match step.route_rules(rules) {
+        Ok(step) => step,
+        Err(refused) => return Verdict::Refuse(refused),
+    };
+    let reply = ports.engine(call, &step);
+    step.engine(reply, |operation, target, token| {
+        ports.revocation_at_dispatch(call, token, operation, target)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use tatarus_core::OperationId;
+
+    use super::*;
+
+    const ALL_STAGES: [Stage; 8] = [
+        Stage::Authenticate,
+        Stage::VerifyTokens,
+        Stage::Admit,
+        Stage::Validate,
+        Stage::Authorize,
+        Stage::InspectRequest,
+        Stage::Dispatch,
+        Stage::InspectAndRecord,
+    ];
+
+    fn trace() -> TraceId {
+        TraceId::parse("0af7651916cd43dd8448eb211c80319c").unwrap()
+    }
+
+    #[test]
+    fn the_engine_stages_are_gates_four_to_seven() {
+        for stage in ALL_STAGES {
+            assert_eq!(
+                is_engine_request_stage(stage),
+                (4..=7).contains(&stage.gate()),
+                "{stage}"
+            );
+        }
+    }
+
+    /// The gate each reason belongs to in the specification's lifecycle
+    /// table, written out by hand, and `0` for the four reasons the
+    /// enforcement point alone gives.
+    const HOME_GATE: [(Reason, u8); 39] = [
+        (Reason::Unauthenticated, 0),
+        (Reason::InvalidToken, 4),
+        (Reason::Revoked, 4),
+        (Reason::ProofRequired, 4),
+        (Reason::TreeExpired, 4),
+        (Reason::RateLimited, 4),
+        (Reason::CallBudgetExhausted, 4),
+        (Reason::BudgetExhausted, 4),
+        (Reason::Overloaded, 4),
+        (Reason::RouteForbidden, 0),
+        (Reason::MalformedRequest, 4),
+        (Reason::HeaderBodyMismatch, 4),
+        (Reason::TooLarge, 4),
+        (Reason::InvalidArguments, 4),
+        (Reason::ToolUnavailable, 4),
+        (Reason::UnsupportedOperation, 4),
+        (Reason::PolicyDenied, 5),
+        (Reason::PolicyError, 5),
+        (Reason::InsufficientScope, 5),
+        (Reason::InvalidTarget, 5),
+        (Reason::HopBudgetExhausted, 5),
+        (Reason::TreeSuspended, 5),
+        (Reason::EvaluationKeyCustody, 5),
+        (Reason::InspectionBlocked, 6),
+        (Reason::ApprovalRequired, 5),
+        (Reason::ApprovalPendingGroup, 5),
+        (Reason::ApprovalDenied, 7),
+        (Reason::ApprovalExpired, 7),
+        (Reason::ApprovalVoid, 7),
+        (Reason::ApproverUnavailable, 7),
+        (Reason::ApprovalLimit, 7),
+        (Reason::ApprovalCapacity, 7),
+        (Reason::DependencyUnavailable, 4),
+        (Reason::RecordUnavailable, 4),
+        (Reason::StaleFreshness, 4),
+        (Reason::StaleBundle, 4),
+        (Reason::BackendUnavailable, 0),
+        (Reason::OutcomeUnknown, 7),
+        (Reason::ResponseWithheld, 0),
+    ];
+
+    #[test]
+    fn the_table_of_home_gates_lists_every_reason_once() {
+        let listed: Vec<Reason> = HOME_GATE.iter().map(|(reason, _)| *reason).collect();
+        assert_eq!(listed, Reason::ALL);
+    }
+
+    #[test]
+    fn a_reason_is_accepted_from_its_own_gate_onward_and_from_no_other() {
+        let operation = OperationId::parse("op-123e4567-e89b-42d3-a456-426614174001").unwrap();
+        for (reason, home) in HOME_GATE {
+            for stage in ALL_STAGES {
+                let fits = home != 0 && (home..=7).contains(&stage.gate());
+                let given = Refusal::new(reason, stage).with_operation(operation.clone());
+                let as_refusal = engine_refusal(given.clone(), &trace()).is_some();
+                let as_pause = engine_pause(&given, &trace()).is_some();
+                let held = matches!(reason.kind(), ReasonKind::Pending);
+                assert_eq!(as_refusal, fits && !held, "{reason} at {stage}");
+                assert_eq!(as_pause, fits && held, "{reason} at {stage}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_outcome_that_names_no_operation_is_not_accepted() {
+        let given = Refusal::new(Reason::OutcomeUnknown, Stage::Dispatch);
+        assert_eq!(given.operation_id, None);
+        assert_eq!(engine_refusal(given, &trace()), None);
+    }
+
+    #[test]
+    fn a_retry_delay_from_the_engine_is_passed_on_up_to_five_minutes() {
+        for reason in [Reason::DependencyUnavailable, Reason::RateLimited] {
+            for (sent, kept) in [
+                (0, 1),
+                (1, 1),
+                (7, 7),
+                (300, 300),
+                (301, 300),
+                (u32::MAX, 300),
+            ] {
+                let mut given = Refusal::new(reason, Stage::Dispatch);
+                given.retry_after_secs = Some(sent);
+                let passed = engine_refusal(given, &trace()).unwrap();
+                assert_eq!(passed.retry_after_secs, Some(kept), "{reason} {sent}");
+            }
+        }
+    }
+}
