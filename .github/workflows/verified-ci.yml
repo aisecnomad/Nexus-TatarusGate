@@ -188,7 +188,7 @@ jobs:
         run: python3 examples/local_drill.py
 
   controller:
-    name: Go control plane (vet, race tests, no dependencies)
+    name: Go differential verifiers (vet, race tests, package boundary)
     needs: inventory
     if: needs.inventory.outputs.has_controller == 'true'
     runs-on: ubuntu-24.04
@@ -212,8 +212,12 @@ jobs:
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
+      - name: Verify that shipped Go binaries do not import differential packages
+        run: python3 ../tools/ci/check_go_differential.py
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - name: Fuzz canonical JSON
+        run: go test -run '^$' -fuzz '^FuzzCanonicalizeIsStableAndNeverPanics$' -fuzztime 20s ./internal/jcs
 
   contracts:
     name: Contract fixtures replay
