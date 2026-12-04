@@ -19,13 +19,18 @@
 //!   of the page load that requested it.
 //! * A ticket is redeemed at most once, and only for the same `H` and the
 //!   same preview digest it was approved for; anything else voids it.
+//! * The ticket stores the whole [`ApprovalSubject`], so the Token Service
+//!   recomputes `H` at the mint from its own record and the dispatch intent
+//!   ([`Ticket::redeem_at_mint`]). It never takes another component's `H`
+//!   as proof (spec: *What the approver signs*; Delegation rule 11).
 
 use std::collections::HashMap;
 
-use tatarus_crypto::{Sha256Digest, random_array};
+use tatarus_crypto::{Sha256Digest, constant_time_eq, random_array};
 
 use crate::ApprovalError;
 use crate::code::EntryCodeKey;
+use crate::digest::{ApprovalSubject, shape_digest};
 
 /// Ticket lifetime with one approver.
 pub const SINGLE_APPROVER_TTL_MS: u64 = 15 * 60 * 1000;
@@ -86,16 +91,18 @@ impl HoldingRule {
 }
 
 /// What the Token Service registers when policy holds a call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TicketSpec {
     /// Ticket id (`approval_ticket_id`).
     pub ticket_id: String,
-    /// `H` of the stored canonical request.
-    pub h: Sha256Digest,
+    /// The request exactly as it will be sent, with the ticket's nonce,
+    /// expiry and preview digest. `H` is its digest. The user the tree acts
+    /// for is its `sub`. Its `holding_rules` must name the same rules as
+    /// [`Self::holding_rules`], and its `ticket_expires_at_ms` caps the
+    /// ticket's life.
+    pub subject: ApprovalSubject,
     /// Tenant.
     pub tenant: String,
-    /// The user the tree acts for.
-    pub sub: String,
     /// Owners of every agent in the actor chain, including linked roots'
     /// chains (from txn records and the mint log). They may not approve as
     /// group approvers.
@@ -106,8 +113,6 @@ pub struct TicketSpec {
     pub destructive: bool,
     /// Every rule that held the call.
     pub holding_rules: Vec<HoldingRule>,
-    /// Preview digest bound into `H`, if the class has a preview.
-    pub preview_digest: Option<Sha256Digest>,
     /// When the ticket was registered (Unix ms).
     pub created_at_ms: u64,
     /// Lifetime declared by an asynchronous route (capped at 24 h).
@@ -164,6 +169,35 @@ pub enum VoidReason {
     Revoked,
 }
 
+/// The call the Token Service is about to mint for, as the dispatch intent
+/// and the verified parent token state it. [`Ticket::redeem_at_mint`]
+/// rebuilds the subject from these values and the ticket's own record, so
+/// any field that differs from what the approvers signed changes `H`.
+#[derive(Debug, Clone, Copy)]
+pub struct MintRequest<'a> {
+    /// The `H` the enforcement point recomputed. Compared, never trusted.
+    pub presented_h: &'a Sha256Digest,
+    /// Tool name, from the dispatch intent.
+    pub tool_name: &'a str,
+    /// Pinned definition digest, from the dispatch intent.
+    pub tool_pin: &'a Sha256Digest,
+    /// Digest of the arguments without `idempotencyKey`, from the dispatch
+    /// intent (see [`shape_digest`]).
+    pub shape_digest: &'a Sha256Digest,
+    /// Idempotency key, from the dispatch intent.
+    pub idempotency_key: Option<&'a str>,
+    /// Target audience, from the dispatch intent.
+    pub target: &'a str,
+    /// User, from the verified parent token.
+    pub sub: &'a str,
+    /// Actor chain, outermost first, from the verified parent token.
+    pub actor_chain: &'a [String],
+    /// Delegation tree, from the dispatch intent.
+    pub txn: &'a str,
+    /// Policy bundle version, from the dispatch intent.
+    pub policy_bundle_version: &'a str,
+}
+
 /// Ticket state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketState {
@@ -209,6 +243,7 @@ struct Challenge {
 #[derive(Debug, Clone)]
 pub struct Ticket {
     spec: TicketSpec,
+    h: Sha256Digest,
     state: TicketState,
     expires_at_ms: u64,
     challenges: HashMap<[u8; 32], Challenge>,
@@ -220,7 +255,9 @@ impl Ticket {
     ///
     /// # Errors
     /// [`ApprovalError::Invalid`] for no holding rules, duplicate rule ids,
-    /// or a group rule requiring other than 1 or 2 approvers.
+    /// a group rule requiring other than 1 or 2 approvers, holding rules
+    /// that differ from the subject's, an invalid subject, or a subject
+    /// expiry that is not after the ticket's creation.
     pub fn new(spec: TicketSpec) -> Result<Self, ApprovalError> {
         if spec.holding_rules.is_empty() {
             return Err(ApprovalError::Invalid("a ticket needs a holding rule"));
@@ -238,14 +275,41 @@ impl Ticket {
         {
             return Err(ApprovalError::Invalid("group rules need 1 or 2 approvers"));
         }
+        // The rules people are asked to approve are the rules `H` names.
+        let mut named: Vec<&str> = spec
+            .subject
+            .holding_rules
+            .iter()
+            .map(String::as_str)
+            .collect();
+        named.sort_unstable();
+        named.dedup();
+        if named != ids {
+            return Err(ApprovalError::Invalid(
+                "holding rules differ from the approved subject",
+            ));
+        }
+        let h = spec.subject.digest()?;
+        if spec.subject.ticket_expires_at_ms <= spec.created_at_ms {
+            return Err(ApprovalError::Invalid(
+                "ticket expiry is not after its creation",
+            ));
+        }
         let total: usize = spec.holding_rules.iter().map(HoldingRule::required).sum();
         let ttl = match spec.async_ttl_ms {
             Some(ttl) => ttl.min(MAX_ASYNC_TTL_MS),
             None if total >= 2 => TWO_APPROVER_TTL_MS,
             None => SINGLE_APPROVER_TTL_MS,
         };
+        // The ticket lives no longer than the floor allows, and no longer
+        // than the expiry the approvers sign inside `H`.
+        let expires_at_ms = spec
+            .created_at_ms
+            .saturating_add(ttl)
+            .min(spec.subject.ticket_expires_at_ms);
         Ok(Self {
-            expires_at_ms: spec.created_at_ms.saturating_add(ttl),
+            expires_at_ms,
+            h,
             spec,
             state: TicketState::Pending,
             challenges: HashMap::new(),
@@ -257,6 +321,12 @@ impl Ticket {
     #[must_use]
     pub fn spec(&self) -> &TicketSpec {
         &self.spec
+    }
+
+    /// `H`, the digest of the stored subject.
+    #[must_use]
+    pub fn h(&self) -> Sha256Digest {
+        self.h
     }
 
     /// When the ticket expires (Unix ms).
@@ -353,7 +423,7 @@ impl Ticket {
             TicketState::Expired => return Err(ApprovalError::Expired),
             _ => return Err(ApprovalError::NotPending),
         }
-        if assertion.h != self.spec.h {
+        if assertion.h != self.h {
             return Err(ApprovalError::DigestMismatch);
         }
         let challenge = self
@@ -397,7 +467,7 @@ impl Ticket {
         }
         match &rule.approvers {
             ApproverSpec::SubUser => {
-                if assertion.approver != self.spec.sub {
+                if assertion.approver != self.spec.subject.sub {
                     return Err(ApprovalError::NotEligible(
                         "rule is approved by the user only",
                     ));
@@ -407,7 +477,7 @@ impl Ticket {
                 if !standing.groups.contains(group) {
                     return Err(ApprovalError::NotEligible("approver is not in the group"));
                 }
-                if assertion.approver == self.spec.sub {
+                if assertion.approver == self.spec.subject.sub {
                     return Err(ApprovalError::NotEligible(
                         "the requesting user cannot be a group approver",
                     ));
@@ -424,7 +494,7 @@ impl Ticket {
                 .entry_code
                 .as_deref()
                 .ok_or(ApprovalError::EntryCode)?;
-            if !code_key.verify(&self.spec.h, typed) {
+            if !code_key.verify(&self.h, typed) {
                 return Err(ApprovalError::EntryCode);
             }
         }
@@ -479,18 +549,78 @@ impl Ticket {
         still_valid: impl Fn(&str) -> bool,
         now_ms: u64,
     ) -> Result<Redemption, ApprovalError> {
-        match self.refresh(now_ms) {
-            TicketState::Approved => {}
-            TicketState::Redeemed => return Err(ApprovalError::AlreadyUsed),
-            TicketState::Expired => return Err(ApprovalError::Expired),
-            TicketState::Voided(_) | TicketState::Denied => return Err(ApprovalError::Voided),
-            TicketState::Pending => return Err(ApprovalError::NotApproved),
-        }
-        if *recomputed_h != self.spec.h {
+        self.redeemable(now_ms)?;
+        if !constant_time_eq(&recomputed_h.0, &self.h.0) {
             self.state = TicketState::Voided(VoidReason::DigestMismatch);
             return Err(ApprovalError::Voided);
         }
-        if let Some(approved_preview) = &self.spec.preview_digest {
+        self.finish_redemption(preview_now, still_valid)
+    }
+
+    /// Redeems the approval at the mint (Delegation rule 11), recomputing
+    /// `H` from this ticket's stored subject and the call about to be
+    /// minted for. The arguments are bound through the intent's shape
+    /// digest, and every other field of `H` comes from `request`. The
+    /// presented `H` must also match. Call it inside the mint transaction,
+    /// so that the ticket store's `Redeemed` state is what makes the
+    /// approval single use across every node.
+    ///
+    /// `still_valid` is as for [`Self::redeem`].
+    ///
+    /// # Errors
+    /// [`ApprovalError::Voided`] when anything differs from what was approved
+    /// (the ticket is voided), otherwise as [`Self::redeem`].
+    pub fn redeem_at_mint(
+        &mut self,
+        request: &MintRequest<'_>,
+        preview_now: Option<&Sha256Digest>,
+        still_valid: impl Fn(&str) -> bool,
+        now_ms: u64,
+    ) -> Result<Redemption, ApprovalError> {
+        self.redeemable(now_ms)?;
+        let stored = &self.spec.subject;
+        let rebuilt = ApprovalSubject {
+            tool_name: request.tool_name.to_owned(),
+            tool_pin: *request.tool_pin,
+            arguments: stored.arguments.clone(),
+            idempotency_key: request.idempotency_key.map(str::to_owned),
+            target: request.target.to_owned(),
+            sub: request.sub.to_owned(),
+            actor_chain: request.actor_chain.to_vec(),
+            txn: request.txn.to_owned(),
+            policy_bundle_version: request.policy_bundle_version.to_owned(),
+            holding_rules: stored.holding_rules.clone(),
+            ticket_nonce: stored.ticket_nonce,
+            ticket_expires_at_ms: stored.ticket_expires_at_ms,
+            preview_digest: stored.preview_digest,
+        };
+        let same = |a: &Sha256Digest, b: &Sha256Digest| constant_time_eq(&a.0, &b.0);
+        let bound = matches!(shape_digest(&stored.arguments), Ok(s) if same(&s, request.shape_digest))
+            && matches!(rebuilt.digest(), Ok(h) if same(&h, &self.h))
+            && same(request.presented_h, &self.h);
+        if !bound {
+            self.state = TicketState::Voided(VoidReason::DigestMismatch);
+            return Err(ApprovalError::Voided);
+        }
+        self.finish_redemption(preview_now, still_valid)
+    }
+
+    fn redeemable(&mut self, now_ms: u64) -> Result<(), ApprovalError> {
+        match self.refresh(now_ms) {
+            TicketState::Approved => Ok(()),
+            TicketState::Redeemed => Err(ApprovalError::AlreadyUsed),
+            TicketState::Expired => Err(ApprovalError::Expired),
+            TicketState::Voided(_) | TicketState::Denied => Err(ApprovalError::Voided),
+            TicketState::Pending => Err(ApprovalError::NotApproved),
+        }
+    }
+
+    fn finish_redemption(
+        &mut self,
+        preview_now: Option<&Sha256Digest>,
+        still_valid: impl Fn(&str) -> bool,
+    ) -> Result<Redemption, ApprovalError> {
+        if let Some(approved_preview) = &self.spec.subject.preview_digest {
             if preview_now != Some(approved_preview) {
                 self.state = TicketState::Voided(VoidReason::PreviewChanged);
                 return Err(ApprovalError::Voided);
@@ -503,7 +633,7 @@ impl Ticket {
         }
         self.state = TicketState::Redeemed;
         Ok(Redemption {
-            h: self.spec.h,
+            h: self.h,
             approvals: self.approvals.clone(),
         })
     }

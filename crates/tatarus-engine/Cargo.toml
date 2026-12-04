@@ -12,12 +12,10 @@ publish.workspace = true
 tatarus-canon.workspace = true
 tatarus-crypto.workspace = true
 tatarus-pin.workspace = true
-tatarus-token.workspace = true
 tatarus-policy.workspace = true
 tatarus-dataflow.workspace = true
 tatarus-approval.workspace = true
 tatarus-receipt.workspace = true
-tatarus-revocation.workspace = true
 thiserror.workspace = true
 
 [lints]

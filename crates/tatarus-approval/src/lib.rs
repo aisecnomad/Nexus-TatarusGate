@@ -25,13 +25,13 @@ pub mod throughput;
 pub mod ticket;
 
 pub use code::{EntryCode, EntryCodeKey};
-pub use digest::ApprovalSubject;
+pub use digest::{ApprovalSubject, shape_digest};
 pub use throughput::{
     Admission, ApprovalRequest, Lane, Refusal, Resolution, ThroughputGovernor, ThroughputLimits,
 };
 pub use ticket::{
-    ActionClass, ApprovalProgress, ApproverSpec, ApproverStanding, HoldingRule, PrincipalKind,
-    Redemption, Ticket, TicketSpec, TicketState, VerifiedAssertion, VoidReason,
+    ActionClass, ApprovalProgress, ApproverSpec, ApproverStanding, HoldingRule, MintRequest,
+    PrincipalKind, Redemption, Ticket, TicketSpec, TicketState, VerifiedAssertion, VoidReason,
 };
 
 /// Why an approval operation was refused. None of these unlocks anything.

@@ -13,8 +13,8 @@ use tatarus_crypto::{Ed25519Signer, KeyedHasher, sha256};
 use tatarus_dataflow::{ActionClass, Effect, Taint, Zone};
 use tatarus_engine::{
     Answer, ApprovalEvidence, Backend, BackendAnswer, CallHandle, Caller, ChainWal, Direction,
-    Engine, EngineConfig, FastPath, FastVerdict, Handled, MintAnswer, Ports, TokenService,
-    ToolCall, ToolEntry,
+    Engine, EngineConfig, FastPath, FastVerdict, Handled, MintAnswer, MintApproval, Ports,
+    TokenService, ToolCall, ToolEntry,
 };
 use tatarus_policy::{ANNOTATION_SEMANTICS_V1, BundleSource, BundleStore, NoAdvisor, PolicyBundle};
 use tatarus_receipt::{DispatchIntent, EnforcementMode, Outcome, rfc3339_millis, sign_checkpoint};
@@ -48,9 +48,11 @@ impl FastPath for CleanFastPath {
     }
 }
 
+/// Mints for every call. It keeps no approval tickets, so it does not show
+/// the mint-time check (`tatarus_approval::Ticket::redeem_at_mint`).
 struct Tokens;
 impl TokenService for Tokens {
-    fn mint(&mut self, _i: &DispatchIntent, _r: &[String]) -> MintAnswer {
+    fn mint(&mut self, _i: &DispatchIntent, _a: Option<&MintApproval<'_>>) -> MintAnswer {
         MintAnswer::Minted(CallHandle("demo".into()))
     }
     fn report(&mut self, _op: &str, _o: Outcome) {}

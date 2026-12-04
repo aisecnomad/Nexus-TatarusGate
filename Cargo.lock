@@ -1435,7 +1435,6 @@ name = "tatarus-dataflow"
 version = "0.1.0"
 dependencies = [
  "base64",
- "tatarus-canon",
  "tatarus-crypto",
  "thiserror",
 ]
@@ -1451,8 +1450,6 @@ dependencies = [
  "tatarus-pin",
  "tatarus-policy",
  "tatarus-receipt",
- "tatarus-revocation",
- "tatarus-token",
  "thiserror",
 ]
 

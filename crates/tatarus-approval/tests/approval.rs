@@ -12,6 +12,7 @@ use tatarus_approval::{
     ThroughputGovernor, ThroughputLimits, Ticket, TicketSpec, TicketState, VerifiedAssertion,
     VoidReason,
 };
+use tatarus_approval::{MintRequest, shape_digest};
 use tatarus_canon::{Limits, parse};
 use tatarus_crypto::{MasterKey, Sha256Digest, sha256};
 
@@ -202,8 +203,14 @@ fn entry_codes_are_keyed_bound_and_forgiving_of_typing() {
 const T0: u64 = 1_700_000_000_000;
 const MIN: u64 = 60_000;
 
-fn h() -> Sha256Digest {
-    subject().digest().unwrap()
+/// The subject a ticket stores: its rules are the ticket's, and its expiry
+/// is far enough out that the floor's clock governs.
+fn ticket_subject(rules: &[HoldingRule]) -> ApprovalSubject {
+    ApprovalSubject {
+        holding_rules: rules.iter().map(|r| r.id.clone()).collect(),
+        ticket_expires_at_ms: T0 + 48 * 60 * MIN,
+        ..subject()
+    }
 }
 
 fn group_rule(id: &str, group: &str, required: u8) -> HoldingRule {
@@ -219,23 +226,21 @@ fn group_rule(id: &str, group: &str, required: u8) -> HoldingRule {
 fn spec(rules: Vec<HoldingRule>) -> TicketSpec {
     TicketSpec {
         ticket_id: "tkt-1".to_owned(),
-        h: h(),
+        subject: ticket_subject(&rules),
         tenant: "tenant-a".to_owned(),
-        sub: "usr_alice".to_owned(),
         chain_owners: vec!["usr_owner".to_owned()],
         action_classes: vec![ActionClass::ProductionDatabase],
         destructive: false,
         holding_rules: rules,
-        preview_digest: Some(sha256(b"preview")),
         created_at_ms: T0,
         async_ttl_ms: None,
     }
 }
 
-fn assertion(challenge: [u8; 32], approver: &str, rule: &str) -> VerifiedAssertion {
+fn assertion(t: &Ticket, challenge: [u8; 32], approver: &str, rule: &str) -> VerifiedAssertion {
     VerifiedAssertion {
         challenge_id: challenge,
-        h: h(),
+        h: t.h(),
         approver: approver.to_owned(),
         approver_kind: PrincipalKind::Human,
         rule_id: rule.to_owned(),
@@ -259,7 +264,7 @@ fn approve(
 ) -> Result<bool, ApprovalError> {
     let c = t.issue_challenge(now)?;
     t.record_approval(
-        &assertion(c, approver, rule),
+        &assertion(t, c, approver, rule),
         &member(groups),
         &code_key(),
         now,
@@ -276,14 +281,14 @@ fn single_rule_approval_then_single_use_redemption() {
     assert_eq!(t.state(T0 + MIN), TicketState::Approved);
     let preview = sha256(b"preview");
     let r = t
-        .redeem(&h(), Some(&preview), |_| true, T0 + 2 * MIN)
+        .redeem(&t.h(), Some(&preview), |_| true, T0 + 2 * MIN)
         .unwrap();
     assert_eq!(
         r.approvals,
         vec![("dba::write".to_owned(), "usr_dba1".to_owned())]
     );
     assert_eq!(
-        t.redeem(&h(), Some(&preview), |_| true, T0 + 2 * MIN),
+        t.redeem(&t.h(), Some(&preview), |_| true, T0 + 2 * MIN),
         Err(ApprovalError::AlreadyUsed)
     );
 }
@@ -293,8 +298,8 @@ fn challenge_is_single_use_and_valid_for_five_minutes() {
     let mut t = Ticket::new(spec(vec![group_rule("r", "dba", 2)])).unwrap();
     let c = t.issue_challenge(T0).unwrap();
     // Entry mode applies (second approver), so supply the code.
-    let mut a = assertion(c, "usr_dba1", "r");
-    a.entry_code = Some(code_key().code(&h()).to_string());
+    let mut a = assertion(&t, c, "usr_dba1", "r");
+    a.entry_code = Some(code_key().code(&t.h()).to_string());
     // 5 min + 1 s after page load: refused.
     assert_eq!(
         t.record_approval(&a, &member(&["dba"]), &code_key(), T0 + 5 * MIN + 1_000),
@@ -314,7 +319,7 @@ fn challenge_is_single_use_and_valid_for_five_minutes() {
         t.record_approval(&a3, &member(&["dba"]), &code_key(), T0 + 6 * MIN),
         Err(ApprovalError::ChallengeInvalid)
     );
-    let unknown = assertion([0; 32], "usr_dba2", "r");
+    let unknown = assertion(&t, [0; 32], "usr_dba2", "r");
     assert_eq!(
         t.record_approval(&unknown, &member(&["dba"]), &code_key(), T0 + 6 * MIN),
         Err(ApprovalError::ChallengeInvalid)
@@ -335,9 +340,9 @@ fn approval_for_rule_a_does_not_satisfy_rule_b() {
     );
     assert!(t.requires_entry_mode());
     let key = code_key();
-    let code = key.code(&h()).to_string();
+    let code = key.code(&t.h()).to_string();
     let c = t.issue_challenge(T0).unwrap();
-    let mut a = assertion(c, "usr_fin", "a");
+    let mut a = assertion(&t, c, "usr_fin", "a");
     a.entry_code = Some(code.clone());
     let p = t.record_approval(&a, &member(&["fin"]), &key, T0).unwrap();
     assert_eq!(
@@ -346,19 +351,19 @@ fn approval_for_rule_a_does_not_satisfy_rule_b() {
     );
     assert_eq!(t.state(T0), TicketState::Pending);
     assert_eq!(
-        t.redeem(&h(), Some(&sha256(b"preview")), |_| true, T0),
+        t.redeem(&t.h(), Some(&sha256(b"preview")), |_| true, T0),
         Err(ApprovalError::NotApproved)
     );
     // The fin approver cannot approve rule b (not in risk group).
     let c = t.issue_challenge(T0).unwrap();
-    let mut a = assertion(c, "usr_fin", "b");
+    let mut a = assertion(&t, c, "usr_fin", "b");
     a.entry_code = Some(code.clone());
     assert!(matches!(
         t.record_approval(&a, &member(&["fin"]), &key, T0),
         Err(ApprovalError::NotEligible(_))
     ));
     let c = t.issue_challenge(T0).unwrap();
-    let mut a = assertion(c, "usr_risk", "b");
+    let mut a = assertion(&t, c, "usr_risk", "b");
     a.entry_code = Some(code);
     assert!(
         t.record_approval(&a, &member(&["risk"]), &key, T0)
@@ -387,7 +392,7 @@ fn eligibility_rules() {
     ));
     // A workload never approves.
     let c = t.issue_challenge(T0).unwrap();
-    let mut a = assertion(c, "spiffe://prod/ns/a/sa/bot", "r");
+    let mut a = assertion(&t, c, "spiffe://prod/ns/a/sa/bot", "r");
     a.approver_kind = PrincipalKind::Workload;
     assert!(matches!(
         t.record_approval(&a, &member(&["dba"]), &code_key(), T0),
@@ -400,12 +405,17 @@ fn eligibility_rules() {
         groups: vec!["dba".to_owned()],
     };
     assert!(matches!(
-        t.record_approval(&assertion(c, "usr_dba", "r"), &inactive, &code_key(), T0),
+        t.record_approval(
+            &assertion(&t, c, "usr_dba", "r"),
+            &inactive,
+            &code_key(),
+            T0
+        ),
         Err(ApprovalError::NotEligible(_))
     ));
     // Assertion over a different H.
     let c = t.issue_challenge(T0).unwrap();
-    let mut a = assertion(c, "usr_dba", "r");
+    let mut a = assertion(&t, c, "usr_dba", "r");
     a.h = sha256(b"something else");
     assert_eq!(
         t.record_approval(&a, &member(&["dba"]), &code_key(), T0),
@@ -437,10 +447,10 @@ fn sub_user_rule_only_accepts_the_sub_user() {
 fn two_person_rule_needs_two_distinct_people_and_entry_mode() {
     let mut t = Ticket::new(spec(vec![group_rule("r", "fin", 2)])).unwrap();
     let key = code_key();
-    let code = key.code(&h()).to_string();
+    let code = key.code(&t.h()).to_string();
     let rec = |t: &mut Ticket, who: &str, code: Option<&str>| {
         let c = t.issue_challenge(T0).unwrap();
-        let mut a = assertion(c, who, "r");
+        let mut a = assertion(t, c, who, "r");
         a.entry_code = code.map(str::to_owned);
         t.record_approval(&a, &member(&["fin"]), &key, T0)
     };
@@ -487,7 +497,7 @@ fn clocks_and_expiry() {
     let mut t = Ticket::new(spec(vec![group_rule("r", "dba", 1)])).unwrap();
     approve(&mut t, "usr_dba", "r", &["dba"], T0).unwrap();
     assert_eq!(
-        t.redeem(&h(), Some(&sha256(b"preview")), |_| true, T0 + 15 * MIN),
+        t.redeem(&t.h(), Some(&sha256(b"preview")), |_| true, T0 + 15 * MIN),
         Err(ApprovalError::Expired)
     );
 }
@@ -503,14 +513,14 @@ fn redemption_voids_on_changed_digest_or_preview() {
     );
     assert_eq!(t.state(T0), TicketState::Voided(VoidReason::DigestMismatch));
     assert_eq!(
-        t.redeem(&h(), Some(&preview), |_| true, T0),
+        t.redeem(&t.h(), Some(&preview), |_| true, T0),
         Err(ApprovalError::Voided)
     );
 
     let mut t = Ticket::new(spec(vec![group_rule("r", "dba", 1)])).unwrap();
     approve(&mut t, "usr_dba", "r", &["dba"], T0).unwrap();
     assert_eq!(
-        t.redeem(&h(), Some(&sha256(b"rows changed")), |_| true, T0),
+        t.redeem(&t.h(), Some(&sha256(b"rows changed")), |_| true, T0),
         Err(ApprovalError::Voided)
     );
     assert_eq!(t.state(T0), TicketState::Voided(VoidReason::PreviewChanged));
@@ -518,7 +528,7 @@ fn redemption_voids_on_changed_digest_or_preview() {
     let mut t = Ticket::new(spec(vec![group_rule("r", "dba", 1)])).unwrap();
     approve(&mut t, "usr_dba", "r", &["dba"], T0).unwrap();
     assert_eq!(
-        t.redeem(&h(), None, |_| true, T0),
+        t.redeem(&t.h(), None, |_| true, T0),
         Err(ApprovalError::Voided),
         "missing preview is not the approved preview"
     );
@@ -530,12 +540,12 @@ fn revoked_approver_withdraws_the_approval_at_redemption() {
     let mut t = Ticket::new(spec(vec![group_rule("r", "dba", 1)])).unwrap();
     approve(&mut t, "usr_dba", "r", &["dba"], T0).unwrap();
     assert_eq!(
-        t.redeem(&h(), Some(&preview), |who| who != "usr_dba", T0),
+        t.redeem(&t.h(), Some(&preview), |who| who != "usr_dba", T0),
         Err(ApprovalError::ApprovalWithdrawn)
     );
     assert_eq!(t.state(T0), TicketState::Pending);
     approve(&mut t, "usr_dba2", "r", &["dba"], T0).unwrap();
-    assert!(t.redeem(&h(), Some(&preview), |_| true, T0).is_ok());
+    assert!(t.redeem(&t.h(), Some(&preview), |_| true, T0).is_ok());
 }
 
 #[test]
@@ -551,7 +561,7 @@ fn deny_and_void_are_final() {
     approve(&mut t, "usr_dba", "r", &["dba"], T0).unwrap();
     t.void(VoidReason::Revoked, T0);
     assert_eq!(
-        t.redeem(&h(), Some(&sha256(b"preview")), |_| true, T0),
+        t.redeem(&t.h(), Some(&sha256(b"preview")), |_| true, T0),
         Err(ApprovalError::Voided)
     );
 }
@@ -746,4 +756,205 @@ fn repeated_denials_suspend_the_tree() {
         "t9",
         T0
     )));
+}
+
+// ------------------------------------------------- redemption at the mint
+
+/// The values a Token Service reads from the dispatch intent and the
+/// verified parent token, owned so a test can change one of them.
+#[derive(Clone)]
+struct Minting {
+    presented_h: Sha256Digest,
+    tool_name: String,
+    tool_pin: Sha256Digest,
+    shape: Sha256Digest,
+    idempotency_key: Option<String>,
+    target: String,
+    sub: String,
+    actor_chain: Vec<String>,
+    txn: String,
+    bundle: String,
+}
+
+impl Minting {
+    fn of(t: &Ticket) -> Self {
+        let s = &t.spec().subject;
+        Self {
+            presented_h: t.h(),
+            tool_name: s.tool_name.clone(),
+            tool_pin: s.tool_pin,
+            shape: shape_digest(&s.arguments).unwrap(),
+            idempotency_key: s.idempotency_key.clone(),
+            target: s.target.clone(),
+            sub: s.sub.clone(),
+            actor_chain: s.actor_chain.clone(),
+            txn: s.txn.clone(),
+            bundle: s.policy_bundle_version.clone(),
+        }
+    }
+
+    fn request(&self) -> MintRequest<'_> {
+        MintRequest {
+            presented_h: &self.presented_h,
+            tool_name: &self.tool_name,
+            tool_pin: &self.tool_pin,
+            shape_digest: &self.shape,
+            idempotency_key: self.idempotency_key.as_deref(),
+            target: &self.target,
+            sub: &self.sub,
+            actor_chain: &self.actor_chain,
+            txn: &self.txn,
+            policy_bundle_version: &self.bundle,
+        }
+    }
+}
+
+/// One altered field of a mint request.
+type Change = Box<dyn Fn(&mut Minting)>;
+
+fn approved_ticket() -> Ticket {
+    let mut t = Ticket::new(spec(vec![group_rule("r", "dba", 1)])).unwrap();
+    approve(&mut t, "usr_dba", "r", &["dba"], T0).unwrap();
+    t
+}
+
+#[test]
+fn the_mint_recomputes_h_and_redeems_once() {
+    let preview = sha256(b"preview");
+    let mut t = approved_ticket();
+    let m = Minting::of(&t);
+    let r = t
+        .redeem_at_mint(&m.request(), Some(&preview), |_| true, T0 + MIN)
+        .unwrap();
+    assert_eq!(r.h, t.h());
+    assert_eq!(t.state(T0 + MIN), TicketState::Redeemed);
+    // A second node presenting the same ticket finds it spent.
+    assert_eq!(
+        t.redeem_at_mint(&m.request(), Some(&preview), |_| true, T0 + MIN),
+        Err(ApprovalError::AlreadyUsed)
+    );
+}
+
+#[test]
+fn the_mint_voids_an_approval_for_any_other_request() {
+    let preview = sha256(b"preview");
+    let other_args = parse(
+        br#"{"amount_usd":"500.50","to":"IBAN-GB82","memo":"rent"}"#,
+        &Limits::default(),
+    )
+    .unwrap();
+    let cases: Vec<(&str, Change)> = vec![
+        ("presented H", Box::new(|m| m.presented_h = sha256(b"x"))),
+        ("tool", Box::new(|m| m.tool_name = "payments.refund".into())),
+        (
+            "tool pin",
+            Box::new(|m| m.tool_pin = sha256(b"descriptor v2")),
+        ),
+        (
+            "arguments",
+            Box::new(move |m| m.shape = shape_digest(&other_args).unwrap()),
+        ),
+        ("idempotency key", Box::new(|m| m.idempotency_key = None)),
+        (
+            "target",
+            Box::new(|m| m.target = "https://evil.example/mcp".into()),
+        ),
+        ("sub", Box::new(|m| m.sub = "usr_bob".into())),
+        ("actor chain order", Box::new(|m| m.actor_chain.reverse())),
+        ("txn", Box::new(|m| m.txn = "del-0002".into())),
+        ("bundle", Box::new(|m| m.bundle = "43".into())),
+    ];
+    for (name, change) in cases {
+        let mut t = approved_ticket();
+        let mut m = Minting::of(&t);
+        change(&mut m);
+        assert_eq!(
+            t.redeem_at_mint(&m.request(), Some(&preview), |_| true, T0),
+            Err(ApprovalError::Voided),
+            "{name}"
+        );
+        assert_eq!(
+            t.state(T0),
+            TicketState::Voided(VoidReason::DigestMismatch),
+            "{name}"
+        );
+        // Void is final: the right request cannot use it afterwards.
+        assert_eq!(
+            t.redeem_at_mint(&Minting::of(&t).request(), Some(&preview), |_| true, T0),
+            Err(ApprovalError::Voided),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_mint_checks_the_preview_clock_and_approvers_too() {
+    let mut t = approved_ticket();
+    let m = Minting::of(&t);
+    assert_eq!(
+        t.redeem_at_mint(&m.request(), Some(&sha256(b"rows changed")), |_| true, T0),
+        Err(ApprovalError::Voided)
+    );
+    assert_eq!(t.state(T0), TicketState::Voided(VoidReason::PreviewChanged));
+
+    let mut t = approved_ticket();
+    let m = Minting::of(&t);
+    assert_eq!(
+        t.redeem_at_mint(
+            &m.request(),
+            Some(&sha256(b"preview")),
+            |_| true,
+            T0 + 15 * MIN
+        ),
+        Err(ApprovalError::Expired)
+    );
+
+    let mut t = approved_ticket();
+    let m = Minting::of(&t);
+    assert_eq!(
+        t.redeem_at_mint(&m.request(), Some(&sha256(b"preview")), |_| false, T0),
+        Err(ApprovalError::ApprovalWithdrawn)
+    );
+
+    let mut t = Ticket::new(spec(vec![group_rule("r", "dba", 1)])).unwrap();
+    let m = Minting::of(&t);
+    assert_eq!(
+        t.redeem_at_mint(&m.request(), Some(&sha256(b"preview")), |_| true, T0),
+        Err(ApprovalError::NotApproved)
+    );
+}
+
+#[test]
+fn a_ticket_names_the_rules_and_expiry_its_subject_names() {
+    // The ticket asks approvers for rules H does not name: refused.
+    let mut s = spec(vec![group_rule("r", "dba", 1)]);
+    s.subject.holding_rules = vec!["other".to_owned()];
+    assert!(matches!(Ticket::new(s), Err(ApprovalError::Invalid(_))));
+    // H names a rule nobody is asked to approve: refused.
+    let mut s = spec(vec![group_rule("r", "dba", 1)]);
+    s.subject.holding_rules.push("unasked".to_owned());
+    assert!(matches!(Ticket::new(s), Err(ApprovalError::Invalid(_))));
+    // An expiry that is already past at registration: refused.
+    let mut s = spec(vec![group_rule("r", "dba", 1)]);
+    s.subject.ticket_expires_at_ms = T0;
+    assert!(matches!(Ticket::new(s), Err(ApprovalError::Invalid(_))));
+    // A signed expiry earlier than the floor's clock ends the ticket then.
+    let mut s = spec(vec![group_rule("r", "dba", 1)]);
+    s.subject.ticket_expires_at_ms = T0 + 5 * MIN;
+    let t = Ticket::new(s).unwrap();
+    assert_eq!(t.expires_at_ms(), T0 + 5 * MIN);
+    assert_eq!(t.state(T0 + 5 * MIN), TicketState::Expired);
+}
+
+#[test]
+fn shape_digest_leaves_out_only_a_string_idempotency_key() {
+    let a = parse(br#"{"x":1,"idempotencyKey":"k1"}"#, &Limits::default()).unwrap();
+    let b = parse(br#"{"idempotencyKey":"k2","x":1}"#, &Limits::default()).unwrap();
+    let c = parse(br#"{"x":2,"idempotencyKey":"k1"}"#, &Limits::default()).unwrap();
+    assert_eq!(shape_digest(&a).unwrap(), shape_digest(&b).unwrap());
+    assert_ne!(shape_digest(&a).unwrap(), shape_digest(&c).unwrap());
+    // A key that is not a string travels nowhere else, so it stays bound.
+    let n1 = parse(br#"{"x":1,"idempotencyKey":1}"#, &Limits::default()).unwrap();
+    let n2 = parse(br#"{"x":1,"idempotencyKey":2}"#, &Limits::default()).unwrap();
+    assert_ne!(shape_digest(&n1).unwrap(), shape_digest(&n2).unwrap());
 }

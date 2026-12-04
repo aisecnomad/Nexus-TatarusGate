@@ -25,7 +25,7 @@ pub use error::{
 };
 pub use ports::{
     AuditWal, Backend, BackendAnswer, CallHandle, Direction, FastPath, FastVerdict, MintAnswer,
-    TokenService, WalUnavailable,
+    MintApproval, TokenService, WalUnavailable,
 };
 pub use registry::{Registry, ToolEntry, class_name};
 pub use wal::ChainWal;

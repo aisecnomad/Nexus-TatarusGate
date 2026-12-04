@@ -4,6 +4,7 @@
 //! decision.
 
 use tatarus_canon::Value;
+use tatarus_crypto::Sha256Digest;
 use tatarus_receipt::{DispatchIntent, MintHold, Outcome, ReceiptFields};
 
 /// Fast-path inspection verdict (spec: *Inspection*, fast path).
@@ -78,11 +79,33 @@ pub enum MintAnswer {
     Unavailable,
 }
 
+/// An approval presented at the mint (specification, Delegation rule 11).
+///
+/// The Token Service looks the ticket up by its nonce. In the same
+/// transaction as the mint it recomputes `H` from the ticket it stored and
+/// from the dispatch intent, checks every assertion, and marks the ticket
+/// used (`tatarus_approval::Ticket::redeem_at_mint`). The ticket store, not
+/// any one node, is what makes an approval single use. `h` is the Engine's
+/// own recomputation: the Token Service compares it and never takes it as
+/// proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MintApproval<'a> {
+    /// The ticket's nonce, which identifies the ticket.
+    pub ticket_nonce: &'a [u8; 32],
+    /// `H` as the Engine recomputed it over the request about to be sent.
+    pub h: &'a Sha256Digest,
+    /// The rules the approvals satisfy.
+    pub rules: &'a [String],
+}
+
 /// The Token Service, as gate 7 sees it.
 pub trait TokenService {
     /// Verifies approvals and the taint watermark, reserves cumulative
-    /// limits and mints, in one transaction.
-    fn mint(&mut self, intent: &DispatchIntent, approved_rules: &[String]) -> MintAnswer;
+    /// limits and mints, in one transaction. `approval` is present exactly
+    /// when policy held the call and the approval was accepted at gate 7. A
+    /// Token Service that cannot redeem it must answer
+    /// [`MintAnswer::Refused`].
+    fn mint(&mut self, intent: &DispatchIntent, approval: Option<&MintApproval<'_>>) -> MintAnswer;
     /// Reports the outcome of a minted operation (closes it in the txn record).
     fn report(&mut self, op_id: &str, outcome: Outcome);
 }

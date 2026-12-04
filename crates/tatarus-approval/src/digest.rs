@@ -183,6 +183,25 @@ impl ApprovalSubject {
     }
 }
 
+/// SHA-256 over the canonical arguments without a string `idempotencyKey`:
+/// the dispatch intent's `shape_digest`. The Engine records it with this
+/// function and the Token Service compares it with the arguments stored on
+/// the ticket, so the two computations cannot drift apart. A string key is
+/// left out because the intent carries it as a field of its own. Any other
+/// value stays in, because the intent would not carry it anywhere else.
+///
+/// # Errors
+/// [`ApprovalError::Invalid`] when the arguments nest too deeply.
+pub fn shape_digest(arguments: &Value) -> Result<Sha256Digest, ApprovalError> {
+    let mut shape = arguments.clone();
+    if let Value::Object(o) = &mut shape {
+        if o.get("idempotencyKey").and_then(Value::as_str).is_some() {
+            o.remove("idempotencyKey");
+        }
+    }
+    digest_of(&shape)
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));

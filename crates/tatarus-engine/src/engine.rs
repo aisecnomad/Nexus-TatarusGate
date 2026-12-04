@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use tatarus_approval::ApprovalSubject;
+use tatarus_approval::{ApprovalSubject, shape_digest};
 use tatarus_canon::{Limits, Object, Value, canonical_bytes, parse};
 use tatarus_crypto::{KeyedHasher, Sha256Digest, constant_time_eq, random_array, sha256};
 use tatarus_dataflow::{
@@ -33,8 +33,8 @@ use tatarus_receipt::{
 
 use crate::error::{CallerError, Reason, Stage};
 use crate::ports::{
-    AuditWal, Backend, BackendAnswer, Direction, FastPath, FastVerdict, MintAnswer, TokenService,
-    str_member,
+    AuditWal, Backend, BackendAnswer, Direction, FastPath, FastVerdict, MintAnswer, MintApproval,
+    TokenService, str_member,
 };
 use crate::registry::{Registry, ToolEntry, class_name};
 
@@ -89,6 +89,15 @@ pub struct ApprovalEvidence {
     pub rules: Vec<RuleId>,
     /// Preview digest, where the class needed a preview.
     pub preview_digest: Option<Sha256Digest>,
+}
+
+/// An approval gate 7 accepted for this call: what the mint must redeem.
+#[derive(Debug, Clone)]
+struct Accepted {
+    rules: Vec<String>,
+    h: Sha256Digest,
+    nonce: [u8; 32],
+    expires_at_ms: u64,
 }
 
 /// One MCP `tools/call` as received by the enforcement point.
@@ -499,15 +508,15 @@ impl Engine {
         let mut holds = holds;
         holds.sort();
         holds.dedup();
-        let approved_rules = if holds.is_empty() {
-            Vec::new()
+        let accepted = if holds.is_empty() {
+            None
         } else {
-            self.check_approval(call, &validated, holds, ports, now_ms, run)?
+            Some(self.check_approval(call, &validated, holds, ports, now_ms, run)?)
         };
 
         // Gate 7: dispatch, in order.
         let (bytes, outcome) =
-            self.dispatch(call, &validated, &approved_rules, ports, now_ms, run)?;
+            self.dispatch(call, &validated, accepted.as_ref(), ports, now_ms, run)?;
 
         // Gate 8: inspect response.
         self.inspect_response(call, &validated, bytes, outcome, ports)
@@ -670,7 +679,7 @@ impl Engine {
         ports: &mut Ports<'_>,
         now_ms: u64,
         run: &mut Run,
-    ) -> Result<Vec<String>, Answer> {
+    ) -> Result<Accepted, Answer> {
         let request = HoldRequest {
             holds,
             tool_name: v.entry.name.clone(),
@@ -759,18 +768,23 @@ impl Engine {
                 return Err(Answer::Fail(e(Reason::PolicyDenied)));
             }
         }
-        Ok(request
-            .holds
-            .iter()
-            .map(|h| h.rule_id.to_string())
-            .collect())
+        Ok(Accepted {
+            rules: request
+                .holds
+                .iter()
+                .map(|h| h.rule_id.to_string())
+                .collect(),
+            h,
+            nonce: evidence.ticket_nonce,
+            expires_at_ms: evidence.ticket_expires_at_ms,
+        })
     }
 
     fn dispatch(
         &mut self,
         call: &ToolCall<'_>,
         v: &Validated,
-        approved_rules: &[String],
+        accepted: Option<&Accepted>,
         ports: &mut Ports<'_>,
         now_ms: u64,
         run: &mut Run,
@@ -780,10 +794,9 @@ impl Engine {
             random_array().map_err(|_| Answer::Fail(e(Reason::DependencyUnavailable)))?;
         let op_id = format!("op_{}", hex(&op_bytes));
         run.trail.op_id = Some(op_id.clone());
-        let mut shape = v.arguments.clone();
-        if let Value::Object(o) = &mut shape {
-            o.remove("idempotencyKey");
-        }
+        // The Token Service compares this digest with the arguments stored on
+        // the approval ticket, so it uses the same function.
+        let shape = shape_digest(&v.arguments).map_err(|_| Answer::Fail(e(Reason::PolicyError)))?;
         let intent = DispatchIntent {
             op_id: op_id.clone(),
             txn: call.caller.txn.clone(),
@@ -791,9 +804,7 @@ impl Engine {
             tool_name: v.entry.name.clone(),
             tool_pin: v.entry.tool_pin.prefixed(),
             request_digest: sha256(&v.canonical).prefixed(),
-            shape_digest: canonical_bytes(&shape)
-                .map(|b| sha256(&b).prefixed())
-                .unwrap_or_default(),
+            shape_digest: shape.prefixed(),
             idempotency_key: idempotency_key(&v.arguments),
             registry_entry_version: v.entry.entry_version,
             bundle_version: run.trail.bundle_version.unwrap_or(0),
@@ -803,7 +814,7 @@ impl Engine {
         // No record, no action covers "a high-impact call, an approved action
         // and a token mint" (specification, No record, no action), so an
         // approved call is recorded whatever the Registry says of the tool.
-        let recorded = v.entry.high_impact() || !approved_rules.is_empty();
+        let recorded = v.entry.high_impact() || accepted.is_some();
         let time = rfc3339_millis(now_ms);
         if recorded {
             // The intent is durable before anything leaves.
@@ -832,13 +843,19 @@ impl Engine {
                 }
             }
         };
-        let handle = match ports.tokens.mint(&intent, approved_rules) {
+        let approval = accepted.map(|a| MintApproval {
+            ticket_nonce: &a.nonce,
+            h: &a.h,
+            rules: &a.rules,
+        });
+        let handle = match ports.tokens.mint(&intent, approval.as_ref()) {
             MintAnswer::Minted(h) => {
                 // Spent at the mint, so an outage before it does not burn
-                // the approval.
-                if let (false, Some(evidence)) = (approved_rules.is_empty(), &call.approval) {
-                    self.redeemed
-                        .insert(evidence.ticket_nonce, evidence.ticket_expires_at_ms);
+                // the approval. The Token Service's ticket store is the
+                // authority across nodes; this set only stops a replay on
+                // this node before it reaches the Token Service.
+                if let Some(a) = accepted {
+                    self.redeemed.insert(a.nonce, a.expires_at_ms);
                 }
                 h
             }

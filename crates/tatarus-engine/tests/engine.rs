@@ -7,10 +7,14 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
+use tatarus_approval::{
+    ApproverStanding, EntryCodeKey, HoldingRule, MintRequest, PrincipalKind, Ticket, TicketSpec,
+    VerifiedAssertion,
+};
 use tatarus_canon::{Limits, Value, canonical_bytes, parse};
-use tatarus_crypto::{Ed25519Signer, KeyedHasher, sha256};
+use tatarus_crypto::{Ed25519Signer, KeyedHasher, MasterKey, Sha256Digest, sha256};
 use tatarus_dataflow::{ActionClass, Effect, Taint, Zone};
 use tatarus_engine::*;
 use tatarus_policy::{
@@ -72,18 +76,67 @@ impl FastPath for Fast {
     }
 }
 
+/// A Token Service with a ticket store. Two Engines can share one, as two
+/// nodes share the real service.
 #[derive(Default)]
 struct Tokens {
+    /// Forces an answer that is not a mint; the transaction then rolls back
+    /// and no ticket is redeemed.
     answer: Option<MintAnswer>,
     minted: Vec<DispatchIntent>,
     approved: Vec<Vec<String>>,
     reported: Vec<(String, Outcome)>,
+    /// Approval tickets, by nonce.
+    tickets: HashMap<[u8; 32], Ticket>,
+}
+
+impl Tokens {
+    /// What the Token Service does inside its mint transaction: recompute
+    /// `H` from its own ticket and the intent, and mark the ticket used.
+    fn redeem(&mut self, intent: &DispatchIntent, approval: &MintApproval<'_>) -> bool {
+        let Some(ticket) = self.tickets.get_mut(approval.ticket_nonce) else {
+            return false;
+        };
+        let (Ok(pin), Ok(shape)) = (
+            Sha256Digest::parse_prefixed(&intent.tool_pin),
+            Sha256Digest::parse_prefixed(&intent.shape_digest),
+        ) else {
+            return false;
+        };
+        // From the verified parent token in a real exchange.
+        let parent = caller();
+        let bundle = intent.bundle_version.to_string();
+        let request = MintRequest {
+            presented_h: approval.h,
+            tool_name: &intent.tool_name,
+            tool_pin: &pin,
+            shape_digest: &shape,
+            idempotency_key: intent.idempotency_key.as_deref(),
+            target: &intent.target,
+            sub: &parent.sub,
+            actor_chain: &parent.actor_chain,
+            txn: &intent.txn,
+            policy_bundle_version: &bundle,
+        };
+        ticket.redeem_at_mint(&request, None, |_| true, T0).is_ok()
+    }
 }
 
 impl TokenService for Tokens {
-    fn mint(&mut self, intent: &DispatchIntent, approved_rules: &[String]) -> MintAnswer {
+    fn mint(&mut self, intent: &DispatchIntent, approval: Option<&MintApproval<'_>>) -> MintAnswer {
         self.minted.push(intent.clone());
-        self.approved.push(approved_rules.to_vec());
+        self.approved
+            .push(approval.map(|a| a.rules.to_vec()).unwrap_or_default());
+        if let Some(forced) = self.answer.clone() {
+            if !matches!(forced, MintAnswer::Minted(_)) {
+                return forced;
+            }
+        }
+        if let Some(a) = approval {
+            if !self.redeem(intent, a) {
+                return MintAnswer::Refused;
+            }
+        }
         self.answer
             .clone()
             .unwrap_or(MintAnswer::Minted(CallHandle("h".into())))
@@ -530,12 +583,57 @@ fn pass_tainted_never_applies_to_high_impact_calls() {
 
 // ---------------------------------------------------------------- gate 7
 
-fn approve(h: &Handled, nonce: [u8; 32], expires: u64) -> ApprovalEvidence {
+/// Registers the held request's ticket at the Token Service, has the user
+/// approve every holding rule, and returns the evidence a retry carries.
+fn approve(tokens: &mut Tokens, h: &Handled, nonce: [u8; 32], expires: u64) -> ApprovalEvidence {
     let Answer::Hold { request, error } = &h.answer else {
         panic!("{:?}", h.answer)
     };
     assert_eq!(error.reason, Reason::ApprovalRequired);
     let subject = request.subject(nonce, expires, None);
+    let rules: Vec<String> = request
+        .holds
+        .iter()
+        .map(|h| h.rule_id.to_string())
+        .collect();
+    let mut ticket = Ticket::new(TicketSpec {
+        ticket_id: format!("tkt-{}", nonce[0]),
+        subject: subject.clone(),
+        tenant: caller().tenant,
+        chain_owners: Vec::new(),
+        action_classes: Vec::new(),
+        destructive: false,
+        holding_rules: rules
+            .iter()
+            .map(|id| HoldingRule {
+                id: id.clone(),
+                approvers: tatarus_approval::ApproverSpec::SubUser,
+            })
+            .collect(),
+        created_at_ms: T0 - 60_000,
+        async_ttl_ms: None,
+    })
+    .unwrap();
+    let key = EntryCodeKey::derive(&MasterKey::from_ikm(&[3; 32]).unwrap(), "acme", 1).unwrap();
+    for rule in &rules {
+        let challenge = ticket.issue_challenge(T0 - 30_000).unwrap();
+        let assertion = VerifiedAssertion {
+            challenge_id: challenge,
+            h: ticket.h(),
+            approver: caller().sub,
+            approver_kind: PrincipalKind::Human,
+            rule_id: rule.clone(),
+            entry_code: None,
+        };
+        let standing = ApproverStanding {
+            active: true,
+            groups: Vec::new(),
+        };
+        ticket
+            .record_approval(&assertion, &standing, &key, T0 - 30_000)
+            .unwrap();
+    }
+    tokens.tickets.insert(nonce, ticket);
     ApprovalEvidence {
         approved_h: subject.digest().unwrap(),
         ticket_nonce: nonce,
@@ -554,7 +652,7 @@ fn approval_covers_exactly_the_request_that_is_sent() {
     );
     let held = w.call(&wire, None);
     assert!(w.backend.sent.is_empty(), "nothing is sent while held");
-    let evidence = approve(&held, [9; 32], T0 + 900_000);
+    let evidence = approve(&mut w.tokens, &held, [9; 32], T0 + 900_000);
 
     // Same approval, different payee: void.
     let swapped = body(
@@ -604,7 +702,8 @@ fn an_approval_is_redeemed_once() {
         "wire",
         r#"{"amount":"250.00","payee":"GB82WEST12345698765432"}"#,
     );
-    let evidence = approve(&w.call(&wire, None), [9; 32], T0 + 900_000);
+    let held = w.call(&wire, None);
+    let evidence = approve(&mut w.tokens, &held, [9; 32], T0 + 900_000);
     let first = w.call(&wire, Some(evidence.clone()));
     assert!(
         matches!(first.answer, Answer::Forward { .. }),
@@ -618,10 +717,116 @@ fn an_approval_is_redeemed_once() {
 }
 
 #[test]
+fn an_approval_spent_on_one_node_is_refused_at_the_mint_on_another() {
+    // Delegation rule 11: the Token Service's ticket store makes an approval
+    // single use. A second node has an empty local set, so only the mint
+    // can stop the replay.
+    let mut a = world(false);
+    let wire = body(
+        "wire",
+        r#"{"amount":"250.00","payee":"GB82WEST12345698765432"}"#,
+    );
+    let held = a.call(&wire, None);
+    let evidence = approve(&mut a.tokens, &held, [6; 32], T0 + 900_000);
+    let first = a.call(&wire, Some(evidence.clone()));
+    assert!(
+        matches!(first.answer, Answer::Forward { .. }),
+        "{:?}",
+        first.answer
+    );
+
+    let mut b = world(false);
+    b.tokens = std::mem::take(&mut a.tokens);
+    let again = b.call(&wire, Some(evidence));
+    assert_eq!(fail(&again).reason, Reason::TokenRefused);
+    assert!(b.backend.sent.is_empty(), "the replay never leaves node b");
+    b.chain_verifies();
+}
+
+#[test]
+fn evidence_with_no_ticket_behind_it_mints_nothing() {
+    // H is a digest of the request, a nonce and an expiry, so anyone who
+    // sees the request can compute it. Without a ticket the approvers
+    // signed, the mint refuses.
+    let mut w = world(false);
+    let wire = body("wire", r#"{"amount":"250.00"}"#);
+    let held = w.call(&wire, None);
+    let Answer::Hold { request, .. } = &held.answer else {
+        panic!("{:?}", held.answer)
+    };
+    let forged = ApprovalEvidence {
+        approved_h: request
+            .subject([8; 32], T0 + 900_000, None)
+            .digest()
+            .unwrap(),
+        ticket_nonce: [8; 32],
+        ticket_expires_at_ms: T0 + 900_000,
+        rules: request.holds.iter().map(|h| h.rule_id.clone()).collect(),
+        preview_digest: None,
+    };
+    let h = w.call(&wire, Some(forged));
+    assert_eq!(fail(&h).reason, Reason::TokenRefused);
+    assert!(w.backend.sent.is_empty());
+}
+
+#[test]
+fn the_mint_refuses_a_request_the_approvers_did_not_sign() {
+    // The approvers signed a 250.00 wire. Evidence recomputed for a 9,999.00
+    // wire under the same ticket passes the Engine's own H check, because
+    // the Engine only sees the evidence; the Token Service recomputes H from
+    // the ticket it stored and voids it.
+    let mut w = world(false);
+    let signed = body("wire", r#"{"amount":"250.00"}"#);
+    let held = w.call(&signed, None);
+    let _ = approve(&mut w.tokens, &held, [2; 32], T0 + 900_000);
+
+    let bigger = body("wire", r#"{"amount":"9999.00"}"#);
+    let held_bigger = w.call(&bigger, None);
+    let Answer::Hold { request, .. } = &held_bigger.answer else {
+        panic!("{:?}", held_bigger.answer)
+    };
+    let swapped = ApprovalEvidence {
+        approved_h: request
+            .subject([2; 32], T0 + 900_000, None)
+            .digest()
+            .unwrap(),
+        ticket_nonce: [2; 32],
+        ticket_expires_at_ms: T0 + 900_000,
+        rules: request.holds.iter().map(|h| h.rule_id.clone()).collect(),
+        preview_digest: None,
+    };
+    assert_eq!(
+        fail(&w.call(&bigger, Some(swapped))).reason,
+        Reason::TokenRefused
+    );
+    assert!(w.backend.sent.is_empty());
+    // The ticket is void now, so the signed request cannot use it either.
+    let evidence = ApprovalEvidence {
+        approved_h: match &held.answer {
+            Answer::Hold { request, .. } => request
+                .subject([2; 32], T0 + 900_000, None)
+                .digest()
+                .unwrap(),
+            other => panic!("{other:?}"),
+        },
+        ticket_nonce: [2; 32],
+        ticket_expires_at_ms: T0 + 900_000,
+        rules: vec![RuleId::new("payments::wires-need-approval").unwrap()],
+        preview_digest: None,
+    };
+    assert_eq!(
+        fail(&w.call(&signed, Some(evidence))).reason,
+        Reason::TokenRefused
+    );
+    assert!(w.backend.sent.is_empty());
+}
+
+#[test]
 fn an_approval_is_not_spent_when_no_token_was_minted() {
     let mut w = world(false);
     let wire = body("wire", r#"{"amount":"250.00"}"#);
-    let evidence = approve(&w.call(&wire, None), [4; 32], T0 + 900_000);
+    let held = w.call(&wire, None);
+    let evidence = approve(&mut w.tokens, &held, [4; 32], T0 + 900_000);
     w.tokens.answer = Some(MintAnswer::Unavailable);
     assert_eq!(
         fail(&w.call(&wire, Some(evidence.clone()))).http_status(),
@@ -639,7 +844,8 @@ fn an_approved_action_is_not_sent_without_a_durable_intent() {
     // Registry marks high-impact. `balance` is read-only with no class.
     let mut w = world(false);
     let flagged = body("balance", r#"{"flagged":true}"#);
-    let evidence = approve(&w.call(&flagged, None), [5; 32], T0 + 900_000);
+    let held = w.call(&flagged, None);
+    let evidence = approve(&mut w.tokens, &held, [5; 32], T0 + 900_000);
 
     w.wal.set_available(false);
     let e = fail(&w.call(&flagged, Some(evidence.clone()))).clone();
@@ -686,7 +892,7 @@ impl Advisor for GroupAdvisor {
 fn approved_wire(w: &mut World) -> (Vec<u8>, ApprovalEvidence) {
     let wire = body("wire", r#"{"amount":"5.00","idempotencyKey":"k-1"}"#);
     let held = w.call(&wire, None);
-    let ev = approve(&held, [1; 32], T0 + 900_000);
+    let ev = approve(&mut w.tokens, &held, [1; 32], T0 + 900_000);
     (wire, ev)
 }
 
