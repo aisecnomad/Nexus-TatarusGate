@@ -13,4 +13,14 @@ __pycache__/
 *.wal
 *.spool
 
+# Rust build artifacts
 /target/
+
+# Editor files
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.iml
+Thumbs.db

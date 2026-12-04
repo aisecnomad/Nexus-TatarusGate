@@ -1,0 +1,25 @@
+[package]
+name = "tatarusgate-security-tests"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.0"
+publish = false
+description = "Security regression test framework for TatarusGate"
+license = "MIT"
+
+[lib]
+name = "security_tests"
+path = "src/lib.rs"
+
+[[bin]]
+name = "security-regression"
+path = "src/main.rs"
+
+[dependencies]
+tatarusgate-types = { path = "../../crates/tatarusgate-types" }
+tatarusgate-policy = { path = "../../crates/tatarusgate-policy" }
+tatarusgate-token = { path = "../../crates/tatarusgate-token" }
+tatarusgate-engine = { path = "../../crates/tatarusgate-engine" }
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "tatarusgate-policy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.0"
+publish = false
+description = "Policy evaluation engine for TatarusGate: two-layer Cedar evaluation with fail-closed semantics"
+license = "MIT"
+
+[dependencies]
+tatarusgate-types = { path = "../tatarusgate-types" }
+thiserror = "2.0"
+
+[dev-dependencies]
+# Cedar integration will be added when cedar-policy crate is pinned
+
+[lints]
+workspace = true

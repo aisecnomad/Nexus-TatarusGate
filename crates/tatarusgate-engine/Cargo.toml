@@ -1,0 +1,17 @@
+[package]
+name = "tatarusgate-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.0"
+publish = false
+description = "TatarusGate enforcement engine: eight-gate request lifecycle"
+license = "MIT"
+
+[dependencies]
+tatarusgate-types = { path = "../tatarusgate-types" }
+tatarusgate-policy = { path = "../tatarusgate-policy" }
+tatarusgate-token = { path = "../tatarusgate-token" }
+thiserror = "2.0"
+
+[lints]
+workspace = true

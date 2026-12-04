@@ -14,13 +14,32 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 10
+    labels:
+      - dependencies
+      - security
+    cooldown:
+      default-days: 3
+  - package-ecosystem: gomod
+    directory: /controller
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+    cooldown:
+      default-days: 3
   - package-ecosystem: pip
     directory: /reference
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
-    # A release waits three days before it is proposed: the quarantine the
-    # specification asks for, so a compromised release is caught before it is pulled.
     cooldown:
       default-days: 3
     groups:
@@ -30,7 +49,5 @@ updates:
     directory: /tools/ci
     schedule:
       interval: weekly
-    # A release waits three days before it is proposed: the quarantine the
-    # specification asks for, so a compromised release is caught before it is pulled.
     cooldown:
       default-days: 3
