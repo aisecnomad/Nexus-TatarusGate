@@ -1,0 +1,19 @@
+# Keeps the SHA pins and the hash-locked Python requirements current. Each
+# update arrives as a pull request that must pass Verified CI like any other.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /reference
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /tools/ci
+    schedule:
+      interval: weekly
