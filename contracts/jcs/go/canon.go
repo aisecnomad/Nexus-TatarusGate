@@ -1,7 +1,8 @@
-// Package jcs canonicalises one JSON document under RFC 8785 and rule R.
+// Package jcs canonicalises one JSON document under RFC 8785 and the V9 Range profile.
 //
 // Below 2^53 in magnitude a number is the nearest IEEE-754 double, written in
-// the ECMAScript form RFC 8785 requires. At or above 2^53 a number is accepted
+// the ECMAScript form RFC 8785 requires. Magnitudes from 2^53 inclusive to
+// 1e21 exclusive are refused. At or above 1e21 a number is accepted
 // only when the canonical spelling of that double means exactly the decimal
 // that was written, and a number written as plain digits must be that spelling.
 // A large-number literal longer than 64 characters is refused. Every accepted
@@ -171,8 +172,12 @@ func canonicalNumber(token string) (string, error) {
 	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 		return "", refuse("number is not a finite double")
 	}
-	if math.Abs(value) < twoPow53 {
+	magnitude := math.Abs(value)
+	if magnitude < twoPow53 {
 		return esNumber(value), nil
+	}
+	if magnitude < 1e21 {
+		return "", refuse("number in the refused magnitude range")
 	}
 	if len(token) > maxLargeSpelling {
 		return "", refuse("large number literal exceeds 64 characters")

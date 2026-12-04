@@ -1,5 +1,5 @@
 {
-  "about": "Shared canonical-JSON vectors for every implementation that reads or writes JSON for Nexus TatarusGate. Each vector is one JSON document. `accepted` says whether rule R accepts it. When it does, `canonical` is the RFC 8785 form, and reading `canonical` must be accepted and written unchanged. Rule R: below 2^53 in magnitude a number is the nearest double. From 2^53 up it is accepted only if the canonical spelling of its double means exactly what was written, a number written as plain digits must be that spelling, and that literal is at most 64 characters. The session ballot on whether to narrow the band from 2^53 to 1e21 (V9) was still open when these vectors were published, so they encode rule R, the fixed-point rule the measured Rust and Go implementations already share.",
+  "about": "Canonical JSON acceptance and RFC 8785 bytes under the V9 Range rule. A refused document has no canonical output. Each accepted output must read back byte for byte. The accompanying README identifies the decision and the independent Rust vectors.",
   "vectors": [
     {
       "input": "[9007199254740991]",
@@ -15,14 +15,12 @@
     },
     {
       "input": "[9007199254740992]",
-      "accepted": true,
-      "canonical": "[9007199254740992]",
-      "note": "2^53: the digits are the canonical spelling"
+      "accepted": false,
+      "note": "2^53: refused, whatever the digits say (V9)"
     },
     {
       "input": "[-9007199254740992]",
-      "accepted": true,
-      "canonical": "[-9007199254740992]",
+      "accepted": false,
       "note": ""
     },
     {
@@ -37,15 +35,13 @@
     },
     {
       "input": "[9007199254740994]",
-      "accepted": true,
-      "canonical": "[9007199254740994]",
-      "note": "2^53 + 2 is a double and the digits are its spelling"
+      "accepted": false,
+      "note": "2^53 + 2 is a double; refused all the same, because it is in the band"
     },
     {
       "input": "[9007199254740992.0]",
-      "accepted": true,
-      "canonical": "[9007199254740992]",
-      "note": "a fraction that means what the canonical form says"
+      "accepted": false,
+      "note": "in the band, so refused however it is written"
     },
     {
       "input": "[9007199254740993.0]",
@@ -59,8 +55,7 @@
     },
     {
       "input": "[9.007199254740992e15]",
-      "accepted": true,
-      "canonical": "[9007199254740992]",
+      "accepted": false,
       "note": ""
     },
     {
@@ -70,14 +65,12 @@
     },
     {
       "input": "[1e17]",
-      "accepted": true,
-      "canonical": "[100000000000000000]",
+      "accepted": false,
       "note": ""
     },
     {
       "input": "[100000000000000000]",
-      "accepted": true,
-      "canonical": "[100000000000000000]",
+      "accepted": false,
       "note": ""
     },
     {
@@ -87,14 +80,12 @@
     },
     {
       "input": "[1152921504606847000]",
-      "accepted": true,
-      "canonical": "[1152921504606847000]",
-      "note": "2^60 written as its canonical spelling"
+      "accepted": false,
+      "note": "2^60 written as its canonical spelling: still in the band"
     },
     {
       "input": "[1152921504606847000.0]",
-      "accepted": true,
-      "canonical": "[1152921504606847000]",
+      "accepted": false,
       "note": ""
     },
     {
@@ -221,9 +212,8 @@
     },
     {
       "input": "{\"a\":1e30,\"b\":[100000000000000000000,9007199254740992.0]}",
-      "accepted": true,
-      "canonical": "{\"a\":1e+30,\"b\":[100000000000000000000,9007199254740992]}",
-      "note": "wherever the number stands"
+      "accepted": false,
+      "note": "A nested value in the refused band rejects the document."
     },
     {
       "input": "{\"a\":9007199254740993}",
@@ -311,6 +301,38 @@
       "accepted": true,
       "canonical": "\"𐀀\"",
       "note": "a surrogate pair is one character, not two escapes"
+    },
+    {
+      "input": "{\"a\":1e30,\"b\":[1e+21,1e23]}",
+      "accepted": true,
+      "canonical": "{\"a\":1e+30,\"b\":[1e+21,1e+23]}",
+      "note": "wherever the number stands"
+    },
+    {
+      "input": "{\"a\":1e30,\"b\":[100000000000000000000]}",
+      "accepted": false,
+      "note": "one number in the band refuses the whole document"
+    },
+    {
+      "input": "[1e20]",
+      "accepted": false,
+      "note": "10^20 is below 10^21"
+    },
+    {
+      "input": "[-1e20]",
+      "accepted": false,
+      "note": ""
+    },
+    {
+      "input": "[9.999999999999999e20]",
+      "accepted": false,
+      "note": "the largest double below 10^21, in its shortest form"
+    },
+    {
+      "input": "[1.0000000000000001e21]",
+      "accepted": true,
+      "canonical": "[1.0000000000000001e+21]",
+      "note": "the first double above 10^21"
     }
   ]
 }
