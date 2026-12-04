@@ -787,6 +787,30 @@ async fn a_record_with_no_chain_is_not_stored() {
     assert_eq!(store.append(&w.intent(1)).await.unwrap().position, 1);
 }
 
+#[tokio::test]
+async fn a_refused_record_does_not_hold_its_subject_against_a_different_statement() {
+    // The claim on an operation is made before the write and given back when
+    // the write fails. If it stayed, a statement that was never stored would
+    // keep a different one for the same operation out, as a contradiction
+    // of nothing, until the replica restarted.
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open(&dir.path().join("wal"));
+    let key = verify_node_chain(&w.engine.chain, &w.pki.roots, NOW).unwrap();
+    let bare = WalRecord::sign(
+        &Statement::Intent(intent(&engine(), 1, NOW)),
+        w.engine.key.as_ref(),
+    )
+    .unwrap();
+    let error = store.append(&bare.verify(&key).unwrap()).await.unwrap_err();
+    assert!(matches!(error, StoreError::NoChain));
+
+    let mut other = intent(&engine(), 1, NOW);
+    other.request_digest = crate::common::digest(99);
+    let other = w.pki.verified(&w.engine, &Statement::Intent(other));
+    assert_eq!(store.append(&other).await.unwrap().position, 1);
+}
+
 #[test]
 fn every_store_error_maps_to_a_reason() {
     assert_eq!(StoreError::Log(LogError::Busy).reason(), Reason::Overloaded);
