@@ -187,6 +187,25 @@ fn a_dropped_call_tells_its_sink_once_and_a_finished_call_tells_it_nothing() {
     assert_eq!(orphans[0].operation(), Some(&operation()));
     assert_eq!(abandoned(), 0);
 
+    // The same when the adapter's look at its revocation copy panics after
+    // an allow, as a poisoned lock would make it. The Engine has opened an
+    // operation by then, and the sink is told which one to close.
+    let worker = {
+        let sink = Arc::clone(&sink);
+        std::thread::spawn(move || {
+            let call = ordinary_call();
+            let _held = cleared(admitted(&call, &sink), dangerous_tool());
+            panic!("the lock on the revocation copy is poisoned");
+        })
+    };
+    assert!(worker.join().is_err());
+    let orphans = take(&told);
+    assert_eq!(orphans.len(), 1, "{orphans:?}");
+    assert_eq!(orphans[0].budget(), release);
+    assert_eq!(orphans[0].outcome(), Some(Outcome::NotSent));
+    assert_eq!(orphans[0].operation(), Some(&operation()));
+    assert_eq!(abandoned(), 0);
+
     // ---- Every way a watched call ends through the crate. The sink hears
     // nothing: the result carries the debt, and the adapter reads it.
     assert_eq!(reserved(&call, &sink).abandon(), RESERVATION);

@@ -13,16 +13,82 @@
 
 mod common;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use common::{
     RESERVATION, Script, admitted, allow, cleared, copy_in, echo, engine_then, facts, forward_to,
     harmless_tool, not_echo, operation, ordinary_call, run, ticket,
 };
-use tatarus_core::{Reason, Refusal, Stage};
+use tatarus_core::{OperationId, Reason, Refusal, Stage};
 use tatarus_pep::{
-    AdmissionAnswer, Answered, Budget, Call, Completion, EngineAnswer, EngineReply, Freshness,
-    Paused, Pending, PortFailure, Refused, Reserved, ResponseAnswer, ResponseReply, RevocationView,
-    RouteRules, TokenAnswer, Verdict, abandoned, authenticate,
+    AdmissionAnswer, Admitted, Answered, Budget, Call, Completion, EngineAnswer, EngineReply,
+    Freshness, Paused, Pending, Port, PortFailure, Ports, Refused, Reserved, ResponseAnswer,
+    ResponseReply, RevocationView, RouteRules, Target, TokenAnswer, TokenFacts, Verdict, abandoned,
+    authenticate, decide,
 };
+
+/// Dependencies that allow, until the one named `fails` is asked: that one
+/// panics, as code that unwraps a poisoned lock does.
+struct Failing {
+    script: Script,
+    fails: &'static str,
+}
+
+impl Failing {
+    fn at(fails: &'static str) -> Self {
+        Self {
+            script: Script::allowing(),
+            fails,
+        }
+    }
+
+    fn asked(&self, port: &'static str) {
+        assert_ne!(self.fails, port, "the dependency failed");
+    }
+}
+
+impl Ports<&'static str> for Failing {
+    fn verify_token(&mut self, call: &Call<'_>) -> Port<TokenAnswer> {
+        self.asked("verify_token");
+        self.script.verify_token(call)
+    }
+
+    fn revocation(&mut self, call: &Call<'_>, token: Option<&TokenFacts>) -> Port<RevocationView> {
+        self.asked("revocation");
+        self.script.revocation(call, token)
+    }
+
+    fn admit(&mut self, call: &Call<'_>, token: Option<&TokenFacts>) -> Port<AdmissionAnswer> {
+        self.asked("admit");
+        self.script.admit(call, token)
+    }
+
+    fn route_rules(&mut self, call: &Call<'_>) -> Port<RouteRules> {
+        self.asked("route_rules");
+        self.script.route_rules(call)
+    }
+
+    fn engine(
+        &mut self,
+        call: &Call<'_>,
+        admitted: &Admitted<'_>,
+    ) -> Port<EngineReply<&'static str>> {
+        self.asked("engine");
+        self.script.engine(call, admitted)
+    }
+
+    fn revocation_at_dispatch(
+        &mut self,
+        call: &Call<'_>,
+        token: Option<&TokenFacts>,
+        operation: &OperationId,
+        target: &Target,
+    ) -> Port<RevocationView> {
+        self.asked("revocation_at_dispatch");
+        self.script
+            .revocation_at_dispatch(call, token, operation, target)
+    }
+}
 
 fn reserved<'c>(call: &'c Call<'c>) -> Reserved<'c> {
     authenticate(call)
@@ -224,5 +290,21 @@ fn only_a_value_dropped_with_an_unread_reservation_is_counted() {
         );
         drop(refused);
         dropped(name);
+    }
+
+    // A dependency that panics while the driver holds the call. Before gate
+    // 3 answered, this crate holds nothing. After it, the unwind drops the
+    // step and the call is counted. That includes the look at the
+    // revocation copy after an allow, when an operation is already open.
+    for port in ["verify_token", "revocation", "admit"] {
+        let unwound = catch_unwind(AssertUnwindSafe(|| decide(&call, &mut Failing::at(port))));
+        assert!(unwound.is_err(), "{port} did not fail");
+        assert_eq!(abandoned(), expected, "{port}");
+    }
+    for port in ["route_rules", "engine", "revocation_at_dispatch"] {
+        let unwound = catch_unwind(AssertUnwindSafe(|| decide(&call, &mut Failing::at(port))));
+        assert!(unwound.is_err(), "{port} did not fail");
+        expected += 1;
+        assert_eq!(abandoned(), expected, "{port}");
     }
 }
