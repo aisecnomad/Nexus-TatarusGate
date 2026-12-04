@@ -383,6 +383,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "hmac",
+ "rustix",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",

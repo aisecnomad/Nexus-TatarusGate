@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::symlink;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -377,6 +378,40 @@ fn decision() -> DecisionReceipt {
         reason_code: "revoked".into(),
         arguments_hmac: Some(receipt::arguments_hmac(&[2; 32], br#"{"value":7}"#)),
     }
+}
+
+#[test]
+fn journals_refuse_filesystem_aliases_before_appending() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let journal = dir.path().join("receipts");
+    let symbolic_link = dir.path().join("symbolic");
+    let hard_link = dir.path().join("hard");
+    let key = SigningKey::from_bytes(&[39; 32]);
+    let mut spool = Spool::open(&journal, "node-a", key.clone())?;
+    spool.append(decision())?;
+    drop(spool);
+    let initial = fs::read(&journal)?;
+
+    symlink(&journal, &symbolic_link)?;
+    assert!(Spool::open(&symbolic_link, "node-a", key.clone()).is_err());
+    assert!(receipt::verify(&symbolic_link, "node-a", &key.verifying_key(), None).is_err());
+
+    let kills = dir.path().join("kills");
+    let kills_alias = dir.path().join("kills-alias");
+    Authority::initialize(&kills)?;
+    symlink(&kills, &kills_alias)?;
+    assert!(Authority::open(&kills_alias, "cluster-a", key.clone()).is_err());
+    assert!(fs::read(&kills)?.is_empty());
+
+    fs::hard_link(&journal, &hard_link)?;
+    assert!(Spool::open(&journal, "node-a", key.clone()).is_err());
+    assert!(Spool::open(&hard_link, "node-a", key.clone()).is_err());
+    assert_eq!(fs::read(&journal)?, initial);
+    assert_eq!(
+        receipt::verify(&journal, "node-a", &key.verifying_key(), None)?.sequence,
+        1
+    );
+    Ok(())
 }
 
 #[test]

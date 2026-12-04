@@ -1,6 +1,5 @@
 //! Minimal local signed decision receipts. The production Receipt WAL is separate.
 
-use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -9,6 +8,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+use crate::local_file;
 pub use crate::signed::{Head, Record};
 use crate::signed::{Journal, MAX_SAFE_INTEGER, replay, validate_id};
 
@@ -139,7 +139,7 @@ pub fn verify(
 ) -> Result<Head> {
     validate_id(node)?;
     ensure!(!key.is_weak(), "weak receipt verification key");
-    let mut file = File::open(path)?;
+    let mut file = local_file::open_read(path)?;
     file.try_lock_shared().context("receipt spool is in use")?;
     let head = replay(
         &mut file,

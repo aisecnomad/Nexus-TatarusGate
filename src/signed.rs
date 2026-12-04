@@ -1,14 +1,15 @@
 //! Canonical payload signing and verified, append-only local journals.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+
+use crate::local_file;
 
 pub(crate) const MAX_RECORD_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
@@ -142,12 +143,7 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
         visit: impl FnMut(Record<T>) -> Result<()>,
     ) -> Result<Self> {
         validate_id(stream)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(create)
-            .mode(0o600)
-            .open(path)?;
+        let mut file = local_file::open_journal(path, create)?;
         file.try_lock().context("journal already in use")?;
         // A durable record also needs a durable directory entry for a new file.
         file.sync_all()?;

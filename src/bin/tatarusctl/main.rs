@@ -2,15 +2,16 @@
 
 mod transport;
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use nexus_tatarusgate::local_file;
 use nexus_tatarusgate::receipt::{self, DecisionReceipt, Spool};
 use nexus_tatarusgate::revocation::{
     Authority, Block, Head, Kill, KillRequest, Kind, Operation, Replica, Selector, unix_ms,
@@ -178,11 +179,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn signing_key(path: &Path) -> Result<SigningKey> {
-    let mut file = File::open(path)?;
+    let mut file = local_file::open_read(path)?;
     let metadata = file.metadata()?;
     ensure!(
-        metadata.is_file() && metadata.permissions().mode() & 0o077 == 0 && metadata.len() == 32,
-        "signing key must be a private 32-byte regular file"
+        metadata.permissions().mode() & 0o077 == 0 && metadata.nlink() == 1 && metadata.len() == 32,
+        "signing key must be a private 32-byte file with one filesystem link"
     );
     let mut bytes = Zeroizing::new([0; 32]);
     file.read_exact(bytes.as_mut())?;
@@ -190,7 +191,7 @@ fn signing_key(path: &Path) -> Result<SigningKey> {
 }
 
 fn verifying_key(path: &Path) -> Result<VerifyingKey> {
-    let file = File::open(path)?;
+    let file = local_file::open_read(path)?;
     let mut bytes = Vec::new();
     file.take(33).read_to_end(&mut bytes)?;
     let bytes = bytes
@@ -201,7 +202,9 @@ fn verifying_key(path: &Path) -> Result<VerifyingKey> {
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let mut bytes = Vec::new();
-    File::open(path)?.take(8193).read_to_end(&mut bytes)?;
+    local_file::open_read(path)?
+        .take(8193)
+        .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 8192, "JSON input exceeds 8 KiB");
     Ok(serde_json::from_slice(&bytes)?)
 }

@@ -32,6 +32,8 @@ The drill generates disposable keys and launches a private Unix-socket authority
 
 The reference service uses private Unix sockets under a directory accessible to one OS account. That account controls both the subscribers and the operator socket. The CLI's watch command evaluates the revocation gate for a synthetic transaction. Passing the gate grants no downstream permission. A future enforcement point must supply tenant, selectors, tree liveness, and operation class from authenticated context.
 
+Keep keys, journals, and checkpoints in directories controlled by the operator. The final path component must be a regular file. Symlinks and special files, including FIFOs, are refused. Signing keys and writable journals must have a single filesystem link. Use separate physical files for backups and verifier inputs.
+
 Use the same release of the authority and CLI for the signed operator protocol.
 
 ```bash

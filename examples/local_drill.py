@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import json
+import os
 import pathlib
 import queue
 import socket
@@ -195,6 +196,30 @@ def run_drill(binary, directory):
     assert extended["sequence"] == 2
     verified = run("receipt-verify", "--spool", spool, "--node", "node-1", "--key", audit_public)
     assert json.loads(verified) == extended
+
+    fifo = directory / "artifact.fifo"
+    os.mkfifo(fifo)
+    for args in [
+        ["receipt-verify", "--spool", fifo, "--node", "node-1", "--key", audit_public],
+        ["receipt-verify", "--spool", spool, "--node", "node-1", "--key", fifo],
+        ["receipt-verify", "--spool", spool, "--node", "node-1", "--key", audit_public,
+         "--expected-head", fifo],
+        ["receipt-append", "--spool", spool, "--node", "node-1", "--key", fifo,
+         "--input", receipt],
+    ]:
+        refusal = subprocess.run([binary, *map(str, args)], capture_output=True, text=True, timeout=3)
+        assert refusal.returncode != 0 and "expected a regular file" in refusal.stderr
+        assert not refusal.stdout
+    key_link = directory / "audit-key-alias"
+    os.link(audit_secret, key_link)
+    refusal = subprocess.run(
+        [binary, "receipt-append", "--spool", str(spool), "--node", "node-1",
+         "--key", str(key_link), "--input", str(receipt)],
+        capture_output=True, text=True, timeout=3,
+    )
+    assert refusal.returncode != 0 and "one filesystem link" in refusal.stderr
+    after = run("receipt-verify", "--spool", spool, "--node", "node-1", "--key", audit_public)
+    assert json.loads(after) == extended
     print("Restart replay, rollback refusal, subscriber recovery, and receipt verification passed.")
 
 
