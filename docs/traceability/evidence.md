@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 84 of 3,889 requirements have an entry (72 of 2,757 security-critical): 5 full and 79 partial, over 215 named tests.
+Branch `claude/confident-mayer-zdjd86`. 86 of 3,889 requirements have an entry (74 of 2,757 security-critical): 5 full and 81 partial, over 222 named tests.
 
 ## By section
 
@@ -19,7 +19,7 @@ Branch `claude/confident-mayer-zdjd86`. 84 of 3,889 requirements have an entry (
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 2 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 3 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
-| Request lifecycle | LIFE | 236 | 0 | 17 |
+| Request lifecycle | LIFE | 236 | 0 | 19 |
 | Identity and trust | IDN | 152 | 0 | 0 |
 | Delegation | DEL | 124 | 4 | 40 |
 | Authorization and policy | POL | 142 | 0 | 4 |
@@ -229,7 +229,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** With a ceiling of 1,000 on one user's running total, two threads mint calls of 600 at once against one shared store, for 64 rounds. In every round exactly one mint succeeds and the total holds 600. The two calls come through two of the user's trees, so the tree's own record does not order them; only the total's version does. A call that loses the race reads again and decides on what the winner left. With many threads under several limits, no total ever passes its ceiling. A call that is admitted is reserved under every running total it is under, in the same commit as the tree's record, before its token leaves.
 
-**Does not show.** Two nodes: the threads share one in-memory store, standing in for the Token Service's PostgreSQL database, which is not built, and there is no Token Service. Which limits a call is under, and its amount, are inputs to `mint`; the mapping from the Registry's and policy's limits, and reading the amount from the canonical request, are not built. One cluster only: a store that is not the tenant's home answers 503, and the share of a ceiling divided by `activeClusterCount` is not built.
+**Does not show.** Two nodes: the threads share one in-memory store, standing in for the Token Service's PostgreSQL database, which is not built, and there is no Token Service. Which limits a call is under, and its amount, are inputs to `mint`: `ToolLimit` maps the Registry's limit and reads the amount from the canonical request (see POL-084), and mapping policy's own limits is not built. One cluster only: a store that is not the tenant's home answers 503, and the share of a ceiling divided by `activeClusterCount` is not built.
 
 Tests:
 - `tatarus-token::running_totals::concurrent_calls_through_two_trees_never_both_mint_past_the_ceiling`
@@ -301,6 +301,34 @@ Tests:
 - `tatarus-pep::fail_closed::a_503_is_given_for_an_outage_and_for_nothing_else`
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
 - `tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage`
+
+### LIFE-136: The dispatch intent is written before the Token Service is asked for a token
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The Token Service's side of the order, for a call under cumulative limits. The mint reads the call's dispatch intent before anything else and mints nothing without a durable one: the call is refused as `policy_error`, nothing else is read and nothing is reserved. An intent for another tree, user, workload, target or request, one not written as high-impact, and one at or past its call deadline are refused the same way; one millisecond before the deadline the call is minted. Two different intents under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation's intent, is an outage (503) and never a missing intent. The intent is read once however many attempts the mint takes.
+
+**Does not show.** The Engine's side: no Engine on main writes an intent or asks the Token Service for a token, so the order of the WAL commit and the mint request is not measured, and "with the Receipt WAL unavailable, the Token Service receives no mint request" is not tested. The reader of intents is the test's: the WAL's replicas offer no read by operation, and verifying each intent's signature under a certified node audit key, and reading enough replicas to see every intent a quorum acknowledged, are not built. A high-impact call under no cumulative limit is minted without reading its intent, because the mint is not told that the call is high-impact.
+
+Tests:
+- `tatarus-token::running_totals::a_call_under_limits_is_minted_only_against_a_durable_dispatch_intent`
+- `tatarus-token::running_totals::an_intent_for_another_call_is_refused_before_any_other_read`
+- `tatarus-token::running_totals::a_receipt_wal_that_cannot_answer_is_an_outage_and_never_a_missing_intent`
+- `tatarus-token::running_totals::an_operation_with_two_intents_has_none`
+- `tatarus-token::running_totals::the_intent_is_read_once_however_many_attempts_the_mint_takes`
+
+### LIFE-138: The mint log and the receipt carry the intent's operation ID, so the three records join
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** For a call under cumulative limits, the mint log entry carries the operation ID of the call's dispatch intent, the amount reserved and the request digest of the bytes the amount was read from, and the mint refuses the call unless that digest is the one the intent names. So the intent and the mint log join on the operation ID and describe the same request digest. The digest is the SHA-256 of the canonical bytes, checked against a value computed outside the crate.
+
+**Does not show.** The receipt's side, and the query by one operation ID across the dispatch intents, the mint log and the receipts, are not shown here. The mint log entry of a call under no cumulative limit carries no operation ID.
+
+Tests:
+- `tatarus-token::running_totals::the_amount_reserved_is_read_from_the_request_the_intent_names`
+- `tatarus-token::running_totals::a_call_under_limits_is_minted_only_against_a_durable_dispatch_intent`
+- `tatarus-token::tool_limits::the_spend_carries_the_digest_of_the_very_bytes_its_amount_is_read_from`
 
 ### LIFE-178: An unknown outcome is reported as outcome_unknown with the operation ID, never as an outage
 
@@ -1014,9 +1042,9 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** A limit is kept per user, per agent or overall, each over its own sliding window. For each of the three, calls that each fit pass until the next would take the running total over its ceiling; that call is refused as `budget_exhausted` and reserves nothing. A reservation stops counting once its window has passed. Only a `rejected` or `not_sent` outcome releases a reservation; `outcome_unknown` and `committed` keep it counting. A sum that does not fit in 64 bits is over any ceiling. Over generated sequences of calls, outcomes and clock steps, the mint admits exactly the calls an independent model admits, and no total passes its ceiling. The Registry's limit on a tool puts each call under its user's and its agent's running totals, with the Registry's ceiling and window, kept under a name that includes the tenant, backend and tool. The amount is read from the canonical bytes of the request: an integer from 1 to 2^53 - 1, and anything else is refused, as is a call whose arguments hold another member that a backend ignoring case could read as the amount (`amountminor` beside `amountMinor`, or the Kelvin sign for `k`). With a ceiling of 1,000, Alice's 600 through the coordinator stops Bob's 600 through the coordinator (the agent's total) and Alice's 600 through the reconciler (hers), and Bob's 600 through the reconciler passes.
+**Shows.** A limit is kept per user, per agent or overall, each over its own sliding window. For each of the three, calls that each fit pass until the next would take the running total over its ceiling; that call is refused as `budget_exhausted` and reserves nothing. A reservation stops counting once its window has passed. Only a `rejected` or `not_sent` outcome releases a reservation; `outcome_unknown` and `committed` keep it counting. A sum that does not fit in 64 bits is over any ceiling. Over generated sequences of calls, outcomes and clock steps, the mint admits exactly the calls an independent model admits, and no total passes its ceiling. The Registry's limit on a tool puts each call under its user's and its agent's running totals, with the Registry's ceiling and window, kept under a name that includes the tenant, backend and tool. The amount is read from the canonical bytes of the request: an integer from 1 to 2^53 - 1, and anything else is refused, as is a call whose arguments hold another member that a backend ignoring case could read as the amount (`amountminor` beside `amountMinor`, or the Kelvin sign for `k`). With a ceiling of 1,000, Alice's 600 through the coordinator stops Bob's 600 through the coordinator (the agent's total) and Alice's 600 through the reconciler (hers), and Bob's 600 through the reconciler passes. The spend carries the SHA-256 of the same bytes, checked against a digest computed outside the crate, and the mint reserves it only when the call's dispatch intent names that digest: asked to reserve 9, or 900 in another currency, against an intent that names a request of 900, the Token Service mints nothing and reserves nothing.
 
-**Does not show.** Which tools are financial transactions is the Registry's: a tool with a `cumulative_limit`. Looking the tool's entry up, and binding the bytes the amount is read from to the call's dispatch intent, are the Token Service's and are not built. Policy's own limits are not mapped to `Limit`s. Two readings of text that does not settle them, agreed on the ledger (Q1 and Q2, comment 7424151701) and open to an `Item:`: the Registry's one ceiling applies to the user's and the agent's totals, with no total over every user; and a breach is `budget_exhausted`, never `approval_required`, since a cumulative ceiling is a hard limit. "Needs approval when the call is above the limit" (Financial transaction row) is read as the per-call limit, which is policy's, at gate 5, and is not here. The store that keeps the totals is the test's; the PostgreSQL adapter and the receipt path that settles outcomes through `Standing::after` are not built.
+**Does not show.** Which tools are financial transactions is the Registry's: a tool with a `cumulative_limit`. Looking the tool's entry up is the Token Service's and is not built. Policy's own limits are not mapped to `Limit`s. A node that names bytes A in its intent and forwards bytes B is not stopped: only the backend sees B, and no request binding that the backend checks exists yet. Two readings of text that does not settle them, agreed on the ledger (Q1 and Q2, comment 7424151701) and open to an `Item:`: the Registry's one ceiling applies to the user's and the agent's totals, with no total over every user; and a breach is `budget_exhausted`, never `approval_required`, since a cumulative ceiling is a hard limit. "Needs approval when the call is above the limit" (Financial transaction row) is read as the per-call limit, which is policy's, at gate 5, and is not here. The store that keeps the totals is the test's; the PostgreSQL adapter and the receipt path that settles outcomes through `Standing::after` are not built.
 
 Tests:
 - `tatarus-token::running_totals::each_of_the_three_counters_stops_the_call_that_would_take_it_over_its_ceiling`
@@ -1028,6 +1056,8 @@ Tests:
 - `tatarus-token::tool_limits::the_registrys_limit_puts_each_call_under_its_users_and_its_agents_running_totals`
 - `tatarus-token::tool_limits::an_amount_that_is_not_a_whole_positive_number_of_minor_units_is_refused`
 - `tatarus-token::tool_limits::an_amount_that_a_reader_ignoring_case_could_take_from_another_member_is_refused`
+- `tatarus-token::tool_limits::the_spend_carries_the_digest_of_the_very_bytes_its_amount_is_read_from`
+- `tatarus-token::running_totals::the_amount_reserved_is_read_from_the_request_the_intent_names`
 
 ### POL-125: The running total is reserved in the same transaction as the mint
 
