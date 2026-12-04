@@ -33,6 +33,19 @@ multiple-versions = "warn"
 wildcards = "deny"
 # Path dependencies inside the workspace are not wildcards.
 allow-wildcard-paths = true
+# One cryptography provider (aws-lc-rs, through tatarus-crypto and rustls; ADR-2)
+# and no ambient trust: the configured trust bundle is the only root. None of
+# these is in the build graph today; the bans keep it that way. Proposed and
+# tested by session 015EESHw (#1, comment 7396935390).
+deny = [
+    { crate = "ring", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
+    { crate = "openssl", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
+    { crate = "openssl-sys", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
+    { crate = "native-tls", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
+    { crate = "rustls-native-certs", reason = "ambient trust: the trust bundle is the only root" },
+    { crate = "webpki-roots", reason = "ambient trust: the trust bundle is the only root" },
+    { crate = "reqwest", reason = "brings its own TLS, proxy and redirect behaviour" },
+]
 
 [sources]
 # crates.io only: no git dependencies, no other registries.
