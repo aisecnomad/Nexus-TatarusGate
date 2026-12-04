@@ -1,0 +1,172 @@
+"""Wire-level OAuth discovery and scoped challenges on the two reference MCP resources."""
+
+import http.client
+import json
+import socket
+import ssl
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlsplit
+from urllib.request import parse_http_list, parse_keqv_list
+
+import jwt
+
+from tatarusgate import evidence, lab
+from tatarusgate.backend import CatalogServer
+from tatarusgate.gateway import Server
+from tatarusgate.identity import AUDIENCE, ISSUER, LEAF_AUDIENCE, LEAF_ISSUER, authenticate
+from tatarusgate.policy import Policy
+from tatarusgate.protocol import VERSION
+
+
+def tls_request(uri, port, ca, certificate=None, method="GET", *, headers=None, body=None):
+    target = urlsplit(uri)
+    tls = ssl.create_default_context(cafile=str(ca))
+    if certificate:
+        tls.load_cert_chain(certificate.with_suffix(".pem"), certificate.with_suffix(".key"))
+    conn = http.client.HTTPSConnection(target.hostname, target.port, context=tls, timeout=3)
+    try:
+        # Route the advertised DNS name to the test listener. TLS still verifies that name.
+        with patch.object(conn, "_create_connection",
+                          side_effect=lambda *_: socket.create_connection(("127.0.0.1", port), timeout=3)):
+            conn.request(method, target.path, body=body, headers=headers or {})
+            reply = conn.getresponse()
+            return reply.status, reply.headers, reply.read()
+    finally:
+        conn.close()
+
+
+def bearer_params(headers):
+    scheme, params = headers["WWW-Authenticate"].split(" ", 1)
+    if scheme != "Bearer":
+        raise ValueError(f"unexpected authentication scheme {scheme}")
+    return parse_keqv_list(parse_http_list(params))
+
+
+LIST = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+
+class Discovery(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        root = Path(directory.name) / "rig"
+        lab.init(root)
+        cls.client, cls.node = root / "client", root / "node"
+        cls.backend = CatalogServer(root / "backend", 0)
+        cls.addClassCleanup(cls.backend.server_close)
+        cls.server = Server(cls.node, 0, cls.backend.server_port)
+        cls.addClassCleanup(cls.server.server_close)
+        for listener in (cls.backend, cls.server):
+            thread = threading.Thread(target=listener.serve_forever)
+            thread.start()
+            cls.addClassCleanup(thread.join)
+            cls.addClassCleanup(listener.shutdown)
+
+    def oauth_request(self, uri, port, cert, method="GET", **kwargs):
+        return tls_request(uri, port, self.client / "ca.pem", cert, method, **kwargs)
+
+    def parent_and_leaf(self):
+        parent = lab.issue(self.client, "discovery")
+        cert = ssl.PEM_cert_to_DER_cert((self.client / "client.pem").read_text())
+        claims = authenticate("Bearer " + parent, cert, self.server.node.issuer)
+        return parent, self.server.node.egress.exchange(claims)
+
+    def test_authenticated_listeners_enforce_the_same_request_framing(self):
+        parent, leaf = self.parent_and_leaf()
+        for resource, port, cert, token in (
+            (AUDIENCE, self.server.server_port, self.client / "client", parent),
+            (LEAF_AUDIENCE, self.backend.server_port, self.node / "egress", leaf),
+        ):
+            headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                       "MCP-Protocol-Version": VERSION}
+            for change, status, reason in (
+                ({"Origin": "null"}, 403, "origin_refused"),
+                ({"MCP-Protocol-Version": "unknown"}, 400, "protocol_version"),
+                ({"Content-Type": "text/plain"}, 400, "invalid_framing"),
+            ):
+                with self.subTest(resource=resource, change=change):
+                    code, _, body = self.oauth_request(resource, port, cert, "POST",
+                                                       headers={**headers, **change}, body=LIST)
+                    self.assertEqual((code, json.loads(body)), (status, {"error": reason}))
+
+    def test_follow_resource_challenge_on_both_listeners(self):
+        parent, leaf = self.parent_and_leaf()
+        for resource, issuer, port, cert, token in (
+            (AUDIENCE, ISSUER, self.server.server_port, self.client / "client", parent),
+            (LEAF_AUDIENCE, LEAF_ISSUER, self.backend.server_port, self.node / "egress", leaf),
+        ):
+            with self.subTest(resource=resource):
+                forwarded = {"Host": "alternate.test", "Forwarded": "host=alternate.test;proto=http",
+                             "X-Forwarded-Host": "alternate.test"}
+                status, headers, _ = self.oauth_request(resource, port, cert, "POST", headers=forwarded)
+                self.assertEqual(status, 401)
+                params = bearer_params(headers)
+                self.assertNotIn("error", params)
+                uri = params["resource_metadata"]
+                expected = f"https://{urlsplit(resource).netloc}/.well-known/oauth-protected-resource/mcp/catalog"
+                self.assertEqual(uri, expected)
+                status, headers, body = self.oauth_request(uri, port, cert, headers=forwarded)
+                self.assertEqual((status, headers["Content-Type"]), (200, "application/json"))
+                doc = json.loads(body)
+                self.assertEqual(doc, {"resource": resource, "authorization_servers": [issuer],
+                                       "scopes_supported": ["catalog:read"], "bearer_methods_supported": ["header"]})
+                status, headers, empty = self.oauth_request(uri, port, cert, "HEAD")
+                self.assertEqual((status, int(headers["Content-Length"]), empty), (200, len(body), b""))
+                status, _, body = self.oauth_request(doc["resource"], port, cert, "POST", headers={
+                    "Authorization": "Bearer " + token, "Content-Type": "application/json",
+                    "MCP-Protocol-Version": VERSION}, body=LIST)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["result"]["tools"][0]["name"], "catalog_lookup")
+                with self.assertRaises((ssl.SSLError, OSError, http.client.RemoteDisconnected)):
+                    self.oauth_request(uri, port, None)
+                self.assertEqual(self.oauth_request(uri + "/unknown", port, cert)[0], 404)
+                status, headers, _ = self.oauth_request(resource, port, cert)
+                self.assertEqual((status, headers["Allow"]), (405, "POST"))
+
+    def test_scope_and_revocation_challenges(self):
+        def post(token):
+            return self.oauth_request(AUDIENCE, self.server.server_port, self.client / "client", "POST", headers={
+                "Authorization": "Bearer " + token, "Content-Type": "application/json",
+                "MCP-Protocol-Version": VERSION}, body=LIST)
+
+        status, headers, _ = post(lab.issue(self.client, "scope-challenge", scope="different"))
+        self.assertEqual(status, 403)
+        params = bearer_params(headers)
+        self.assertEqual((params["error"], params["scope"]), ("insufficient_scope", "catalog:read"))
+        self.assertTrue(params["resource_metadata"].startswith("https://gateway.tatarusgate.test/"))
+
+        with patch.object(self.server.node, "policy", Policy("forbid(principal,action,resource);")):
+            status, headers, _ = post(lab.issue(self.client, "policy-challenge"))
+            self.assertEqual(status, 403)
+            self.assertNotIn("WWW-Authenticate", headers)
+
+        with evidence.transaction(self.server.node.db, write=True) as conn:
+            conn.execute("INSERT INTO revoked VALUES (?)", ("revocation-challenge",))
+        status, headers, _ = post(lab.issue(self.client, "revocation-challenge"))
+        self.assertEqual(status, 401)
+        params = bearer_params(headers)
+        self.assertEqual(params["error"], "invalid_token")
+        status, _, _ = self.oauth_request(params["resource_metadata"], self.server.server_port, self.client / "client")
+        self.assertEqual(status, 200)
+
+    def test_leaf_scope_challenge_requests_only_a_missing_permission(self):
+        _, leaf = self.parent_and_leaf()
+        claims = jwt.decode(leaf, self.backend.issuer, algorithms=["ES256"], audience=LEAF_AUDIENCE)
+        for scope, error in (("different", "insufficient_scope"), ("catalog:read extra", "leaf_scope_mismatch")):
+            with self.subTest(scope=scope):
+                token = jwt.encode(dict(claims, scope=scope), self.server.node.egress.signer, algorithm="ES256",
+                                   headers=jwt.get_unverified_header(leaf))
+                status, headers, body = self.oauth_request(LEAF_AUDIENCE, self.backend.server_port,
+                    self.node / "egress", "POST", headers={"Authorization": "Bearer " + token})
+                self.assertEqual((status, json.loads(body)["error"]), (403, error))
+                if error == "insufficient_scope":
+                    params = bearer_params(headers)
+                    self.assertEqual((params["error"], params["scope"]), (error, "catalog:read"))
+                    self.assertEqual(urlsplit(params["resource_metadata"]).netloc, urlsplit(LEAF_AUDIENCE).netloc)
+                else:
+                    self.assertNotIn("WWW-Authenticate", headers)

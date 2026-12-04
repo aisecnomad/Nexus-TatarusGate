@@ -26,12 +26,15 @@ export function canonicalize(value: Json): string {
     }
     return String(value);
   }
-  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "string") {
+    if (!value.isWellFormed()) throw new CanonicalError("strings require paired Unicode surrogates");
+    return JSON.stringify(value);
+  }
   if (Array.isArray(value)) return `[${value.map((item) => canonicalize(item)).join(",")}]`;
   if (typeof value === "object") {
     const keys = Object.keys(value).sort();
     return `{${keys
-      .map((key) => `${JSON.stringify(key)}:${canonicalize(value[key] as Json)}`)
+      .map((key) => `${canonicalize(key)}:${canonicalize(value[key] as Json)}`)
       .join(",")}}`;
   }
   throw new CanonicalError("unsupported value");

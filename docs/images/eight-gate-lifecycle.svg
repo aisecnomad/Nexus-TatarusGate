@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" font-family="'Segoe UI', system-ui, -apple-system, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#161b22"/>
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="2"/>
+    </filter>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#000" flood-opacity="0.3"/>
+    </filter>
+    <marker id="tri" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6" fill="#30363d"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="400" fill="url(#bg)"/>
+  <text x="480" y="32" text-anchor="middle" fill="#e6edf3" font-size="16" font-weight="600">The Eight-Gate Request Lifecycle</text>
+  <text x="480" y="52" text-anchor="middle" fill="#8b949e" font-size="11">A failure at any gate is a deny. An error in policy evaluation is a deny. There is no fallback to permissive.</text>
+
+  <!-- Gate 1 -->
+  <g transform="translate(28, 80)">
+    <rect width="100" height="120" rx="8" fill="#161b22" stroke="#58a6ff" stroke-width="1.5" filter="url(#sh)"/>
+    <circle cx="50" cy="24" r="12" fill="#58a6ff" opacity="0.15"/>
+    <text x="50" y="29" text-anchor="middle" fill="#58a6ff" font-size="13" font-weight="700">1</text>
+    <text x="50" y="52" text-anchor="middle" fill="#e6edf3" font-size="11" font-weight="600">Authenticate</text>
+    <text x="50" y="70" text-anchor="middle" fill="#8b949e" font-size="9">mTLS or OAuth</text>
+    <text x="50" y="84" text-anchor="middle" fill="#8b949e" font-size="9">Workload identity</text>
+    <text x="50" y="98" text-anchor="middle" fill="#8b949e" font-size="9">bound to peer</text>
+  </g>
+  <line x1="130" y1="140" x2="143" y2="140" stroke="#30363d" stroke-width="1.5" marker-end="url(#tri)"/>
+
+  <!-- Gate 2 -->
+  <g transform="translate(145, 80)">
+    <rect width="100" height="120" rx="8" fill="#161b22" stroke="#58a6ff" stroke-width="1.5" filter="url(#sh)"/>
+    <circle cx="50" cy="24" r="12" fill="#58a6ff" opacity="0.15"/>
+    <text x="50" y="29" text-anchor="middle" fill="#58a6ff" font-size="13" font-weight="700">2</text>
+    <text x="50" y="52" text-anchor="middle" fill="#e6edf3" font-size="11" font-weight="600">Verify</text>
+    <text x="50" y="70" text-anchor="middle" fill="#8b949e" font-size="9">Token signature</text>
+    <text x="50" y="84" text-anchor="middle" fill="#8b949e" font-size="9">audience, expiry</text>
+    <text x="50" y="98" text-anchor="middle" fill="#8b949e" font-size="9">revocation check</text>
+  </g>
+  <line x1="247" y1="140" x2="260" y2="140" stroke="#30363d" stroke-width="1.5" marker-end="url(#tri)"/>
+
+  <!-- Gate 3 -->
+  <g transform="translate(262, 80)">
+    <rect width="100" height="120" rx="8" fill="#161b22" stroke="#d29922" stroke-width="1.5" filter="url(#sh)"/>
+    <circle cx="50" cy="24" r="12" fill="#d29922" opacity="0.15"/>
+    <text x="50" y="29" text-anchor="middle" fill="#d29922" font-size="13" font-weight="700">3</text>
+    <text x="50" y="52" text-anchor="middle" fill="#e6edf3" font-size="11" font-weight="600">Admit</text>
+    <text x="50" y="70" text-anchor="middle" fill="#8b949e" font-size="9">Rate limits</text>
+    <text x="50" y="84" text-anchor="middle" fill="#8b949e" font-size="9">Bulkhead budget</text>
+    <text x="50" y="98" text-anchor="middle" fill="#8b949e" font-size="9">Call caps</text>
+  </g>
+  <line x1="364" y1="140" x2="377" y2="140" stroke="#30363d" stroke-width="1.5" marker-end="url(#tri)"/>
+
+  <!-- Gate 4 -->
+  <g transform="translate(379, 80)">
+    <rect width="100" height="120" rx="8" fill="#161b22" stroke="#d29922" stroke-width="1.5" filter="url(#sh)"/>
+    <circle cx="50" cy="24" r="12" fill="#d29922" opacity="0.15"/>
+    <text x="50" y="29" text-anchor="middle" fill="#d29922" font-size="13" font-weight="700">4</text>
+    <text x="50" y="52" text-anchor="middle" fill="#e6edf3" font-size="11" font-weight="600">Validate</text>
+    <text x="50" y="70" text-anchor="middle" fill="#8b949e" font-size="9">Schema check</text>
+    <text x="50" y="84" text-anchor="middle" fill="#8b949e" font-size="9">Size limits</text>
+    <text x="50" y="98" text-anchor="middle" fill="#8b949e" font-size="9">Tool pin match</text>
+  </g>
+  <line x1="481" y1="140" x2="494" y2="140" stroke="#30363d" stroke-width="1.5" marker-end="url(#tri)"/>
+
+  <!-- Gate 5 -->
+  <g transform="translate(496, 80)">
+    <rect width="100" height="120" rx="8" fill="#161b22" stroke="#e94560" stroke-width="1.5" filter="url(#sh)"/>
+    <circle cx="50" cy="24" r="12" fill="#e94560" opacity="0.15"/>
+    <text x="50" y="29" text-anchor="middle" fill="#e94560" font-size="13" font-weight="700">5</text>
+    <text x="50" y="52" text-anchor="middle" fill="#e6edf3" font-size="11" font-weight="600">Authorize</text>
+    <text x="50" y="70" text-anchor="middle" fill="#8b949e" font-size="9">Cedar policy</text>
+    <text x="50" y="84" text-anchor="middle" fill="#8b949e" font-size="9">Floor + Team</text>
+    <text x="50" y="98" text-anchor="middle" fill="#8b949e" font-size="9">+ Advisor</text>
+  </g>
+  <line x1="598" y1="140" x2="611" y2="140" stroke="#30363d" stroke-width="1.5" marker-end="url(#tri)"/>
+
+  <!-- Gate 6 -->
+  <g transform="translate(613, 80)">
+    <rect width="100" height="120" rx="8" fill="#161b22" stroke="#3fb950" stroke-width="1.5" filter="url(#sh)"/>
+    <circle cx="50" cy="24" r="12" fill="#3fb950" opacity="0.15"/>
+    <text x="50" y="29" text-anchor="middle" fill="#3fb950" font-size="13" font-weight="700">6</text>
+    <text x="50" y="52" text-anchor="middle" fill="#e6edf3" font-size="11" font-weight="600">Inspect</text>
+    <text x="50" y="70" text-anchor="middle" fill="#8b949e" font-size="9">Fast path &lt;100ms</text>
+    <text x="50" y="84" text-anchor="middle" fill="#8b949e" font-size="9">Deep path auditor</text>
+    <text x="50" y="98" text-anchor="middle" fill="#8b949e" font-size="9">Zone 3 spotlight</text>
+  </g>
+  <line x1="715" y1="140" x2="728" y2="140" stroke="#30363d" stroke-width="1.5" marker-end="url(#tri)"/>
+
+  <!-- Gate 7 -->
+  <g transform="translate(730, 80)">
+    <rect width="100" height="120" rx="8" fill="#161b22" stroke="#a371f7" stroke-width="1.5" filter="url(#sh)"/>
+    <circle cx="50" cy="24" r="12" fill="#a371f7" opacity="0.15"/>
+    <text x="50" y="29" text-anchor="middle" fill="#a371f7" font-size="13" font-weight="700">7</text>
+    <text x="50" y="52" text-anchor="middle" fill="#e6edf3" font-size="11" font-weight="600">Approve</text>
+    <text x="50" y="70" text-anchor="middle" fill="#8b949e" font-size="9">Human signature</text>
+    <text x="50" y="84" text-anchor="middle" fill="#8b949e" font-size="9">WAL durable intent</text>
+    <text x="50" y="98" text-anchor="middle" fill="#8b949e" font-size="9">Dispatch once</text>
+  </g>
+  <line x1="832" y1="140" x2="845" y2="140" stroke="#30363d" stroke-width="1.5" marker-end="url(#tri)"/>
+
+  <!-- Gate 8 -->
+  <g transform="translate(847, 80)">
+    <rect width="85" height="120" rx="8" fill="#161b22" stroke="#79c0ff" stroke-width="1.5" filter="url(#sh)"/>
+    <circle cx="42" cy="24" r="12" fill="#79c0ff" opacity="0.15"/>
+    <text x="42" y="29" text-anchor="middle" fill="#79c0ff" font-size="13" font-weight="700">8</text>
+    <text x="42" y="52" text-anchor="middle" fill="#e6edf3" font-size="11" font-weight="600">Record</text>
+    <text x="42" y="70" text-anchor="middle" fill="#8b949e" font-size="9">Signed receipt</text>
+    <text x="42" y="84" text-anchor="middle" fill="#8b949e" font-size="9">Hash chain</text>
+    <text x="42" y="98" text-anchor="middle" fill="#8b949e" font-size="9">OCSF export</text>
+  </g>
+
+  <!-- Deny path -->
+  <g transform="translate(28, 230)">
+    <rect width="904" height="50" rx="8" fill="#161b22" stroke="#f85149" stroke-width="1" stroke-dasharray="4,3"/>
+    <text x="452" y="22" text-anchor="middle" fill="#f85149" font-size="12" font-weight="600">DENY PATH</text>
+    <text x="452" y="40" text-anchor="middle" fill="#8b949e" font-size="10">Any gate failure returns an immediate deny with the reason. Errors are denies, not fallbacks. The receipt records the stop.</text>
+  </g>
+
+  <!-- Color legend at bottom -->
+  <g transform="translate(28, 310)">
+    <rect width="200" height="70" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+    <text x="12" y="20" fill="#8b949e" font-size="10" font-weight="600">GATE CATEGORIES</text>
+    <rect x="12" y="30" width="10" height="10" rx="2" fill="#58a6ff"/>
+    <text x="28" y="39" fill="#8b949e" font-size="10">Identity &amp; Trust</text>
+    <rect x="12" y="46" width="10" height="10" rx="2" fill="#d29922"/>
+    <text x="28" y="55" fill="#8b949e" font-size="10">Admission &amp; Validation</text>
+  </g>
+  <g transform="translate(240, 310)">
+    <rect width="200" height="70" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+    <rect x="12" y="14" width="10" height="10" rx="2" fill="#e94560"/>
+    <text x="28" y="23" fill="#8b949e" font-size="10">Policy (deterministic)</text>
+    <rect x="12" y="30" width="10" height="10" rx="2" fill="#3fb950"/>
+    <text x="28" y="39" fill="#8b949e" font-size="10">Content Inspection (ML)</text>
+    <rect x="12" y="46" width="10" height="10" rx="2" fill="#a371f7"/>
+    <text x="28" y="55" fill="#8b949e" font-size="10">Human Approval &amp; Dispatch</text>
+  </g>
+
+  <!-- Conformance badge -->
+  <g transform="translate(680, 310)">
+    <rect width="252" height="70" rx="6" fill="#161b22" stroke="#3fb950" stroke-width="1"/>
+    <text x="126" y="22" text-anchor="middle" fill="#3fb950" font-size="11" font-weight="600">27 Conformance Vectors</text>
+    <text x="126" y="40" text-anchor="middle" fill="#8b949e" font-size="10">Every gate path covered by a decision</text>
+    <text x="126" y="55" text-anchor="middle" fill="#8b949e" font-size="10">fixture with deterministic expected output</text>
+  </g>
+
+  <text x="480" y="393" text-anchor="middle" fill="#484f58" font-size="10">github.com/aisecnomad/Nexus-TatarusGate</text>
+</svg>
