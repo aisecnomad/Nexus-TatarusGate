@@ -12,6 +12,15 @@ from .identity import ACTOR
 from .protocol import CATALOG, TOOL, digest
 
 
+def matches_fields(record, expected):
+    for field, value in expected.items():
+        actual = record.get(field)
+        # JSON booleans and integers are distinct even though Python compares True equal to 1.
+        if type(actual) is not type(value) or actual != value:
+            return False
+    return True
+
+
 class ProbeNode:
     """Track one exclusively owned reference node from its empty chain."""
 
@@ -45,8 +54,7 @@ class ProbeNode:
                       "snapshot_digest": "sha256:" + policy_id}
         for seq, row in enumerate(rows, self.count + 1):
             event, wire = evidence.verified_record(row, self.key, seq, head)
-            if (any(event.get(k) != v for k, v in binding.items())
-                    or any(wire.get(k) != v for k, v in projection.items())):
+            if not matches_fields(event, binding) or not matches_fields(wire, projection):
                 raise ValueError("evidence does not identify this probe and signed snapshot")
             events.append(event)
             head = digest(event)
@@ -89,7 +97,7 @@ class ProbeNode:
 
 def validate_response(events, status, response, txn, protocol):
     final = events[-1]
-    reason = final["reason"]
+    reason = final.get("reason")
     mints = [(e["reason"], e.get("method"), e["status"]) for e in events[:-1]]
     expected_mints = [("token_mint", "tools/list", 200), ("token_mint", "tools/call", 200)]
     if mints != expected_mints[:len(mints)] or final["status"] != status:
@@ -101,10 +109,11 @@ def validate_response(events, status, response, txn, protocol):
             raise ValueError("incomplete signed catalog admission")
     else:
         expected = {"error": reason}
-        if not 400 <= status < 600 or reason in ("allow", "token_mint"):
+        if not 400 <= status < 600 or not isinstance(reason, str) or not reason or reason in ("allow", "token_mint"):
             raise ValueError("invalid signed catalog refusal")
-        if final.get("method") != "tools/call" and not (reason in ("stale_configuration", "revoked_or_expired")
-                                                        and "method" not in final and not mints):
+        before_request = ("method" not in final and not mints
+                          and (status, reason) in ((503, "stale_configuration"), (401, "revoked_or_expired")))
+        if final.get("method") != "tools/call" and not before_request:
             raise ValueError("refusal does not identify the catalog call")
     if response != expected:
         raise ValueError("catalog response differs from the signed decision or expected public value")

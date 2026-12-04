@@ -5,8 +5,9 @@ set -euo pipefail
 
 dest="${1:?usage: fetch_gitleaks.sh <dest-dir>}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=gitleaks.lock
-source "$here/gitleaks.lock"
+# shellcheck source=read_lock.sh
+source "$here/read_lock.sh"
+read_lock "$here/gitleaks.lock" GITLEAKS_
 
 mkdir -p "$dest"
 archive="$dest/$GITLEAKS_ARCHIVE"
