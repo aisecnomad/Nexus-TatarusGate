@@ -1,0 +1,2870 @@
+# Requirements register: Roadmap.
+# Source: TatarusGate architecture specification (converted markdown), lines 2652 to 2728.
+# Line numbers in spec_lines and in notes refer to that converted file.
+# The section names no configuration settings. Keys under "tunables" are descriptive labels
+# chosen for this register; the values are exactly as the specification gives them.
+# "phase" is the roadmap phase that delivers or first applies the statement; for an exit gate
+# it is the phase the gate closes.
+schema_version: 1
+section: "Roadmap"
+prefix: "RMP"
+spec_lines: [2652, 2728]
+issues:
+  - id: "RMP-Q1"
+    description: >-
+      The section says the Control matrix tab names the phase from which each acceptance test gates
+      a release. That tab is not included in the document.
+    spec_lines: [2674, 2674]
+    impact: >-
+      The release gate cannot be configured: there is no list of acceptance tests and no gating
+      phase for any of them, so RMP-128 and every 'exit gate' test has no authoritative identifier
+      or start phase.
+  - id: "RMP-Q2"
+    description: >-
+      The introduction says every new tunable control enforces 'with automatic rollback' and that
+      the foundations have no audit mode 'as Operations says'. The rollback trigger is not defined,
+      the Operations section states the staged rule without rollback, and neither place lists which
+      items are 'foundations' (all of Phase 0, or only the kill switch and release controls) or
+      which controls are 'tunable'.
+    spec_lines: [2654, 2654]
+    impact: >-
+      An implementer cannot decide which controls may enforce on first deployment, which need an
+      audit period, or what condition triggers a rollback.
+  - id: "RMP-Q3"
+    description: >-
+      The Phase 3b exit gate says the fast path holds 100 ms on the reference GPU 'at the percentile
+      this phase fixes'. The percentile is not a number, the reference GPU is not named in this
+      section, and capability 2 (line 90) states the fast path as 'under 50 to 100 ms'. 'The
+      prefix-cache hit rate is preserved' gives no tolerance.
+    spec_lines: [2670, 2670]
+    impact: >-
+      The fast-path latency test and the prefix-cache test have no fixed pass threshold until Phase
+      3b sets them.
+  - id: "RMP-Q4"
+    description: >-
+      The 'calibrated quality bar' the auditor must meet is used as an exit gate and as the
+      condition on a smaller auditor, but its metrics and thresholds are not given in this section.
+    spec_lines: [2670, 2725]
+    impact: >-
+      The auditor acceptance test and the check that blocks an under-performing smaller auditor
+      cannot be written from this section.
+  - id: "RMP-Q5"
+    description: >-
+      Two figures are referred to without being stated. Phase 4's gate says a regional failover
+      'meets its targets', and adoption step 1 says 'the kill drill meets its figure there'. This
+      section gives two kill figures: under 1 second at the 99th percentile for one cluster (Phase
+      0) and within 5 seconds for every cluster (Phase 2), the second with no percentile.
+    spec_lines: [2666, 2682]
+    impact: >-
+      The failover test has no recovery-time or data-loss threshold from this section, and a
+      deployment cannot tell which kill figure its step 1 must meet.
+  - id: "RMP-Q6"
+    description: >-
+      'The automation budget' bounds the inventory and findings loop and the hold of a planted
+      agent, but it is not defined in this section, and 'within the automation budget' can mean a
+      time limit or a count of automated actions.
+    spec_lines: [2672, 2672]
+    impact: >-
+      The discovery acceptance test has no bound to assert.
+  - id: "RMP-Q7"
+    description: >-
+      The Phase 0 gate requires that 'the owner's decisions are recorded' and Phase 2 delivers 'the
+      decision on moving back to unmodified upstream'. The decisions and their criteria are not
+      listed here; they appear to belong to the Open questions and the Fork decision record tab,
+      neither of which is in the document.
+    spec_lines: [2666, 2668]
+    impact: >-
+      The Phase 0 exit checklist cannot enumerate the decisions that must be recorded, and the Phase
+      2 fork decision has no stated criteria.
+  - id: "RMP-Q8"
+    description: >-
+      'A deployment that handles regulated data' is not defined (which regimes or data classes).
+      Step 1 also names 'one processing domain', while the section says that until Release 2 there
+      are 'no processing domains'.
+    spec_lines: [2682, 2715]
+    impact: >-
+      An operator cannot decide whether the Release 2 restriction applies to a deployment, and what
+      'one processing domain' means in a release without processing domains is open.
+  - id: "RMP-Q9"
+    description: >-
+      The Phase 5 gate requires that 'all thirteen capabilities are present' and the first rule says
+      no release ships a control half-enforced, yet the de-scoping order allows audio and video,
+      image inspection, extra adapters and translators and extra vault adapters to move to a later
+      release. Capability 6 is four modalities and capability 12 is four modes. The text does not
+      say whether a capability with a deferred part still counts as present, whether the Release 2
+      gate is relaxed, or where deferred scope lands ('post-r2' has no content).
+    spec_lines: [2672, 2707]
+    impact: >-
+      The Release 2 gate cannot be evaluated after any de-scoping, and the status sheet cannot say
+      whether a partly deferred capability is delivered.
+  - id: "RMP-Q10"
+    description: >-
+      Phase 1 has the Token Service spend hops 'by Registry kind' and enforce one agent per
+      identity, but the Registry arrives in Phase 2 and 'a minimal signed entry file' stands in. The
+      file's format, its signer, how it is distributed and whether it carries the kind and image
+      digest are not given in this section.
+    spec_lines: [2667, 2667]
+    impact: >-
+      The Phase 1 Token Service and admission check cannot be built against a defined source of
+      entries.
+  - id: "RMP-Q11"
+    description: >-
+      Phase 3a delivers 'restore from backup within a region', and Release 1a recovers 'a lost
+      region' by restore. Where backups are kept so that they survive the loss of the region, and
+      the recovery time and recovery point that restore must meet before the cross-region replica of
+      Phase 4, are not stated.
+    spec_lines: [2669, 2711]
+    impact: >-
+      The backup topology and the restore acceptance test for Release 1a cannot be fixed.
+  - id: "RMP-Q12"
+    description: >-
+      The Capabilities column is not defined. Phase 0 lists capabilities 8 and 11, although signed
+      receipts and the Receipt WAL arrive in Phase 1 and the second data plane in Phase 2;
+      capabilities 3, 6, 7, 10, 11 and 12 each appear in more than one phase.
+    spec_lines: [2664, 2672]
+    impact: >-
+      The status sheet cannot say at which phase exit a capability is complete, only that it is
+      complete at Release 2.
+  - id: "RMP-Q13"
+    description: >-
+      Release 1a's static taint floor depends on recognising 'a sensitive source', 'an external
+      sink' and 'a Zone 3 source' among an agent's tools, but data zones are delivered in Phase 3b.
+      The section does not say where these three static classifications come from in Release 1a
+      (presumably Registry declarations).
+    spec_lines: [2669, 2711]
+    impact: >-
+      The static floor cannot be implemented without a defined source for the three tool
+      classifications.
+  - id: "RMP-Q14"
+    description: >-
+      Phase 5 delivers 'the remaining middleware adapters and hook translators' and the de-scoping
+      order refers to 'adapters and hook translators beyond the first two of each'. The remaining
+      frameworks and tools are not enumerated in this section.
+    spec_lines: [2672, 2707]
+    impact: >-
+      The Release 2 support matrix for cooperative modes cannot be fixed from this section.
+  - id: "RMP-Q15"
+    description: >-
+      Phase 2 delivers 'external vault adapters' and the de-scoping order mentions 'vault adapters
+      beyond the first customer's'. Which vault products are in scope, and which is the first, is
+      not stated.
+    spec_lines: [2668, 2707]
+    impact: >-
+      The Phase 2 vault adapter work cannot be scoped.
+  - id: "RMP-Q16"
+    description: >-
+      The section relies on material that is not in the document: 'revision A', 'revision B', 'the
+      baseline', 'three earlier independent reviews', 'the two reviews' and 'the four later
+      reviews'. It also names 'three tracks' without saying what they are.
+    spec_lines: [2691, 2717]
+    impact: >-
+      The estimates and the reasons for the plan's shape cannot be checked, and work cannot be
+      assigned to tracks.
+  - id: "RMP-Q17"
+    description: >-
+      Several exit gates give no measurement conditions: 'within 15% of upstream' names no metric or
+      load, 'policy evaluation under 100 µs' and 'a kill reaches every cluster within 5 seconds'
+      give no percentile, and 'a changed tool definition is caught' does not say what happens to the
+      tool.
+    spec_lines: [2666, 2668]
+    impact: >-
+      The benchmark jobs behind these gates need a metric, a load profile and a percentile before
+      they can pass or fail.
+requirements:
+  - id: "RMP-001"
+    title: "The means to deploy, observe and kill exist before anything enforces"
+    statement: >-
+      The delivery order of the product follows one rule: the means to deploy the product, to
+      observe it and to kill an agent's activity are delivered and working before any enforcing
+      control is delivered. No phase may ship an enforcing control ahead of the deployment,
+      observation and kill machinery of Phase 0.
+    spec_ref: "Roadmap > introduction"
+    spec_lines: [2654, 2654]
+    kind: process
+    components: [operations, revocation, release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the release plan and the Phase 0 exit record: canary and rollback, tracing, the
+      Revocation service with its kill drill and the release pipeline are recorded as passing their
+      Phase 0 gates on a date earlier than the first build in which any policy, approval, taint or
+      inspection control is able to refuse a call.
+    security_critical: true
+  - id: "RMP-002"
+    title: "Every new tunable control ships off, audits for two weeks, then enforces with automatic rollback"
+    statement: >-
+      Every new tunable control is released in three stages: it ships switched off, it then runs in
+      audit mode for two weeks, and only then does it enforce. Automatic rollback is in place when
+      it enforces.
+    spec_ref: "Roadmap > introduction"
+    spec_lines: [2654, 2654]
+    kind: process
+    components: [operations, pap, controller]
+    phase: "1"
+    edition: core
+    tunables:
+      auditModePeriod: "two weeks"
+    verification: >-
+      For a newly introduced tunable control, check on the reference deployment that its default
+      state is off; that switching it to audit mode records would-be refusals without refusing any
+      call; that the rollout record shows two weeks in audit mode before enforcement was enabled;
+      and that injecting a rollback condition after enforcement returns the control to its previous
+      state without operator action.
+    security_critical: true
+    notes: "Phase 1 is the first phase that can introduce a tunable control, because the Phase 0 foundations have no audit mode (RMP-003). The rollback trigger is not defined in this section; see RMP-Q2."
+  - id: "RMP-003"
+    title: "The Phase 0 foundations have no audit mode"
+    statement: >-
+      The foundations delivered in Phase 0 are not subject to the off, audit, enforce sequence: they
+      have no audit mode and are in force from the moment they are deployed.
+    spec_ref: "Roadmap > introduction"
+    spec_lines: [2654, 2654]
+    kind: invariant
+    components: [operations, revocation, release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the configuration schema and the deployed configuration of the Phase 0 foundations
+      (for example the Revocation service, its freshness heartbeat and the release provenance gate):
+      no setting exists that places any of them in an audit-only or log-only state.
+    security_critical: true
+    notes: "The text attributes this to the Operations section. Which items count as foundations is not listed here; see RMP-Q2."
+  - id: "RMP-004"
+    title: "Capability numbers in the roadmap refer to the Product capabilities table"
+    statement: >-
+      A capability number in the roadmap (1 to 13) identifies the row with that number in the table
+      under Product capabilities.
+    spec_ref: "Roadmap > introduction"
+    spec_lines: [2654, 2654]
+    kind: definition
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Check that every capability number cited in the roadmap documentation and the status sheet is
+      between 1 and 13 and resolves to the row of that number in the Product capabilities table.
+    security_critical: false
+  - id: "RMP-005"
+    title: "The roadmap has seven phases and three releases"
+    statement: >-
+      The roadmap consists of seven phases (0, 1, 2, 3a, 3b, 4 and 5) and three releases: Release 1a
+      closes Phase 3a, Release 1b closes Phase 3b and Release 2 closes Phase 5.
+    spec_ref: "Roadmap > figure 'Roadmap · seven phases, three releases'"
+    spec_lines: [2656, 2660]
+    kind: definition
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Check that the published roadmap and the status sheet list exactly the phases 0, 1, 2, 3a, 3b,
+      4 and 5, and attach Release 1a to Phase 3a, Release 1b to Phase 3b and Release 2 to Phase 5.
+    security_critical: false
+  - id: "RMP-006"
+    title: "The plan is estimated again after Phase 0, and every later date is a target until then"
+    statement: >-
+      A re-estimation point follows Phase 0. Until the plan has been estimated again at that point,
+      every date after Phase 0 is a target and not a commitment, and project documentation presents
+      it as such.
+    spec_ref: "Roadmap > figure caption"
+    spec_lines: [2660, 2660]
+    kind: claim
+    components: [docs, operations]
+    phase: "0"
+    edition: n/a
+    verification: >-
+      Inspect the published roadmap before the Phase 0 exit record exists: every date after Phase 0
+      is labelled as a target, and no document states a later date as committed.
+    security_critical: false
+  - id: "RMP-007"
+    title: "Target calendar of the seven phases"
+    statement: >-
+      The target months of the phases are: Phase 0 Foundations, months 1 to 2; Phase 1 Identity,
+      delegation and durable evidence, months 3 to 4; Phase 2 Policy, Registry and the second data
+      plane, months 5 to 6; Phase 3a The deterministic boundary, months 7 to 9; Phase 3b Inspection
+      and live taint, months 10 to 12; Phase 4 Modes, memory and vault, months 13 to 16; Phase 5
+      Governance, MNPI and the full matrix, months 17 to 20.
+    spec_ref: "Roadmap > Phases and exit gates > Phase column"
+    spec_lines: [2664, 2672]
+    kind: definition
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    tunables:
+      phase0: "Months 1 to 2"
+      phase1: "Months 3 to 4"
+      phase2: "Months 5 to 6"
+      phase3a: "Months 7 to 9"
+      phase3b: "Months 10 to 12"
+      phase4: "Months 13 to 16"
+      phase5: "Months 17 to 20"
+    verification: >-
+      Check that the published roadmap gives each phase the name and the month range stated here.
+    security_critical: false
+    notes: "These months are targets until the re-estimate at the Phase 0 exit (RMP-006, RMP-143)."
+  - id: "RMP-008"
+    title: "Phase 0 delivers the thin fork with a weekly rebase"
+    statement: >-
+      Phase 0 delivers the agentgateway data plane as a thin fork of upstream that is rebased onto
+      upstream every week.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: process
+    components: [pep, release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the fork's history and the scheduled rebase job: a rebase onto upstream has run in
+      each calendar week since the fork was created, and each run is recorded with its upstream
+      commit.
+    security_critical: false
+  - id: "RMP-009"
+    title: "Phase 0 delivers CI gates for licences and for performance"
+    statement: >-
+      Phase 0 delivers continuous-integration gates that fail a change on a licence violation and on
+      a performance regression.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Open one change that adds a dependency with a licence outside the allowed set and one that
+      slows the benchmarked path beyond the gate's threshold: CI fails each change and neither can
+      be merged.
+    security_critical: false
+    notes: "The performance figure at the phase exit is RMP-022."
+  - id: "RMP-010"
+    title: "Phase 0 submits the two generic hooks upstream"
+    statement: >-
+      In Phase 0 the two generic hooks that the fork adds are submitted to the upstream agentgateway
+      project.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: process
+    components: [pep, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      The Phase 0 exit record links two upstream submissions (pull requests or equivalent), one per
+      generic hook, each dated within Phase 0.
+    security_critical: false
+  - id: "RMP-011"
+    title: "Phase 0 delivers the hardened release pipeline"
+    statement: >-
+      Phase 0 delivers the hardened release pipeline, which consists of a second builder,
+      short-lived publishing credentials and the provenance gate.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the release pipeline of a Phase 0 build: the artefact was built by two builders; the
+      credential used to publish it was issued for that run and has expired; and a release attempted
+      without valid provenance is stopped at the provenance gate.
+    security_critical: true
+  - id: "RMP-012"
+    title: "Phase 0 delivers the reference rig, canary and rollback"
+    statement: >-
+      Phase 0 delivers the reference rig on which performance is measured, together with canary
+      deployment and rollback.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: deployment
+    components: [operations, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      On the reference rig, deploy a new build as a canary, inject a failure and observe that the
+      deployment rolls back to the previous build; the rig's benchmark job produces a result for
+      both builds.
+    security_critical: false
+  - id: "RMP-013"
+    title: "Phase 0 runs unmodified upstream in a production-shaped environment"
+    statement: >-
+      In Phase 0 unmodified upstream agentgateway is run in a production-shaped environment.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: deployment
+    components: [pep, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      The Phase 0 exit record identifies the environment, shows that the binary running there is
+      byte-identical to the upstream release at the pinned commit, and shows traffic served by it.
+    security_critical: false
+  - id: "RMP-014"
+    title: "Phase 0 delivers tracing"
+    statement: >-
+      Phase 0 delivers tracing.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send a request through the Phase 0 deployment and retrieve one trace for it from the trace
+      backend, with the gateway's span present.
+    security_critical: false
+  - id: "RMP-015"
+    title: "Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill"
+    statement: >-
+      Phase 0 delivers the Revocation service running in one cluster, with the freshness heartbeat
+      and with the kill drill running continuously.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: behaviour
+    components: [revocation, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      In the Phase 0 cluster, observe that nodes receive signed freshness statements from the
+      Revocation service, and that the kill drill runs on a schedule without operator action and
+      records a propagation time for every run.
+    security_critical: true
+    notes: "The drill's pass figure is RMP-023."
+  - id: "RMP-016"
+    title: "Phase 0 delivers the local receipt spool"
+    statement: >-
+      Phase 0 delivers the local receipt spool.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: behaviour
+    components: [engine, receipt-wal]
+    phase: "0"
+    edition: core
+    verification: >-
+      On a Phase 0 node, make a decision, then read the node's local spool and find the receipt for
+      that decision; restart the node process and find the receipt still present.
+    security_critical: true
+  - id: "RMP-017"
+    title: "Phase 0 chooses the key manager and rehearses the first ceremony"
+    statement: >-
+      By the end of Phase 0 the key manager product has been chosen and the first key ceremony has
+      been rehearsed.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: process
+    components: [key-manager, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      The Phase 0 exit record names the chosen key manager and contains the signed minutes or
+      transcript of one rehearsal of the first key ceremony.
+    security_critical: true
+  - id: "RMP-018"
+    title: "Phase 0 inventories what the pinned upstream really provides"
+    statement: >-
+      Phase 0 produces an inventory of what the pinned upstream really provides. The inventory is
+      taken on agentgateway 1.8.1 or later, names the upstream commit it was taken on, and sorts
+      each control into exactly one of three classes: inherited, configured or built.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: process
+    components: [docs, pep]
+    phase: "0"
+    edition: core
+    tunables:
+      minimumUpstreamVersion: "agentgateway 1.8.1 or later"
+    verification: >-
+      Inspect the inventory document: it states an agentgateway version of 1.8.1 or later and one
+      upstream commit, and every control it lists carries exactly one of the labels inherited,
+      configured or built.
+    security_critical: false
+  - id: "RMP-019"
+    title: "Phase 0 installs the Nexus tools at pinned versions and replays their recorded outputs in CI"
+    statement: >-
+      In Phase 0 the Nexus tools are installed at pinned versions, their real outputs are recorded
+      as fixtures, and CI replays those fixtures.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the repository and CI: every Nexus tool has a pinned version, a fixture recorded from
+      that version's real output exists for it, and a CI job replays the fixtures on every change.
+    security_critical: false
+    notes: "The pass condition at the phase exit is RMP-024."
+  - id: "RMP-020"
+    title: "Phase 0 writes the token profile as a conformance suite"
+    statement: >-
+      In Phase 0 the token profile is written as an executable conformance suite. The suite covers
+      the client_id claim, the opaque sub claim and the pinned signature algorithms.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Delivers"
+    spec_lines: [2666, 2666]
+    kind: interface
+    components: [token-service, release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the conformance suite against a token without client_id, a token whose sub is not opaque
+      and a token signed with an algorithm outside the pinned set: the suite fails each one, and it
+      passes a token that follows the profile.
+    security_critical: true
+  - id: "RMP-021"
+    title: "Phase 0 works on capabilities 8 and 11"
+    statement: >-
+      The capabilities assigned to Phase 0 are capability 8 (OpenTelemetry, W3C trace context and
+      signed receipts) and capability 11 (Envoy and agentgateway).
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Capabilities"
+    spec_lines: [2666, 2666]
+    kind: definition
+    components: [docs]
+    phase: "0"
+    edition: n/a
+    verification: >-
+      Check that the status sheet maps Phase 0 to capabilities 8 and 11 and to no other.
+    security_critical: false
+    notes: "Whether a listed capability is complete at the phase exit is not stated; see RMP-Q12."
+  - id: "RMP-022"
+    title: "Phase 0 exit: the fork is within 15% of upstream on the reference rig"
+    statement: >-
+      Phase 0 does not exit until the fork performs within 15% of unmodified upstream on the
+      reference rig.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Exit gate"
+    spec_lines: [2666, 2666]
+    kind: limit
+    components: [pep, release-pipeline]
+    phase: "0"
+    edition: core
+    tunables:
+      forkOverheadVsUpstream: "15%"
+    verification: >-
+      Run the same benchmark on the reference rig against unmodified upstream at the pinned commit
+      and against the fork: the fork's result is within 15% of upstream's.
+    security_critical: false
+    notes: "The metric (latency, throughput or both) is not named in this section."
+  - id: "RMP-023"
+    title: "Phase 0 exit: the kill drill passes in under 1 second at the 99th percentile"
+    statement: >-
+      Phase 0 does not exit until the kill drill passes in under 1 second at the 99th percentile.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Exit gate"
+    spec_lines: [2666, 2666]
+    kind: limit
+    components: [revocation, operations]
+    phase: "0"
+    edition: core
+    tunables:
+      killDrillP99: "under 1 second"
+    verification: >-
+      Take the recorded results of the continuous kill drill in the Phase 0 cluster: the 99th
+      percentile of the time from issuing the kill to its taking effect is under 1 second.
+    security_critical: true
+  - id: "RMP-024"
+    title: "Phase 0 exit: fixture replay passes"
+    statement: >-
+      Phase 0 does not exit until the replay of the recorded Nexus-tool fixtures passes in CI.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Exit gate"
+    spec_lines: [2666, 2666]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      The CI run on the Phase 0 exit commit shows the fixture-replay job passing with no fixture
+      skipped.
+    security_critical: false
+  - id: "RMP-025"
+    title: "Phase 0 exit: the release gate refuses a build made from the wrong source"
+    statement: >-
+      Phase 0 does not exit until the release gate has been shown to refuse a build that was made
+      from the wrong source.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Exit gate"
+    spec_lines: [2666, 2666]
+    kind: behaviour
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Build an artefact from a commit or repository other than the one the release names and submit
+      it for release: the release gate refuses it and nothing is published.
+    security_critical: true
+  - id: "RMP-026"
+    title: "Phase 0 exit: the owner's decisions are recorded and the plan is estimated again"
+    statement: >-
+      Phase 0 does not exit until the owner's decisions are recorded and the plan has been estimated
+      again.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 0 Foundations > Exit gate"
+    spec_lines: [2666, 2666]
+    kind: process
+    components: [operations, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      The Phase 0 exit record contains the owner's decisions, each dated and attributed, and a new
+      estimate of the plan with dates for the three releases.
+    security_critical: false
+    notes: "The decisions are not enumerated in this section; see RMP-Q7."
+  - id: "RMP-027"
+    title: "Phase 1 delivers SPIFFE mutual TLS 1.3 with pinned backends"
+    statement: >-
+      Phase 1 delivers SPIFFE mutual TLS 1.3, with backends pinned.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Connect to a Phase 1 enforcement point with TLS 1.2 and with no client SVID: both are refused.
+      Present a backend whose identity differs from the pinned one: the enforcement point refuses to
+      connect to it.
+    security_critical: true
+  - id: "RMP-028"
+    title: "Phase 1 enforces one agent per identity at admission"
+    statement: >-
+      Phase 1 delivers the rule that one identity belongs to one agent, enforced at admission.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: invariant
+    components: [controller, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Try to admit a second agent workload under an identity already held by another agent:
+      admission refuses it.
+    security_critical: true
+  - id: "RMP-029"
+    title: "Phase 1 binds tokens to the pod instance"
+    statement: >-
+      Phase 1 delivers tokens that are bound to the pod instance they were issued to.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: behaviour
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Take a token issued to one pod instance and present it from another pod instance of the same
+      workload: the enforcement point refuses it.
+    security_critical: true
+  - id: "RMP-030"
+    title: "Phase 1 delivers the OAuth 2.1 resource server"
+    statement: >-
+      Phase 1 delivers the gateway's OAuth 2.1 resource server.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: interface
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a protected route with no token, with an expired token and with a token issued for
+      another audience: each is refused. A valid token for this audience is accepted.
+    security_critical: true
+  - id: "RMP-031"
+    title: "Phase 1 delivers the Token Service with its Phase 1 feature set"
+    statement: >-
+      Phase 1 delivers the Token Service with: working keys certified by the key manager, txn
+      records that carry stateIsolation, hop spending by Registry kind, the 15-minute renewal window
+      and high-assurance mode.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: behaviour
+    components: [token-service, key-manager]
+    phase: "1"
+    edition: core
+    tunables:
+      renewalWindow: "15-minute"
+    verification: >-
+      On a Phase 1 deployment: verify a Token Service working key against the key manager's
+      certificate; read a txn record and find its stateIsolation field; exchange tokens along a
+      chain and observe hops spent according to the kind of each entry; request a renewal inside and
+      outside the 15-minute window and observe only the first succeed; and complete one exchange in
+      high-assurance mode.
+    security_critical: true
+    notes: "Phase 1 has no Registry (RMP-043); how the Registry kind is known is RMP-Q10."
+  - id: "RMP-032"
+    title: "Phase 1 tests two-legged and three-legged flows against Keycloak, Entra and Okta"
+    statement: >-
+      Phase 1 delivers the two-legged and the three-legged flows, and each is tested against
+      Keycloak, Entra and Okta.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: process
+    components: [token-service, release-pipeline]
+    phase: "1"
+    edition: core
+    verification: >-
+      The test matrix has six cells, two flows by three identity providers (Keycloak, Entra, Okta),
+      and every cell has a passing run recorded at the Phase 1 exit.
+    security_critical: true
+  - id: "RMP-033"
+    title: "Phase 1 delivers the identity-provider revocation endpoint, the session check and the expiry rule"
+    statement: >-
+      Phase 1 delivers the identity-provider revocation endpoint, the session check and the expiry
+      rule.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: behaviour
+    components: [token-service, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Terminate a user's session at the identity provider and deliver the revocation event to the
+      endpoint: tokens that descend from that session stop being accepted, the session check reports
+      the session ended, and a token past the expiry rule's limit is refused.
+    security_critical: true
+  - id: "RMP-034"
+    title: "Phase 1 delivers the Entra, Okta and cloud STS adapters"
+    statement: >-
+      Phase 1 delivers the federation adapters for Entra, Okta and cloud security token services.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      With each adapter enabled in turn, complete a token exchange that starts from an Entra
+      identity, an Okta identity and a cloud STS credential.
+    security_critical: true
+    notes: "Edition from the Product capabilities table, row 9: Entra Agent ID, Okta, Ping, AWS and Google Cloud STS federation adapters are Enterprise additions."
+  - id: "RMP-035"
+    title: "Phase 1 delivers the Receipt WAL with dispatch intents and outcomes"
+    statement: >-
+      Phase 1 delivers the Receipt WAL, which records a dispatch intent before a high-impact action
+      is dispatched and its outcome afterwards.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: behaviour
+    components: [receipt-wal, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Dispatch a high-impact action on a Phase 1 deployment and read the Receipt WAL: an intent
+      record precedes the dispatch and an outcome record follows it. Make the WAL unavailable and
+      observe that the action is not dispatched.
+    security_critical: true
+  - id: "RMP-036"
+    title: "Phase 1 delivers the Audit Ledger and checkpoints"
+    statement: >-
+      Phase 1 delivers the Audit Ledger and its checkpoints.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Write receipts on a Phase 1 deployment, then read the Audit Ledger: the receipts are present
+      and a signed checkpoint covers them and verifies.
+    security_critical: true
+    notes: "Edition from the Product capabilities table, row 8: the Merkle-countersigned Audit Ledger is an Enterprise addition. The roadmap row itself names no edition."
+  - id: "RMP-037"
+    title: "Phase 1 keeps running totals for high-impact limits in the Token Service's database"
+    statement: >-
+      Phase 1 delivers running totals for high-impact limits, held in the Token Service's database.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: behaviour
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Spend against a high-impact limit from two nodes concurrently: the total recorded in the Token
+      Service's database equals the sum of both, and the call that would exceed the limit is refused
+      whichever node it arrives at.
+    security_critical: true
+  - id: "RMP-038"
+    title: "Phase 1 delivers a fenced failover"
+    statement: >-
+      Phase 1 delivers a fenced failover for the Token Service's database, which holds the running
+      totals for high-impact limits.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: behaviour
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Fail the primary over while it is partitioned but alive, then let the former primary attempt a
+      write: the write is rejected, and running totals show no lost or duplicated update.
+    security_critical: true
+  - id: "RMP-039"
+    title: "Phase 1 delivers node-signed security state and per-node keys"
+    statement: >-
+      Phase 1 delivers security state signed by the node that produced it, with a separate key for
+      each node.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: behaviour
+    components: [engine, key-manager, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Read security state written by two nodes: each item verifies under its own node's key and
+      fails under the other's, and the two nodes hold different keys.
+    security_critical: true
+  - id: "RMP-040"
+    title: "Phase 1 delivers authenticated time and the freshness ladder"
+    statement: >-
+      Phase 1 delivers authenticated time and the freshness ladder.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: behaviour
+    components: [engine, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Give a node an unauthenticated or skewed time source: it does not accept it. Withhold
+      freshness statements from a node and observe it step down the ladder, stopping high-impact
+      work first.
+    security_critical: true
+  - id: "RMP-041"
+    title: "Phase 1 runs PostgreSQL in three zones"
+    statement: >-
+      Phase 1 delivers PostgreSQL deployed across three zones.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: deployment
+    components: [state-store, deployment]
+    phase: "1"
+    edition: core
+    tunables:
+      postgresZones: "three"
+    verification: >-
+      Inspect the Phase 1 reference deployment: PostgreSQL instances run in three distinct zones.
+      Remove one zone and observe that the stores stay available.
+    security_critical: false
+  - id: "RMP-042"
+    title: "Every store is encrypted from the day it is introduced"
+    statement: >-
+      Every data store is encrypted from the day it is introduced; no store is introduced
+      unencrypted with encryption added later.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: invariant
+    components: [state-store, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      For every store in the deployment, inspect its storage configuration at the first commit and
+      the first release that contain it: encryption is on. A deployment check fails when any store
+      reports encryption off.
+    security_critical: true
+  - id: "RMP-043"
+    title: "A minimal signed entry file stands in for the Registry until Phase 2"
+    statement: >-
+      From Phase 1 until the Registry is delivered in Phase 2, a minimal signed entry file takes the
+      Registry's place. Components that need an entry read it from that file and reject the file if
+      its signature does not verify.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Delivers"
+    spec_lines: [2667, 2667]
+    kind: interface
+    components: [registry, token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a Phase 1 deployment, alter one byte of the entry file: the components that read it refuse
+      to load it. Restore the signed file and observe that entries resolve.
+    security_critical: true
+    notes: "The file's format and signer are not given in this section; see RMP-Q10."
+  - id: "RMP-044"
+    title: "Phase 1 works on capabilities 8, 9 and 10"
+    statement: >-
+      The capabilities assigned to Phase 1 are capability 8 (OpenTelemetry, W3C trace context and
+      signed receipts), capability 9 (SPIFFE/SPIRE, STS and Entra identity) and capability 10 (RFC
+      8693 on-behalf-of, OAuth 2.1 and OIDC).
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 > Capabilities"
+    spec_lines: [2667, 2667]
+    kind: definition
+    components: [docs]
+    phase: "1"
+    edition: n/a
+    verification: >-
+      Check that the status sheet maps Phase 1 to capabilities 8, 9 and 10 and to no other.
+    security_critical: false
+  - id: "RMP-045"
+    title: "Phase 1 exit: six identity and delegation attack tests pass"
+    statement: >-
+      Phase 1 does not exit until six tests pass: confused-deputy, audience-replay,
+      registration-spoofing, identity-provider termination, state-isolation and hop.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Exit gate"
+    spec_lines: [2667, 2667]
+    kind: process
+    components: [token-service, pep, release-pipeline]
+    phase: "1"
+    edition: core
+    verification: >-
+      The test run on the Phase 1 exit commit shows a named, passing test for each of
+      confused-deputy, audience-replay, registration-spoofing, identity-provider termination,
+      state-isolation and hop, with none skipped.
+    security_critical: true
+  - id: "RMP-046"
+    title: "Phase 1 exit: a compromised node's key is revoked, its trees re-signed and the time published"
+    statement: >-
+      Phase 1 does not exit until the compromise of a node has been exercised: the node's key is
+      revoked, the delegation trees it signed are re-signed, and the time this took is published.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Exit gate"
+    spec_lines: [2667, 2667]
+    kind: process
+    components: [operations, key-manager, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      The Phase 1 exit record contains a drill in which a node key was revoked and its trees
+      re-signed, state signed by the revoked key is afterwards rejected, and the measured duration
+      appears in the published documentation.
+    security_critical: true
+  - id: "RMP-047"
+    title: "Phase 1 exit: the cost of high-assurance mode is published"
+    statement: >-
+      Phase 1 does not exit until the measured cost of high-assurance mode is published.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 1 Identity, delegation and durable evidence > Exit gate"
+    spec_lines: [2667, 2667]
+    kind: process
+    components: [docs, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      The published documentation at the Phase 1 exit states a measured cost of high-assurance mode,
+      with the method and rig used to measure it.
+    security_critical: false
+  - id: "RMP-048"
+    title: "Phase 2 delivers the Engine with the floor, team rules, the OPA advisor, typed values and errors deny"
+    statement: >-
+      Phase 2 delivers the Engine with: the platform floor, team rules written in Cedar and in JSON,
+      the OPA advisor, typed values, and the rule that an error in evaluation denies.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: behaviour
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      On a Phase 2 Engine: a call the floor forbids is denied even when a team rule permits it; a
+      team rule in Cedar and one in JSON each take effect; the OPA advisor can restrict a call; a
+      value of the wrong type is rejected; and an injected evaluation error yields a deny.
+    security_critical: true
+  - id: "RMP-049"
+    title: "Phase 2 delivers publish-time proofs built on the Engine's own evaluation code"
+    statement: >-
+      Phase 2 delivers proofs that run when policy is published, and those proofs are built on the
+      same evaluation code the Engine runs, not on a separate implementation.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: behaviour
+    components: [pap, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish a team policy that would permit what the floor forbids: publication is refused.
+      Inspect the build: the proof tool links the Engine's evaluation library at the same version.
+    security_critical: true
+  - id: "RMP-050"
+    title: "Phase 2 delivers action classes"
+    statement: >-
+      Phase 2 delivers action classes.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send one call of each high-impact kind (code execution, financial transaction, production
+      filesystem, production database, external sink): the decision receipt records the matching
+      action class.
+    security_critical: true
+  - id: "RMP-051"
+    title: "Phase 2 delivers the Registry with its Phase 2 feature set"
+    statement: >-
+      Phase 2 delivers the Registry with: pins in the rfc8785-jcs-v2 form, grants signed by two
+      reviewers, SPIRE registrations that carry each entry's image digest, the remote_saas_mcp track
+      and gradual review expiry.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: behaviour
+    components: [registry, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      On a Phase 2 Registry: an entry's pin is labelled rfc8785-jcs-v2 and recomputes to the same
+      value; a grant with one reviewer signature is rejected; the SPIRE registration of an entry
+      carries that entry's image digest; an entry can be registered on the remote_saas_mcp track;
+      and review expiry takes effect gradually and not for all entries at one instant.
+    security_critical: true
+  - id: "RMP-052"
+    title: "Phase 2 delivers the policy administration point with signed bundles, shadow evaluation and canary"
+    statement: >-
+      Phase 2 delivers the policy administration point with signed policy bundles, shadow evaluation
+      and canary rollout.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: behaviour
+    components: [pap, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Push a bundle with an invalid signature: nodes reject it. Publish a bundle in shadow: its
+      decisions are recorded and not enforced. Publish to canary: only the canary nodes enforce it.
+    security_critical: true
+  - id: "RMP-053"
+    title: "Phase 2 delivers identity-keyed budgets"
+    statement: >-
+      Phase 2 delivers budgets that are keyed by identity.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: behaviour
+    components: [engine, state-store]
+    phase: "2"
+    edition: core
+    verification: >-
+      Exhaust the budget of one identity: its next call is refused while a second identity on the
+      same route still succeeds.
+    security_critical: true
+  - id: "RMP-054"
+    title: "Phase 2 delivers the Envoy servers, with token exchange at gate 7"
+    statement: >-
+      Phase 2 delivers the Envoy servers (the external authorization and processing servers for
+      unmodified Envoy), and on that data plane the token exchange is performed at gate 7.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: behaviour
+    components: [envoy-servers, token-service]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a call through unmodified Envoy with the Envoy servers attached: the upstream receives an
+      exchanged token and not the caller's, and the trace shows the exchange at gate 7.
+    security_critical: true
+  - id: "RMP-055"
+    title: "Phase 2 delivers message signatures on partner routes"
+    statement: >-
+      Phase 2 delivers message signatures on partner routes.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: interface
+    components: [pep, egress]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a request on a partner route: the outgoing message carries a signature that verifies.
+      Deliver an inbound partner message with a missing or invalid signature: it is refused.
+    security_critical: true
+  - id: "RMP-056"
+    title: "Phase 2 delivers the differential replay across data planes"
+    statement: >-
+      Phase 2 delivers the differential replay across data planes.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: process
+    components: [release-pipeline, pep, envoy-servers]
+    phase: "2"
+    edition: core
+    verification: >-
+      Replay the same recorded traffic through the fork and through plain Envoy: the job reports
+      every decision that differs, and a deliberately introduced difference in one data plane makes
+      the job fail.
+    security_critical: true
+  - id: "RMP-057"
+    title: "Phase 2 delivers the relationship store adapter"
+    statement: >-
+      Phase 2 delivers the adapter to the relationship store.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: interface
+    components: [relationship-store, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Configure the adapter against a relationship store, remove a relationship and observe that a
+      call depending on it is denied; make the store unreachable and observe a deny.
+    security_critical: true
+  - id: "RMP-058"
+    title: "Phase 2 delivers external vault adapters"
+    statement: >-
+      Phase 2 delivers adapters to external vaults, through which third-party credentials held in a
+      vault the customer already runs are reached.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: interface
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      Configure an adapter against an external vault and make a tool call that needs a third-party
+      credential: the credential is attached at the tool boundary and appears in no message
+      delivered to the agent.
+    security_critical: true
+    notes: "Which vault products are covered is not stated in this section; see RMP-Q15."
+  - id: "RMP-059"
+    title: "Phase 2 delivers the global revocation tier and partition mode"
+    statement: >-
+      Phase 2 delivers the global tier of revocation, which spreads a kill across clusters, and
+      partition mode.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: behaviour
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Issue a kill in one cluster of a multi-cluster deployment and observe it applied in every
+      other cluster; cut a cluster off from the global tier and observe it enter partition mode.
+    security_critical: true
+    notes: "Edition from the Product capabilities table, Operations row: multi-cluster revocation through the global tier is an Enterprise addition."
+  - id: "RMP-060"
+    title: "Phase 2 takes the decision on moving back to unmodified upstream"
+    statement: >-
+      In Phase 2 the decision whether to move from the fork back to unmodified upstream is taken and
+      recorded.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Delivers"
+    spec_lines: [2668, 2668]
+    kind: process
+    components: [operations, docs]
+    phase: "2"
+    edition: core
+    verification: >-
+      The Phase 2 exit record contains a dated, attributed decision on moving back to unmodified
+      upstream, with its grounds.
+    security_critical: false
+    notes: "The criteria are presumably in the Fork decision record tab, which is not in the document; see RMP-Q7."
+  - id: "RMP-061"
+    title: "Phase 2 works on capabilities 4, 10 and 11"
+    statement: >-
+      The capabilities assigned to Phase 2 are capability 4 (Policy rules for high-impact actions),
+      capability 10 (RFC 8693 on-behalf-of, OAuth 2.1 and OIDC) and capability 11 (Envoy and
+      agentgateway).
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 > Capabilities"
+    spec_lines: [2668, 2668]
+    kind: definition
+    components: [docs]
+    phase: "2"
+    edition: n/a
+    verification: >-
+      Check that the status sheet maps Phase 2 to capabilities 4, 10 and 11 and to no other.
+    security_critical: false
+  - id: "RMP-062"
+    title: "Phase 2 exit: policy evaluation takes under 100 µs"
+    statement: >-
+      Phase 2 does not exit until policy evaluation is measured at under 100 µs.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Exit gate"
+    spec_lines: [2668, 2668]
+    kind: limit
+    components: [engine]
+    phase: "2"
+    edition: core
+    tunables:
+      policyEvaluationTime: "under 100 µs"
+    verification: >-
+      Run the Engine's policy-evaluation benchmark on the reference rig with the reference policy
+      set: the reported evaluation time is under 100 µs.
+    security_critical: false
+    notes: "The percentile is not given in this section."
+  - id: "RMP-063"
+    title: "Phase 2 exit: a changed tool definition is caught"
+    statement: >-
+      Phase 2 does not exit until a test shows that a tool definition that differs from its pinned
+      form is caught.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Exit gate"
+    spec_lines: [2668, 2668]
+    kind: behaviour
+    components: [registry, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Change one field of a pinned tool's definition at the server (for example its description) and
+      list or call the tool through the gateway: the change is detected and the tool is not served
+      as approved.
+    security_critical: true
+  - id: "RMP-064"
+    title: "Phase 2 exit: the conformance matrix runs on the fork and on plain Envoy"
+    statement: >-
+      Phase 2 does not exit until the conformance matrix has run on the fork and on plain Envoy, and
+      every data plane listed as supported passes its row.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Exit gate"
+    spec_lines: [2668, 2668]
+    kind: process
+    components: [release-pipeline, pep, envoy-servers]
+    phase: "2"
+    edition: core
+    verification: >-
+      The conformance run on the Phase 2 exit commit has a row for the fork and a row for plain
+      Envoy, both passing, and no data plane is listed as supported without a passing row.
+    security_critical: true
+  - id: "RMP-065"
+    title: "Phase 2 exit: a kill reaches every cluster within 5 seconds"
+    statement: >-
+      Phase 2 does not exit until a kill is shown to reach every cluster within 5 seconds.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Exit gate"
+    spec_lines: [2668, 2668]
+    kind: limit
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    tunables:
+      globalKillPropagation: "within 5 seconds"
+    verification: >-
+      In the multi-cluster reference deployment, issue a kill and record when each cluster's nodes
+      apply it: the last cluster applies it within 5 seconds of issue.
+    security_critical: true
+    notes: "Edition follows the global tier (RMP-059). No percentile is given."
+  - id: "RMP-066"
+    title: "Phase 2 exit: the Cedar scenarios run in CI"
+    statement: >-
+      Phase 2 does not exit until the Cedar scenarios run in CI.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Exit gate"
+    spec_lines: [2668, 2668]
+    kind: process
+    components: [release-pipeline, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      The CI configuration on the Phase 2 exit commit contains a job that runs the Cedar scenarios
+      on every change, and the job passes.
+    security_critical: true
+  - id: "RMP-067"
+    title: "Phase 2 exit: unit costs of the deterministic path are published"
+    statement: >-
+      Phase 2 does not exit until the unit costs of the deterministic path are published.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 2 Policy, Registry and the second data plane > Exit gate"
+    spec_lines: [2668, 2668]
+    kind: process
+    components: [docs]
+    phase: "2"
+    edition: core
+    verification: >-
+      The published documentation at the Phase 2 exit states the unit costs of the deterministic
+      path, with the measurement method.
+    security_critical: false
+  - id: "RMP-068"
+    title: "Phase 3a delivers approval"
+    statement: >-
+      Phase 3a delivers approval, made of: tickets held in the Token Service, the Approval Verifier
+      served from its own origin, the independent notice, compare mode and entry mode, Secure
+      Payment Confirmation, previews, and the throughput limits, lanes and rota check.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Delivers"
+    spec_lines: [2669, 2669]
+    kind: behaviour
+    components: [token-service, approval-verifier, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      On a Phase 3a deployment, hold a high-impact call: a ticket exists in the Token Service; the
+      approval page is served from an origin distinct from every other product origin; the approver
+      receives a notice on an independent channel; approval completes in compare mode and in entry
+      mode, and with Secure Payment Confirmation; a preview is shown; and requests beyond the
+      throughput limit, in the wrong lane or to an approver off rota are refused.
+    security_critical: true
+  - id: "RMP-069"
+    title: "Phase 3a delivers the static taint floor"
+    statement: >-
+      Phase 3a delivers the static taint floor.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Delivers"
+    spec_lines: [2669, 2669]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register an agent whose tools combine a sensitive source, an external sink and a Zone 3
+      source, and call one of its sinks: the call is held for approval.
+    security_critical: true
+    notes: "The floor's rule in Release 1a is RMP-151."
+  - id: "RMP-070"
+    title: "Phase 3a delivers sandbox pods with call handles, operation templates and the hardened fetch client"
+    statement: >-
+      Phase 3a delivers sandbox pods with call handles, operation templates for high-impact tools,
+      and the hardened fetch client.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Delivers"
+    spec_lines: [2669, 2669]
+    kind: behaviour
+    components: [sandbox, shim, egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run agent-written code in a sandbox pod: it holds a call handle and no credential; a
+      high-impact tool call that does not match its operation template is refused; and a fetch to a
+      destination outside the allowed set is refused by the fetch client.
+    security_critical: true
+  - id: "RMP-071"
+    title: "Phase 3a delivers behaviour detection with fixed thresholds"
+    statement: >-
+      Phase 3a delivers behaviour detection, and in this phase its thresholds are fixed.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Delivers"
+    spec_lines: [2669, 2669]
+    kind: behaviour
+    components: [behaviour-detector]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Drive an agent past a documented threshold: the detector raises its signal. Inspect the
+      configuration: thresholds are constants and do not adapt to observed traffic.
+    security_critical: true
+  - id: "RMP-072"
+    title: "Phase 3a delivers the hourly control canary"
+    statement: >-
+      Phase 3a delivers the control canary, which runs every hour.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Delivers"
+    spec_lines: [2669, 2669]
+    kind: process
+    components: [operations]
+    phase: "3a"
+    edition: core
+    tunables:
+      controlCanaryInterval: "hourly"
+    verification: >-
+      Observe the reference deployment for three hours: the control canary ran once in each hour.
+      Disable one control and observe that the next run fails and alerts.
+    security_critical: true
+  - id: "RMP-073"
+    title: "Phase 3a delivers the runbooks, rehearsed"
+    statement: >-
+      Phase 3a delivers the runbooks, and each one has been rehearsed.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Delivers"
+    spec_lines: [2669, 2669]
+    kind: process
+    components: [operations, docs]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For every runbook in the documentation there is a dated rehearsal record naming who ran it and
+      what happened.
+    security_critical: false
+  - id: "RMP-074"
+    title: "Phase 3a delivers restore from backup within a region"
+    statement: >-
+      Phase 3a delivers restore from backup within a region.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Delivers"
+    spec_lines: [2669, 2669]
+    kind: process
+    components: [operations, state-store]
+    phase: "3a"
+    edition: core
+    verification: >-
+      In one region of the reference deployment, destroy a store, restore it from backup by the
+      runbook and verify that receipts and running totals written before the backup are present and
+      verify.
+    security_critical: true
+    notes: "How a whole lost region is restored is not stated; see RMP-Q11."
+  - id: "RMP-075"
+    title: "Phase 3a delivers legal holds"
+    statement: >-
+      Phase 3a delivers legal holds.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Delivers"
+    spec_lines: [2669, 2669]
+    kind: behaviour
+    components: [audit-ledger, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Place a legal hold on a set of records, then run retention expiry over them: the held records
+      are still present and readable.
+    security_critical: true
+  - id: "RMP-076"
+    title: "Phase 3a includes the independent penetration test and cryptographic design review"
+    statement: >-
+      Phase 3a includes a penetration test and a review of the cryptographic design, both carried
+      out by parties independent of the product team.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Delivers"
+    spec_lines: [2669, 2669]
+    kind: process
+    components: [operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      The Phase 3a exit record contains the report of an independent penetration test and the report
+      of an independent cryptographic design review, each naming the outside party and its scope.
+    security_critical: true
+  - id: "RMP-077"
+    title: "Phase 3a works on capability 4 and ends with Release 1a"
+    statement: >-
+      The capability assigned to Phase 3a is capability 4 (Policy rules for high-impact actions).
+      Phase 3a ends with Release 1a.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a > Phase and Capabilities"
+    spec_lines: [2669, 2669]
+    kind: definition
+    components: [docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Check that the status sheet maps Phase 3a to capability 4 only and to Release 1a.
+    security_critical: false
+  - id: "RMP-078"
+    title: "Phase 3a exit: the approval display, flood and phishing tests pass"
+    statement: >-
+      Phase 3a does not exit, and Release 1a does not ship, until the approval display test, the
+      approval flood test and the approval phishing test pass.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Exit gate"
+    spec_lines: [2669, 2669]
+    kind: process
+    components: [approval-verifier, approval-broker, release-pipeline]
+    phase: "3a"
+    edition: core
+    verification: >-
+      The test run on the Release 1a candidate shows named, passing tests for approval display
+      integrity, approval flooding and approval phishing, with none skipped.
+    security_critical: true
+  - id: "RMP-079"
+    title: "Phase 3a exit: shell-parser evasion is contained by the sandbox"
+    statement: >-
+      Phase 3a does not exit until a test shows that a command built to evade the shell parser is
+      contained by the sandbox: whatever the parser misses, the command gains nothing the sandbox
+      does not allow.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Exit gate"
+    spec_lines: [2669, 2669]
+    kind: behaviour
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run the shell-parser evasion corpus through the code-execution path: for every case the parser
+      misclassifies, the command runs only inside the sandbox, reaches no credential and makes no
+      connection outside the allowed set.
+    security_critical: true
+  - id: "RMP-080"
+    title: "Phase 3a exit: every runbook has been executed once on the reference deployment"
+    statement: >-
+      Phase 3a does not exit until every runbook has been executed once on the reference deployment.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Exit gate"
+    spec_lines: [2669, 2669]
+    kind: process
+    components: [operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Compare the list of runbooks with the execution records on the reference deployment: every
+      runbook has one dated execution record, and none is missing.
+    security_critical: false
+  - id: "RMP-081"
+    title: "Phase 3a exit: independent test findings are closed or accepted in writing by the head of security"
+    statement: >-
+      Phase 3a does not exit until every finding of the independent test is either closed or
+      accepted in writing by the product's head of security. No finding may be left open without
+      that written acceptance.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3a The deterministic boundary > Exit gate"
+    spec_lines: [2669, 2669]
+    kind: process
+    components: [operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Take the findings list of the independent test: every finding has either a linked fix with a
+      retest result or a written acceptance signed by the product's head of security.
+    security_critical: true
+  - id: "RMP-082"
+    title: "Phase 3b delivers data zones on every input"
+    statement: >-
+      Phase 3b delivers data zones on every input, with block tracking across turns, demotion of
+      pasted content and zones on arguments.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Delivers"
+    spec_lines: [2670, 2670]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a Phase 3b deployment: every input in a request carries a zone label; a block labelled in
+      one turn keeps its label when it reappears in a later turn; content pasted into a user message
+      is demoted from the user's zone; and a tool-call argument carries the zone of the content it
+      came from.
+    security_critical: true
+  - id: "RMP-083"
+    title: "Phase 3b delivers spotlighting"
+    statement: >-
+      Phase 3b delivers spotlighting.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Delivers"
+    spec_lines: [2670, 2670]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send a request containing Zone 3 content to a model route: the forwarded prompt marks that
+      content and the system prompt carries the matching rules.
+    security_critical: true
+  - id: "RMP-084"
+    title: "Phase 3b delivers the fast-path service with its content cache"
+    statement: >-
+      Phase 3b delivers the fast-path service together with its content cache.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Delivers"
+    spec_lines: [2670, 2670]
+    kind: behaviour
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Submit the same content twice to the fast path: the second verdict is served from the cache
+      and equals the first.
+    security_critical: true
+  - id: "RMP-085"
+    title: "Phase 3b delivers defaults for personal data and secrets"
+    statement: >-
+      Phase 3b delivers default handling for personal data and for secrets.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Delivers"
+    spec_lines: [2670, 2670]
+    kind: behaviour
+    components: [fast-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      With no route-specific configuration, send a message containing a personal-data sample and one
+      containing a secret sample: each is handled by the documented default.
+    security_critical: true
+  - id: "RMP-086"
+    title: "Phase 3b delivers the risk router"
+    statement: >-
+      Phase 3b delivers the risk router.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Delivers"
+    spec_lines: [2670, 2670]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send a low-risk call and a risky call: the receipt of the first shows the fast path only and
+      the receipt of the second shows it was sent to the deep path.
+    security_critical: true
+  - id: "RMP-087"
+    title: "Phase 3b delivers the deep-path auditor with inline and hold modes, reserved capacity and admission control"
+    statement: >-
+      Phase 3b delivers the deep-path auditor with inline mode, hold mode, reserved capacity and
+      admission control.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Delivers"
+    spec_lines: [2670, 2670]
+    kind: behaviour
+    components: [deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Audit one call in inline mode and one in hold mode; saturate one tenant's capacity and observe
+      that another tenant's reserved capacity is still served and that the excess is refused
+      admission, not passed.
+    security_critical: true
+  - id: "RMP-088"
+    title: "Phase 3b delivers live taint with the authoritative watermark and read leases"
+    statement: >-
+      Phase 3b delivers live taint, with the authoritative watermark and read leases.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Delivers"
+    spec_lines: [2670, 2670]
+    kind: behaviour
+    components: [engine, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Taint a delegation tree on one node and immediately call a sink in the same tree through
+      another node: the second node sees the taint. Let a node's read lease lapse and observe that
+      it does not decide on stale taint.
+    security_critical: true
+  - id: "RMP-089"
+    title: "Phase 3b delivers streaming hold-back"
+    statement: >-
+      Phase 3b delivers hold-back on streamed responses.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Delivers"
+    spec_lines: [2670, 2670]
+    kind: behaviour
+    components: [pep, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Stream a response in which a secret sample is split across two chunks: the client receives no
+      part of it.
+    security_critical: true
+  - id: "RMP-090"
+    title: "Phase 3b delivers hosted-tool result handling"
+    statement: >-
+      Phase 3b delivers handling of hosted-tool results.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Delivers"
+    spec_lines: [2670, 2670]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Have a model route return a hosted-tool result: the result is given a zone, inspected and
+      counted in the tree's taint.
+    security_critical: true
+  - id: "RMP-091"
+    title: "Phase 3b works on capabilities 1, 2, 3, 5 and 7 and ends with Release 1b"
+    statement: >-
+      The capabilities assigned to Phase 3b are capability 1 (System-prompt spotlighting),
+      capability 2 (Open-source classifiers on a fast path), capability 3 (Alignment auditor on a
+      deep path, with data zones), capability 5 (Routing between fast path and deep path) and
+      capability 7 (Data loss prevention for personal data and MNPI). Phase 3b ends with Release 1b.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b > Phase and Capabilities"
+    spec_lines: [2670, 2670]
+    kind: definition
+    components: [docs]
+    phase: "3b"
+    edition: n/a
+    verification: >-
+      Check that the status sheet maps Phase 3b to capabilities 1, 2, 3, 5 and 7 only and to Release
+      1b.
+    security_critical: false
+  - id: "RMP-092"
+    title: "Phase 3b exit: the fast path holds 100 ms on the reference GPU"
+    statement: >-
+      Phase 3b does not exit until the fast path holds 100 ms on the reference GPU, measured at the
+      percentile that Phase 3b itself fixes.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Exit gate"
+    spec_lines: [2670, 2670]
+    kind: limit
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    tunables:
+      fastPathLatency: "100 ms on the reference GPU"
+      fastPathPercentile: "the percentile this phase fixes"
+    verification: >-
+      Run the fast-path latency benchmark on the reference GPU: latency at the percentile recorded
+      by Phase 3b is at or under 100 ms, and that percentile is written in the exit record.
+    security_critical: false
+    notes: "The percentile is not yet a number; see RMP-Q3."
+  - id: "RMP-093"
+    title: "Phase 3b exit: the prefix-cache hit rate is preserved"
+    statement: >-
+      Phase 3b does not exit until the prefix-cache hit rate is shown to be preserved with the Phase
+      3b controls in place.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Exit gate"
+    spec_lines: [2670, 2670]
+    kind: limit
+    components: [pep, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Replay the same conversation corpus to a model route with and without the Phase 3b controls
+      and compare the provider-reported prefix-cache hit rate: it is not lower with the controls on.
+    security_critical: false
+  - id: "RMP-094"
+    title: "Phase 3b exit: the deep-path latency distribution is published and the default mode confirmed"
+    statement: >-
+      Phase 3b does not exit until the measured latency distribution of the deep path is published
+      and the default mode of the deep path (inline or hold) is confirmed.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Exit gate"
+    spec_lines: [2670, 2670]
+    kind: process
+    components: [deep-path, docs]
+    phase: "3b"
+    edition: core
+    verification: >-
+      The published documentation at the Phase 3b exit contains the deep-path latency distribution
+      measured on the target hardware and a recorded decision naming the default mode.
+    security_critical: true
+  - id: "RMP-095"
+    title: "Phase 3b exit: the auditor meets the calibrated quality bar"
+    statement: >-
+      Phase 3b does not exit until the auditor model meets the calibrated quality bar.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Exit gate"
+    spec_lines: [2670, 2670]
+    kind: limit
+    components: [deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Run the auditor evaluation set on the target hardware: every metric of the calibrated quality
+      bar is met, and the result is in the exit record.
+    security_critical: true
+    notes: "The bar's figures are not in this section; see RMP-Q4."
+  - id: "RMP-096"
+    title: "Phase 3b exit: unit costs of inspection are published"
+    statement: >-
+      Phase 3b does not exit until the unit costs of inspection are published.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 3b Inspection and live taint > Exit gate"
+    spec_lines: [2670, 2670]
+    kind: process
+    components: [docs]
+    phase: "3b"
+    edition: core
+    verification: >-
+      The published documentation at the Phase 3b exit states the unit costs of inspection, with the
+      measurement method.
+    security_critical: false
+  - id: "RMP-097"
+    title: "Phase 4 delivers the boundary sidecar, with its three conditions tested on each supported CNI"
+    statement: >-
+      Phase 4 delivers the boundary sidecar. The three conditions that make a sidecar a boundary are
+      tested on each supported CNI.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Delivers"
+    spec_lines: [2671, 2671]
+    kind: deployment
+    components: [sidecar, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      The test matrix has one row per supported CNI and one column per condition; every cell has a
+      passing run, and a CNI without a full passing row is not listed as supported for boundary
+      sidecar mode.
+    security_critical: true
+  - id: "RMP-098"
+    title: "Phase 4 delivers the devcontainer proxy"
+    statement: >-
+      Phase 4 delivers the devcontainer proxy.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Delivers"
+    spec_lines: [2671, 2671]
+    kind: deployment
+    components: [sidecar, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      Start a devcontainer configured with the proxy and make a tool call from inside it: the call
+      is decided by the Engine and a receipt is written.
+    security_critical: true
+  - id: "RMP-099"
+    title: "Phase 4 delivers middleware adapters for LangGraph and the OpenAI Agents SDK"
+    statement: >-
+      Phase 4 delivers middleware adapters for LangGraph and for the OpenAI Agents SDK.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Delivers"
+    spec_lines: [2671, 2671]
+    kind: interface
+    components: [middleware-adapter, sdk]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run a sample agent on LangGraph and one on the OpenAI Agents SDK with the adapter installed:
+      each tool call is submitted to the Engine before it runs and a denied call does not run.
+    security_critical: true
+  - id: "RMP-100"
+    title: "Phase 4 delivers tool hooks for Claude Code and Codex CLI, with the offline workstation profile"
+    statement: >-
+      Phase 4 delivers tool hooks for Claude Code and for Codex CLI, together with the offline
+      workstation profile.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Delivers"
+    spec_lines: [2671, 2671]
+    kind: interface
+    components: [hook-daemon, cli]
+    phase: "4"
+    edition: core
+    verification: >-
+      Install the hook in Claude Code and in Codex CLI: a tool call that policy denies is blocked in
+      each. Disconnect the workstation and observe decisions made under the signed offline profile.
+    security_critical: true
+  - id: "RMP-101"
+    title: "Phase 4 delivers the memory guard with owner scopes and trust partitions, in its own database"
+    statement: >-
+      Phase 4 delivers the memory guard with owner scopes and trust partitions. The memory guard
+      keeps its data in a database of its own, shared with no other component.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Delivers"
+    spec_lines: [2671, 2671]
+    kind: behaviour
+    components: [memory-guard, state-store]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write a memory entry as one owner and read it as another: the read returns nothing. Write to
+      the scratchpad partition and read from the curated partition: the entry is absent. Inspect the
+      deployment: the memory guard's database holds no other component's tables.
+    security_critical: true
+  - id: "RMP-102"
+    title: "Phase 4 delivers skill scanning, pinning and the check at load"
+    statement: >-
+      Phase 4 delivers skill scanning, skill pinning and the check of a skill at the moment it is
+      loaded.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Delivers"
+    spec_lines: [2671, 2671]
+    kind: behaviour
+    components: [memory-guard, registry, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Scan and pin a skill, then change one byte of it and load it: the check at load refuses it.
+      The unchanged skill loads.
+    security_critical: true
+  - id: "RMP-103"
+    title: "Phase 4 delivers the native Token Vault"
+    statement: >-
+      Phase 4 delivers the native Token Vault.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Delivers"
+    spec_lines: [2671, 2671]
+    kind: behaviour
+    components: [vault]
+    phase: "4"
+    edition: core
+    verification: >-
+      Store a user's third-party token in the native Token Vault and make a tool call that needs it:
+      the token is attached at the tool boundary and appears in no message delivered to the agent.
+    security_critical: true
+  - id: "RMP-104"
+    title: "Phase 4 delivers image inspection through OCR"
+    statement: >-
+      Phase 4 delivers inspection of images by converting them through OCR.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Delivers"
+    spec_lines: [2671, 2671]
+    kind: behaviour
+    components: [fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Send an image containing an injected instruction as text: the OCR output is inspected and the
+      verdict matches that of the same instruction sent as text.
+    security_critical: true
+  - id: "RMP-105"
+    title: "A vision-language judge for images is an opt-in adapter"
+    statement: >-
+      A vision-language judge for images is offered in Phase 4 as an adapter that is off unless an
+      operator opts in.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Delivers"
+    spec_lines: [2671, 2671]
+    kind: interface
+    components: [fast-path, deep-path]
+    phase: "4"
+    edition: enterprise
+    verification: >-
+      With default configuration, send an image: no vision-language model is called. Enable the
+      adapter and send it again: the judge is called.
+    security_critical: false
+    notes: "Edition from the Product capabilities table, row 6: Enterprise vision-language judges. The roadmap row names no edition."
+  - id: "RMP-106"
+    title: "Phase 4 qualifies Envoy Gateway, Agent Router and Istio ambient"
+    statement: >-
+      Phase 4 qualifies three further data planes: Envoy Gateway, Agent Router and Istio ambient.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Delivers"
+    spec_lines: [2671, 2671]
+    kind: process
+    components: [envoy-servers, release-pipeline, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      The conformance matrix at the Phase 4 exit has a row for each of Envoy Gateway, Agent Router
+      and Istio ambient, and each one listed as supported passes its row.
+    security_critical: true
+    notes: "First item to move if the estimate does not fit (RMP-148)."
+  - id: "RMP-107"
+    title: "Phase 4 delivers the cross-region replica and the first regional failover"
+    statement: >-
+      Phase 4 delivers the cross-region replica and carries out the first regional failover.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Delivers"
+    spec_lines: [2671, 2671]
+    kind: deployment
+    components: [state-store, operations, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      On the reference deployment, confirm a replica in a second region, fail the primary region
+      over to it and record the measured recovery figures.
+    security_critical: true
+  - id: "RMP-108"
+    title: "Phase 4 works on capabilities 6, 10, 12 and 13"
+    statement: >-
+      The capabilities assigned to Phase 4 are capability 6 (Multimodal: text, image, audio, video),
+      capability 10 (RFC 8693 on-behalf-of, OAuth 2.1 and OIDC), capability 12 (Four deployment
+      modes) and capability 13 (Persistent memory: procedural, episodic, semantic).
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 > Capabilities"
+    spec_lines: [2671, 2671]
+    kind: definition
+    components: [docs]
+    phase: "4"
+    edition: n/a
+    verification: >-
+      Check that the status sheet maps Phase 4 to capabilities 6, 10, 12 and 13 and to no other.
+    security_critical: false
+  - id: "RMP-109"
+    title: "Phase 4 exit: hook and sidecar coverage reconciles with gateway traffic"
+    statement: >-
+      Phase 4 does not exit until the calls seen by hooks and sidecars reconcile with the traffic
+      seen at the gateway.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Exit gate"
+    spec_lines: [2671, 2671]
+    kind: process
+    components: [hook-daemon, sidecar, pep, audit-ledger]
+    phase: "4"
+    edition: both
+    verification: >-
+      Over a test window, compare receipts from hooks and sidecars with gateway receipts for the
+      same agents: every gateway-observed call from a hooked or sidecar-covered agent has a matching
+      hook or sidecar receipt, and every unmatched call is reported.
+    security_critical: true
+    notes: "The Product capabilities table, row 12, lists coverage reconciliation as an Enterprise addition, while the gate applies to the product as a whole."
+  - id: "RMP-110"
+    title: "Phase 4 exit: memory partitions hold under attack"
+    statement: >-
+      Phase 4 does not exit until adversarial tests show that the memory partitions hold.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Exit gate"
+    spec_lines: [2671, 2671]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run the memory attack suite (cross-owner reads, scratchpad-to-curated promotion without
+      review, poisoned entries): no test crosses an owner scope or a trust partition.
+    security_critical: true
+  - id: "RMP-111"
+    title: "Phase 4 exit: errors deny in all four modes"
+    statement: >-
+      Phase 4 does not exit until it is shown that an error results in a deny in each of the four
+      deployment modes: gateway, sidecar, middleware and tool hook.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Exit gate"
+    spec_lines: [2671, 2671]
+    kind: invariant
+    components: [pep, sidecar, middleware-adapter, hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      In each of the four modes, inject an Engine error, an Engine timeout and an unreachable
+      Engine: the call is denied every time.
+    security_critical: true
+  - id: "RMP-112"
+    title: "Phase 4 exit: a regional failover meets its targets"
+    statement: >-
+      Phase 4 does not exit until a regional failover has been carried out and has met its targets.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 4 Modes, memory and vault > Exit gate"
+    spec_lines: [2671, 2671]
+    kind: limit
+    components: [operations, state-store, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      The Phase 4 exit record contains a regional failover whose measured recovery time and data
+      loss are within the documented targets.
+    security_critical: true
+    notes: "The targets are not stated in this section; see RMP-Q5."
+  - id: "RMP-113"
+    title: "Phase 5 delivers AgentBOM compilation and verification, in audit mode and then enforcing"
+    statement: >-
+      Phase 5 delivers the compilation and the verification of AgentBOMs. Verification first runs in
+      audit mode and then enforces.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Delivers"
+    spec_lines: [2672, 2672]
+    kind: behaviour
+    components: [agentbom-compiler, registry, controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Compile an AgentBOM for a sample agent and verify it. In audit mode, a failing AgentBOM is
+      reported and the agent still configured; after enforcement is enabled, the same AgentBOM stops
+      the agent being configured.
+    security_critical: true
+  - id: "RMP-114"
+    title: "Phase 5 delivers the inventory and findings loop with the discovery scanner, under the automation budget"
+    statement: >-
+      Phase 5 delivers the inventory and findings loop together with the discovery scanner.
+      Automated actions of the loop stay within the automation budget.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Delivers"
+    spec_lines: [2672, 2672]
+    kind: behaviour
+    components: [discovery-scanner, registry, operations]
+    phase: "5"
+    edition: core
+    verification: >-
+      Run the scanner on the reference mesh: it produces an inventory and findings against the
+      Registry's Capability Cards. Create more findings than the automation budget allows and
+      observe that automated actions stop at the budget.
+    security_critical: true
+    notes: "The automation budget is not defined in this section; see RMP-Q6."
+  - id: "RMP-115"
+    title: "Phase 5 delivers MNPI barriers, the silent watch list and its store lifecycle, and the domain matrix"
+    statement: >-
+      Phase 5 delivers MNPI information barriers, the silent watch list together with the lifecycle
+      of its store, and the processing-domain matrix.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Delivers"
+    spec_lines: [2672, 2672]
+    kind: behaviour
+    components: [engine, state-store, pap]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Send a call that would carry data across an information barrier: it is refused. Mention a
+      watch-listed name: a surveillance record is written and nothing is shown to the agent or user.
+      Route a data class to a processing domain the matrix does not allow: it is refused.
+    security_critical: true
+    notes: "Edition from the Product capabilities table, row 7: processing-domain matrices, MNPI lists, barriers and watch-list surveillance are Enterprise additions."
+  - id: "RMP-116"
+    title: "Phase 5 delivers the remaining middleware adapters and hook translators"
+    statement: >-
+      Phase 5 delivers the middleware adapters and the hook translators that remain after the first
+      two of each delivered in Phase 4.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Delivers"
+    spec_lines: [2672, 2672]
+    kind: interface
+    components: [middleware-adapter, hook-daemon]
+    phase: "5"
+    edition: core
+    verification: >-
+      For every framework and coding tool that the documentation lists as supported at Release 2,
+      the sample agent runs with its adapter or translator and a denied call is blocked.
+    security_critical: true
+    notes: "The remaining adapters and translators are not enumerated in this section; see RMP-Q14."
+  - id: "RMP-117"
+    title: "Phase 5 delivers audio and video conversion"
+    statement: >-
+      Phase 5 delivers conversion of audio and of video so that they can be inspected.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Delivers"
+    spec_lines: [2672, 2672]
+    kind: behaviour
+    components: [fast-path]
+    phase: "5"
+    edition: core
+    verification: >-
+      Send an audio clip and a video clip that each carry an injected instruction: the transcript
+      and the sampled frames are inspected and the instruction is detected.
+    security_critical: true
+  - id: "RMP-118"
+    title: "Phase 5 delivers the erasure orchestrator"
+    statement: >-
+      Phase 5 delivers the erasure orchestrator.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Delivers"
+    spec_lines: [2672, 2672]
+    kind: behaviour
+    components: [memory-guard, operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Request erasure for a test data subject: the orchestrator removes that subject's data from the
+      stores it covers and produces a record of what was erased.
+    security_critical: true
+    notes: "Edition from the Product capabilities table, row 13: the data-subject erasure orchestrator is an Enterprise addition."
+  - id: "RMP-119"
+    title: "Phase 5 delivers the FIPS build"
+    statement: >-
+      Phase 5 delivers the FIPS build.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Delivers"
+    spec_lines: [2672, 2672]
+    kind: deployment
+    components: [release-pipeline]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the Release 2 artefacts: a FIPS build exists, and its cryptographic module reports
+      FIPS mode at start-up.
+    security_critical: true
+    notes: "Edition from the Product capabilities table, Operations row: the FIPS Linux build is an Enterprise addition."
+  - id: "RMP-120"
+    title: "Phase 5 includes a four-week soak, game days and an outside red team"
+    statement: >-
+      Phase 5 includes a soak test of four weeks, game days and a red-team exercise by an outside
+      party.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Delivers"
+    spec_lines: [2672, 2672]
+    kind: process
+    components: [operations]
+    phase: "5"
+    edition: core
+    tunables:
+      soakDuration: "four-week"
+    verification: >-
+      The Phase 5 exit record contains a soak report covering four consecutive weeks, the records of
+      the game days and the report of an outside red team.
+    security_critical: true
+  - id: "RMP-121"
+    title: "Phase 5 works on capabilities 3, 6, 7 and 12 and ends with Release 2"
+    statement: >-
+      The capabilities assigned to Phase 5 are capability 3 (Alignment auditor on a deep path, with
+      data zones), capability 6 (Multimodal: text, image, audio, video), capability 7 (Data loss
+      prevention for personal data and MNPI) and capability 12 (Four deployment modes). Phase 5 ends
+      with Release 2.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 > Phase and Capabilities"
+    spec_lines: [2672, 2672]
+    kind: definition
+    components: [docs]
+    phase: "5"
+    edition: n/a
+    verification: >-
+      Check that the status sheet maps Phase 5 to capabilities 3, 6, 7 and 12 only and to Release 2.
+    security_critical: false
+  - id: "RMP-122"
+    title: "Phase 5 exit: an unsigned or altered AgentBOM never reaches configuration"
+    statement: >-
+      Phase 5 does not exit until it is shown that an AgentBOM that is unsigned, or that was altered
+      after signing, never reaches configuration.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Exit gate"
+    spec_lines: [2672, 2672]
+    kind: invariant
+    components: [agentbom-compiler, controller, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Submit an AgentBOM with no signature and one with a byte changed after signing: neither
+      produces any configuration on any node, and each attempt leaves a refusal record.
+    security_critical: true
+  - id: "RMP-123"
+    title: "Phase 5 exit: an image whose provenance names an unpinned builder never reaches configuration"
+    statement: >-
+      Phase 5 does not exit until it is shown that an image whose provenance names a builder that
+      the namespace does not pin never reaches configuration.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Exit gate"
+    spec_lines: [2672, 2672]
+    kind: invariant
+    components: [controller, registry, agentbom-compiler]
+    phase: "5"
+    edition: core
+    verification: >-
+      In a namespace that pins builder A, submit an agent whose image provenance names builder B: no
+      configuration is produced for it and the refusal is recorded.
+    security_critical: true
+  - id: "RMP-124"
+    title: "Phase 5 exit: a planted unapproved agent is found and held within the automation budget"
+    statement: >-
+      Phase 5 does not exit until a test shows that an unapproved agent planted in the mesh is found
+      and held, and that this happens within the automation budget.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Exit gate"
+    spec_lines: [2672, 2672]
+    kind: behaviour
+    components: [discovery-scanner, revocation]
+    phase: "5"
+    edition: core
+    verification: >-
+      Plant in the reference mesh an agent with no Registry approval: the scanner reports it and it
+      is held, and the automated actions taken stay within the automation budget.
+    security_critical: true
+    notes: "The automation budget is not defined in this section; see RMP-Q6."
+  - id: "RMP-125"
+    title: "Phase 5 exit: an incomplete scan holds and revokes nothing"
+    statement: >-
+      Phase 5 does not exit until it is shown that a discovery scan that did not complete holds
+      nothing and revokes nothing.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Exit gate"
+    spec_lines: [2672, 2672]
+    kind: invariant
+    components: [discovery-scanner, revocation]
+    phase: "5"
+    edition: core
+    verification: >-
+      Interrupt a scan part-way (for example by making one cluster's API unreachable) while an
+      unapproved agent is present: no hold and no revocation is issued from that scan.
+    security_critical: true
+  - id: "RMP-126"
+    title: "Phase 5 exit: the regression pack passes on the FIPS build"
+    statement: >-
+      Phase 5 does not exit until the regression pack passes on the FIPS build.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Exit gate"
+    spec_lines: [2672, 2672]
+    kind: process
+    components: [release-pipeline]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      The test run on the Release 2 candidate shows the full regression pack passing against the
+      FIPS build, with no test skipped for that build.
+    security_critical: true
+  - id: "RMP-127"
+    title: "Phase 5 exit: all thirteen capabilities are present"
+    statement: >-
+      Phase 5 does not exit, and Release 2 does not ship, until all thirteen product capabilities
+      are present.
+    spec_ref: "Roadmap > Phases and exit gates > Phase 5 Governance, MNPI and the full matrix > Exit gate"
+    spec_lines: [2672, 2672]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "5"
+    edition: both
+    verification: >-
+      The status sheet at the Release 2 candidate shows each of capabilities 1 to 13 as delivered,
+      each with a passing acceptance test.
+    security_critical: false
+    notes: "Tension with the de-scoping order; see RMP-Q9."
+  - id: "RMP-128"
+    title: "The control matrix names the phase from which each acceptance test gates a release"
+    statement: >-
+      For every acceptance test, the control matrix names the phase from which that test gates a
+      release. From that phase on, a release is not made while the test fails.
+    spec_ref: "Roadmap > Phases and exit gates > closing sentence"
+    spec_lines: [2674, 2674]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "0"
+    edition: both
+    verification: >-
+      For every acceptance test in the repository, the control matrix has an entry naming a gating
+      phase, and the release pipeline refuses a release at or after that phase when the test fails
+      or is missing.
+    security_critical: true
+    notes: "The Control matrix tab is not included in the document; see RMP-Q1."
+  - id: "RMP-129"
+    title: "A deployment adopts the product in four ordered steps, each waiting for the one before"
+    statement: >-
+      A single deployment adopts the product in an order of its own, separate from the product's
+      phases: four steps, numbered 1 to 4, and a step does not start until the step before it has
+      met its condition for moving on.
+    spec_ref: "Roadmap > Adopting it in one deployment > introduction"
+    spec_lines: [2678, 2681]
+    kind: process
+    components: [operations, docs, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect a deployment's adoption record: the steps are dated in the order 1, 2, 3, 4, and the
+      evidence for each step's moving-on condition is dated before the next step began.
+    security_critical: true
+  - id: "RMP-130"
+    title: "Adoption step 1 runs one first-party, read-only route"
+    statement: >-
+      In adoption step 1 a deployment runs one first-party, read-only route on one data plane, with
+      one identity provider and one processing domain.
+    spec_ref: "Roadmap > Adopting it in one deployment > Step 1 > What runs"
+    spec_lines: [2682, 2682]
+    kind: deployment
+    components: [deployment, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the configuration of a deployment in step 1: it has one route, that route is
+      first-party and permits no write, one data plane is in use, one identity provider is
+      configured and one processing domain is in use.
+    security_critical: true
+  - id: "RMP-131"
+    title: "Adoption step 1 ends when acceptance tests pass, the kill drill meets its figure and receipts reconcile"
+    statement: >-
+      A deployment moves on from adoption step 1 only when all three hold: the acceptance tests for
+      the release pass in that deployment, the kill drill meets its figure in that deployment, and
+      every receipt reconciles.
+    spec_ref: "Roadmap > Adopting it in one deployment > Step 1 > Moves on when"
+    spec_lines: [2682, 2682]
+    kind: process
+    components: [operations, revocation, receipt-wal]
+    phase: "3a"
+    edition: core
+    verification: >-
+      The deployment's adoption record for step 1 contains a passing run of the release's acceptance
+      tests executed in the deployment, kill-drill results from the deployment that meet the figure,
+      and a reconciliation report with zero unreconciled receipts.
+    security_critical: true
+    notes: "Which kill-drill figure applies is ambiguous; see RMP-Q5."
+  - id: "RMP-132"
+    title: "Adoption step 2 adds additive writes to internal records"
+    statement: >-
+      In adoption step 2 a deployment adds additive writes to internal records.
+    spec_ref: "Roadmap > Adopting it in one deployment > Step 2 > What runs"
+    spec_lines: [2683, 2683]
+    kind: deployment
+    components: [deployment, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the configuration of a deployment in step 2: the write routes it enables target
+      internal records only and allow additions only, with no update, delete or external sink.
+    security_critical: true
+  - id: "RMP-133"
+    title: "Adoption step 2 ends after two clean weeks of reconciliation"
+    statement: >-
+      A deployment moves on from adoption step 2 only when two weeks have passed with no unexplained
+      reconciliation mismatch and with no unknown outcome left unresolved.
+    spec_ref: "Roadmap > Adopting it in one deployment > Step 2 > Moves on when"
+    spec_lines: [2683, 2683]
+    kind: process
+    components: [operations, receipt-wal]
+    phase: "3a"
+    edition: core
+    tunables:
+      step2CleanPeriod: "Two weeks"
+    verification: >-
+      The deployment's reconciliation reports cover two consecutive weeks in step 2, every mismatch
+      in them carries an explanation, and the Receipt WAL holds no dispatch intent whose outcome is
+      still unknown.
+    security_critical: true
+  - id: "RMP-134"
+    title: "Adoption step 3 adds high-impact actions with approval, on routes named one at a time"
+    statement: >-
+      In adoption step 3 a deployment adds high-impact actions, each subject to approval, and
+      enables them on routes that are named one at a time, not by pattern or in bulk.
+    spec_ref: "Roadmap > Adopting it in one deployment > Step 3 > What runs"
+    spec_lines: [2684, 2684]
+    kind: deployment
+    components: [deployment, approval-broker, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the configuration and change history of a deployment in step 3: every route that
+      permits a high-impact action is listed by name, each was enabled by its own change, and a
+      high-impact call on such a route is held for approval.
+    security_critical: true
+  - id: "RMP-135"
+    title: "Adoption step 3 ends after a four-week soak, approval drills and every runbook executed"
+    statement: >-
+      A deployment moves on from adoption step 3 only after a four-week soak at the volumes of step
+      2, an approval drill for every approver group, and every runbook executed once in that
+      deployment.
+    spec_ref: "Roadmap > Adopting it in one deployment > Step 3 > Moves on when"
+    spec_lines: [2684, 2684]
+    kind: process
+    components: [operations, approval-broker]
+    phase: "3a"
+    edition: core
+    tunables:
+      step3Soak: "four-week soak at the volumes of step 2"
+    verification: >-
+      The deployment's adoption record for step 3 contains a soak report of four weeks at traffic
+      volumes equal to step 2, one approval-drill record per approver group with none missing, and
+      one execution record per runbook from that deployment.
+    security_critical: true
+  - id: "RMP-136"
+    title: "Adoption step 4 adds partner routes, hosted tools, memory and the cooperative modes"
+    statement: >-
+      In adoption step 4 a deployment adds partner routes, hosted tools, memory and the cooperative
+      enforcement modes.
+    spec_ref: "Roadmap > Adopting it in one deployment > Step 4 > What runs"
+    spec_lines: [2685, 2685]
+    kind: deployment
+    components: [deployment, memory-guard, middleware-adapter, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect a deployment before step 4: no partner route, hosted tool, memory server or
+      cooperative-mode enforcement point is enabled.
+    security_critical: true
+  - id: "RMP-137"
+    title: "Each step 4 feature is qualified on its own and its residual risk accepted in writing"
+    statement: >-
+      In adoption step 4 each of partner routes, hosted tools, memory and the cooperative modes is
+      qualified separately, and each is enabled only after the deployment's security owner has
+      accepted its residual risk in writing.
+    spec_ref: "Roadmap > Adopting it in one deployment > Step 4 > Moves on when"
+    spec_lines: [2685, 2685]
+    kind: process
+    components: [operations, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      For every step 4 feature enabled in a deployment there is its own qualification record and a
+      written acceptance of its residual risk signed by the deployment's security owner, both dated
+      before the feature was enabled.
+    security_critical: true
+  - id: "RMP-138"
+    title: "A deployment that handles regulated data does not pass step 1 before Release 2"
+    statement: >-
+      A deployment that handles regulated data stays at adoption step 1 until it runs Release 2,
+      because the information barriers and the processing-domain matrix arrive only with that
+      release.
+    spec_ref: "Roadmap > Adopting it in one deployment > closing sentence"
+    spec_lines: [2687, 2687]
+    kind: deployment
+    components: [deployment, docs, operations]
+    phase: "5"
+    edition: both
+    verification: >-
+      The adoption guide states this restriction, and the adoption record of any deployment marked
+      as handling regulated data shows no step 2 start date earlier than its upgrade to Release 2.
+    security_critical: true
+    notes: "'Regulated data' is not defined in this section; see RMP-Q8."
+  - id: "RMP-139"
+    title: "The plan has three releases over about 20 months with 12 to 14 engineers in three tracks"
+    statement: >-
+      The adopted plan has the shape of revision A: three releases over about 20 months, staffed by
+      12 to 14 engineers working in three tracks.
+    spec_ref: "Roadmap > How long > first paragraph"
+    spec_lines: [2691, 2691]
+    kind: claim
+    components: [docs, operations]
+    phase: "n/a"
+    edition: n/a
+    tunables:
+      planSpan: "about 20 months"
+      teamSize: "12 to 14 engineers"
+      tracks: "three"
+    verification: >-
+      The published roadmap states three releases, a span of about 20 months and a team of 12 to 14
+      engineers in three tracks, and labels these as targets.
+    security_critical: false
+  - id: "RMP-140"
+    title: "The 17-month plan with a single first release at month 9 is not adopted"
+    statement: >-
+      The plan of revision B, which kept 17 months and a single first release at month 9, is not
+      adopted, because it would land inspection, approval, sandboxing, taint and the first release
+      in one twelve-week window.
+    spec_ref: "Roadmap > How long > first paragraph"
+    spec_lines: [2691, 2691]
+    kind: non_goal
+    components: [docs, operations]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The published roadmap contains no single first release that combines inspection, approval,
+      sandboxing and taint: approval, sandboxing and the static taint floor are in Release 1a and
+      inspection and live taint are in Release 1b.
+    security_critical: false
+  - id: "RMP-141"
+    title: "Earlier estimates the plan is compared with"
+    statement: >-
+      The plan records three earlier estimates for comparison and does not adopt them: three earlier
+      independent reviews estimated a reduced first version at 26 to 40 weeks with 8 to 10 engineers
+      and the base gateway at 15 to 18 months; the baseline and revision B put the first release at
+      about month 9 and all thirteen capabilities at about month 17.
+    spec_ref: "Roadmap > How long > estimate table rows 1 to 3"
+    spec_lines: [2693, 2697]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Check that project documentation quoting these estimates gives the same figures and attributes
+      them to the same sources, and presents none of them as the current plan.
+    security_critical: false
+  - id: "RMP-142"
+    title: "Release 1a, Release 1b and Release 2 are targeted at about months 9, 12 and 20"
+    statement: >-
+      The adopted targets are Release 1a at about month 9, Release 1b at about month 12 and Release
+      2 at about month 20.
+    spec_ref: "Roadmap > How long > estimate table row 'Revision A, adopted here'"
+    spec_lines: [2698, 2698]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    tunables:
+      release1a: "About month 9"
+      release1b: "About month 12"
+      release2: "About month 20"
+    verification: >-
+      The published roadmap gives about month 9, about month 12 and about month 20 for Release 1a,
+      Release 1b and Release 2, each labelled as a target.
+    security_critical: false
+  - id: "RMP-143"
+    title: "The plan as remediated is not yet estimated; the estimate is set at the Phase 0 exit"
+    statement: >-
+      The three releases as changed by the review remediations have deliberately not been estimated.
+      The estimate is set at the Phase 0 exit, and until then the stated dates are targets only.
+    spec_ref: "Roadmap > How long > estimate table last row and following paragraph"
+    spec_lines: [2699, 2701]
+    kind: claim
+    components: [docs, operations]
+    phase: "0"
+    edition: n/a
+    verification: >-
+      Before the Phase 0 exit record exists, search the project documentation for release dates:
+      each is labelled a target. After it exists, the roadmap cites the new estimate.
+    security_critical: false
+  - id: "RMP-144"
+    title: "Work added by the reviews that no estimate has sized"
+    statement: >-
+      The plan states that the following work has not been sized by any estimate. From the two
+      reviews: the Approval Verifier, the global revocation tier, node-signed state, key ceremonies,
+      the hold mode, the second builder and the drills. From the four later reviews: dispatch
+      intents and outcomes, running totals in the Token Service, the session check, operation
+      templates and the partner signature profile.
+    spec_ref: "Roadmap > How long > paragraph after the estimate table"
+    spec_lines: [2701, 2701]
+    kind: claim
+    components: [docs, operations]
+    phase: "0"
+    edition: n/a
+    verification: >-
+      The re-estimate produced at the Phase 0 exit contains a line with a size for each of the
+      twelve named items.
+    security_critical: false
+  - id: "RMP-145"
+    title: "If the new estimate does not fit, a date moves or a whole capability moves to a later release"
+    statement: >-
+      When the estimate made at the Phase 0 exit does not fit the target dates, only two remedies
+      are allowed: a date moves, or a whole capability moves to a later release.
+    spec_ref: "Roadmap > How long > rule 1"
+    spec_lines: [2701, 2703]
+    kind: process
+    components: [operations, docs]
+    phase: "0"
+    edition: both
+    verification: >-
+      Compare the roadmap before and after the Phase 0 re-estimate: every difference is either a
+      changed date or a whole capability reassigned to a later release, and no capability is split
+      so that part of a control ships.
+    security_critical: true
+  - id: "RMP-146"
+    title: "No release ships a control half-enforced"
+    statement: >-
+      No release ships a control that is only partly enforced. A control is either wholly enforced
+      in a release or absent from it.
+    spec_ref: "Roadmap > How long > rule 1"
+    spec_lines: [2703, 2703]
+    kind: invariant
+    components: [release-pipeline, operations]
+    phase: "0"
+    edition: both
+    verification: >-
+      For each release candidate, compare the list of controls it enables with the acceptance tests
+      of each: every enabled control passes all of its acceptance tests, and a control with a
+      failing or missing test is disabled in the release and listed as not enforced.
+    security_critical: true
+  - id: "RMP-147"
+    title: "Six things are never traded for a date"
+    statement: >-
+      Six things are never reduced, deferred or removed in order to meet a date: the kill switch and
+      its drill; signed receipts and the Receipt WAL; approval display integrity; key custody; the
+      release-pipeline controls; and the rule that errors deny.
+    spec_ref: "Roadmap > How long > rule 2"
+    spec_lines: [2705, 2705]
+    kind: invariant
+    components: [revocation, receipt-wal, approval-verifier, key-manager, release-pipeline, engine]
+    phase: "0"
+    edition: both
+    verification: >-
+      For each release, the release gate requires passing tests for the kill drill, receipt signing
+      and the Receipt WAL, approval display integrity, key custody, the release-pipeline controls
+      and deny-on-error, and no waiver mechanism exists for these tests.
+    security_critical: true
+  - id: "RMP-148"
+    title: "Order in which scope moves when the plan does not fit"
+    statement: >-
+      When scope has to move to a later release, it moves in this order, first to last:
+      qualification of Istio ambient, Envoy Gateway and Agent Router; adapters and hook translators
+      beyond the first two of each; audio and video; image inspection; vault adapters beyond the
+      first customer's.
+    spec_ref: "Roadmap > How long > closing paragraph"
+    spec_lines: [2707, 2707]
+    kind: process
+    components: [operations, docs]
+    phase: "0"
+    edition: both
+    verification: >-
+      Inspect any roadmap change that defers scope: an item in this list is deferred only if every
+      item before it in the list is already deferred, and nothing outside the list is deferred while
+      an item in it is still in scope.
+    security_critical: false
+    notes: "The text gives an order and does not say the list is exhaustive. See RMP-Q9."
+  - id: "RMP-149"
+    title: "Release 1a does not inspect content"
+    statement: >-
+      Release 1a does not inspect content: it has no classifiers, no spotlighting and no deep path.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1a"
+    spec_lines: [2711, 2711]
+    kind: non_goal
+    components: [fast-path, deep-path, engine, docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      In a Release 1a deployment no fast-path or deep-path service is deployed or called, forwarded
+      prompts carry no spotlighting markers, and the release notes state that content is not
+      inspected.
+    security_critical: true
+  - id: "RMP-150"
+    title: "In Release 1a policy, approval and the sandbox are the whole defence against a hijacked agent"
+    statement: >-
+      The specification accepts that in Release 1a an agent hijacked through the content it reads is
+      stopped only by policy, approval and the sandbox. Nothing in Release 1a detects the injection
+      itself.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1a"
+    spec_lines: [2711, 2711]
+    kind: residual_risk
+    components: [engine, approval-broker, sandbox, docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      The Release 1a release notes and threat documentation state this exposure, and the Release 1a
+      acceptance tests for a hijacked agent pass using policy, approval and the sandbox alone.
+    security_critical: true
+  - id: "RMP-151"
+    title: "Release 1a static taint floor: sensitive source, external sink and Zone 3 source require approval"
+    statement: >-
+      In Release 1a taint is the static floor only. An agent whose tools together include a
+      sensitive source, an external sink and a Zone 3 source must obtain approval for every call to
+      its sinks, and this holds on every delegation tree whatever that tree has actually read.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1a"
+    spec_lines: [2711, 2711]
+    kind: behaviour
+    components: [engine, registry, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register an agent with a sensitive source, an external sink and a Zone 3 source. In a fresh
+      tree that has read nothing, call the sink: it is held for approval. Remove any one of the
+      three tool kinds and repeat: the floor no longer holds the call.
+    security_critical: true
+    notes: "How a Zone 3 source is recognised before data zones arrive in Phase 3b is not stated here; see RMP-Q13."
+  - id: "RMP-152"
+    title: "Release 1a neither detects nor redacts personal data or secrets"
+    statement: >-
+      The specification accepts that in Release 1a nothing detects or redacts personal data or
+      secrets in traffic.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1a"
+    spec_lines: [2711, 2711]
+    kind: residual_risk
+    components: [fast-path, docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Send a message containing a personal-data sample and a secret sample through a Release 1a
+      deployment: it is forwarded unchanged and no detection is recorded. The release notes state
+      the exposure.
+    security_critical: true
+  - id: "RMP-153"
+    title: "Release 1a guidance: limit external model routes to data the organisation accepts sending"
+    statement: >-
+      Because Release 1a does not detect or redact personal data or secrets, its documentation
+      advises operators to write policy that limits external model routes to data the organisation
+      already accepts sending to them.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1a"
+    spec_lines: [2711, 2711]
+    kind: process
+    components: [docs, pap]
+    phase: "3a"
+    edition: core
+    verification: >-
+      The Release 1a deployment guide contains this advice with an example policy that restricts
+      which routes may reach an external model.
+    security_critical: true
+    notes: "The specification says 'should'; this is guidance to operators, not an enforced control."
+  - id: "RMP-154"
+    title: "Release 1a runs in gateway mode only, on the fork and on plain Envoy"
+    statement: >-
+      Release 1a supports gateway mode only, on two data planes: the agentgateway fork and plain
+      Envoy. It has no sidecar, middleware or tool-hook mode.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1a"
+    spec_lines: [2711, 2711]
+    kind: deployment
+    components: [pep, envoy-servers, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      The Release 1a artefacts and documentation contain a gateway on the fork and the Envoy
+      servers, and no sidecar, middleware adapter or hook is shipped or listed as supported.
+    security_critical: false
+  - id: "RMP-155"
+    title: "In Release 1a a lost region is recovered by restore, not by failover"
+    statement: >-
+      In Release 1a the loss of a region is recovered by restoring from backup. There is no regional
+      failover.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1a"
+    spec_lines: [2711, 2711]
+    kind: residual_risk
+    components: [operations, state-store, deployment]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      The Release 1a runbooks contain a restore procedure for a lost region and no failover
+      procedure, and the release notes state that regional failover is not available.
+    security_critical: false
+    notes: "See RMP-Q11 on where the backups for a lost region are held."
+  - id: "RMP-156"
+    title: "Release 1b inspects gateway traffic only, and only text"
+    statement: >-
+      Release 1b inspects only traffic that passes the gateway, and only text.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1b"
+    spec_lines: [2713, 2713]
+    kind: non_goal
+    components: [fast-path, deep-path, pep, docs]
+    phase: "3b"
+    edition: n/a
+    verification: >-
+      In a Release 1b deployment, inspection receipts exist only for gateway traffic and only for
+      text content, and the release notes state both limits.
+    security_critical: true
+  - id: "RMP-157"
+    title: "Release 1b has no sidecar, middleware or tool-hook mode, memory guard, skill check or native Token Vault"
+    statement: >-
+      Release 1b still has no sidecar mode, no middleware mode, no tool-hook mode, no memory guard,
+      no skill check and no native Token Vault.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1b"
+    spec_lines: [2713, 2713]
+    kind: non_goal
+    components: [sidecar, middleware-adapter, hook-daemon, memory-guard, vault, docs]
+    phase: "3b"
+    edition: n/a
+    verification: >-
+      The Release 1b artefacts contain none of these six components, and the release notes list each
+      as absent.
+    security_critical: true
+  - id: "RMP-158"
+    title: "In Release 1b a read from a memory server is Zone 3"
+    statement: >-
+      In Release 1b memory entries carry no zone of their own, so everything read from a memory
+      server is treated as Zone 3.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1b"
+    spec_lines: [2713, 2713]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "3b"
+    edition: core
+    verification: >-
+      In a Release 1b deployment, write an entry to a memory server from a Zone 1 turn and read it
+      back: the content read is labelled Zone 3 and may not instruct.
+    security_critical: true
+  - id: "RMP-159"
+    title: "In Release 1b nothing labels content an agent assembles itself"
+    statement: >-
+      The specification accepts that in Release 1b content an agent assembles itself carries no
+      label.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1b"
+    spec_lines: [2713, 2713]
+    kind: residual_risk
+    components: [engine, docs]
+    phase: "3b"
+    edition: n/a
+    verification: >-
+      The Release 1b release notes and threat documentation state that agent-assembled content is
+      unlabelled.
+    security_critical: true
+  - id: "RMP-160"
+    title: "Release 1b denies images, audio and video on high-impact and tainted paths and taints the tree elsewhere"
+    statement: >-
+      Release 1b cannot inspect images, audio or video. Such content is denied on a high-impact path
+      and on a tainted path; on any other path it is let through and taints the delegation tree.
+    spec_ref: "Roadmap > What each release does not enforce > Release 1b"
+    spec_lines: [2713, 2713]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "3b"
+    edition: core
+    verification: >-
+      In a Release 1b deployment send an image, an audio clip and a video clip: (a) as input to a
+      high-impact call, each is denied; (b) in a tree that is already tainted, each is denied; (c)
+      on an untainted path that is not high-impact, each passes and the tree's taint flags are set
+      afterwards.
+    security_critical: true
+  - id: "RMP-161"
+    title: "Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM"
+    statement: >-
+      Until Release 2 a Registry entry and its pins are approved by two-person review, with no
+      verified AgentBOM behind them.
+    spec_ref: "Roadmap > What each release does not enforce > Until Release 2"
+    spec_lines: [2715, 2715]
+    kind: process
+    components: [registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Before Release 2, an entry with two reviewer signatures and no AgentBOM is accepted, and an
+      entry with one reviewer signature is rejected.
+    security_critical: true
+  - id: "RMP-162"
+    title: "Until Release 2 a SPIRE registration takes its image digest from the Registry entry"
+    statement: >-
+      Until Release 2 the image digest in an agent's SPIRE registration is taken from the Registry
+      entry that two-person review approved.
+    spec_ref: "Roadmap > What each release does not enforce > Until Release 2"
+    spec_lines: [2715, 2715]
+    kind: behaviour
+    components: [registry, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Before Release 2, compare the image digest in an agent's SPIRE registration with the digest in
+      its Registry entry: they are equal, and changing the entry's digest through a two-reviewer
+      grant changes the registration.
+    security_critical: true
+  - id: "RMP-163"
+    title: "Until Release 2 there are no MNPI controls and no processing domains"
+    statement: >-
+      Until Release 2 there are no MNPI controls and no processing domains. The deep path runs in
+      one domain only, and a tree's data class is not checked against a domain matrix.
+    spec_ref: "Roadmap > What each release does not enforce > Until Release 2"
+    spec_lines: [2715, 2715]
+    kind: non_goal
+    components: [engine, deep-path, docs]
+    phase: "3b"
+    edition: n/a
+    verification: >-
+      In a Release 1b deployment the deep path has one processing location, no decision receipt
+      records a domain-matrix check, and the release notes state that MNPI controls and processing
+      domains are absent.
+    security_critical: true
+  - id: "RMP-164"
+    title: "A high-impact tool with no operation template is not admitted until Release 2"
+    statement: >-
+      A high-impact tool that has no operation template needs a verified AgentBOM, and two-person
+      review does not stand in for it. Until Release 2 the Registry does not admit such a tool.
+    spec_ref: "Roadmap > What each release does not enforce > Until Release 2"
+    spec_lines: [2715, 2715]
+    kind: behaviour
+    components: [registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Before Release 2, submit a high-impact tool with no operation template and with two reviewer
+      signatures: the Registry refuses to admit it. Add an operation template and resubmit: it is
+      admitted.
+    security_critical: true
+  - id: "RMP-165"
+    title: "Until the native Token Vault ships in Phase 4, third-party credentials stay in the customer's vault"
+    statement: >-
+      Until the native Token Vault ships in Phase 4, the product stores no third-party credentials
+      itself. They stay in a vault the customer already runs and are reached through the external
+      vault adapters delivered in Phase 2.
+    spec_ref: "Roadmap > What each release does not enforce > Until the native Token Vault ships"
+    spec_lines: [2717, 2717]
+    kind: deployment
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      In any release before Phase 4, inspect the product's stores: none holds a third-party
+      credential, and a tool call that needs one obtains it through an external vault adapter.
+    security_critical: true
+    notes: "Reason given: a store of users' third-party tokens is a prime target, and two reviews advised against building one before the rest is proven."
+  - id: "RMP-166"
+    title: "Phase 3b measures the auditor on the target hardware against quality and latency"
+    statement: >-
+      Phase 3b measures the auditor on the target hardware against two quantities: the quality bar
+      and the latency distribution.
+    spec_ref: "Roadmap > What each release does not enforce > auditor measurement"
+    spec_lines: [2719, 2719]
+    kind: process
+    components: [deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      The Phase 3b exit record contains, for the auditor running on the target hardware, the quality
+      result against the bar and the full latency distribution.
+    security_critical: true
+  - id: "RMP-167"
+    title: "The inline deadline of 1,000 ms may not hold"
+    statement: >-
+      The specification accepts that the inline deadline of 1,000 ms for the auditor may not hold,
+      because published figures for a comparable judge show a median near 1.5 seconds.
+    spec_ref: "Roadmap > What each release does not enforce > auditor measurement"
+    spec_lines: [2719, 2719]
+    kind: residual_risk
+    components: [deep-path, docs]
+    phase: "3b"
+    edition: n/a
+    tunables:
+      inlineDeadline: "1,000 ms"
+      comparableJudgeMedian: "near 1.5 seconds"
+    verification: >-
+      The Phase 3b documentation states the measured median and whether the 1,000 ms inline deadline
+      held, and names which of the three fixed ways out was taken if it did not.
+    security_critical: false
+  - id: "RMP-168"
+    title: "Way out 1: hold mode becomes the default for high-impact routes"
+    statement: >-
+      If the auditor cannot meet the inline deadline, the first way out is to make hold mode the
+      default for high-impact routes, on the ground that those calls already wait on a tool or a
+      human.
+    spec_ref: "Roadmap > What each release does not enforce > ways out > 1"
+    spec_lines: [2721, 2721]
+    kind: behaviour
+    components: [deep-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      With this way out applied and no route override, a high-impact call is held until the auditor
+      returns its verdict and is not dispatched before then.
+    security_critical: true
+  - id: "RMP-169"
+    title: "Way out 2: narrow the router so fewer calls reach the deep path"
+    statement: >-
+      If the auditor cannot meet the inline deadline, the second way out is to narrow the risk
+      router so that fewer calls are sent to the deep path.
+    spec_ref: "Roadmap > What each release does not enforce > ways out > 2"
+    spec_lines: [2723, 2723]
+    kind: behaviour
+    components: [engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      With this way out applied, replay a fixed traffic corpus: the share of calls routed to the
+      deep path is lower than before, and the changed routing rules are published.
+    security_critical: true
+  - id: "RMP-170"
+    title: "Way out 3: a smaller auditor is used only if it meets the quality bar"
+    statement: >-
+      If the auditor cannot meet the inline deadline, the third way out is a smaller auditor model,
+      and only one that meets the quality bar may be used.
+    spec_ref: "Roadmap > What each release does not enforce > ways out > 3"
+    spec_lines: [2725, 2725]
+    kind: process
+    components: [deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Before a smaller auditor is enabled, its evaluation against the quality bar is recorded as
+      passing; a model whose recorded result is below the bar cannot be configured as the auditor.
+    security_critical: true
+  - id: "RMP-171"
+    title: "A call is never passed because the auditor was slow"
+    statement: >-
+      When the auditor does not answer in time, the call is not allowed on that ground. A slow or
+      timed-out auditor never results in a pass.
+    spec_ref: "Roadmap > What each release does not enforce > closing sentence"
+    spec_lines: [2727, 2727]
+    kind: invariant
+    components: [deep-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Delay the auditor beyond its deadline for a call routed to the deep path, in inline mode and
+      in hold mode: the call is not dispatched as allowed, and the receipt records the timeout.
+    security_critical: true

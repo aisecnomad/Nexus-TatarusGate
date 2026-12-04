@@ -1,0 +1,11 @@
+# Test vectors are third-party files kept byte for byte. An editor must not
+# add a final newline, strip whitespace or re-encode them.
+root = true
+
+[*]
+charset = unset
+end_of_line = unset
+insert_final_newline = unset
+trim_trailing_whitespace = unset
+indent_style = unset
+indent_size = unset

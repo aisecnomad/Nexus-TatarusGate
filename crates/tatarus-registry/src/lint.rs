@@ -1,0 +1,202 @@
+//! Warnings a reviewer should see before they sign a Registry file.
+//!
+//! None of these makes a file invalid: each is a combination that is allowed and that is
+//! usually a mistake. [`lint`] reads the file as it is, validated or not, and never fails.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::time::Duration;
+
+use tatarus_core::{ActionClass, AutonomyLevel, Effect, PersonId, ScopeName, UnixMillis};
+
+use crate::approval::RotaSchedule;
+use crate::file::RegistryFile;
+
+/// How far ahead [`lint`] looks for a gap in a rota.
+pub const ROTA_LOOKAHEAD: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The kind of a [`Finding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FindingCode {
+    /// An agent of autonomy level L1 or L2 is granted a scope that contains a tool that
+    /// writes. L1 and L2 may use read-only tools only, so the grant is either a mistake or
+    /// a level that is set too low.
+    LowAutonomyWriteScope,
+    /// A tool is declared read-only and in the `external_sink` class. A sink sends data
+    /// out, so one of the two declarations is wrong.
+    ReadOnlyExternalSink,
+    /// An approver group has fewer than two different members, so the two-approver rule can
+    /// never be met by it.
+    SmallApproverGroup,
+    /// A rota has a moment in the next 24 hours at which nobody is on duty.
+    RotaGap,
+    /// A backend of trust tier 2 or 3 has a tool that is not labelled as a source of
+    /// untrusted content. What a partner or untrusted server returns is Zone 3, and a tool
+    /// that does not raise the flag lets a tree read it and stay clean.
+    UntrustedSourceUnlabelled,
+}
+
+impl FindingCode {
+    /// A stable name for the code, for tooling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LowAutonomyWriteScope => "low_autonomy_write_scope",
+            Self::ReadOnlyExternalSink => "read_only_external_sink",
+            Self::SmallApproverGroup => "small_approver_group",
+            Self::RotaGap => "rota_gap",
+            Self::UntrustedSourceUnlabelled => "untrusted_source_unlabelled",
+        }
+    }
+
+    /// One sentence that says what is wrong.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::LowAutonomyWriteScope => {
+                "an agent of autonomy level L1 or L2 is granted a scope that contains a tool that writes"
+            }
+            Self::ReadOnlyExternalSink => {
+                "a tool is declared read-only and also in the external_sink class"
+            }
+            Self::SmallApproverGroup => "an approver group has fewer than two different members",
+            Self::RotaGap => "a rota has nobody on duty at some moment in the next 24 hours",
+            Self::UntrustedSourceUnlabelled => {
+                "a tool of a trust tier 2 or 3 backend is not labelled as a source of untrusted content"
+            }
+        }
+    }
+}
+
+/// One warning: what is wrong and which entry it is about.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Finding {
+    /// What kind of warning it is.
+    pub code: FindingCode,
+    /// The entry it is about, as a path of identifiers: `agent/backend/scope` for a grant,
+    /// `backend/tool` for a tool, and the name for a group or a rota.
+    pub subject: String,
+}
+
+impl fmt::Display for Finding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} ({}): {}",
+            self.code.as_str(),
+            self.subject,
+            self.code.describe()
+        )
+    }
+}
+
+/// The warnings for a Registry file, ordered by code and then by subject, each once.
+///
+/// `now` is the moment the look-ahead of the rota check starts from. It is an argument so
+/// that the result is a function of the file and the time given.
+#[must_use]
+pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
+    let mut findings = BTreeSet::new();
+    let mut warn = |code: FindingCode, subject: String| {
+        findings.insert(Finding { code, subject });
+    };
+
+    // The scopes of each backend that contain a tool that writes. A tool that records no
+    // effect is destructive and writes.
+    let mut writing_scopes: BTreeMap<&str, BTreeSet<&ScopeName>> = BTreeMap::new();
+    for backend in &file.backends {
+        let scopes = writing_scopes.entry(backend.name.as_str()).or_default();
+        for tool in &backend.tools {
+            if tool.effect().is_write() {
+                scopes.insert(&tool.scope);
+            }
+        }
+
+        for tool in &backend.tools {
+            let subject = || format!("{}/{}", backend.name.as_str(), tool.name.as_str());
+            if tool.effect() == Effect::ReadOnly
+                && tool.action_classes().contains(ActionClass::ExternalSink)
+            {
+                warn(FindingCode::ReadOnlyExternalSink, subject());
+            }
+            if backend.trust_tier().get() >= 2 && !tool.source_labels().untrusted_content {
+                warn(FindingCode::UntrustedSourceUnlabelled, subject());
+            }
+        }
+    }
+
+    for agent in &file.agents {
+        if !matches!(
+            agent.autonomy_level(),
+            AutonomyLevel::L1 | AutonomyLevel::L2
+        ) {
+            continue;
+        }
+        for grant in &agent.grants {
+            let Some(writing) = writing_scopes.get(grant.backend.as_str()) else {
+                continue;
+            };
+            for scope in grant.scopes.iter().filter(|scope| writing.contains(scope)) {
+                warn(
+                    FindingCode::LowAutonomyWriteScope,
+                    format!(
+                        "{}/{}/{}",
+                        agent.name.as_str(),
+                        grant.backend.as_str(),
+                        scope.as_str()
+                    ),
+                );
+            }
+        }
+    }
+
+    for group in &file.groups {
+        let distinct: BTreeSet<&PersonId> = group.members.iter().collect();
+        if distinct.len() < 2 {
+            warn(
+                FindingCode::SmallApproverGroup,
+                group.name.as_str().to_owned(),
+            );
+        }
+    }
+
+    let revoked: BTreeSet<&PersonId> = file
+        .approvers
+        .iter()
+        .filter(|approver| approver.revoked)
+        .map(|approver| &approver.person)
+        .collect();
+    let window_end = now.plus(ROTA_LOOKAHEAD);
+    for rota in &file.rotas {
+        let covered = match &rota.schedule {
+            RotaSchedule::AlwaysOn(people) => people.iter().any(|person| !revoked.contains(person)),
+            RotaSchedule::Shifts(shifts) => {
+                let mut spans: Vec<(UnixMillis, UnixMillis)> = shifts
+                    .iter()
+                    .filter(|shift| !revoked.contains(&shift.person))
+                    .map(|shift| (shift.from.max(now), shift.until.min(window_end)))
+                    .filter(|(from, until)| from < until)
+                    .collect();
+                spans.sort_unstable();
+                covers(&spans, now, window_end)
+            }
+        };
+        if !covered {
+            warn(FindingCode::RotaGap, rota.name.as_str().to_owned());
+        }
+    }
+
+    findings.into_iter().collect()
+}
+
+/// Whether the sorted spans leave no moment of `[start, end)` uncovered.
+fn covers(spans: &[(UnixMillis, UnixMillis)], start: UnixMillis, end: UnixMillis) -> bool {
+    let mut covered_to = start;
+    for (from, until) in spans {
+        if *from > covered_to {
+            return false;
+        }
+        covered_to = covered_to.max(*until);
+    }
+    covered_to >= end
+}

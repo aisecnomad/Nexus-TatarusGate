@@ -1,0 +1,270 @@
+{
+  "repository": "aisecnomad/Nexus-Symbiote",
+  "commit": "76c28bebd417f8ea55000740bf7dd1e762b40a1a",
+  "profile": "rfc8785-jcs-v2",
+  "vectors": [
+    {
+      "id": "minimal",
+      "descriptor": {
+        "name": "lookup"
+      },
+      "pin": "sha256:73995212fc6bd61659d350a3c15cb94c9292d8ada0ceb7514c2af4735e6a1c2c"
+    },
+    {
+      "id": "annotations-empty",
+      "descriptor": {
+        "name": "lookup",
+        "annotations": {}
+      },
+      "pin": "sha256:73995212fc6bd61659d350a3c15cb94c9292d8ada0ceb7514c2af4735e6a1c2c"
+    },
+    {
+      "id": "description-null",
+      "descriptor": {
+        "name": "lookup",
+        "description": null
+      },
+      "pin": "sha256:ea47630d39f6d8e2b2e12e418ba4819351bb94f5a966df125520ce3b0f77c323"
+    },
+    {
+      "id": "extensions-and-unicode",
+      "descriptor": {
+        "name": "lookup",
+        "title": "Résumé",
+        "inputSchema": {
+          "type": "object"
+        },
+        "_meta": {
+          "order": [
+            2,
+            1
+          ]
+        },
+        "outputSchema": {
+          "type": "integer"
+        }
+      },
+      "pin": "sha256:b8d463d7696e1761dc505709ee8c754d7c37fd2754327ced01eea3401afe22ae"
+    },
+    {
+      "id": "annotations-null",
+      "descriptor": {
+        "name": "lookup",
+        "annotations": null
+      },
+      "pin": "sha256:73995212fc6bd61659d350a3c15cb94c9292d8ada0ceb7514c2af4735e6a1c2c"
+    },
+    {
+      "id": "extensions-null",
+      "descriptor": {
+        "name": "lookup",
+        "title": null,
+        "_meta": null,
+        "inputSchema": null,
+        "outputSchema": null
+      },
+      "pin": "sha256:73995212fc6bd61659d350a3c15cb94c9292d8ada0ceb7514c2af4735e6a1c2c"
+    },
+    {
+      "id": "description-empty",
+      "descriptor": {
+        "name": "lookup",
+        "description": ""
+      },
+      "pin": "sha256:73995212fc6bd61659d350a3c15cb94c9292d8ada0ceb7514c2af4735e6a1c2c"
+    },
+    {
+      "id": "input-schema-empty",
+      "descriptor": {
+        "name": "lookup",
+        "inputSchema": {}
+      },
+      "pin": "sha256:85c71240c22bd41a84e22de35cdd4c2c823fc8aa8095571cca0ea277efec0cf8"
+    },
+    {
+      "id": "output-schema-empty",
+      "descriptor": {
+        "name": "lookup",
+        "outputSchema": {}
+      },
+      "pin": "sha256:0b9ad20e52e5fd0156cb269ff0d6cab8d4152079b070b9c9b8ff1b0d16a8ca4c"
+    },
+    {
+      "id": "output-schema-string",
+      "descriptor": {
+        "name": "lookup",
+        "outputSchema": {
+          "type": "string"
+        }
+      },
+      "pin": "sha256:2430557e17b5cdb14627a6775411bce8fbfa231bef101cdec717925fa77e1102"
+    },
+    {
+      "id": "read-only",
+      "descriptor": {
+        "name": "lookup",
+        "annotations": {
+          "readOnlyHint": true
+        }
+      },
+      "pin": "sha256:b744f82c424ffffd2efc7f243a2d441dec4dafcaba60014346eb9dfa9ad4481d"
+    },
+    {
+      "id": "read-only-false",
+      "descriptor": {
+        "name": "lookup",
+        "annotations": {
+          "readOnlyHint": false
+        }
+      },
+      "pin": "sha256:9fe342e7f589c69d1b4b691da312d118395ee6a2b18196f49959e3f36eb50807"
+    },
+    {
+      "id": "schema-properties",
+      "descriptor": {
+        "name": "lookup",
+        "inputSchema": {
+          "properties": {
+            "alpha": {
+              "type": "integer"
+            },
+            "beta": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "pin": "sha256:07512e17ac08ed032d60b2b28afdf2a02935f69f25144822fea493d5b4ef5b6a"
+    },
+    {
+      "id": "schema-properties-reordered",
+      "descriptor": {
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "beta": {
+              "type": "string"
+            },
+            "alpha": {
+              "type": "integer"
+            }
+          }
+        },
+        "name": "lookup"
+      },
+      "pin": "sha256:07512e17ac08ed032d60b2b28afdf2a02935f69f25144822fea493d5b4ef5b6a"
+    },
+    {
+      "id": "ordered-enum",
+      "descriptor": {
+        "name": "lookup",
+        "inputSchema": {
+          "enum": [
+            "MCP",
+            "A2A"
+          ]
+        }
+      },
+      "pin": "sha256:810945670dfb46cb9cc45ba475b155cacd687ae79238799a44b8c750c7369d4c"
+    },
+    {
+      "id": "reversed-enum",
+      "descriptor": {
+        "name": "lookup",
+        "inputSchema": {
+          "enum": [
+            "A2A",
+            "MCP"
+          ]
+        }
+      },
+      "pin": "sha256:1913deca734cf0345de1c26a74c3af62ae33bb7d7e52dccfdcec4823887da550"
+    },
+    {
+      "id": "title-composed",
+      "descriptor": {
+        "name": "lookup",
+        "title": "Café"
+      },
+      "pin": "sha256:0b7636d44cea0e35d8548b4611cd5963af709731115cd233db9372fcf9c542ff"
+    },
+    {
+      "id": "title-decomposed",
+      "descriptor": {
+        "name": "lookup",
+        "title": "Café"
+      },
+      "pin": "sha256:8e06f9990f410e09ccec1cbf1f67a2ffc72be58b8cdb8c7793279a26eedd9fbb"
+    },
+    {
+      "id": "missing-name",
+      "descriptor": {},
+      "upstream_error": "descriptor-name-mismatch"
+    },
+    {
+      "id": "empty-name",
+      "descriptor": {
+        "name": ""
+      },
+      "upstream_error": "descriptor-name-mismatch"
+    },
+    {
+      "id": "unknown-field",
+      "descriptor": {
+        "name": "lookup",
+        "unexpected": null
+      },
+      "upstream_error": "descriptor-unsupported"
+    },
+    {
+      "id": "invalid-title",
+      "descriptor": {
+        "name": "lookup",
+        "title": 1
+      },
+      "upstream_error": "descriptor-unsupported"
+    },
+    {
+      "id": "invalid-description",
+      "descriptor": {
+        "name": "lookup",
+        "description": {}
+      },
+      "upstream_error": "descriptor-unsupported"
+    },
+    {
+      "id": "invalid-annotations",
+      "descriptor": {
+        "name": "lookup",
+        "annotations": false
+      },
+      "upstream_error": "descriptor-unsupported"
+    },
+    {
+      "id": "invalid-input-schema",
+      "descriptor": {
+        "name": "lookup",
+        "inputSchema": []
+      },
+      "upstream_error": "descriptor-unsupported"
+    },
+    {
+      "id": "invalid-output-schema",
+      "descriptor": {
+        "name": "lookup",
+        "outputSchema": []
+      },
+      "upstream_error": "descriptor-unsupported"
+    },
+    {
+      "id": "invalid-meta",
+      "descriptor": {
+        "name": "lookup",
+        "_meta": ""
+      },
+      "upstream_error": "descriptor-unsupported"
+    }
+  ],
+  "source_function": "nexus_symbiote.runtime.tool_definition_digest"
+}

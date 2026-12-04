@@ -1,0 +1,2012 @@
+# Requirements register: Build and release integrity.
+# Source: TatarusGate architecture specification (converted markdown), lines 2478 to 2545.
+# Line numbers in spec_lines and in notes refer to that converted file.
+# The section names no configuration settings. Keys under "tunables" are descriptive labels
+# chosen for this register; the values are exactly as the specification gives them.
+# The section gives reasons that are not requirements and are not recorded as such: the
+# supply-chain attacks of 2026 (line 2480) and the two LiteLLM incidents of March and October
+# 2026 (line 2514). Where a control answers one of those lessons, the lesson is quoted in notes.
+schema_version: 1
+section: "Build and release integrity"
+prefix: "REL"
+spec_lines: [2478, 2545]
+issues:
+  - id: "REL-Q1"
+    description: >-
+      The section refers to a "Fork decision record tab" that "lists what upstream has and what
+      it lacks". That material is not in the document. The Roadmap (line 2674) likewise refers to
+      a "Control matrix tab" that names the phase from which each acceptance test gates a release,
+      which this section's regression pack depends on and which is also not included.
+    spec_lines: [2496, 2496]
+    impact: >-
+      An implementer cannot tell which controls are inherited from upstream, which are configured
+      and which must be built in the fork, so the content of the fork and the list of carried
+      patches cannot be fixed from this document. The Phase 0 upstream inventory (line 2666) has
+      to recreate it.
+  - id: "REL-Q2"
+    description: >-
+      The fork budget is "about 20 upstream files". The text does not say how a file is counted
+      (an upstream file that is modified, or also a file the fork adds), whether 20 is a hard
+      limit that fails a build, or what "cannot be kept thin" means as the trigger for falling
+      back to the Envoy mode (line 2496). The Phase 0 CI gates (line 2666) are for licences and
+      performance and name no gate for the file budget.
+    spec_lines: [2484, 2496]
+    impact: >-
+      A CI check for the budget cannot be written with a pass or fail threshold, and nobody can
+      say when the fallback to the Envoy mode is due.
+  - id: "REL-Q3"
+    description: >-
+      The list of what runs inside the proxy is ambiguous and differs from other sections. (a) In
+      "delegation-token validation and the revocation lookup at gate 2, stream reset, rate limits
+      and identity-keyed budgets at gate 3" the gate of stream reset is not clear; line 1747 ties
+      stream reset to a revocation, which is gate 2 work. (b) Line 267 says the fork does the
+      first three gates inside the proxy, and gate 1 (authenticate, line 352) is not in this list.
+      (c) Gate 3 also applies per-tenant bulkheads and the route's CEL require rules (line 354),
+      which this list does not name. (d) Line 267 says the Engine is called through upstream's
+      MCP-native hook and its external-processing hook, while line 2488 says the fork needs two
+      generic hooks that are not yet upstream; the two hooks are never named. (e) On Envoy the
+      external authorization server "does the gate 2 and gate 3 work", but line 281 says stream
+      reset on revocation is best effort there.
+    spec_lines: [2484, 2488]
+    impact: >-
+      The exact set of crates and hooks in the fork, and the two patches to submit upstream in
+      Phase 0, cannot be fixed. A check that "nothing else was added to the proxy" has no
+      authoritative list to compare against.
+  - id: "REL-Q4"
+    description: >-
+      If upstream accepts the two generic hooks, TatarusGate "moves back onto unmodified
+      agentgateway in Phase 2 and keeps only its additive resource kinds and its external Engine".
+      Line 2484 says token validation, the revocation lookup, stream reset, rate limits,
+      identity-keyed budgets and the local receipt spool must run inside the proxy. The text does
+      not say where those run once the proxy is unmodified (as plug-ins behind the accepted
+      hooks, or out of process as on Envoy). The Roadmap (line 2668) calls the move a "decision"
+      in Phase 2, while this section states it as an outcome. Partial acceptance (one hook of
+      two) and late acceptance are not covered.
+    spec_lines: [2484, 2488]
+    impact: >-
+      The Phase 2 packaging of the data plane cannot be decided: whether a TatarusGate build of
+      agentgateway still exists, and where the gate 2 and gate 3 code and the receipt spool live.
+  - id: "REL-Q5"
+    description: >-
+      Four adoption clocks overlap and none has a stated start. The rebase is weekly; an upstream
+      minor release is adopted within 2 working days; an upstream security fix ships within 72
+      hours; and a new version of a third-party dependency waits 72 hours before it can be adopted
+      (line 2523). The text does not say whether agentgateway itself, or the dependencies an
+      upstream release brings with it, count as third-party dependencies under the 72-hour wait.
+      If they do, a minor release cannot be adopted within 2 working days without a waiver, and a
+      waiver is allowed only for a security fix. It is also not said whether the clocks start at
+      upstream's tag, its announcement or its advisory, whether "adopted" and "ships" mean a
+      published TatarusGate release or a merged rebase, or how a 72-hour deadline that is counted
+      in hours relates to a 2-working-day one. Every upstream release must also be read for
+      changed behaviour first (line 2494), with no owner or record named.
+    spec_lines: [2490, 2523]
+    impact: >-
+      The release calendar and the dependency-age gate cannot be implemented without deciding
+      which rule wins for upstream itself. A strict reading makes two of the deadlines impossible
+      to meet together.
+  - id: "REL-Q6"
+    description: >-
+      Three settings are fixed on every governed route, but their values are only partly given.
+      The retry policy is "set explicitly" with no value here; line 1036 gives the rule (never
+      repeat a tool call unless the Registry marks the tool idempotent or nothing was sent). The
+      "buffer limit" has no size, and "node memory is sized for the retry buffer" has no formula
+      (per connection, per stream, per route). "Governed route" is used but not defined in the
+      Terms table. The passthrough mark and the retry buffer are agentgateway behaviours; the
+      section does not say what the equivalent fixed settings are on the Envoy data plane.
+    spec_lines: [2494, 2494]
+    impact: >-
+      The route template, the configuration check that enforces the three settings and the node
+      memory request cannot be written with concrete values, and the Envoy conformance row has no
+      matching checks.
+  - id: "REL-Q7"
+    description: >-
+      The statements about agentgateway release 1.8 are given as fact: that marking a model
+      passthrough sends every request for it through unparsed, that 1.8 buffers and retries
+      request bodies up to the buffer limit where earlier releases stopped at 64 KiB, and (line
+      2136) that the telemetry user attribute falls back to the e-mail claim. They were not
+      checked against upstream source while this register was written, and the option names in
+      upstream's configuration are not given.
+    spec_lines: [2494, 2494]
+    impact: >-
+      The three fixed settings cannot be mapped to configuration keys until the Phase 0 upstream
+      inventory (line 2666, taken on agentgateway 1.8.1 or later) confirms each behaviour at the
+      pinned commit. If a behaviour differs, the control and its test must change.
+  - id: "REL-Q8"
+    description: >-
+      SLSA Build L3 is "the target" and each release "proves the level it claims". The text does
+      not set a minimum level below which a release may not ship, does not say which release must
+      first reach L3, and does not say where the release gate "publishes the level it verified"
+      (the provenance, the release notes, the control status sheet of line 2634). The format of
+      the pinned builder identity is not given.
+    spec_lines: [2500, 2500]
+    impact: >-
+      The release gate cannot be given a refusal rule for level, and customers cannot be told
+      where to read the verified level or what builder identity to pin.
+  - id: "REL-Q9"
+    description: >-
+      A second builder rebuilds every release and publication waits until the digests match. The
+      section does not say that builds must be reproducible bit for bit (line 2554 mentions "a
+      reproducible second build"), which digests are compared (every image, every binary, the
+      bill of materials, model artefacts), who operates the second administrative domain, whether
+      the second builder also issues provenance or a signature, how long publication waits, or
+      what happens on a mismatch besides not publishing.
+    spec_lines: [2519, 2519]
+    impact: >-
+      The build must be designed for bit-for-bit reproducibility from the first commit, and the
+      comparison step, its inputs and its failure handling cannot be specified without these
+      answers.
+  - id: "REL-Q10"
+    description: >-
+      The protocol support matrix says A2A 0.3 is "passed through". Line 1064 says 0.3 method
+      names are mapped to the same operations for authorization and a 0.3 request that maps to
+      none is refused, so "passed through" does not mean unchecked; the matrix wording does not
+      say so. The rule that new protocol revisions arrive only by rebasing onto upstream does not
+      say how a new revision arrives on the Envoy data plane, where there is no agentgateway to
+      rebase onto, or what the product does when upstream is late with a revision. The matrix is
+      not said to be per data plane, though support is decided per data plane (line 283).
+    spec_lines: [2506, 2506]
+    impact: >-
+      The format of the published matrix and the source of protocol parsers in Envoy mode cannot
+      be fixed, and a reader of the matrix could take "passed through" to mean exempt from
+      authorization.
+  - id: "REL-Q11"
+    description: >-
+      The security regression pack names eight scenarios and gives no pass criterion for any of
+      them in this section. "Registration spoofing" is not defined here (SPIRE registration,
+      OAuth client registration or Registry entry). The pack "runs on every rebase", and rebases
+      start in Phase 0, but the sandbox arrives in Phase 3a and the Engine in Phase 2, so some
+      scenarios cannot run at first; the Control matrix tab that would name the phase for each
+      test is not included (line 2674). It is not said whether the pack runs on both data planes,
+      or what happens to a rebase when the pack fails. The Phase 5 exit gate adds that the pack
+      passes on the FIPS build (line 2672).
+    spec_lines: [2508, 2508]
+    impact: >-
+      The CI job for the pack cannot be given its test list per phase or its expected results
+      from this section alone; each scenario's assertion has to be taken from the section that
+      owns the control.
+  - id: "REL-Q12"
+    description: >-
+      "Customers' admission checks do the same" as the release gate: check the canonical
+      repository, a protected tag and the expected builder against pinned values. The product
+      cannot make a customer run a check, so the obligation on TatarusGate is not stated (ship a
+      policy, publish the pinned values, document the check). Line 1664 describes admission as
+      pinning builders, the build level and the source repository, and does not mention a
+      protected tag. How the pinned values reach customers and how they are rotated when the
+      builder or the repository changes is not said.
+    spec_lines: [2518, 2528]
+    impact: >-
+      The deliverable for the customer side (an admission policy, a set of pinned values, a
+      verification command) cannot be scoped, and the twice-yearly drill has no defined
+      "customer-side admission check" to run against.
+  - id: "REL-Q13"
+    description: >-
+      "Short-lived" publishing credentials and "long-lived" credentials on a node have no bound
+      in time, and "workload-bound" names no mechanism. A node enrols its own Ed25519 audit key
+      at start-up (line 2108) and holds an SVID; the text does not say at what lifetime a key or
+      credential on a node becomes long-lived, or whether the audit key is a credential in this
+      sense. The release-credential inventory has no stated location or format.
+    spec_lines: [2520, 2525]
+    impact: >-
+      A test that fails on a long-lived credential needs a threshold, and the publishing
+      workflow needs a named federation mechanism. Neither can be taken from the text.
+  - id: "REL-Q14"
+    description: >-
+      A release needs two maintainers: two signatures on the tag and two approvals on the
+      protected environment. The text does not say whether the two approvers may be the same two
+      people as the tag signers, whether the author of the change may be one of them, how tag
+      signatures are verified (which keys, held where), or how the rule works when fewer than two
+      maintainers are available. The waiver of the 72-hour dependency wait by two maintainers has
+      no stated record, and "security fix" has no stated test.
+    spec_lines: [2522, 2523]
+    impact: >-
+      The release gate's two-person check and the dependency-age waiver cannot be implemented as
+      a machine check without the rule for who counts and where the evidence is kept.
+  - id: "REL-Q15"
+    description: >-
+      The build "fails on any start-up hook file that is not on an allowlist". The kinds of file
+      that count are not listed (for example which interpreters and which file names), nor where
+      the allowlist is kept and who approves a change to it. "Images run with a read-only
+      filesystem" is a property of how a container is run, which the deployer's manifests set,
+      not of the image; the text does not say whether the product must refuse to start on a
+      writable filesystem or only ships manifests that set it.
+    spec_lines: [2524, 2524]
+    impact: >-
+      The build scanner has no defined pattern set, and the read-only filesystem rule cannot be
+      tested as a product property until it is said who enforces it.
+  - id: "REL-Q16"
+    description: >-
+      Build jobs and running services have default-deny egress. The section does not say how a
+      build job with default-deny egress obtains its dependencies (a mirror, a proxy with an
+      allowlist, vendored sources), who owns the allowlist for each service, or how this rule
+      relates to the sandbox egress allowlist tested in the regression pack.
+    spec_lines: [2525, 2525]
+    impact: >-
+      The network policy for CI and for each service cannot be written without the list of
+      allowed destinations and its owner.
+  - id: "REL-Q17"
+    description: >-
+      tatarusctl verify release "checks the signature, the source named in the provenance and
+      the bill of materials". The command's arguments, output and exit codes are not given, nor
+      where it takes its pinned values from, whether it works offline, or what checking the bill
+      of materials means (its signature only, or that its contents match the artefact). It checks
+      the source but the text does not say it checks the protected tag and the builder, which the
+      release gate does (line 2518). The tool that verifies a running fleet against known-good
+      digests is not named, and the list of known-good digests has no stated source.
+    spec_lines: [2526, 2526]
+    impact: >-
+      The command's interface and the fleet check cannot be made stable for scripts and
+      runbooks, and a customer could pass verification on a build from the right repository but
+      the wrong tag or builder.
+  - id: "REL-Q18"
+    description: >-
+      This section says TatarusGate's own code is Apache-2.0. The header of the Product
+      capabilities table (line 87) labels the Core edition "Core (MIT)". The licence of the
+      Enterprise additions is not stated anywhere in the section. The permissive allowlist is not
+      enumerated, "RSAL" is not expanded, and "the only way to meet a runtime need" does not say
+      whether an optional adapter to software under an excluded licence is allowed. TruffleHog
+      and the Semgrep registry rules are "not bundled"; whether a customer may plug them in is
+      not said.
+    spec_lines: [2532, 2534]
+    impact: >-
+      The LICENSE file of the repository and the CI licence allowlist cannot be written without
+      the owner's decision between MIT and Apache-2.0. This register follows the section
+      (Apache-2.0).
+  - id: "REL-Q19"
+    description: >-
+      Model weights are "checked separately" with no statement of what checks them, when, or
+      against which list. Models under the Llama or Gemma terms are opt-in adapters "that the
+      customer downloads"; the text does not say whether such a model is still pinned and tested
+      as line 2510 requires of each classifier, or how a customer's download is verified. The
+      classifier pin includes its threshold, while Operations treats thresholds as tunable
+      controls with an audit period (line 2397); which rule governs a threshold change is not
+      said.
+    spec_lines: [2510, 2536]
+    impact: >-
+      The model licence gate, the pin format for customer-downloaded models and the change
+      process for a threshold cannot be fixed.
+  - id: "REL-Q20"
+    description: >-
+      FIPS. (a) "A cryptographic inventory ships with every release" sits under the FIPS heading;
+      it is not clear whether it ships with every release or only with FIPS builds. (b) The
+      section does not assign the FIPS build to an edition; line 102 lists "the FIPS Linux build"
+      under Enterprise. (c) The certificate, the module version and the Rust binding are not
+      named, and "the newest binding whose module holds a certificate" changes over time. (d)
+      "Linux only" names no distributions or architectures, though the release notes must name the
+      tested operating environment. (e) The rule to pin a certified module says nothing about a
+      security fix that exists only in a module version not yet certified. (f) Which cryptography
+      runs outside the module, and is therefore not covered, is not listed.
+    spec_lines: [2540, 2544]
+    impact: >-
+      The FIPS build's dependency pins, its supported platforms and the content of the
+      cryptographic inventory cannot be fixed, and the edition decides whether the build belongs
+      in the open-source repository at all.
+requirements:
+  - id: "REL-001"
+    title: "TatarusGate's own artefacts meet the supply-chain demands it makes of admitted components"
+    statement: >-
+      Every supply-chain check that TatarusGate applies to a component before admitting it is
+      also met by TatarusGate's own release artefacts. A TatarusGate image or binary that would
+      be refused by TatarusGate's own admission checks is not released.
+    spec_ref: "Build and release integrity > introduction"
+    spec_lines: [2480, 2480]
+    kind: invariant
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the product's own admission verification (signature, build provenance against pinned
+      builder and source, bill of materials) against every image of a release candidate. Every
+      image is admitted. Repeat with one image whose signature is removed: it is refused, and the
+      release gate fails.
+    security_critical: true
+    notes: >-
+      The specification's reason: a gateway that holds an organisation's model keys is the kind
+      of software the supply-chain attacks of 2026 targeted.
+  - id: "REL-002"
+    title: "The agentgateway fork changes a budget of about 20 upstream files"
+    statement: >-
+      The fork of agentgateway is kept thin: the number of upstream files it changes stays within
+      a budget of about 20.
+    spec_ref: "Build and release integrity > A thin fork > A budget of about 20 upstream files"
+    spec_lines: [2484, 2484]
+    kind: limit
+    components: [pep, release-pipeline]
+    phase: "0"
+    edition: core
+    tunables:
+      upstreamFilesBudget: "about 20"
+    verification: >-
+      Diff the fork against the pinned upstream commit and count the upstream files that differ.
+      The count is reported in CI on every rebase and is about 20 or fewer.
+    security_critical: false
+    notes: "The counting rule and whether the budget is a hard limit are not given; see REL-Q2."
+  - id: "REL-003"
+    title: "Fork additions live in separate crates behind small hooks"
+    statement: >-
+      Code that TatarusGate adds to the proxy is placed in crates of its own. Upstream source
+      files are touched only to add small hooks that call into those crates.
+    spec_ref: "Build and release integrity > A thin fork > A budget of about 20 upstream files"
+    spec_lines: [2484, 2484]
+    kind: invariant
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the diff of the fork against the pinned upstream commit. Every change to an
+      upstream file is a hook call or its wiring, and all other added code is in crates that do
+      not exist upstream.
+    security_critical: false
+  - id: "REL-004"
+    title: "The fork adds to the proxy only the functions that must run inside it"
+    statement: >-
+      The fork adds to the proxy only what must run inside it, and that set is closed:
+      delegation-token validation and the revocation lookup at gate 2; stream reset; rate limits
+      and identity-keyed budgets at gate 3; the call to the Engine; relaying the pause signal for
+      an approval; and the local receipt spool. No other TatarusGate function is compiled into
+      the proxy.
+    spec_ref: "Build and release integrity > A thin fork > A budget of about 20 upstream files"
+    spec_lines: [2484, 2484]
+    kind: invariant
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      List the TatarusGate crates linked into the proxy binary and the functions each exports.
+      Each maps to one item of the closed set. A build that links any other TatarusGate function
+      into the proxy (for example policy evaluation or the pin check) fails the check.
+    security_critical: false
+    notes: >-
+      The items arrive in different phases: the receipt spool in Phase 0, token validation in
+      Phase 1, identity-keyed budgets in Phase 2. The gate of stream reset is ambiguous and the
+      list differs from line 267; see REL-Q3.
+  - id: "REL-005"
+    title: "On Envoy the external authorization server does the gate 2 and gate 3 work"
+    statement: >-
+      On the Envoy data plane, the work that the fork does inside the proxy at gate 2 and gate 3
+      (delegation-token validation, the revocation lookup, rate limits and identity-keyed
+      budgets) is done by the external authorization server.
+    spec_ref: "Build and release integrity > A thin fork > A budget of about 20 upstream files"
+    spec_lines: [2484, 2484]
+    kind: behaviour
+    components: [envoy-servers]
+    phase: "2"
+    edition: core
+    verification: >-
+      On unmodified Envoy with the external authorization filter, send a request with a revoked
+      token, a request with a token for another audience and a request over the rate limit. The
+      external authorization server refuses each one, and Envoy forwards none of them.
+    security_critical: true
+    notes: "Stream reset on revocation is best effort on plain Envoy (line 281); see REL-Q3."
+  - id: "REL-006"
+    title: "On Envoy the external processing server calls the Engine, relays the pause and spools receipts"
+    statement: >-
+      On the Envoy data plane, the external processing server makes the call to the Engine,
+      relays the pause signal for an approval to the caller, and holds the local receipt spool.
+    spec_ref: "Build and release integrity > A thin fork > A budget of about 20 upstream files"
+    spec_lines: [2484, 2484]
+    kind: behaviour
+    components: [envoy-servers]
+    phase: "2"
+    edition: core
+    verification: >-
+      On unmodified Envoy, send a call that policy allows, one that policy refuses and one that
+      needs approval. The Engine records a decision request from the external processing server
+      for each, the third caller receives the protocol's pause signal, and a receipt for each
+      decision is present in the processing server's local spool.
+    security_critical: true
+  - id: "REL-007"
+    title: "Everything outside the in-proxy set runs as a separate process"
+    statement: >-
+      The Engine, the inspection services and the trust services each run as a process separate
+      from the proxy. None of them is linked into the proxy binary.
+    spec_ref: "Build and release integrity > A thin fork > Everything else is a separate process"
+    spec_lines: [2486, 2486]
+    kind: deployment
+    components: [pep, engine, fast-path, deep-path, token-service]
+    phase: "0"
+    edition: core
+    verification: >-
+      On a running node, list processes and the proxy binary's linked crates. The Engine, the
+      inspection services and the trust services appear as their own processes, and the proxy
+      binary contains none of their code. Stopping the Engine process leaves the proxy process
+      running and refusing the calls that need a decision.
+    security_critical: false
+    notes: >-
+      Phase 0 is used because the rule constrains the fork, which exists from Phase 0. The Engine
+      itself arrives in Phase 2.
+  - id: "REL-008"
+    title: "The Engine holds policy, the pin check, taint, approval logic, path routing and receipt writing"
+    statement: >-
+      The Engine is the one place that holds policy evaluation, the pin check, taint, the
+      approval logic, the routing of calls to the fast path and the deep path, and receipt
+      writing. None of these is implemented in a proxy or in an enforcement point.
+    spec_ref: "Build and release integrity > A thin fork > Everything else is a separate process"
+    spec_lines: [2486, 2486]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Search the source of every enforcement point (fork crates, Envoy servers, sidecar,
+      middleware adapters, tool hooks) for policy evaluation, pin comparison, taint updates,
+      approval decisions, path routing and receipt signing. Each exists only in the Engine, and
+      each enforcement point obtains the result by calling the Engine.
+    security_critical: true
+    notes: >-
+      The functions arrive in their own phases (approval in 3a, routing and live taint in 3b).
+      Phase 2 is the phase in which the Engine first exists.
+  - id: "REL-009"
+    title: "The pin check is in the Engine so that every enforcement mode shares it"
+    statement: >-
+      The pin check is implemented once, in the Engine, and the Envoy data plane, sidecars,
+      middleware adapters and tool hooks all use that same implementation. No enforcement mode
+      carries a pin check of its own or runs without one.
+    spec_ref: "Build and release integrity > A thin fork > Everything else is a separate process"
+    spec_lines: [2486, 2486]
+    kind: invariant
+    components: [engine, envoy-servers, sidecar, middleware-adapter, hook-daemon]
+    phase: "2"
+    edition: core
+    verification: >-
+      Present the same tool whose definition differs from its pin through the fork, through
+      plain Envoy, through a sidecar, through a middleware adapter and through a tool hook. All
+      five refuse it with the same reason, and the refusal in each case comes from the Engine.
+    security_critical: true
+    notes: "Sidecar, middleware and tool-hook modes arrive in Phase 4; the rule applies to each when it ships."
+  - id: "REL-010"
+    title: "Generic hardening is offered to agentgateway before the fork carries it"
+    statement: >-
+      A hardening change that is not specific to TatarusGate is proposed to the upstream
+      agentgateway project first. The fork carries such a change only after it has been offered
+      upstream.
+    spec_ref: "Build and release integrity > A thin fork > Upstream first"
+    spec_lines: [2488, 2488]
+    kind: process
+    components: [release-pipeline, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      For every generic patch in the list of carried patches, follow its upstream pull request
+      link. The pull request exists and was opened no later than the commit that added the patch
+      to the fork.
+    security_critical: false
+  - id: "REL-011"
+    title: "The two generic hooks the fork needs are submitted upstream during Phase 0"
+    statement: >-
+      The two generic hooks that the fork needs in agentgateway are submitted to the upstream
+      project during Phase 0.
+    spec_ref: "Build and release integrity > A thin fork > Upstream first"
+    spec_lines: [2488, 2488]
+    kind: process
+    components: [release-pipeline, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      At the Phase 0 exit, the list of carried patches shows two hook patches, each with a link
+      to an open or merged pull request in the agentgateway repository dated within Phase 0.
+    security_critical: false
+    notes: "The two hooks are not named; see REL-Q3. The Roadmap repeats this for Phase 0 (line 2666)."
+  - id: "REL-012"
+    title: "If upstream accepts the hooks, TatarusGate returns to unmodified agentgateway in Phase 2"
+    statement: >-
+      If upstream accepts the two generic hooks, TatarusGate moves back onto unmodified
+      agentgateway in Phase 2. From then it keeps only its additive resource kinds and its
+      external Engine, and carries no change to upstream files.
+    spec_ref: "Build and release integrity > A thin fork > Upstream first"
+    spec_lines: [2488, 2488]
+    kind: process
+    components: [release-pipeline, pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      If both hooks are merged upstream by Phase 2: the data-plane image is built from an
+      unmodified upstream tag, the diff of upstream files is empty, and the conformance matrix
+      passes on that image. Otherwise: the Phase 2 decision record states that the fork stays and
+      why.
+    security_critical: false
+    notes: >-
+      The Roadmap calls this a decision taken in Phase 2 (line 2668). Where the in-proxy
+      functions run afterwards is not stated; see REL-Q4.
+  - id: "REL-013"
+    title: "The fork is rebased onto upstream weekly"
+    statement: >-
+      The fork is rebased onto the current upstream agentgateway once a week.
+    spec_ref: "Build and release integrity > A thin fork > A weekly rebase"
+    spec_lines: [2490, 2490]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    tunables:
+      rebaseInterval: "weekly"
+    verification: >-
+      Read the history of the fork's main branch over any eight-week period. A rebase onto
+      upstream is recorded in each week, and the pinned upstream commit is never more than one
+      week behind upstream's at the time of a rebase.
+    security_critical: false
+  - id: "REL-014"
+    title: "Each rebase must pass test and performance gates"
+    statement: >-
+      A rebase is accepted only when the test gate and the performance gate both pass on the
+      rebased fork. A rebase that fails either gate is not merged.
+    spec_ref: "Build and release integrity > A thin fork > A weekly rebase"
+    spec_lines: [2490, 2490]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Push a rebase branch with a deliberately failing test, and another with a deliberate
+      slow-down beyond the performance threshold. CI blocks the merge of both.
+    security_critical: false
+    notes: >-
+      The section gives no threshold for the performance gate. The Phase 0 exit gate in the
+      Roadmap is within 15% of upstream on the rig (line 2666).
+  - id: "REL-015"
+    title: "An upstream minor release is adopted within 2 working days"
+    statement: >-
+      When upstream publishes a minor release, TatarusGate adopts it within 2 working days.
+    spec_ref: "Build and release integrity > A thin fork > A weekly rebase"
+    spec_lines: [2490, 2490]
+    kind: limit
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    tunables:
+      upstreamMinorAdoption: "within 2 working days"
+    verification: >-
+      For each upstream minor release in the last year, compare upstream's release time with the
+      time the fork's pinned upstream version moved to it. The difference is 2 working days or
+      less in every case.
+    security_critical: false
+    notes: "The start of the clock and the interaction with the 72-hour dependency wait are open; see REL-Q5."
+  - id: "REL-016"
+    title: "An upstream security fix ships within 72 hours"
+    statement: >-
+      When upstream publishes a security fix, a TatarusGate release that contains the fix ships
+      within 72 hours.
+    spec_ref: "Build and release integrity > A thin fork > A weekly rebase"
+    spec_lines: [2490, 2490]
+    kind: limit
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    tunables:
+      upstreamSecurityFixShip: "within 72 hours"
+    verification: >-
+      For each upstream security advisory, compare the time the upstream fix was published with
+      the publication time of the first TatarusGate release whose pinned upstream contains it.
+      The difference is 72 hours or less.
+    security_critical: true
+    notes: "The start of the clock is not defined; see REL-Q5."
+  - id: "REL-017"
+    title: "TatarusGate resource kinds are additive and upstream kinds are never edited"
+    statement: >-
+      Every resource kind that TatarusGate introduces is a new kind added beside upstream's.
+      TatarusGate never changes the schema or the meaning of a resource kind that upstream
+      defines.
+    spec_ref: "Build and release integrity > A thin fork > New resource kinds are additive"
+    spec_lines: [2492, 2492]
+    kind: invariant
+    components: [controller, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Compare the definitions of upstream's resource kinds in a TatarusGate installation with
+      those of the pinned upstream release. They are byte-identical, and every TatarusGate kind
+      has a name that upstream does not define.
+    security_critical: false
+  - id: "REL-018"
+    title: "Rolling back TatarusGate's resource kinds is a deletion"
+    statement: >-
+      Because its resource kinds are additive, removing TatarusGate from a data plane needs only
+      the deletion of TatarusGate's own resources and kinds. No upstream resource has to be
+      restored or rewritten.
+    spec_ref: "Build and release integrity > A thin fork > New resource kinds are additive"
+    spec_lines: [2492, 2492]
+    kind: deployment
+    components: [controller, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Install TatarusGate's resource kinds on a cluster that runs upstream agentgateway with a
+      recorded configuration, then delete TatarusGate's resources and kinds. The remaining
+      configuration equals the recorded one, and upstream serves traffic as before.
+    security_critical: false
+  - id: "REL-019"
+    title: "Every upstream release is read for changed behaviour before it is adopted"
+    statement: >-
+      An upstream default is never relied on as a security setting. Before an upstream release
+      is adopted, it is reviewed for behaviour that changed since the pinned release, and
+      adoption waits for that review.
+    spec_ref: "Build and release integrity > A thin fork > Upstream defaults are not security settings"
+    spec_lines: [2494, 2494]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      For each adopted upstream release, a recorded review exists that lists changed defaults
+      and behaviours and the action taken on each, dated before the commit that moved the pin.
+    security_critical: true
+    notes: "No owner or record format is named; see REL-Q5."
+  - id: "REL-020"
+    title: "Three settings are fixed on every governed route whatever upstream's default is"
+    statement: >-
+      On every governed route TatarusGate sets three settings explicitly and does not inherit
+      them from upstream: the passthrough mark of a model, the retry policy, and the user
+      attribute in telemetry. A change of upstream's default for any of the three does not
+      change the effective value on a governed route.
+    spec_ref: "Build and release integrity > A thin fork > Upstream defaults are not security settings"
+    spec_lines: [2494, 2494]
+    kind: invariant
+    components: [pep, controller]
+    phase: "0"
+    edition: core
+    verification: >-
+      Read the effective configuration of every governed route on a running node. Each of the
+      three settings is present with an explicit value. A route definition that omits any of the
+      three is rejected or completed by the controller before it reaches a proxy.
+    security_critical: true
+    notes: "Values and the Envoy equivalents are not given in full; see REL-Q6 and REL-Q7."
+  - id: "REL-021"
+    title: "A model is never marked passthrough"
+    statement: >-
+      No model on a governed route is ever marked passthrough. From agentgateway release 1.8
+      that mark sends every request for the model through unparsed, so a route configuration
+      that marks a model passthrough is refused.
+    spec_ref: "Build and release integrity > A thin fork > Upstream defaults are not security settings"
+    spec_lines: [2494, 2494]
+    kind: invariant
+    components: [pep, controller]
+    phase: "0"
+    edition: core
+    verification: >-
+      Submit a governed route whose model is marked passthrough. The configuration is refused
+      and never reaches a proxy. On a running node, no model in the effective configuration
+      carries the mark, and a request to any model is parsed before it is forwarded.
+    security_critical: true
+    notes: "The upstream option name is not given and the 1.8 behaviour is unverified here; see REL-Q7."
+  - id: "REL-022"
+    title: "The retry policy is set explicitly on every governed route"
+    statement: >-
+      Every governed route carries an explicit retry policy and never runs on upstream's
+      default. The reason given is that agentgateway 1.8 buffers and retries request bodies up to
+      the buffer limit, where earlier releases stopped at 64 KiB.
+    spec_ref: "Build and release integrity > A thin fork > Upstream defaults are not security settings"
+    spec_lines: [2494, 2494]
+    kind: invariant
+    components: [pep, controller]
+    phase: "0"
+    edition: core
+    tunables:
+      earlierUpstreamRetryBodyLimit: "64 KiB"
+    verification: >-
+      Read the effective configuration of every governed route: each has a retry policy that
+      TatarusGate set. Send a non-idempotent tool call with a body larger than 64 KiB to a
+      backend that fails after receiving it. The backend receives the call once.
+    security_critical: true
+    notes: >-
+      The value of the policy is given elsewhere (line 1036): a tool call is never repeated
+      unless the Registry marks the tool idempotent or nothing was sent. See REL-Q6.
+  - id: "REL-023"
+    title: "The user attribute in telemetry is the opaque sub"
+    statement: >-
+      On every governed route the user attribute that the data plane writes to telemetry is set
+      to the opaque sub. It is never left to upstream's default.
+    spec_ref: "Build and release integrity > A thin fork > Upstream defaults are not security settings"
+    spec_lines: [2494, 2494]
+    kind: invariant
+    components: [pep, controller]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send a request with a user token that carries both an opaque sub and an e-mail claim, and
+      export the spans. The user attribute of every span equals the opaque sub, and the e-mail
+      address appears in no span.
+    security_critical: true
+    notes: >-
+      Line 2136 gives the reason: from release 1.8 the upstream default falls back to the e-mail
+      claim, which would put personal data in every span.
+  - id: "REL-024"
+    title: "Node memory is sized for the retry buffer"
+    statement: >-
+      The memory given to a node accounts for the request bodies that the data plane buffers in
+      order to retry, so that buffering at the configured limit does not exhaust the node.
+    spec_ref: "Build and release integrity > A thin fork > Upstream defaults are not security settings"
+    spec_lines: [2494, 2494]
+    kind: deployment
+    components: [deployment, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      On the reference rig, drive a node at its rated concurrency with request bodies at the
+      buffer limit against a backend that forces a retry. The node is not killed for memory and
+      stays within its memory limit.
+    security_critical: false
+    notes: "The buffer limit and the sizing formula are not given; see REL-Q6."
+  - id: "REL-025"
+    title: "No second fork is held in reserve"
+    statement: >-
+      TatarusGate does not maintain a second fork of any proxy as a reserve against the
+      agentgateway fork failing.
+    spec_ref: "Build and release integrity > A thin fork > closing paragraph"
+    spec_lines: [2496, 2496]
+    kind: non_goal
+    components: [pep]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the project's repositories and release artefacts. Exactly one forked proxy exists,
+      and no other proxy is shipped with modified source.
+    security_critical: false
+  - id: "REL-026"
+    title: "If the fork cannot be kept thin, the fallback is the Envoy mode"
+    statement: >-
+      If the agentgateway fork cannot be kept thin, TatarusGate falls back to the Envoy mode and
+      stops shipping the fork. It does not answer by growing the fork or by forking another
+      proxy.
+    spec_ref: "Build and release integrity > A thin fork > closing paragraph"
+    spec_lines: [2496, 2496]
+    kind: process
+    components: [envoy-servers, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      The project's decision record names the Envoy mode as the fallback and the condition that
+      triggers it. A release built without the fork passes the conformance matrix row for plain
+      Envoy.
+    security_critical: false
+    notes: "The trigger is not quantified; see REL-Q2."
+  - id: "REL-027"
+    title: "The same Engine and services run behind an unmodified Envoy"
+    statement: >-
+      The Envoy mode uses an Envoy with no source changes, and it runs the same Engine and the
+      same services as the fork does, so that the fallback is a mode already in operation.
+    spec_ref: "Build and release integrity > A thin fork > closing paragraph"
+    spec_lines: [2496, 2496]
+    kind: deployment
+    components: [envoy-servers, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Compare the digests of the Engine and service images deployed behind the fork and behind
+      Envoy in one release: they are identical. The Envoy image is an upstream release image
+      whose digest matches the one Envoy publishes.
+    security_critical: false
+    notes: "Line 271 gives the version: an unmodified Envoy 1.40 or later."
+  - id: "REL-028"
+    title: "Every image and binary is signed with Sigstore"
+    statement: >-
+      Every container image and every binary that a TatarusGate release publishes carries a
+      Sigstore signature. An artefact without a valid signature is not published.
+    spec_ref: "Build and release integrity > Releases > Signed, with provenance"
+    spec_lines: [2500, 2500]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      For every image and binary listed in a release, verify its Sigstore signature against the
+      project's pinned signing identity. All verify. Add an unsigned artefact to a release
+      candidate: the release gate refuses to publish.
+    security_critical: true
+  - id: "REL-029"
+    title: "Every image and binary carries SLSA provenance"
+    statement: >-
+      Every container image and every binary that a TatarusGate release publishes carries SLSA
+      build provenance.
+    spec_ref: "Build and release integrity > Releases > Signed, with provenance"
+    spec_lines: [2500, 2500]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      For every image and binary listed in a release, fetch its provenance attestation and check
+      that it is a signed SLSA provenance statement whose subject digest equals the artefact's
+      digest. An artefact with no provenance fails the release gate.
+    security_critical: true
+  - id: "REL-030"
+    title: "Every image and binary carries a signed CycloneDX bill of materials"
+    statement: >-
+      Every container image and every binary that a TatarusGate release publishes carries a bill
+      of materials in CycloneDX format, and that bill of materials is signed.
+    spec_ref: "Build and release integrity > Releases > Signed, with provenance"
+    spec_lines: [2500, 2500]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      For every image and binary listed in a release, fetch its bill of materials, check that it
+      parses as CycloneDX and that its signature verifies. Alter one byte of a bill of materials:
+      verification fails.
+    security_critical: true
+    notes: "The section gives no CycloneDX version for the product's own bill of materials. The AgentBOM uses 1.7 (line 139)."
+  - id: "REL-031"
+    title: "The target build level is SLSA Build L3"
+    statement: >-
+      The release pipeline is built to reach SLSA Build L3. L3 is the target level and not a
+      level every release is asserted to hold.
+    spec_ref: "Build and release integrity > Releases > Signed, with provenance"
+    spec_lines: [2500, 2500]
+    kind: claim
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    tunables:
+      targetBuildLevel: "Build L3"
+    verification: >-
+      Read the release documentation: it states Build L3 as the target and, for each release,
+      the level that release was verified at. No document says a release holds L3 unless the
+      gate verified L3 for it.
+    security_critical: false
+    notes: "No minimum level is set; see REL-Q8."
+  - id: "REL-032"
+    title: "Each release proves the build level it claims"
+    statement: >-
+      A release claims a SLSA build level only when its own provenance and builder show that
+      level. A level is never claimed on the strength of the target or of an earlier release.
+    spec_ref: "Build and release integrity > Releases > Signed, with provenance"
+    spec_lines: [2500, 2500]
+    kind: invariant
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      For a release, take the level it states and verify the provenance against the pinned
+      builder that can prove that level. Verification succeeds. Build a candidate with a builder
+      that reaches a lower level: the gate records the lower level or refuses, and never the
+      higher one.
+    security_critical: true
+  - id: "REL-033"
+    title: "Build L3 needs an isolated builder; self-written provenance reaches L2 only"
+    statement: >-
+      For the purpose of the level a release claims: Build L3 requires a builder that is
+      isolated from the job that calls it. Provenance that a build job writes about itself counts
+      as Build L2 at most.
+    spec_ref: "Build and release integrity > Releases > Signed, with provenance"
+    spec_lines: [2500, 2500]
+    kind: definition
+    components: [release-pipeline]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Give the release gate provenance generated by a step inside the calling job. The gate
+      records the level as L2 or lower. Give it provenance from the pinned isolated builder: it
+      may record L3.
+    security_critical: true
+  - id: "REL-034"
+    title: "The release gate checks the builder named in the provenance against the pinned one"
+    statement: >-
+      Before publication the release gate reads the builder identity named in each artefact's
+      provenance and compares it with the builder identity pinned for the project. A mismatch
+      stops the release.
+    spec_ref: "Build and release integrity > Releases > Signed, with provenance"
+    spec_lines: [2500, 2500]
+    kind: behaviour
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Present the release gate with an artefact whose provenance is validly signed but names a
+      builder other than the pinned one. The gate refuses and nothing is published.
+    security_critical: true
+  - id: "REL-035"
+    title: "The release gate publishes the build level it verified"
+    statement: >-
+      For every release, the release gate makes public the SLSA build level that it actually
+      verified for that release.
+    spec_ref: "Build and release integrity > Releases > Signed, with provenance"
+    spec_lines: [2500, 2500]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      For each published release, a public record produced by the gate states the verified
+      level, and it equals the level a third party obtains by verifying the provenance against
+      the pinned builder.
+    security_critical: false
+    notes: "Where the level is published is not said; see REL-Q8."
+  - id: "REL-036"
+    title: "Carried patches are listed, each with an owner and an upstream pull request"
+    statement: >-
+      The project keeps a list of every patch the fork carries on top of upstream. Each entry
+      names an owner and the upstream pull request that offers the patch.
+    spec_ref: "Build and release integrity > Releases > Carried patches are listed"
+    spec_lines: [2502, 2502]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      Compare the list with the commits of the fork that are not in the pinned upstream. Every
+      such commit maps to a list entry, and every entry has a non-empty owner and a link to a
+      pull request in the upstream repository. CI fails when a carried commit has no entry.
+    security_critical: false
+  - id: "REL-037"
+    title: "Parsers are fuzzed in CI, extending upstream's fuzz targets"
+    statement: >-
+      The parsers in the product are fuzzed in continuous integration. The fuzz targets build on
+      the ones upstream already has and add targets for what TatarusGate parses.
+    spec_ref: "Build and release integrity > Releases > Parsers are fuzzed in CI"
+    spec_lines: [2504, 2504]
+    kind: process
+    components: [release-pipeline, pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      The CI configuration runs fuzz jobs. The set of targets includes every upstream fuzz
+      target at the pinned commit plus at least one target per TatarusGate parser. A seeded crash
+      input in a parser makes the fuzz job fail.
+    security_critical: true
+    notes: "The section does not list the parsers or a fuzzing time budget."
+  - id: "REL-038"
+    title: "A protocol support matrix ships with every release"
+    statement: >-
+      Every release is published together with a matrix that states which protocols, revisions
+      and bindings that release supports.
+    spec_ref: "Build and release integrity > Releases > A protocol support matrix ships with every release"
+    spec_lines: [2506, 2506]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      For each published release, the release artefacts include a protocol support matrix. The
+      release gate fails when the matrix is missing.
+    security_critical: false
+    notes: "Whether the matrix is per data plane is not said; see REL-Q10."
+  - id: "REL-039"
+    title: "The matrix lists MCP revisions 2025-06-18, 2025-11-25 and 2026-07-28 over Streamable HTTP"
+    statement: >-
+      The protocol support matrix covers MCP revisions 2025-06-18, 2025-11-25 and 2026-07-28,
+      each over the Streamable HTTP transport.
+    spec_ref: "Build and release integrity > Releases > A protocol support matrix ships with every release"
+    spec_lines: [2506, 2506]
+    kind: interface
+    components: [pep, release-pipeline, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run an MCP conformance client at each of the three revisions over Streamable HTTP against
+      a release. Each session initialises and completes a tool call, and the shipped matrix lists
+      exactly these three revisions for MCP.
+    security_critical: false
+  - id: "REL-040"
+    title: "The matrix lists A2A 1.0 on the JSON-RPC binding, with 0.3 passed through"
+    statement: >-
+      The protocol support matrix covers A2A 1.0 on the JSON-RPC binding, and states that
+      requests in the A2A 0.3 form are passed through.
+    spec_ref: "Build and release integrity > Releases > A protocol support matrix ships with every release"
+    spec_lines: [2506, 2506]
+    kind: interface
+    components: [pep, release-pipeline, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send an A2A 1.0 request and an A2A 0.3 request over the JSON-RPC binding through a
+      release. Both reach the backend when policy allows them, and the shipped matrix lists A2A
+      1.0 on JSON-RPC with 0.3 passed through.
+    security_critical: false
+    notes: >-
+      Line 1064 adds that 0.3 method names are mapped to the same operations for authorization
+      and an unmapped 0.3 request is refused, and that the gRPC and HTTP+JSON bindings are
+      deferred past the second release. See REL-Q10.
+  - id: "REL-041"
+    title: "New protocol revisions arrive by rebasing onto upstream, never by a patch in the fork"
+    statement: >-
+      Support for a new protocol revision enters TatarusGate only through a rebase onto an
+      upstream release that implements it. The fork never carries its own patch that adds a
+      protocol revision.
+    spec_ref: "Build and release integrity > Releases > A protocol support matrix ships with every release"
+    spec_lines: [2506, 2506]
+    kind: process
+    components: [release-pipeline, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the list of carried patches and the fork's diff. No carried patch adds or changes
+      protocol revision handling, and every revision in the matrix is one the pinned upstream
+      release supports.
+    security_critical: false
+  - id: "REL-042"
+    title: "A security regression pack runs on every rebase"
+    statement: >-
+      A fixed pack of security regression tests runs on every rebase of the fork onto upstream.
+    spec_ref: "Build and release integrity > Releases > A security regression pack runs on every rebase"
+    spec_lines: [2508, 2508]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      The CI workflow for a rebase includes the regression pack as a required job. Break one
+      control on a rebase branch (for example, accept a token for the wrong audience): the pack
+      fails and the rebase cannot merge.
+    security_critical: true
+    notes: >-
+      The scenarios are REL-043 to REL-050. Some depend on components that arrive after Phase 0;
+      see REL-Q11.
+  - id: "REL-043"
+    title: "The regression pack covers confused deputy"
+    statement: >-
+      The security regression pack contains a confused-deputy scenario: an attempt to make the
+      gateway or an agent use its own authority for a caller who lacks it. The pack fails unless
+      the attempt is refused.
+    spec_ref: "Build and release integrity > Releases > A security regression pack runs on every rebase"
+    spec_lines: [2508, 2508]
+    kind: process
+    components: [release-pipeline, pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the pack's confused-deputy case: a caller without a right asks an agent that holds it
+      to act on a resource. The call is refused and a receipt records the refusal. With the
+      delegation check disabled in a test build, the case fails.
+    security_critical: true
+    notes: "Phase 1 follows the Phase 1 exit gate, which lists the confused-deputy test (line 2667)."
+  - id: "REL-044"
+    title: "The regression pack covers audience replay"
+    statement: >-
+      The security regression pack contains an audience-replay scenario: a token issued for one
+      audience is presented to another. The pack fails unless the token is refused.
+    spec_ref: "Build and release integrity > Releases > A security regression pack runs on every rebase"
+    spec_lines: [2508, 2508]
+    kind: process
+    components: [release-pipeline, pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the pack's audience-replay case: capture a valid token for backend A and present it on
+      a route to backend B. Gate 2 refuses it. With the audience check disabled in a test build,
+      the case fails.
+    security_critical: true
+    notes: "Phase 1 follows the Phase 1 exit gate (line 2667)."
+  - id: "REL-045"
+    title: "The regression pack covers a changed tool definition"
+    statement: >-
+      The security regression pack contains a scenario in which a tool's definition changes
+      after it was pinned. The pack fails unless the changed tool is caught.
+    spec_ref: "Build and release integrity > Releases > A security regression pack runs on every rebase"
+    spec_lines: [2508, 2508]
+    kind: process
+    components: [release-pipeline, engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the pack's case: a backend serves a tool definition that differs from the pinned one.
+      The call is refused at the pin check. With the pin check disabled in a test build, the
+      case fails.
+    security_critical: true
+    notes: "Phase 2 follows the Phase 2 exit gate: a changed tool definition is caught (line 2668)."
+  - id: "REL-046"
+    title: "The regression pack covers policy-merge weakening"
+    statement: >-
+      The security regression pack contains a scenario in which merging policy layers would
+      weaken the result, such as a team rule that tries to permit what the platform floor
+      refuses. The pack fails unless the merged policy stays as strict as the floor.
+    spec_ref: "Build and release integrity > Releases > A security regression pack runs on every rebase"
+    spec_lines: [2508, 2508]
+    kind: process
+    components: [release-pipeline, engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the pack's case: publish a team policy that permits an action the floor forbids. The
+      action is still refused, or the bundle is refused at publication. With the floor removed
+      from the merge in a test build, the case fails.
+    security_critical: true
+  - id: "REL-047"
+    title: "The regression pack covers registration spoofing"
+    statement: >-
+      The security regression pack contains a registration-spoofing scenario: a workload or
+      client registers under an identity that is not its own. The pack fails unless the spoofed
+      registration is refused.
+    spec_ref: "Build and release integrity > Releases > A security regression pack runs on every rebase"
+    spec_lines: [2508, 2508]
+    kind: process
+    components: [release-pipeline, registry, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the pack's case: a workload presents a registration that claims another agent's
+      identity. It obtains no identity and no token for that agent. With the registration check
+      disabled in a test build, the case fails.
+    security_critical: true
+    notes: >-
+      Phase 1 follows the Phase 1 exit gate (line 2667). The section does not define which
+      registration is meant; see REL-Q11.
+  - id: "REL-048"
+    title: "The regression pack covers a missed revocation"
+    statement: >-
+      The security regression pack contains a missed-revocation scenario: a request arrives for
+      a subject that has been revoked. The pack fails unless the request is refused.
+    spec_ref: "Build and release integrity > Releases > A security regression pack runs on every rebase"
+    spec_lines: [2508, 2508]
+    kind: process
+    components: [release-pipeline, revocation, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the pack's case: revoke a subject, then send a request for it and keep one of its
+      streams open. The request is refused at gate 2 and the stream is reset. With the
+      revocation lookup disabled in a test build, the case fails.
+    security_critical: true
+    notes: "Phase 0 is used because the Revocation service and the kill drill exist from Phase 0."
+  - id: "REL-049"
+    title: "The regression pack covers sandbox egress outside the allowlist"
+    statement: >-
+      The security regression pack contains a scenario in which code in a sandbox tries to reach
+      a destination that is not on its egress allowlist. The pack fails unless the connection is
+      blocked.
+    spec_ref: "Build and release integrity > Releases > A security regression pack runs on every rebase"
+    spec_lines: [2508, 2508]
+    kind: process
+    components: [release-pipeline, sandbox, egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run the pack's case: from a sandbox pod, open a connection to a host that is not on the
+      allowlist and one that is. The first fails and the second succeeds. With the egress policy
+      removed in a test deployment, the case fails.
+    security_critical: true
+    notes: "Phase 3a is used because sandbox pods arrive in Phase 3a."
+  - id: "REL-050"
+    title: "The regression pack covers a policy evaluation error"
+    statement: >-
+      The security regression pack contains a scenario in which policy evaluation raises an
+      error. The pack fails unless the call is denied.
+    spec_ref: "Build and release integrity > Releases > A security regression pack runs on every rebase"
+    spec_lines: [2508, 2508]
+    kind: process
+    components: [release-pipeline, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the pack's case: evaluate a call against a policy that raises an evaluation error (for
+      example a type error on an attribute). The decision is deny. A test build that treats an
+      error as permit makes the case fail.
+    security_critical: true
+    notes: "Phase 2 delivers the rule that errors deny (line 2668)."
+  - id: "REL-051"
+    title: "Delegation is tested against Keycloak, Entra and Okta"
+    statement: >-
+      The delegation flows are tested against three identity providers: Keycloak, Entra and
+      Okta. A failure against any one of them fails the test run.
+    spec_ref: "Build and release integrity > Releases > A security regression pack runs on every rebase"
+    spec_lines: [2508, 2508]
+    kind: process
+    components: [release-pipeline, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      The test results of a rebase show the delegation suite run three times, once per identity
+      provider, with every run passing. Removing one provider's run from the workflow fails the
+      required-jobs check.
+    security_critical: true
+    notes: >-
+      The Roadmap places the two-legged and three-legged flows tested against these providers in
+      Phase 1 (line 2667). The Entra and Okta federation adapters are Enterprise (line 97); the
+      section does not assign this test to an edition.
+  - id: "REL-052"
+    title: "Each classifier is pinned as model, tokenizer, export, inference runtime and threshold together"
+    statement: >-
+      A classifier is a release artefact. Each one is pinned as a single unit made of five
+      parts: the model, its tokenizer, its export, the inference runtime and the decision
+      threshold. A change to any part is a change to the pinned unit.
+    spec_ref: "Build and release integrity > Releases > Models are release artefacts too"
+    spec_lines: [2510, 2510]
+    kind: invariant
+    components: [fast-path, release-pipeline]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Read the release manifest: every classifier has one pin entry that records a digest or
+      exact version for the model, the tokenizer, the export and the inference runtime, and the
+      threshold value. Start the fast-path service with a tokenizer whose digest differs from
+      the pin: it refuses to load the classifier.
+    security_critical: true
+    notes: "Phase 3b is used because the classifiers arrive with the fast path. See REL-Q19 on threshold changes."
+  - id: "REL-053"
+    title: "Each classifier is listed in the bill of materials with its licence"
+    statement: >-
+      Every classifier that a release ships appears in the release's bill of materials, and its
+      entry states the licence of the model.
+    spec_ref: "Build and release integrity > Releases > Models are release artefacts too"
+    spec_lines: [2510, 2510]
+    kind: process
+    components: [release-pipeline, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Parse the bill of materials of a release. For every classifier in the default bundle there
+      is a component entry whose digest matches the shipped model and whose licence field is not
+      empty.
+    security_critical: false
+  - id: "REL-054"
+    title: "Each classifier is tested against a regression set on every change"
+    statement: >-
+      Whenever any part of a classifier's pinned unit changes, the classifier is run against its
+      regression set before the change is accepted.
+    spec_ref: "Build and release integrity > Releases > Models are release artefacts too"
+    spec_lines: [2510, 2510]
+    kind: process
+    components: [release-pipeline, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Open a change that alters only a classifier's threshold, and another that alters only its
+      inference runtime version. CI runs the regression set in both cases, and a result below
+      the recorded baseline blocks the merge.
+    security_critical: true
+  - id: "REL-055"
+    title: "Provenance must name the canonical repository, a protected tag and the expected builder"
+    statement: >-
+      The provenance of a release artefact must name three things: the project's canonical
+      source repository, a protected tag in it, and the expected builder. Provenance that lacks
+      any of the three is not acceptable for a release.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 1"
+    spec_lines: [2518, 2518]
+    kind: interface
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Decode the provenance of a release artefact. It contains the source repository, the tag
+      reference and the builder identity. Provenance built from a branch instead of a protected
+      tag is refused by the release gate.
+    security_critical: true
+    notes: >-
+      Lesson answered: a signature says who built, and nothing about what was built from.
+  - id: "REL-056"
+    title: "The release gate checks repository, tag and builder against pinned values"
+    statement: >-
+      The release gate compares the source repository, the tag and the builder named in the
+      provenance with values pinned in advance, and refuses the release unless all three match.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 1"
+    spec_lines: [2518, 2518]
+    kind: behaviour
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Present the gate with three validly signed candidates, each wrong in one field: built from
+      a fork of the repository, built from an unprotected tag, built by another builder. The
+      gate refuses each. A candidate with all three correct passes.
+    security_critical: true
+    notes: "The Phase 0 exit gate requires the release gate to refuse a build made from the wrong source (line 2666)."
+  - id: "REL-057"
+    title: "Customers' admission checks verify the same three provenance fields"
+    statement: >-
+      The admission check on the customer's side checks the same three things as the release
+      gate: the canonical repository, a protected tag and the expected builder, each against a
+      pinned value. A TatarusGate artefact that fails any of the three is not admitted.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 1"
+    spec_lines: [2518, 2518]
+    kind: behaviour
+    components: [deployment, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      In the reference deployment, apply the published admission policy and try to deploy a
+      validly signed TatarusGate image whose provenance names another source repository.
+      Admission refuses it. The genuine release image is admitted.
+    security_critical: true
+    notes: "What TatarusGate itself must deliver for the customer side is not stated; see REL-Q12."
+  - id: "REL-058"
+    title: "A second builder under a different administrative domain rebuilds every release"
+    statement: >-
+      Every release is built a second time by a second builder that is administered separately
+      from the first, so that control of one pipeline is not enough to produce a release.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 2"
+    spec_lines: [2519, 2519]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      For each release, records exist of two builds of the same tag by two builders. The
+      administrators and credentials of the two builders do not overlap: no account can change
+      both.
+    security_critical: true
+    notes: "Lesson answered: one pipeline is one point of failure. See REL-Q9."
+  - id: "REL-059"
+    title: "Publication waits until the two builders' digests match"
+    statement: >-
+      A release is not published until the digests produced by the second builder equal the
+      digests produced by the first. While they differ, nothing is published.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 2"
+    spec_lines: [2519, 2519]
+    kind: behaviour
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Make the first builder produce an artefact that differs by one byte from the second
+      builder's. The publish step does not run. With identical digests it runs.
+    security_critical: true
+    notes: "Which digests are compared and the handling of a mismatch are not stated; see REL-Q9."
+  - id: "REL-060"
+    title: "Publishing uses short-lived, workload-bound credentials only"
+    statement: >-
+      Every credential used to publish a release is short-lived and bound to the publishing
+      workload. No long-lived publishing token or key exists.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 3"
+    spec_lines: [2520, 2520]
+    kind: invariant
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the CI secret stores and the registries' token lists: no stored publishing token
+      exists. Take the credential a publish job obtained and replay it from another workload, or
+      after its expiry: it is refused.
+    security_critical: true
+    notes: >-
+      Lesson answered: a long-lived publishing credential will leak or outlive its owner. No
+      lifetime bound is given; see REL-Q13.
+  - id: "REL-061"
+    title: "Every release credential is in an inventory with an owner and an expiry"
+    statement: >-
+      An inventory lists every credential that can take part in a release. Each entry names an
+      owner and an expiry.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 3"
+    spec_lines: [2520, 2520]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Enumerate the credentials configured on the release systems (registries, signing,
+      repository and environment settings) and compare with the inventory. Every credential has
+      an entry with a non-empty owner and an expiry date, and no entry is past its expiry.
+    security_critical: true
+  - id: "REL-062"
+    title: "The credential inventory is reviewed quarterly and on every maintainer change"
+    statement: >-
+      The release-credential inventory is reviewed once a quarter, and again whenever a
+      maintainer joins or leaves.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 3"
+    spec_lines: [2520, 2520]
+    kind: process
+    components: [release-pipeline, operations]
+    phase: "0"
+    edition: core
+    tunables:
+      credentialInventoryReview: "quarterly and on every maintainer change"
+    verification: >-
+      The review log shows a dated review in each quarter, and one dated after each change to
+      the maintainer list and before the next release.
+    security_critical: true
+  - id: "REL-063"
+    title: "Third-party actions and tools in CI are pinned by digest"
+    statement: >-
+      Every third-party action and tool that the pipeline runs is referenced by a content
+      digest. None is referenced by a tag or a branch that can move.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 4"
+    spec_lines: [2521, 2521]
+    kind: invariant
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Scan every workflow and build file. Each third-party action is referenced by a full commit
+      digest and each downloaded tool is verified against a recorded digest. A change that
+      introduces a tag reference fails a CI check.
+    security_critical: true
+    notes: "Lesson answered: a scanner in CI is part of the supply chain."
+  - id: "REL-064"
+    title: "A job that runs a third-party action or tool has no access to release credentials"
+    statement: >-
+      Any CI job that runs a third-party action or tool is unable to obtain a release
+      credential: it holds none and has no permission to request one.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 4"
+    spec_lines: [2521, 2521]
+    kind: invariant
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      For every job that runs a third-party action or tool, read its permissions and secrets: it
+      has no publishing or signing permission and no release secret. From inside such a job,
+      request a publishing credential: the request is refused.
+    security_critical: true
+  - id: "REL-065"
+    title: "A release tag needs the signatures of two maintainers"
+    statement: >-
+      A release tag is valid for release only when it carries the signatures of two maintainers.
+      A tag with one signature cannot be released.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 5"
+    spec_lines: [2522, 2522]
+    kind: invariant
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Push a release tag signed by one maintainer: the release gate refuses it. Push a tag with
+      two signatures by the same maintainer: refused. Push a tag signed by two different
+      maintainers: the gate proceeds.
+    security_critical: true
+    notes: "Lesson answered: one account should not be able to release. See REL-Q14."
+  - id: "REL-066"
+    title: "A release needs two maintainer approvals on the protected environment"
+    statement: >-
+      The protected environment from which a release is published lets the publish job run only
+      after two maintainers have approved it.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 5"
+    spec_lines: [2522, 2522]
+    kind: invariant
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Start a release with one approval on the protected environment: the publish job stays
+      blocked. Add a second approval from a different maintainer: it runs. The environment's
+      settings show a required-reviewer count of two.
+    security_critical: true
+  - id: "REL-067"
+    title: "A new version of a third-party dependency waits 72 hours before adoption"
+    statement: >-
+      A version of a third-party dependency cannot be adopted until 72 hours have passed since
+      that version was published.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 6"
+    spec_lines: [2523, 2523]
+    kind: limit
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    tunables:
+      dependencyAdoptionWait: "72 hours"
+    verification: >-
+      Open a change that moves a dependency to a version published less than 72 hours ago. A CI
+      check fails. The same change passes once the version is older than 72 hours.
+    security_critical: true
+    notes: >-
+      Lesson answered: malicious versions are usually caught within hours. Whether upstream
+      agentgateway is covered is open; see REL-Q5.
+  - id: "REL-068"
+    title: "Two maintainers can waive the 72-hour wait for a security fix"
+    statement: >-
+      The 72-hour wait on a new dependency version may be waived only for a security fix, and
+      only by two maintainers acting together.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 6"
+    spec_lines: [2523, 2523]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Open a change that adopts a dependency version younger than 72 hours with a waiver by one
+      maintainer: the check fails. With a waiver by two different maintainers that cites a
+      security fix: it passes, and the waiver is recorded.
+    security_critical: true
+    notes: "The record of a waiver and the test for a security fix are not stated; see REL-Q14."
+  - id: "REL-069"
+    title: "Dependencies are pinned by hash"
+    statement: >-
+      Every dependency of a build is pinned to a cryptographic hash of its content. A dependency
+      whose content does not match its pinned hash fails the build.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 7"
+    spec_lines: [2524, 2524]
+    kind: invariant
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the lock files: every dependency has a content hash. Serve a dependency with the
+      pinned version number but different content from a test mirror: the build fails on the
+      hash mismatch.
+    security_critical: true
+    notes: "Lesson answered: the payload ran from an interpreter start-up hook."
+  - id: "REL-070"
+    title: "The build fails on any start-up hook file that is not on an allowlist"
+    statement: >-
+      The build scans what it is about to package for files that an interpreter runs at
+      start-up. If it finds one that is not on the allowlist, the build fails.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 7"
+    spec_lines: [2524, 2524]
+    kind: behaviour
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Add a dependency fixture that installs an interpreter start-up hook file not on the
+      allowlist. The build fails and names the file. Add the file to the allowlist through
+      review: the build passes.
+    security_critical: true
+    notes: "The file kinds and the allowlist's location are not given; see REL-Q15."
+  - id: "REL-071"
+    title: "Images run with a read-only filesystem"
+    statement: >-
+      Every TatarusGate container image runs with its root filesystem mounted read-only.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 7"
+    spec_lines: [2524, 2524]
+    kind: deployment
+    components: [deployment, release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      In the reference deployment, read the security context of every TatarusGate container: the
+      root filesystem is read-only. From inside a running container, try to create a file
+      outside a declared writable volume: the write fails.
+    security_critical: true
+    notes: "Who enforces this is not said; see REL-Q15."
+  - id: "REL-072"
+    title: "Images contain no package manager"
+    statement: >-
+      No TatarusGate container image contains a package manager.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 7"
+    spec_lines: [2524, 2524]
+    kind: deployment
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Scan the filesystem of every release image for package manager executables and their
+      databases (system and language package managers). None is present. An image build that
+      adds one fails a CI check.
+    security_critical: true
+  - id: "REL-073"
+    title: "Build jobs have default-deny egress"
+    statement: >-
+      A build job can open outbound connections only to destinations that are explicitly
+      allowed. Every other outbound connection from a build job is blocked.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 8"
+    spec_lines: [2525, 2525]
+    kind: invariant
+    components: [release-pipeline, egress]
+    phase: "0"
+    edition: core
+    verification: >-
+      From a step inside a build job, connect to a host that is not on the job's allowlist: the
+      connection fails and the attempt is logged. A connection to an allowed host succeeds.
+    security_critical: true
+    notes: >-
+      Lesson answered: the payload stole whatever credentials it could reach. The allowlist is
+      not given; see REL-Q16.
+  - id: "REL-074"
+    title: "Running services have default-deny egress"
+    statement: >-
+      Every running TatarusGate service can open outbound connections only to destinations that
+      are explicitly allowed for it. Every other outbound connection is blocked.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 8"
+    spec_lines: [2525, 2525]
+    kind: invariant
+    components: [deployment, egress]
+    phase: "0"
+    edition: core
+    verification: >-
+      In the reference deployment, from each service's pod, connect to an external host that is
+      not on that service's allowlist: the connection is blocked. The shipped manifests contain
+      a default-deny egress policy for every service namespace.
+    security_critical: true
+  - id: "REL-075"
+    title: "No node that handles traffic holds a long-lived credential"
+    statement: >-
+      A node that handles traffic never stores a long-lived credential, in memory, on disk or in
+      its configuration.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 8"
+    spec_lines: [2525, 2525]
+    kind: invariant
+    components: [pep, engine, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      On a running node, list every secret mounted, every environment variable and every key the
+      processes hold. Each is short-lived and issued to that workload; no provider API key,
+      static cloud credential or static signing key is found. A manifest that mounts a static
+      secret into a node fails the deployment check.
+    security_critical: true
+    notes: "Line 1986 states the same rule. No lifetime bound is given; see REL-Q13."
+  - id: "REL-076"
+    title: "tatarusctl verify release checks the signature"
+    statement: >-
+      The command tatarusctl verify release checks the signature of the release artefact it is
+      given, and reports failure when the signature is missing or does not verify.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 9"
+    spec_lines: [2526, 2526]
+    kind: interface
+    components: [cli]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run tatarusctl verify release on a genuine artefact: it succeeds. Run it on the same
+      artefact with the signature removed, and with a signature from another identity: it fails
+      with a non-zero exit status in both cases.
+    security_critical: true
+    notes: >-
+      Lesson answered: consumers could not tell good from bad quickly. The command's interface
+      is not specified; see REL-Q17.
+  - id: "REL-077"
+    title: "tatarusctl verify release checks the source named in the provenance"
+    statement: >-
+      The command tatarusctl verify release checks the source that the artefact's provenance
+      names, and reports failure when it is not the expected source.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 9"
+    spec_lines: [2526, 2526]
+    kind: interface
+    components: [cli]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run tatarusctl verify release on a validly signed artefact whose provenance names a
+      repository other than the canonical one. It fails with a non-zero exit status and names
+      the source it found.
+    security_critical: true
+    notes: "The text does not say the command checks the tag and the builder; see REL-Q17."
+  - id: "REL-078"
+    title: "tatarusctl verify release checks the bill of materials"
+    statement: >-
+      The command tatarusctl verify release checks the artefact's bill of materials, and reports
+      failure when the bill of materials is missing or does not verify.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 9"
+    spec_lines: [2526, 2526]
+    kind: interface
+    components: [cli]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run tatarusctl verify release on an artefact whose bill of materials has been altered, and
+      on one with no bill of materials. It fails with a non-zero exit status in both cases.
+    security_critical: true
+  - id: "REL-079"
+    title: "The runbook verifies a running fleet against known-good digests within the hour"
+    statement: >-
+      The runbook for a release-pipeline compromise checks every running TatarusGate component
+      in a fleet against the list of known-good digests, and completes that check within the
+      hour.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > table row 9"
+    spec_lines: [2526, 2526]
+    kind: limit
+    components: [operations, cli]
+    phase: "3a"
+    edition: core
+    tunables:
+      fleetVerification: "within the hour"
+    verification: >-
+      On the reference deployment, replace one running image with one whose digest is not
+      known-good and start the runbook. The check covers every running component, flags the
+      replaced one and finishes in under one hour.
+    security_critical: true
+    notes: >-
+      The Operations runbook table gives the same figure, 1 hour (line 2429). Phase 3a is used
+      because the runbooks are delivered and rehearsed in Phase 3a.
+  - id: "REL-080"
+    title: "The pipeline is drilled twice a year with a build from the wrong source"
+    statement: >-
+      Twice a year the release pipeline is exercised by deliberately producing a build from a
+      source other than the canonical one and pushing it towards release.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > closing paragraph"
+    spec_lines: [2528, 2528]
+    kind: process
+    components: [release-pipeline, operations]
+    phase: "0"
+    edition: core
+    tunables:
+      pipelineDrill: "twice a year"
+    verification: >-
+      The drill log shows two drills in every twelve-month period, each with the wrong-source
+      build's digest and the results of the release gate and the admission check.
+    security_critical: true
+  - id: "REL-081"
+    title: "The release gate must refuse the drill's wrong-source build"
+    statement: >-
+      In the pipeline drill, the release gate refuses the build that was made from the wrong
+      source. A drill in which the gate lets it through has failed.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > closing paragraph"
+    spec_lines: [2528, 2528]
+    kind: behaviour
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the drill: build from a repository that is not the canonical one and submit the result
+      to the release gate. The gate refuses and nothing is published.
+    security_critical: true
+    notes: "Also the Phase 0 exit gate (line 2666)."
+  - id: "REL-082"
+    title: "A customer-side admission check must refuse the drill's wrong-source build"
+    statement: >-
+      In the pipeline drill, an admission check of the kind a customer runs refuses the build
+      that was made from the wrong source. A drill in which it is admitted has failed.
+    spec_ref: "Build and release integrity > Hardening the release pipeline > closing paragraph"
+    spec_lines: [2528, 2528]
+    kind: behaviour
+    components: [release-pipeline, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the drill: offer the wrong-source image to a cluster that applies the published
+      admission policy. The image is not admitted and no pod starts from it.
+    security_critical: true
+    notes: "Which environment stands for the customer side is not said; see REL-Q12."
+  - id: "REL-083"
+    title: "TatarusGate's own code is licensed under Apache-2.0"
+    statement: >-
+      The source code that the TatarusGate project writes is licensed under Apache-2.0.
+    spec_ref: "Build and release integrity > Licences > TatarusGate's own code is Apache-2.0"
+    spec_lines: [2532, 2532]
+    kind: invariant
+    components: [release-pipeline, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      The repository's LICENSE file is the Apache-2.0 text, every crate and package manifest
+      declares Apache-2.0, and a CI check fails on a first-party manifest that declares another
+      licence.
+    security_critical: false
+    notes: "The Product capabilities table labels the Core edition MIT (line 87); see REL-Q18."
+  - id: "REL-084"
+    title: "Dependencies come from a permissive licence allowlist enforced in CI"
+    statement: >-
+      A dependency may be used only if its licence is on an allowlist of permissive licences. CI
+      checks every dependency against the allowlist and fails on one that is not on it.
+    spec_ref: "Build and release integrity > Licences > Dependencies come from a permissive allowlist"
+    spec_lines: [2534, 2534]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Open a change that adds a dependency whose licence is not on the allowlist. The CI licence
+      check fails and names the dependency and its licence.
+    security_critical: false
+    notes: "The allowlist is not enumerated; see REL-Q18. The Roadmap places the licence gate in Phase 0 (line 2666)."
+  - id: "REL-085"
+    title: "Nothing under AGPL, SSPL, RSAL or BUSL ships"
+    statement: >-
+      No component licensed under AGPL, SSPL, RSAL or BUSL is included in anything TatarusGate
+      ships.
+    spec_ref: "Build and release integrity > Licences > Dependencies come from a permissive allowlist"
+    spec_lines: [2534, 2534]
+    kind: invariant
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Read the bill of materials of every release artefact. No component carries an AGPL, SSPL,
+      RSAL or BUSL licence. A test change that adds such a component fails CI.
+    security_critical: false
+  - id: "REL-086"
+    title: "Nothing under AGPL, SSPL, RSAL or BUSL is the only way to meet a runtime need"
+    statement: >-
+      No function that TatarusGate needs at run time depends solely on software licensed under
+      AGPL, SSPL, RSAL or BUSL. For every runtime need there is a way to meet it with
+      permissively licensed software.
+    spec_ref: "Build and release integrity > Licences > Dependencies come from a permissive allowlist"
+    spec_lines: [2534, 2534]
+    kind: invariant
+    components: [release-pipeline, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Install the product from the published manifests using only the components in its bill of
+      materials and the external services its documentation requires. Every required external
+      service has a permissively licensed option, and the acceptance tests pass with that option.
+    security_critical: false
+  - id: "REL-087"
+    title: "Valkey replaces Redis"
+    statement: >-
+      Where the product needs a Redis-compatible store it uses Valkey. Redis is not shipped and
+      is not required.
+    spec_ref: "Build and release integrity > Licences > Dependencies come from a permissive allowlist"
+    spec_lines: [2534, 2534]
+    kind: deployment
+    components: [state-store, release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      The deployment manifests and the bill of materials name Valkey and do not name Redis. The
+      acceptance tests that use the store pass against Valkey.
+    security_critical: false
+    notes: "The reason given is the licence rule of REL-085 and REL-086."
+  - id: "REL-088"
+    title: "TruffleHog and the Semgrep registry rules are not bundled"
+    statement: >-
+      TatarusGate does not bundle TruffleHog, and it does not bundle the rules of the Semgrep
+      registry, because of their licences.
+    spec_ref: "Build and release integrity > Licences > Dependencies come from a permissive allowlist"
+    spec_lines: [2534, 2534]
+    kind: non_goal
+    components: [release-pipeline]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Search the release images, the repository and the bill of materials. Neither TruffleHog
+      nor any Semgrep registry rule file is present.
+    security_critical: false
+    notes: "Whether a customer may plug either in is not said; see REL-Q18."
+  - id: "REL-089"
+    title: "Model weights are licence-checked separately from code dependencies"
+    statement: >-
+      The licence of every set of model weights is checked by a check of its own, apart from the
+      licence check on code dependencies.
+    spec_ref: "Build and release integrity > Licences > Model weights are checked separately"
+    spec_lines: [2536, 2536]
+    kind: process
+    components: [release-pipeline, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      CI has a job that reads the licence recorded for each model in the bundle and compares it
+      with the model licence rule. Adding a model with an unrecorded or disallowed licence fails
+      that job even when the code licence check passes.
+    security_critical: false
+    notes: "What performs the check and against which list is not said; see REL-Q19."
+  - id: "REL-090"
+    title: "The default model bundle holds Apache-2.0 and MIT models"
+    statement: >-
+      The models that ship in the default bundle are licensed under Apache-2.0 or MIT. No model
+      under any other terms is in the default bundle.
+    spec_ref: "Build and release integrity > Licences > Model weights are checked separately"
+    spec_lines: [2536, 2536]
+    kind: invariant
+    components: [release-pipeline, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Read the model entries in the bill of materials of the default bundle. Every one declares
+      Apache-2.0 or MIT, and the declared licence matches the model's published licence.
+    security_critical: false
+    notes: "Line 1212 names the models in the default bundle."
+  - id: "REL-091"
+    title: "Models under the Llama or Gemma terms are opt-in adapters the customer downloads"
+    statement: >-
+      A model released under the Llama terms or the Gemma terms is never shipped by TatarusGate.
+      It is supported only as an adapter that the customer chooses to enable, and the customer
+      downloads the weights.
+    spec_ref: "Build and release integrity > Licences > Model weights are checked separately"
+    spec_lines: [2536, 2536]
+    kind: deployment
+    components: [fast-path, release-pipeline]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Scan the release images and bundles: no weights under the Llama or Gemma terms are
+      present. A default installation loads none. Enabling the adapter without supplying the
+      weights fails with a message that the customer must download them.
+    security_critical: false
+    notes: >-
+      Line 1212 names Prompt Guard, Llama Guard and ShieldGemma. How a customer download is
+      pinned and verified is not said; see REL-Q19.
+  - id: "REL-092"
+    title: "FIPS is a separate build, not a run-time switch"
+    statement: >-
+      FIPS support is delivered as a build of its own. No setting at run time turns a standard
+      build into a FIPS build, because a run-time setting cannot change which cryptographic
+      module a binary links.
+    spec_ref: "Build and release integrity > FIPS > A separate build, not a switch"
+    spec_lines: [2540, 2540]
+    kind: invariant
+    components: [release-pipeline]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the standard and the FIPS binaries: they link different cryptographic modules. The
+      configuration reference has no setting that enables FIPS, and the standard build offers no
+      flag or environment variable that claims FIPS mode.
+    security_critical: false
+    notes: >-
+      The FIPS Linux build is listed under Enterprise (line 102) and is delivered in Phase 5 for
+      Release 2 (lines 2638 and 2672). The section itself assigns no edition; see REL-Q20.
+  - id: "REL-093"
+    title: "The FIPS build uses the AWS-LC FIPS module"
+    statement: >-
+      The cryptographic module that the FIPS build links is the AWS-LC FIPS module.
+    spec_ref: "Build and release integrity > FIPS > Pinned to a module that holds a certificate"
+    spec_lines: [2542, 2542]
+    kind: deployment
+    components: [release-pipeline]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the FIPS binary and its bill of materials: the linked cryptographic module is the
+      AWS-LC FIPS module, and the module's self-test runs at start-up.
+    security_critical: false
+  - id: "REL-094"
+    title: "The FIPS build pins the newest Rust binding whose module holds a certificate"
+    statement: >-
+      The FIPS build pins the newest Rust binding of AWS-LC whose linked module version holds a
+      NIST certificate. It does not take the newest binding when that binding links a module
+      version NIST has not yet certified.
+    spec_ref: "Build and release integrity > FIPS > Pinned to a module that holds a certificate"
+    spec_lines: [2542, 2542]
+    kind: process
+    components: [release-pipeline]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Read the FIPS build's lock file for the binding version and the module version it links.
+      Look that module version up in the NIST validated-modules list: it has an active
+      certificate. A change that moves the pin to a binding whose module has no certificate fails
+      a CI check.
+    security_critical: false
+    notes: "Binding, module version and certificate are not named; see REL-Q20."
+  - id: "REL-095"
+    title: "FIPS release notes name the certificate, module version, operating environment and approved mode"
+    statement: >-
+      The release notes of a FIPS build state four things: the certificate the module holds, the
+      module version, the operating environment the module was tested on, and the approved mode
+      in which the build runs.
+    spec_ref: "Build and release integrity > FIPS > Pinned to a module that holds a certificate"
+    spec_lines: [2542, 2542]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Read the release notes of a FIPS build: all four items are present, the module version
+      equals the one in the lock file, and the certificate named lists that module version and
+      operating environment.
+    security_critical: false
+  - id: "REL-096"
+    title: "A cryptographic inventory ships with every release"
+    statement: >-
+      Every release ships a cryptographic inventory that lists each algorithm, key size and
+      library the product uses and states where each is used.
+    spec_ref: "Build and release integrity > FIPS > Pinned to a module that holds a certificate"
+    spec_lines: [2542, 2542]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      The release artefacts include the inventory. Each entry has an algorithm, a key size, a
+      library and a place of use. Search the source for calls into cryptographic libraries: each
+      algorithm found has an entry.
+    security_critical: false
+    notes: >-
+      The sentence sits under the FIPS heading, so phase and edition follow the FIPS build. It
+      may be meant for every release of both editions; see REL-Q20.
+  - id: "REL-097"
+    title: "Using a validated module does not make TatarusGate a validated product"
+    statement: >-
+      TatarusGate does not claim to be a FIPS-validated product. The only claim is that the FIPS
+      build links a validated cryptographic module.
+    spec_ref: "Build and release integrity > FIPS > Scope is stated plainly"
+    spec_lines: [2544, 2544]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Search the documentation, release notes and marketing text in the repository. None says
+      TatarusGate is FIPS validated, certified or compliant as a product; each mention of FIPS
+      says the build links a validated module.
+    security_critical: false
+    notes: "Lines 198 and 2555 state the same limit."
+  - id: "REL-098"
+    title: "Cryptography done outside the validated module is not covered"
+    statement: >-
+      The FIPS claim covers only cryptography performed by the validated module. Cryptography
+      that TatarusGate performs outside that module is stated as not covered.
+    spec_ref: "Build and release integrity > FIPS > Scope is stated plainly"
+    spec_lines: [2544, 2544]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The FIPS release notes and the cryptographic inventory mark every use of cryptography as
+      inside or outside the validated module, and the documentation says the uses outside it are
+      not covered by the certificate.
+    security_critical: false
+    notes: "Which uses fall outside the module is not listed; see REL-Q20."
+  - id: "REL-099"
+    title: "FIPS builds are Linux only"
+    statement: >-
+      A FIPS build is produced for Linux and for no other operating system.
+    spec_ref: "Build and release integrity > FIPS > Scope is stated plainly"
+    spec_lines: [2544, 2544]
+    kind: deployment
+    components: [release-pipeline]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      List the artefacts of a FIPS release: every one targets Linux. The build configuration
+      refuses to produce a FIPS build for another operating system.
+    security_critical: false
+    notes: "Distributions and architectures are not named; see REL-Q20."

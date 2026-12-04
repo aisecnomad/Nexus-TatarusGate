@@ -1,0 +1,1972 @@
+schema_version: 1
+section: "Delegation"
+prefix: "DEL"
+spec_lines: [541, 696]
+issues:
+  - id: "DEL-Q1"
+    description: >-
+      The text says "The Configuration reference tab lists every claim" and "The Configuration reference
+      tab gives its fields in full" for the txn record. That tab is not part of the converted document.
+    spec_lines: [593, 684]
+    impact: >-
+      The complete claim list (names, types, which are mandatory) and the full txn record schema (field
+      names, types, encodings) cannot be fixed. The token example, the claims table and the eight-row txn
+      table are the only fields known. The configuration names and defaults for the tree lifetime and the
+      renewal window are also not given anywhere in this section.
+  - id: "DEL-Q2"
+    description: >-
+      Rule 10 names a setting only for the edge-started root limit (rootsPerUserHour, marked proposed).
+      The limit of 20 self-started roots an hour is given as a default with no setting name, and "per Registry
+      entry" gives no field name. The 60 an hour limit is stated "for each user and for each client" under
+      one setting name, which does not say whether those are two independent counters or one combined key.
+    spec_lines: [621, 621]
+    impact: >-
+      An implementer cannot name the two settings, cannot tell whether the per-user and per-client counters
+      are independent, and cannot tell whether the 20 an hour default carries the "(proposed)" status.
+  - id: "DEL-Q3"
+    description: >-
+      Pending approvals are limited to three and "repeated denials suspend the tree", but the number of
+      denials that counts as repeated, the window over which they are counted, how a suspended tree is
+      resumed (or whether it only expires) and whether the suspension raises a finding are not stated.
+    spec_lines: [695, 695]
+    impact: >-
+      The denial threshold and the suspension semantics cannot be implemented or tested exactly.
+  - id: "DEL-Q4"
+    description: >-
+      Exchange rule 11 keys the approval obligation on "a tool whose registry effect is destructive", and says
+      "the backend, or the enforcement point in front of it, refuses the tool" without the approval scope. The
+      text does not define the set of Registry effect values here, how the destructive scope is named, or which
+      of the backend and the enforcement point is the required enforcer in a given deployment.
+    spec_lines: [623, 623]
+    impact: >-
+      An implementer cannot decide the scope naming scheme for destructive tools or who must carry the
+      refusal when both are possible, and cannot tell whether "destructive" is a subset of the high-impact
+      action classes.
+  - id: "DEL-Q5"
+    description: >-
+      The scope challenge returned when a call needs more than its parent holds (rule 9) is not specified:
+      no status code, header, error code or body shape is given. Only invalid_target is named, for rule 3.
+    spec_lines: [619, 619]
+    impact: >-
+      The wire format of the scope challenge cannot be implemented interoperably.
+  - id: "DEL-Q6"
+    description: >-
+      The text says the Token Service can also sign with RS256 "for a backend that can verify nothing else",
+      but does not say how that is configured (per backend, per audience or per issuer), who may enable it,
+      or how it is reconciled with "each issuer's algorithm and keys are pinned" (one algorithm or a set).
+    spec_lines: [549, 549]
+    impact: >-
+      The pinning data model (single algorithm per issuer versus an allowed set) and the enabling mechanism
+      for RS256 are undecided.
+  - id: "DEL-Q7"
+    description: >-
+      cnf carries an SVID thumbprint (RFC 8705) or a DPoP key (RFC 9449). The text does not say which form a
+      token receives in default mode versus high-assurance mode, nor how a DPoP-bound token is presented
+      when the presenter is an enforcement point rather than the agent.
+    spec_lines: [590, 617]
+    impact: >-
+      The rule for choosing the cnf form per request, and how its key is bound in each mode, is undecided.
+  - id: "DEL-Q8"
+    description: >-
+      Several rules depend on facts the section does not define how to establish: that a user's session has
+      ended (rule 5), that a shared_mutable agent "serves more than one user" (taint window paragraph), and
+      that a scheduled-work entry is "declared" (per_request row, rule 10). The mechanisms live elsewhere or
+      nowhere in this document.
+    spec_lines: [611, 657]
+    impact: >-
+      The inputs for session end, multi-user serving and the scheduled-work declaration field cannot be
+      implemented from this section alone.
+  - id: "DEL-Q9"
+    description: >-
+      The refusal in "What spends a hop" "raises a finding against the entry". The finding record, its
+      severity, where it is stored and which component raises it are not stated here. The Registry and the
+      egress point belong to earlier phases than the findings loop with the discovery scanner (Phase 5).
+    spec_lines: [642, 642]
+    impact: >-
+      The phase and component that must raise the finding, and its schema, cannot be decided from this section.
+  - id: "DEL-Q10"
+    description: >-
+      The adapter path (the Token Service applies the rules, then exchanges at the enterprise IdP through
+      an adapter) is stated without naming which adapters exist or how scope, audience and actor chain map
+      onto the IdP's exchange. The capability table lists Entra, Okta, Ping, AWS and Google Cloud STS
+      federation adapters as Enterprise additions, while Core has standard OIDC.
+    spec_lines: [547, 547]
+    impact: >-
+      Which edition ships the adapter path, and the mapping of the Token Service's constraints onto each
+      IdP's exchange, are undecided.
+  - id: "DEL-Q11"
+    description: >-
+      Rule 10 says the Token Service "mints no token toward" a per_request entry that declares scheduled
+      work "for such a tree" (a tree a user started). The text does not say whether the refusal covers only
+      direct exchanges toward that entry or also exchanges toward any workload it reaches, nor what error
+      the caller receives.
+    spec_lines: [621, 621]
+    impact: >-
+      The scope of the refusal and its error code cannot be tested exactly.
+  - id: "DEL-Q12"
+    description: >-
+      The text states a 15 minute default for the tree lifetime with an 8 hour ceiling, and separately a
+      15 minute renewal window and a 15 minute taint window. It does not say whether the 15 minute tree
+      default and the 8 hour ceiling are settable per route, per Registry entry or globally, or whether a
+      renewal can extend a tree beyond its txn record.
+    spec_lines: [611, 676]
+    impact: >-
+      The configuration surface for the tree lifetime and its relation to renewal cannot be decided.
+requirements:
+  - id: "DEL-001"
+    title: "Authority only narrows at every hop"
+    statement: >-
+      At every delegation hop the Token Service exchanges the caller's token for a new token that names one
+      target, never carries more scope than the token it replaces, and lives at most 60 seconds.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [543, 543]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Exchange a token for scope S at audience A, then request the next hop with a larger scope, a second
+      target and a requested lifetime above 60 seconds. The larger scope and second target are refused and
+      any issued token has exp minus iat of 60 or less and a scope that is a subset of S.
+    security_critical: true
+  - id: "DEL-002"
+    title: "A delegation record at the Token Service bounds the tree as a whole"
+    statement: >-
+      The Token Service keeps a delegation record (the txn record) for every tree and uses it to bound the
+      tree as a whole, in addition to the limits on each token.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [543, 543]
+    kind: behaviour
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint a root token and inspect the Token Service database for a txn record keyed by the token's txn
+      claim. Delete or expire the record and confirm no further exchange for that txn succeeds even though
+      an unexpired token for it exists.
+    security_critical: true
+  - id: "DEL-003"
+    title: "The human stays in sub and each agent is added to act"
+    statement: >-
+      Along a delegation chain the human principal remains in the sub claim, and each agent that acts is
+      added to the act claim rather than replacing sub.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [543, 543]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Decode every token in a three-hop chain started by user Alice. sub is identical in all tokens and the
+      nested act chain grows by exactly one actor per token when an actor is added.
+    security_critical: true
+  - id: "DEL-004"
+    title: "Delegation tree and txn definition; taint, budgets and revocation are keyed to the tree"
+    statement: >-
+      A delegation tree is the set of every token that descends from one request at entry. The txn claim
+      identifies the tree. Taint, budgets and revocation are all keyed to the tree.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [545, 545]
+    kind: definition
+    components: [token-service, revocation]
+    phase: "1"
+    edition: n/a
+    verification: >-
+      Start two requests from the same user. They receive different txn values. A revocation, a budget
+      charge or a taint flag applied to one txn has no effect on the other.
+    security_critical: false
+  - id: "DEL-005"
+    title: "A session is one user sign-in at the edge and may start many trees"
+    statement: >-
+      A session is one user sign-in at the edge. One session can start many delegation trees.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [545, 545]
+    kind: definition
+    components: [pep, token-service]
+    phase: "1"
+    edition: n/a
+    verification: >-
+      Sign in once and send two independent requests. The txn records of both name the same session and
+      carry different txn values.
+    security_critical: false
+  - id: "DEL-006"
+    title: "The IdP token never passes the edge and is exchanged at once"
+    statement: >-
+      The first token comes from the enterprise IdP. It never travels past the edge, which exchanges it at
+      once for a token minted by the Token Service.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [547, 547]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present an IdP access token at the edge, then capture traffic on every internal hop. The IdP token
+      string appears on no connection beyond the edge, and downstream requests carry only Token Service
+      tokens.
+    security_critical: true
+  - id: "DEL-007"
+    title: "Every later token is minted by the Token Service with RFC 8693 semantics"
+    statement: >-
+      Every token after the first is minted by the TatarusGate Token Service inside the trust domain,
+      following RFC 8693 token exchange semantics.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [547, 547]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a standard RFC 8693 exchange request (grant type token-exchange, subject token, actor token,
+      resource) to the Token Service and confirm a conforming response. Check that the iss of every
+      non-first token is the Token Service issuer.
+    security_critical: false
+  - id: "DEL-008"
+    title: "Rationale: the product runs its own token service"
+    statement: >-
+      The specification states two reasons for the product's own token service: most enterprise IdPs do
+      not implement both RFC 8693 and RFC 8707, and no IdP enforces the exchange rules of this section.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [547, 547]
+    kind: claim
+    components: [token-service, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the shipped documentation for this stated rationale and confirm no deployment guide tells
+      operators that the IdP alone enforces the exchange rules.
+    security_critical: false
+  - id: "DEL-009"
+    title: "Where the target trusts only the enterprise IdP, rules apply first then an IdP exchange through an adapter"
+    statement: >-
+      When a target trusts only the enterprise IdP, the Token Service applies the exchange rules first and
+      only then performs the exchange at that IdP through an adapter.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [547, 547]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: both
+    verification: >-
+      Configure a target that trusts only a test IdP. Request an exchange that violates a rule (for
+      example a second resource). The Token Service refuses it and makes no call to the IdP. A valid
+      request produces exactly one IdP exchange call after the rules pass.
+    security_critical: true
+    notes: "The capability table lists Entra, Okta, Ping and cloud STS federation adapters as Enterprise additions; standard OIDC is Core. See DEL-Q10."
+  - id: "DEL-010"
+    title: "Access tokens are RFC 9068 JWTs of type at+jwt with an actor chain, signed with ES256"
+    statement: >-
+      The access token is a JWT access token under RFC 9068 with type at+jwt, carries an actor chain and
+      is signed with ES256.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [549, 549]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Decode a minted token. The header alg is ES256 and typ is at+jwt, and the act claim holds the actor
+      chain. The signature verifies against the pinned issuer key.
+    security_critical: false
+  - id: "DEL-011"
+    title: "RS256 is available for backends that can verify nothing else"
+    statement: >-
+      The Token Service can also sign with RS256, which RFC 9068 requires every conforming server to
+      support, for a backend that cannot verify any other algorithm.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [549, 549]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Configure a backend that supports only RS256 and request a token for it. The token header alg is
+      RS256 and the backend verifies it. For a backend not so configured the header alg stays ES256.
+    security_critical: false
+    notes: "See DEL-Q6 for how RS256 is enabled and pinned."
+  - id: "DEL-012"
+    title: "Issuer algorithm and keys are pinned; other, symmetric or none algorithms are refused"
+    statement: >-
+      Each issuer's algorithm and keys are pinned. A token whose header names a different algorithm, a
+      symmetric algorithm or the algorithm none is refused.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [549, 549]
+    kind: invariant
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present tokens with header alg HS256, none, RS256 for an ES256-pinned issuer, and ES256 signed by an
+      unpinned key. Each is refused. Only the pinned algorithm with a pinned key is accepted.
+    security_critical: true
+  - id: "DEL-013"
+    title: "A token whose header does not give type at+jwt is refused"
+    statement: >-
+      A resource server refuses a token whose header does not carry the type at+jwt, so that a JWT of
+      another kind cannot pass as an access token.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [549, 549]
+    kind: invariant
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present a correctly signed JWT with typ JWT, with typ absent and with typ id_token+jwt. All are
+      refused. The same token with typ at+jwt is accepted.
+    security_critical: true
+  - id: "DEL-014"
+    title: "The token is not an IETF Transaction Token"
+    statement: >-
+      The delegation token is not an IETF Transaction Token. It borrows only the draft's txn claim name.
+    spec_ref: "Delegation > introduction"
+    spec_lines: [549, 549]
+    kind: claim
+    components: [token-service, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Search the documentation and conformance claims for any statement that the token conforms to the
+      IETF Transaction Tokens draft. None exists, and the docs state that only the claim name is shared.
+    security_critical: false
+  - id: "DEL-015"
+    title: "sub is the originating principal and never changes down the tree"
+    statement: >-
+      The sub claim is the originating principal and is identical in every token of the tree.
+    spec_ref: "Delegation > The token > Claim table > sub"
+    spec_lines: [582, 582]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Perform an exchange that attempts to supply a different subject (a different user's token as actor
+      or a changed sub). The request is refused or the issued token keeps the original sub.
+    security_critical: true
+  - id: "DEL-016"
+    title: "For user-started work sub is an opaque identifier mapped once from the IdP issuer and subject"
+    statement: >-
+      For work a user started, sub is an opaque identifier that the Token Service maps once from the IdP's
+      issuer and subject. It is never an e-mail address or a name.
+    spec_ref: "Delegation > The token > Claim table > sub"
+    spec_lines: [582, 582]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Sign in the same IdP user twice. Both trees carry the same opaque sub. Scan the token for the user's
+      e-mail and display name. Neither appears. A user from a different issuer with the same IdP subject
+      string receives a different sub.
+    security_critical: true
+  - id: "DEL-017"
+    title: "For scheduled runs sub is the owning service identity"
+    statement: >-
+      For scheduled runs, sub is the identity of the owning service.
+    spec_ref: "Delegation > The token > Claim table > sub"
+    spec_lines: [582, 582]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a scheduled root for a workload entry that declares scheduled work. The minted token's sub is
+      the owning service identity and no user identifier appears.
+    security_critical: false
+  - id: "DEL-018"
+    title: "client_id is the Registry entry of the current actor"
+    statement: >-
+      The client_id claim names the registered client that asked for the token, which is the Registry
+      entry of the current actor. The claim is present because RFC 9068 requires it.
+    spec_ref: "Delegation > The token > Claim table > client_id"
+    spec_lines: [583, 583]
+    kind: interface
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint a token for actor finops-coordinator. client_id equals that actor's Registry entry. A token with
+      no client_id is rejected by the conformance suite.
+    security_critical: false
+  - id: "DEL-019"
+    title: "act is the verified SPIFFE ID of the immediate caller with earlier actors nested inside"
+    statement: >-
+      The act claim holds the verified SPIFFE ID of the immediate caller as the current actor. Earlier
+      actors are nested inside it.
+    spec_ref: "Delegation > The token > Claim table > act"
+    spec_lines: [584, 584]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Decode the third token of a chain. act.sub is the immediate caller's SPIFFE ID and act.act.sub is the
+      earlier actor's, as in the specification's example.
+    security_critical: true
+  - id: "DEL-020"
+    title: "aud is exactly one backend as its canonical HTTPS resource URI"
+    statement: >-
+      The aud claim names exactly one backend, as its canonical HTTPS resource URI. It never names a
+      virtual endpoint that fronts several backends.
+    spec_ref: "Delegation > The token > Claim table > aud"
+    spec_lines: [585, 585]
+    kind: invariant
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Request a token for a resource URI that is a virtual endpoint fronting two backends, and a request
+      carrying an aud array. Both are refused. A token for one canonical HTTPS URI is issued.
+    security_critical: true
+  - id: "DEL-021"
+    title: "The backend's SPIFFE ID is pinned separately at the TLS layer"
+    statement: >-
+      The backend's SPIFFE ID is pinned at the TLS layer, separately from the aud claim.
+    spec_ref: "Delegation > The token > Claim table > aud"
+    spec_lines: [585, 585]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Point an aud URI at a backend whose certificate carries a different SPIFFE ID than the pinned one.
+      The enforcement point's TLS handshake fails and the call is not sent.
+    security_critical: true
+  - id: "DEL-022"
+    title: "txn is the root delegation ID, minted once and copied unchanged; it is the key the kill switch revokes"
+    statement: >-
+      The txn claim is the root delegation ID, minted once at entry and copied unchanged to every
+      descendant token. It is the key the kill switch revokes.
+    spec_ref: "Delegation > The token > Claim table > txn"
+    spec_lines: [586, 586]
+    kind: invariant
+    components: [token-service, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Walk a three-hop chain and confirm txn is identical in all tokens. Revoke that txn and confirm all
+      its tokens are refused by every enforcement point and no new token is minted.
+    security_critical: true
+  - id: "DEL-023"
+    title: "txn also travels in trace baggage"
+    statement: >-
+      The txn value also travels in trace baggage.
+    spec_ref: "Delegation > The token > Claim table > txn"
+    spec_lines: [586, 586]
+    kind: interface
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request through a two-hop chain and inspect the W3C baggage header at each hop. It carries
+      the tree's txn value.
+    security_critical: false
+  - id: "DEL-024"
+    title: "scope states what the hop may do at the target"
+    statement: >-
+      The scope claim states what this hop may do at this target.
+    spec_ref: "Delegation > The token > Claim table > scope"
+    spec_lines: [587, 587]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint a token with scope ledger:read for the finance tool audience and confirm that the backend
+      refuses an operation outside that scope.
+    security_critical: false
+  - id: "DEL-025"
+    title: "hops_left counts the further delegations to an agent that are allowed"
+    statement: >-
+      The hops_left claim is the number of further delegations to an agent that are still allowed.
+    spec_ref: "Delegation > The token > Claim table > hops_left"
+    spec_lines: [588, 588]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint the first token for a tree with the default budget. hops_left is 2. After one delegation to an
+      agent the next token carries 1.
+    security_critical: false
+  - id: "DEL-026"
+    title: "pod_uid is the pod instance of the current actor as SPIRE attested it"
+    statement: >-
+      The pod_uid claim carries the pod instance of the current actor as SPIRE attested it.
+    spec_ref: "Delegation > The token > Claim table > pod_uid"
+    spec_lines: [589, 589]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint a token for a pod and compare pod_uid with the pod UID in the SPIRE attestation. They match.
+      Restart the pod and confirm a new token carries the new pod_uid.
+    security_critical: true
+  - id: "DEL-027"
+    title: "cnf names the key the presenter must prove"
+    statement: >-
+      The cnf claim names the key the presenter must prove: an SVID thumbprint under RFC 8705 or a DPoP
+      key under RFC 9449.
+    spec_ref: "Delegation > The token > Claim table > cnf"
+    spec_lines: [590, 590]
+    kind: interface
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present a valid token over a connection whose client certificate thumbprint differs from cnf
+      x5t#S256. It is refused. The same token over the matching certificate is accepted.
+    security_critical: true
+    notes: "See DEL-Q7."
+  - id: "DEL-028"
+    title: "approval claim appears only on a token for an approved call and holds the signed digest H"
+    statement: >-
+      The approval claim is present only on a token minted for an approved call and carries the digest H
+      that the approver signed.
+    spec_ref: "Delegation > The token > Claim table > approval"
+    spec_lines: [591, 591]
+    kind: interface
+    components: [token-service, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Mint a token for an ordinary call and confirm the claim is absent. Mint one for an approved call and
+      confirm approval equals the digest H of the approver's signed assertion.
+    security_critical: true
+  - id: "DEL-029"
+    title: "Tokens also carry the standard claims iss, iat, exp and jti"
+    statement: >-
+      Every token also carries the standard claims iss, iat, exp and jti.
+    spec_ref: "Delegation > The token > Claim table"
+    spec_lines: [593, 593]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Decode a sample of minted tokens. Each has iss, iat, exp and jti, with exp minus iat at most 60.
+    security_critical: false
+    notes: "The full claim list is in the Configuration reference tab, which is not in the document. See DEL-Q1."
+  - id: "DEL-030"
+    title: "Policy decides on sub, the current actor and scope only; the nested chain is audit evidence"
+    statement: >-
+      Policy decisions use sub, the current actor and scope only. The nested actor chain is evidence for
+      audit, as RFC 8693 defines it, and is not used to decide.
+    spec_ref: "Delegation > The token > Policy and personal data"
+    spec_lines: [595, 595]
+    kind: invariant
+    components: [engine, token-service]
+    phase: "2"
+    edition: core
+    verification: >-
+      Evaluate two requests that differ only in the nested earlier actors of act. The policy decision is
+      identical, and the decision record shows only sub, current actor and scope as inputs.
+    security_critical: true
+  - id: "DEL-031"
+    title: "Taint is live state, looked up at decision time and never frozen into a claim"
+    statement: >-
+      Taint is looked up at decision time and is never written into a token claim.
+    spec_ref: "Delegation > The token > Policy and personal data"
+    spec_lines: [595, 595]
+    kind: invariant
+    components: [engine, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Decode tokens minted before and after a tree becomes tainted. Neither carries a taint claim. A
+      decision made after tainting reflects the new taint using the same earlier token.
+    security_critical: true
+  - id: "DEL-032"
+    title: "No personal data in the token; the sub-to-person map is kept encrypted in the Token Service"
+    statement: >-
+      No personal data travels in the token. The map from sub to the person at the IdP is kept in the
+      Token Service, encrypted and under its own access rule.
+    spec_ref: "Delegation > The token > Policy and personal data"
+    spec_lines: [595, 595]
+    kind: invariant
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Search minted tokens for the test user's e-mail, name and IdP subject. None appear. Inspect the
+      Token Service database and confirm the mapping column is encrypted and readable only with the
+      dedicated access role.
+    security_critical: true
+  - id: "DEL-033"
+    title: "Receipts and telemetry carry the same opaque sub value"
+    statement: >-
+      Receipts and telemetry carry the same opaque sub value as the token and no personal identifier.
+    spec_ref: "Delegation > The token > Policy and personal data"
+    spec_lines: [595, 595]
+    kind: invariant
+    components: [receipt-wal, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run a request and compare sub in the token, the receipt and the trace attributes. They are equal
+      and none contains the user's e-mail or name.
+    security_critical: true
+  - id: "DEL-034"
+    title: "The token carries no tenant claim"
+    statement: >-
+      Tokens carry no tenant claim. A tenant is a namespace.
+    spec_ref: "Delegation > The token > Tenancy"
+    spec_lines: [597, 597]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Decode tokens minted for several tenants. No claim names a tenant.
+    security_critical: true
+  - id: "DEL-035"
+    title: "The enforcement point derives the tenant from the route namespace and the actor's SPIFFE namespace"
+    statement: >-
+      An enforcement point takes the tenant from what it has already verified: the namespace of the route
+      the call arrived on and the namespace in the actor's SPIFFE ID.
+    spec_ref: "Delegation > The token > Tenancy"
+    spec_lines: [597, 597]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a call on a route in namespace A from an actor whose SPIFFE ID is in namespace B. The
+      enforcement point resolves the tenant from the verified route and actor namespaces and does not use
+      any request-supplied value.
+    security_critical: true
+  - id: "DEL-036"
+    title: "Nothing in a header or body can name a tenant"
+    statement: >-
+      No header or body field can name or change the tenant.
+    spec_ref: "Delegation > The token > Tenancy"
+    spec_lines: [597, 597]
+    kind: invariant
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send requests with headers and body fields such as tenant or namespace set to another tenant's
+      name. The resolved tenant is unchanged.
+    security_critical: true
+  - id: "DEL-037"
+    title: "A token cannot be replayed on another tenant's route; exchange only for assigned namespaces"
+    statement: >-
+      A token is good for one audience and one key, so it cannot be replayed on another tenant's route.
+      An enforcement point can exchange only for the namespaces assigned to it.
+    spec_ref: "Delegation > The token > Tenancy"
+    spec_lines: [597, 597]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Replay a tenant A token on tenant B's route and request an exchange from an enforcement point for a
+      namespace not assigned to it. Both are refused.
+    security_critical: true
+  - id: "DEL-038"
+    title: "The Token Service refuses any exchange that breaks an exchange rule"
+    statement: >-
+      The Token Service refuses any exchange that breaks one of the twelve exchange rules.
+    spec_ref: "Delegation > Exchange rules"
+    spec_lines: [601, 601]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      For each of rules 1 to 12 submit an exchange that violates only that rule and confirm a refusal,
+      with no token minted.
+    security_critical: true
+  - id: "DEL-039"
+    title: "Rule 1 Actor pinning: act.sub is the caller's verified SPIFFE ID"
+    statement: >-
+      act.sub is the caller's verified SPIFFE ID and is never a shared client ID.
+    spec_ref: "Delegation > Exchange rules > 1 Actor pinning"
+    spec_lines: [603, 603]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Request an exchange naming a shared client ID or another workload's SPIFFE ID as the actor. It is
+      refused. The issued token's act.sub equals the verified peer SPIFFE ID.
+    security_critical: true
+  - id: "DEL-040"
+    title: "Rule 1: the earlier chain is nested unchanged and sub is preserved"
+    statement: >-
+      The earlier actor chain is nested unchanged inside the new act claim and sub is preserved.
+    spec_ref: "Delegation > Exchange rules > 1 Actor pinning"
+    spec_lines: [603, 603]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Compare the act chain and sub of a parent and its child token. The parent's act is byte-for-byte the
+      nested act of the child and sub is equal.
+    security_critical: true
+  - id: "DEL-041"
+    title: "Rule 2 Only the audience exchanges"
+    statement: >-
+      Only the receiver named in aud can exchange a token for the next hop. The actor in the exchange must
+      be the registered identity of the token's aud. cnf binds the token to the sender and aud names the
+      receiver.
+    spec_ref: "Delegation > Exchange rules > 2 Only the audience exchanges"
+    spec_lines: [605, 605]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Take a token with aud for workload W and attempt the exchange from a sibling workload that captured
+      it. The exchange is refused. The exchange from W succeeds.
+    security_critical: true
+  - id: "DEL-042"
+    title: "Rule 3 Single target: exactly one resource or invalid_target"
+    statement: >-
+      An exchange request names exactly one resource under RFC 8707. No resource, or more than one, fails
+      with invalid_target.
+    spec_ref: "Delegation > Exchange rules > 3 Single target"
+    spec_lines: [607, 607]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send exchanges with zero resource parameters and with two. Each returns the error invalid_target.
+      One resource succeeds.
+    security_critical: true
+  - id: "DEL-043"
+    title: "Rule 4 Scope narrows to a subset of the parent and the policy maximum"
+    statement: >-
+      The child scope is a subset of the parent's scope and of the policy maximum for that actor and
+      target.
+    spec_ref: "Delegation > Exchange rules > 4 Scope narrows"
+    spec_lines: [609, 609]
+    kind: invariant
+    components: [token-service, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Request a child scope that is within the parent's but above the policy maximum for the actor and
+      target, and one inside the maximum but outside the parent's. Both are refused.
+    security_critical: true
+  - id: "DEL-044"
+    title: "Rule 4: a tree's reachable target set is fixed at the root and can only shrink"
+    statement: >-
+      The set of targets a tree may reach is fixed at its root and can only shrink.
+    spec_ref: "Delegation > Exchange rules > 4 Scope narrows"
+    spec_lines: [609, 609]
+    kind: invariant
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Attempt an exchange for a target outside the root's target set and an operation that adds a target
+      to the stored set. Both fail. A shrink of the set is accepted and is not reversible.
+    security_critical: true
+  - id: "DEL-045"
+    title: "Rule 5: a token lives 60 seconds at most"
+    statement: >-
+      A token lives 60 seconds at most.
+    spec_ref: "Delegation > Exchange rules > 5 Short tokens, bounded trees"
+    spec_lines: [611, 611]
+    kind: limit
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Request tokens with lifetimes of 30, 60 and 120 seconds. No issued token has exp minus iat above 60.
+    security_critical: true
+  - id: "DEL-046"
+    title: "Rule 5: tree lifetime follows its txn record, 15 minutes by default and 8 hours at most"
+    statement: >-
+      The tree lives as long as its txn record: 15 minutes by default and 8 hours at most.
+    spec_ref: "Delegation > Exchange rules > 5 Short tokens, bounded trees"
+    spec_lines: [611, 611]
+    kind: limit
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a tree with default settings and confirm the record expires at 15 minutes and no token is
+      minted afterwards. Configure the longest allowed value and confirm that a value above 8 hours is
+      rejected.
+    security_critical: true
+    notes: "See DEL-Q12 for the missing setting names."
+  - id: "DEL-047"
+    title: "Rule 5: a tree a user started never outlives that user's session"
+    statement: >-
+      A tree that a user started never outlives that user's session.
+    spec_ref: "Delegation > Exchange rules > 5 Short tokens, bounded trees"
+    spec_lines: [611, 611]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      End the user's session at the IdP while a tree is live with record time remaining. The next exchange
+      or renewal for the tree is refused.
+    security_critical: true
+    notes: "See DEL-Q8."
+  - id: "DEL-048"
+    title: "Rule 5: a workload renews by proving its identity again while the record is live"
+    statement: >-
+      While the txn record is live, a workload gets a fresh token by proving its identity again, within
+      the limits of default and high-assurance modes.
+    spec_ref: "Delegation > Exchange rules > 5 Short tokens, bounded trees"
+    spec_lines: [611, 611]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Renew a token after 60 seconds with a valid identity proof while the record is live and confirm a
+      new token. Renew after the record has expired and confirm refusal.
+    security_critical: true
+  - id: "DEL-049"
+    title: "Rule 6: hops_left drops by one when the callee is registered as an agent, whatever the protocol"
+    statement: >-
+      hops_left drops by one whenever the callee is registered as an agent, whatever the wire protocol.
+    spec_ref: "Delegation > Exchange rules > 6 Hop budget"
+    spec_lines: [613, 613]
+    kind: behaviour
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Delegate to an agent over A2A, then over MCP, then over plain HTTP. Each child token has hops_left
+      one lower than its parent.
+    security_critical: true
+  - id: "DEL-050"
+    title: "Rule 6: at zero hops the caller can use tools and models but cannot delegate"
+    statement: >-
+      When hops_left is zero the caller can still use tools and models but cannot delegate to an agent.
+    spec_ref: "Delegation > Exchange rules > 6 Hop budget"
+    spec_lines: [613, 613]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      With hops_left 0 request a token toward an agent callee and refuse it, then request tokens toward a
+      tool server and a model and confirm they are issued.
+    security_critical: true
+  - id: "DEL-051"
+    title: "Rule 6: the default hop budget is 2 and the ceiling is 3"
+    statement: >-
+      The default hop budget is 2 and the ceiling is 3.
+    spec_ref: "Delegation > Exchange rules > 6 Hop budget"
+    spec_lines: [613, 613]
+    kind: limit
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a tree with no override and read hops_left, which is 2. Configure a budget of 4 and confirm
+      it is rejected. A budget of 3 is accepted.
+    security_critical: true
+  - id: "DEL-052"
+    title: "Rule 7: txn is copied unchanged"
+    statement: >-
+      The txn value is copied unchanged into every token minted in the tree.
+    spec_ref: "Delegation > Exchange rules > 7 Live lineage"
+    spec_lines: [615, 615]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Request an exchange that supplies a different txn. It is refused or the issued token carries the
+      parent's txn.
+    security_critical: true
+  - id: "DEL-053"
+    title: "Rule 7: nothing is minted for a revoked or expired txn"
+    statement: >-
+      Nothing is minted for a txn that is revoked or expired.
+    spec_ref: "Delegation > Exchange rules > 7 Live lineage"
+    spec_lines: [615, 615]
+    kind: invariant
+    components: [token-service, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Revoke a txn and attempt an exchange with an otherwise valid token. The exchange is refused. Repeat
+      after the record expires.
+    security_critical: true
+  - id: "DEL-054"
+    title: "Rule 8: every delegation token carries cnf; unbound tokens are never issued"
+    statement: >-
+      Every delegation token carries cnf. Unbound tokens are never issued.
+    spec_ref: "Delegation > Exchange rules > 8 Key binding"
+    spec_lines: [617, 617]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Attempt an exchange from a caller that presents no proof key. No token is issued. Inspect all tokens
+      from a test run and confirm each has cnf.
+    security_critical: true
+  - id: "DEL-055"
+    title: "Rule 8: tokens bound to an old SVID stop working when it rotates"
+    statement: >-
+      When an SVID rotates, tokens bound to the old certificate stop working. Such tokens are at most 60
+      seconds old and the workload exchanges again.
+    spec_ref: "Delegation > Exchange rules > 8 Key binding"
+    spec_lines: [617, 617]
+    kind: behaviour
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Rotate a workload's SVID and present a token bound to the old certificate over the new one. It is
+      refused. The workload re-exchanges and the new token works.
+    security_critical: true
+  - id: "DEL-056"
+    title: "Rule 9: a child never holds more than its parent"
+    statement: >-
+      A child can never hold more than its parent.
+    spec_ref: "Delegation > Exchange rules > 9 No widening"
+    spec_lines: [619, 619]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Compare scope, target set, hops_left and lifetime between parent and child across a property-based
+      sample of exchanges. No child exceeds its parent on any dimension.
+    security_critical: true
+  - id: "DEL-057"
+    title: "Rule 9: more access comes by scope challenge or approval and is a grant bound to one request"
+    statement: >-
+      When a call needs more than the token holds, the gateway returns a scope challenge or opens an
+      approval. The human's answer is a new grant bound to that one request.
+    spec_ref: "Delegation > Exchange rules > 9 No widening"
+    spec_lines: [619, 619]
+    kind: behaviour
+    components: [pep, token-service, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Call a tool needing more scope than the token holds and observe a scope challenge or an approval
+      ticket. After approval the minted grant works only for the digest of that request. A repeat with
+      changed arguments is refused.
+    security_critical: true
+    notes: "See DEL-Q5 for the undefined scope-challenge format."
+  - id: "DEL-058"
+    title: "Rule 10: a root a workload starts for itself is linked to the trees it serves"
+    statement: >-
+      A root that a workload starts for itself is linked to the trees it is serving, as the workload's
+      declared state isolation prescribes.
+    spec_ref: "Delegation > Exchange rules > 10 Roots are linked"
+    spec_lines: [621, 621]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      For each stateIsolation value, have a workload start its own root while serving trees and check
+      that the txn record lists the links the table in the stateIsolation section prescribes.
+    security_critical: true
+  - id: "DEL-059"
+    title: "Rule 10: a linked root inherits the taint flags of its parents"
+    statement: >-
+      A linked root inherits the taint flags of the trees it is linked to.
+    spec_ref: "Delegation > Exchange rules > 10 Roots are linked"
+    spec_lines: [621, 621]
+    kind: invariant
+    components: [token-service, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Taint a parent tree with untrusted_content and start a linked root. The root's decisions treat it as
+      carrying untrusted_content, and a high-impact call in it requires what a tainted tree requires.
+    security_critical: true
+  - id: "DEL-060"
+    title: "Rule 10: a linked root inherits the approver exclusions of its parents"
+    statement: >-
+      A linked root inherits the approver exclusions of the trees it is linked to.
+    spec_ref: "Delegation > Exchange rules > 10 Roots are linked"
+    spec_lines: [621, 621]
+    kind: invariant
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Exclude user U as approver in a parent tree. Request approval by U for a call in a linked root. The
+      Token Service refuses the approval.
+    security_critical: true
+  - id: "DEL-061"
+    title: "Rule 10: a kill of a parent reaches its linked roots"
+    statement: >-
+      A kill of a parent tree reaches every root linked to it.
+    spec_ref: "Delegation > Exchange rules > 10 Roots are linked"
+    spec_lines: [621, 621]
+    kind: invariant
+    components: [token-service, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Revoke the parent txn and confirm that exchanges and tokens for the linked root are refused at
+      enforcement points within the kill-drill bound.
+    security_critical: true
+  - id: "DEL-062"
+    title: "Rule 10: a linked root has no budget of its own and stops when any linked tree runs out"
+    statement: >-
+      A linked root has no budget of its own. Its hops, calls and spend are charged to every tree it is
+      linked to, and it stops when any one of those trees runs out.
+    spec_ref: "Delegation > Exchange rules > 10 Roots are linked"
+    spec_lines: [621, 621]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Link a root to two trees, one with a single call left. Make one call from the root and confirm both
+      trees are charged. Make a second call and confirm the root is refused although the other tree has
+      budget left.
+    security_critical: true
+  - id: "DEL-063"
+    title: "Rule 10: a workload may start 20 roots an hour by default, set per Registry entry"
+    statement: >-
+      A workload may start 20 roots of its own an hour by default. The cap is set per Registry entry.
+    spec_ref: "Delegation > Exchange rules > 10 Roots are linked"
+    spec_lines: [621, 621]
+    kind: limit
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start 20 self-started roots in an hour from one workload and confirm the 21st is refused. Change the
+      Registry entry cap and confirm the new value applies.
+    security_critical: true
+    notes: "No setting name is given. See DEL-Q2."
+  - id: "DEL-064"
+    title: "Rule 10: roots the edge starts for a user's request do not count against the workload cap"
+    statement: >-
+      A root that the edge starts for a user's request does not count against a workload's cap of
+      self-started roots.
+    spec_ref: "Delegation > Exchange rules > 10 Roots are linked"
+    spec_lines: [621, 621]
+    kind: behaviour
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Exhaust a workload's self-started root cap, then have the edge start user-request roots. They are
+      not refused on account of that cap.
+    security_critical: false
+  - id: "DEL-065"
+    title: "Rule 10: edge roots are limited to 60 an hour for each user and each client"
+    statement: >-
+      Roots that the edge starts are limited to 60 an hour for each user and for each client.
+    spec_ref: "Delegation > Exchange rules > 10 Roots are linked"
+    spec_lines: [621, 621]
+    kind: limit
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    tunables:
+      rootsPerUserHour: "60 (proposed)"
+    verification: >-
+      As one user, start 60 roots in an hour and confirm the 61st is refused. Repeat for a single client
+      across several users.
+    security_critical: true
+    notes: "See DEL-Q2 on whether the user and client counters are independent."
+  - id: "DEL-066"
+    title: "Rule 10: no token toward a scheduled-work per_request entry for a user-started tree"
+    statement: >-
+      A per_request entry that declares scheduled work, and so may start a root with no parent, serves no
+      tree that a user started. The Token Service mints no token toward it for such a tree.
+    spec_ref: "Delegation > Exchange rules > 10 Roots are linked"
+    spec_lines: [621, 621]
+    kind: invariant
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Declare scheduled work on a per_request entry, then request an exchange toward it within a
+      user-started tree. The Token Service refuses. A tree rooted by the scheduler's own identity can
+      reach it.
+    security_critical: true
+    notes: "See DEL-Q11."
+  - id: "DEL-067"
+    title: "Rule 11: the mint verifies approvals itself, marks them used and writes H into the token"
+    statement: >-
+      For a tool whose registry effect is destructive, and for any call that policy held for approval, the
+      exchange carries the digest H and every signed approval. The Token Service verifies each assertion
+      itself, marks it used and writes H into the token.
+    spec_ref: "Delegation > Exchange rules > 11 Approvals are checked at the mint"
+    spec_lines: [623, 623]
+    kind: invariant
+    components: [token-service, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Exchange for a destructive tool with no approval, with a forged assertion and with a valid one. Only
+      the valid one mints, the token's approval claim is H, and a second use of the same assertion is
+      refused.
+    security_critical: true
+    notes: "See DEL-Q4."
+  - id: "DEL-068"
+    title: "Rule 11: no mint toward an external sink for a tainted tree holding sensitive data without approval"
+    statement: >-
+      The Token Service reads the tree's authoritative taint record. It refuses to mint toward an external
+      sink for a tree that is tainted and holds sensitive data, unless an approval is attached.
+    spec_ref: "Delegation > Exchange rules > 11 Approvals are checked at the mint"
+    spec_lines: [623, 623]
+    kind: invariant
+    components: [token-service, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Taint a tree with untrusted content and sensitive data. An exchange toward an external sink without
+      approval is refused. With a valid approval it mints. An untainted tree is unaffected.
+    security_critical: true
+  - id: "DEL-069"
+    title: "Rule 11: a destructive tool has its own scope that only an approved token receives"
+    statement: >-
+      A destructive tool has a scope of its own. Only a token that carries approval receives that scope,
+      and the backend, or the enforcement point in front of it, refuses the tool without it.
+    spec_ref: "Delegation > Exchange rules > 11 Approvals are checked at the mint"
+    spec_lines: [623, 623]
+    kind: invariant
+    components: [token-service, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Present a token without approval to a destructive tool. The enforcement point or backend refuses.
+      Request the destructive scope in an exchange without approval and confirm it is not granted.
+    security_critical: true
+    notes: "See DEL-Q4."
+  - id: "DEL-070"
+    title: "Rule 11: a named approver group excludes the user in sub and owners of agents in the chain"
+    statement: >-
+      Where policy names an approver group, the Token Service refuses an approver who is the user in sub
+      or the owner of an agent in the actor chain, of the call's own tree or of any tree that a linked
+      root is linked to.
+    spec_ref: "Delegation > Exchange rules > 11 Approvals are checked at the mint"
+    spec_lines: [623, 623]
+    kind: invariant
+    components: [token-service, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit approvals from the sub user, an owner of an agent in the actor chain, and an owner of an
+      agent in a tree linked to the call's linked root. Each is refused. An unrelated member of the group
+      is accepted.
+    security_critical: true
+  - id: "DEL-071"
+    title: "Rule 12: narrowing is checked on typed grants"
+    statement: >-
+      Narrowing is checked on typed grants made of the tool, the resource, the action and its constraints.
+    spec_ref: "Delegation > Exchange rules > 12 A scope means something only at its audience"
+    spec_lines: [625, 625]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Offer a child grant that has the same tool but a wider resource or looser constraint than the
+      parent's. It is refused as widening.
+    security_critical: true
+  - id: "DEL-072"
+    title: "Rule 12: scope strings are never compared or copied across audiences"
+    statement: >-
+      Scope strings are never compared across audiences. Two services that happen to use the same string
+      grant nothing to each other, and a scope is never copied from a token for one audience into a token
+      for another.
+    spec_ref: "Delegation > Exchange rules > 12 A scope means something only at its audience"
+    spec_lines: [625, 625]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Hold a token for audience A with scope read. Request an exchange for audience B that asks for scope
+      read. The grant is decided from B's typed grants and policy, not from the string match to A's token.
+    security_critical: true
+  - id: "DEL-073"
+    title: "A tree may make 200 calls by default"
+    statement: >-
+      A call budget bounds each tree: a tree may make 200 calls by default.
+    spec_ref: "Delegation > Exchange rules > call budget"
+    spec_lines: [627, 627]
+    kind: limit
+    components: [token-service]
+    phase: "1"
+    edition: core
+    tunables:
+      callsPerTxn: "200"
+    verification: >-
+      Make 200 calls in one tree and confirm the 201st is refused. Set callsPerTxn to a different value and
+      confirm the new bound applies.
+    security_critical: true
+  - id: "DEL-074"
+    title: "Rejected alternative: child tokens are not capped at the parent's remaining lifetime"
+    statement: >-
+      The design does not cap each child token at its parent's remaining lifetime with a ceiling of 120
+      seconds, because that would end every tree within two minutes and no workflow with a model call can
+      meet it. The tree lifetime is set by the txn record and each token stays short.
+    spec_ref: "Delegation > Exchange rules > rejected alternative"
+    spec_lines: [629, 629]
+    kind: non_goal
+    components: [token-service]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Run a workflow of 5 minutes with a model call in a tree with a 15 minute record. The tree is not cut
+      off at 2 minutes, and no token exceeds 60 seconds.
+    security_critical: false
+  - id: "DEL-075"
+    title: "Hop spending follows what the callee is, never how it is reached"
+    statement: >-
+      The hop budget limits how far authority travels between reasoning systems. Whether a delegation
+      spends a hop follows what the callee is, never how it is reached, so an agent exposed as an MCP tool
+      server does not extend a chain for free.
+    spec_ref: "Delegation > What spends a hop"
+    spec_lines: [633, 633]
+    kind: invariant
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Expose an agent entry as an MCP tool server and call it. The call spends a hop exactly as an A2A
+      call to the same agent does.
+    security_critical: true
+  - id: "DEL-076"
+    title: "An agent callee spends a hop"
+    statement: >-
+      A callee that the Registry records as an agent spends a hop, over A2A, MCP or plain HTTP.
+    spec_ref: "Delegation > What spends a hop > table row Agent"
+    spec_lines: [637, 637]
+    kind: behaviour
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a registered agent over each of the three protocols and confirm hops_left drops by one each
+      time.
+    security_critical: true
+  - id: "DEL-077"
+    title: "A tool server marked agentic: true spends a hop"
+    statement: >-
+      A tool server marked agentic: true, because it calls a model or an agent itself, spends a hop. It
+      is reached over MCP or OpenAPI.
+    spec_ref: "Delegation > What spends a hop > table row agentic tool server"
+    spec_lines: [638, 638]
+    kind: behaviour
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a tool server with agentic: true in the Registry. The child token's hops_left is one lower. A
+      call with hops_left 0 is refused.
+    security_critical: true
+  - id: "DEL-078"
+    title: "A plain tool server does not spend a hop"
+    statement: >-
+      A tool server not marked agentic spends no hop, over MCP or OpenAPI.
+    spec_ref: "Delegation > What spends a hop > table row Tool server"
+    spec_lines: [639, 639]
+    kind: behaviour
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a non-agentic tool server and confirm the child token keeps the parent's hops_left, as the
+      finance tool call in the specification's example does.
+    security_critical: false
+  - id: "DEL-079"
+    title: "A model callee does not spend a hop"
+    statement: >-
+      A call to a model through a provider's API spends no hop.
+    spec_ref: "Delegation > What spends a hop > table row Model"
+    spec_lines: [640, 640]
+    kind: behaviour
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a registered model route and confirm hops_left is unchanged in the child token.
+    security_critical: false
+  - id: "DEL-080"
+    title: "Egress refuses a model route or agent for a server not registered as agentic"
+    statement: >-
+      A tool server reaches the outside only through the egress enforcement point. The egress point refuses
+      a model route or an agent to any server that is not registered as agentic.
+    spec_ref: "Delegation > What spends a hop"
+    spec_lines: [642, 642]
+    kind: invariant
+    components: [egress, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      From a tool server registered as non-agentic, send a call to a model provider and to an agent
+      endpoint through egress. Both are refused. A server registered agentic: true is allowed.
+    security_critical: true
+  - id: "DEL-081"
+    title: "The refusal of an undeclared agentic call raises a finding against the entry"
+    statement: >-
+      When egress refuses a model or agent call from a server that is not registered as agentic, the
+      refusal raises a finding against that Registry entry.
+    spec_ref: "Delegation > What spends a hop"
+    spec_lines: [642, 642]
+    kind: behaviour
+    components: [egress, registry, discovery-scanner]
+    phase: "5"
+    edition: core
+    verification: >-
+      Trigger the refusal in DEL-080 and confirm that a finding naming the Registry entry is recorded.
+    security_critical: false
+    notes: "The phase is the one in which the findings loop exists; see DEL-Q9."
+  - id: "DEL-082"
+    title: "How far root linking reaches depends on what the workload keeps between requests"
+    statement: >-
+      Linking exists so that an agent cannot shed taint, a budget, an approver exclusion or a kill by
+      starting a fresh tree. How far linking reaches depends on the state the workload keeps between
+      requests, so that one user's request does not taint or stop another user's work on a shared pod.
+    spec_ref: "Delegation > Roots and state isolation"
+    spec_lines: [646, 646]
+    kind: behaviour
+    components: [token-service, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a shared pod with per_request isolation, taint one user's tree and confirm the other user's
+      concurrent tree is unaffected. With shared_mutable, confirm the taint window reaches it.
+    security_critical: true
+  - id: "DEL-083"
+    title: "Every agent and MCP server entry must declare stateIsolation"
+    statement: >-
+      Every agent and MCP server entry declares stateIsolation. The field is mandatory.
+    spec_ref: "Delegation > Roots and state isolation"
+    spec_lines: [648, 648]
+    kind: invariant
+    components: [registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Submit an agent entry and an MCP server entry without stateIsolation. Both are flagged as missing
+      the mandatory field and are treated per DEL-085.
+    security_critical: true
+  - id: "DEL-084"
+    title: "Two reviewers sign stateIsolation with the entry's grants"
+    statement: >-
+      Two reviewers sign the stateIsolation declaration together with the entry's grants.
+    spec_ref: "Delegation > Roots and state isolation"
+    spec_lines: [648, 648]
+    kind: process
+    components: [registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Change stateIsolation on an entry with a single reviewer signature. The Registry refuses it. With
+      two distinct reviewer signatures it is accepted.
+    security_critical: true
+  - id: "DEL-085"
+    title: "An entry without stateIsolation is treated as shared_mutable"
+    statement: >-
+      An entry that lacks stateIsolation is treated as shared_mutable.
+    spec_ref: "Delegation > Roots and state isolation"
+    spec_lines: [648, 648]
+    kind: behaviour
+    components: [registry, token-service, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Load an entry without stateIsolation and confirm the Token Service and Engine apply the
+      shared_mutable behaviour, including the taint window and the high-impact route refusal.
+    security_critical: true
+  - id: "DEL-086"
+    title: "per_txn_pod: one pod serves one tree and is bound to it"
+    statement: >-
+      For per_txn_pod the workload declares that one pod instance serves one tree and is destroyed
+      afterwards. Taint, budgets and kills attach to the tree, the pod is bound to it, and a root the
+      workload starts itself is linked to that tree.
+    spec_ref: "Delegation > Roots and state isolation > table row per_txn_pod"
+    spec_lines: [652, 652]
+    kind: behaviour
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run a per_txn_pod workload, start a self-started root inside it, and confirm the root is linked to
+      that one tree only and the pod is bound to the tree's txn.
+    security_critical: true
+  - id: "DEL-087"
+    title: "single_user: tree plus a taint window on (sub, pod_uid); roots linked to every live tree"
+    statement: >-
+      For single_user the workload declares that one instance serves one user and keeps that user's state
+      between requests. Taint, budgets and kills attach to the tree plus a taint window on the pair (sub,
+      pod_uid). A root the workload starts itself is linked to every live tree on that instance and to
+      its taint window.
+    spec_ref: "Delegation > Roots and state isolation > table row single_user"
+    spec_lines: [653, 653]
+    kind: behaviour
+    components: [token-service, engine, registry]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Serve two trees of one user on one instance. Taint the first. A new tree on that instance inherits
+      untrusted_content within the window, and a self-started root links to both live trees.
+    security_critical: true
+  - id: "DEL-088"
+    title: "per_request: tree only, concurrent trees never share taint, budgets or kills"
+    statement: >-
+      For per_request the workload keeps nothing between requests and keeps concurrent requests apart.
+      Taint, budgets and kills attach to the tree only, and concurrent trees on one pod never share
+      taint, budgets or kills. A root the workload starts itself must name its parent txn and present a
+      live token of that tree, and is then linked to it.
+    spec_ref: "Delegation > Roots and state isolation > table row per_request"
+    spec_lines: [654, 654]
+    kind: behaviour
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run two concurrent trees on one per_request pod. Taint, budget spend and a kill on one do not
+      affect the other. A self-started root that names no parent, or a parent with an expired token, is
+      refused.
+    security_critical: true
+  - id: "DEL-089"
+    title: "per_request: a root with no parent is accepted only where the entry declares scheduled work"
+    statement: >-
+      A per_request workload may start a root with no parent only where its entry declares scheduled work.
+    spec_ref: "Delegation > Roots and state isolation > table row per_request"
+    spec_lines: [654, 654]
+    kind: invariant
+    components: [token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a parentless root from a per_request workload whose entry declares no scheduled work. It is
+      refused. With scheduled work declared it is accepted.
+    security_critical: true
+  - id: "DEL-090"
+    title: "shared_mutable: tree plus a taint window on the replica; roots linked to all live trees on it"
+    statement: >-
+      For shared_mutable, requests can reach state left by other requests. Taint, budgets and kills attach
+      to the tree plus a taint window on the replica. A root the workload starts itself is linked to every
+      live tree on the replica and to its taint window.
+    spec_ref: "Delegation > Roots and state isolation > table row shared_mutable"
+    spec_lines: [655, 655]
+    kind: behaviour
+    components: [token-service, engine, registry]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Serve trees of two users on one replica, taint one, and confirm trees reaching the replica inherit
+      untrusted_content within the window and a self-started root links to every live tree on it.
+    security_critical: true
+  - id: "DEL-091"
+    title: "The taint window lasts 15 minutes by default"
+    statement: >-
+      A taint window lasts 15 minutes by default.
+    spec_ref: "Delegation > Roots and state isolation > taint window"
+    spec_lines: [657, 657]
+    kind: limit
+    components: [engine, registry]
+    phase: "3b"
+    edition: core
+    tunables:
+      taintWindow: "15 minutes"
+    verification: >-
+      Taint an instance and confirm a new tree reaching it at minute 14 inherits untrusted_content and a
+      tree at minute 16 does not, with default settings.
+    security_critical: true
+  - id: "DEL-092"
+    title: "A Registry entry can lengthen the taint window but never shorten it"
+    statement: >-
+      A Registry entry can lengthen the taint window but never shorten it. The Engine applies the longer
+      of the entry's value and the platform baseline's.
+    spec_ref: "Delegation > Roots and state isolation > taint window"
+    spec_lines: [657, 657]
+    kind: invariant
+    components: [engine, registry]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Set an entry's taintWindow to 5 minutes and to 30 minutes. With a 15 minute baseline the Engine
+      applies 15 and 30 minutes respectively.
+    security_critical: true
+  - id: "DEL-093"
+    title: "Inside the taint window every tree reaching the instance inherits untrusted_content"
+    statement: >-
+      Inside the taint window, every tree that reaches the instance inherits the untrusted_content flag.
+    spec_ref: "Delegation > Roots and state isolation > taint window"
+    spec_lines: [657, 657]
+    kind: invariant
+    components: [engine, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Taint a shared_mutable replica and start new trees on it inside the window. Each has
+      untrusted_content set before its first decision.
+    security_critical: true
+  - id: "DEL-094"
+    title: "High-impact routes refuse a shared_mutable agent that serves more than one user"
+    statement: >-
+      High-impact routes refuse a shared_mutable agent that serves more than one user.
+    spec_ref: "Delegation > Roots and state isolation > taint window"
+    spec_lines: [657, 657]
+    kind: invariant
+    components: [engine, pep, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Route a call to a high-impact tool through a shared_mutable agent serving two users. It is refused.
+      The same agent serving one user, or a per_request agent, is not refused on this ground.
+    security_critical: true
+    notes: "See DEL-Q8."
+  - id: "DEL-095"
+    title: "A stateIsolation declaration is a claim about code the gateway cannot verify"
+    statement: >-
+      A declaration of stateIsolation is a claim about code. The gateway cannot see inside a process, so
+      a workload whose code is compromised can move content between the trees it serves, whatever it
+      declared. This exposure belongs to the workload row of the threat model.
+    spec_ref: "Delegation > Roots and state isolation > Two points"
+    spec_lines: [661, 661]
+    kind: residual_risk
+    components: [registry, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm that the threat model lists this exposure in the workload row and that the documentation does
+      not claim the gateway verifies a declaration.
+    security_critical: true
+  - id: "DEL-096"
+    title: "An injected model acts only through its runtime, so the taint rules hold"
+    statement: >-
+      An injected model acts only through its runtime, which keeps each request in its own tree, so the
+      taint rules hold for model-driven compromise. A deployment that cannot accept the code-compromise
+      exposure runs the agent as per_txn_pod.
+    spec_ref: "Delegation > Roots and state isolation > Two points"
+    spec_lines: [661, 661]
+    kind: claim
+    components: [registry, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Check that deployment guidance names per_txn_pod as the choice for deployments that cannot accept
+      the exposure in DEL-095.
+    security_critical: false
+  - id: "DEL-097"
+    title: "Scheduled work belongs in its own workload with its own identity"
+    statement: >-
+      Scheduled work belongs in its own workload. For an agent that serves several users, a root with no
+      parent should never be able to follow a user's request, which running the schedule under its own
+      identity guarantees. Exchange rule 10 enforces the separation.
+    spec_ref: "Delegation > Roots and state isolation > Two points"
+    spec_lines: [663, 663]
+    kind: deployment
+    components: [token-service, registry, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Deploy a multi-user agent with its scheduler as a separate workload under a distinct SPIFFE ID.
+      Confirm the scheduler's parentless roots cannot receive a token toward the user-serving agent for
+      a user's tree (rule 10).
+    security_critical: true
+  - id: "DEL-098"
+    title: "Default mode: the enforcement point proves the actor from the mutual-TLS peer it verified"
+    statement: >-
+      In default mode the enforcement point proves who the actor is, from the mutual-TLS peer it
+      verified, through the enforcement point's own authenticated call to the Token Service. Default mode
+      is required for nothing and is the floor.
+    spec_ref: "Delegation > Default and high-assurance modes > table, default mode"
+    spec_lines: [669, 672]
+    kind: behaviour
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make an exchange through an enforcement point and confirm the actor in the issued token is the
+      verified mutual-TLS peer SPIFFE ID, and the call to the Token Service is authenticated as the
+      enforcement point.
+    security_critical: true
+  - id: "DEL-099"
+    title: "High-assurance mode: the agent itself proves the actor by direct exchange over mutual TLS"
+    statement: >-
+      In high-assurance mode the agent itself proves who the actor is. One permitted way is a direct
+      exchange from the agent to the Token Service over mutual TLS.
+    spec_ref: "Delegation > Default and high-assurance modes > table, high-assurance mode"
+    spec_lines: [671, 672]
+    kind: behaviour
+    components: [token-service, sdk, sidecar]
+    phase: "1"
+    edition: core
+    verification: >-
+      Perform an exchange directly from an agent to the Token Service over mutual TLS with the agent's
+      own SVID and confirm acceptance as an agent-proven exchange.
+    security_critical: true
+  - id: "DEL-100"
+    title: "High-assurance mode: DPoP or RFC 9421 proof bound to target, body hash, token hash, time and nonce"
+    statement: >-
+      The other permitted high-assurance proof is a proof of possession bound to the request: DPoP or an
+      HTTP message signature (RFC 9421) made with the agent's SVID key over the target, the body hash, the
+      hash of the token presented with it, the time and a nonce.
+    spec_ref: "Delegation > Default and high-assurance modes > table, how"
+    spec_lines: [672, 672]
+    kind: interface
+    components: [token-service, sdk]
+    phase: "1"
+    edition: core
+    verification: >-
+      Build a proof that omits each of target, body hash, token hash, time and nonce in turn. Each proof
+      is rejected. A complete proof is accepted.
+    security_critical: true
+  - id: "DEL-101"
+    title: "High-assurance proofs are checked against a replay cache"
+    statement: >-
+      The Token Service checks each proof of possession against a replay cache.
+    spec_ref: "Delegation > Default and high-assurance modes > table, how"
+    spec_lines: [672, 672]
+    kind: behaviour
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Submit the same valid proof twice. The second submission is refused as a replay.
+    security_critical: true
+  - id: "DEL-102"
+    title: "A proof cannot be replayed for another target, body, token or later renewal"
+    statement: >-
+      In high-assurance mode a compromised enforcement point can do nothing beyond the request in hand. A
+      proof cannot be replayed for another target, another body, another token or a later renewal.
+    spec_ref: "Delegation > Default and high-assurance modes > table, what a compromised enforcement point can do"
+    spec_lines: [673, 673]
+    kind: invariant
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Capture a valid proof, then replay it with a changed target, a changed body, a different token and
+      at a later renewal. Each is refused.
+    security_critical: true
+  - id: "DEL-103"
+    title: "Default mode exposure: a compromised enforcement point can renew trees it served within the window"
+    statement: >-
+      In default mode a compromised enforcement point can renew tokens for trees it has served, within the
+      renewal window.
+    spec_ref: "Delegation > Default and high-assurance modes > table, what a compromised enforcement point can do"
+    spec_lines: [673, 673]
+    kind: residual_risk
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      With a test enforcement point holding a captured tree, confirm that renewals succeed inside the
+      renewal window and fail after it closes, and that the threat model records this exposure.
+    security_critical: true
+  - id: "DEL-104"
+    title: "High-assurance mode is required for high-impact routes and for exchanges by delegated agents"
+    statement: >-
+      High-assurance mode is required for every route to a high-impact tool and for every exchange made
+      by an agent that another agent delegated to.
+    spec_ref: "Delegation > Default and high-assurance modes > table, required for"
+    spec_lines: [674, 674]
+    kind: invariant
+    components: [token-service, pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make a default-mode exchange for a high-impact route and, separately, an exchange by a delegated
+      agent without agent proof. Both are refused. Agent-proven exchanges succeed.
+    security_critical: true
+  - id: "DEL-105"
+    title: "Renewal window: the enforcement point's word is accepted for 15 minutes at most"
+    statement: >-
+      In default mode the Token Service accepts an enforcement point's word for a tree for at most 15
+      minutes.
+    spec_ref: "Delegation > Default and high-assurance modes > The renewal window"
+    spec_lines: [676, 676]
+    kind: limit
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      After a root, make default-mode exchanges for a tree for 15 minutes and confirm that the next one
+      after 15 minutes is refused without agent proof.
+    security_critical: true
+  - id: "DEL-106"
+    title: "The window opens at the root and reopens each time the agent proves possession itself"
+    statement: >-
+      The renewal window opens at the root and reopens each time the agent proves possession itself.
+    spec_ref: "Delegation > Default and high-assurance modes > The renewal window"
+    spec_lines: [676, 676]
+    kind: behaviour
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Perform an agent-proven exchange at minute 10 and confirm default-mode exchanges are accepted until
+      minute 25. An enforcement-point exchange does not reopen the window.
+    security_critical: true
+  - id: "DEL-107"
+    title: "When the window closes the next exchange or renewal needs the agent's own proof"
+    statement: >-
+      When the renewal window closes, the next exchange or renewal needs the agent's own proof.
+    spec_ref: "Delegation > Default and high-assurance modes > The renewal window"
+    spec_lines: [676, 676]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      After window close, attempt a default-mode renewal and observe refusal. A proof-of-possession
+      renewal succeeds.
+    security_critical: true
+  - id: "DEL-108"
+    title: "A compromised enforcement point holds a served tree for 15 minutes at most"
+    statement: >-
+      A compromised enforcement point holds a tree it has served for 15 minutes at most. The earlier
+      design allowed up to 8 hours.
+    spec_ref: "Delegation > Default and high-assurance modes > The renewal window"
+    spec_lines: [676, 676]
+    kind: residual_risk
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Exercise a simulated compromised enforcement point on a tree started at time zero and confirm that
+      it cannot obtain tokens after minute 15 without an agent proof.
+    security_critical: true
+  - id: "DEL-109"
+    title: "A tree running over 15 minutes needs an agent that can prove itself via the SDK or a sidecar"
+    statement: >-
+      A tree that runs longer than 15 minutes needs an agent that can prove itself, through the SDK or a
+      boundary sidecar in its pod.
+    spec_ref: "Delegation > Default and high-assurance modes > The renewal window"
+    spec_lines: [676, 676]
+    kind: deployment
+    components: [sdk, sidecar, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run a 20 minute tree with an agent using the SDK to prove possession and confirm it continues. A
+      tree whose agent cannot prove itself stops at the 15 minute window close.
+    security_critical: false
+    notes: "The boundary sidecar itself arrives in Phase 4; the SDK path is assumed to be available from Phase 1."
+  - id: "DEL-110"
+    title: "High-assurance cost is one signature and one verification per exchange, published at the Phase 1 exit"
+    statement: >-
+      The cost of high-assurance mode is one signature at the agent and one verification at the Token
+      Service per exchange. Both are measured and published at the Phase 1 exit.
+    spec_ref: "Delegation > Default and high-assurance modes"
+    spec_lines: [678, 678]
+    kind: process
+    components: [token-service, sdk, release-pipeline]
+    phase: "1"
+    edition: core
+    verification: >-
+      At the Phase 1 exit confirm a published measurement of the signature and verification cost, and
+      check by trace that each exchange performs exactly one of each.
+    security_critical: false
+  - id: "DEL-111"
+    title: "A bearer JWT-SVID passed through the enforcement point is not accepted as proof"
+    statement: >-
+      A bearer JWT-SVID passed through the enforcement point as the actor token is not accepted as proof,
+      because the enforcement point could capture and replay it.
+    spec_ref: "Delegation > Default and high-assurance modes"
+    spec_lines: [678, 678]
+    kind: invariant
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Submit an exchange whose actor token is a bearer JWT-SVID forwarded by an enforcement point. It is
+      refused as proof of the actor.
+    security_critical: true
+  - id: "DEL-112"
+    title: "The Token Service is a separate process from the data plane"
+    statement: >-
+      The Token Service runs as a separate process from the data plane.
+    spec_ref: "Delegation > Default and high-assurance modes"
+    spec_lines: [680, 680]
+    kind: deployment
+    components: [token-service, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect the deployed topology and process list. The Token Service signing keys are not mapped into
+      any data-plane process.
+    security_critical: true
+  - id: "DEL-113"
+    title: "A compromised enforcement point exchanges only tokens that passed through it and only for assigned scope"
+    statement: >-
+      A compromised enforcement point can exchange only tokens that really passed through it, and only for
+      the namespaces, actors and audiences assigned to it.
+    spec_ref: "Delegation > Default and high-assurance modes"
+    spec_lines: [680, 680]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      From a test enforcement point, exchange a token it never saw, and exchange for a namespace, actor
+      and audience not assigned to it. Each is refused.
+    security_critical: true
+  - id: "DEL-114"
+    title: "An enforcement point can never mint"
+    statement: >-
+      An enforcement point can never mint a token.
+    spec_ref: "Delegation > Default and high-assurance modes"
+    spec_lines: [680, 680]
+    kind: invariant
+    components: [pep, token-service, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Verify that no enforcement point holds a token signing key and that a token forged with an
+      enforcement point's own key fails verification at a backend.
+    security_critical: true
+  - id: "DEL-115"
+    title: "The txn record is held in PostgreSQL"
+    statement: >-
+      The txn record, the tree's state at the Token Service, is held in PostgreSQL.
+    spec_ref: "Delegation > The transaction record"
+    spec_lines: [684, 684]
+    kind: deployment
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect the Token Service configuration and database for a txn record table in PostgreSQL holding
+      the state of live trees.
+    security_critical: false
+    notes: "Field-level schema is in the Configuration reference tab. See DEL-Q1."
+  - id: "DEL-116"
+    title: "The txn record holds sub, the session and the expiry"
+    statement: >-
+      The txn record holds sub, the session and the expiry, giving the tree's owner and its bound in time.
+    spec_ref: "Delegation > The transaction record > table row 1"
+    spec_lines: [688, 688]
+    kind: interface
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Create a tree and read its record. The three values are present and match the token's sub, the
+      sign-in session and the tree expiry.
+    security_critical: false
+  - id: "DEL-117"
+    title: "The txn record holds the goal turns, the user's own messages captured at the edge"
+    statement: >-
+      The txn record holds the goal turns, which are the user's own messages captured at the edge. They
+      are the only statement of intent the deep-path audit accepts.
+    spec_ref: "Delegation > The transaction record > table row 2"
+    spec_lines: [689, 689]
+    kind: invariant
+    components: [token-service, state-store, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send a request whose tool output contains text claiming a new goal. The record's goal turns contain
+      only the user's own messages captured at the edge, and the deep-path audit uses only those.
+    security_critical: true
+  - id: "DEL-118"
+    title: "The txn record holds the target set and starting records, fixed at the root and shrink-only"
+    statement: >-
+      The txn record holds the target set and the starting records. Both are fixed at the root and can
+      only shrink.
+    spec_ref: "Delegation > The transaction record > table row 3"
+    spec_lines: [690, 690]
+    kind: invariant
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Attempt to add a target or a starting record to an existing record. The operation is refused,
+      while removal is accepted.
+    security_critical: true
+  - id: "DEL-119"
+    title: "The txn record holds the hop budget, call budget and linked roots"
+    statement: >-
+      The txn record holds the hop budget, the call budget and the linked roots, which are the bounds that
+      rule 10 passes on.
+    spec_ref: "Delegation > The transaction record > table row 4"
+    spec_lines: [691, 691]
+    kind: interface
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      After a linked root spends calls, read the parent records and confirm the call budgets and the
+      linked-root lists reflect the spend and the link.
+    security_critical: true
+  - id: "DEL-120"
+    title: "The txn record holds the taint watermark as the authoritative copy read by every high-impact mint"
+    statement: >-
+      The txn record holds the taint watermark. It is the authoritative copy that every high-impact mint
+      reads.
+    spec_ref: "Delegation > The transaction record > table row 5"
+    spec_lines: [692, 692]
+    kind: invariant
+    components: [token-service, state-store, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Set the watermark in the record to tainted while a node's local cache says clean. A high-impact mint
+      follows the record and applies the tainted rule.
+    security_critical: true
+  - id: "DEL-121"
+    title: "The txn record holds the spotlighting seed"
+    statement: >-
+      The txn record holds the spotlighting seed, so that markers stay stable across turns and stay
+      unknown to content.
+    spec_ref: "Delegation > The transaction record > table row 6"
+    spec_lines: [693, 693]
+    kind: invariant
+    components: [token-service, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Across two turns of one tree the markers are identical, and the seed value never appears in any
+      content, prompt or response returned to the agent.
+    security_critical: true
+  - id: "DEL-122"
+    title: "The txn record holds the time of the last agent-proven exchange"
+    statement: >-
+      The txn record holds the time of the last agent-proven exchange, which is the start of the renewal
+      window.
+    spec_ref: "Delegation > The transaction record > table row 7"
+    spec_lines: [694, 694]
+    kind: interface
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Perform an agent-proven exchange and read the record. The stored time equals the exchange time and
+      the window computed from it matches DEL-105.
+    security_critical: true
+  - id: "DEL-123"
+    title: "The txn record holds at most three pending approvals"
+    statement: >-
+      The txn record holds pending approvals, three at most.
+    spec_ref: "Delegation > The transaction record > table row 8"
+    spec_lines: [695, 695]
+    kind: limit
+    components: [token-service, state-store, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Open three approvals in one tree and confirm that a fourth pending approval is refused.
+    security_critical: true
+  - id: "DEL-124"
+    title: "Repeated denials suspend the tree"
+    statement: >-
+      Repeated denials of approvals suspend the tree.
+    spec_ref: "Delegation > The transaction record > table row 8"
+    spec_lines: [695, 695]
+    kind: behaviour
+    components: [token-service, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Deny approvals in one tree until the suspension threshold is reached and confirm that no further
+      token is minted for the tree.
+    security_critical: true
+    notes: "The threshold is not given. See DEL-Q3."

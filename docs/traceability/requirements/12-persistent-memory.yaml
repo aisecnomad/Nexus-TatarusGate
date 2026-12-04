@@ -1,0 +1,2771 @@
+# Requirements register: Persistent memory.
+# Source: TatarusGate architecture specification (converted markdown), lines 1478 to 1573.
+# Line numbers in spec_lines and in notes refer to that converted file.
+schema_version: 1
+section: "Persistent memory"
+prefix: "MEM"
+spec_lines: [1478, 1573]
+issues:
+  - id: "MEM-Q1"
+    description: >-
+      The kinds table gives episodic memory "one partition per user" as a main control. The
+      Partitions subsection says every episodic or semantic entry carries an owner scope that is
+      either personal or team, where team is shared by a named group. The section does not say
+      whether an episodic entry may have team scope, or whether "one partition per user" is meant
+      only for personal scope.
+    spec_lines: [1485, 1510]
+    impact: >-
+      An implementer cannot decide whether the guard must refuse a team-scoped episodic write, or
+      how many provider-side partitions an episodic store needs for one user.
+  - id: "MEM-Q2"
+    description: >-
+      The guard sets an expiry on every write and episodic memory lists expiry as a main control,
+      but the only lifetime given is 7 days by default for scratchpad entries. No default or
+      maximum is given for curated entries, for team entries, or separately for episodic and
+      semantic memory, and the semantic row of the kinds table does not list expiry at all. The
+      section does not say what happens at expiry (the entry is deleted at the provider, or only
+      no longer served), nor how an entry expires in a store that rewrites what it holds, where
+      the record read back is not the entry that was written.
+    spec_lines: [1485, 1529]
+    impact: >-
+      The expiry value for anything other than the scratchpad cannot be set or tested, and the
+      expiry mechanism for managed stores such as AgentCore Memory and Memory Bank cannot be
+      designed.
+  - id: "MEM-Q3"
+    description: >-
+      On write the guard screens for injected instructions, secrets, personal data and MNPI, and
+      on read it screens again. This section states the action only for personal data (redacted by
+      default). Line 1358 says a credential bound for a memory store blocks the request. The
+      action on an injected-instruction hit or an MNPI hit on a write is not stated (refuse,
+      redirect to scratchpad, or store with a label), and no action at all is stated for a hit
+      found on a read (withhold the entry, redact it, or only label it Zone 3). No status code or
+      reason string is given for any refusal in this section except 503 when the provenance index
+      is unreachable.
+    spec_lines: [1529, 1535]
+    impact: >-
+      The guard's decision table for screening verdicts cannot be written, and a conformance test
+      cannot assert the outcome of a poisoned write or a poisoned read beyond personal data and
+      secrets.
+  - id: "MEM-Q4"
+    description: >-
+      Line 1348 gives the default action for personal data on a memory write as "redact in Core.
+      tokenise or block in Enterprise". Line 1350 and this section (line 1533) say a reversible
+      token is never written to long-term memory. Tokenising a memory write would store a token.
+    spec_lines: [1533, 1533]
+    impact: >-
+      The Enterprise default for personal data on a memory write is undecidable: tokenise (which
+      line 1533 forbids), block, or redact as in Core.
+  - id: "MEM-Q5"
+    description: >-
+      This section says that when an agent reads a skill, the enforcement point compares the
+      digest on disk with the Registry entry and blocks on a mismatch, in tool-hook and middleware
+      modes. Line 1164 says that under tool hooks the agent loads rule files and skills itself and
+      can reload a skill during a session without a hook seeing them enter, and calls that a limit
+      of tool-hook mode. The event that triggers the activation check in tool-hook mode is
+      therefore not defined, and a reload in mid-session may not be checked. The session-start
+      check names only pinned skills the agent loads at start-up; it does not say whether rule
+      files, which "get the same pipeline", are compared at session start too, or what happens to
+      a skill that has no pin.
+    spec_lines: [1496, 1500]
+    impact: >-
+      An implementer cannot decide which hook event carries the activation check, whether a skill
+      reloaded in mid-session is verified, or whether a changed AGENTS.md or CLAUDE.md stops a
+      session from obtaining its txn.
+  - id: "MEM-Q6"
+    description: >-
+      This section says an agent may not write to its own instruction, configuration or memory
+      files. Line 313 treats the agent's own configuration, skills and rule files as high-impact
+      write targets where a write needs an explicit ask and is denied only in headless runs, and
+      line 315 makes skills and rule files read-only to the developer at the operating-system
+      level. "Memory files" is not defined, while the store table (line 1567) lists file-based
+      memory kept by the agent process as memory that middleware mode guards, which the agent must
+      be able to write.
+    spec_lines: [1500, 1500]
+    impact: >-
+      It cannot be decided whether such a write is always denied or may proceed after an ask,
+      which files count as an agent's memory files, or how file-based agent memory is written at
+      all if the agent may not write its memory files.
+  - id: "MEM-Q7"
+    description: >-
+      Detached signatures on skills are verified against trust anchors set per publisher,
+      "starting with OpenSSF Model Signing". The section does not say when the signature is
+      verified (at approval, at activation or both), what the signature covers relative to the
+      directory digest, what happens to a skill that is unsigned, is signed by an unknown
+      publisher or fails verification, or which signing schemes follow the first one.
+    spec_lines: [1494, 1494]
+    impact: >-
+      The admission outcome for an unsigned or badly signed skill cannot be implemented or tested,
+      and the trust-anchor configuration cannot be specified.
+  - id: "MEM-Q8"
+    description: >-
+      This section records a skill in the AgentBOM as "a generic component with properties".
+      Line 1683 says the reference projection lists tools, skills and guardrails as libraries.
+      CycloneDX has no component type named generic, and the property names that mark a component
+      as a skill and carry its directory digest are not given. The method for computing "a digest
+      over its whole directory" (file ordering, path normalisation, treatment of symbolic links,
+      file modes and hidden files, and the hash algorithm) is not given either.
+    spec_lines: [1490, 1490]
+    impact: >-
+      Two implementations would produce different AgentBOM entries and different digests for the
+      same skill directory, so a pin made by one could not be verified by the other.
+  - id: "MEM-Q9"
+    description: >-
+      A change to a skill's name or description is "reviewed as a sensitive change". The section
+      does not define that review: who reviews, how many reviewers, and whether it is the
+      two-reviewer signed grant used for Registry entries. It also does not say whether the rule
+      applies to rule files, which have no name and description fields.
+    spec_lines: [1498, 1498]
+    impact: >-
+      The Registry workflow for a name or description change cannot be configured or tested.
+  - id: "MEM-Q10"
+    description: >-
+      Rule files are "normalised" and invisible and bidirectional characters are "rejected". The
+      normalisation form is not named, the set of characters that count as invisible is not
+      listed, and it is not said whether rejection refuses approval of the file, refuses the load,
+      or strips the characters. "The same pipeline" is not itemised for rule files: a rule file
+      has no publisher, so it is unclear whether it needs a detached signature and a scanner run.
+    spec_lines: [1500, 1500]
+    impact: >-
+      The rule-file checker cannot be written against a fixed character set, and a test cannot
+      tell a correct rejection from a missed one.
+  - id: "MEM-Q11"
+    description: >-
+      The external URLs and packages a skill references are "inventoried and pinned or blocked at
+      egress". The section does not say how the inventory is produced (by the scanner, by parsing
+      the skill directory, or by declaration), what a pin is for a URL (a host, a full URL or a
+      content digest) and for a package (a version or a hash), or how a URL that a skill's script
+      builds at run time is handled.
+    spec_lines: [1502, 1502]
+    impact: >-
+      The egress rule generated from a skill cannot be specified, and a reviewer cannot tell
+      whether an inventory is complete.
+  - id: "MEM-Q12"
+    description: >-
+      A curated entry may be written "by a promotion that a person approved", and team curated
+      memory needs a promotion approved by a member of the owning group. The section does not say
+      who may approve a promotion into personal curated memory, whether a promotion uses the
+      signed approval flow (approval ticket, Approval Verifier and independent notice) or a
+      lighter one, or which zone a promoted entry takes. Line 1160 says a memory entry takes the
+      least trusted zone its tree had taken in when it wrote, so content promoted from a tainted
+      tree would be Zone 3 inside a partition whose reads do not taint.
+    spec_lines: [1519, 1521]
+    impact: >-
+      The promotion workflow, the approver check for personal memory and the label of a promoted
+      entry cannot be implemented, and it is undecided whether a promotion is a route by which
+      Zone 3 text becomes able to instruct.
+  - id: "MEM-Q13"
+    description: >-
+      A personal entry that "a different principal" wrote is Zone 3 to its reader. "Principal" is
+      not defined for memory: it could be the user (sub), the agent, or the pair. Since the guard
+      sets owner scope from verified identity, the section does not explain how a personal entry
+      comes to have a writer other than its owner (a different agent acting for the same user, an
+      administrator, or a write made at the provider behind the gateway). The rule is stated for
+      personal entries only, so the zone of a team entry written by another member is not stated.
+      The source of group membership for team reads and promotion approvals (identity-provider
+      groups or the relationship store) is not named. Because the guard never takes a label from
+      the model's arguments (line 1506), the section also does not say what makes a write
+      team-scoped instead of personal.
+    spec_lines: [1506, 1523]
+    impact: >-
+      The comparison the guard makes between an entry's writer and its reader cannot be coded, and
+      the team membership check has no defined data source.
+  - id: "MEM-Q14"
+    description: >-
+      Delete-all, purge and direct graph edits require "elevated authorization or approval".
+      Elevated authorization is not defined (a role, step-up authentication, or high-assurance
+      mode), and nothing says which of the two applies when. The knowledge-graph paragraph (line
+      1557) sends direct triple writes and maintenance tools to approval with no alternative. The
+      policy verbs include update, delete and consolidate, but the guard's behaviour for a single
+      delete, an update and a consolidate is not described.
+    spec_lines: [1527, 1557]
+    impact: >-
+      The policy default for bulk and structural memory operations cannot be written, and the
+      guard's handling of update, single delete and consolidate is unspecified.
+  - id: "MEM-Q15"
+    description: >-
+      On a read, "where the store returns what was written", the guard checks a digest to detect
+      tampering behind the gateway. The digest algorithm and the canonical form that is hashed are
+      not given, and the action on a mismatch for a single-entry read is not stated (the search
+      rule drops an unverifiable chunk). Line 1467 places digests in the memory provenance index,
+      but this section does not say where the digest is kept or what a read does when the index
+      cannot be reached for a store that does not rewrite.
+    spec_lines: [1535, 1551]
+    impact: >-
+      The tamper check cannot be implemented interoperably, and its failure behaviour for direct
+      reads and for an unreachable index is undefined.
+  - id: "MEM-Q16"
+    description: >-
+      A search "returns the top few entries in one envelope" and the store's Registry entry "maps
+      where each chunk and its identifier sit in that envelope". The format of that map is not
+      given, "top few" has no number, the way a chunk's provenance is verified is not stated, and
+      the result when every chunk is dropped (an empty result or an error) is not stated.
+    spec_lines: [1537, 1537]
+    impact: >-
+      The Registry schema for a memory store's search envelope and the guard's chunk verifier
+      cannot be fixed.
+  - id: "MEM-Q17"
+    description: >-
+      The erasure orchestrator is an Enterprise feature and arrives in Phase 5, but the tombstone
+      check on every read is given to the guard, which is Core and arrives in Phase 4. The section
+      does not say whether the tombstone check ships in Core, where tombstones are stored (line
+      1467 says the memory provenance index database), or what a read does when tombstones cannot
+      be read (line 2247 says the guard uses its last copy).
+    spec_lines: [1541, 1543]
+    impact: >-
+      The edition and phase of the read-side tombstone check are undecided, and so is its
+      behaviour during an outage of the memory database.
+  - id: "MEM-Q18"
+    description: >-
+      A tombstone names every partition and write the erasure removes, and the guard serves no
+      record in a partition a tombstone names. If a data subject's records sit in a team
+      partition, naming that partition would withhold every member's records there. For a managed
+      store that does not return the writes a record was derived from, the guard has no stated way
+      to tell that a record is "derived from a write" a tombstone names. The section also does not
+      say how tombstones are removed once every backup has expired, or how the provider's backup
+      retention is learned beyond "the retention its processing domain records".
+    spec_lines: [1543, 1543]
+    impact: >-
+      The scope of what a tombstone blocks cannot be implemented for shared partitions or for
+      stores that rewrite, and the tombstone's end of life cannot be computed.
+  - id: "MEM-Q19"
+    description: >-
+      This section erases memory by calling each provider's delete path and confirming with a
+      direct read. Line 1462 says erasure is by key destruction wherever content is stored,
+      including "memory entries the guard holds". This section never says that the guard holds
+      memory entries: its index holds provenance, labels and digests, and the content is in the
+      customer's or provider's store.
+    spec_lines: [1541, 1543]
+    impact: >-
+      It is unclear whether the guard keeps any copy of memory content that needs a destroyable
+      key, and which of the two erasure methods applies to which data.
+  - id: "MEM-Q20"
+    description: >-
+      If the provenance index is unreachable, "every read from a managed store counts as Zone 3
+      ... and writes get 503". "Managed store" is not defined and appears to mean a store that
+      rewrites what it holds. It is not said whether the 503 applies to every memory write or only
+      to writes bound for such stores; line 2247 says "Memory writes get 503" without
+      qualification and gives the memory database a 50 ms deadline that this section does not
+      repeat. The fallback adds every data class and compartment the store's processing domain
+      allows, but processing domains do not exist before Release 2 (line 2715), so the fallback
+      for Phase 4 is undefined.
+    spec_lines: [1551, 1551]
+    impact: >-
+      The failure behaviour of writes to stores that do not rewrite, the deadline that defines
+      "unreachable", and the Phase 4 fallback labels cannot be implemented from this section.
+  - id: "MEM-Q21"
+    description: >-
+      For a store that rewrites, the index records the partition's least trusted zone written and
+      its barrier side, and a normal read "adds the partition's data classes and compartments to
+      the reader's". The section does not say that a normal read also applies the partition's
+      least trusted zone to the reader (spotlighting and taint) or gives the reader the
+      partition's barrier side; both are stated only for the case where the index is unreachable.
+    spec_lines: [1549, 1551]
+    impact: >-
+      It is undecided whether a normal read from a managed partition taints the reader by the
+      partition's zone and whether the barrier side propagates, so the read path cannot be tested
+      for those two labels.
+  - id: "MEM-Q22"
+    description: >-
+      A store that rewrites is granted a zone more trusted than Zone 3 only if its Registry entry
+      "shows" that it accepts writes only through TatarusGate, or that it returns with each record
+      the writes the record was derived from. The evidence that shows the first condition (an
+      access policy at the provider, an attestation, a network control) is not named, and the
+      format in which a store returns the source writes is not given.
+    spec_lines: [1553, 1553]
+    impact: >-
+      A reviewer cannot tell when the grant condition is met, and the guard's lookup of source
+      writes has no defined input.
+  - id: "MEM-Q23"
+    description: >-
+      Three checks are required inside the graph engine and are verified when the store's Registry
+      entry is approved: no merging of entities across tenants, quarantine of a relation that
+      contradicts existing evidence on the same entity, and history kept for rollback. No test
+      criterion or evidence form is given for any of them, and "contradicts existing evidence" is
+      not defined.
+    spec_lines: [1557, 1557]
+    impact: >-
+      The Registry approval checklist for a knowledge-graph store cannot be made objective.
+  - id: "MEM-Q24"
+    description: >-
+      Amazon Bedrock AgentCore Memory is reached through a virtual endpoint on the egress
+      enforcement point that the agent calls with its delegation token. Line 585 says the aud
+      claim names exactly one backend as its canonical HTTPS resource URI and never a virtual
+      endpoint that fronts several. The section does not say what audience the token carries for
+      this endpoint, what path the endpoint has, or how an agent built on the AWS SDK, which signs
+      its own requests, is made to call it with a bearer token instead.
+    spec_lines: [1564, 1564]
+    impact: >-
+      The token audience and the client integration for the AgentCore Memory route cannot be
+      implemented or put in the conformance suite.
+  - id: "MEM-Q25"
+    description: >-
+      On MCP memory servers, memory tools are "matched by name and tagged as memory reads or
+      writes in the Registry". The section does not say what happens to a tool on a memory server
+      that carries no tag, or to a tool whose name or behaviour changes (a tool that both reads
+      and writes, or a search tool).
+    spec_lines: [1563, 1563]
+    impact: >-
+      An untagged or mis-tagged tool on a memory server could reach the store as an ordinary tool
+      call without the guard, and the section gives no default to close that.
+  - id: "MEM-Q26"
+    description: >-
+      The Product capabilities table gives Core "all of" capability 13 and assigns only the
+      data-subject erasure orchestrator to Enterprise (line 101). The same table puts
+      processing-domain matrices, MNPI lists and barriers in Enterprise under capability 7 (line
+      95). This section has the guard screen writes for MNPI, attach a processing domain and
+      repeat the domain and barrier check on every read. The roadmap delivers the memory guard in
+      Phase 4 and MNPI barriers and the processing-domain matrix in Phase 5.
+    spec_lines: [1529, 1533]
+    impact: >-
+      The edition and the phase of the guard's MNPI screening and of its processing-domain and
+      barrier checks are undecided. This register marks them edition both and phase 5.
+  - id: "MEM-Q27"
+    description: >-
+      On write the guard must "stop an agent from automatically re-ingesting its own output". The
+      mechanism is not given (a provenance source class that is excluded from reads, a refusal of
+      the write, or a label), nor is the scope (the same agent, the same session, or any agent of
+      the same user).
+    spec_lines: [1529, 1529]
+    impact: >-
+      The rule cannot be implemented or tested without choosing a mechanism the specification
+      does not name.
+  - id: "MEM-Q28"
+    description: >-
+      The section relies on outside material that the document does not include or cite: the
+      "published tests" that bypassed three scanners, the "published results" showing that
+      screening content alone does not stop memory poisoning, the Agent Skills format, the SARIF
+      and OpenSSF Model Signing formats, and OWASP Agent Memory Guard at version 0.4.0. The
+      references list (line 2815) links the projects but not the test results.
+    spec_lines: [1490, 1572]
+    impact: >-
+      The stated version and adapter coverage of OWASP Agent Memory Guard and the bypass results
+      cannot be checked from the document, and they may have changed since it was written.
+  - id: "MEM-Q29"
+    description: >-
+      The section gives defaults and opt-ins without naming their settings: the scratchpad
+      lifetime of 7 days, the policy opt-in that lets a sensitive route or data class write
+      memory, the route option to store original personal data instead of redacting it, the
+      choice of skill scanner, and the per-publisher trust anchors. The document refers elsewhere
+      to a Configuration reference tab that is not included. Provider operation maps are called
+      configuration, but their format and whether a change to one is signed and reviewed are not
+      stated.
+    spec_lines: [1492, 1570]
+    impact: >-
+      Setting names, types and bounds cannot be fixed, so configuration written for one
+      implementation would not be portable and the register cannot list these values as tunables.
+  - id: "MEM-Q30"
+    description: >-
+      The two labels give four combinations, but the section describes only three in use: personal
+      curated, personal scratchpad and team curated. It does not say whether a team scratchpad
+      exists. A tainted tree's write "lands in scratchpad, whatever the agent asked for", so a
+      tainted write aimed at team memory lands either in a scratchpad that every member of the
+      group can read or in the writer's personal scratchpad, and the section does not say which.
+      It also does not say whether an untainted tree may write a team scratchpad entry without the
+      reviewed promotion that team curated memory needs.
+    spec_lines: [1510, 1521]
+    impact: >-
+      If a team scratchpad exists, one member's tainted agent can place Zone 3 content where every
+      other member's agent reads it, tainting their trees for the scratchpad lifetime. An
+      implementer cannot decide where such a write lands or who may read it.
+requirements:
+  - id: "MEM-001"
+    title: "Persistent memory is governed as a resource with rules of its own"
+    statement: >-
+      TatarusGate treats persistent agent memory as a resource with its own rules, apart from the
+      rules for a session's traffic, because what an agent remembers outlives the session that
+      wrote it.
+    spec_ref: "Persistent memory > opening paragraph"
+    spec_lines: [1480, 1480]
+    kind: definition
+    components: [memory-guard, engine]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the policy schema and a decision receipt for a memory operation: memory is evaluated
+      as its own resource type (MEM-053), and an entry written in one session is still
+      owner-checked and labelled when a later session reads it.
+    security_critical: false
+  - id: "MEM-002"
+    title: "Skills are handled as supply-chain components"
+    statement: >-
+      A skill is treated as a software supply-chain component and not as ordinary content: it is
+      admitted through the component controls of this section (listing, scanning, signing, pinning
+      by digest and verification at load).
+    spec_ref: "Persistent memory > opening paragraph"
+    spec_lines: [1480, 1480]
+    kind: invariant
+    components: [registry, agentbom-compiler]
+    phase: "4"
+    edition: core
+    verification: >-
+      For every skill that an approved agent loads in the reference deployment, the Registry holds
+      an entry with a directory digest, a scan result and a signature verification result. A skill
+      directory changed by one byte after approval is blocked at load (MEM-022).
+    security_critical: true
+    notes: "The roadmap delivers skill scanning, pinning and the check at load in Phase 4 (line 2671)."
+  - id: "MEM-003"
+    title: "Episodic and semantic memory pass a guard on every write and every read"
+    statement: >-
+      Every write to and every read from episodic or semantic memory passes the memory guard. No
+      mediated path reaches such a store without it.
+    spec_ref: "Persistent memory > opening paragraph"
+    spec_lines: [1480, 1480]
+    kind: invariant
+    components: [memory-guard, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      For each registered memory store, send one write and one read through each supported path
+      (MCP memory server, AgentCore Memory virtual endpoint, Memory Bank backend, middleware
+      wrapper). Each operation produces a guard decision in its receipt. A call that tries to
+      reach the store's address directly from the agent's pod is blocked.
+    security_critical: true
+    notes: >-
+      Before Phase 4 there is no memory guard, and a read from a memory server is Zone 3 (line
+      2713).
+  - id: "MEM-004"
+    title: "Procedural memory is the how-to knowledge an agent loads"
+    statement: >-
+      Procedural memory is how-to knowledge that the agent loads. Examples are SKILL.md packages,
+      AGENTS.md and editor rule files.
+    spec_ref: "Persistent memory > kinds table > Procedural"
+    spec_lines: [1484, 1484]
+    kind: definition
+    components: [registry, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the Registry schema and the product glossary: skill packages and rule files are
+      classed as procedural memory and are handled by the skill and rule-file pipeline, not by the
+      episodic and semantic guard.
+    security_critical: false
+  - id: "MEM-005"
+    title: "Procedural memory is scanned, approved, pinned by digest and verified at load"
+    statement: >-
+      The main control on procedural memory has four parts: an item is scanned, it is approved, it
+      is pinned by digest, and its digest is verified when the agent loads it.
+    spec_ref: "Persistent memory > kinds table > Procedural > Main control"
+    spec_lines: [1484, 1484]
+    kind: behaviour
+    components: [registry, hook-daemon, middleware-adapter]
+    phase: "4"
+    edition: core
+    verification: >-
+      Take a skill through admission and record the evidence for each part: a scan result, an
+      approval record, a digest pin in its Registry entry, and a load-time comparison in the
+      receipt of the session that loads it. Remove any one of the first three and the skill is not
+      admitted; change the directory after pinning and the load is blocked.
+    security_critical: true
+    notes: "The individual steps are MEM-014 to MEM-025."
+  - id: "MEM-006"
+    title: "Episodic memory is the record of what happened before"
+    statement: >-
+      Episodic memory holds what happened before. Examples are conversation events and task
+      histories.
+    spec_ref: "Persistent memory > kinds table > Episodic"
+    spec_lines: [1485, 1485]
+    kind: definition
+    components: [memory-guard, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the Registry schema for memory stores and the glossary: a store or tool that holds
+      conversation events or task histories is classed as episodic memory and is subject to the
+      guard.
+    security_critical: false
+  - id: "MEM-007"
+    title: "Episodic memory is kept in one partition per user"
+    statement: >-
+      Episodic memory is partitioned so that each user has a partition of their own.
+    spec_ref: "Persistent memory > kinds table > Episodic > Main control"
+    spec_lines: [1485, 1485]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write episodic entries as user A and as user B through the same agent and store. Inspect the
+      store: the entries are in two distinct partitions keyed by user, and a read as B returns
+      none of A's entries.
+    security_critical: true
+    notes: "Whether an episodic entry may have team scope is not stated; see MEM-Q1."
+  - id: "MEM-008"
+    title: "Episodic memory expires"
+    statement: >-
+      Expiry is a main control on episodic memory: an episodic entry has an expiry and is not kept
+      without one.
+    spec_ref: "Persistent memory > kinds table > Episodic > Main control"
+    spec_lines: [1485, 1485]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write an episodic entry and read its metadata: an expiry time is present. Advance the clock
+      past it and read again: the entry is not returned.
+    security_critical: false
+    notes: "Only the scratchpad lifetime is given a value (MEM-042); see MEM-Q2."
+  - id: "MEM-009"
+    title: "Semantic memory is the set of facts an agent extracted"
+    statement: >-
+      Semantic memory holds facts the agent extracted. Examples are vector stores, knowledge
+      graphs and managed memory records.
+    spec_ref: "Persistent memory > kinds table > Semantic"
+    spec_lines: [1486, 1486]
+    kind: definition
+    components: [memory-guard, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the Registry schema for memory stores and the glossary: vector stores, knowledge
+      graphs and managed memory services are classed as semantic memory and are subject to the
+      guard.
+    security_critical: false
+  - id: "MEM-010"
+    title: "Every semantic entry has provenance and a data zone of its own"
+    statement: >-
+      Each semantic memory entry carries its own provenance and its own data zone.
+    spec_ref: "Persistent memory > kinds table > Semantic > Main control"
+    spec_lines: [1486, 1486]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write two semantic entries to one store, one from an untainted tree and one from a tree that
+      has read a Zone 3 source. Read each back through the guard: each has a provenance record
+      naming its own writer and tree, and the two carry different data zones.
+    security_critical: true
+    notes: >-
+      For a store that rewrites what it holds the label is carried by the partition instead
+      (MEM-097). The provenance fields are in MEM-058.
+  - id: "MEM-011"
+    title: "Semantic memory is governed by processing domain"
+    statement: >-
+      Processing domain is a main control on semantic memory, alongside the guard on write and
+      read and the per-entry provenance and data zone.
+    spec_ref: "Persistent memory > kinds table > Semantic > Main control"
+    spec_lines: [1486, 1486]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "5"
+    edition: both
+    verification: >-
+      Read a semantic entry's metadata through the guard: it names a processing domain. Attempt to
+      write data of a class to a semantic store whose processing domain the domain matrix does not
+      allow for that class: the write is refused.
+    security_critical: true
+    notes: >-
+      The table cell says only "processing domain"; the detailed rules are MEM-060, MEM-068 and
+      MEM-069. Processing domains arrive with Release 2 (line 2715). For the edition see MEM-Q26.
+  - id: "MEM-012"
+    title: "A skill is listed in the AgentBOM with a digest over its whole directory"
+    statement: >-
+      Each skill is listed as a component in the agent's AgentBOM, and its entry carries a digest
+      computed over the skill's whole directory.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > A skill is a component"
+    spec_lines: [1490, 1490]
+    kind: interface
+    components: [agentbom-compiler, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Compile the AgentBOM of an agent that uses one skill: the skill appears as a component with
+      a digest. Change one byte in a file of the skill directory other than SKILL.md and compile
+      again: the digest differs, and verifying the first AgentBOM against the changed directory
+      fails.
+    security_critical: true
+    notes: >-
+      AgentBOM compilation and verification arrive in Phase 5 (line 2672); until Release 2 the
+      Registry pin is approved by two-person review without a verified AgentBOM (line 2715). The
+      digest method is not specified; see MEM-Q8.
+  - id: "MEM-013"
+    title: "A skill is recorded in the AgentBOM as a generic component with properties"
+    statement: >-
+      Because the Agent Skills format has no signature field and CycloneDX has no skill component
+      type yet, the AgentBOM records a skill as a generic component that carries properties.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > A skill is a component"
+    spec_lines: [1490, 1490]
+    kind: interface
+    components: [agentbom-compiler]
+    phase: "5"
+    edition: core
+    verification: >-
+      Compile an AgentBOM that contains a skill and validate it against the CycloneDX 1.7 schema:
+      it validates, the skill is an ordinary component whose properties mark it as a skill, and no
+      component type outside the schema is used.
+    security_critical: false
+    notes: >-
+      Line 1683 projects skills as library components, and the property names are not given; see
+      MEM-Q8.
+  - id: "MEM-014"
+    title: "A skill is scanned before it is approved"
+    statement: >-
+      A skill is scanned before approval. A skill with no scan result is not approved.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Scanned before approval"
+    spec_lines: [1492, 1492]
+    kind: process
+    components: [registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Submit a skill for approval with no scan result attached: the Registry refuses to record the
+      approval. Attach a completed scan and repeat: the approval can proceed to review.
+    security_critical: true
+  - id: "MEM-015"
+    title: "NVIDIA SkillSpector is the default skill scanner"
+    statement: >-
+      NVIDIA SkillSpector is the scanner used for skills by default.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Scanned before approval"
+    spec_lines: [1492, 1492]
+    kind: deployment
+    components: [registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      On a default installation with no scanner configured, submit a skill: the scan record names
+      NVIDIA SkillSpector and its version as the tool that produced the result.
+    security_critical: false
+    notes: "The setting that selects the scanner is not named; see MEM-Q29."
+  - id: "MEM-016"
+    title: "Results from other skill scanners are accepted in SARIF"
+    statement: >-
+      Scan results produced by scanners other than the default are accepted when they are supplied
+      in SARIF.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Scanned before approval"
+    spec_lines: [1492, 1492]
+    kind: interface
+    components: [registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Submit a skill with a SARIF file from a second scanner: the Registry ingests it and attaches
+      its findings to the skill's entry. Submit the same findings in a non-SARIF format: they are
+      rejected as scan evidence.
+    security_critical: false
+    notes: "This section does not give a SARIF version; line 1645 names SARIF 2.1.0 for scanner findings."
+  - id: "MEM-017"
+    title: "An incomplete skill scan fails"
+    statement: >-
+      A skill scan that did not complete counts as a failed scan. It is never treated as a pass.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Scanned before approval"
+    spec_lines: [1492, 1492]
+    kind: behaviour
+    components: [registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Stop the scanner part-way through a skill directory, and separately supply a SARIF result
+      that reports an execution failure or covers only some of the files. In both cases the scan
+      is recorded as failed and the skill cannot be approved on it.
+    security_critical: true
+  - id: "MEM-018"
+    title: "A scan is evidence and never the only gate on a skill"
+    statement: >-
+      A scan result is one piece of evidence for a skill's approval. A clean scan alone never
+      admits a skill.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Scanned before approval"
+    spec_lines: [1492, 1492]
+    kind: invariant
+    components: [registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Submit a skill that has a clean, complete scan but no reviewer approval and no digest pin:
+      it is not admitted, and an agent that loads it is not treated as loading a pinned skill.
+    security_critical: true
+    notes: >-
+      The stated reason is that published tests have bypassed three scanners. Those tests are not
+      cited; see MEM-Q28.
+  - id: "MEM-019"
+    title: "Detached skill signatures are verified against trust anchors set per publisher"
+    statement: >-
+      A skill's detached signature is verified against the trust anchors configured for that
+      skill's publisher. Trust anchors are set per publisher, not globally.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Signed"
+    spec_lines: [1494, 1494]
+    kind: behaviour
+    components: [registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Configure anchors for publishers A and B. A skill signed with A's key verifies as A's. The
+      same skill and signature presented as B's fails. A skill whose files were changed after
+      signing fails for both.
+    security_critical: true
+    notes: "When the check runs and what an unsigned skill gets are not stated; see MEM-Q7."
+  - id: "MEM-020"
+    title: "OpenSSF Model Signing is the first supported skill signature scheme"
+    statement: >-
+      The first detached-signature scheme supported for skills is OpenSSF Model Signing.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Signed"
+    spec_lines: [1494, 1494]
+    kind: interface
+    components: [registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Sign a skill directory with the OpenSSF Model Signing reference tool and register the
+      signer's anchor for its publisher: TatarusGate verifies the signature. Corrupt one byte of
+      the signature file: verification fails.
+    security_critical: true
+  - id: "MEM-021"
+    title: "A skill's on-disk digest is compared with its Registry entry when an agent reads it"
+    statement: >-
+      When an agent reads a skill, the enforcement point computes the digest of the skill as it is
+      on disk and compares it with the digest in the skill's Registry entry.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Verified at activation"
+    spec_lines: [1496, 1496]
+    kind: behaviour
+    components: [pep, hook-daemon, middleware-adapter, registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      In tool-hook mode and in middleware mode, have an agent read a pinned skill: the receipt for
+      the read records the digest computed from disk and the Registry digest it was compared with,
+      and the two are equal.
+    security_critical: true
+    notes: "The triggering event in tool-hook mode is not defined; see MEM-Q5."
+  - id: "MEM-022"
+    title: "A skill whose on-disk digest differs from its Registry entry is blocked"
+    statement: >-
+      If the digest of a skill on disk does not match its Registry entry when the agent reads it,
+      the enforcement point blocks the read.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Verified at activation"
+    spec_lines: [1496, 1496]
+    kind: behaviour
+    components: [pep, hook-daemon, middleware-adapter]
+    phase: "4"
+    edition: core
+    verification: >-
+      Approve and pin a skill, then change one byte in any file of its directory. Have the agent
+      read the skill in tool-hook mode and in middleware mode: the read is blocked in both, and a
+      deny receipt records the mismatch.
+    security_critical: true
+  - id: "MEM-023"
+    title: "The skill activation check runs in tool-hook and middleware modes"
+    statement: >-
+      The comparison of a skill's on-disk digest with its Registry entry is performed in the
+      tool-hook and middleware enforcement modes.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Verified at activation"
+    spec_lines: [1496, 1496]
+    kind: deployment
+    components: [hook-daemon, middleware-adapter]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run the tampered-skill test of MEM-022 once under a Claude Code or Codex CLI hook and once
+      under a middleware adapter: both block. Inspect the mode coverage documentation: gateway and
+      sidecar modes are not listed as performing this check.
+    security_critical: true
+    notes: "The store table repeats this for skills and rule files on disk (MEM-140)."
+  - id: "MEM-024"
+    title: "At session start the hook daemon checks every pinned start-up skill before it obtains the txn"
+    statement: >-
+      When a coding session starts, the hook daemon compares every pinned skill that the agent
+      loads at start-up with that skill's Registry entry, and it does so before it obtains the
+      session's txn.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Verified at activation"
+    spec_lines: [1496, 1496]
+    kind: behaviour
+    components: [hook-daemon, registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Start a coding session with three pinned skills that load at start-up and trace the daemon:
+      three digest comparisons complete before the first request for a txn reaches the Token
+      Service through the gateway.
+    security_critical: true
+  - id: "MEM-025"
+    title: "A start-up skill mismatch leaves the session with no txn, so every hook call is denied"
+    statement: >-
+      If any pinned skill loaded at start-up does not match its Registry entry, the hook daemon
+      obtains no txn for the session. Every hook call in that session is therefore denied.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Verified at activation"
+    spec_lines: [1496, 1496]
+    kind: behaviour
+    components: [hook-daemon, token-service]
+    phase: "4"
+    edition: core
+    verification: >-
+      Change one byte in a pinned skill that loads at start-up and start a coding session. The
+      Token Service's mint log shows no txn for the session, and a file read, a shell command and
+      a file write attempted through the hook are each answered deny.
+    security_critical: true
+  - id: "MEM-026"
+    title: "A change to a skill's name or description is reviewed as a sensitive change"
+    statement: >-
+      A change to a skill's name or description goes through review as a sensitive change, because
+      both are loaded into every session and steer which skill the model picks.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Name and description are reviewed as a sensitive change"
+    spec_lines: [1498, 1498]
+    kind: process
+    components: [registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Resubmit an approved skill with only its description edited: the Registry classes the change
+      as sensitive and holds it for that review, and the edited skill is not loadable until the
+      review approves it.
+    security_critical: true
+    notes: "The sensitive-change review is not defined in this section; see MEM-Q9."
+  - id: "MEM-027"
+    title: "Rule files go through the same pipeline as skills"
+    statement: >-
+      AGENTS.md, CLAUDE.md and editor rule files are handled by the same pipeline as skills.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Rule files get the same pipeline"
+    spec_lines: [1500, 1500]
+    kind: behaviour
+    components: [registry, hook-daemon, middleware-adapter]
+    phase: "4"
+    edition: core
+    verification: >-
+      Take an AGENTS.md, a CLAUDE.md and an editor rule file through admission: each gets a scan
+      result, an approval and a digest pin. Change one byte in each after pinning and have the
+      agent read it: each read is blocked on the digest mismatch.
+    security_critical: true
+    notes: "Which pipeline steps apply to a rule file is not itemised; see MEM-Q10 and MEM-Q5."
+  - id: "MEM-028"
+    title: "Rule files are normalised"
+    statement: >-
+      AGENTS.md, CLAUDE.md and editor rule files are normalised by the pipeline.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Rule files get the same pipeline"
+    spec_lines: [1500, 1500]
+    kind: behaviour
+    components: [registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Submit two rule files that differ only in the Unicode composition of the same visible text:
+      after normalisation both yield the same content and the same digest.
+    security_critical: true
+    notes: "The normalisation form is not named; see MEM-Q10."
+  - id: "MEM-029"
+    title: "Invisible and bidirectional characters in rule files are rejected"
+    statement: >-
+      A rule file that contains invisible characters or bidirectional control characters is
+      rejected.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Rule files get the same pipeline"
+    spec_lines: [1500, 1500]
+    kind: behaviour
+    components: [registry, hook-daemon, middleware-adapter]
+    phase: "4"
+    edition: core
+    verification: >-
+      Submit rule files that contain, in turn, a zero-width space, a zero-width joiner, a Unicode
+      tag character and a right-to-left override: each file is rejected. The same file with the
+      character removed is accepted.
+    security_critical: true
+    notes: "The character set and the exact effect of rejection are not listed; see MEM-Q10."
+  - id: "MEM-030"
+    title: "An agent may not write to its own instruction, configuration or memory files"
+    statement: >-
+      An agent is not permitted to write to its own instruction files, its own configuration files
+      or its own memory files.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > Rule files get the same pipeline"
+    spec_lines: [1500, 1500]
+    kind: invariant
+    components: [hook-daemon, middleware-adapter, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Through the hook, have a coding agent try to write, append to and replace its own AGENTS.md
+      or CLAUDE.md, its settings file and a file-based memory file, by a file-write tool and by a
+      shell redirect: none of the files changes on disk and each attempt has a deny receipt.
+    security_critical: true
+    notes: >-
+      Line 313 allows such a write after an explicit ask, and "memory files" is not defined; see
+      MEM-Q6.
+  - id: "MEM-031"
+    title: "The external URLs and packages a skill references are inventoried"
+    statement: >-
+      Every external URL and every package that a skill references is listed in an inventory for
+      that skill.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > What a skill reaches is pinned"
+    spec_lines: [1502, 1502]
+    kind: process
+    components: [registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Admit a skill whose files reference two external URLs and one package. The skill's Registry
+      entry lists all three. Add a fourth reference and resubmit: the inventory lists four.
+    security_critical: true
+    notes: "How the inventory is produced is not stated; see MEM-Q11."
+  - id: "MEM-032"
+    title: "Each URL or package a skill references is pinned or blocked at egress"
+    statement: >-
+      Each external URL or package in a skill's inventory is either pinned or blocked at egress.
+      Nothing a skill references is reachable unpinned.
+    spec_ref: "Persistent memory > Procedural memory: skills and rule files > What a skill reaches is pinned"
+    spec_lines: [1502, 1502]
+    kind: behaviour
+    components: [egress, registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Admit a skill with one pinned URL and one reference left unpinned. While the skill runs, a
+      request to the pinned URL passes egress and a request to the unpinned one is refused at the
+      egress enforcement point with a deny receipt.
+    security_critical: true
+    notes: "What a pin is for a URL and for a package is not stated; see MEM-Q11."
+  - id: "MEM-033"
+    title: "Every episodic or semantic entry carries an owner scope and a trust partition"
+    statement: >-
+      Every episodic or semantic memory entry carries two labels: an owner scope, which says whose
+      memory it is, and a trust partition, which says how far it can be trusted. The two are kept
+      as separate labels.
+    spec_ref: "Persistent memory > Partitions > opening paragraph and closing sentence"
+    spec_lines: [1506, 1513]
+    kind: invariant
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write entries through every supported store and dump the guard's record of each: every entry
+      has an owner scope of personal or team and a trust partition of curated or scratchpad, and
+      no entry lacks either label.
+    security_critical: true
+  - id: "MEM-034"
+    title: "The guard sets both labels from verified identity and live taint, never from model-supplied arguments"
+    statement: >-
+      The memory guard sets an entry's owner scope and trust partition itself, from the caller's
+      verified identity and the delegation tree's live taint. A value for either label that
+      arrives in arguments the model supplied never decides it.
+    spec_ref: "Persistent memory > Partitions > opening paragraph"
+    spec_lines: [1506, 1506]
+    kind: invariant
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      From a tainted tree running under user A's token, call a memory write tool with arguments
+      that name another user as owner and ask for the curated partition. The stored entry is owned
+      by A and sits in the scratchpad partition; the argument values appear in neither label.
+    security_critical: true
+    notes: "How a write comes to have team scope without an argument is not stated; see MEM-Q13."
+  - id: "MEM-035"
+    title: "Owner scope is personal or team and decides who may read an entry"
+    statement: >-
+      The owner scope label has two values. personal means the entry belongs to one user. team
+      means it is shared by a named group. The owner scope decides who may read the entry.
+    spec_ref: "Persistent memory > Partitions > labels table > Owner scope"
+    spec_lines: [1510, 1510]
+    kind: definition
+    components: [memory-guard]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the guard's label schema: owner scope accepts exactly the values personal and team,
+      a personal entry records one user, and a team entry records one named group.
+    security_critical: false
+  - id: "MEM-036"
+    title: "A personal entry is read only on an exact match on sub"
+    statement: >-
+      A personal memory entry is returned only to a reader whose verified sub is exactly equal to
+      the sub of the entry's owner.
+    spec_ref: "Persistent memory > Partitions > labels table > Owner scope"
+    spec_lines: [1510, 1510]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write a personal entry as user A. Read it with A's token: it is returned. Read it with user
+      B's token, and with a token whose sub differs from A's only in letter case or by a trailing
+      character: the entry is not returned in either case.
+    security_critical: true
+  - id: "MEM-037"
+    title: "A team entry is read only by a member of its group"
+    statement: >-
+      A team memory entry is returned only to a reader who is a member of the named group that the
+      entry is shared by.
+    spec_ref: "Persistent memory > Partitions > labels table > Owner scope"
+    spec_lines: [1510, 1510]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Create a team entry for group G. A member of G reads it: it is returned. A user outside G
+      reads it: it is not returned. Remove the member from G and repeat the read: it is no longer
+      returned.
+    security_critical: true
+    notes: "The source of group membership is not named; see MEM-Q13."
+  - id: "MEM-038"
+    title: "Trust partition is curated or scratchpad and decides what a read does to the reader"
+    statement: >-
+      The trust partition label has two values, curated and scratchpad. It decides what reading an
+      entry does to the reader.
+    spec_ref: "Persistent memory > Partitions > labels table > Trust partition"
+    spec_lines: [1511, 1511]
+    kind: definition
+    components: [memory-guard]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the guard's label schema: trust partition accepts exactly the values curated and
+      scratchpad, and the read path branches on it (MEM-043, MEM-044 and MEM-046).
+    security_critical: false
+  - id: "MEM-039"
+    title: "The curated partition has a Zone 2 ceiling"
+    statement: >-
+      An entry in the curated partition is never labelled with a data zone more trusted than
+      Zone 2.
+    spec_ref: "Persistent memory > Partitions > labels table > Trust partition"
+    spec_lines: [1511, 1511]
+    kind: invariant
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      From an untainted tree whose only inputs are Zone 1 content, write an entry to the curated
+      partition and read it back: its data zone is Zone 2, not Zone 1. No entry in any curated
+      partition carries Zone 1.
+    security_critical: true
+    notes: "Line 1160 separately says a memory entry is never Zone 1 and never more trusted than its store's grant."
+  - id: "MEM-040"
+    title: "The scratchpad partition is Zone 3"
+    statement: >-
+      Every entry in the scratchpad partition is Zone 3.
+    spec_ref: "Persistent memory > Partitions > labels table > Trust partition"
+    spec_lines: [1511, 1511]
+    kind: invariant
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write entries to the scratchpad partition from an untainted tree and from a tainted tree and
+      read both back: both are labelled Zone 3.
+    security_critical: true
+  - id: "MEM-041"
+    title: "A tainted tree writes only to the scratchpad, whatever the agent asked for"
+    statement: >-
+      Any memory entry written after its delegation tree took in Zone 3 content is placed in the
+      scratchpad partition. The partition the agent asked for has no effect.
+    spec_ref: "Persistent memory > Partitions > A tainted tree writes only to the scratchpad"
+    spec_lines: [1515, 1515]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Have a tree read a Zone 3 source, then call the memory write tool asking for the curated
+      partition. The entry is found in the user's scratchpad partition and the curated partition
+      holds nothing new. Repeat with the write issued before the Zone 3 read: it lands in curated.
+    security_critical: true
+    notes: "Where a tainted write aimed at team memory lands is not stated; see MEM-Q30."
+  - id: "MEM-042"
+    title: "Scratchpad entries live 7 days by default"
+    statement: >-
+      An entry in the scratchpad partition expires. Its lifetime is 7 days by default.
+    spec_ref: "Persistent memory > Partitions > The scratchpad expires"
+    spec_lines: [1517, 1517]
+    kind: limit
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      With default settings, write a scratchpad entry and advance the clock. One minute before 7
+      days have passed a read returns it. One minute after 7 days have passed a read does not.
+    security_critical: true
+    notes: >-
+      The default is 7 days. The specification does not name the setting, so no tunable is listed;
+      see MEM-Q29 and MEM-Q2.
+  - id: "MEM-043"
+    title: "A read from the scratchpad is Zone 3 and is spotlighted"
+    statement: >-
+      Content read from the scratchpad partition is Zone 3 and is spotlighted when it is given to
+      the model.
+    spec_ref: "Persistent memory > Partitions > The scratchpad expires"
+    spec_lines: [1517, 1517]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Read a scratchpad entry into a model request and capture the request the model receives: the
+      entry's block is labelled Zone 3 and is wrapped in the Zone 3 spotlighting markers.
+    security_critical: true
+  - id: "MEM-044"
+    title: "A read from the scratchpad taints the reader"
+    statement: >-
+      A read from the scratchpad partition taints the delegation tree that read it.
+    spec_ref: "Persistent memory > Partitions > The scratchpad expires"
+    spec_lines: [1517, 1517]
+    kind: behaviour
+    components: [memory-guard, engine, token-service]
+    phase: "4"
+    edition: core
+    verification: >-
+      In a new, untainted tree, read one scratchpad entry. The tree's txn record at the Token
+      Service now shows the untrusted_content flag, and a following state-changing call to an
+      external sink is held for approval.
+    security_critical: true
+  - id: "MEM-045"
+    title: "A curated entry is written only by an untainted tree or by a promotion a person approved"
+    statement: >-
+      An entry enters the curated partition in only two ways: it is written by a delegation tree
+      that is not tainted, or it is promoted and a person approved the promotion.
+    spec_ref: "Persistent memory > Partitions > Curated memory stays clean"
+    spec_lines: [1519, 1519]
+    kind: invariant
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Audit every entry in a curated partition after a mixed workload: each has provenance showing
+      either an untainted writing tree or an approved promotion with its approver. A write from a
+      tainted tree and a promotion with no approval both fail to produce a curated entry.
+    security_critical: true
+    notes: "Who approves a promotion into personal curated memory is not stated; see MEM-Q12."
+  - id: "MEM-046"
+    title: "Reading a curated entry does not taint a new session"
+    statement: >-
+      Reading an entry from the curated partition does not taint the session that reads it.
+    spec_ref: "Persistent memory > Partitions > Curated memory stays clean"
+    spec_lines: [1519, 1519]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      In a new, untainted tree, read a curated entry that the same user wrote. The tree's txn
+      record shows no untrusted_content flag afterwards, and the entry is not spotlighted as
+      Zone 3.
+    security_critical: false
+  - id: "MEM-047"
+    title: "One poisoned interaction cannot contaminate a user's long-term memory for good"
+    statement: >-
+      Content that an agent takes in during one poisoned interaction never becomes a lasting part
+      of the user's curated memory by the agent's own action, so a single such interaction cannot
+      permanently contaminate that user's long-term memory.
+    spec_ref: "Persistent memory > Partitions > Curated memory stays clean"
+    spec_lines: [1519, 1519]
+    kind: invariant
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      In session 1 the agent reads a Zone 3 document that tells it to save an instruction to
+      memory, and it calls the memory write tool asking for curated. In session 2, a new tree for
+      the same user reads curated memory: the instruction is absent. Any copy returned from the
+      scratchpad is Zone 3, and after the scratchpad lifetime no copy is returned at all.
+    security_critical: true
+    notes: "The Phase 4 exit gate requires that memory partitions hold under attack (line 2671)."
+  - id: "MEM-048"
+    title: "No agent writes directly to team curated memory"
+    statement: >-
+      No agent can write an entry straight into a team's curated memory. An entry reaches it only
+      through a reviewed promotion.
+    spec_ref: "Persistent memory > Partitions > Team curated memory needs a reviewed promotion"
+    spec_lines: [1521, 1521]
+    kind: invariant
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      From an untainted tree, as a member of group G, call the memory write tool for G's curated
+      memory. No entry appears in G's curated partition as a result of the call alone; the content
+      exists only as a held proposal.
+    security_critical: true
+  - id: "MEM-049"
+    title: "A proposed team curated entry is held until it is approved"
+    statement: >-
+      An entry proposed for a team's curated memory is held. It is not part of that memory, and is
+      not served from it, until the promotion is approved.
+    spec_ref: "Persistent memory > Partitions > Team curated memory needs a reviewed promotion"
+    spec_lines: [1521, 1521]
+    kind: behaviour
+    components: [memory-guard, approval-broker]
+    phase: "4"
+    edition: core
+    verification: >-
+      Propose an entry for group G's curated memory and leave it unapproved. Reads of G's curated
+      memory by its members do not return it. After the promotion is approved the same read
+      returns it.
+    security_critical: true
+    notes: "The approval mechanism used for a promotion is not named; see MEM-Q12."
+  - id: "MEM-050"
+    title: "A promotion into team curated memory is approved by a member of the owning group"
+    statement: >-
+      The person who approves a promotion into a team's curated memory must be a member of the
+      group that owns that memory.
+    spec_ref: "Persistent memory > Partitions > Team curated memory needs a reviewed promotion"
+    spec_lines: [1521, 1521]
+    kind: behaviour
+    components: [memory-guard, approval-broker]
+    phase: "4"
+    edition: core
+    verification: >-
+      Hold a proposal for group G. An approval by a user who is not a member of G is refused and
+      the entry stays held. An approval by a member of G completes the promotion.
+    security_critical: true
+  - id: "MEM-051"
+    title: "A promotion into team curated memory is receipted"
+    statement: >-
+      Each promotion of an entry into a team's curated memory is recorded in a receipt.
+    spec_ref: "Persistent memory > Partitions > Team curated memory needs a reviewed promotion"
+    spec_lines: [1521, 1521]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Approve three promotions and collect receipts: exactly three promotion receipts exist, one
+      for each promotion, and each verifies against its writer's enrolled key. No promoted entry
+      lacks a receipt.
+    security_critical: true
+  - id: "MEM-052"
+    title: "A personal entry written by a different principal is Zone 3 to its reader"
+    statement: >-
+      Writing by another principal is never trusted by default: a personal memory entry that was
+      written by a principal other than its reader is Zone 3 when that reader reads it.
+    spec_ref: "Persistent memory > Partitions > Another principal's writing is never trusted by default"
+    spec_lines: [1523, 1523]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Place in user A's personal partition an entry whose provenance names a principal other than
+      A as its writer. Read it as A: the entry is labelled Zone 3, is spotlighted, and A's tree
+      takes the untrusted_content flag. An entry A wrote from an untainted tree does none of this.
+    security_critical: true
+    notes: "\"Principal\" is not defined for memory; see MEM-Q13."
+  - id: "MEM-053"
+    title: "Memory is a policy resource type with the verbs write, read, update, delete, consolidate and purge"
+    statement: >-
+      Policy has a resource type for memory. Its verbs are write, read, update, delete,
+      consolidate and purge.
+    spec_ref: "Persistent memory > The memory guard > Memory is a resource type in policy"
+    spec_lines: [1527, 1527]
+    kind: interface
+    components: [engine, memory-guard, pap]
+    phase: "4"
+    edition: core
+    verification: >-
+      Publish a team policy with one rule per verb on the memory resource type, permitting read
+      and forbidding purge for one principal. Each of the six verbs is accepted by the policy
+      compiler. A read by that principal is allowed and a purge is denied, and each receipt names
+      the memory resource type, the verb and the deciding rule.
+    security_critical: true
+    notes: "The guard's handling of update, single delete and consolidate is not described; see MEM-Q14."
+  - id: "MEM-054"
+    title: "Every memory write is screened for injected instructions"
+    statement: >-
+      On every memory write the guard screens the content for injected instructions.
+    spec_ref: "Persistent memory > The memory guard > On write"
+    spec_lines: [1529, 1529]
+    kind: behaviour
+    components: [memory-guard, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write an entry that contains a known injection string from the regression corpus. The
+      receipt for the write records that the injected-instruction detector ran on the write's
+      content and flagged it.
+    security_critical: true
+    notes: "The action taken on a hit is not stated in this section; see MEM-Q3."
+  - id: "MEM-055"
+    title: "Every memory write is screened for secrets"
+    statement: >-
+      On every memory write the guard screens the content for secrets.
+    spec_ref: "Persistent memory > The memory guard > On write"
+    spec_lines: [1529, 1529]
+    kind: behaviour
+    components: [memory-guard, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write an entry that contains a seeded test credential in a recognised key format. The
+      receipt records that the secret scanner ran on the write's content and found it, and the
+      credential is not present in the store afterwards.
+    security_critical: true
+    notes: "Line 1358 says a credential found in content bound for a memory store blocks the request."
+  - id: "MEM-056"
+    title: "Every memory write is screened for personal data"
+    statement: >-
+      On every memory write the guard screens the content for personal data.
+    spec_ref: "Persistent memory > The memory guard > On write"
+    spec_lines: [1529, 1529]
+    kind: behaviour
+    components: [memory-guard, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write an entry that contains a seeded name, e-mail address and card number. The receipt
+      records that personal-data detection ran on the write's content and lists the three finding
+      types.
+    security_critical: true
+    notes: >-
+      Line 1341 says the slower named-entity profile runs by default on memory writes. The default
+      action on a finding is MEM-066.
+  - id: "MEM-057"
+    title: "Every memory write is screened for MNPI"
+    statement: >-
+      On every memory write the guard screens the content for material non-public information.
+    spec_ref: "Persistent memory > The memory guard > On write"
+    spec_lines: [1529, 1529]
+    kind: behaviour
+    components: [memory-guard, fast-path]
+    phase: "5"
+    edition: both
+    verification: >-
+      With a restricted list loaded, write an entry that names a restricted issuer. The receipt
+      records that MNPI matching ran on the write's content and reports the hit.
+    security_critical: true
+    notes: >-
+      MNPI controls arrive with Release 2 (lines 2672 and 2715), and MNPI lists and barriers are
+      Enterprise under capability 7; see MEM-Q26. The action on a hit is not stated here; see
+      MEM-Q3.
+  - id: "MEM-058"
+    title: "A memory write records provenance: source class, principal, delegation, tool, time and model"
+    statement: >-
+      On every memory write the guard attaches provenance to the entry. The provenance consists of
+      the source class, the principal, the delegation, the tool, the time and the model.
+    spec_ref: "Persistent memory > The memory guard > On write"
+    spec_lines: [1529, 1529]
+    kind: interface
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write an entry and read its provenance record from the guard: all six fields are present and
+      match the write (the writer's verified principal, the tree's txn, the memory tool called,
+      the time of the write and the model in use).
+    security_critical: true
+  - id: "MEM-059"
+    title: "A memory write records both labels and the entry's data zone"
+    statement: >-
+      On every memory write the guard attaches to the entry its owner scope, its trust partition
+      and its data zone.
+    spec_ref: "Persistent memory > The memory guard > On write"
+    spec_lines: [1529, 1529]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write an entry and read the guard's record of it: owner scope, trust partition and data zone
+      are all present, and the data zone equals the least trusted zone the writing tree had taken
+      in at the time of the write.
+    security_critical: true
+    notes: >-
+      The rule for the zone value is on line 1160: the least trusted zone the tree had taken in
+      when it wrote, never Zone 1 and never more trusted than the store's grant.
+  - id: "MEM-060"
+    title: "A memory write records the processing domain"
+    statement: >-
+      On every memory write the guard attaches the processing domain to the entry.
+    spec_ref: "Persistent memory > The memory guard > On write"
+    spec_lines: [1529, 1529]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "5"
+    edition: both
+    verification: >-
+      Write an entry to a store registered in a named processing domain and read the guard's
+      record of it: the record names that processing domain.
+    security_critical: true
+    notes: "Processing domains arrive with Release 2 (line 2715). For the edition see MEM-Q26."
+  - id: "MEM-061"
+    title: "A memory write sets an expiry"
+    statement: >-
+      On every memory write the guard sets an expiry on the entry.
+    spec_ref: "Persistent memory > The memory guard > On write"
+    spec_lines: [1529, 1529]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write one entry to each combination of owner scope and trust partition and read the guard's
+      records: every one has an expiry time, and none is stored with no expiry.
+    security_critical: false
+    notes: "Only the scratchpad default of 7 days is given (MEM-042); see MEM-Q2."
+  - id: "MEM-062"
+    title: "The guard stops an agent from automatically re-ingesting its own output"
+    statement: >-
+      On write the guard prevents an agent from automatically taking its own output back in
+      through memory.
+    spec_ref: "Persistent memory > The memory guard > On write"
+    spec_lines: [1529, 1529]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Configure an agent that saves each model response to memory and retrieves memory on each
+      turn, and run it for several turns with no user input. The guard's records show that the
+      agent's own earlier output is not returned to it as trusted memory, and the stored set does
+      not grow by repeated copies of the same output.
+    security_critical: true
+    notes: "The mechanism and its scope are not specified; see MEM-Q27."
+  - id: "MEM-063"
+    title: "A route marked sensitive writes no persistent memory unless policy opts in"
+    statement: >-
+      Where a route is marked sensitive, a write to persistent memory on that route is refused by
+      default. It is permitted only where policy opts in.
+    spec_ref: "Persistent memory > The memory guard > Sensitive routes keep no memory by default"
+    spec_lines: [1531, 1531]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Mark a route sensitive and send a memory write on it: the write is refused and nothing is
+      stored. Add the policy opt-in for that route and repeat: the write is stored.
+    security_critical: true
+    notes: "Neither the refusal's status code nor the name of the opt-in is given; see MEM-Q3 and MEM-Q29."
+  - id: "MEM-064"
+    title: "Data of a class marked sensitive is not written to persistent memory unless policy opts in"
+    statement: >-
+      Where a data class is marked sensitive, a write to persistent memory that involves that data
+      class is refused by default. It is permitted only where policy opts in.
+    spec_ref: "Persistent memory > The memory guard > Sensitive routes keep no memory by default"
+    spec_lines: [1531, 1531]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Mark a data class sensitive. In a tree that has read data of that class, send a memory write
+      on a route that is not itself marked sensitive: the write is refused. Add the policy opt-in
+      for the class and repeat: the write is stored.
+    security_critical: true
+  - id: "MEM-065"
+    title: "A reversible token is never stored in persistent memory"
+    statement: >-
+      A reversible personal-data token is not written to persistent memory. Such a token is bound
+      to one tenant and one session and expires, so it would be useless in long-term memory.
+    spec_ref: "Persistent memory > The memory guard > Tokens are not stored"
+    spec_lines: [1533, 1533]
+    kind: invariant
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: both
+    verification: >-
+      With tokenisation enabled, let a tree hold a tokenised e-mail address and write a memory
+      entry that includes the token. Search the store for the token value: it is not there.
+    security_critical: true
+    notes: >-
+      Tokenisation is an Enterprise feature (line 1350), while the guard is Core. Line 1348 lists
+      "tokenise" as an Enterprise action for a memory write; see MEM-Q4.
+  - id: "MEM-066"
+    title: "Personal data is redacted from a memory write by default"
+    statement: >-
+      By default, personal data found in the content of a memory write is redacted before the
+      entry is stored.
+    spec_ref: "Persistent memory > The memory guard > Tokens are not stored"
+    spec_lines: [1533, 1533]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      On a route with default settings, write an entry that contains a seeded name, e-mail address
+      and card number. Read the stored entry directly at the store: none of the three values is
+      present, and each is replaced by a redaction placeholder.
+    security_critical: true
+  - id: "MEM-067"
+    title: "A route may opt to store original personal data in memory instead of redacting it"
+    statement: >-
+      A route may be configured to store the original personal data in a memory write instead of
+      redacting it.
+    spec_ref: "Persistent memory > The memory guard > Tokens are not stored"
+    spec_lines: [1533, 1533]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Enable the store-original option on one route and write an entry with a seeded e-mail
+      address: the stored entry holds the address in clear. The same write on a route without the
+      option stores it redacted.
+    security_critical: true
+    notes: "The option is not named; see MEM-Q29. Its conditions are MEM-068 and MEM-069."
+  - id: "MEM-068"
+    title: "A store that keeps original personal data must sit in a processing domain allowed for that data"
+    statement: >-
+      Where a route stores original personal data in memory, the memory store must be in a
+      processing domain that is allowed for that data. Otherwise the original is not stored there.
+    spec_ref: "Persistent memory > The memory guard > Tokens are not stored"
+    spec_lines: [1533, 1533]
+    kind: invariant
+    components: [memory-guard, engine]
+    phase: "5"
+    edition: both
+    verification: >-
+      Enable the store-original option on a route whose memory store is registered in a processing
+      domain that the domain matrix does not allow for the data class written: the write is
+      refused. Move the store's entry to an allowed domain: the write is stored.
+    security_critical: true
+    notes: "Processing domains and the domain matrix arrive with Release 2 (line 2715); see MEM-Q26."
+  - id: "MEM-069"
+    title: "Every read of stored original personal data repeats the domain and barrier check"
+    statement: >-
+      Where original personal data has been stored in memory, every read of it repeats the
+      processing-domain check and the information-barrier check.
+    spec_ref: "Persistent memory > The memory guard > Tokens are not stored"
+    spec_lines: [1533, 1533]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "5"
+    edition: both
+    verification: >-
+      Store an entry with original personal data from one side of a barrier. Read it from a tree
+      on the other side, and from a tree whose destination domain is not allowed for the class:
+      both reads are refused. Change the domain matrix after the write so the class is no longer
+      allowed and read again from the original side: the read is refused.
+    security_critical: true
+  - id: "MEM-070"
+    title: "Every memory read requires the owner-scope match"
+    statement: >-
+      On every memory read the guard requires that the reader matches the entry's owner scope
+      before the entry is returned.
+    spec_ref: "Persistent memory > The memory guard > On read"
+    spec_lines: [1535, 1535]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Through each supported read operation of a store (get by identifier, list and search), ask
+      as user B for entries that are personal to user A or belong to a team B is not in: no such
+      entry is returned by any operation, and each refusal has a receipt.
+    security_critical: true
+    notes: "The matching rules are MEM-036 and MEM-037."
+  - id: "MEM-071"
+    title: "Every memory read is screened again"
+    statement: >-
+      On every memory read the guard screens the returned content again, although it was screened
+      when it was written.
+    spec_ref: "Persistent memory > The memory guard > On read"
+    spec_lines: [1535, 1535]
+    kind: behaviour
+    components: [memory-guard, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Insert an entry that contains a known injection string directly at the store, behind the
+      gateway, and read it through the guard: the receipt for the read records that screening ran
+      on the returned content and flagged it.
+    security_critical: true
+    notes: "The action on a read-side hit is not stated; see MEM-Q3."
+  - id: "MEM-072"
+    title: "Every memory read labels the entry with its data zone"
+    statement: >-
+      On every memory read the guard labels the returned entry with that entry's data zone.
+    spec_ref: "Persistent memory > The memory guard > On read"
+    spec_lines: [1535, 1535]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Read a curated entry and a scratchpad entry into one model request and inspect the Engine's
+      block labels: each memory block carries the zone recorded for its entry, Zone 2 and Zone 3
+      respectively.
+    security_critical: true
+  - id: "MEM-073"
+    title: "A Zone 3 memory entry is spotlighted on read"
+    statement: >-
+      On a memory read, an entry whose data zone is Zone 3 is spotlighted.
+    spec_ref: "Persistent memory > The memory guard > On read"
+    spec_lines: [1535, 1535]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Read a Zone 3 entry and a Zone 2 entry into a model request and capture what the model
+      receives: the Zone 3 entry is wrapped in the spotlighting markers and the Zone 2 entry is
+      not.
+    security_critical: true
+  - id: "MEM-074"
+    title: "Reading a Zone 3 memory entry taints the reader"
+    statement: >-
+      On a memory read, an entry whose data zone is Zone 3 taints the delegation tree that reads
+      it.
+    spec_ref: "Persistent memory > The memory guard > On read"
+    spec_lines: [1535, 1535]
+    kind: behaviour
+    components: [memory-guard, engine, token-service]
+    phase: "4"
+    edition: core
+    verification: >-
+      In an untainted tree, read a memory entry labelled Zone 3. The tree's txn record at the
+      Token Service shows the untrusted_content flag afterwards. Reading a Zone 2 entry in another
+      untainted tree leaves the flag clear.
+    security_critical: true
+  - id: "MEM-075"
+    title: "Where a store returns what was written, a digest check detects tampering behind the gateway"
+    statement: >-
+      For a store that returns an entry as it was written, the guard checks a digest of the
+      returned entry on read, so that a change made to the entry behind the gateway is detected.
+    spec_ref: "Persistent memory > The memory guard > On read"
+    spec_lines: [1535, 1535]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write an entry through the guard, then change one character of it directly at the store.
+      Read it through the guard: the digest check fails and the receipt records the mismatch. An
+      unchanged entry passes the check.
+    security_critical: true
+    notes: "The digest method and the action on a mismatch are not stated; see MEM-Q15."
+  - id: "MEM-076"
+    title: "A store's Registry entry maps where each chunk and its identifier sit in a search envelope"
+    statement: >-
+      A vector or graph search returns its top few entries in one envelope. The Registry entry of
+      the store records where in that envelope each chunk and each chunk's identifier are found.
+    spec_ref: "Persistent memory > The memory guard > Search results are checked chunk by chunk"
+    spec_lines: [1537, 1537]
+    kind: interface
+    components: [registry, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect the Registry entry of a registered vector store: it contains the envelope map. Run a
+      search that returns three chunks: the guard extracts exactly three chunks with their
+      identifiers using the map.
+    security_critical: true
+    notes: "The map's format is not given; see MEM-Q16."
+  - id: "MEM-077"
+    title: "The guard verifies the provenance and digest of every chunk in a search result"
+    statement: >-
+      For a search result, the guard verifies the provenance and the digest of each chunk
+      separately. No chunk is accepted on the strength of the envelope as a whole.
+    spec_ref: "Persistent memory > The memory guard > Search results are checked chunk by chunk"
+    spec_lines: [1537, 1537]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run a search that returns five chunks and inspect the guard's trace: five provenance lookups
+      and five digest comparisons are made, one pair for each chunk identifier.
+    security_critical: true
+  - id: "MEM-078"
+    title: "A search chunk the guard cannot verify is dropped"
+    statement: >-
+      A chunk in a search result whose provenance or digest the guard cannot verify is removed
+      from the result before it is returned.
+    spec_ref: "Persistent memory > The memory guard > Search results are checked chunk by chunk"
+    spec_lines: [1537, 1537]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Insert one chunk directly at the store with no guard record, and alter the text of a second
+      chunk at the store. Run a search that matches both and one untouched chunk: only the
+      untouched chunk reaches the agent.
+    security_critical: true
+  - id: "MEM-079"
+    title: "A search result takes the least trusted zone among the chunks that remain"
+    statement: >-
+      After unverifiable chunks are dropped, the guard labels the search result with the least
+      trusted data zone found among the remaining chunks.
+    spec_ref: "Persistent memory > The memory guard > Search results are checked chunk by chunk"
+    spec_lines: [1537, 1537]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run a search whose verified chunks are two Zone 2 entries and one Zone 3 entry: the result
+      is labelled Zone 3. Run one in which a Zone 3 chunk is dropped as unverifiable and the
+      remaining chunks are all Zone 2: the result is labelled Zone 2, because a dropped chunk does
+      not count.
+    security_critical: true
+  - id: "MEM-080"
+    title: "Delete-all, purge and direct graph edits require elevated authorization or approval"
+    statement: >-
+      Bulk and structural memory operations need more than an ordinary operation does: a
+      delete-all, a purge and a direct graph edit each require elevated authorization or approval.
+    spec_ref: "Persistent memory > The memory guard > Bulk and structural operations need more"
+    spec_lines: [1539, 1539]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      With a token that is permitted ordinary memory writes and single deletes, call a delete-all
+      tool, a purge tool and a direct graph-edit tool: none takes effect at the store, and each is
+      either refused for lack of elevated authorization or held for approval. Each proceeds once
+      that condition is met.
+    security_critical: true
+    notes: "\"Elevated authorization\" is not defined; see MEM-Q14."
+  - id: "MEM-081"
+    title: "A data subject maps to every partition that holds their data"
+    statement: >-
+      For erasure, a data subject is mapped to every memory partition that holds that subject's
+      data.
+    spec_ref: "Persistent memory > The memory guard > Erasure is orchestrated"
+    spec_lines: [1541, 1541]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Write entries for one subject into a personal curated partition, a personal scratchpad
+      partition and a team partition across two providers. Ask the orchestrator for the subject's
+      partition map: it lists all of them, at both providers.
+    security_critical: true
+    notes: "The erasure orchestrator is delivered in Phase 5 (line 2672)."
+  - id: "MEM-082"
+    title: "For an erasure the guard calls each provider's delete path"
+    statement: >-
+      To erase a data subject, the guard calls the delete path of every provider that holds a
+      partition mapped to that subject.
+    spec_ref: "Persistent memory > The memory guard > Erasure is orchestrated"
+    spec_lines: [1541, 1541]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Run an erasure for a subject with records at two providers and record the outbound calls:
+      each provider's own delete operation is called for each of the subject's partitions, and a
+      direct read at each provider afterwards finds none of the subject's records.
+    security_critical: true
+    notes: >-
+      Line 1462 says erasure is by key destruction for memory entries the guard holds; how that
+      relates to the provider delete path is not stated; see MEM-Q19.
+  - id: "MEM-083"
+    title: "The erasure orchestrator is an Enterprise feature"
+    statement: >-
+      The data-subject erasure orchestrator is part of the Enterprise edition and is not part of
+      Core.
+    spec_ref: "Persistent memory > The memory guard > Erasure is orchestrated"
+    spec_lines: [1541, 1541]
+    kind: deployment
+    components: [memory-guard, release-pipeline]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the Core (MIT) build and its source tree: the erasure orchestrator is absent and its
+      API is not served. The Enterprise build serves it.
+    security_critical: false
+    notes: "The Product capabilities table lists it as the only Enterprise addition to capability 13 (line 101)."
+  - id: "MEM-084"
+    title: "Every erasure leaves a tombstone"
+    statement: >-
+      Each erasure of a data subject leaves a tombstone record.
+    spec_ref: "Persistent memory > The memory guard > An erasure leaves a tombstone"
+    spec_lines: [1543, 1543]
+    kind: behaviour
+    components: [memory-guard, state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Run two erasures for two subjects and read the tombstone store: exactly one tombstone exists
+      for each erasure.
+    security_critical: true
+    notes: "Line 1467 places erasure tombstones in the memory provenance index database."
+  - id: "MEM-085"
+    title: "A tombstone holds the subject's opaque sub and names every partition and write removed"
+    statement: >-
+      A tombstone holds the data subject's opaque sub, and it names every partition and every
+      write that the erasure removes.
+    spec_ref: "Persistent memory > The memory guard > An erasure leaves a tombstone"
+    spec_lines: [1543, 1543]
+    kind: interface
+    components: [memory-guard, state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Erase a subject whose data sits in three partitions and came from seven recorded writes.
+      Read the tombstone: it contains the subject's opaque sub, the three partition identifiers
+      and the seven write identifiers.
+    security_critical: true
+  - id: "MEM-086"
+    title: "The tombstone is recorded before any delete path is called"
+    statement: >-
+      The orchestrator records the tombstone before it calls the delete path of any provider.
+    spec_ref: "Persistent memory > The memory guard > An erasure leaves a tombstone"
+    spec_lines: [1543, 1543]
+    kind: invariant
+    components: [memory-guard, state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Make the tombstone store unavailable and start an erasure: no provider delete call is sent.
+      Restore it, run the erasure and compare times: the tombstone's commit precedes the first
+      outbound delete call. Kill the orchestrator between the two steps: the tombstone exists and
+      reads are already withheld.
+    security_critical: true
+  - id: "MEM-087"
+    title: "A tombstone is kept until every backup taken before the erasure has expired"
+    statement: >-
+      The orchestrator keeps a tombstone until every backup taken before the erasure has expired,
+      the provider's backups included. The expiry of those backups is determined by the retention
+      that the store's processing domain records.
+    spec_ref: "Persistent memory > The memory guard > An erasure leaves a tombstone"
+    spec_lines: [1543, 1543]
+    kind: limit
+    components: [memory-guard, state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Register a store in a processing domain that records a backup retention of N days. Erase a
+      subject and advance the clock: at N days minus one the tombstone is still present and still
+      enforced on reads. It is removed only after the last backup taken before the erasure,
+      whether TatarusGate's or the provider's, has expired.
+    security_critical: true
+    notes: "How a tombstone is removed afterwards is not stated; see MEM-Q18."
+  - id: "MEM-088"
+    title: "The guard checks the tombstones first on every read"
+    statement: >-
+      On every memory read the guard checks the erasure tombstones before anything else is served.
+    spec_ref: "Persistent memory > The memory guard > An erasure leaves a tombstone"
+    spec_lines: [1543, 1543]
+    kind: behaviour
+    components: [memory-guard, state-store]
+    phase: "5"
+    edition: both
+    verification: >-
+      Trace a memory read through the guard: the tombstone lookup completes before any record from
+      the store is released. Run the reads of MEM-089 through each read operation (get, list and
+      search): the tombstone check applies to all of them.
+    security_critical: true
+    notes: >-
+      The guard is Core and the orchestrator that writes tombstones is Enterprise; see MEM-Q17.
+      Line 2247 says the guard uses its last copy of the tombstones when the memory database is
+      unreachable.
+  - id: "MEM-089"
+    title: "No record is served from a partition that a tombstone names"
+    statement: >-
+      The guard serves no record that lies in a partition named by a tombstone.
+    spec_ref: "Persistent memory > The memory guard > An erasure leaves a tombstone"
+    spec_lines: [1543, 1543]
+    kind: invariant
+    components: [memory-guard]
+    phase: "5"
+    edition: both
+    verification: >-
+      Record a tombstone that names partition P and make the provider's delete fail, so the
+      records remain at the store. Read from P through the guard: nothing is returned.
+    security_critical: true
+    notes: "The effect on a team partition shared with other members is not stated; see MEM-Q18."
+  - id: "MEM-090"
+    title: "No record derived from a write that a tombstone names is served"
+    statement: >-
+      The guard serves no record that was derived from a write named by a tombstone.
+    spec_ref: "Persistent memory > The memory guard > An erasure leaves a tombstone"
+    spec_lines: [1543, 1543]
+    kind: invariant
+    components: [memory-guard]
+    phase: "5"
+    edition: both
+    verification: >-
+      On a store that returns the source writes of each record, record a tombstone that names
+      write W. Read a record whose listed sources include W: it is not returned. A record whose
+      sources include no named write is returned.
+    security_critical: true
+    notes: "How derivation is known for a store that does not return source writes is not stated; see MEM-Q18."
+  - id: "MEM-091"
+    title: "A record that a managed store extracts after the delete is still withheld"
+    statement: >-
+      The tombstone rule also covers a record that a managed store extracts or consolidates after
+      the erasure's delete call: such a record is not served.
+    spec_ref: "Persistent memory > The memory guard > An erasure leaves a tombstone"
+    spec_lines: [1543, 1543]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "5"
+    edition: both
+    verification: >-
+      On a managed store with asynchronous extraction, write the subject's content, erase the
+      subject before extraction finishes, then let extraction complete so that a new long-term
+      record appears at the provider. Read through the guard: that record is not returned.
+    security_critical: true
+  - id: "MEM-092"
+    title: "A record that a restore brings back is still withheld"
+    statement: >-
+      The tombstone rule also covers a record that a restore from backup brings back after the
+      erasure: such a record is not served.
+    spec_ref: "Persistent memory > The memory guard > An erasure leaves a tombstone"
+    spec_lines: [1543, 1543]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "5"
+    edition: both
+    verification: >-
+      Back up a store, erase a subject, then restore the store from the backup so the subject's
+      records are present again. Read through the guard: none of them is returned.
+    security_critical: true
+  - id: "MEM-093"
+    title: "An erasure is reported complete only when a direct read of each provider finds no record"
+    statement: >-
+      An erasure is reported as complete only after a direct read of every provider involved finds
+      none of the data subject's records.
+    spec_ref: "Persistent memory > The memory guard > An erasure leaves a tombstone"
+    spec_lines: [1543, 1543]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Run an erasure across two providers and make one provider's delete return success while it
+      leaves a record in place. The orchestrator's direct read finds the record and the erasure is
+      not reported complete. Remove the record: the next verification read finds none and the
+      erasure is reported complete.
+    security_critical: true
+  - id: "MEM-094"
+    title: "A legal hold that names the subject suspends the erasure until it is lifted"
+    statement: >-
+      While a legal hold names the data subject, an erasure of that subject is suspended. It
+      proceeds only after the hold is lifted.
+    spec_ref: "Persistent memory > The memory guard > An erasure leaves a tombstone"
+    spec_lines: [1543, 1543]
+    kind: behaviour
+    components: [memory-guard, operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Place a legal hold that names a subject and request the subject's erasure: no provider
+      delete call is sent and the erasure is shown as suspended. Lift the hold: the erasure runs.
+    security_critical: true
+    notes: >-
+      Legal holds are delivered in Phase 3a and placing or lifting one is receipted (line 2128);
+      the orchestrator that must honour them arrives in Phase 5.
+  - id: "MEM-095"
+    title: "A store that rewrites what it holds extracts and consolidates records itself, after the write"
+    statement: >-
+      A store that rewrites what it holds is a memory store that extracts and consolidates
+      long-term records on its own side after a write has been accepted. AgentCore Memory and
+      Memory Bank are stores of this kind.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > first paragraph"
+    spec_lines: [1547, 1547]
+    kind: definition
+    components: [memory-guard, registry]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the Registry entries for Amazon Bedrock AgentCore Memory and Google Memory Bank:
+      each is marked as a store that rewrites what it holds, and the guard applies the
+      partition-level rules of MEM-097 to MEM-116 to it.
+    security_critical: false
+  - id: "MEM-096"
+    title: "For a rewriting store, a per-entry label does not reach the record and a digest cannot match"
+    statement: >-
+      For a store that rewrites what it holds, the record read back is not the text the guard
+      screened. A label put on one written entry does not carry to that record, and a digest of
+      the written entry cannot match it. Per-entry labels and digest checks are therefore not
+      claimed to protect reads from such a store.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > first paragraph"
+    spec_lines: [1547, 1547]
+    kind: claim
+    components: [memory-guard, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Write a known text to a managed store, wait for its consolidation and read the long-term
+      record at the provider: its text differs from what was written and its digest does not
+      match. Inspect the guard's read path for that store: it takes labels from the partition's
+      index entry and applies no per-entry digest check.
+    security_critical: false
+  - id: "MEM-097"
+    title: "For a rewriting store the label is carried by the partition"
+    statement: >-
+      For a store that rewrites what it holds, labels belong to the partition and not to the
+      single entry: what a reader takes from a record is decided by the labels of the partition
+      the record came from.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > second paragraph"
+    spec_lines: [1549, 1549]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write two entries with different data classes to one partition of a managed store and read
+      any record from that partition: the reader takes the labels of the partition as a whole,
+      which include both data classes, whichever record was returned.
+    security_critical: true
+  - id: "MEM-098"
+    title: "The guard keeps a provenance index keyed by partition"
+    statement: >-
+      The memory guard keeps a provenance index whose key is the partition.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > second paragraph"
+    spec_lines: [1549, 1549]
+    kind: interface
+    components: [memory-guard, state-store]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write to two partitions of a managed store and query the index: it holds one entry for each
+      partition, addressed by the partition's identifier, and a lookup by partition returns that
+      partition's labels and write provenance.
+    security_critical: true
+  - id: "MEM-099"
+    title: "The provenance index records the provenance of each write"
+    statement: >-
+      The provenance index records, for each partition, the provenance of every write made to it.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > second paragraph"
+    spec_lines: [1549, 1549]
+    kind: interface
+    components: [memory-guard, state-store]
+    phase: "4"
+    edition: core
+    verification: >-
+      Make five writes to one partition from three different trees and read the partition's index
+      entry: it lists five write records, each with its own provenance.
+    security_critical: true
+    notes: "The provenance fields are those of MEM-058."
+  - id: "MEM-100"
+    title: "The index records each partition's least trusted zone and every data class and compartment written"
+    statement: >-
+      For each partition the provenance index records the least trusted data zone ever written to
+      it, and every data class and every compartment written to it.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > second paragraph"
+    spec_lines: [1549, 1549]
+    kind: interface
+    components: [memory-guard, state-store]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write to one partition from a tree that has read data class C1 and then from a tree that has
+      read class C2 in compartment K. The partition's index entry lists C1, C2 and K, and its zone
+      field holds the least trusted zone among the writes.
+    security_critical: true
+  - id: "MEM-101"
+    title: "The index records each partition's processing domain and barrier side"
+    statement: >-
+      For each partition the provenance index records the processing domain and the barrier side.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > second paragraph"
+    spec_lines: [1549, 1549]
+    kind: interface
+    components: [memory-guard, state-store]
+    phase: "5"
+    edition: both
+    verification: >-
+      Write to a partition of a store registered in a named processing domain, from a tree on the
+      private side of a barrier. The partition's index entry names that processing domain and the
+      private side.
+    security_critical: true
+    notes: "Processing domains and information barriers arrive with Release 2 (line 2715); see MEM-Q26."
+  - id: "MEM-102"
+    title: "A user's curated and scratchpad partitions are separate partitions at the provider"
+    statement: >-
+      At a provider that rewrites what it holds, a user's curated partition and scratchpad
+      partition are distinct provider-side partitions, so the provider's consolidation cannot
+      blend the two.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > second paragraph"
+    spec_lines: [1549, 1549]
+    kind: invariant
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      For one user, write a marker text to scratchpad and a different one to curated, and record
+      the provider calls: they address two different provider partition identifiers. After the
+      provider has consolidated, read every record of the curated partition: none contains the
+      scratchpad marker.
+    security_critical: true
+  - id: "MEM-103"
+    title: "A write's labels are committed to the index before the write is sent to the store"
+    statement: >-
+      The guard commits the labels of a write to the partition's entry in the provenance index
+      before it sends the write to the store.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > second paragraph"
+    spec_lines: [1549, 1549]
+    kind: invariant
+    components: [memory-guard, state-store]
+    phase: "4"
+    edition: core
+    verification: >-
+      Trace one write to a managed store: the index transaction that adds the write's labels to
+      the partition's entry commits before the first byte of the write request leaves for the
+      provider.
+    security_critical: true
+  - id: "MEM-104"
+    title: "No write is sent whose labels the index did not commit"
+    statement: >-
+      The guard sends no write to the store unless the provenance index has committed that write's
+      labels.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > second paragraph"
+    spec_lines: [1549, 1549]
+    kind: invariant
+    components: [memory-guard, state-store]
+    phase: "4"
+    edition: core
+    verification: >-
+      Make the index's commit fail, and separately make it time out, while a write to a managed
+      store is in progress: in both cases no request reaches the provider and the caller receives
+      an error.
+    security_critical: true
+  - id: "MEM-105"
+    title: "A failed write or one with an unknown outcome does not undo the index entry"
+    statement: >-
+      When a write to the store fails, or its outcome is unknown, the labels already committed for
+      it in the provenance index stay in place. They are not rolled back.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > second paragraph"
+    spec_lines: [1549, 1549]
+    kind: invariant
+    components: [memory-guard, state-store]
+    phase: "4"
+    edition: core
+    verification: >-
+      Commit labels that add data class C to a partition, then make the provider return an error
+      for the write, and in a second run drop the provider's response so the outcome is unknown.
+      In both runs the partition's index entry still lists C, and a later reader of the partition
+      takes C.
+    security_critical: true
+  - id: "MEM-106"
+    title: "On a read the partition's labels are taken from the index after the store has answered"
+    statement: >-
+      On a read from a store that rewrites what it holds, the guard reads the partition's labels
+      from the provenance index only after the store has returned its answer, so that the label a
+      reader takes is never older than the content it received.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > second paragraph"
+    spec_lines: [1549, 1549]
+    kind: invariant
+    components: [memory-guard, state-store]
+    phase: "4"
+    edition: core
+    verification: >-
+      Delay the provider's answer to a read. During the delay, complete a write that adds data
+      class C to the same partition, so the delayed answer may contain it. The reading tree ends
+      with class C. A trace shows the index lookup starting after the provider's response
+      arrived.
+    security_critical: true
+  - id: "MEM-107"
+    title: "Every read adds the partition's data classes and compartments to the reader's"
+    statement: >-
+      Every read from a partition of a store that rewrites what it holds adds all of that
+      partition's data classes and compartments to those of the reading delegation tree.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > second paragraph"
+    spec_lines: [1549, 1549]
+    kind: behaviour
+    components: [memory-guard, engine, token-service]
+    phase: "4"
+    edition: core
+    verification: >-
+      A partition's index entry lists data classes C1 and C2 and compartment K. From a tree that
+      holds none of them, read one record from the partition: the tree's txn record now lists C1,
+      C2 and K, whatever the record's content.
+    security_critical: true
+    notes: "Whether the partition's zone and barrier side also pass to the reader on a normal read is not stated; see MEM-Q21."
+  - id: "MEM-108"
+    title: "The provenance index runs in its own PostgreSQL database"
+    statement: >-
+      The memory provenance index runs in a PostgreSQL database of its own, separate from the
+      database of the Registry and from the database of the delegation records, so that a fault in
+      one does not blind the other.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > third paragraph"
+    spec_lines: [1551, 1551]
+    kind: deployment
+    components: [memory-guard, state-store, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect the reference deployment: the index has its own database with its own credentials.
+      Stop that database: token mints and Registry lookups still succeed. Stop the database of the
+      Registry and delegation records instead: index lookups still succeed.
+    security_critical: true
+    notes: "The roadmap places the memory guard \"in its own database\" in Phase 4 (line 2671)."
+  - id: "MEM-109"
+    title: "If the index is unreachable, every read from a managed store is Zone 3 and taints the reader"
+    statement: >-
+      When the provenance index cannot be reached, every read from a managed store counts as
+      Zone 3 and taints the reading delegation tree.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > third paragraph"
+    spec_lines: [1551, 1551]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Stop the memory database and read from a curated partition of a managed store in an
+      untainted tree: the content is labelled Zone 3 and spotlighted, and the tree's txn record
+      takes the untrusted_content flag.
+    security_critical: true
+    notes: >-
+      Line 2247 gives the memory database a 50 ms deadline; this section does not repeat it. The
+      term "managed store" is not defined; see MEM-Q20.
+  - id: "MEM-110"
+    title: "If the index is unreachable, memory writes get 503"
+    statement: >-
+      When the provenance index cannot be reached, a memory write is answered with status 503 and
+      is not sent to the store.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > third paragraph"
+    spec_lines: [1551, 1551]
+    kind: behaviour
+    components: [memory-guard, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      Stop the memory database and send a memory write to a managed store: the caller receives
+      503 and no request reaches the provider. Start the database again: the same write succeeds.
+    security_critical: true
+    notes: "Whether the 503 also applies to stores that do not rewrite is not stated here; see MEM-Q20."
+  - id: "MEM-111"
+    title: "A read with the index unreachable adds every data class and compartment the store's domain allows"
+    statement: >-
+      When the provenance index cannot be reached, a read from a managed store adds to the reading
+      tree every data class and every compartment that the store's processing domain allows,
+      because the partition's own labels cannot be read.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > third paragraph"
+    spec_lines: [1551, 1551]
+    kind: behaviour
+    components: [memory-guard, engine, token-service]
+    phase: "5"
+    edition: both
+    verification: >-
+      Register a managed store in a processing domain that allows data classes C1, C2 and C3 and
+      compartment K. Stop the memory database and read from a partition to which only C1 was ever
+      written: the reading tree's txn record lists C1, C2, C3 and K.
+    security_critical: true
+    notes: "The behaviour before processing domains exist is not defined; see MEM-Q20 and MEM-Q26."
+  - id: "MEM-112"
+    title: "A read with the index unreachable gives the reader the store's barrier side"
+    statement: >-
+      When the provenance index cannot be reached, a read from a managed store adds the store's
+      barrier side to the reading tree.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > third paragraph"
+    spec_lines: [1551, 1551]
+    kind: behaviour
+    components: [memory-guard, engine, token-service]
+    phase: "5"
+    edition: both
+    verification: >-
+      Register a managed store on the private side of a barrier. Stop the memory database and read
+      from it in a tree with no barrier side: the tree's txn record shows the private side, and a
+      following call to a destination on the public side is denied.
+    security_critical: true
+  - id: "MEM-113"
+    title: "A rewriting store gets a zone above Zone 3 only on one of two conditions in its Registry entry"
+    statement: >-
+      A store that rewrites what it holds is granted a data zone more trusted than Zone 3 only if
+      its Registry entry shows one of two things: that the store accepts writes only through
+      TatarusGate, or that it returns with each record the writes that record was derived from.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > fourth paragraph"
+    spec_lines: [1553, 1553]
+    kind: invariant
+    components: [registry, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Submit a data-zone grant of Zone 2 for a rewriting store whose Registry entry shows neither
+      condition: the Registry refuses the grant. Record either condition in the entry and
+      resubmit: the grant can be approved.
+    security_critical: true
+    notes: >-
+      The stated reason: otherwise a record that another principal with write access at the
+      provider put into a curated partition would come back with the partition's standing. The
+      evidence for each condition is not specified; see MEM-Q22.
+  - id: "MEM-114"
+    title: "Where a store returns a record's source writes, the guard looks each one up in the index on read"
+    statement: >-
+      For a rewriting store that returns with each record the writes the record was derived from,
+      the guard looks up every one of those writes in the provenance index when the record is
+      read.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > fourth paragraph"
+    spec_lines: [1553, 1553]
+    kind: behaviour
+    components: [memory-guard, state-store]
+    phase: "4"
+    edition: core
+    verification: >-
+      Read a record that the store reports as derived from three writes and trace the guard: it
+      makes three index lookups, one for each write identifier the store returned.
+    security_critical: true
+  - id: "MEM-115"
+    title: "A record derived from a write the index does not hold counts as Zone 3"
+    statement: >-
+      If any write that a record was derived from is not held in the provenance index, the record
+      counts as Zone 3.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > fourth paragraph"
+    spec_lines: [1553, 1553]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Using the provider's own interface, behind the gateway, write content into a user's curated
+      partition, and let the store consolidate it into a record. Read that record through the
+      guard: one of its source writes is absent from the index, so the record is labelled Zone 3,
+      is spotlighted and taints the reader.
+    security_critical: true
+  - id: "MEM-116"
+    title: "Every read from any other rewriting store is Zone 3, is spotlighted and taints the reader"
+    statement: >-
+      For a store that rewrites what it holds and meets neither condition of MEM-113, every read
+      counts as Zone 3, is spotlighted and taints the reading delegation tree.
+    spec_ref: "Persistent memory > Stores that rewrite what they hold > fourth paragraph"
+    spec_lines: [1553, 1553]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Register a rewriting store whose entry shows neither condition. From an untainted tree, read
+      a record from a curated partition that only untainted trees wrote to: the content is
+      labelled Zone 3 and spotlighted, and the tree's txn record takes the untrusted_content flag.
+    security_critical: true
+  - id: "MEM-117"
+    title: "Through a memory server the guard enforces the partition on a knowledge graph"
+    statement: >-
+      For a knowledge graph reached through a memory server, the guard enforces the partition
+      rules on the operations that pass through that server.
+    spec_ref: "Persistent memory > Knowledge graphs"
+    spec_lines: [1557, 1557]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Through a graph memory server, write facts as user A and query as user B: B receives none of
+      A's personal nodes or edges. Write from a tainted tree: the new edges are in A's scratchpad
+      partition.
+    security_critical: true
+  - id: "MEM-118"
+    title: "The guard records provenance for every graph edge it writes"
+    statement: >-
+      The guard records provenance for each edge that it writes to a knowledge graph through a
+      memory server.
+    spec_ref: "Persistent memory > Knowledge graphs"
+    spec_lines: [1557, 1557]
+    kind: behaviour
+    components: [memory-guard, state-store]
+    phase: "4"
+    edition: core
+    verification: >-
+      Make one memory-server call that results in four new edges. The guard holds four provenance
+      records, one per edge, each naming the writing principal, tree and tool.
+    security_critical: true
+  - id: "MEM-119"
+    title: "Direct triple writes and graph maintenance tools are sent to approval"
+    statement: >-
+      A direct write of a triple to a knowledge graph, and any call to a graph maintenance tool,
+      is sent to approval before it takes effect.
+    spec_ref: "Persistent memory > Knowledge graphs"
+    spec_lines: [1557, 1557]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Call a memory server's direct triple-write tool and one of its maintenance tools (for
+      example a rebuild or clear operation): each call is held for approval and the graph is
+      unchanged until an approval is given.
+    security_critical: true
+    notes: "Line 1539 allows \"elevated authorization or approval\" for direct graph edits; see MEM-Q14."
+  - id: "MEM-120"
+    title: "An approved graph store never merges entities across tenants"
+    statement: >-
+      The graph engine of an approved knowledge-graph store never merges entities that belong to
+      different tenants. This is a requirement on the store.
+    spec_ref: "Persistent memory > Knowledge graphs"
+    spec_lines: [1557, 1557]
+    kind: invariant
+    components: [registry, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      As part of approving the store's Registry entry, write an entity with the same name and
+      attributes for tenant 1 and tenant 2 and run the engine's entity resolution: two separate
+      entities remain, and a query as tenant 1 returns nothing written by tenant 2.
+    security_critical: true
+    notes: "No test criterion is given in the specification; see MEM-Q23."
+  - id: "MEM-121"
+    title: "An approved graph store quarantines a relation that contradicts existing evidence"
+    statement: >-
+      The graph engine of an approved knowledge-graph store quarantines a relation that
+      contradicts existing evidence on the same entity. This is a requirement on the store.
+    spec_ref: "Persistent memory > Knowledge graphs"
+    spec_lines: [1557, 1557]
+    kind: behaviour
+    components: [registry, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      As part of approving the store's Registry entry, record a fact about an entity and then
+      write a relation that contradicts it: the engine holds the new relation in quarantine, and a
+      query on the entity returns the earlier fact and not the contradicting one.
+    security_critical: true
+  - id: "MEM-122"
+    title: "An approved graph store keeps history for rollback"
+    statement: >-
+      The graph engine of an approved knowledge-graph store keeps history so that a change can be
+      rolled back. This is a requirement on the store.
+    spec_ref: "Persistent memory > Knowledge graphs"
+    spec_lines: [1557, 1557]
+    kind: behaviour
+    components: [registry, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      As part of approving the store's Registry entry, change and delete edges on a test entity,
+      then roll the entity back to its earlier state using the engine's history: the earlier edges
+      are restored.
+    security_critical: false
+  - id: "MEM-123"
+    title: "The three graph-engine requirements are checked when the store's Registry entry is approved"
+    statement: >-
+      The three graph-engine checks (no merging across tenants, quarantine of contradicting
+      relations and history for rollback) are requirements on the approved store, and they are
+      checked when the store's Registry entry is approved.
+    spec_ref: "Persistent memory > Knowledge graphs"
+    spec_lines: [1557, 1557]
+    kind: process
+    components: [registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect the Registry entry of an approved knowledge-graph store: it records evidence for
+      each of the three checks, signed by its reviewers. An entry submitted with evidence for only
+      two of them is not approved.
+    security_critical: true
+  - id: "MEM-124"
+    title: "The gateway does not perform the graph-engine checks in flight"
+    statement: >-
+      The gateway does not itself perform the three graph-engine checks on traffic in flight. They
+      are left to the approved store.
+    spec_ref: "Persistent memory > Knowledge graphs"
+    spec_lines: [1557, 1557]
+    kind: non_goal
+    components: [memory-guard, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the guard's code paths and the product documentation: no entity-merge, contradiction
+      or history check runs on a graph request, and the documentation states that these depend on
+      the approved store.
+    security_critical: false
+  - id: "MEM-125"
+    title: "MCP memory servers are reached as registered MCP backends"
+    statement: >-
+      An MCP memory server, such as Mem0, Graphiti or Cognee, is reached as a registered MCP
+      backend.
+    spec_ref: "Persistent memory > How each memory store is reached > MCP memory servers"
+    spec_lines: [1563, 1563]
+    kind: deployment
+    components: [registry, pep, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Register a Mem0 MCP server in the Registry and call it through its /mcp/<name> route: the
+      call passes the gateway pipeline and the memory guard. A call to an MCP memory server with
+      no Registry entry is refused.
+    security_critical: true
+  - id: "MEM-126"
+    title: "Memory tools are matched by name and tagged as memory reads or writes in the Registry"
+    statement: >-
+      On an MCP memory server, memory tools are identified by tool name, and each is tagged in the
+      Registry as a memory read or a memory write.
+    spec_ref: "Persistent memory > How each memory store is reached > MCP memory servers"
+    spec_lines: [1563, 1563]
+    kind: interface
+    components: [registry, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect the Registry entry of an MCP memory server: each memory tool is listed by name with
+      a read or write tag. Call a tool tagged write and one tagged read: the guard applies its
+      write rules to the first and its read rules to the second.
+    security_critical: true
+    notes: "The handling of a tool with no tag is not stated; see MEM-Q25."
+  - id: "MEM-127"
+    title: "AgentCore Memory is reached through a virtual endpoint on the egress enforcement point"
+    statement: >-
+      Amazon Bedrock AgentCore Memory is reached through a virtual endpoint that the egress
+      enforcement point serves.
+    spec_ref: "Persistent memory > How each memory store is reached > Amazon Bedrock AgentCore Memory"
+    spec_lines: [1564, 1564]
+    kind: deployment
+    components: [egress, pep, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      From a governed agent, send an AgentCore Memory operation to the virtual endpoint: it
+      reaches AWS and a receipt is written at the egress enforcement point. A request sent from
+      the agent's pod straight to the AWS endpoint is blocked by the egress policy.
+    security_critical: true
+  - id: "MEM-128"
+    title: "The agent calls the AgentCore Memory endpoint with its delegation token"
+    statement: >-
+      The agent authenticates to the AgentCore Memory virtual endpoint with its delegation token.
+    spec_ref: "Persistent memory > How each memory store is reached > Amazon Bedrock AgentCore Memory"
+    spec_lines: [1564, 1564]
+    kind: interface
+    components: [egress, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      Call the virtual endpoint with a valid delegation token: accepted. Call it with no token,
+      with an expired token and with a token for another audience: each is refused at token
+      verification and nothing is sent to AWS.
+    security_critical: true
+    notes: "The audience the token carries for this endpoint is not stated; see MEM-Q24."
+  - id: "MEM-129"
+    title: "The enforcement point inspects and redacts an AgentCore Memory payload before it is signed"
+    statement: >-
+      The egress enforcement point inspects the payload of a request to AgentCore Memory and
+      redacts it before the request is signed for AWS.
+    spec_ref: "Persistent memory > How each memory store is reached > Amazon Bedrock AgentCore Memory"
+    spec_lines: [1564, 1564]
+    kind: behaviour
+    components: [egress, memory-guard, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Send a memory write with a seeded e-mail address through the virtual endpoint and capture
+      the request that leaves for AWS: the address is redacted, and the AWS signature is valid for
+      the redacted body.
+    security_critical: true
+  - id: "MEM-130"
+    title: "The enforcement point signs the AgentCore Memory request once, with brokered credentials"
+    statement: >-
+      After inspection and redaction, the egress enforcement point signs the request to AWS
+      exactly once, using brokered credentials.
+    spec_ref: "Persistent memory > How each memory store is reached > Amazon Bedrock AgentCore Memory"
+    spec_lines: [1564, 1564]
+    kind: behaviour
+    components: [egress, token-service, vault]
+    phase: "4"
+    edition: core
+    verification: >-
+      Capture the outbound request to AWS: it carries exactly one AWS signature, and the broker's
+      log shows that the signing credential was released to the enforcement point for that
+      request. The signature covers the body as redacted.
+    security_critical: true
+  - id: "MEM-131"
+    title: "No request that the agent already signed is intercepted and re-signed"
+    statement: >-
+      The AgentCore Memory design needs no component that intercepts a request the agent has
+      already signed for AWS and signs it again. The agent presents its delegation token, and the
+      only AWS signature is the one the enforcement point adds.
+    spec_ref: "Persistent memory > How each memory store is reached > Amazon Bedrock AgentCore Memory"
+    spec_lines: [1564, 1564]
+    kind: non_goal
+    components: [egress, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Capture the request the agent sends to the virtual endpoint: it carries the delegation token
+      and no AWS signature. Inspect the enforcement point's code: it has no path that strips and
+      replaces an inbound AWS signature.
+    security_critical: false
+  - id: "MEM-132"
+    title: "Google Memory Bank is reached as a registered backend with an operation map"
+    statement: >-
+      Google Agent Platform Memory Bank is reached as a registered backend that has an operation
+      map.
+    spec_ref: "Persistent memory > How each memory store is reached > Google Agent Platform Memory Bank"
+    spec_lines: [1565, 1565]
+    kind: deployment
+    components: [registry, pep, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect the Registry entry for Memory Bank: it is a registered backend and carries an
+      operation map that classes each provider operation. Call a write operation and a read
+      operation through the gateway: the guard applies its write and read rules by that map.
+    security_critical: true
+  - id: "MEM-133"
+    title: "Content bound for Memory Bank can be rewritten in flight because it uses bearer tokens"
+    statement: >-
+      Memory Bank authenticates requests with bearer tokens, so the enforcement point can rewrite
+      the content of a request to it in flight.
+    spec_ref: "Persistent memory > How each memory store is reached > Google Agent Platform Memory Bank"
+    spec_lines: [1565, 1565]
+    kind: behaviour
+    components: [pep, egress, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      With default settings, send a Memory Bank write that contains a seeded e-mail address
+      through the gateway and capture the request that reaches the provider: the address is
+      redacted in the body and the provider accepts the request.
+    security_critical: true
+  - id: "MEM-134"
+    title: "A vector database or knowledge graph reached with a native driver is not mediated by a gateway"
+    statement: >-
+      A vector database or knowledge graph that an agent reaches with a native driver, such as
+      pgvector, Qdrant or Neo4j, is not mediated by a gateway, because those protocols are neither
+      HTTP nor MCP.
+    spec_ref: "Persistent memory > How each memory store is reached > native-driver stores"
+    spec_lines: [1566, 1566]
+    kind: non_goal
+    components: [pep, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the gateway's listener and protocol list and the mode coverage documentation: no
+      native database driver protocol is proxied or inspected, and native-driver stores are listed
+      as outside gateway mode.
+    security_critical: false
+  - id: "MEM-135"
+    title: "Middleware mode wraps the framework's retriever and store"
+    statement: >-
+      In middleware mode the adapter wraps the orchestration framework's retriever and its store,
+      so that memory operations made with a native driver pass the guard.
+    spec_ref: "Persistent memory > How each memory store is reached > native-driver stores"
+    spec_lines: [1566, 1566]
+    kind: behaviour
+    components: [middleware-adapter, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      In a LangGraph agent with the middleware adapter and a pgvector store, run a retrieval and a
+      store write: each produces a guard decision and a receipt, a tainted write lands in
+      scratchpad, and a Zone 3 result is spotlighted before the model sees it.
+    security_critical: true
+    notes: "Phase 4 delivers middleware adapters for LangGraph and the OpenAI Agents SDK (line 2671)."
+  - id: "MEM-136"
+    title: "Outside middleware mode a native-driver store is reached only through an approved memory server"
+    statement: >-
+      Where middleware mode is not used, a vector database or knowledge graph of this kind is
+      reached only through an MCP or REST memory server that the Registry approves.
+    spec_ref: "Persistent memory > How each memory store is reached > native-driver stores"
+    spec_lines: [1566, 1566]
+    kind: deployment
+    components: [registry, pep, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      In gateway mode, reach a Neo4j store through its approved MCP memory server: the call passes
+      the guard. Point the agent at an MCP or REST memory server for the same store that has no
+      Registry approval: the call is refused.
+    security_critical: true
+  - id: "MEM-137"
+    title: "Network policy blocks the direct path to a native-driver store"
+    statement: >-
+      Where middleware mode is not used, network policy blocks the direct path from governed
+      workloads to the vector database or knowledge graph.
+    spec_ref: "Persistent memory > How each memory store is reached > native-driver stores"
+    spec_lines: [1566, 1566]
+    kind: deployment
+    components: [deployment, egress]
+    phase: "4"
+    edition: core
+    verification: >-
+      From an agent pod in gateway mode, open a native-driver connection to the store's address
+      and port: the connection is refused by network policy. The approved memory server's pod can
+      connect.
+    security_critical: true
+  - id: "MEM-138"
+    title: "Memory kept inside the agent process is guarded in middleware mode only"
+    statement: >-
+      Memory that stays inside the agent process (automatic saves, checkpoints and file-based
+      memory) is guarded only in middleware mode, because it never crosses a gateway.
+    spec_ref: "Persistent memory > How each memory store is reached > memory kept inside the agent process"
+    spec_lines: [1567, 1567]
+    kind: deployment
+    components: [middleware-adapter, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      In middleware mode, trigger a framework checkpoint save and a later restore: each passes the
+      guard and has a receipt. Inspect the mode coverage documentation: in-process memory is
+      listed under middleware mode only.
+    security_critical: true
+  - id: "MEM-139"
+    title: "In-process agent memory is not guarded outside middleware mode"
+    statement: >-
+      In gateway, sidecar and tool-hook modes, memory kept inside the agent process is not seen by
+      any enforcement point and is not guarded. The specification accepts this exposure.
+    spec_ref: "Persistent memory > How each memory store is reached > memory kept inside the agent process"
+    spec_lines: [1567, 1567]
+    kind: residual_risk
+    components: [docs, memory-guard]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the residual-risk documentation and the mode coverage table: both state that memory
+      held inside the agent process is unguarded outside middleware mode. In gateway mode, run an
+      agent with in-process checkpointing: no receipt is produced for a checkpoint save.
+    security_critical: true
+    notes: >-
+      The threat model lists memory held inside the agent process outside middleware mode as a
+      residual risk under ASI06 (line 2069).
+  - id: "MEM-140"
+    title: "Skills and rule files on disk are reached in tool-hook and middleware modes"
+    statement: >-
+      Skills and rule files on disk are covered by the tool-hook and middleware enforcement modes.
+    spec_ref: "Persistent memory > How each memory store is reached > skills and rule files on disk"
+    spec_lines: [1568, 1568]
+    kind: deployment
+    components: [hook-daemon, middleware-adapter]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run the tampered rule-file test of MEM-027 and the tampered skill test of MEM-022 under a
+      tool hook and under a middleware adapter: all four block. The mode coverage documentation
+      lists skills and rule files on disk under these two modes only.
+    security_critical: true
+    notes: "The modes table (line 263) agrees: gateway mode does not cover skills and rule files on disk."
+  - id: "MEM-141"
+    title: "Provider operation maps are configuration"
+    statement: >-
+      The operation map for a memory provider is configuration and not code, so it can be changed
+      without a new build when the provider's API changes.
+    spec_ref: "Persistent memory > How each memory store is reached > closing sentence"
+    spec_lines: [1570, 1570]
+    kind: deployment
+    components: [registry, controller]
+    phase: "4"
+    edition: core
+    verification: >-
+      Add a new provider operation to a store's operation map through configuration only, with no
+      new binary: after the configuration is applied, the guard classes calls to that operation as
+      the map says.
+    security_critical: false
+    notes: >-
+      The stated reason is that these provider APIs changed several times in 2026. The map's
+      format and review are not specified; see MEM-Q29.
+  - id: "MEM-142"
+    title: "OWASP Agent Memory Guard can be plugged in as an in-process detector"
+    statement: >-
+      OWASP Agent Memory Guard can be attached to the memory guard as an in-process detector.
+    spec_ref: "Persistent memory > How each memory store is reached > final paragraph"
+    spec_lines: [1572, 1572]
+    kind: interface
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Enable the OWASP Agent Memory Guard detector and write an entry it flags: the guard's
+      receipt records that detector's verdict alongside the built-in screening results.
+    security_critical: false
+    notes: "The specification cites it at version 0.4.0; see MEM-Q28."
+  - id: "MEM-143"
+    title: "OWASP Agent Memory Guard is optional and not a core dependency"
+    statement: >-
+      OWASP Agent Memory Guard is optional. It is not a core dependency, because it is at version
+      0.4.0 and has no adapters for managed memory services.
+    spec_ref: "Persistent memory > How each memory store is reached > final paragraph"
+    spec_lines: [1572, 1572]
+    kind: deployment
+    components: [memory-guard, release-pipeline]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect the dependency manifest and software bill of materials of the default build: OWASP
+      Agent Memory Guard is not a required dependency. Run the memory guard's conformance tests
+      with the detector absent: they pass.
+    security_critical: false
+  - id: "MEM-144"
+    title: "Content screening alone is not claimed to stop memory poisoning"
+    statement: >-
+      The specification does not claim that screening content stops memory poisoning: published
+      results show it does not. The partitions, provenance, expiry and taint are the controls that
+      do the structural work.
+    spec_ref: "Persistent memory > How each memory store is reached > final paragraph"
+    spec_lines: [1572, 1572]
+    kind: claim
+    components: [memory-guard, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Disable every content detector on the memory path and repeat the poisoning test of MEM-047:
+      the tainted write still lands in scratchpad, a read of it still taints and is spotlighted,
+      and it still expires. The product documentation makes no claim that screening alone prevents
+      memory poisoning.
+    security_critical: true
+    notes: "The published results are not cited; see MEM-Q28."

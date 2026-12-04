@@ -1,0 +1,3260 @@
+# Requirements register: Observability and audit.
+# Source: TatarusGate architecture specification (converted markdown), lines 2079 to 2172.
+# Line numbers in spec_lines and in notes refer to that converted file.
+schema_version: 1
+section: "Observability and audit"
+prefix: "OBS"
+spec_lines: [2079, 2172]
+issues:
+  - id: "OBS-Q1"
+    description: >-
+      The opening rule says that neither receipts nor traces carry raw personal data "out of the
+      boundary" by default, but the section does not say which boundary is meant. The Terms table
+      (line 131) uses "boundary" for an enforcement mode that the agent cannot bypass, which is a
+      different sense.
+    spec_lines: [2081, 2081]
+    impact: >-
+      An implementer cannot decide where the obligation applies (at the node, at the Audit Ledger,
+      at the operator's own collector or SIEM, or only at exports to third parties), and so cannot
+      place the test that proves it.
+  - id: "OBS-Q2"
+    description: >-
+      Receipts are required for token mints, vault injections, revocations, quarantines and
+      administrative actions. These are decided by services that are not enforcement points: the
+      Token Service, the vault, the Revocation service, the Registry and the controller. The
+      integrity rules define audit keys, chains and checkpoints for an enforcement point only. For
+      a token mint the section also does not say whether the requesting Engine or the Token
+      Service writes the receipt to the Receipt WAL, or whether "before the action runs" means
+      before the mint or before the call that the token authorises.
+    spec_lines: [2085, 2108]
+    impact: >-
+      An implementer cannot decide which component writes and signs each of these receipts,
+      whether trust and administration services keep hash chains and checkpoints of their own, or
+      how the Audit Ledger verifies them.
+  - id: "OBS-Q3"
+    description: >-
+      The Fields bullet lists in prose what a receipt carries. It gives no field names, types,
+      encodings or wire spellings (for example for the four inspection extents, the decision
+      values or the assurance level). It does not say which fields are mandatory for which kind of
+      receipt: a revocation, a quarantine or an administrative action has no tool pin, model or
+      inspection verdict. It does not say whether the partition-mode flag and the fallback-key
+      flag are one flag or two that can be told apart.
+    spec_lines: [2087, 2089]
+    impact: >-
+      The receipt schema cannot be fixed, and a conformance test cannot tell an incomplete receipt
+      from one whose field does not apply. The partition reconciliation report (line 1822) needs
+      to tell partition-mode receipts from fallback-key receipts.
+  - id: "OBS-Q4"
+    description: >-
+      Arguments are stored as a keyed hash under a key derived per node and per day. The section
+      does not name the keyed-hash construction, the canonical form of the arguments that is
+      hashed, or the day boundary. Elsewhere the same key is scoped to a 24-hour epoch (lines 228
+      and 1925) and derived with HKDF (line 1944); "per day" and "24-hour epoch" agree only if the
+      epoch is a calendar day in a stated time zone. The "fallback key" whose use is flagged on a
+      receipt is not defined in this section; line 1955 describes a node-local key that receipts
+      fall back to when the derived key cannot be renewed.
+    spec_lines: [2087, 2091]
+    impact: >-
+      An auditor cannot reproduce an argument hash, key rotation cannot be tested at the epoch
+      edge, and the condition that sets the fallback-key flag cannot be implemented from this
+      section alone.
+  - id: "OBS-Q5"
+    description: >-
+      The envelope names a hash over canonical JSON (RFC 8785), and the integrity rules name an
+      Ed25519 audit key and the RFC 6962 prefixes. The section does not name the hash algorithm of
+      the receipt hash and the previous-receipt hash, say which bytes the node's signature covers
+      (each receipt, each checkpoint or both; line 376 says the Engine signs a receipt), say what
+      a Merkle checkpoint contains (tree size, root, time, node identity), or say how the SVID
+      attests the enrolment of an audit key. An audit key is enrolled at every start-up, and the
+      section does not say whether a restart begins a new chain and a new sequence.
+    spec_lines: [2089, 2110]
+    impact: >-
+      Two implementations could not verify each other's chains or checkpoints, and neither the
+      Audit Ledger's verifier nor an offline evidence verifier can be written against a fixed
+      format.
+  - id: "OBS-Q6"
+    description: >-
+      The receipt envelope must be compatible with nexus-symbiote/runtime-receipt/v1. The document
+      names that format and does not define it.
+    spec_lines: [2089, 2089]
+    impact: >-
+      The field names, ordering, signature placement and chain-verification rule that the
+      reference AgentBOM tool applies are unknown, so compatibility cannot be implemented or
+      tested without the external schema or recorded fixtures from the pinned tool.
+  - id: "OBS-Q7"
+    description: >-
+      Every receipt carries a keyed hash of the arguments under a key derived per node and per
+      day, and receipts written by middleware, tool hooks and cooperative sidecars are labelled
+      lower assurance. Line 228 says middleware, hook daemons and cooperative sidecars hold
+      neither derived key, one of which is the key that hashes receipt arguments, while line 1921
+      gives a hook daemon an audit key and receipts of its own.
+    spec_lines: [2091, 2093]
+    impact: >-
+      The key under which a cooperative mode hashes arguments is not stated, so the receipt
+      writer for three of the four enforcement modes cannot be completed, and an auditor cannot
+      tell how to check such a hash.
+  - id: "OBS-Q8"
+    description: >-
+      Token mints are in the class that is written synchronously to the Receipt WAL, where a
+      failed write returns 503 (line 2101; lines 216 and 2244 agree). The availability model (line
+      2264) counts the Receipt WAL as a dependency of high-impact calls only, and the performance
+      table (line 2335) prices the synchronous receipt on high-impact calls only, although model
+      routes and governed tool calls also depend on the Token Service for mints (lines 2233 and
+      2258).
+    spec_lines: [2097, 2101]
+    impact: >-
+      It is undecided whether a mint on a route that is not high-impact waits on the Receipt WAL
+      and fails with 503 when the WAL is down. The answer changes the request path, the
+      fault-injection tests and the derived availability figures for two of the three route
+      classes.
+  - id: "OBS-Q9"
+    description: >-
+      A full spool lets traffic that is not high-impact continue "with a gap marker", and the
+      ledger marks an unflushed stream "as a gap". The section does not define the gap marker's
+      content, its signer or where it is kept while the spool that would hold it is full. It does
+      not give the spool's capacity, against which 70% and 90% are measured, or a figure for how
+      soon a spooled receipt must leave the node when the spool is "shipped continuously". It does
+      not say which
+      records of a high-impact call depend on the spool, given that its intent, approval and mint
+      go to the Receipt WAL. It does not say how recovered receipts are treated when they were
+      written after the node's last checkpoint, so that no checkpoint covers them.
+    spec_lines: [2102, 2104]
+    impact: >-
+      The spool-full behaviour and the gap accounting in the evidence pack cannot be implemented
+      or tested against a fixed format, and the alert thresholds have no base.
+  - id: "OBS-Q10"
+    description: >-
+      The system of record is stated as object-lock storage under a different administrative
+      domain, and the Audit Ledger is said to countersign checkpoints with a key in the key
+      manager. The Editions bullet then places the countersigned ledger in object-lock storage in
+      Enterprise, and has Core write receipts and checkpoints to storage the operator chooses. The
+      section does not say what the system of record is in Core, whether Core must check for
+      write-once storage and a separate administrative domain, or what bounds the tamper window in
+      Core once a checkpoint has left the node and nothing countersigns it. The searchable
+      PostgreSQL index is given no edition here: line 96 lists a 400-day search index under
+      Enterprise, and line 2200 lists the audit index in the primary database with no edition.
+    spec_lines: [2112, 2122]
+    impact: >-
+      The Core storage interface, the Core form of the 10-second tamper-window statement and the
+      edition of the search index cannot be decided.
+  - id: "OBS-Q11"
+    description: >-
+      Reconciliation is "joined on the operation ID", but a receipt carries an operation ID only
+      for a dispatched high-impact call (line 2087). The section does not state the key that
+      matches a mint-log entry for any other token to its request, or which record counts as "a
+      request" in "a token with no matching request" and "a request with no receipt". It gives no
+      time after which an intent with no outcome raises the alert; line 389 has the ledger report
+      such an intent 5 minutes after its deadline (proposed).
+    spec_lines: [2114, 2114]
+    impact: >-
+      The reconciliation join for tokens minted outside a high-impact dispatch cannot be written,
+      so the alert for a token with no matching request would either miss those mints or fire on
+      all of them.
+  - id: "OBS-Q12"
+    description: >-
+      The interval of any compromised node is marked in the ledger. The section does not say who
+      sets the start and the end of the interval, from what evidence, or what the mark does to the
+      receipts inside it (for example whether they are excluded from evidence or only annotated).
+    spec_lines: [2116, 2116]
+    impact: >-
+      The ledger's marking interface, and the treatment of marked receipts in the evidence pack
+      and in exports, cannot be specified.
+  - id: "OBS-Q13"
+    description: >-
+      Receipts export as OCSF events "using the AI profile that OCSF added during 2026" at a
+      pinned schema version. The section gives neither the profile's name, the schema version to
+      pin, the event class, nor the mapping from receipt fields to OCSF attributes.
+    spec_lines: [2124, 2124]
+    impact: >-
+      The exporter and its conformance fixtures cannot be written against a fixed target. The
+      owner has to choose and record the pin.
+  - id: "OBS-Q14"
+    description: >-
+      Two allowlists are required and neither is defined: the field allowlist that an export to a
+      third party passes, and the allowlist that restricts trace baggage (line 586 says txn
+      travels in baggage). The section also does not say what validating an inbound trace header
+      means, or what happens to an invalid one: rejected, dropped or replaced by a new trace.
+    spec_lines: [2124, 2132]
+    impact: >-
+      Default list contents and the failure behaviour cannot be implemented or tested. A wrong
+      default either leaks fields or breaks the join between trace and receipt.
+  - id: "OBS-Q15"
+    description: >-
+      Payload capture is described twice. Line 2126 says capture is off by default, with a
+      per-tenant key that can be destroyed and a role of its own for reading. Line 2138 says raw
+      prompt and payload capture is opt-in per route and time-boxed. Line 1470 says captured
+      payloads exist only where a tenant enables them. The section does not say whether these are
+      one switch or two (stored payloads and telemetry capture), whether the grain is the tenant
+      or the route, or how long the time box may be.
+    spec_lines: [2126, 2138]
+    impact: >-
+      The configuration model for capture, its longest permitted duration and the test that
+      capture ends by itself cannot be fixed.
+  - id: "OBS-Q16"
+    description: >-
+      Retention gives 30 days for "request logs", a term the document uses nowhere else, and gives
+      no period for spans, traces or captured payloads. It does not say which role may place or
+      lift a legal hold; the console's role list (line 2163) has no legal or compliance role. It
+      does not say whether the 400-day default may be set below the minimum that line 2584 cites
+      (logs kept at least six months).
+    spec_lines: [2128, 2128]
+    impact: >-
+      The retention job cannot be scoped to concrete stores, and the authorisation check for a
+      legal hold cannot be written.
+  - id: "OBS-Q17"
+    description: >-
+      Spans and token metrics follow "a pinned version" of the OpenTelemetry GenAI semantic
+      conventions, and the text notes that their first separate release in November 2026 renamed
+      several attributes. The version to pin is not given.
+    spec_lines: [2134, 2134]
+    impact: >-
+      Attribute and metric names cannot be fixed, and dashboards and tests written against one
+      version break on another.
+  - id: "OBS-Q18"
+    description: >-
+      The section says the Request lifecycle section lists the status codes and the reasons
+      callers get. That section gives the status codes in a table (lines 402 to 410) and says
+      callers get a reason "from a short fixed list" (line 414), but it names only some reasons
+      in passing (for example policy_error, insufficient_scope, outcome_unknown,
+      approval_pending_group and audit_pending) and does not give the complete list.
+    spec_lines: [2140, 2140]
+    impact: >-
+      The closed set of caller-visible reasons cannot be enumerated, so a test that no response
+      carries a reason outside the list cannot be written.
+  - id: "OBS-Q19"
+    description: >-
+      The CLI's explain command must join the trace, the decision and the receipt. Its name,
+      arguments, output and the role allowed to run it are not given. Other commands in the
+      document are spelled out under tatarusctl (for example tatarusctl evidence export, line
+      2608).
+    spec_lines: [2140, 2140]
+    impact: >-
+      The command and its authorisation cannot be built to a fixed contract. An explain command
+      that any caller could run would undo the rule that callers never see policy detail.
+  - id: "OBS-Q20"
+    description: >-
+      The self-reporting table lists measures in prose, with no metric names, units, label sets or
+      percentiles. It says each control-effectiveness measure has an objective and an alert and
+      gives no objective or threshold. The Coverage measure depends on flow logs and the discovery
+      scanner, which the roadmap delivers in Phase 5, and line 100 lists coverage reconciliation
+      under Enterprise without saying whether this measure is part of it.
+    spec_lines: [2142, 2155]
+    impact: >-
+      Metric names and alert rules have to be chosen by the implementer, the control-effectiveness
+      alerts cannot be tested against a number, and the edition and earliest phase of the Coverage
+      measure are undecided.
+  - id: "OBS-Q21"
+    description: >-
+      The detector uses fixed thresholds in the first release, but the section gives no threshold,
+      window or population for any of the five patterns. "The first release" is not tied to a
+      named release here (the roadmap puts behaviour detection with fixed thresholds in Phase 3a,
+      Release 1a), "later" has no phase for learned baselines, and the section does not say who
+      receives a proposed revocation or how long a proposal stands.
+    spec_lines: [2159, 2159]
+    impact: >-
+      Detection rules cannot be tested against stated numbers, and the hand-off from a proposal to
+      a revocation that a human enforces has no defined interface.
+  - id: "OBS-Q22"
+    description: >-
+      The roadmap (lines 2664 to 2672) names no phase for the admin console or its playgrounds.
+      Prompt mirroring, whose arrival adds a seventh two-person action, is only described as
+      deferred (line 1108).
+    spec_lines: [2161, 2171]
+    impact: >-
+      The phase from which console requirements gate a release, and the release in which the
+      mirror-target rule must exist, cannot be read from the document.
+  - id: "OBS-Q23"
+    description: >-
+      The console's seven roles (policy author, policy approver, kill operator, incident
+      commander, approval reviewer, key custodian and auditor) do not match the Operations role
+      table (lines 2403 to 2410), and neither list contains the administrator or platform
+      administrator that two-person actions elsewhere require (lines 1814, 1852 and 2399). The
+      sign-in method that counts as phishing-resistant is not named. The sign-in and role rules
+      sit under the Admin console, an Enterprise component, while the threat model (line 2025)
+      applies them to the admin API, and the Editions bullet moves only the two-person rules to
+      Core.
+    spec_lines: [2163, 2171]
+    impact: >-
+      The role model, the mapping from roles to the actions and signatures each may give, and
+      whether the Core admin API carries the same sign-in and role separation cannot be decided.
+  - id: "OBS-Q24"
+    description: >-
+      The two-person rules are in Core "where the Engine and the controller check both
+      signatures". Two of the six actions, lifting a revocation and declaring partition mode,
+      belong to the Revocation service, which runs apart from the controller (line 217) and signs
+      with a key the controller cannot use (line 331). The section does not say which component
+      verifies the two signatures for those actions, which roles may form the pair for each
+      action, or whether the two people must hold different roles.
+    spec_lines: [2165, 2171]
+    impact: >-
+      The verifier for two of the six two-person actions, and the pairing rule for all six, cannot
+      be implemented from this section.
+  - id: "OBS-Q25"
+    description: >-
+      The lock-down is written for the upstream admin listener, that is, for the agentgateway
+      fork. The second supported data plane is unmodified Envoy, which has an administration
+      interface of its own. The section states no equivalent rule for it or for the external
+      authorization and processing servers.
+    spec_lines: [2169, 2169]
+    impact: >-
+      An implementer cannot tell whether the localhost binding, the removal of configuration
+      dumps, profiling and shutdown, and the sidecar rule are required on the Envoy data plane, so
+      the deployment check for that data plane cannot be written.
+requirements:
+  - id: "OBS-001"
+    title: "Every decision leaves a signed receipt"
+    statement: >-
+      Every decision that TatarusGate takes leaves a signed receipt, that is, a signed and
+      hash-chained record of that one decision.
+    spec_ref: "Observability and audit > opening paragraph"
+    spec_lines: [2081, 2081]
+    kind: invariant
+    components: [engine, pep, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run a script that produces a known number of decisions of every receipted kind: allow, deny,
+      approval hold, token mint, vault injection, revocation, quarantine and an administrative
+      action. Collect the receipts from the node chains and the Receipt WAL. Each decision has a
+      receipt whose signature verifies against the enrolled key of its writer, and the counts
+      match.
+    security_critical: true
+    notes: >-
+      The roadmap delivers the local receipt spool in Phase 0 and node keys, the Receipt WAL and
+      the Audit Ledger in Phase 1, so the signed receipt is placed in Phase 1. Operations (line
+      2397) says receipts have no audit mode and enforce from the first request. When a node's
+      spool is full the specification lets traffic that is not high-impact continue with a gap
+      marker (OBS-063).
+  - id: "OBS-002"
+    title: "Every request leaves one trace across its LLM, MCP and A2A hops"
+    statement: >-
+      Every request leaves exactly one trace, and that trace covers all of the request's LLM, MCP
+      and A2A hops.
+    spec_ref: "Observability and audit > opening paragraph"
+    spec_lines: [2081, 2081]
+    kind: invariant
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send one request through the gateway that makes a model call, an MCP tool call and an A2A
+      call to a second agent. Export the spans. Every span from the three hops carries the same
+      trace ID, and the spans form one connected tree with a single root.
+    security_critical: false
+  - id: "OBS-003"
+    title: "By default neither receipts nor traces carry raw personal data out of the boundary"
+    statement: >-
+      With default settings, neither a decision receipt nor a trace carries raw personal data out
+      of the boundary.
+    spec_ref: "Observability and audit > opening paragraph"
+    spec_lines: [2081, 2081]
+    kind: invariant
+    components: [engine, pep, audit-ledger]
+    phase: "0"
+    edition: core
+    verification: >-
+      With every capture option at its default, send requests whose prompt, tool arguments, tool
+      result and user token contain seeded personal data (a name, an e-mail address and a card
+      number). Search every receipt, span, span attribute, metric label and baggage item that
+      leaves the node, at the ledger and at the trace exporter. No seeded value appears.
+    security_critical: true
+    notes: >-
+      The boundary meant here is not defined; see OBS-Q1. Tracing arrives in Phase 0 and receipts
+      in Phase 1; the rule is placed in the earlier phase.
+  - id: "OBS-004"
+    title: "One receipt is written for every allow decision"
+    statement: >-
+      Exactly one decision receipt is written for each decision to allow a call.
+    spec_ref: "Observability and audit > Decision receipts > One per decision"
+    spec_lines: [2085, 2085]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send N calls that policy allows through one node. The node's chain holds exactly N receipts
+      whose decision is allow, one per call matched by trace ID. No call lacks a receipt and none
+      has two.
+    security_critical: true
+  - id: "OBS-005"
+    title: "One receipt is written for every deny decision"
+    statement: >-
+      Exactly one decision receipt is written for each decision to deny a call.
+    spec_ref: "Observability and audit > Decision receipts > One per decision"
+    spec_lines: [2085, 2085]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send M calls that are denied through one node. The node's chain holds exactly M receipts
+      whose decision is deny, one per call matched by trace ID. No denied call lacks a receipt and
+      none has two.
+    security_critical: true
+  - id: "OBS-006"
+    title: "One receipt is written for every approval hold"
+    statement: >-
+      Exactly one decision receipt is written each time a call is held for human approval.
+    spec_ref: "Observability and audit > Decision receipts > One per decision"
+    spec_lines: [2085, 2085]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Send a call that policy holds for approval and leave it pending. Exactly one receipt that
+      records the approval hold exists for that call before any approver acts.
+    security_critical: true
+    notes: "Approval is delivered in Phase 3a (roadmap, line 2669)."
+  - id: "OBS-007"
+    title: "One receipt is written for every token mint"
+    statement: >-
+      Exactly one receipt is written for each token that the Token Service mints.
+    spec_ref: "Observability and audit > Decision receipts > One per decision"
+    spec_lines: [2085, 2085]
+    kind: behaviour
+    components: [token-service, engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run K token exchanges at the Token Service. Compare its mint log with the collected
+      receipts. Every mint-log entry has exactly one token-mint receipt, and no token-mint receipt
+      lacks a mint-log entry.
+    security_critical: true
+    notes: "The component that writes and signs this receipt is not named; see OBS-Q2."
+  - id: "OBS-008"
+    title: "One receipt is written for every vault injection"
+    statement: >-
+      Exactly one receipt is written for each vault injection, that is, each time a brokered
+      third-party credential is released into an outbound call.
+    spec_ref: "Observability and audit > Decision receipts > One per decision"
+    spec_lines: [2085, 2085]
+    kind: behaviour
+    components: [vault, egress]
+    phase: "2"
+    edition: core
+    verification: >-
+      Make J calls on a route where the vault releases a third-party credential at egress. Exactly
+      J receipts record a vault injection, one per call matched by trace ID.
+    security_critical: true
+    notes: >-
+      External vault adapters arrive in Phase 2 and the native Token Vault in Phase 4 (roadmap).
+      Line 535 states the same rule under Third-party credentials.
+  - id: "OBS-009"
+    title: "One receipt is written for every revocation"
+    statement: >-
+      Exactly one receipt is written for each revocation.
+    spec_ref: "Observability and audit > Decision receipts > One per decision"
+    spec_lines: [2085, 2085]
+    kind: behaviour
+    components: [revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Issue R kills against R distinct test identities through the Revocation service. Exactly R
+      receipts record a revocation, and each matches one entry of the revocation list.
+    security_critical: true
+    notes: >-
+      The Revocation service exists from Phase 0; durable receipts arrive in Phase 1. The writer
+      and signer of this receipt are not named; see OBS-Q2.
+  - id: "OBS-010"
+    title: "One receipt is written for every quarantine"
+    statement: >-
+      Exactly one receipt is written each time a quarantine is imposed.
+    spec_ref: "Observability and audit > Decision receipts > One per decision"
+    spec_lines: [2085, 2085]
+    kind: behaviour
+    components: [registry, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Quarantine Q test backends in the Registry. Exactly Q receipts record a quarantine, and each
+      names its backend.
+    security_critical: true
+    notes: >-
+      Line 1699 defines a quarantine as the Registry state that hides a backend until two people
+      lift it. The Registry is delivered in Phase 2.
+  - id: "OBS-011"
+    title: "One receipt is written for every administrative action"
+    statement: >-
+      Exactly one receipt is written for every administrative action.
+    spec_ref: "Observability and audit > Decision receipts > One per decision"
+    spec_lines: [2085, 2085]
+    kind: behaviour
+    components: [controller, pap, registry, console, cli]
+    phase: "1"
+    edition: core
+    verification: >-
+      Perform one of each administrative operation the build exposes (for example publishing a
+      policy bundle, approving a Registry entry, re-pinning a tool, placing a legal hold and
+      reading a captured payload). A receipt exists for each. An API-surface check asserts that
+      every state-changing administrative endpoint and CLI command emits a receipt.
+    security_critical: true
+    notes: "The set of administrative actions is not enumerated in this section."
+  - id: "OBS-012"
+    title: "A receipt records the time of the decision"
+    statement: >-
+      A decision receipt records the time of the decision.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Produce a receipt for a call made at a recorded reference time. The receipt has a time field
+      whose value lies within the node's allowed clock skew of the reference time. The receipt
+      conformance test fails a receipt that lacks the field.
+    security_critical: true
+    notes: >-
+      The field list is prose. Field names, encodings and which kinds of receipt must carry which
+      field are not given; see OBS-Q3. That caveat applies to OBS-012 through OBS-036.
+  - id: "OBS-013"
+    title: "A receipt records the trace ID"
+    statement: >-
+      A decision receipt records the trace ID of the request it belongs to.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request with a known W3C trace ID. The receipt for its decision carries that trace
+      ID, and looking the value up in the trace store returns the request's spans.
+    security_critical: false
+  - id: "OBS-014"
+    title: "A receipt records txn"
+    statement: >-
+      A decision receipt records txn, the claim that identifies the delegation tree the request
+      belongs to.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request under a delegation token whose txn claim is known, then a second hop in the
+      same tree. The receipt at each hop carries a txn equal to that claim.
+    security_critical: true
+  - id: "OBS-015"
+    title: "A receipt records sub"
+    statement: >-
+      A decision receipt records sub, the subject of the request's token.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request for a test user whose token carries an opaque sub and an e-mail claim. The
+      receipt's sub equals the opaque sub, and the e-mail address appears nowhere in the receipt.
+    security_critical: true
+    notes: "sub is opaque (line 595); the map from sub to a person is kept apart from receipts."
+  - id: "OBS-016"
+    title: "A receipt records the current actor and its chain"
+    statement: >-
+      A decision receipt records the current actor and the chain of actors behind it.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request through two delegation hops: agent A calls agent B, which calls a tool. The
+      receipt written at the last hop names B as the current actor and lists A in the chain, and
+      both match the actor claims of the token that was presented.
+    security_critical: true
+  - id: "OBS-017"
+    title: "A receipt records the enforcement mode and its assurance level"
+    statement: >-
+      A decision receipt records the enforcement mode that produced the decision and the assurance
+      level of that mode.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Produce receipts for the same call through a gateway and through each other enforcement mode
+      the build supports. Each receipt names its enforcement mode and an assurance level, and a
+      gateway receipt and a middleware receipt differ in both fields.
+    security_critical: true
+    notes: >-
+      The four modes are gateway, sidecar, middleware and tool hooks (lines 240 to 245). Modes
+      other than the gateway arrive in Phase 4; the field exists from the first receipts.
+  - id: "OBS-018"
+    title: "A receipt records the target and the tool"
+    statement: >-
+      A decision receipt records the target of the call and the tool that was called.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a named tool on a named target. The receipt records that target and that tool. A call
+      to a different tool on the same target yields a receipt that differs in the tool field only.
+    security_critical: true
+  - id: "OBS-019"
+    title: "A receipt records the tool pin and the Registry entry version"
+    statement: >-
+      A decision receipt records the tool pin and the version of the Registry entry.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Call a tool whose Registry entry and pin are known. The receipt records that pin and that
+      entry version. Publish a new version of the entry and call again: the new receipt records
+      the new version.
+    security_critical: false
+    notes: >-
+      The Registry with pins is delivered in Phase 2. In Phase 1 a minimal signed entry file
+      stands in for it (roadmap, line 2667).
+  - id: "OBS-020"
+    title: "A receipt records the AgentBOM digest of the target"
+    statement: >-
+      A decision receipt records the AgentBOM digest of the call's target.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Call a target whose verified AgentBOM digest is held in the Registry. The receipt carries
+      the same digest. Replace the target's AgentBOM with a new verified one: later receipts carry
+      the new digest.
+    security_critical: false
+    notes: "AgentBOM compilation and verification are delivered in Phase 5 (roadmap, line 2672)."
+  - id: "OBS-021"
+    title: "A receipt for an LLM call records the model and its version"
+    statement: >-
+      For an LLM call, the decision receipt records the model and the model's version.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send an LLM call on a model route. The receipt records the model and its version as resolved
+      for that call. A call routed to a different model version yields a receipt with the
+      different version.
+    security_critical: false
+  - id: "OBS-022"
+    title: "A receipt records a keyed hash of the arguments"
+    statement: >-
+      A decision receipt records a keyed hash of the call's arguments.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a tool with known arguments on a test node whose current argument-hash key the test can
+      obtain. The receipt carries a value equal to the keyed hash of those arguments under that
+      key, and changing one argument changes the value.
+    security_critical: true
+    notes: "OBS-042 and OBS-043 give the storage rule and the key. The construction is not named; see OBS-Q4."
+  - id: "OBS-023"
+    title: "A receipt records a summary of the data zones taken in and the zone of each argument"
+    statement: >-
+      A decision receipt records a summary of the data zones taken in and the zone of each
+      argument of the call.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Run a delegation tree that reads content from a Zone 3 source and then calls a tool with one
+      argument whose value appears only in that content and one that the user typed. The receipt's
+      zone summary includes Zone 3, and it records a zone for each of the two arguments, with the
+      first in Zone 3.
+    security_critical: false
+    notes: "Data zones and argument zones are delivered in Phase 3b (roadmap, line 2670)."
+  - id: "OBS-024"
+    title: "A receipt records the policy bundle version and the rule that decided"
+    statement: >-
+      A decision receipt records the version of the policy bundle and the rule that decided.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Evaluate a call under a known policy bundle in which one named rule decides the outcome. The
+      receipt records that bundle version and that rule. Publish a new bundle version: later
+      receipts record it.
+    security_critical: true
+    notes: >-
+      The control canary relies on this field: each of its receipts must name the rule the canary
+      expects (line 2445).
+  - id: "OBS-025"
+    title: "A receipt records the fast-path and deep-path verdicts"
+    statement: >-
+      A decision receipt records the verdict of the fast path and the verdict of the deep path.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine, fast-path, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send one call whose content the fast path flags and the deep path clears, and one that both
+      clear. Each receipt records both verdicts, and they equal the verdicts the two services
+      returned for that call.
+    security_critical: false
+  - id: "OBS-026"
+    title: "A receipt records how far inspection got: complete, fast path only, shed or skipped"
+    statement: >-
+      A decision receipt records how far inspection got, as one of four states: complete, fast
+      path only, shed or skipped.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Produce four receipts: one where both paths completed, one where only the fast path ran, one
+      where inspection was shed under load and one where inspection was skipped. Each receipt
+      records the matching state, and no receipt records a state outside the four.
+    security_critical: true
+    notes: "The wire spelling of the four states is not given; see OBS-Q3."
+  - id: "OBS-027"
+    title: "A receipt records whether a provider-hosted tool took part"
+    statement: >-
+      A decision receipt records whether a provider-hosted tool took part in the call.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send one model call in which a provider-hosted tool takes part and one in which none does.
+      The first receipt says that one took part and the second says that none did.
+    security_critical: false
+    notes: "Hosted-tool result handling is delivered in Phase 3b (roadmap, line 2670)."
+  - id: "OBS-028"
+    title: "A receipt records the decision"
+    statement: >-
+      A decision receipt records the decision itself.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Produce an allowed call, a denied call and a call held for approval. Each receipt records
+      its decision, and the three recorded values differ.
+    security_critical: true
+  - id: "OBS-029"
+    title: "A receipt records the approval ticket, H and the approvers"
+    statement: >-
+      A decision receipt records the approval ticket, H (the digest of the canonical request that
+      a human approves) and the approvers.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Take a high-impact call through approval by known approvers. The receipt records the
+      approval ticket's identifier, the value of H that was signed and the approvers, and H equals
+      the digest stored on the ticket.
+    security_critical: true
+    notes: >-
+      Line 875 adds that who approved, when, H, the preview digest and the code mode are written
+      into the decision receipt.
+  - id: "OBS-030"
+    title: "A receipt records the settled cost"
+    statement: >-
+      A decision receipt records the settled cost of the call.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a call on a route with a known price and known usage. The receipt records a settled
+      cost equal to the cost computed from the usage the backend reported, and not the amount
+      reserved before the call.
+    security_critical: false
+    notes: "Identity-keyed budgets are delivered in Phase 2; cost is settled at gate 8 (line 360)."
+  - id: "OBS-031"
+    title: "The receipt of a dispatched high-impact call adds its operation ID and its outcome"
+    statement: >-
+      The receipt of a dispatched high-impact call additionally records the call's operation ID
+      and its outcome.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Dispatch a high-impact call. Its receipt carries an operation ID equal to the one in the
+      call's dispatch intent and in the Token Service's mint log, and an outcome equal to the
+      outcome that closed the intent.
+    security_critical: true
+    notes: >-
+      The four outcomes (committed, rejected, not_sent, unknown) are defined under Request
+      lifecycle > Dispatch and outcomes (lines 380 to 385).
+  - id: "OBS-032"
+    title: "A brokered provider credential adds its lifetime at the provider to the receipt"
+    statement: >-
+      When a call uses a brokered provider credential, the receipt additionally records that
+      credential's lifetime at the provider.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a cloud API through a brokered credential whose lifetime at the provider is known. The
+      receipt records that lifetime.
+    security_critical: false
+  - id: "OBS-033"
+    title: "A receipt written in partition mode carries a flag"
+    statement: >-
+      A receipt written while its cluster is in partition mode carries a flag that says so.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine, revocation]
+    phase: "2"
+    edition: core
+    verification: >-
+      Declare partition mode for a test cluster, make calls and end the mode. Every receipt
+      written during the mode carries the flag, and no receipt written before or after it does.
+    security_critical: true
+    notes: >-
+      Partition mode is delivered in Phase 2. Line 1820 repeats the rule, and the reconciliation
+      report after a partition is built from the flagged receipts (line 1822).
+  - id: "OBS-034"
+    title: "A receipt written on a fallback key carries a flag"
+    statement: >-
+      A receipt written on a fallback key carries a flag that says so.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make a test node fall back to its fallback key, for example by withholding the next derived
+      key, and make calls. Every receipt written on the fallback key carries the flag, and
+      receipts written on the derived key do not.
+    security_critical: true
+    notes: >-
+      This section does not define the fallback key. Line 1955 says receipts fall back to a
+      node-local key and are flagged when the derived hash key cannot be renewed; see OBS-Q4.
+  - id: "OBS-035"
+    title: "A restored reversible token adds its data class and a keyed hash of the token"
+    statement: >-
+      When a reversible token is restored at gate 8 or at egress, the receipt additionally records
+      the token's data class and a keyed hash of the token.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: interface
+    components: [engine, egress]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      On a route with reversible tokenisation, send a response in which a token is restored at
+      gate 8 and a call in which one is restored at egress. Each receipt records the token's data
+      class and a keyed hash of the token.
+    security_critical: false
+    notes: >-
+      Reversible tokenisation is an Enterprise feature (lines 95 and 1350). The roadmap delivers
+      the personal-data defaults in Phase 3b and names no phase for tokenisation itself.
+  - id: "OBS-036"
+    title: "A receipt never carries the restored value of a reversible token"
+    statement: >-
+      A receipt never carries the value that a reversible token was restored to.
+    spec_ref: "Observability and audit > Decision receipts > Fields"
+    spec_lines: [2087, 2087]
+    kind: invariant
+    components: [engine, egress]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      In the restoration test of OBS-035, search the receipts, in every encoding the receipt uses,
+      for the original value the token stood for. It does not appear. A unit test of the receipt
+      writer fails if the restored value is passed into any receipt field.
+    security_critical: true
+  - id: "OBS-037"
+    title: "Each receipt has a sequence number"
+    statement: >-
+      Each receipt's envelope carries a sequence number.
+    spec_ref: "Observability and audit > Decision receipts > Envelope"
+    spec_lines: [2089, 2089]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Read a node's chain of at least 1,000 receipts. Each has a sequence number, the numbers
+      increase by one and none repeats. Remove one receipt from a copy of the chain: the chain
+      verifier reports a sequence gap at that position.
+    security_critical: true
+    notes: >-
+      The text says only that each receipt has a sequence number. Numbering without holes is
+      implied by the tamper-window text, which relies on sequence gaps (line 2116).
+  - id: "OBS-038"
+    title: "Each receipt carries the hash of the previous receipt"
+    statement: >-
+      Each receipt's envelope carries the hash of the previous receipt, so that the receipts form
+      a hash chain.
+    spec_ref: "Observability and audit > Decision receipts > Envelope"
+    spec_lines: [2089, 2089]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      For each receipt in a node's chain after the first, recompute the hash of the receipt before
+      it and compare it with the previous-receipt hash in the envelope. They are equal. Altering
+      or removing one earlier receipt makes the comparison fail at the next receipt.
+    security_critical: true
+    notes: "The hash algorithm is not named in this section; see OBS-Q5."
+  - id: "OBS-039"
+    title: "Each receipt carries its own hash over canonical JSON (RFC 8785)"
+    statement: >-
+      Each receipt's envelope carries the receipt's own hash, computed over the receipt's
+      canonical JSON form as RFC 8785 defines it.
+    spec_ref: "Observability and audit > Decision receipts > Envelope"
+    spec_lines: [2089, 2089]
+    kind: interface
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Serialise each receipt with an independent RFC 8785 canonicaliser, hash the result and
+      compare it with the receipt's own hash. They are equal. Re-ordering keys or changing
+      whitespace in the stored form does not change the result, and changing any field value does.
+    security_critical: true
+  - id: "OBS-040"
+    title: "The receipt envelope is compatible with nexus-symbiote/runtime-receipt/v1"
+    statement: >-
+      The receipt envelope is compatible with the nexus-symbiote/runtime-receipt/v1 format, so
+      that the reference AgentBOM tool can verify a TatarusGate receipt chain and assemble a
+      runtime bill of materials from it.
+    spec_ref: "Observability and audit > Decision receipts > Envelope"
+    spec_lines: [2089, 2089]
+    kind: interface
+    components: [engine, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Feed a chain of TatarusGate receipts to the reference AgentBOM tool at its pinned version.
+      The tool verifies the chain without error and assembles a runtime bill of materials from it.
+      The same tool reports a failure when one receipt in the chain is altered. The run is kept as
+      a CI fixture.
+    security_critical: false
+    notes: >-
+      The format is not defined in the document; see OBS-Q6. The Nexus tools are installed at
+      pinned versions and replayed in CI from Phase 0 (roadmap, line 2666).
+  - id: "OBS-041"
+    title: "The gateway does not sign a runtime bill of materials itself"
+    statement: >-
+      TatarusGate does not itself sign a runtime bill of materials. Its receipts are the input
+      from which the reference AgentBOM tool can assemble one.
+    spec_ref: "Observability and audit > Decision receipts > Envelope"
+    spec_lines: [2089, 2089]
+    kind: non_goal
+    components: [engine, audit-ledger]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the build and the key inventory. No component of the gateway produces or signs a
+      runtime bill of materials, and no signing key is provisioned for one. The runtime bill of
+      materials in the compatibility test (OBS-040) is produced by the reference AgentBOM tool.
+    security_critical: false
+  - id: "OBS-042"
+    title: "Arguments are stored in receipts as a keyed hash, not as a plain digest"
+    statement: >-
+      A receipt stores the arguments of a call as a keyed hash and not as a plain digest, so that
+      a low-entropy value cannot be recovered by guessing inputs and comparing digests.
+    spec_ref: "Observability and audit > Decision receipts > Arguments are stored as a keyed hash"
+    spec_lines: [2091, 2091]
+    kind: invariant
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a tool with a low-entropy argument, for example a four-digit number. The receipt does
+      not contain the argument in clear, and none of the common unkeyed digests of the argument
+      (SHA-256, SHA-1 and MD5, in hex and base64) appears in it. Without the key, hashing all
+      10,000 candidate values does not reproduce the stored value.
+    security_critical: true
+  - id: "OBS-043"
+    title: "The argument-hash key is derived per node and per day"
+    statement: >-
+      The key of the argument hash is derived per node and per day: each node has its own key, and
+      the key changes every day.
+    spec_ref: "Observability and audit > Decision receipts > Arguments are stored as a keyed hash"
+    spec_lines: [2091, 2091]
+    kind: behaviour
+    components: [engine, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Hash the same arguments on two nodes on the same day, and on one node on two consecutive
+      days. The stored values differ between nodes and between days, and are equal for repeated
+      calls on one node on one day. The key held by one node does not reproduce another node's
+      value.
+    security_critical: true
+    notes: >-
+      Lines 228, 1925 and 1944 describe the same key as scoped to a 24-hour epoch and derived with
+      HKDF from a tenant master that stays in the key manager; see OBS-Q4. Cooperative modes hold
+      no derived key; see OBS-Q7.
+  - id: "OBS-044"
+    title: "Receipts from middleware, a tool hook or a cooperative sidecar are labelled lower assurance"
+    statement: >-
+      A receipt written by middleware, a tool hook or a cooperative sidecar says in the receipt
+      itself that it comes from a lower-assurance source, that is, from a process the agent can
+      control.
+    spec_ref: "Observability and audit > Decision receipts > Lower-assurance sources are labelled"
+    spec_lines: [2093, 2093]
+    kind: behaviour
+    components: [middleware-adapter, hook-daemon, sidecar, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Produce receipts for the same call through middleware, a tool hook, a cooperative sidecar, a
+      gateway and a boundary sidecar. The first three carry the lower-assurance label and the last
+      two do not. The label is still present on the copies the ledger holds.
+    security_critical: true
+    notes: "The cooperative modes are delivered in Phase 4 (roadmap, line 2671)."
+  - id: "OBS-045"
+    title: "Receipts from cooperative modes come from a process the agent can control"
+    statement: >-
+      A receipt written by middleware, a tool hook or a cooperative sidecar comes from a process
+      the agent can control, so its content does not stand independently of the agent. The
+      exposure remains, and the label of OBS-044 is the stated answer to it.
+    spec_ref: "Observability and audit > Decision receipts > Lower-assurance sources are labelled"
+    spec_lines: [2093, 2093]
+    kind: residual_risk
+    components: [middleware-adapter, hook-daemon, sidecar]
+    phase: "n/a"
+    edition: core
+    verification: >-
+      In a test deployment, let a middleware process under the tester's control emit a receipt for
+      a call that never happened. The receipt can be produced, which shows the exposure, and it
+      carries the lower-assurance label wherever it appears. The residual-risk list shipped with
+      the release states this exposure.
+    security_critical: true
+    notes: "The threat model states the same exposure at line 2013."
+  - id: "OBS-046"
+    title: "The dispatch intent of a high-impact call is durable before the call runs"
+    statement: >-
+      For a high-impact call, a record of intent for that call is durable before the call runs.
+    spec_ref: "Observability and audit > No record, no action > opening paragraph"
+    spec_lines: [2097, 2097]
+    kind: invariant
+    components: [engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Instrument a fixture backend and the Receipt WAL. For each high-impact call, the WAL
+      acknowledged the call's dispatch intent before the backend received the first byte of the
+      call. With the WAL write delayed, the backend receives nothing until the write is
+      acknowledged.
+    security_critical: true
+  - id: "OBS-047"
+    title: "The receipt of an approval is durable before the approved action runs"
+    statement: >-
+      For an approved action, a receipt of the approval is durable before the action runs.
+    spec_ref: "Observability and audit > No record, no action > opening paragraph"
+    spec_lines: [2097, 2097]
+    kind: invariant
+    components: [engine, token-service, receipt-wal]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve a held high-impact action. The Receipt WAL acknowledged the receipt of the approval
+      before the action was dispatched to the fixture backend. With the WAL unavailable at that
+      moment, the action does not run.
+    security_critical: true
+    notes: "Approval is delivered in Phase 3a; the Receipt WAL in Phase 1."
+  - id: "OBS-048"
+    title: "The receipt of a token mint is durable before the action runs"
+    statement: >-
+      For a token mint, a receipt of the mint is durable before the action runs.
+    spec_ref: "Observability and audit > No record, no action > opening paragraph"
+    spec_lines: [2097, 2097]
+    kind: invariant
+    components: [token-service, engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      For a call that needs a newly minted token, the Receipt WAL acknowledged the receipt of the
+      mint before the action ran at the fixture backend. With the WAL unavailable, no action runs
+      on a token whose mint has no durable receipt.
+    security_critical: true
+    notes: >-
+      Whether the receipt must be durable before the mint itself or before the call the token
+      authorises is not stated; see OBS-Q2. Whether this covers mints on routes that are not
+      high-impact is in doubt; see OBS-Q8.
+  - id: "OBS-049"
+    title: "The outcome of a high-impact call is recorded after the call"
+    statement: >-
+      The outcome of a high-impact call is recorded after the call.
+    spec_ref: "Observability and audit > No record, no action > opening paragraph"
+    spec_lines: [2097, 2097]
+    kind: behaviour
+    components: [engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Dispatch a high-impact call that the fixture backend confirms. After the call returns, an
+      outcome record closes the call's dispatch intent, it is later in the log than the intent,
+      and the receipt carries the same outcome. Repeat with a backend that refuses the call.
+    security_critical: true
+  - id: "OBS-050"
+    title: "A node killed mid-call leaves no action without a record"
+    statement: >-
+      A node that is killed in the middle of a call must not leave an action that has no record.
+    spec_ref: "Observability and audit > No record, no action > opening paragraph"
+    spec_lines: [2097, 2097]
+    kind: invariant
+    components: [engine, pep, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Kill the node process without warning at each step of a high-impact dispatch (after the
+      intent is written, after the token is minted, after the request is sent and before the
+      outcome is written), over many runs. For every request the fixture backend received, the
+      Receipt WAL holds a dispatch intent. No effect exists at the backend without one.
+    security_critical: true
+  - id: "OBS-051"
+    title: "A node killed mid-call leaves no mint that reconciliation cannot explain"
+    statement: >-
+      A node that is killed in the middle of a call must not leave a token mint that
+      reconciliation cannot explain.
+    spec_ref: "Observability and audit > No record, no action > opening paragraph"
+    spec_lines: [2097, 2097]
+    kind: invariant
+    components: [engine, token-service, receipt-wal, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      In the kill runs of OBS-050, every entry in the Token Service's mint log joins to a record
+      in the Receipt WAL. The ledger's reconciliation reports each interrupted call as an intent
+      with no outcome and reports no token with no matching request.
+    security_critical: true
+  - id: "OBS-052"
+    title: "Receipts fall into two classes by where they are written first"
+    statement: >-
+      Receipts fall into two classes. The first covers high-impact calls, approved actions and
+      token mints. The second is everything else; the tamper-window text calls the receipts of
+      this second class standard receipts.
+    spec_ref: "Observability and audit > No record, no action > table > Class of receipt"
+    spec_lines: [2099, 2102]
+    kind: definition
+    components: [engine, receipt-wal, pep]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the receipt writer's classification. It has exactly two classes, the first lists
+      high-impact calls, approved actions and token mints, and every other kind of receipt falls
+      in the second. A unit test enumerates all kinds of receipt and asserts that each maps to
+      exactly one class.
+    security_critical: true
+    notes: >-
+      The term standard receipts appears at line 2116 without a definition. This reading follows
+      from the table and from the contrast that paragraph draws with high-impact receipts,
+      approvals and mints.
+  - id: "OBS-053"
+    title: "High-impact calls, approved actions and token mints are written first to the Receipt WAL"
+    statement: >-
+      Records of high-impact calls, approved actions and token mints are written first to the
+      Receipt WAL. The write is synchronous and completes before dispatch.
+    spec_ref: "Observability and audit > No record, no action > table > High-impact calls, approved actions, token mints"
+    spec_lines: [2101, 2101]
+    kind: behaviour
+    components: [receipt-wal, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Trace a high-impact call, an approved action and a token mint. Each produces a write to the
+      Receipt WAL, the request waits for the log's acknowledgement, and dispatch happens only
+      after it.
+    security_critical: true
+    notes: >-
+      Whether every token mint is in this class is in doubt; see OBS-Q8. OBS-054 covers the
+      replication of the log.
+  - id: "OBS-054"
+    title: "The Receipt WAL is a replicated log in the region"
+    statement: >-
+      The Receipt WAL is a replicated log in the region.
+    spec_ref: "Observability and audit > No record, no action > table > High-impact calls, approved actions, token mints"
+    spec_lines: [2101, 2101]
+    kind: deployment
+    components: [receipt-wal, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect the reference deployment: a region's Receipt WAL runs more than one replica, and
+      every replica is in that region. Write a record, stop one replica and read the same record
+      from another replica in the region.
+    security_critical: true
+    notes: >-
+      Line 2204 adds that the log spans three zones and that a write is acknowledged by a quorum.
+      This register reads "in the region" as the region of the nodes that write to the log; the
+      text does not say so in as many words.
+  - id: "OBS-055"
+    title: "The Receipt WAL write targets 5 ms at the 99th percentile"
+    statement: >-
+      The synchronous write to the Receipt WAL has a target of 5 ms at the 99th percentile.
+    spec_ref: "Observability and audit > No record, no action > table > High-impact calls, approved actions, token mints"
+    spec_lines: [2101, 2101]
+    kind: limit
+    components: [receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      On the reference rig, run a sustained load of high-impact calls and read the WAL write
+      latency measure. Its 99th percentile is at or under 5 ms.
+    security_critical: false
+    notes: "The performance table (line 2335) gives the same figure."
+  - id: "OBS-056"
+    title: "The Receipt WAL write has a deadline of 15 ms"
+    statement: >-
+      The synchronous write to the Receipt WAL has a deadline of 15 ms.
+    spec_ref: "Observability and audit > No record, no action > table > High-impact calls, approved actions, token mints"
+    spec_lines: [2101, 2101]
+    kind: limit
+    components: [receipt-wal, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inject a delay of more than 15 ms into the Receipt WAL write for a high-impact call. The
+      node stops waiting at 15 ms, the caller gets 503 and the fixture backend receives nothing.
+    security_critical: false
+    notes: >-
+      The dependency table (line 2244) lists 15 ms as the Receipt WAL's deadline and 503 as the
+      result when it is down or late.
+  - id: "OBS-057"
+    title: "A failed Receipt WAL write returns 503 and nothing runs unrecorded"
+    statement: >-
+      If the write to the Receipt WAL fails, the call gets 503 and the action does not run.
+      Nothing runs unrecorded.
+    spec_ref: "Observability and audit > No record, no action > table > High-impact calls, approved actions, token mints"
+    spec_lines: [2101, 2101]
+    kind: behaviour
+    components: [engine, pep, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make the Receipt WAL refuse the write for a high-impact call, for an approved action and for
+      a token mint. In each case the caller gets 503 and the fixture backend receives no request.
+      Reconciliation afterwards finds no action and no mint without a record.
+    security_critical: true
+  - id: "OBS-058"
+    title: "All other receipts are written first to a local spool on the node"
+    statement: >-
+      Every receipt outside the first class is written first to a local spool on the node.
+    spec_ref: "Observability and audit > No record, no action > table > Everything else"
+    spec_lines: [2102, 2102]
+    kind: behaviour
+    components: [pep, envoy-servers, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Produce receipts outside the first class, for example for an allowed read-only call. Each
+      is present in the node's local spool before any copy of it leaves the node.
+    security_critical: true
+    notes: >-
+      The local receipt spool is part of the fork, and on Envoy the external processing server
+      spools receipts (line 2484). The roadmap delivers it in Phase 0. OBS-059 covers shipment.
+  - id: "OBS-059"
+    title: "The local receipt spool is shipped continuously"
+    statement: >-
+      The node's local receipt spool is shipped continuously.
+    spec_ref: "Observability and audit > No record, no action > table > Everything else"
+    spec_lines: [2102, 2102]
+    kind: behaviour
+    components: [pep, envoy-servers, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      With the ledger reachable and load steady, receipts written to the spool arrive at the
+      ledger while the node keeps running, with no operator action and without waiting for a
+      shutdown, and the spool depth stays near zero.
+    security_critical: true
+    notes: >-
+      Line 2104 shows where the spool is shipped: over the node's stream to the ledger. The Audit
+      Ledger arrives in Phase 1 (roadmap, line 2667), so shipment is placed there although the
+      spool itself arrives in Phase 0. The text gives no figure for how soon a spooled receipt
+      must leave the node; see OBS-Q9.
+  - id: "OBS-060"
+    title: "Writing a standard receipt adds no wait on the request path"
+    statement: >-
+      Writing a receipt to the local spool, and shipping it, add no wait on the request path.
+    spec_ref: "Observability and audit > No record, no action > table > Everything else"
+    spec_lines: [2102, 2102]
+    kind: limit
+    components: [pep, envoy-servers, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Slow the spool's disk and the link to the ledger. The latency that the gateway adds to calls
+      that are not high-impact does not change, because the request path waits for neither the
+      spool write nor the shipment.
+    security_critical: false
+  - id: "OBS-061"
+    title: "Alerts fire when the local spool is 70% and 90% full"
+    statement: >-
+      An alert fires when a node's local receipt spool is 70% full, and another when it is 90%
+      full.
+    spec_ref: "Observability and audit > No record, no action > table > Everything else"
+    spec_lines: [2102, 2102]
+    kind: behaviour
+    components: [pep, envoy-servers, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Block shipment so that the spool fills. One alert fires when the spool reaches 70% of its
+      capacity and a second when it reaches 90%.
+    security_critical: false
+    notes: "The spool's capacity is not given; see OBS-Q9."
+  - id: "OBS-062"
+    title: "When the local spool is full, high-impact calls get 503"
+    statement: >-
+      When a node's local receipt spool is full, high-impact calls at that node get 503.
+    spec_ref: "Observability and audit > No record, no action > table > Everything else"
+    spec_lines: [2102, 2102]
+    kind: behaviour
+    components: [pep, engine, envoy-servers]
+    phase: "1"
+    edition: core
+    verification: >-
+      Fill the spool and send a high-impact call. The caller gets 503 and the fixture backend
+      receives nothing.
+    security_critical: true
+    notes: "Line 2245 gives the same rule for an Audit Ledger outage."
+  - id: "OBS-063"
+    title: "When the local spool is full, other traffic continues with a gap marker"
+    statement: >-
+      When a node's local receipt spool is full, traffic that is not high-impact continues, and a
+      gap marker is recorded.
+    spec_ref: "Observability and audit > No record, no action > table > Everything else"
+    spec_lines: [2102, 2102]
+    kind: behaviour
+    components: [pep, engine, envoy-servers]
+    phase: "1"
+    edition: core
+    verification: >-
+      Fill the spool and send calls that are not high-impact. They are still served. A gap marker
+      for the node covers the interval, and the ledger can see it once the spool drains.
+    security_critical: true
+    notes: "The content and location of the gap marker are not defined; see OBS-Q9."
+  - id: "OBS-064"
+    title: "A node that shuts down gracefully flushes its spool before closing its ledger stream"
+    statement: >-
+      A node that shuts down gracefully flushes its receipt spool before it closes its stream to
+      the ledger.
+    spec_ref: "Observability and audit > No record, no action > closing paragraph"
+    spec_lines: [2104, 2104]
+    kind: behaviour
+    components: [pep, engine, envoy-servers]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a termination signal to a node that has receipts in its spool. Before the node closes
+      its stream to the ledger, every spooled receipt has been delivered: the ledger holds the
+      node's chain up to its last sequence number and records no gap.
+    security_critical: true
+  - id: "OBS-065"
+    title: "An unflushed stream end makes the ledger mark the node's chain as a gap"
+    statement: >-
+      When a node's stream to the ledger ends without that flush, the ledger marks the node's
+      chain after the last receipt it received as a gap.
+    spec_ref: "Observability and audit > No record, no action > closing paragraph"
+    spec_lines: [2104, 2104]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Kill a node without warning while receipts remain in its spool. The ledger marks the node's
+      chain after the last receipt it received as a gap.
+    security_critical: true
+  - id: "OBS-066"
+    title: "The evidence pack lists every gap in a node's chain"
+    statement: >-
+      The evidence pack lists each gap that the ledger marked after a node's stream ended without
+      a flush.
+    spec_ref: "Observability and audit > No record, no action > closing paragraph"
+    spec_lines: [2104, 2104]
+    kind: behaviour
+    components: [audit-ledger, cli]
+    phase: "1"
+    edition: core
+    verification: >-
+      After the unflushed-stream test of OBS-065, build the evidence pack for a period that covers
+      it. The pack's list of gaps names that node and the position after its last received
+      receipt.
+    security_critical: true
+    notes: >-
+      The evidence pack is built by tatarusctl evidence export and is in the Core edition (line
+      2608); its first item includes a list of any gaps (line 2610). The roadmap names no phase
+      for it.
+  - id: "OBS-067"
+    title: "Recovered receipts close a gap only if they verify against the chain and checkpoints"
+    statement: >-
+      Receipts recovered later from that node's spool close the gap only if they verify against
+      the node's chain and its checkpoints.
+    spec_ref: "Observability and audit > No record, no action > closing paragraph"
+    spec_lines: [2104, 2104]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      After the same test, recover the node's spool and submit its receipts. When they continue
+      the node's chain and match its checkpoints, the gap closes. When one recovered receipt is
+      altered, or the receipts are signed by another key, the ledger refuses them and the gap
+      stays open.
+    security_critical: true
+  - id: "OBS-068"
+    title: "Each node signs its own receipt chain"
+    statement: >-
+      Each node signs its own chain of receipts, with a key of its own.
+    spec_ref: "Observability and audit > Integrity > Each node signs its own chain"
+    spec_lines: [2108, 2108]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run two nodes. Each node's receipts verify against that node's own enrolled audit key only.
+      A receipt from node A does not verify against node B's key and cannot be inserted into B's
+      chain.
+    security_critical: true
+    notes: "Per-node keys are delivered in Phase 1 (roadmap, line 2667)."
+  - id: "OBS-069"
+    title: "An enforcement point enrols an Ed25519 audit key at start-up"
+    statement: >-
+      At start-up an enforcement point enrols an audit key, and that key is an Ed25519 key.
+    spec_ref: "Observability and audit > Integrity > Each node signs its own chain"
+    spec_lines: [2108, 2108]
+    kind: behaviour
+    components: [pep, engine, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start an enforcement point and capture its enrolment. The enrolled public key is an Ed25519
+      key created at this start-up, and the node's first receipt verifies against it.
+    security_critical: true
+    notes: >-
+      The Audit Ledger enrols node audit keys (line 220), and the key lives for the life of the
+      node, 30 days at most (line 1909). OBS-070 covers the attestation of the enrolment.
+  - id: "OBS-070"
+    title: "The enrolment of the audit key is attested by the enforcement point's SVID"
+    statement: >-
+      The enrolment of an enforcement point's audit key is attested by that enforcement point's
+      SVID.
+    spec_ref: "Observability and audit > Integrity > Each node signs its own chain"
+    spec_lines: [2108, 2108]
+    kind: behaviour
+    components: [pep, engine, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Capture the enrolment of a node's audit key: it is accepted only with a valid attestation by
+      the node's current SVID. An enrolment attested by an expired SVID, by another workload's
+      SVID or by none is refused, and no receipt signed with the refused key verifies.
+    security_critical: true
+    notes: >-
+      The Audit Ledger enrols node audit keys (line 220). How the SVID attests the enrolment is
+      not specified; see OBS-Q5.
+  - id: "OBS-071"
+    title: "The SVID key is not used to sign receipts"
+    statement: >-
+      The SVID key itself is not used to sign receipts, because it rotates within the hour and its
+      signatures could not be verified later.
+    spec_ref: "Observability and audit > Integrity > Each node signs its own chain"
+    spec_lines: [2108, 2108]
+    kind: invariant
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Compare the public key that verifies a node's receipts with the public key of the node's
+      SVID: they differ. Receipts written before an SVID rotation still verify after several
+      rotations, using the enrolled audit key alone.
+    security_critical: true
+  - id: "OBS-072"
+    title: "The node signs a Merkle checkpoint over its chain every 10 seconds"
+    statement: >-
+      Every 10 seconds the node signs a Merkle checkpoint over its receipt chain.
+    spec_ref: "Observability and audit > Integrity > Checkpoints every 10 seconds"
+    spec_lines: [2110, 2110]
+    kind: behaviour
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run a node under steady traffic for ten minutes and collect its checkpoints. Each is a
+      signed Merkle checkpoint over the chain so far, its signature verifies against the node's
+      enrolled key, and consecutive checkpoints are 10 seconds apart within scheduling tolerance.
+    security_critical: true
+    notes: "The content of a checkpoint is not specified; see OBS-Q5."
+  - id: "OBS-073"
+    title: "Merkle checkpoints use separate prefixes for leaves and inner nodes, as RFC 6962 prescribes"
+    statement: >-
+      The Merkle checkpoint hashes leaves and inner nodes with separate prefixes, as RFC 6962
+      prescribes.
+    spec_ref: "Observability and audit > Integrity > Checkpoints every 10 seconds"
+    spec_lines: [2110, 2110]
+    kind: interface
+    components: [engine, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Recompute the Merkle root of a checkpoint with an independent implementation of the RFC 6962
+      tree hash, which prefixes leaf hashes and inner-node hashes differently. The roots match. A
+      tree built without the prefixes yields a different root, and an inner node cannot be passed
+      off as a leaf in an inclusion proof.
+    security_critical: true
+    notes: >-
+      RFC 6962 section 2.1 prefixes the input of a leaf hash with 0x00 and the input of an
+      inner-node hash with 0x01. Those two values come from the RFC and not from the
+      specification text.
+  - id: "OBS-074"
+    title: "The Audit Ledger verifies each node's chain"
+    statement: >-
+      The Audit Ledger verifies each node's receipt chain.
+    spec_ref: "Observability and audit > Integrity > The ledger countersigns"
+    spec_lines: [2112, 2112]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Submit to the Audit Ledger one intact chain and three damaged ones: a receipt altered, a
+      receipt removed and a receipt signed by a key that is not enrolled. The ledger accepts the
+      first and, for each of the others, reports a verification failure that names the node and
+      the position.
+    security_critical: true
+    notes: "Chain verification is a Core function of the Audit Ledger (lines 220 and 389)."
+  - id: "OBS-075"
+    title: "The Audit Ledger countersigns checkpoints with a key held in the key manager"
+    statement: >-
+      The Audit Ledger countersigns each node's checkpoints with a key that is held in the key
+      manager.
+    spec_ref: "Observability and audit > Integrity > The ledger countersigns"
+    spec_lines: [2112, 2112]
+    kind: behaviour
+    components: [audit-ledger, key-manager]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      For a checkpoint the ledger has received and verified, the ledger stores a countersignature
+      that verifies against the ledger checkpoint public key. The signing operation appears in the
+      key manager's log, and the ledger's host holds no copy of the private key.
+    security_critical: true
+    notes: >-
+      Countersigning is Enterprise (lines 220 and 2122). While the key manager is unavailable,
+      receipts are still written and chained, and checkpoints are countersigned when it returns
+      (line 1956).
+  - id: "OBS-076"
+    title: "The ledger reconciles receipts against the Token Service's mint log"
+    statement: >-
+      The ledger reconciles receipts against the Token Service's mint log.
+    spec_ref: "Observability and audit > Integrity > Completeness is checked"
+    spec_lines: [2114, 2114]
+    kind: behaviour
+    components: [audit-ledger, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Give the ledger a set of receipts and a mint log that agree, then remove one receipt and add
+      one mint-log entry that has no request. Reconciliation passes on the first set and reports
+      both discrepancies on the second.
+    security_critical: true
+  - id: "OBS-077"
+    title: "The ledger reconciles receipts against dispatch intents, joined on the operation ID"
+    statement: >-
+      The ledger reconciles receipts against dispatch intents. The records are joined on the
+      operation ID.
+    spec_ref: "Observability and audit > Integrity > Completeness is checked"
+    spec_lines: [2114, 2114]
+    kind: behaviour
+    components: [audit-ledger, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Give the ledger receipts and dispatch intents for the same high-impact calls. Reconciliation
+      matches each intent to its receipt by operation ID. An intent whose operation ID appears in
+      no receipt, and a receipt whose operation ID appears in no intent, are both reported.
+    security_critical: true
+    notes: >-
+      Line 376 says the mint log, the intent and the receipt carry the same operation ID so that
+      the three records join. The join key for other mints is not stated; see OBS-Q11.
+  - id: "OBS-078"
+    title: "A token with no matching request raises an alert"
+    statement: >-
+      When reconciliation finds a token that has no matching request, an alert is raised.
+    spec_ref: "Observability and audit > Integrity > Completeness is checked"
+    spec_lines: [2114, 2114]
+    kind: behaviour
+    components: [audit-ledger, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Insert into the mint log a token for which no request record exists, as a compromised node
+      or Token Service would leave. The ledger raises an alert that identifies the mint-log entry.
+    security_critical: true
+  - id: "OBS-079"
+    title: "A request with no receipt raises an alert"
+    statement: >-
+      When reconciliation finds a request that has no receipt, an alert is raised.
+    spec_ref: "Observability and audit > Integrity > Completeness is checked"
+    spec_lines: [2114, 2114]
+    kind: behaviour
+    components: [audit-ledger, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Remove the receipt of one request that the mint log and the dispatch intents show took
+      place. The ledger raises an alert that identifies the request.
+    security_critical: true
+    notes: "Which record counts as a request is not defined; see OBS-Q11."
+  - id: "OBS-080"
+    title: "A dispatch intent with no outcome raises an alert"
+    statement: >-
+      When reconciliation finds a dispatch intent that has no outcome, an alert is raised.
+    spec_ref: "Observability and audit > Integrity > Completeness is checked"
+    spec_lines: [2114, 2114]
+    kind: behaviour
+    components: [audit-ledger, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Write a dispatch intent and never close it. The ledger raises an alert that identifies the
+      intent by its operation ID.
+    security_critical: true
+    notes: >-
+      This section gives no time for the alert. Line 389 has the ledger report such an intent 5
+      minutes after its deadline (proposed).
+  - id: "OBS-081"
+    title: "A dispatch intent whose signature does not verify raises an alert"
+    statement: >-
+      When a dispatch intent's signature does not verify, an alert is raised.
+    spec_ref: "Observability and audit > Integrity > Completeness is checked"
+    spec_lines: [2114, 2114]
+    kind: behaviour
+    components: [audit-ledger, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Submit one dispatch intent whose signature has been altered and one signed by a key that is
+      not enrolled. The ledger raises an alert for each.
+    security_critical: true
+    notes: "Line 376 has the Engine sign the intent with the node's audit key, as it signs a receipt."
+  - id: "OBS-082"
+    title: "The tamper window is the time before a checkpoint covering a standard receipt leaves the node"
+    statement: >-
+      The tamper window of a node is the interval that lasts until a checkpoint leaves the node:
+      the time during which a standard receipt is not yet covered by a checkpoint that has left
+      the node.
+    spec_ref: "Observability and audit > Integrity > The tamper window"
+    spec_lines: [2116, 2116]
+    kind: definition
+    components: [engine, audit-ledger]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the ledger's checkpoint-lag measure and the product's description of the tamper
+      window. Both use the same interval, from the writing of a standard receipt to the departure
+      from the node of the checkpoint that covers it, and the tests of the tamper-window
+      requirements use that interval.
+    security_critical: true
+    notes: >-
+      Standard receipts are defined in OBS-052. The text sizes the window by checkpoints reaching
+      the Audit Ledger, and it does not separate leaving the node from arriving at the ledger.
+  - id: "OBS-083"
+    title: "A compromised node can alter, drop or invent its own standard receipts until a checkpoint leaves"
+    statement: >-
+      During the tamper window, that is, until a checkpoint leaves the node, a compromised
+      enforcement point can alter, drop or invent its own standard receipts.
+    spec_ref: "Observability and audit > Integrity > The tamper window"
+    spec_lines: [2116, 2116]
+    kind: residual_risk
+    components: [pep, engine]
+    phase: "n/a"
+    edition: core
+    verification: >-
+      On a test node under the tester's control, alter, drop and invent standard receipts in two
+      cases. In the first, the checkpoint that covers them has already reached the ledger: every
+      change is detected by checkpoint verification. In the second, it has not left the node: the
+      changes can pass chain verification, which shows the exposure. The residual-risk list
+      shipped with the release states this exposure and its bound.
+    security_critical: true
+    notes: "The threat model states the same exposure (line 2012)."
+  - id: "OBS-084"
+    title: "The tamper window is 10 seconds on schedule and grows while checkpoints cannot reach the ledger"
+    statement: >-
+      The tamper window is 10 seconds while the node's checkpoints reach the Audit Ledger on
+      schedule. It grows for as long as they cannot reach it.
+    spec_ref: "Observability and audit > Integrity > The tamper window"
+    spec_lines: [2116, 2116]
+    kind: limit
+    components: [engine, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      With checkpoints flowing, measure on a test node the longest time between a standard receipt
+      being written and the checkpoint that covers it leaving for the Audit Ledger: it does not
+      exceed 10 seconds. Then block the node's path to the ledger: the uncovered interval grows
+      for as long as the block lasts, and the ledger's checkpoint-lag measure for the node grows
+      with it.
+    security_critical: true
+    notes: "In Core nothing countersigns a checkpoint after it leaves the node; see OBS-Q10."
+  - id: "OBS-085"
+    title: "The ledger marks as late each checkpoint that arrives after the next one was due"
+    statement: >-
+      The ledger marks as late each checkpoint that arrives after the next checkpoint was due.
+    spec_ref: "Observability and audit > Integrity > The tamper window"
+    spec_lines: [2116, 2116]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Delay one checkpoint so that it arrives after the next one was due. The ledger stores it
+      marked as late. A checkpoint that arrives before the next one was due is not marked.
+    security_critical: true
+  - id: "OBS-086"
+    title: "An alert fires once a node's checkpoint lag passes 30 seconds (proposed)"
+    statement: >-
+      An alert fires once a node's checkpoint lag passes 30 seconds (proposed).
+    spec_ref: "Observability and audit > Integrity > The tamper window"
+    spec_lines: [2116, 2116]
+    kind: limit
+    components: [audit-ledger, operations]
+    phase: "1"
+    edition: core
+    tunables:
+      checkpointLagAlert: "30 seconds (proposed)"
+    verification: >-
+      Block a node's checkpoints. An alert for that node fires once its checkpoint lag, as the
+      Audit Ledger measures it, passes 30 seconds, and not before.
+    security_critical: true
+    notes: >-
+      The specification marks the value as proposed. The tunable's key is descriptive; the
+      specification names no setting.
+  - id: "OBS-087"
+    title: "The tamper window does not extend to other nodes' receipts"
+    statement: >-
+      The tamper window does not extend to other nodes' receipts. A compromised enforcement point
+      can affect only its own chain.
+    spec_ref: "Observability and audit > Integrity > The tamper window"
+    spec_lines: [2116, 2116]
+    kind: invariant
+    components: [audit-ledger, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      With node A's credentials and audit key, try to submit, replace and delete receipts and
+      checkpoints in node B's chain at the ledger. Every attempt is refused or fails verification,
+      and B's chain is unchanged.
+    security_critical: true
+  - id: "OBS-088"
+    title: "The tamper window excludes high-impact receipts, approvals and mints"
+    statement: >-
+      The tamper window does not include high-impact receipts, approvals or mints, because they
+      are in the Receipt WAL before the action runs.
+    spec_ref: "Observability and audit > Integrity > The tamper window"
+    spec_lines: [2116, 2116]
+    kind: invariant
+    components: [receipt-wal, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      After a high-impact call, an approval and a mint have completed, alter or delete the node's
+      local copies of their records. The records in the Receipt WAL are unchanged, were
+      acknowledged before the action ran, and still verify. The node's credentials cannot rewrite
+      or delete a record the WAL has acknowledged.
+    security_critical: true
+    notes: >-
+      That a node cannot rewrite an acknowledged WAL record is implied by this statement and is
+      not spelled out in the section.
+  - id: "OBS-089"
+    title: "Tampering inside the window is detectable afterwards in most cases, not in all"
+    statement: >-
+      Sequence gaps, gap markers and the mint-log reconciliation make tampering inside the tamper
+      window detectable afterwards in most cases. The specification does not claim that every
+      such tampering is detected.
+    spec_ref: "Observability and audit > Integrity > The tamper window"
+    spec_lines: [2116, 2116]
+    kind: claim
+    components: [audit-ledger]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Run a tamper suite inside the window on a test node: drop a standard receipt, alter one,
+      invent one and suppress the receipt of a request that obtained a token. Record which cases a
+      sequence gap, a gap marker or the mint-log reconciliation detects, and which none does. No
+      product document or control status sheet states that all tampering inside the window is
+      detected.
+    security_critical: true
+  - id: "OBS-090"
+    title: "The interval of any compromised node is marked in the ledger"
+    statement: >-
+      The interval during which a node was compromised is marked in the ledger.
+    spec_ref: "Observability and audit > Integrity > The tamper window"
+    spec_lines: [2116, 2116]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Declare a test node compromised for a stated interval. The ledger records the node and the
+      interval, and a query for that node's receipts in the interval returns them with the mark.
+    security_critical: true
+    notes: >-
+      Who sets the interval and what the mark does to the receipts are not stated; see OBS-Q12.
+      Line 1921 gives the same step for an exposed node audit key.
+  - id: "OBS-091"
+    title: "The system of record for receipts is object-lock storage"
+    statement: >-
+      The system of record for receipts is object-lock storage.
+    spec_ref: "Observability and audit > Storage, format and retention > System of record"
+    spec_lines: [2120, 2120]
+    kind: deployment
+    components: [audit-ledger, deployment]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Inspect an Enterprise deployment. Receipts and checkpoints are written to a bucket with
+      object lock enabled. An attempt to overwrite or delete a stored receipt object before its
+      retention date fails, including with the ledger's own credentials.
+    security_critical: true
+    notes: >-
+      The Editions bullet places the ledger in object-lock storage in Enterprise. The system of
+      record in Core is not stated; see OBS-Q10.
+  - id: "OBS-092"
+    title: "The system of record is under a different administrative domain from the gateway"
+    statement: >-
+      The object-lock storage that is the system of record is under a different administrative
+      domain from the gateway.
+    spec_ref: "Observability and audit > Storage, format and retention > System of record"
+    spec_lines: [2120, 2120]
+    kind: deployment
+    components: [audit-ledger, deployment]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Inspect the deployment record and the storage account. The account, project or tenancy that
+      administers the object-lock storage differs from the one that administers the gateway, and
+      no gateway administrator identity holds a role that can change the bucket's lock
+      configuration or delete its objects.
+    security_critical: true
+  - id: "OBS-093"
+    title: "PostgreSQL holds a searchable index of receipts"
+    statement: >-
+      PostgreSQL holds a searchable index of the receipts. It is an index and not the system of
+      record.
+    spec_ref: "Observability and audit > Storage, format and retention > System of record"
+    spec_lines: [2120, 2120]
+    kind: deployment
+    components: [audit-ledger, state-store]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Search receipts through the index by a field such as txn and get the matching receipts. Drop
+      the index and rebuild it from the system of record alone: the rebuilt index returns the same
+      results, and every indexed entry resolves to a stored receipt.
+    security_critical: false
+    notes: >-
+      Line 96 lists a 400-day search index under Enterprise, and line 2200 lists the audit index
+      in the primary database with no edition; see OBS-Q10.
+  - id: "OBS-094"
+    title: "A message bus is transport only"
+    statement: >-
+      A message bus, where one carries receipts, is transport only. It is never the system of
+      record.
+    spec_ref: "Observability and audit > Storage, format and retention > System of record"
+    spec_lines: [2120, 2120]
+    kind: invariant
+    components: [audit-ledger, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Stop the message bus and discard its contents while nodes keep running. After it returns, no
+      receipt is missing from the system of record. No reader, reconciliation job or evidence
+      export uses the bus as its source of receipts.
+    security_critical: true
+  - id: "OBS-095"
+    title: "Signed, chained receipts and checkpoints are in Core, written to storage the operator chooses"
+    statement: >-
+      Signed, chained receipts and checkpoints are part of the Core edition. In Core they are
+      written to storage that the operator chooses.
+    spec_ref: "Observability and audit > Storage, format and retention > Editions"
+    spec_lines: [2122, 2122]
+    kind: deployment
+    components: [engine, pep, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Install the Core edition alone, with no Enterprise component, and point receipt output at a
+      store of the operator's choice. Nodes write signed, chained receipts and signed checkpoints
+      there, and an offline verifier validates the chain and the checkpoints from that store.
+    security_critical: true
+    notes: "Line 96 gives the same split in the Product capabilities table."
+  - id: "OBS-096"
+    title: "Reconciliation against the mint log and the dispatch intents is in Core"
+    statement: >-
+      Reconciliation of receipts against the mint log and the dispatch intents is part of the Core
+      edition, because the guarantee that everything can be proved depends on it.
+    spec_ref: "Observability and audit > Storage, format and retention > Editions"
+    spec_lines: [2122, 2122]
+    kind: deployment
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a Core-only installation, run reconciliation of receipts against the Token Service's mint
+      log and against the dispatch intents. It runs, and it reports a seeded mismatch of each
+      kind.
+    security_critical: true
+  - id: "OBS-097"
+    title: "The countersigned ledger in object-lock storage is Enterprise"
+    statement: >-
+      The countersigned ledger in object-lock storage is part of the Enterprise edition and not of
+      Core.
+    spec_ref: "Observability and audit > Storage, format and retention > Editions"
+    spec_lines: [2122, 2122]
+    kind: deployment
+    components: [audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Compare the edition manifests and the published artefacts. The component that countersigns
+      checkpoints into object-lock storage ships in the Enterprise edition only, and the Core
+      (MIT) source tree and artefacts do not contain it.
+    security_critical: false
+  - id: "OBS-098"
+    title: "The export pipeline is Enterprise"
+    statement: >-
+      The export pipeline for receipts is part of the Enterprise edition and not of Core.
+    spec_ref: "Observability and audit > Storage, format and retention > Editions"
+    spec_lines: [2122, 2122]
+    kind: deployment
+    components: [audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Compare the edition manifests and the published artefacts. The receipt export pipeline ships
+      in the Enterprise edition only, and the Core (MIT) source tree and artefacts do not contain
+      it.
+    security_critical: false
+    notes: >-
+      This pipeline is separate from the evidence pack, which tatarusctl evidence export builds in
+      the Core edition (line 2608). The roadmap names no phase for the pipeline; it is placed with
+      the Audit Ledger in Phase 1.
+  - id: "OBS-099"
+    title: "Receipts export as OCSF events using the AI profile that OCSF added during 2026"
+    statement: >-
+      Receipts are exported as OCSF events, using the AI profile that OCSF added during 2026.
+    spec_ref: "Observability and audit > Storage, format and retention > Format"
+    spec_lines: [2124, 2124]
+    kind: interface
+    components: [audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Export a set of receipts. Each output record validates against the OCSF schema at the pinned
+      version with the AI profile applied.
+    security_critical: false
+    notes: >-
+      The profile's name and the schema version are not given; see OBS-Q13. OCSF export is
+      Enterprise (lines 96 and 2122).
+  - id: "OBS-100"
+    title: "The OCSF schema version is pinned"
+    statement: >-
+      The OCSF schema version that the export uses is pinned.
+    spec_ref: "Observability and audit > Storage, format and retention > Format"
+    spec_lines: [2124, 2124]
+    kind: interface
+    components: [audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Read the exporter's configuration and the metadata of the events it emits. The schema
+      version is one fixed, recorded value. The exporter does not adopt a newer schema at run
+      time, and a change of version without a change of the recorded pin fails CI.
+    security_critical: false
+  - id: "OBS-101"
+    title: "Each exported event carries the hash of the receipt it was made from"
+    statement: >-
+      Each exported OCSF event carries the hash of the receipt it was made from.
+    spec_ref: "Observability and audit > Storage, format and retention > Format"
+    spec_lines: [2124, 2124]
+    kind: interface
+    components: [audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      For each exported event, read the receipt hash it carries and fetch the receipt with that
+      hash from the system of record. The receipt exists, and the event's content matches it.
+    security_critical: true
+  - id: "OBS-102"
+    title: "An export to a third party passes a field allowlist"
+    statement: >-
+      An export to a third party passes a field allowlist: only fields on the list leave.
+    spec_ref: "Observability and audit > Storage, format and retention > Format"
+    spec_lines: [2124, 2124]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Configure an export to a third-party destination with an allowlist that omits several
+      receipt fields. The exported events contain only allowlisted fields. A field newly added to
+      the receipt does not appear in that export until it is added to the list.
+    security_critical: true
+    notes: "The contents of the allowlist are not given; see OBS-Q14."
+  - id: "OBS-103"
+    title: "Payload capture is off by default"
+    statement: >-
+      Capture of payloads is off by default.
+    spec_ref: "Observability and audit > Storage, format and retention > Payloads"
+    spec_lines: [2126, 2126]
+    kind: behaviour
+    components: [engine, audit-ledger]
+    phase: "1"
+    edition: core
+    tunables:
+      payloadCapture: "off by default"
+    verification: >-
+      Install with default settings and send requests. No request or response payload is stored
+      anywhere on the audit path: the Receipt WAL, the ledger and its storage hold hashes and
+      metadata only.
+    security_critical: true
+    notes: >-
+      The tunable's key is descriptive; the specification names no setting. Line 1470 says
+      captured payloads exist only where a tenant enables them; see OBS-Q15.
+  - id: "OBS-104"
+    title: "Captured payloads are encrypted under a per-tenant key that can be destroyed"
+    statement: >-
+      When capture is on, captured payloads are encrypted under a per-tenant key, and that key can
+      be destroyed.
+    spec_ref: "Observability and audit > Storage, format and retention > Payloads"
+    spec_lines: [2126, 2126]
+    kind: behaviour
+    components: [audit-ledger, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Turn payload capture on for a test tenant and send requests. The stored payloads are
+      ciphertext under that tenant's key, and a second tenant's key does not decrypt them. Destroy
+      the tenant's key: the stored payloads can no longer be decrypted.
+    security_critical: true
+    notes: >-
+      Line 1470 separates payload keys per tenant, zone and domain, and line 1462 says captured
+      payloads are erased by key destruction.
+  - id: "OBS-105"
+    title: "Reading a captured payload needs a role of its own"
+    statement: >-
+      Reading a captured payload needs a role of its own, separate from every other role.
+    spec_ref: "Observability and audit > Storage, format and retention > Payloads"
+    spec_lines: [2126, 2126]
+    kind: behaviour
+    components: [audit-ledger, console]
+    phase: "1"
+    edition: core
+    verification: >-
+      Try to read a captured payload as each defined role in turn. Only an account that holds the
+      dedicated payload-reading role succeeds. The policy author, policy approver, kill operator,
+      incident commander, approval reviewer, key custodian and auditor roles do not grant the
+      read.
+    security_critical: true
+  - id: "OBS-106"
+    title: "Every read of a captured payload leaves a receipt"
+    statement: >-
+      Every read of a captured payload leaves a receipt.
+    spec_ref: "Observability and audit > Storage, format and retention > Payloads"
+    spec_lines: [2126, 2126]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Read a captured payload three times as an authorised reader. Three receipts record the three
+      reads.
+    security_critical: true
+  - id: "OBS-107"
+    title: "Receipts are kept 400 days by default"
+    statement: >-
+      Receipts are retained for 400 days by default.
+    spec_ref: "Observability and audit > Storage, format and retention > Retention"
+    spec_lines: [2128, 2128]
+    kind: limit
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    tunables:
+      receiptAndApprovalRetention: "400 days by default"
+    verification: >-
+      With default settings, read the retention configuration: receipts have a retention of 400
+      days. On a test clock, a receipt is still present on day 400 and is removed after it.
+    security_critical: true
+    notes: >-
+      Line 2646 asks a regulated deployment to confirm the period against local law. The text
+      states one default for receipts, approvals and approval assertions; OBS-108 covers the
+      approval records. The tunable's key is descriptive; the specification names no setting.
+  - id: "OBS-108"
+    title: "Approvals and approval assertions are kept 400 days by default"
+    statement: >-
+      Approvals and approval assertions are retained for 400 days by default.
+    spec_ref: "Observability and audit > Storage, format and retention > Retention"
+    spec_lines: [2128, 2128]
+    kind: limit
+    components: [token-service, audit-ledger]
+    phase: "3a"
+    edition: core
+    tunables:
+      receiptAndApprovalRetention: "400 days by default"
+    verification: >-
+      With default settings, read the retention configuration: approvals and approval assertions
+      each have a retention of 400 days. On a test clock, an approval record and the assertions
+      kept with it are still present on day 400 and are removed after it.
+    security_critical: true
+    notes: >-
+      Line 875 keeps the assertions with the approval record for 400 days. Approval arrives in
+      Phase 3a (roadmap, line 2669). The default is the one OBS-107 states for receipts, so the
+      tunable has the same descriptive key; the specification names no setting.
+  - id: "OBS-109"
+    title: "Request logs are kept for 30 days"
+    statement: >-
+      Request logs are retained for 30 days.
+    spec_ref: "Observability and audit > Storage, format and retention > Retention"
+    spec_lines: [2128, 2128]
+    kind: limit
+    components: [pep, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      On a test clock, a request log entry is still present on day 30 and is removed after it,
+      while the receipt of the same request remains.
+    security_critical: false
+    notes: "The term request logs is not defined; see OBS-Q16."
+  - id: "OBS-110"
+    title: "A legal hold suspends deletion for the subjects or trees it names"
+    statement: >-
+      A legal hold suspends deletion for the subjects or the delegation trees that it names.
+    spec_ref: "Observability and audit > Storage, format and retention > Retention"
+    spec_lines: [2128, 2128]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Place a legal hold that names one subject and one delegation tree. Move the test clock past
+      the retention period. Records for that subject and that tree are still present, and records
+      of the same age for other subjects and trees have been deleted. Lift the hold: the held
+      records are deleted at the next retention run.
+    security_critical: true
+    notes: >-
+      Legal holds are delivered in Phase 3a (roadmap, line 2669). Line 1543 adds that a legal hold
+      naming a subject also suspends that subject's erasure.
+  - id: "OBS-111"
+    title: "Placing or lifting a legal hold is receipted"
+    statement: >-
+      Placing a legal hold leaves a receipt, and so does lifting one.
+    spec_ref: "Observability and audit > Storage, format and retention > Retention"
+    spec_lines: [2128, 2128]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Place a legal hold and then lift it. Two receipts exist, one for placing the hold and one
+      for lifting it.
+    security_critical: true
+  - id: "OBS-112"
+    title: "A backup expires on the same schedule as the data it copies"
+    statement: >-
+      A backup is never a way around retention. A backup expires on the same schedule as the data
+      it copies.
+    spec_ref: "Observability and audit > Storage, format and retention > Retention"
+    spec_lines: [2128, 2128]
+    kind: invariant
+    components: [audit-ledger, operations, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Take a backup that contains receipts and request logs, then move the test clock past their
+      retention. The backup has expired on the same schedule: it can no longer be restored, or a
+      restore from it yields none of the expired records.
+    security_critical: true
+    notes: "Restore from backup within a region is delivered in Phase 3a (roadmap, line 2669)."
+  - id: "OBS-113"
+    title: "W3C trace context is carried across HTTP headers, gRPC metadata, A2A messages and MCP _meta"
+    statement: >-
+      W3C trace context is carried across HTTP headers, gRPC metadata, A2A messages and MCP _meta.
+    spec_ref: "Observability and audit > Tracing and metrics > One trace per request"
+    spec_lines: [2132, 2132]
+    kind: interface
+    components: [pep, engine, envoy-servers]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send one request that crosses an HTTP hop, a gRPC hop, an A2A message and an MCP call. At
+      each hop the outbound message carries the W3C trace context of the same trace: in the HTTP
+      headers, in the gRPC metadata, in the A2A message and in MCP _meta.
+    security_critical: false
+    notes: >-
+      OBS-114 records the text's statement that the fork already does this. The section does not
+      say the same of the Envoy data plane.
+  - id: "OBS-114"
+    title: "Trace-context propagation across the four carriers is taken as already done by the fork"
+    statement: >-
+      The specification asserts that the fork already carries W3C trace context across HTTP
+      headers, gRPC metadata, A2A messages and MCP _meta. Propagation is therefore treated as
+      inherited from the fork and not as new work.
+    spec_ref: "Observability and audit > Tracing and metrics > One trace per request"
+    spec_lines: [2132, 2132]
+    kind: claim
+    components: [pep]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Run the propagation test of OBS-113 against the fork at its pinned upstream commit, with no
+      TatarusGate tracing code added. It passes for all four carriers, and the Phase 0 inventory
+      of the pinned upstream records trace-context propagation as inherited. If it fails for a
+      carrier, the assertion is wrong for that carrier and the work is recorded as built.
+    security_critical: false
+    notes: >-
+      The Phase 0 inventory names the upstream commit and sorts each control into inherited,
+      configured or built (roadmap, line 2666).
+  - id: "OBS-115"
+    title: "Inbound trace headers are validated"
+    statement: >-
+      Trace headers that arrive on an inbound request are validated.
+    spec_ref: "Observability and audit > Tracing and metrics > One trace per request"
+    spec_lines: [2132, 2132]
+    kind: behaviour
+    components: [pep, envoy-servers]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send requests with malformed, oversized and syntactically invalid traceparent and tracestate
+      headers. None is propagated as received: no invalid value reaches a span, a receipt or the
+      next hop.
+    security_critical: false
+    notes: >-
+      Gate 1 lists validating inbound trace context (line 353). What happens to an invalid header
+      is not stated; see OBS-Q14.
+  - id: "OBS-116"
+    title: "Trace baggage is restricted to an allowlist"
+    statement: >-
+      Trace baggage is restricted to an allowlist: an entry that is not on the list is not kept.
+    spec_ref: "Observability and audit > Tracing and metrics > One trace per request"
+    spec_lines: [2132, 2132]
+    kind: behaviour
+    components: [pep, envoy-servers]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send a request whose baggage holds one allowlisted key and several others. Only the
+      allowlisted key is kept. The others are absent from the context the gateway propagates and
+      from every span.
+    security_critical: true
+    notes: >-
+      The contents of the allowlist are not given; line 586 says txn travels in baggage. See
+      OBS-Q14.
+  - id: "OBS-117"
+    title: "Lineage is always read from signed tokens, never from baggage"
+    statement: >-
+      Lineage is always read from signed tokens and never from trace baggage.
+    spec_ref: "Observability and audit > Tracing and metrics > One trace per request"
+    spec_lines: [2132, 2132]
+    kind: invariant
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request whose signed token names one txn and actor chain while its baggage names
+      another. The decision, the receipt and the revocation lookup all use the values from the
+      signed token, and the baggage values appear in none of them.
+    security_critical: true
+  - id: "OBS-118"
+    title: "Spans and token metrics follow a pinned version of the OpenTelemetry GenAI semantic conventions"
+    statement: >-
+      Spans and token metrics follow one pinned version of the OpenTelemetry GenAI semantic
+      conventions.
+    spec_ref: "Observability and audit > Tracing and metrics > Conventions are pinned"
+    spec_lines: [2134, 2134]
+    kind: interface
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Read the telemetry build configuration: it names one fixed version of the conventions.
+      Export spans and token metrics from a model call and check their attribute and metric names
+      against that version's definitions. All match, and a change of version without a change of
+      the recorded pin fails CI.
+    security_critical: false
+    notes: >-
+      The text gives the reason for the pin: the conventions are still marked as in development,
+      and their first separate release in November 2026 renamed several attributes. The version
+      to pin is not given; see OBS-Q17.
+  - id: "OBS-119"
+    title: "Cost and policy attributes sit in the tatarus namespace"
+    statement: >-
+      Cost and policy attributes are emitted in a TatarusGate namespace, because the conventions
+      define none. The attributes are tatarus.txn, tatarus.enforcement_mode, tatarus.data_zones,
+      tatarus.policy_bundle_version, tatarus.deciding_rule, tatarus.fast_path_verdict,
+      tatarus.deep_path_verdict, tatarus.cost_usd and tatarus.receipt_hash.
+    spec_ref: "Observability and audit > Tracing and metrics > Conventions are pinned"
+    spec_lines: [2134, 2134]
+    kind: interface
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Export the spans of a governed call that is inspected, decided by policy and priced. They
+      carry tatarus.txn, tatarus.enforcement_mode, tatarus.data_zones,
+      tatarus.policy_bundle_version, tatarus.deciding_rule, tatarus.fast_path_verdict,
+      tatarus.deep_path_verdict, tatarus.cost_usd and tatarus.receipt_hash, spelled exactly so,
+      and tatarus.receipt_hash equals the hash of the call's receipt.
+    security_critical: false
+    notes: >-
+      The namespace is fixed with tracing in Phase 0. Some attributes have a value only once their
+      source exists: the policy attributes from Phase 2, and the verdict and zone attributes from
+      Phase 3b.
+  - id: "OBS-120"
+    title: "The user attribute on spans is the opaque sub"
+    statement: >-
+      The user attribute on spans is the opaque sub.
+    spec_ref: "Observability and audit > Tracing and metrics > The user attribute is the opaque sub"
+    spec_lines: [2136, 2136]
+    kind: invariant
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send a request for a user whose token carries an opaque sub and an e-mail claim. The user
+      attribute on every span of the request equals the opaque sub.
+    security_critical: true
+    notes: "Phase 0 fixes the opaque sub in the token profile (roadmap, line 2666)."
+  - id: "OBS-121"
+    title: "The user attribute is set explicitly on every route, never left to the upstream default"
+    statement: >-
+      The user attribute is set explicitly on every route. The upstream default is not relied on:
+      from release 1.8 it falls back to the e-mail claim of the user's token, which would put
+      personal data in every span.
+    spec_ref: "Observability and audit > Tracing and metrics > The user attribute is the opaque sub"
+    spec_lines: [2136, 2136]
+    kind: deployment
+    components: [pep, controller, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Lint the route configuration: every route sets the user attribute explicitly, and the check
+      fails on a route that leaves it to the default. On a data plane at upstream release 1.8 or
+      later, send a request whose token has an e-mail claim through every route: no span carries
+      the e-mail address.
+    security_critical: true
+  - id: "OBS-122"
+    title: "Personal data and secrets are removed from telemetry before export"
+    statement: >-
+      Personal data and secrets are removed from telemetry before it is exported.
+    spec_ref: "Observability and audit > Tracing and metrics > Scrubbed before export"
+    spec_lines: [2138, 2138]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send requests with seeded personal data and seeded secrets in prompts, tool arguments and
+      tool results. Inspect what the telemetry exporter sends to the collector. No seeded value is
+      present in any span, span event, log or metric.
+    security_critical: true
+    notes: >-
+      Tracing arrives in Phase 0, and detection of personal data and secrets in content in Phase
+      3b. The roadmap does not say how this rule is met between the two.
+  - id: "OBS-123"
+    title: "Raw prompt and payload capture in telemetry is opt-in per route"
+    statement: >-
+      Raw prompt and payload capture is opt-in per route: it is off unless a route turns it on.
+    spec_ref: "Observability and audit > Tracing and metrics > Scrubbed before export"
+    spec_lines: [2138, 2138]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      With default route settings, no raw prompt or payload appears in exported telemetry. Turn
+      capture on for one route: raw content appears for that route and for no other.
+    security_critical: true
+    notes: "How this relates to the payload capture of line 2126 is not stated; see OBS-Q15."
+  - id: "OBS-124"
+    title: "Raw prompt and payload capture is time-boxed"
+    statement: >-
+      Raw prompt and payload capture is time-boxed: it ends by itself at a set time.
+    spec_ref: "Observability and audit > Tracing and metrics > Scrubbed before export"
+    spec_lines: [2138, 2138]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Turn raw capture on for a route with a stated end time. After that time capture stops with
+      no operator action, and exported telemetry for the route again holds no raw content. A
+      request to turn capture on with no end time is refused.
+    security_critical: true
+    notes: "The longest permitted time box is not given; see OBS-Q15."
+  - id: "OBS-125"
+    title: "Conversation IDs are random and never derived from prompt content"
+    statement: >-
+      Conversation IDs are random. They are never derived from prompt content.
+    spec_ref: "Observability and audit > Tracing and metrics > Scrubbed before export"
+    spec_lines: [2138, 2138]
+    kind: invariant
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send the same prompt in many new conversations. The conversation IDs all differ and pass a
+      randomness test. No conversation ID equals a common digest of the prompt or of a prefix of
+      it.
+    security_critical: true
+  - id: "OBS-126"
+    title: "Trace baggage is never forwarded to an external destination"
+    statement: >-
+      Trace baggage is never forwarded to an external destination.
+    spec_ref: "Observability and audit > Tracing and metrics > Scrubbed before export"
+    spec_lines: [2138, 2138]
+    kind: invariant
+    components: [pep, egress]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send a request that carries baggage through a route to an external destination, for example
+      an external model provider, and capture the outbound request at a fixture. It carries no
+      baggage.
+    security_critical: true
+  - id: "OBS-127"
+    title: "No metric label, span attribute or error text carries a restricted-list or watch-list term"
+    statement: >-
+      No metric label, span attribute or error text carries a term from the restricted list or
+      from the watch list.
+    spec_ref: "Observability and audit > Tracing and metrics > Scrubbed before export"
+    spec_lines: [2138, 2138]
+    kind: invariant
+    components: [pep, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Seed the restricted list and the watch list with marker terms and send requests that contain
+      them, including requests that are blocked. Search every metric label, span attribute and
+      error text that is produced. No marker term appears.
+    security_critical: true
+    notes: >-
+      The MNPI lists are an Enterprise feature (line 95) delivered in Phase 5 (roadmap, line
+      2672). Line 1380 adds that a watch-list hit appears in no receipt, log, span or export
+      outside the control room's store.
+  - id: "OBS-128"
+    title: "An error gives the caller a status code and a reason from the Request lifecycle list"
+    statement: >-
+      An error says what happened: the caller gets one of the status codes and one of the reasons
+      that the Request lifecycle section lists.
+    spec_ref: "Observability and audit > Tracing and metrics > Errors say what happened"
+    spec_lines: [2140, 2140]
+    kind: interface
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Trigger each refusal that the Request lifecycle section describes, for example a revoked
+      token, a policy denial and a failed Receipt WAL write. Every error response carries a status
+      code from that section's table and a reason from its fixed list, and a test fails on a
+      response whose status code or reason is outside them.
+    security_critical: false
+    notes: >-
+      Line 414 says callers get a reason from a short fixed list, with the stage and the trace ID.
+      The complete list of reasons is not given; see OBS-Q18. Refusals exist from Phase 0, when
+      the revocation check arrives, so the rule is placed there; the codes and reasons of later
+      gates arrive with those gates.
+  - id: "OBS-129"
+    title: "The detail of a decision stays in the receipt, not in the error the caller gets"
+    statement: >-
+      The detail of a decision stays in the receipt and is not returned to the caller.
+    spec_ref: "Observability and audit > Tracing and metrics > Errors say what happened"
+    spec_lines: [2140, 2140]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Trigger a policy denial and an inspection block. The response to the caller holds no policy
+      text, rule name or verdict detail. The rule that decided and the verdicts are present in the
+      receipt of the same request.
+    security_critical: true
+    notes: >-
+      Line 414 says callers never get policy text. OBS-128 covers the status code and the reason
+      that the caller does get.
+  - id: "OBS-130"
+    title: "The CLI's explain command joins the trace, the decision and the receipt for an operator"
+    statement: >-
+      The CLI has an explain command that joins the trace, the decision and the receipt of a
+      request for an operator.
+    spec_ref: "Observability and audit > Tracing and metrics > Errors say what happened"
+    spec_lines: [2140, 2140]
+    kind: behaviour
+    components: [cli]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the CLI's explain command for the trace ID of a denied request. Its output shows the
+      trace, the decision and the receipt of that one request together, and the values agree with
+      the stored trace and the stored receipt.
+    security_critical: false
+    notes: "The command's name, arguments and authorisation are not given; see OBS-Q19."
+  - id: "OBS-131"
+    title: "The gateway reports on itself, and its measures feed the availability model, alerts and drills"
+    statement: >-
+      The gateway reports measures about itself. These measures are the inputs to the availability
+      model, the alerts and the drills.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > introduction"
+    spec_lines: [2142, 2142]
+    kind: behaviour
+    components: [pep, engine, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Scrape the metrics of a running deployment and find every measure in the ten rows of the
+      self-reporting table. The availability report, each alert rule and each drill report read
+      their figures from these measures and from no separate source.
+    security_critical: false
+    notes: "Metric names, units and labels are not given; see OBS-Q20."
+  - id: "OBS-132"
+    title: "Service measures: availability, added latency per gate, denials by reason, configuration skew"
+    statement: >-
+      The gateway reports, for the service: availability per route class, added latency per gate,
+      denials by reason and configuration skew between nodes.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > Service"
+    spec_lines: [2146, 2146]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Scrape the metrics and find the four measures. Run two nodes on different configuration
+      versions and see the skew measure change. Deny calls for two different reasons and see two
+      reason series. Read an added-latency series for each gate the release runs.
+    security_critical: false
+    notes: >-
+      The eight gates are defined under Request lifecycle (line 343) and the route classes under
+      the availability model (line 2255).
+  - id: "OBS-133"
+    title: "Trust-service measures: token-exchange errors, mint latency, working-key age and time to renewal"
+    statement: >-
+      The gateway reports, for the trust services: token-exchange errors, mint latency, the age of
+      each working key and the time to its renewal.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > Trust services"
+    spec_lines: [2147, 2147]
+    kind: behaviour
+    components: [token-service, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Scrape the metrics and find the measures. Force a failed token exchange and see the error
+      count rise. Read a working key's age and its time to renewal and compare them with the key's
+      issue time and renewal schedule.
+    security_critical: false
+  - id: "OBS-134"
+    title: "Revocation measures: kill propagation per drill, staleness, global sequence lag, clock skew"
+    statement: >-
+      The gateway reports, for revocation: kill propagation per drill, staleness per node and per
+      cluster, the global sequence lag and clock skew.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > Revocation"
+    spec_lines: [2148, 2148]
+    kind: behaviour
+    components: [revocation, pep]
+    phase: "0"
+    edition: both
+    verification: >-
+      Scrape the metrics and find the measures. After a kill drill a propagation figure for that
+      drill is present. Cut one node off from the Revocation service and see that node's staleness
+      rise. Offset a test node's clock and see its skew measure change.
+    security_critical: false
+    notes: >-
+      The kill drill and the freshness heartbeat arrive in Phase 0. The global sequence lag
+      belongs to the global revocation tier, which is Enterprise (line 102) and arrives in Phase
+      2.
+  - id: "OBS-135"
+    title: "Approval measures per group, plus queue depth and the age of pending tickets"
+    statement: >-
+      The gateway reports, for approval, per approver group: arrivals, time to decision, the share
+      approved and the share expired or shed. It also reports queue depth and the age of pending
+      tickets.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > Approval"
+    spec_lines: [2149, 2149]
+    kind: behaviour
+    components: [approval-broker, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Scrape the metrics and find the measures. Leave tickets pending in one group: that group's
+      queue depth and pending age rise and another group's do not. Approve some tickets and let
+      others expire: the two shares change to match.
+    security_critical: false
+  - id: "OBS-136"
+    title: "Inspection measures: latency, cache hit rate, verdict mix, audit_pending share, shed counts"
+    statement: >-
+      The gateway reports, for inspection: fast-path latency and cache hit rate, deep-path
+      latency, the verdict mix, the share of calls answered with audit_pending and shed counts by
+      reason.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > Inspection"
+    spec_lines: [2150, 2150]
+    kind: behaviour
+    components: [fast-path, deep-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Scrape the metrics and find the measures. Send repeated content and see the cache hit rate
+      rise. Make a deep-path audit in hold mode still be running when the caller is answered and
+      see the audit_pending share rise. Overload the deep path and see a shed count for the
+      matching reason.
+    security_critical: false
+    notes: >-
+      audit_pending is the reason returned while a deep-path audit is still running in hold mode
+      (line 412).
+  - id: "OBS-137"
+    title: "Audit measures: WAL write latency, spool depth, checkpoint lag, reconciliation mismatches"
+    statement: >-
+      The gateway reports, for audit: WAL write latency, spool depth, checkpoint lag as the Audit
+      Ledger measures it and reconciliation mismatches.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > Audit"
+    spec_lines: [2151, 2151]
+    kind: behaviour
+    components: [receipt-wal, pep, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Scrape the metrics and find the measures. Block shipment and see spool depth and checkpoint
+      lag rise. Seed a reconciliation mismatch and see the mismatch count rise. Checkpoint lag is
+      taken from the ledger's measurement and not from the node's own report.
+    security_critical: false
+  - id: "OBS-138"
+    title: "Cost measures: the units in the cost model, per tenant and per route"
+    statement: >-
+      The gateway reports the units in the cost model, per tenant and per route.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > Cost"
+    spec_lines: [2152, 2152]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Scrape the metrics and find one series for each unit named in the cost model, labelled by
+      tenant and by route. Send a known volume for two tenants on two routes and compare the
+      reported units with the volume sent.
+    security_critical: false
+    notes: >-
+      The cost model is the section of that name (line 2361). Unit costs of the deterministic path
+      are published at the Phase 2 exit and those of inspection at the Phase 3b exit.
+  - id: "OBS-139"
+    title: "Dispatch measures: unknown outcomes and their age, open intents, and resolutions by method"
+    statement: >-
+      The gateway reports, for dispatch: unknown outcomes per target and their age, intents with
+      no outcome, and resolutions by idempotent retry, by status lookup and by a person.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > Dispatch"
+    spec_lines: [2153, 2153]
+    kind: behaviour
+    components: [engine, audit-ledger, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Scrape the metrics and find the measures. Create unknown outcomes and resolve one in each of
+      the three ways. Each resolution appears in its own count, and the unknown-outcome count and
+      age for the target return to zero.
+    security_critical: false
+  - id: "OBS-140"
+    title: "Control-effectiveness measures are reported"
+    statement: >-
+      The gateway reports, for control effectiveness: the share of trees that become tainted, the
+      share of calls held for approval, approval and denial rates by rule, fast-path and deep-path
+      verdicts against a sampled set that people have labelled, the false-accept rate of approval
+      drills, canary results and the time from detection to containment.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > Control effectiveness"
+    spec_lines: [2154, 2154]
+    kind: behaviour
+    components: [engine, audit-ledger, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Scrape the metrics and find the seven measures. Run the control canary and see its result
+      reported. Run an approval drill and see the group's false-accept rate updated. Compare
+      fast-path and deep-path verdicts with a sampled set that people have labelled and see the
+      comparison reported.
+    security_critical: false
+    notes: >-
+      The hourly control canary and approval arrive in Phase 3a. The comparison of fast-path and
+      deep-path verdicts needs Phase 3b.
+  - id: "OBS-141"
+    title: "Each control-effectiveness measure has an objective and an alert"
+    statement: >-
+      Each control-effectiveness measure has an objective and an alert, in the same way as the
+      availability budgets.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > Control effectiveness"
+    spec_lines: [2154, 2154]
+    kind: process
+    components: [operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For each control-effectiveness measure, find its stated objective and its alert rule in the
+      operations configuration. Push each measure past its objective in a test and see its alert
+      fire.
+    security_critical: false
+    notes: >-
+      No objective or threshold is given; see OBS-Q20. Line 2282 describes each availability
+      budget as an operating objective with an owner, a burn-rate alert and a fault-injection
+      test.
+  - id: "OBS-142"
+    title: "Coverage measure: share of observed agent traffic that crossed an enforcement point, per namespace"
+    statement: >-
+      The gateway reports coverage: the share of observed agent traffic that crossed an
+      enforcement point, per namespace, computed from flow logs and the discovery scanner.
+    spec_ref: "Observability and audit > Tracing and metrics > self-reporting table > Coverage"
+    spec_lines: [2155, 2155]
+    kind: behaviour
+    components: [discovery-scanner, operations]
+    phase: "5"
+    edition: core
+    verification: >-
+      Run governed and ungoverned agent traffic in two test namespaces in known proportions. The
+      coverage measure reports, for each namespace, a share that matches the known proportion, and
+      its inputs are the flow logs and the discovery scanner's results.
+    security_critical: false
+    notes: >-
+      The discovery scanner arrives in Phase 5. Line 100 lists coverage reconciliation under
+      Enterprise; whether this measure is part of it is not stated. See OBS-Q20.
+  - id: "OBS-143"
+    title: "A behaviour detector reads receipts and spans off the request path"
+    statement: >-
+      A behaviour detector reads receipts and spans. It runs off the request path.
+    spec_ref: "Observability and audit > Behaviour detection"
+    spec_lines: [2159, 2159]
+    kind: behaviour
+    components: [behaviour-detector]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Stop the behaviour detector, then overload it. In both cases request latency and decisions
+      at the enforcement points do not change, and no component on the request path calls the
+      detector. Its only inputs are stored receipts and spans.
+    security_critical: false
+    notes: "Behaviour detection with fixed thresholds is delivered in Phase 3a (roadmap, line 2669)."
+  - id: "OBS-144"
+    title: "The detector looks for runaway recursion"
+    statement: >-
+      The behaviour detector looks for runaway recursion.
+    spec_ref: "Observability and audit > Behaviour detection"
+    spec_lines: [2159, 2159]
+    kind: behaviour
+    components: [behaviour-detector]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Replay receipts and spans in which the agents of one delegation tree keep calling one
+      another in a growing chain, past the fixed threshold. The detector raises an alert that
+      names the tree. A run below the threshold raises none.
+    security_critical: false
+    notes: "No threshold is given for any of the five patterns; see OBS-Q21."
+  - id: "OBS-145"
+    title: "The detector looks for repeated identical tool calls"
+    statement: >-
+      The behaviour detector looks for repeated identical tool calls.
+    spec_ref: "Observability and audit > Behaviour detection"
+    spec_lines: [2159, 2159]
+    kind: behaviour
+    components: [behaviour-detector]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Replay receipts in which one agent makes the same tool call with the same arguments, past
+      the fixed threshold. The detector raises an alert. A run below the threshold raises none.
+    security_critical: false
+  - id: "OBS-146"
+    title: "The detector looks for spikes in denials"
+    statement: >-
+      The behaviour detector looks for spikes in denials.
+    spec_ref: "Observability and audit > Behaviour detection"
+    spec_lines: [2159, 2159]
+    kind: behaviour
+    components: [behaviour-detector]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Replay a period in which denials rise sharply past the fixed threshold. The detector raises
+      an alert. Denials at the usual steady rate raise none.
+    security_critical: false
+    notes: >-
+      The threat model relies on this: when a caller probes denials to map the policy, a burst of
+      denials raises an alert (line 2057).
+  - id: "OBS-147"
+    title: "The detector looks for bulk reads"
+    statement: >-
+      The behaviour detector looks for bulk reads.
+    spec_ref: "Observability and audit > Behaviour detection"
+    spec_lines: [2159, 2159]
+    kind: behaviour
+    components: [behaviour-detector]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Replay receipts in which one identity reads records in bulk, past the fixed threshold. The
+      detector raises an alert. Reads below the threshold raise none.
+    security_critical: false
+  - id: "OBS-148"
+    title: "The detector looks for bursts of approval requests"
+    statement: >-
+      The behaviour detector looks for bursts of approval requests.
+    spec_ref: "Observability and audit > Behaviour detection"
+    spec_lines: [2159, 2159]
+    kind: behaviour
+    components: [behaviour-detector]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Replay receipts in which one source raises approval requests in a burst, past the fixed
+      threshold. The detector raises an alert. Requests below the threshold raise none.
+    security_critical: false
+  - id: "OBS-149"
+    title: "The detector can raise an alert and propose a revocation"
+    statement: >-
+      The behaviour detector can raise an alert, and it can propose a revocation.
+    spec_ref: "Observability and audit > Behaviour detection"
+    spec_lines: [2159, 2159]
+    kind: behaviour
+    components: [behaviour-detector, revocation]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Trigger each of the five patterns. The detector's outputs are an alert and, where its rules
+      call for one, a proposed revocation that waits for a human decision.
+    security_critical: false
+    notes: "Line 1699 says a proposed revocation does nothing until a human enforces it."
+  - id: "OBS-150"
+    title: "The detector cannot enforce a revocation"
+    statement: >-
+      The behaviour detector cannot enforce a revocation.
+    spec_ref: "Observability and audit > Behaviour detection"
+    spec_lines: [2159, 2159]
+    kind: invariant
+    components: [behaviour-detector, revocation]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Trigger a pattern that produces a proposed revocation and let no human act. The revocation
+      list is unchanged and the flagged identity's calls still pass. The detector's workload
+      identity holds no permission to write a revocation entry, and an attempt to write one with
+      its credentials is refused.
+    security_critical: false
+    notes: >-
+      The detector's inputs are receipts and spans that an attacker can influence, so this rule
+      keeps that influence from stopping production. It is marked not security-critical only
+      because the register's definition of that flag does not cover availability.
+  - id: "OBS-151"
+    title: "The first release uses fixed thresholds for behaviour detection"
+    statement: >-
+      In the first release the behaviour detector uses fixed thresholds.
+    spec_ref: "Observability and audit > Behaviour detection"
+    spec_lines: [2159, 2159]
+    kind: behaviour
+    components: [behaviour-detector]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the detector's rules in the first release. Every rule is a fixed threshold, and the
+      same input yields the same alerts on every run, with no training step and no stored
+      baseline.
+    security_critical: false
+    notes: >-
+      The roadmap puts behaviour detection with fixed thresholds in Phase 3a, Release 1a (line
+      2669). The thresholds themselves are not given; see OBS-Q21.
+  - id: "OBS-152"
+    title: "Learned baselines for behaviour detection come later"
+    statement: >-
+      Learned baselines for behaviour detection are not part of the first release. They come
+      later.
+    spec_ref: "Observability and audit > Behaviour detection"
+    spec_lines: [2159, 2159]
+    kind: non_goal
+    components: [behaviour-detector]
+    phase: "post-r2"
+    edition: n/a
+    verification: >-
+      Inspect the first release. It contains no component that learns baselines for behaviour
+      detection, and its documentation lists learned baselines as later work.
+    security_critical: false
+    notes: "The text says only later and names no phase; see OBS-Q21."
+  - id: "OBS-153"
+    title: "The admin console requires phishing-resistant sign-in"
+    statement: >-
+      Sign-in to the admin console is phishing-resistant.
+    spec_ref: "Observability and audit > Admin console > Sign-in and roles"
+    spec_lines: [2163, 2163]
+    kind: behaviour
+    components: [console]
+    phase: "2"
+    edition: both
+    verification: >-
+      Try to sign in to the admin console with a password alone, with a password and a one-time
+      code, and with an authenticator that is bound to the console's origin. Only the last
+      succeeds, and a sign-in relayed through a look-alike origin fails.
+    security_critical: true
+    notes: >-
+      The method is not named, and the edition is uncertain: the console is Enterprise, while the
+      threat model applies phishing-resistant sign-in to the admin API (line 2025). See OBS-Q23.
+      The roadmap names no phase for the console; it is placed with the policy administration
+      point in Phase 2. See OBS-Q22.
+  - id: "OBS-154"
+    title: "The admin console has seven separate roles"
+    statement: >-
+      The admin console has separate roles for policy author, policy approver, kill operator,
+      incident commander, approval reviewer, key custodian and auditor.
+    spec_ref: "Observability and audit > Admin console > Sign-in and roles"
+    spec_lines: [2163, 2163]
+    kind: behaviour
+    components: [console]
+    phase: "2"
+    edition: both
+    verification: >-
+      List the console's roles: policy author, policy approver, kill operator, incident commander,
+      approval reviewer, key custodian and auditor exist as seven distinct roles. An account that
+      holds one role cannot perform an action reserved to another: for example a policy author
+      cannot approve a bundle, and an auditor cannot issue a kill.
+    security_critical: true
+    notes: >-
+      The mapping from roles to permitted actions is not given, and the list differs from the
+      Operations role table (lines 2403 to 2410); see OBS-Q23.
+  - id: "OBS-155"
+    title: "Any administrative action that widens access needs two people"
+    statement: >-
+      Anything that widens access needs two people. The actions the specification lists are
+      approving a component, re-pinning a tool, relaxing policy, lifting a quarantine, lifting a
+      revocation and declaring partition mode, with adding a mirror target to join them when
+      prompt mirroring ships.
+    spec_ref: "Observability and audit > Admin console > Two people for anything that widens access"
+    spec_lines: [2165, 2165]
+    kind: invariant
+    components: [controller, engine, registry, pap, revocation]
+    phase: "2"
+    edition: core
+    verification: >-
+      Enumerate every state-changing administrative operation in the API, the CLI and the console.
+      Each one that widens access is on the list of two-person actions and is refused with fewer
+      than two valid signatures by different people. The list in the code equals the six actions
+      the specification names, and a review of the enumeration finds no access-widening operation
+      outside it.
+    security_critical: true
+    notes: >-
+      The six actions each have a requirement of their own (OBS-156 to OBS-161), and the mirror
+      target has OBS-162. The Editions bullet places these rules in Core (OBS-170). The threat
+      model lists the same rule among the controls on an administrator (line 2025).
+  - id: "OBS-156"
+    title: "Approving a component needs two people"
+    statement: >-
+      Approving a component widens access and needs two people.
+    spec_ref: "Observability and audit > Admin console > Two people for anything that widens access"
+    spec_lines: [2165, 2165]
+    kind: invariant
+    components: [registry, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a component approval signed by one person: the component stays unapproved. Submit it
+      with two signatures by the same person: it stays unapproved. Submit it with valid signatures
+      by two different authorised people: the component is approved.
+    security_critical: true
+    notes: >-
+      The Registry's grants signed by two reviewers arrive in Phase 2 (roadmap, line 2668). Which
+      roles may form the pair is not stated; see OBS-Q24.
+  - id: "OBS-157"
+    title: "Re-pinning a tool needs two people"
+    statement: >-
+      Re-pinning a tool widens access and needs two people.
+    spec_ref: "Observability and audit > Admin console > Two people for anything that widens access"
+    spec_lines: [2165, 2165]
+    kind: invariant
+    components: [registry, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a re-pin of a tool with one signature: the old pin stays in force. Submit it with
+      valid signatures by two different authorised people: the new pin takes effect.
+    security_critical: true
+    notes: "Line 1049 adds that re-pinning needs a second approver and fresh evidence."
+  - id: "OBS-158"
+    title: "Relaxing policy needs two people"
+    statement: >-
+      Relaxing policy widens access and needs two people.
+    spec_ref: "Observability and audit > Admin console > Two people for anything that widens access"
+    spec_lines: [2165, 2165]
+    kind: invariant
+    components: [pap, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a policy change that relaxes a rule with one signature: Engines do not load it.
+      Submit it with valid signatures by two different authorised people: Engines load it.
+    security_critical: true
+    notes: >-
+      Line 329 says platform bundles need two distinct signers. How a change is recognised as one
+      that relaxes policy is not stated in this section.
+  - id: "OBS-159"
+    title: "Lifting a quarantine needs two people"
+    statement: >-
+      Lifting a quarantine widens access and needs two people.
+    spec_ref: "Observability and audit > Admin console > Two people for anything that widens access"
+    spec_lines: [2165, 2165]
+    kind: invariant
+    components: [registry, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Ask to lift a quarantine with one signature: the backend stays hidden. Ask with valid
+      signatures by two different authorised people: the quarantine is lifted.
+    security_critical: true
+    notes: >-
+      Line 1699 defines a quarantine as the Registry state that hides a backend until two people
+      lift it.
+  - id: "OBS-160"
+    title: "Lifting a revocation needs two people"
+    statement: >-
+      Lifting a revocation widens access and needs two people.
+    spec_ref: "Observability and audit > Admin console > Two people for anything that widens access"
+    spec_lines: [2165, 2165]
+    kind: invariant
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Ask to lift a revocation entry with one signature: the entry stays in force on every node.
+      Ask with valid signatures by two different authorised people: the entry is lifted.
+    security_critical: true
+    notes: >-
+      The Revocation service exists from Phase 0, and the roadmap names no phase for this rule.
+      Line 1854 says an entry other than a txn entry stays in force until two people lift it. The
+      component that verifies the two signatures is not stated; see OBS-Q24.
+  - id: "OBS-161"
+    title: "Declaring partition mode needs two people"
+    statement: >-
+      Declaring partition mode widens access and needs two people.
+    spec_ref: "Observability and audit > Admin console > Two people for anything that widens access"
+    spec_lines: [2165, 2165]
+    kind: invariant
+    components: [revocation]
+    phase: "2"
+    edition: core
+    verification: >-
+      Ask to declare partition mode for a test cluster with one signature: the cluster does not
+      enter partition mode. Ask with valid signatures by two different authorised people: it does.
+    security_critical: true
+    notes: >-
+      Partition mode arrives in Phase 2 (roadmap, line 2668). Line 1814 says two administrators
+      can declare it; see OBS-Q23 and OBS-Q24.
+  - id: "OBS-162"
+    title: "Adding a mirror target will need two people when prompt mirroring ships"
+    statement: >-
+      When prompt mirroring ships, adding a mirror target joins the list of actions that need two
+      people.
+    spec_ref: "Observability and audit > Admin console > Two people for anything that widens access"
+    spec_lines: [2165, 2165]
+    kind: invariant
+    components: [pep, controller]
+    phase: "post-r2"
+    edition: core
+    verification: >-
+      In the first release that ships prompt mirroring, try to add a mirror target with one
+      signature: no traffic is mirrored to it. Add it with valid signatures by two different
+      authorised people: the target is added.
+    security_critical: true
+    notes: "Prompt mirroring is deferred with no phase (line 1108); see OBS-Q22."
+  - id: "OBS-163"
+    title: "Playgrounds are dry-run only"
+    statement: >-
+      Playgrounds are dry-run only: evaluating a request in a playground has no effect outside it.
+    spec_ref: "Observability and audit > Admin console > Playgrounds are dry-run only"
+    spec_lines: [2167, 2167]
+    kind: invariant
+    components: [console, pap]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      In a playground, evaluate a request that policy would allow, including a high-impact one.
+      The result is a decision only: nothing is dispatched, no token is minted, no credential is
+      released and no approval ticket is created.
+    security_critical: true
+    notes: >-
+      Playgrounds are described under the Admin console, which is an Enterprise component. The
+      roadmap names no phase for them; see OBS-Q22.
+  - id: "OBS-164"
+    title: "Playgrounds evaluate policy over synthetic or scrubbed traffic"
+    statement: >-
+      Playgrounds evaluate policy over synthetic traffic or scrubbed traffic, and over nothing
+      else.
+    spec_ref: "Observability and audit > Admin console > Playgrounds are dry-run only"
+    spec_lines: [2167, 2167]
+    kind: invariant
+    components: [console, pap]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Inspect the playground's inputs: it accepts synthetic requests and scrubbed traffic. Raw
+      production traffic that contains seeded personal data cannot be loaded as it is: it is
+      refused, or it is scrubbed before it is shown or evaluated.
+    security_critical: true
+  - id: "OBS-165"
+    title: "Playgrounds have no path to backends or the vault"
+    statement: >-
+      Playgrounds have no path to backends or to the vault.
+    spec_ref: "Observability and audit > Admin console > Playgrounds are dry-run only"
+    spec_lines: [2167, 2167]
+    kind: invariant
+    components: [console, pap]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      From the playground's runtime, try to open a connection to a backend and to the vault. Each
+      attempt fails at the network layer, and the playground's workload identity holds no
+      credential that a backend or the vault accepts.
+    security_critical: true
+  - id: "OBS-166"
+    title: "The upstream admin listener is bound to localhost"
+    statement: >-
+      The upstream admin listener, which exposes configuration dumps, profiling and shutdown, is
+      bound to localhost.
+    spec_ref: "Observability and audit > Admin console > The upstream admin listener is locked down"
+    spec_lines: [2169, 2169]
+    kind: deployment
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      On a running gateway on the fork, list the listening sockets: the admin listener is bound to
+      a loopback address only. A connection to the admin port from another pod or host is refused.
+    security_critical: true
+    notes: "The rule is written for the fork; the Envoy data plane is not addressed. See OBS-Q25."
+  - id: "OBS-167"
+    title: "Configuration dumps, profiling and shutdown are off in production builds"
+    statement: >-
+      The admin listener's configuration dumps, profiling and shutdown features are off in
+      production builds.
+    spec_ref: "Observability and audit > Admin console > The upstream admin listener is locked down"
+    spec_lines: [2169, 2169]
+    kind: deployment
+    components: [pep, release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      In a production build of the fork, ask the admin listener on localhost for a configuration
+      dump, a profile and a shutdown. Each is refused or absent. The release pipeline's build
+      check fails a production build in which any of the three is enabled.
+    security_critical: true
+  - id: "OBS-168"
+    title: "In a boundary sidecar the admin listener is off or is a Unix socket for the sidecar's OS user"
+    statement: >-
+      In a boundary sidecar the agent's container shares the pod's network namespace, so binding
+      to localhost does not keep the agent out. There the admin listener is off, or it is a Unix
+      socket that only the sidecar's OS user can open.
+    spec_ref: "Observability and audit > Admin console > The upstream admin listener is locked down"
+    spec_lines: [2169, 2169]
+    kind: deployment
+    components: [sidecar]
+    phase: "4"
+    edition: core
+    verification: >-
+      In a boundary sidecar pod, try to reach the admin listener from the agent's container over
+      localhost and over every Unix socket path. Either no listener exists, or it is a Unix socket
+      whose permissions admit only the sidecar's OS user, and the agent's user is refused.
+    security_critical: true
+    notes: >-
+      Line 247 makes the same point among the conditions for a boundary sidecar: the agent's
+      container cannot reach the sidecar's admin listener. The boundary sidecar arrives in Phase 4
+      (roadmap, line 2671).
+  - id: "OBS-169"
+    title: "The admin console is an Enterprise component"
+    statement: >-
+      The admin console is a component of the Enterprise edition.
+    spec_ref: "Observability and audit > Admin console > Editions"
+    spec_lines: [2171, 2171]
+    kind: deployment
+    components: [console]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Compare the edition manifests and the published artefacts. The admin console ships in the
+      Enterprise edition only, and the Core (MIT) source tree and artefacts do not contain it.
+    security_critical: false
+    notes: >-
+      Line 102 lists a two-person administration console under Enterprise. The roadmap names no
+      phase for it; see OBS-Q22.
+  - id: "OBS-170"
+    title: "The two-person rules are in Core, where the Engine and the controller check both signatures"
+    statement: >-
+      The two-person rules are part of the Core edition. In Core the Engine and the controller
+      check both signatures themselves.
+    spec_ref: "Observability and audit > Admin console > Editions"
+    spec_lines: [2171, 2171]
+    kind: invariant
+    components: [engine, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      On a Core-only installation with no console, submit each two-person action with one
+      signature, with two signatures by the same signer and with valid signatures by two different
+      signers. The Engine or the controller verifies both signatures and accepts only the last
+      case.
+    security_critical: true
+    notes: >-
+      Line 102 lists two-person rules, enforced by signature, under Core. Which component checks
+      the signatures for lifting a revocation and declaring partition mode is not stated; see
+      OBS-Q24.
+  - id: "OBS-171"
+    title: "The console is a front end to the two-person rules"
+    statement: >-
+      The console is a front end to the two-person rules. It does not enforce them itself, and an
+      action sent through it takes effect only when the Engine or the controller has checked both
+      signatures.
+    spec_ref: "Observability and audit > Admin console > Editions"
+    spec_lines: [2171, 2171]
+    kind: invariant
+    components: [console]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Send a two-person action with a single signature straight to the interface the console
+      calls, and then through the console. It is refused in both cases in the same way. With the
+      console's own credentials and no second signature, no two-person action takes effect.
+    security_critical: true
