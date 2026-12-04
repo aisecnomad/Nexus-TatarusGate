@@ -64,8 +64,8 @@ fn every_reference_output_is_the_bytes_its_hex_file_spells() {
 #[test]
 fn a_canonical_output_is_its_own_canonical_form() {
     // Canonicalising the output again changes nothing, including for
-    // `values.json`, which writes doubles from 2^53 up to 10^21 as plain
-    // digits and the others in exponent form.
+    // `values.json`, whose numbers are all either below 2^53 or at least
+    // 10^21, the two ranges that `parse` reads (V9, `Range`).
     for name in [
         "arrays",
         "french",
@@ -81,14 +81,31 @@ fn a_canonical_output_is_its_own_canonical_form() {
 }
 
 #[test]
-fn the_canonical_form_of_a_large_integral_double_is_read_back_by_parse() {
-    // RFC 8785 writes an integral double below 10^21 as plain digits. Those
-    // digits are the canonical spelling of the double, which is what `parse`
-    // requires of a plain-digit number from 2^53 up, so canonical bytes are
-    // read back and written again unchanged.
-    let value = parse(b"[1e20, 9007199254740992.0]", &Limits::DEFAULT).unwrap();
+fn the_writer_follows_the_rfc_for_a_double_that_the_reader_refuses() {
+    // RFC 8785 writes an integral double below 10^21 as plain digits, and
+    // the writer does. The reader refuses every number from 2^53 up to 10^21
+    // however it is spelled (V9, `Range`), so these canonical bytes cannot
+    // be read back. That is the one place where the writer produces a
+    // document the reader will not take: it applies to a value built in code
+    // from a double, never to a document that `parse` has accepted, whose
+    // canonical form is always read back and written unchanged.
+    let value = Value::Array(vec![
+        Value::Number(Number::from_f64(1e20).unwrap()),
+        Value::Number(Number::from_f64(9_007_199_254_740_992.0).unwrap()),
+    ]);
     let bytes = to_canonical_bytes(&value);
     assert_eq!(bytes, b"[100000000000000000000,9007199254740992]");
+    assert!(parse(&bytes, &Limits::DEFAULT).is_err());
+}
+
+#[test]
+fn the_canonical_form_of_a_double_from_10_pow_21_up_is_read_back_by_parse() {
+    // From 10^21 the RFC writes an exponent. That is the canonical spelling
+    // of the double, which is what `parse` requires, so the canonical bytes
+    // are read back and written again unchanged.
+    let value = parse(b"[1e21, 1E30, -1.5e300]", &Limits::DEFAULT).unwrap();
+    let bytes = to_canonical_bytes(&value);
+    assert_eq!(bytes, b"[1e+21,1e+30,-1.5e+300]");
     let again = parse(&bytes, &Limits::DEFAULT).unwrap();
     assert_eq!(again, value);
     assert_eq!(to_canonical_bytes(&again), bytes);
@@ -106,10 +123,8 @@ fn number_serialisation_samples_from_the_rfc_and_the_reference() {
         ("2e-3", "0.002"),
         ("-0.0", "0"),
         ("-0", "0"),
-        ("9007199254740992.0", "9007199254740992"),
         ("5e-324", "5e-324"),
         ("1.7976931348623157e308", "1.7976931348623157e+308"),
-        ("2.9514790517935283e20", "295147905179352830000"),
         ("9.999999999999997e22", "9.999999999999997e+22"),
         ("1e23", "1e+23"),
         // The samples of RFC 8785 appendix B.
@@ -118,9 +133,28 @@ fn number_serialisation_samples_from_the_rfc_and_the_reference() {
         ("1e-6", "0.000001"),
         ("1.5e300", "1.5e+300"),
         ("-1e21", "-1e+21"),
-        ("100000000000000000000.0", "100000000000000000000"),
     ] {
         assert_eq!(canonical_of_text(written), canonical, "{written}");
+    }
+}
+
+#[test]
+fn number_serialisation_samples_in_the_range_the_reader_refuses() {
+    // The writer follows RFC 8785 for these, which are built from the double
+    // because `parse` refuses them (V9, `Range`).
+    for (written, canonical) in [
+        ("9007199254740992.0", "9007199254740992"),
+        ("2.9514790517935283e20", "295147905179352830000"),
+        ("100000000000000000000.0", "100000000000000000000"),
+        ("1e20", "100000000000000000000"),
+    ] {
+        let x: f64 = written.parse().unwrap();
+        let bytes = to_canonical_bytes(&Value::Number(Number::from_f64(x).unwrap()));
+        assert_eq!(String::from_utf8(bytes).unwrap(), canonical, "{written}");
+        assert!(
+            parse(written.as_bytes(), &Limits::DEFAULT).is_err(),
+            "{written} was accepted"
+        );
     }
 }
 

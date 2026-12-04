@@ -59,9 +59,9 @@ const IMPLEMENTATION_DEFINED: [(&str, bool); 35] = [
     ("i_number_real_neg_overflow.json", false),  // -123123e100000
     ("i_number_real_pos_overflow.json", false),  // 123123e100000
     ("i_number_real_underflow.json", true),      // 123e-10000000 is zero as a double
-    ("i_number_too_big_neg_int.json", false),    // digits are not the canonical form of the double
-    ("i_number_too_big_pos_int.json", true),     // 10^20: the digits are the canonical form
-    ("i_number_very_big_negative_int.json", false), // digits are not the canonical form of the double
+    ("i_number_too_big_neg_int.json", false),    // 2^53 or more, below 10^21: refused (V9)
+    ("i_number_too_big_pos_int.json", false),    // 10^20: below 10^21, refused (V9)
+    ("i_number_very_big_negative_int.json", false), // 2^53 or more, below 10^21: refused (V9)
     ("i_object_key_lone_2nd_surrogate.json", false), // lone surrogate escape
     ("i_string_1st_surrogate_but_2nd_missing.json", false),
     ("i_string_1st_valid_surrogate_2nd_invalid.json", false),

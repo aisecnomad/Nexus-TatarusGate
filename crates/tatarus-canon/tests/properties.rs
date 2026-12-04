@@ -18,13 +18,18 @@ use tatarus_canon::{
 };
 
 const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
+const TEN_POW_21: f64 = 1e21;
 
-/// Any finite double. Its canonical spelling is read back by `parse`, from
-/// 2^53 up to 10^21 as well (see `tests/rfc8785.rs`).
+/// Any finite double that `parse` reads. A number from 2^53 up to, but not
+/// including, 10^21 in magnitude is refused whatever it is spelled as (V9,
+/// `Range`), so its canonical spelling is not read back; those doubles are
+/// left out here and have a test of their own below.
 fn readable_double() -> impl Strategy<Value = f64> {
     any::<u64>()
         .prop_map(f64::from_bits)
-        .prop_filter("finite", |x| x.is_finite())
+        .prop_filter("finite, and not in [2^53, 10^21)", |x| {
+            x.is_finite() && !(TWO_POW_53..TEN_POW_21).contains(&x.abs())
+        })
 }
 
 /// The decimal value of a number spelled as JSON spells it, as a sign, the
@@ -342,12 +347,16 @@ proptest! {
             // that is below it.
             let read = result.unwrap_or_else(|e| panic!("{text}: {e}")).as_f64().unwrap();
             prop_assert!(read.to_bits() == reference.to_bits() || (read == 0.0 && reference == 0.0), "{} read as {}", text, read);
+        } else if reference.abs() < TEN_POW_21 {
+            // From 2^53 up to 10^21 a number is refused however it is
+            // spelled (V9, `Range`).
+            prop_assert!(result.is_err(), "{} was accepted", text);
         } else {
-            // From 2^53 up, a number is accepted when the canonical spelling
-            // of its double says what was written; written as plain digits,
-            // when it is that spelling. The oracle is the standard library's
-            // shortest-digits formatter and the comparison below, not this
-            // crate's.
+            // From 10^21 up, a number is accepted when the canonical
+            // spelling of its double says what was written. Its canonical
+            // spelling has an exponent, so plain digits never are that
+            // spelling. The oracle is the standard library's shortest-digits
+            // formatter and the comparison below, not this crate's.
             let canonical = format!("{reference:e}");
             let faithful = if plain {
                 text == plain_digits_of(&canonical)
@@ -381,19 +390,48 @@ proptest! {
 proptest! {
     #![proptest_config(config(4096))]
 
-    // The exact decimal expansion of a double is what a reader that keeps
-    // integers exact would read from the digits. It is accepted when it is
-    // the canonical spelling and refused otherwise, whichever way it is
-    // written: as plain digits, or with ".0".
+    // Every double from 2^53 up to, but not including, 10^21 in magnitude is
+    // refused, whichever way it is written: as its exact digits, with ".0",
+    // or as the shortest digits with an exponent, which is the canonical
+    // spelling of the same number. A reader that keeps integers exact and one
+    // that reads doubles read the first two differently, and the pinned
+    // Nexus-Symbiote reader refuses the canonical spelling of every such
+    // number, so none of them can be in a document that both must read.
     #[test]
-    fn the_exact_digits_of_a_large_double_are_accepted_only_if_they_are_canonical(
+    fn every_double_from_2_pow_53_up_to_10_pow_21_is_refused_however_it_is_written(
         bits in (any::<bool>(), 1076_u64..=1092, 0_u64..(1 << 52)).prop_filter_map(
-            "below 10^21",
+            "in [2^53, 10^21)",
             // Biased exponents 1076 to 1092 are 2^53 up to 2^70, which
             // reaches past 10^21; those are left out.
             |(negative, exponent, fraction)| {
                 let bits = (u64::from(negative) << 63) | (exponent << 52) | fraction;
-                (f64::from_bits(bits).abs() < 1e21).then_some(bits)
+                (f64::from_bits(bits).abs() < TEN_POW_21).then_some(bits)
+            },
+        )
+    ) {
+        let x = f64::from_bits(bits);
+        let exact = format!("{x:.0}");
+        for text in [exact.clone(), format!("{exact}.0"), format!("{x:e}"), format!("{x}")] {
+            let result = parse(text.as_bytes(), &Limits::DEFAULT);
+            prop_assert!(
+                matches!(result, Err(tatarus_canon::ParseError::NumberOutOfRange { .. })),
+                "{} was not refused as out of range: {:?}", text, result
+            );
+        }
+    }
+
+    // From 10^21 up the exact decimal expansion of a double is what a reader
+    // that keeps integers exact would read from the digits. It is accepted
+    // when it is the canonical spelling and refused otherwise, whichever way
+    // it is written: as plain digits, or with ".0". The canonical spelling of
+    // a double from 10^21 up has an exponent, so plain digits are refused.
+    #[test]
+    fn the_exact_digits_of_a_double_from_10_pow_21_up_are_accepted_only_if_they_are_canonical(
+        bits in (any::<bool>(), 1092_u64..=1110, 0_u64..(1 << 52)).prop_filter_map(
+            "at least 10^21",
+            |(negative, exponent, fraction)| {
+                let bits = (u64::from(negative) << 63) | (exponent << 52) | fraction;
+                (f64::from_bits(bits).abs() >= TEN_POW_21).then_some(bits)
             },
         )
     ) {

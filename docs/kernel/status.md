@@ -118,50 +118,69 @@ adopted in Go in
 [7396231178](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7396231178)):
 
 - below 2^53 in magnitude a number is read as the nearest double, as before;
-- from 2^53 up it is accepted only when the canonical spelling of its double
-  has exactly the value that was written, and a number written as plain digits
-  must be that spelling;
+- from 2^53 up to, but not including, 10^21 it is refused however it is
+  written (decision V9, `Range`; see the note after the list);
+- from 10^21 up it is accepted only when the canonical spelling of its double
+  has exactly the value that was written, so a number written as plain digits,
+  whose canonical spelling has an exponent, is refused;
 - a spelling of such a number is at most 64 characters.
 
-`9007199254740992`, `1e17`, `1e+21`, `1e23`, `1E30` and
-`1.1805916207174113e+21` are accepted; `9007199254740993`,
-`9007199254740993.0`, `1152921504606846976` and `1000000000000000000000`
-(canonically `1e+21`) are refused. Every accepted number is written in a form
-that is accepted again and written the same way, so a verifier that re-reads
-the bytes it hashed hashes the same bytes. Typed integers
-(`Number::from_i64`, `to_value`) are still refused beyond 2^53 - 1: they carry
-no spelling.
+`1e+21`, `1e23`, `1E30` and `1.1805916207174113e+21` are accepted;
+`9007199254740992`, `9007199254740992.0`, `1e17`, `100000000000000000` and
+`1e20` (all in the refused band), `1.23456789012345678e30` and
+`1000000000000000000000` (canonically `1e+21`) are refused. Every accepted
+number is written in a form that is accepted again and written the same way,
+so a verifier that re-reads the bytes it hashed hashes the same bytes. The one
+exception is a `Value` built in code from a double in the refused band:
+`to_canonical_bytes` writes it as plain digits, as RFC 8785 says, and `parse`
+refuses what it wrote. Typed integers (`Number::from_i64`, `to_value`) are
+still refused beyond 2^53 - 1: they carry no spelling.
+
+The band was added by the V9 vote on the ledger so that this crate accepts
+no document that the Nexus-Symbiote reader refuses on its number rule; the
+earlier rule of this section accepted plain digits that are their own canonical
+form, such as `9007199254740992` and `100000000000000000`.
 
 What backs it, all in `tatarus-canon` unless said otherwise:
 
-- 41 shared vectors (`tests/fixtures/numbers/vectors.json`), replayed by
+- 46 shared vectors (`tests/fixtures/numbers/vectors.json`), replayed by
   `tests/number_vectors.rs`, which also checks that the canonical form of each
   accepted vector is accepted and unchanged;
 - property tests against an oracle that is not the crate's own (Rust's exact
-  and shortest float formatting and a separate decimal comparison): the exact
-  digits of a large double are accepted exactly when they are its canonical
-  spelling, the shortest digits with an exponent are always accepted, and
-  every accepted number is a fixed point;
-- a mutation check of the judgement: 19 single-edit mutants of `visit.rs` and
+  and shortest float formatting and a separate decimal comparison): every
+  double from 2^53 up to 10^21 is refused as its exact digits, with `.0`, and
+  as its shortest digits with an exponent; from 10^21 up the exact digits are
+  refused and the shortest digits with an exponent are accepted; and every
+  accepted number is a fixed point;
+- a mutation check of the judgement, made before V9 and not repeated for the
+  whole list since: 19 single-edit mutants of `visit.rs` and
   `spelling.rs` (drop the judgement, compare by value where text is needed and
   the reverse, skip the confirmation of the token, move the threshold or the
   length bound, refuse or accept a typed number, and seven slips in the decimal
   comparison) are each killed by at least one test;
-- the cross-implementation run (`tools/differential`, 645,388 inputs): against
+- a mutation check of the band added by V9: four single-edit mutants of the
+  check in `visit.rs` (drop it, move its edge from `<` to `<=`, widen it to
+  10^22, narrow it to 10^20) are each killed by at least six named tests;
+- the cross-implementation run, made before V9 and not repeated for it
+  (`tools/differential`, 645,388 inputs): against
   the Go package at `753fc09` all 645,388 agree (426,766 accepted with
   identical bytes, 218,622 refused by both). The other Rust crate
   (`zealous-bardeen` at `2531328`) still has the earlier rule and differs on
   102,653 inputs; a script written for the check, with its own statement of
   both rules, finds each difference to be a number that the two rules judge
   differently;
-- `tatarus-policy`: a number written at 2^53 reaches policy as a float and is
-  denied (`permit_binding.rs`).
+- `tatarus-policy`: a number from 2^53 up to 10^21 never reaches policy, and
+  one of 10^21 or more reaches it as a float and is denied
+  (`permit_binding.rs`).
 
-What is not established. The rule is implemented in this crate and in Go, and
-checked against each other. The other Rust crate has not adopted it, and
-the Nexus-Symbiote verifier is reported (by the Go session, not checked here)
-to refuse every plain-digit number from 2^53 up, so it also refuses some
-documents this crate accepts. Both differences fail closed. No claim of
+What is not established. The rule before V9 was implemented in this crate and
+in Go and checked against each other. The V9 band has been implemented here
+only: the Go package and the other Rust crate (`zealous-bardeen`) have not
+adopted it, so they accept plain-digit numbers from 2^53 up to 10^21 that this
+crate refuses, and the differential run above would now report those as
+differences. The Nexus-Symbiote verifier is reported (by the Go session, not
+checked here) to refuse every plain-digit number from 2^53 up. A document
+refused here and accepted elsewhere fails closed at this crate. No claim of
 support for a requirement rests on the rule until the other implementations
 adopt it or the ledger records the differences as accepted.
 
