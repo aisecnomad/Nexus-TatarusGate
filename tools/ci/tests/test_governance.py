@@ -144,9 +144,10 @@ class TheWorkflowAuditSeesEveryWorkflow(unittest.TestCase):
 
 class TheGatesCannotBeWeakenedQuietly(unittest.TestCase):
     """Each edit these tests stop passed every other check: a job that ignores
-    its own failure, a package installed without its hashes, cargo-deny with a
-    check or its lockfile dropped, a lane whose job no detector turns on, and
-    a lock file sourced again instead of read as data."""
+    its own failure, a pipeline that hides a failed command, a package
+    installed without its hashes, cargo-deny with a check or its lockfile
+    dropped, a lane whose job no detector turns on, and a lock file sourced
+    again instead of read as data."""
 
     def setUp(self):
         self.code = code_lines(VERIFIED_CI.read_text(encoding="utf-8"))
@@ -158,6 +159,17 @@ class TheGatesCannotBeWeakenedQuietly(unittest.TestCase):
         # With continue-on-error a failed job reports success, and the
         # aggregate check that the ruleset requires passes over it.
         self.assertEqual([line for line in self.code if "continue-on-error" in line], [])
+
+    def test_a_failure_anywhere_in_a_pipeline_fails_its_step(self):
+        # Without the workflow's `shell: bash`, GitHub runs `bash -e {0}`, and
+        # the devpki guard passes when `cargo tree` itself fails. No job or
+        # step may pick another shell, and no script may turn the options off.
+        start = self.code.index("defaults:")
+        self.assertEqual(self.code[start:start + 3], ["defaults:", "  run:", "    shell: bash"])
+        self.assertEqual([line.strip() for line in self.code if "shell:" in line], ["shell: bash"])
+        for line in self.code:
+            with self.subTest(line=line.strip()):
+                self.assertNotRegex(line, r"\bset\s+(\S+\s+)*[+][a-zA-Z]*[eo]|\+o\s+pipefail")
 
     def test_every_package_install_is_hash_locked_or_offline(self):
         installs = [line.strip() for line in self.code if "pip install" in line]

@@ -28,6 +28,14 @@ on:
 permissions:
   contents: read
 
+# GitHub runs a step with `shell: bash` as `bash --noprofile --norc -eo
+# pipefail {0}`, and a step with no shell as `bash -e {0}`, where a pipeline
+# reports only its last command: a failing `cargo tree ... | tail` or
+# `lanes.py | tee` would let its step pass on empty output.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   # A newer push to a branch supersedes the previous run. Each push to main is
   # its own group, so the run on a merge commit, the last check of the merged
