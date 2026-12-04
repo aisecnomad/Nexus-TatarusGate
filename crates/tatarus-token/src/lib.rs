@@ -83,6 +83,13 @@
 //!   the Token Service, and pinning a replica's next key before the replica
 //!   uses it, is the verifier's. So is getting the replica's own certificate
 //!   from the key manager before [`WorkingKey::certified`].
+//! - **Revoked keys and new roots.** An [`IssuerKeys`] never drops a key: a
+//!   certified key's tokens stop verifying only when its certificate ends.
+//!   When the revocation stream names a key's identifier, the verifier builds
+//!   a new [`IssuerKeys`] without it. After an emergency re-key, which pushes a
+//!   new issuer key set over the same stream, it builds one from certificates
+//!   checked against the new roots (specification, *Key classes* and
+//!   *Ceremony and break-glass*).
 //! - **Refusing high-impact routes on evaluation custody.**
 //!   [`VerifiedToken::custody`] gives the custody of the signing key's chain
 //!   of trust. Refusing a high-impact route on evaluation custody is gate 2's

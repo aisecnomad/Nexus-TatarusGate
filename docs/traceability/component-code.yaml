@@ -40,12 +40,14 @@ components:
       record, scope that only narrows at each audience along a token's lineage (the lineage record a
       mint returns and the next exchange reads), the hop and call budgets, key binding, and the default
       and high-assurance modes. It also holds the token on the wire: the RFC 9068 claims, ES256
-      signing, and verification against keys pinned per issuer, which every reader runs; `exchange`
-      takes only a parent that verification accepted. It refuses every mint that needs an approval,
-      because approvals at the mint are not built. Nor are typed grants (rule 12), RS256, linked roots
-      (rule 10), renewal without a live parent, the root token, the mint log that stores the records,
-      or the service. The earlier tatarus-token on the other branch also
-      has the mint transaction and the approval binding, which are not ported.
+      signing with a replica's working key bound to its certificate, and verification against the
+      issuer's keys pinned by the certificates the issuer root gave them (checked with tatarus-trust),
+      which every reader runs; a token must lie inside its key's certificate. `exchange` takes only a
+      parent that verification accepted. It refuses every mint that needs an approval, because
+      approvals at the mint are not built. Nor are typed grants (rule 12), RS256, linked roots (rule
+      10), renewal without a live parent, the root token, fetching and refreshing the certificates, the
+      mint log that stores the records, or the service. The earlier tatarus-token on the other branch
+      also has the mint transaction and the approval binding, which are not ported.
   approval-verifier:
     level: primitives
     crates: [tatarus-trust, tatarus-crypto]

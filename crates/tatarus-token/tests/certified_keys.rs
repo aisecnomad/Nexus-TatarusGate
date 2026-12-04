@@ -303,7 +303,7 @@ fn a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified() {
     assert_eq!(verify(&token, &keys, at), Err(TokenError::UnknownKey));
 
     // A key whose certificate has expired is never pinned: the certificate
-    // is refused from its last millisecond on.
+    // is accepted in its last millisecond and refused from its end on.
     let expired = certificate(
         &kms.store,
         WorkingKeyClass::TokenSigning,

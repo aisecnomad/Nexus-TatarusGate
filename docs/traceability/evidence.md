@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 75 of 3,889 requirements have an entry (63 of 2,757 security-critical): 5 full and 70 partial, over 175 named tests.
+Branch `claude/confident-mayer-zdjd86`. 79 of 3,889 requirements have an entry (67 of 2,757 security-critical): 5 full and 74 partial, over 184 named tests.
 
 ## By section
 
@@ -31,7 +31,7 @@ Branch `claude/confident-mayer-zdjd86`. 75 of 3,889 requirements have an entry (
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 2 |
 | Revocation and kill switch | REV | 151 | 0 | 0 |
-| Key management | KEY | 146 | 0 | 1 |
+| Key management | KEY | 146 | 0 | 5 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 0 |
 | Deployment, availability and performance | DEP | 310 | 0 | 1 |
@@ -1062,6 +1062,62 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-crypto::lib::keymanager::tests::each_key_is_usable_by_exactly_its_own_workload`
+
+### KEY-029: A Token Service signing key is certified by the issuer key in the key manager
+
+Partial; security-critical; components at level library.
+
+**Shows.** A signing key for `sign` (a `WorkingKey`) is made only with a certificate for the signer's own key, issued by the issuer root of a software key store at the request of the Token Service (`issue_key_certificate`) and checked against roots pinned by the digest of their file (`verify_key_certificate`). These are refused (`SigningError::Certificate`): another replica's certificate, a revocation-entry certificate for the same key, a token-signing certificate naming another workload, and the replica's own certificate offered for another service. An Ed25519 key with its own token-signing certificate is refused as not ES256. A verifier pins only token-signing certificates for the Token Service's workload and ES256 keys. A certificate signed by the issuer root of another key manager verifies under no pinned root.
+
+**Does not show.** That a replica obtains its certificate before its first mint: there is no replica, start-up or key manager service, and `WorkingKey::certified` takes a certificate the caller already holds. `sign` can still be given a key with no certificate (`WorkingKey::uncertified`, kept for the Phase 0 corpus and tests), and nothing here stops a service from doing that. A verifier that pins by certificate refuses the tokens of such a key (`UnknownKey`). The key manager's log is not built. Only a software key store certifies here, so every certificate is evaluation custody, except where a test wraps the store to report hardware.
+
+Tests:
+- `tatarus-token::certified_keys::a_working_key_is_made_only_from_the_signers_own_certificate`
+- `tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified`
+- `tatarus-token::certified_keys::only_es256_token_signing_keys_certified_for_the_token_service_are_pinned`
+
+### KEY-030: A Token Service signing key is valid for 12 hours
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Each replica in the tests is certified for twelve hours. A verifier that pinned a key by its certificate accepts the last token the key may sign, whose `exp` is the certificate's end, until the millisecond before the end, and refuses it from the end on (`Expired`). After the end, a token the key signs with a current `iat` is refused as outside the certificate (`KeyNotInForce`), and so is one that straddles the end. A token backdated to lie inside the certificate has expired by then. A token whose `iat` is before the certificate's first second is refused, and the first token of that second is accepted. `verify_key_certificate` accepts a certificate in its last millisecond and refuses it from its end on, so an expired one is never pinned. A property test over windows that start and end inside and on whole seconds checks `sign` and `verify` against a rule computed in the test.
+
+**Does not show.** That twelve hours is the longest certificate a verifier accepts. That is the `max_lifetime` check of `tatarus-trust`, not tested here; no test here offers a longer certificate. The verifier's clock is an argument, not an authenticated clock. The rule is checked on the token's own `iat` and `exp`: a token is refused once its key's certificate has ended because its `exp` cannot be later than the end and no token is current after its `exp`. The tests show that composition at a few instants; they do not prove it.
+
+Tests:
+- `tatarus-token::certified_keys::a_key_kept_past_its_certificate_signs_nothing_a_reader_accepts`
+- `tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified`
+- `tatarus-token::certified_keys::the_next_key_can_be_pinned_before_it_starts`
+- `tatarus-token::certified_keys::the_issuer_signs_exactly_what_its_readers_accept`
+- `tatarus-token::lib::signed::tests::a_window_covers_tokens_from_its_first_second_to_its_last_millisecond`
+
+### KEY-039: A working key is accepted only with its certificate
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** For delegation tokens, the requirement's verification as written. A verifier pins the Token Service's keys from certificates checked against roots pinned by the digest of their file. A token from a key with a valid certificate from the pinned issuer root is accepted and names its key by the key's thumbprint. A token with a valid ES256 signature from a key with no certificate is refused (`UnknownKey`). A certificate is refused from the moment it ends (it is accepted in its last millisecond), and one signed by the issuer root of another key manager verifies under no pinned root (`CertificateError::Dsse`), so neither key is ever pinned. A token from a key used after its certificate ended is refused. Only a token-signing certificate for the Token Service's workload and an ES256 key is pinned; a revocation-entry certificate, one for another workload, an Ed25519 key, one key twice, no key and more than 64 keys are refused. A token carries the weakest custody of its key's chain, and a key pinned with no certificate (`IssuerKeys::uncertified`) gives evaluation custody.
+
+**Does not show.** That every verifier pins by certificate. `IssuerKeys::uncertified` still exists, for the Phase 0 corpus and tests, and nothing refuses it yet: its tokens carry evaluation custody, and no gate here refuses a route on that. No enforcement point, Engine, Envoy server or SDK reads tokens through this crate yet. Revocation entries and freshness timestamps, which the statement also covers, are not verified here. How a verifier gets the certificates, from the Token Service and again as replicas rotate, is not built.
+
+Tests:
+- `tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified`
+- `tatarus-token::certified_keys::only_es256_token_signing_keys_certified_for_the_token_service_are_pinned`
+- `tatarus-token::certified_keys::a_key_kept_past_its_certificate_signs_nothing_a_reader_accepts`
+- `tatarus-token::certified_keys::the_next_key_can_be_pinned_before_it_starts`
+- `tatarus-token::certified_keys::a_token_carries_the_weakest_custody_of_its_keys_chain`
+
+### KEY-120: When working keys expire during an outage mints stop and calls needing a token get 503
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `sign` with a replica's certified key refuses a token the certificate does not cover: one ending a second after the certificate, one issued at its end, and one issued a second before it starts (`SigningError::KeyNotInForce`). The refusal is classed as a dependency failure (`is_dependency_failure`), the class answered with 503. A request that no key could sign, a 61-second lifetime, is refused as out of bounds and is not a dependency failure. After the current key's certificate ends it signs nothing, and the next key, already certified, does.
+
+**Does not show.** The 503 itself, the mint log and the outage: there is no service, `is_dependency_failure` is only the classification, and the key manager is not made unreachable (the key's end is simply passed). Where the refusal falls relative to the mint log's commit is the service's, which is not built. "No token is minted under an uncertified key" is not shown: `WorkingKey::uncertified` signs with no certificate, for the Phase 0 corpus and tests.
+
+Tests:
+- `tatarus-token::certified_keys::the_service_never_signs_a_token_its_keys_certificate_does_not_cover`
+- `tatarus-token::certified_keys::the_next_key_can_be_pinned_before_it_starts`
+- `tatarus-token::certified_keys::the_issuer_signs_exactly_what_its_readers_accept`
 
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 
