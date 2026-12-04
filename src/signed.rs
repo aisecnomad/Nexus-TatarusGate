@@ -66,6 +66,16 @@ pub struct Body<T> {
 }
 
 impl Head {
+    pub(crate) fn is_checkpoint(&self, limit: usize) -> bool {
+        (1..=limit as u64).contains(&self.sequence)
+            && self.hash.as_deref().is_some_and(|hash| {
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+    }
+
     pub(crate) fn advance<T: Serialize>(
         &mut self,
         record: &Record<T>,
@@ -104,7 +114,6 @@ pub(crate) struct Journal<T> {
     head: Head,
     failed: bool,
     limit: usize,
-    count: usize,
     marker: std::marker::PhantomData<T>,
 }
 
@@ -116,8 +125,8 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
         key: SigningKey,
         limit: usize,
         create: bool,
-        validate: impl Fn(&T) -> Result<()>,
-    ) -> Result<(Self, Vec<Record<T>>)> {
+        visit: impl FnMut(Record<T>) -> Result<()>,
+    ) -> Result<Self> {
         validate_id(stream)?;
         let mut file = OpenOptions::new()
             .read(true)
@@ -134,15 +143,15 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
                 .unwrap_or(Path::new(".")),
         )?
         .sync_all()?;
-        let (head, records) = replay(
+        let head = replay(
             &mut file,
             domain,
             stream,
             &key.verifying_key(),
             limit,
-            validate,
+            visit,
         )?;
-        let journal = Self {
+        Ok(Self {
             file,
             domain,
             stream: stream.into(),
@@ -150,15 +159,16 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             head,
             failed: false,
             limit,
-            count: records.len(),
             marker: std::marker::PhantomData,
-        };
-        Ok((journal, records))
+        })
     }
 
     pub(crate) fn append(&mut self, payload: T) -> Result<Record<T>> {
         ensure!(!self.failed, "journal requires operator recovery");
-        ensure!(self.count < self.limit, "journal record limit reached");
+        ensure!(
+            self.head.sequence < self.limit as u64,
+            "journal record limit reached"
+        );
         let sequence = self
             .head
             .sequence
@@ -198,7 +208,6 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             sequence,
             hash: Some(record.hash.clone()),
         };
-        self.count += 1;
         Ok(record)
     }
 
@@ -218,11 +227,10 @@ pub(crate) fn replay<T: Serialize + DeserializeOwned>(
     stream: &str,
     key: &VerifyingKey,
     limit: usize,
-    validate: impl Fn(&T) -> Result<()>,
-) -> Result<(Head, Vec<Record<T>>)> {
+    mut visit: impl FnMut(Record<T>) -> Result<()>,
+) -> Result<Head> {
     let mut reader = BufReader::new(file);
     let mut head = Head::default();
-    let mut records = Vec::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -231,17 +239,16 @@ pub(crate) fn replay<T: Serialize + DeserializeOwned>(
             .take(MAX_RECORD_BYTES as u64)
             .read_until(b'\n', &mut line)?;
         if size == 0 {
-            return Ok((head, records));
+            return Ok(head);
         }
         ensure!(
             line.pop() == Some(b'\n'),
             "incomplete or oversized journal record"
         );
-        ensure!(records.len() < limit, "journal record limit reached");
+        ensure!(head.sequence < limit as u64, "journal record limit reached");
         let record: Record<T> = serde_json::from_slice(&line)?;
         ensure!(canonical(&record)? == line, "noncanonical journal record");
-        validate(&record.body.payload)?;
         head.advance(&record, domain, stream, key)?;
-        records.push(record);
+        visit(record)?;
     }
 }

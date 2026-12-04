@@ -323,6 +323,62 @@ fn decision() -> DecisionReceipt {
 }
 
 #[test]
+fn receipt_writer_requires_the_retained_prefix_before_appending() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let journal = dir.path().join("receipts");
+    let fork = dir.path().join("fork");
+    let corrupt = dir.path().join("corrupt");
+    let key = SigningKey::from_bytes(&[37; 32]);
+    let mut spool = Spool::open(&journal, "node-a", key.clone())?;
+    spool.append(decision())?;
+    let prefix = fs::read(&journal)?;
+    let retained = spool.append(decision())?;
+    let checkpoint = receipt::Head {
+        sequence: retained.body.sequence,
+        hash: Some(retained.hash),
+    };
+    spool.append(decision())?;
+    drop(spool);
+
+    let mut recovered =
+        Spool::open_with_checkpoint(&journal, "node-a", key.clone(), Some(&checkpoint))?;
+    let next = recovered.append(decision())?;
+    assert_eq!(next.body.sequence, 4);
+    drop(recovered);
+    let current = receipt::verify(&journal, "node-a", &key.verifying_key(), None)?;
+    assert_eq!(current.hash.as_deref(), Some(next.hash.as_str()));
+
+    let mut corrupt_suffix = fs::read(&journal)?;
+    let offset = corrupt_suffix
+        .windows(b"revoked".len())
+        .rposition(|window| window == b"revoked")
+        .unwrap();
+    corrupt_suffix[offset] = b'b';
+    fs::write(&corrupt, &corrupt_suffix)?;
+    assert!(
+        Spool::open_with_checkpoint(&corrupt, "node-a", key.clone(), Some(&checkpoint)).is_err()
+    );
+    assert_eq!(fs::read(&corrupt)?, corrupt_suffix);
+
+    assert!(Spool::open_with_checkpoint(&fork, "node-a", key.clone(), Some(&checkpoint)).is_err());
+    assert!(!fork.exists());
+    fs::write(&fork, &prefix)?;
+    assert!(Spool::open_with_checkpoint(&fork, "node-a", key.clone(), Some(&checkpoint)).is_err());
+    assert_eq!(fs::read(&fork)?, prefix);
+
+    let mut writer = Spool::open(&fork, "node-a", key.clone())?;
+    let mut other = decision();
+    other.txn = "other-transaction".into();
+    let replacement = writer.append(other)?;
+    assert_eq!(replacement.body.sequence, checkpoint.sequence);
+    drop(writer);
+    let fork_bytes = fs::read(&fork)?;
+    assert!(Spool::open_with_checkpoint(&fork, "node-a", key, Some(&checkpoint)).is_err());
+    assert_eq!(fs::read(&fork)?, fork_bytes);
+    Ok(())
+}
+
+#[test]
 fn receipt_verifier_detects_mutation_suffix_loss_and_torn_write() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("receipts");

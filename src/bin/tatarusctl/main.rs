@@ -102,6 +102,9 @@ enum Command {
         key: PathBuf,
         #[arg(long)]
         input: PathBuf,
+        /// Require this independently retained receipt head before appending.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
     },
     /// Verify a local spool against the pinned public key and optional retained head.
     ReceiptVerify {
@@ -368,9 +371,18 @@ async fn main() -> Result<()> {
             node,
             key,
             input,
+            checkpoint,
         } => {
             let entry: DecisionReceipt = read_json(&input)?;
-            let record = Spool::open(&spool, &node, signing_key(&key)?)?.append(entry)?;
+            let checkpoint: Option<receipt::Head> =
+                checkpoint.as_deref().map(read_json).transpose()?;
+            let record = Spool::open_with_checkpoint(
+                &spool,
+                &node,
+                signing_key(&key)?,
+                checkpoint.as_ref(),
+            )?
+            .append(entry)?;
             let head = receipt::Head {
                 sequence: record.body.sequence,
                 hash: Some(record.hash),

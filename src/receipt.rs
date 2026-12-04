@@ -77,15 +77,49 @@ pub struct Spool(Journal<DecisionReceipt>);
 
 impl Spool {
     pub fn open(path: &Path, node: &str, key: SigningKey) -> Result<Self> {
-        let (journal, _) = Journal::open(
+        Self::open_with_checkpoint(path, node, key, None)
+    }
+
+    /// Open a writer only if its journal contains the independently retained checkpoint.
+    /// The writer verifies every record after the checkpoint before it can append.
+    pub fn open_with_checkpoint(
+        path: &Path,
+        node: &str,
+        key: SigningKey,
+        checkpoint: Option<&Head>,
+    ) -> Result<Self> {
+        if let Some(head) = checkpoint {
+            ensure!(
+                head.is_checkpoint(MAX_RECEIPTS),
+                "invalid receipt checkpoint"
+            );
+        }
+        let mut checkpoint_found = checkpoint.is_none();
+        let journal = Journal::open(
             path,
             DOMAIN,
             node,
             key,
             MAX_RECEIPTS,
-            true,
-            DecisionReceipt::validate,
+            checkpoint.is_none(),
+            |record: Record<DecisionReceipt>| {
+                record.body.payload.validate()?;
+                if let Some(head) = checkpoint
+                    && record.body.sequence == head.sequence
+                {
+                    ensure!(
+                        head.hash.as_deref() == Some(record.hash.as_str()),
+                        "receipt journal differs from retained checkpoint"
+                    );
+                    checkpoint_found = true;
+                }
+                Ok(())
+            },
         )?;
+        ensure!(
+            checkpoint_found,
+            "receipt journal does not include retained checkpoint"
+        );
         Ok(Self(journal))
     }
 
@@ -107,13 +141,13 @@ pub fn verify(
     ensure!(!key.is_weak(), "weak receipt verification key");
     let mut file = File::open(path)?;
     file.try_lock_shared().context("receipt spool is in use")?;
-    let (head, _) = replay(
+    let head = replay(
         &mut file,
         DOMAIN,
         node,
         key,
         MAX_RECEIPTS,
-        DecisionReceipt::validate,
+        |record: Record<DecisionReceipt>| record.body.payload.validate(),
     )?;
     if let Some(expected) = expected {
         ensure!(

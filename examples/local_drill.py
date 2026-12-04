@@ -171,6 +171,21 @@ def run_drill(binary, directory):
     verified = run("receipt-verify", "--spool", spool, "--node", "node-1",
                    "--key", audit_public, "--expected-head", head_path)
     assert json.loads(verified) == json.loads(head_path.read_text())
+
+    restored = directory / "old-receipts.jsonl"
+    restored.touch()
+    failed = subprocess.run([
+        binary, "receipt-append", "--spool", str(restored), "--node", "node-1",
+        "--key", str(audit_secret), "--input", str(receipt), "--checkpoint", str(head_path),
+    ], capture_output=True, text=True, timeout=5)
+    assert failed.returncode != 0 and "retained checkpoint" in failed.stderr
+    assert restored.read_bytes() == b""
+    extended = json.loads(run("receipt-append", "--spool", spool, "--node", "node-1",
+                              "--key", audit_secret, "--input", receipt,
+                              "--checkpoint", head_path))
+    assert extended["sequence"] == 2
+    verified = run("receipt-verify", "--spool", spool, "--node", "node-1", "--key", audit_public)
+    assert json.loads(verified) == extended
     print("Restart replay, rollback refusal, subscriber recovery, and receipt verification passed.")
 
 
