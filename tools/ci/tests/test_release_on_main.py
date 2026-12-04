@@ -150,8 +150,23 @@ class ReleaseOnMain(unittest.TestCase):
                         self.run_script_in(runner, sha, is_tag, "main"),
                         self.run_script_in(bare, sha, is_tag, "main"),
                     )
-        code, out = self.run_script_in(runner, self.side, "true", "main")
+        # The script follows its argument, not the environment: a release
+        # off main is refused even where every variable says dispatch.
+        dispatch = dict(
+            bare,
+            CI="true",
+            GITHUB_ACTIONS="true",
+            GITHUB_WORKFLOW="SLSA provenance",
+            GITHUB_SHA=self.side,
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            GITHUB_REF="refs/heads/main",
+            GITHUB_REF_NAME="main",
+            GITHUB_REF_TYPE="branch",
+            IS_TAG="false",
+        )
+        code, out = self.run_script_in(dispatch, self.side, "true", "main")
         self.assertEqual(code, 1, out)
+        self.assertIn("REFUSED", out)
 
     def test_the_script_reads_its_arguments_and_nothing_else(self):
         # The test above sets the variables a real run has; this one keeps the
