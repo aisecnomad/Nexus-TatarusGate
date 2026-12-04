@@ -82,6 +82,19 @@ development CA signs any pod UID, so the cap is not a security control there.
 | R4 | Info | An explicit empty `action_classes` list reads as every high-impact class, the same as an absent list; `tatarus-core`'s `ActionClasses::try_from` refuses an empty list as a mistake. | None. | Make the registry refuse an explicit empty list at decode. |
 | R5 | Info | `Registry::load` exists on Unix only, because `tatarus_trust::VersionGuard` does. | None. | A guard for other platforms. |
 
+## The workspace as a whole
+
+From the [security review](security-review.md), which has the evidence and the
+attack for each.
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| W1 | Medium | No dependency gate runs on this branch: nothing fails when a dependency is yanked, has an advisory, changes licence, comes from another source or brings a second cryptography provider. | Merge a `deny.toml` and its CI job, with the ban list in the review (tested on this tree). | Also run the advisory check on a schedule. |
+| W2 | Low | `ring` is in `Cargo.lock` as an optional dependency of `rustls-webpki`, though no target compiles it. A lockfile scanner reports it; a later feature change would add it. | Ban it in `deny.toml`; build a bill of materials from the build graph, not the lockfile. | None needed. |
+| W3 | Low | The HTTP/2 reset-flood limits of the server are `h2` 0.4.21's defaults (20 and 1,024), not values this code sets, and no test sends a flood. | Set both on the hyper builder in `tatarus-net`. | A flood test with a raw HTTP/2 client. |
+| W4 | Info | 40 packages in the Linux build graph run code at build time (25 build scripts, 16 procedural macros, one both). | Exact pins, `--locked`, checksums and a CI job without secrets, as now. | `cargo vet` records and a hermetic build. |
+| W5 | Info | A resource URI may carry a Punycode (`xn--`) host. It is compared as the exact string, so authorisation is unaffected. | Show the ASCII form on an approval screen. | None. |
+
 ## What a reader should do with this page
 
 If you depend on a property of a crate and an entry here weakens it, the
