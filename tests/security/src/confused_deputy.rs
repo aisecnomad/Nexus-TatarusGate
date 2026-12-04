@@ -12,6 +12,7 @@ use crate::framework::{SecurityTest, Severity, TestVerdict};
 use tatarusgate_engine::enforcement::{EnforcementPoint, NoToolPins};
 use tatarusgate_policy::engine::{PolicyEvaluator, PolicyLayer, PolicyResult};
 use tatarusgate_policy::error::PolicyError;
+use tatarusgate_token::exchange::TokenExchangeScope;
 use tatarusgate_token::revocation::InMemoryRevocationList;
 use tatarusgate_token::validator::TokenValidator;
 use tatarusgate_types::decision::Decision;
@@ -138,9 +139,46 @@ impl SecurityTest for CrossNamespaceEscalation {
         // A compromised enforcement point can only exchange tokens for its
         // assigned namespaces, actors, and audiences. A token exchange request
         // for a namespace outside its assignment must be refused by the Token Service.
+
+        // Enforcement point assigned to trust/tools namespace only
+        let scope = TokenExchangeScope::new(&["trust/tools"]);
+
+        // In-scope exchange should work
+        if scope
+            .may_exchange(&spiffe("spiffe://trust/tools/calculator"))
+            .is_err()
+        {
+            return (
+                TestVerdict::Fail,
+                "in-scope exchange was rejected".into(),
+            );
+        }
+
+        // Cross-namespace exchange to trust/admin must be refused
+        if scope
+            .may_exchange(&spiffe("spiffe://trust/admin/secrets"))
+            .is_ok()
+        {
+            return (
+                TestVerdict::Fail,
+                "cross-namespace exchange to admin was accepted".into(),
+            );
+        }
+
+        // Cross-domain exchange to evil/tools must be refused
+        if scope
+            .may_exchange(&spiffe("spiffe://evil/tools/backdoor"))
+            .is_ok()
+        {
+            return (
+                TestVerdict::Fail,
+                "cross-domain exchange was accepted".into(),
+            );
+        }
+
         (
-            TestVerdict::Skip,
-            "Token Service namespace enforcement not yet wired".into(),
+            TestVerdict::Pass,
+            "token exchange scope rejects cross-namespace escalation".into(),
         )
     }
 }

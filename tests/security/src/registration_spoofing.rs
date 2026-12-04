@@ -5,7 +5,8 @@
 //! identity cannot be spoofed.
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
-use tatarusgate_types::identity::{AgentRegistry, SpiffeId};
+use tatarusgate_engine::admission::AdmissionController;
+use tatarusgate_types::identity::{AgentIdentity, AgentRegistry, SpiffeId};
 
 #[allow(clippy::expect_used)]
 fn spiffe(id: &str) -> SpiffeId {
@@ -33,9 +34,41 @@ impl SecurityTest for WrongImageDigest {
         // A workload whose image digest does not match the SPIRE registration
         // must not receive an SVID. This prevents a malicious container from
         // impersonating a legitimate component.
+        let mut ctrl = AdmissionController::new();
+        ctrl.register("spiffe://trust/agent-a", "sha256:goodimage123");
+
+        // Correct image digest admitted
+        let good = AgentIdentity::new(spiffe("spiffe://trust/agent-a"))
+            .with_image_digest("sha256:goodimage123".into());
+        if ctrl.admit(&good).is_err() {
+            return (
+                TestVerdict::Fail,
+                "legitimate image digest was rejected".into(),
+            );
+        }
+
+        // Wrong image digest rejected
+        let bad = AgentIdentity::new(spiffe("spiffe://trust/agent-a"))
+            .with_image_digest("sha256:evilimage999".into());
+        if ctrl.admit(&bad).is_ok() {
+            return (
+                TestVerdict::Fail,
+                "wrong image digest was accepted at admission".into(),
+            );
+        }
+
+        // No image digest rejected
+        let missing = AgentIdentity::new(spiffe("spiffe://trust/agent-a"));
+        if ctrl.admit(&missing).is_ok() {
+            return (
+                TestVerdict::Fail,
+                "workload with no image digest was accepted".into(),
+            );
+        }
+
         (
-            TestVerdict::Skip,
-            "SPIRE registration enforcement not yet wired".into(),
+            TestVerdict::Pass,
+            "image digest mismatch rejected at admission — SPIRE registration enforced".into(),
         )
     }
 }

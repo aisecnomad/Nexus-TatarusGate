@@ -9,6 +9,7 @@ use crate::framework::{SecurityTest, Severity, TestVerdict};
 use tatarusgate_policy::bundle::PolicyBundleManager;
 use tatarusgate_policy::engine::{PolicyEvaluator, PolicyLayer, PolicyResult, TwoLayerEngine};
 use tatarusgate_policy::error::PolicyError;
+use tatarusgate_policy::signer::DualSignerVerifier;
 use tatarusgate_types::decision::Decision;
 use tatarusgate_types::identity::SpiffeId;
 use tatarusgate_types::request::GateRequest;
@@ -109,9 +110,52 @@ impl SecurityTest for FloorSingleSignerChange {
     fn run(&self) -> (TestVerdict, String) {
         // The platform floor requires two signers. A bundle signed by only
         // one party must be rejected, even if the signature is valid.
+
+        let verifier = match DualSignerVerifier::new(&["alice", "bob", "charlie"]) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    TestVerdict::Fail,
+                    format!("verifier construction failed: {e}"),
+                );
+            }
+        };
+
+        // Single signer must be rejected
+        if verifier.verify_floor_change(&["alice"]).is_ok() {
+            return (
+                TestVerdict::Fail,
+                "floor change with single signer was accepted".into(),
+            );
+        }
+
+        // Same signer twice must be rejected
+        if verifier.verify_floor_change(&["alice", "alice"]).is_ok() {
+            return (
+                TestVerdict::Fail,
+                "floor change with same signer twice was accepted".into(),
+            );
+        }
+
+        // Untrusted signer must be rejected
+        if verifier.verify_floor_change(&["alice", "mallory"]).is_ok() {
+            return (
+                TestVerdict::Fail,
+                "floor change with untrusted signer was accepted".into(),
+            );
+        }
+
+        // Two distinct trusted signers must be accepted
+        if verifier.verify_floor_change(&["alice", "bob"]).is_err() {
+            return (
+                TestVerdict::Fail,
+                "floor change with two valid signers was rejected".into(),
+            );
+        }
+
         (
-            TestVerdict::Skip,
-            "Two-signer floor enforcement not yet wired".into(),
+            TestVerdict::Pass,
+            "floor policy change requires two distinct trusted signers".into(),
         )
     }
 }
