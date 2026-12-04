@@ -11,7 +11,6 @@ Every decision leaves a signed, chained receipt. The controls sit outside the mo
 
 <br/>
 
-[![CI][ci-badge]][ci-url]
 [![CodeQL][codeql-badge]][codeql-url]
 [![Supply Chain][supply-chain-badge]][supply-chain-url]
 [![SLSA Provenance][slsa-badge]][slsa-url]
@@ -19,11 +18,7 @@ Every decision leaves a signed, chained receipt. The controls sit outside the mo
 [![Dependency Review][dep-review-badge]][dep-review-url]
 
 [![License: MIT][license-badge]][license-url]
-[![Rust 1.97+][rust-badge]][rust-url]
-[![Crates: 19][crates-badge]](#architecture-at-a-glance)
 [![Tests: 1,940+][tests-badge]](#architecture-at-a-glance)
-[![unsafe: forbidden][unsafe-badge]](#supply-chain-controls)
-[![Status: Phase 0][status-badge]](#status)
 
 <br/>
 
@@ -32,12 +27,6 @@ Every decision leaves a signed, chained receipt. The controls sit outside the mo
 </div>
 
 <br/>
-
-## Status
-
-> **Phase 0 — Foundations.** The Rust kernel workspace ships **19 crates** with **1,940+ tests** covering the enforcement pipeline, revocation state, cryptographic receipts, and policy evaluation. A reference Python gateway produces signed receipt chains, runs canary policy qualification, and verifies token profile conformance. Go differential verifiers replay conformance vectors. An agentgateway thin fork carries five security patches. Supply-chain controls are enforced in CI: SLSA provenance verification, exact dependency pins with `=` prefix, `forbid(unsafe_code)`, and a `deny.toml` that bans `ring`, `openssl`, `native-tls`, `reqwest`, and ambient trust. No container image, Helm chart, or release binary has been published yet. Work is coordinated in the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
-
----
 
 ## Table of Contents
 
@@ -74,18 +63,6 @@ What holds: deterministic policy evaluation, cryptographic delegation, hardware-
     <img src="docs/images/architecture-overview.svg" alt="TatarusGate Architecture Overview" width="100%"/>
   </picture>
 </p>
-
-The workspace contains **19 Rust crates**:
-
-| Layer | Crates |
-|-------|--------|
-| **Core** | `tatarus-core` · `tatarus-canon` · `tatarus-crypto` · `tatarus-trust` · `tatarus-schema` |
-| **Identity & Network** | `tatarus-net` · `tatarus-devpki` |
-| **Policy & Enforcement** | `tatarus-policy` · `tatarus-pep` · `tatarus-registry` |
-| **Revocation** | `tatarus-revocation` · `tatarus-revocation-state` |
-| **Protocol** | `tatarus-mcp` · `tatarus-wal` |
-| **Gateway** | `tatarusgate-engine` · `tatarusgate-policy` · `tatarusgate-token` · `tatarusgate-types` |
-| **CLI** | `tatarusctl` |
 
 Every request passes through an **eight-gate lifecycle**: authenticate, verify tokens, admit, validate, authorize, inspect, preview/approve/dispatch, inspect/record response. Each gate is a deterministic check. A failure at any gate is a deny.
 
@@ -266,8 +243,6 @@ TatarusGate's own code is released under the [MIT License](LICENSE). Dependencie
 </div>
 
 <!-- Badge references -->
-[ci-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/rust-workspace.yml/badge.svg
-[ci-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/rust-workspace.yml
 [codeql-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/codeql.yml/badge.svg
 [codeql-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/codeql.yml
 [supply-chain-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/supply-chain.yml/badge.svg
@@ -280,9 +255,4 @@ TatarusGate's own code is released under the [MIT License](LICENSE). Dependencie
 [dep-review-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/dependency-review.yml
 [license-badge]: https://img.shields.io/badge/License-MIT-blue.svg
 [license-url]: LICENSE
-[rust-badge]: https://img.shields.io/badge/rust-1.97%2B-93450a?logo=rust&logoColor=white
-[rust-url]: https://www.rust-lang.org
-[crates-badge]: https://img.shields.io/badge/crates-19-informational
 [tests-badge]: https://img.shields.io/badge/tests-1%2C940%2B-brightgreen
-[unsafe-badge]: https://img.shields.io/badge/unsafe-forbidden-e72a2a
-[status-badge]: https://img.shields.io/badge/status-Phase%200-yellow
