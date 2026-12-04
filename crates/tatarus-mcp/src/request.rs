@@ -11,14 +11,25 @@
 //! # How the era is decided
 //!
 //! Signs of the modern era are the `io.modelcontextprotocol/protocolVersion`
-//! member of `params._meta` and an `Mcp-Method` header. Signs of the legacy
-//! era are the `initialize` method and a session header. A request with both
-//! kinds is refused, and so is one with neither, unless its
-//! `MCP-Protocol-Version` header names the modern revision, in which case it
-//! is a modern request that is missing what that revision requires. The
-//! `MCP-Protocol-Version` header itself is checked against the era, never
-//! used to pick it over what the body says.
+//! member of `params._meta`, an `Mcp-Method` header, an `Mcp-Name` header and
+//! any `Mcp-Param-*` header: the last three exist in that era only, so a
+//! request of the legacy era that carries one is a mix of the two, whatever
+//! the header says. Signs of the legacy era are the `initialize` method and a
+//! session header. A request with both kinds is refused, and so is one with
+//! neither, unless its `MCP-Protocol-Version` header names the modern
+//! revision, in which case it is a modern request that is missing what that
+//! revision requires. The `MCP-Protocol-Version` header itself is checked
+//! against the era, never used to pick it over what the body says.
+//!
+//! # `Origin`
+//!
+//! A request that carries an `Origin` header is refused before the era is
+//! decided. The specification admits one only if the route lists its origin,
+//! which closes DNS rebinding from a browser, and a route has no such list
+//! yet, so no origin is listed. A client that is not a browser does not send
+//! the header.
 
+use http::header::ORIGIN;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use tatarus_canon::{Object, Value};
 use tatarus_core::{TicketId, ToolName};
@@ -229,6 +240,13 @@ impl ToolsListRequest {
 /// continuation that a tool server issued can come back through it. A client
 /// that sends `requestState`, or an answer to any prompt but the gateway's,
 /// is refused. The answer is for the gateway and is never forwarded.
+///
+/// The answer does not say which approval it is for. A retry is matched to
+/// its ticket by the ticket the caller names and by nothing else, as
+/// [`ToolsCall::approval_ticket`] reads it: the gateway does not look an
+/// approval up by recomputing the digest of the call. A client that answers
+/// the prompt and names no ticket has made a new call, which is held again
+/// with a ticket of its own (known limit M12).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Continuation {
     approval_response: Object,
@@ -342,6 +360,11 @@ impl ToolsCall {
     /// The approval ticket of a retry: the one in `_meta.tatarus` and the one
     /// in the `X-Tatarus-Approval-Ticket` header, which must agree when both
     /// are present. Either alone is used as it is.
+    ///
+    /// These are the only ways a retry names its ticket. Neither the
+    /// [`Continuation`] nor the likeness of the call to an earlier one names
+    /// it, so a retry that carries neither is a new call and `None` is
+    /// returned for it.
     ///
     /// The header is read here and is never forwarded.
     ///
@@ -475,7 +498,9 @@ impl VerifiedToolsCall {
 /// This is the whole of gate 4's protocol knowledge for a request: strict
 /// JSON-RPC, the era, the method allowlist, per-method parameters, and the
 /// mirrored `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers. Every
-/// decision is made from the body; a header is only checked against it.
+/// decision is made from the body; a header is only checked against it. The
+/// one header that is judged on its own is `Origin`, which is refused, and
+/// the one that is read for what it says is the session of a legacy request.
 ///
 /// What it returns when it cannot decide is a refusal: nothing here is
 /// guessed or defaulted.
@@ -514,7 +539,22 @@ fn meta_of(params: Option<&Object>) -> Result<Option<&Object>, RequestError> {
     }
 }
 
+/// Whether the request carries a header that only the modern era has: the
+/// `Mcp-Name` header, or one that mirrors a tool argument.
+fn carries_modern_only_header(headers: &HeaderMap) -> bool {
+    headers.contains_key(&NAME_HEADER)
+        || headers
+            .keys()
+            .any(|name| name.as_str().starts_with(PARAM_PREFIX))
+}
+
 fn classify_envelope(headers: &HeaderMap, envelope: Envelope) -> Result<Classified, RequestError> {
+    // Judged before anything in the request is read. A route has no list of
+    // origins yet, so no origin is one it lists, whatever the value is, and a
+    // header that occurs twice is no better than one.
+    if headers.contains_key(ORIGIN) {
+        return Err(RequestError::OriginNotListed);
+    }
     let session = SessionId::from_headers(headers).map_err(|_| RequestError::BadSession)?;
     let version_header = read_version_header(headers)?;
     let method_header =
@@ -525,7 +565,8 @@ fn classify_envelope(headers: &HeaderMap, envelope: Envelope) -> Result<Classifi
     let meta_has_version = meta_of(envelope.params.as_ref())?
         .is_some_and(|meta| meta.contains_key(crate::meta::KEY_PROTOCOL_VERSION));
 
-    let modern_sign = meta_has_version || method_header.is_some();
+    let modern_sign =
+        meta_has_version || method_header.is_some() || carries_modern_only_header(headers);
     let legacy_sign = envelope.method == Method::Initialize.as_str() || session.is_some();
     let era = match (modern_sign, legacy_sign) {
         (true, true) => return Err(RequestError::EraConflict),
@@ -549,6 +590,9 @@ fn classify_legacy(
     session: Option<SessionId>,
     envelope: Envelope,
 ) -> Result<Classified, RequestError> {
+    if method == Method::Initialize && session.is_some() {
+        return Err(RequestError::SessionOnInitialize);
+    }
     let revision = match (method, version_header) {
         (Method::Initialize, None) => None,
         (_, Some(revision)) if revision.era() == Era::Legacy => Some(revision),

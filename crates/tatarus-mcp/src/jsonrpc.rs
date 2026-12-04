@@ -17,8 +17,16 @@ use crate::wire;
 
 /// A JSON-RPC request identifier: a string or an integer in the safe range.
 ///
-/// `null`, a fraction, a boolean and any other type are not identifiers. A
-/// string `"1"` and the integer `1` are different identifiers.
+/// `null`, a number that is not an integer, a boolean and any other type are
+/// not identifiers. A string `"1"` and the integer `1` are different
+/// identifiers.
+///
+/// A number is read by its value, as `tatarus-canon` reads every number, so
+/// `1.0`, `1e0` and `10E-1` are the integer 1 and `-0` is 0. The gateway
+/// answers with the integer, in its canonical spelling, and not with what the
+/// client wrote: a client that matches identifiers as text should write them
+/// as integers or strings. Refusing the other spellings needs the text of the
+/// number, which a parsed value does not keep (known limit M10).
 ///
 /// The variants cannot be built outside this crate, because the limits above
 /// are held by [`RequestId::number`] and [`RequestId::text`]. A value made
@@ -49,7 +57,8 @@ pub enum RequestId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RequestIdError {
     /// The value is `null`, a boolean, an array, an object or a number that
-    /// is not an integer in the safe range.
+    /// is not an integer in the safe range. A number written with a fraction
+    /// or an exponent that denotes such an integer is one, as `1.0` is 1.
     #[error("the id is not a string or an integer in the safe range")]
     NotAnId,
     /// The string is longer than the limit.

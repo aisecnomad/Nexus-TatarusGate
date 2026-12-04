@@ -452,7 +452,11 @@ pub fn outcome_unknown_reply(
 ///
 /// - Revision 2026-07-28, client declared URL elicitation, approval by the
 ///   user: HTTP 200 with an `input_required` result that asks the client to
-///   open the link. The ticket is in the result's `_meta`.
+///   open the link. The ticket is in the result's `_meta`. The result carries
+///   no `requestState`, so a client that echoes only what the generic
+///   multi-round-trip pattern asks of it does not send the ticket back: the
+///   retry has to name it, in `_meta.tatarus.approvalTicketId` or the
+///   `X-Tatarus-Approval-Ticket` header, or it is a new call (known limit M12).
 /// - Revision 2025-11-25, same: HTTP 200 with a `-32042` error that lists the
 ///   URL elicitation.
 /// - Anything else, including every revision-2025-06-18 client, a client that

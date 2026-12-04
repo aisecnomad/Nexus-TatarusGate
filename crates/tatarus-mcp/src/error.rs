@@ -90,8 +90,9 @@ pub enum RequestError {
     /// `jsonrpc` is missing or is not the string "2.0".
     #[error("the jsonrpc member is not \"2.0\"")]
     JsonRpcVersion,
-    /// `id` is null, a fraction, outside the safe integer range, too long, or
-    /// of another type.
+    /// `id` is null, a number that is not an integer (`1.5`), outside the safe
+    /// integer range, a string that is too long, or of another type. A number
+    /// that denotes an integer is read as that integer, whatever its spelling.
     #[error("the id is not a string or an integer in the safe range")]
     BadId,
     /// A method that is a request has no `id`.
@@ -122,6 +123,19 @@ pub enum RequestError {
     /// The session header occurs more than once or is not a valid identifier.
     #[error("the session header is not valid")]
     BadSession,
+    /// An `initialize` request names a session. The gateway mints the session
+    /// in its reply to `initialize`, so a client that names one has none to
+    /// name, and an identifier a client chose must not become the one the
+    /// gateway keeps.
+    #[error("the initialize request names a session")]
+    SessionOnInitialize,
+    /// The request carries an `Origin` header. The specification refuses such
+    /// a request unless the route lists the origin, which closes DNS
+    /// rebinding from a browser. A route has no list yet, so every origin is
+    /// one that is not listed. A client that is not a browser does not send
+    /// the header.
+    #[error("the request carries an Origin header")]
+    OriginNotListed,
     /// A legacy request other than `initialize` has no `MCP-Protocol-Version`
     /// header. The revision it is in cannot be told, and the specification's
     /// default for such a request (2025-03-26) is not supported.
@@ -184,6 +198,7 @@ impl RequestError {
             | Self::EraUnknown
             | Self::MissingSession
             | Self::BadSession
+            | Self::SessionOnInitialize
             | Self::MissingProtocolVersion
             | Self::MissingMeta
             | Self::BadMeta => Reason::MalformedRequest,
@@ -191,6 +206,7 @@ impl RequestError {
                 Reason::UnsupportedOperation
             }
             Self::BadToolName => Reason::ToolUnavailable,
+            Self::OriginNotListed => Reason::RouteForbidden,
             Self::Header { fault, .. } => match fault {
                 HeaderFault::TooLong => Reason::TooLarge,
                 HeaderFault::Missing

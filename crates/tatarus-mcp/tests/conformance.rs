@@ -15,7 +15,7 @@ use tatarus_mcp::{
     ApprovalLink, Era, HeaderBindings, HeaderFault, Implementation, Method, MirroredHeader, Pause,
     Request, RequestError, RequestId, Revision, SessionId, SseParser, Upstream,
     UrlElicitationSupport, classify, forward_tools_call, forward_tools_list, pause_reply,
-    refusal_reply,
+    ping_reply, refusal_reply,
 };
 
 const PROTOCOL: &str = "2026-07-28";
@@ -607,11 +607,16 @@ fn the_param_headers_sent_on_are_made_from_the_arguments() {
 
 #[test]
 fn no_param_header_is_checked_or_sent_in_the_legacy_era() {
+    // The era has no such header, so a legacy request that carries one is
+    // refused as a mix of the eras (see
+    // `a_legacy_request_that_carries_a_header_of_the_modern_era_mixes_the_eras`).
+    // What is left to show is that a legacy call that names an argument the
+    // pinned schema would mirror needs no header for it, and is sent on
+    // without one.
     let session = "s-1";
     let headers = headers(&[
         ("mcp-protocol-version", "2025-06-18"),
         ("mcp-session-id", session),
-        ("mcp-param-region", "whatever"),
     ]);
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_weather","arguments":{"region":"a"}}}"#;
     let Request::ToolsCall(call) = classify(&headers, body.as_bytes()).unwrap().into_request()
@@ -627,7 +632,12 @@ fn no_param_header_is_checked_or_sent_in_the_legacy_era() {
         &Upstream::new(Revision::V2025_06_18, Some(&upstream_session), &gateway),
     )
     .unwrap();
-    assert!(forwarded.headers().get("mcp-param-region").is_none());
+    assert!(
+        forwarded
+            .headers()
+            .keys()
+            .all(|name| !name.as_str().starts_with("mcp-param-"))
+    );
     assert_eq!(
         forwarded.headers().get("mcp-session-id").unwrap(),
         "upstream-9"
@@ -1455,6 +1465,235 @@ fn tools_list_params_admit_only_a_cursor_and_meta() {
     let extra =
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":"c","extra":1}}"#;
     assert_eq!(refused(&legacy, extra), RequestError::BadParams);
+}
+
+// ---- Findings of the independent review, second batch -------------------------
+
+/// `map` with one more header, whose value need not be text.
+fn with_header(mut map: HeaderMap, name: &str, value: &[u8]) -> HeaderMap {
+    map.append(
+        HeaderName::from_bytes(name.as_bytes()).unwrap(),
+        HeaderValue::from_bytes(value).unwrap(),
+    );
+    map
+}
+
+const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+    "protocolVersion":"2025-11-25","capabilities":{},
+    "clientInfo":{"name":"c","version":"1"}}}"#;
+
+#[test]
+fn a_request_that_carries_an_origin_header_is_refused_with_403() {
+    // The specification refuses a request that carries `Origin` unless the
+    // route lists the origin, which closes DNS rebinding from a browser. A
+    // route has no list yet (known limit M11), so every origin is unlisted. A
+    // client that is not a browser does not send the header.
+    let modern = modern_with(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{META}}"#);
+    let legacy = headers(&[
+        ("mcp-session-id", "s-1"),
+        ("mcp-protocol-version", "2025-11-25"),
+    ]);
+    let legacy_list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let cases = [
+        (modern_with_list_headers(), modern.as_str()),
+        (legacy, legacy_list),
+        (HeaderMap::new(), INITIALIZE),
+    ];
+    for (map, body) in cases {
+        // Without the header the request is read, so the refusal is the
+        // header's doing and not the request's.
+        assert!(classify(&map, body.as_bytes()).is_ok(), "{body}");
+        for origin in [
+            b"https://evil.example".as_slice(),
+            b"http://127.0.0.1:8080",
+            b"null",
+            b"",
+            b"\xff",
+        ] {
+            // The name is written as a browser writes it; `http` lower-cases it.
+            let with_origin = with_header(map.clone(), "Origin", origin);
+            let rejected = classify(&with_origin, body.as_bytes()).unwrap_err();
+            assert_eq!(
+                *rejected.error(),
+                RequestError::OriginNotListed,
+                "{origin:?}"
+            );
+            assert_eq!(rejected.reason(), Reason::RouteForbidden);
+            assert_eq!(rejected.reply(None).status().as_u16(), 403);
+            // The body was read first, so the refusal answers the request.
+            assert_eq!(rejected.id(), Some(&RequestId::number(1).unwrap()));
+        }
+        // Two of them are no better than one.
+        let twice = with_header(
+            with_header(map.clone(), "origin", b"https://a.example"),
+            "origin",
+            b"https://b.example",
+        );
+        assert_eq!(
+            refused(&twice, body),
+            RequestError::OriginNotListed,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_legacy_request_that_carries_a_header_of_the_modern_era_mixes_the_eras() {
+    // Revision 2025-11-25 has no `Mcp-Name` and no `Mcp-Param-*`. The tool
+    // server is not misled by one, because the request it gets is rebuilt, but
+    // a load balancer, a WAF or a log in front of the gateway reads the header
+    // and sees another tool than the body names. A header that mirrors the
+    // body is checked in the era that has it and refused in the one that has
+    // not.
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_weather","arguments":{}}}"#;
+    let legacy = [
+        ("mcp-session-id", "s-1"),
+        ("mcp-protocol-version", "2025-11-25"),
+    ];
+    assert!(classify(&headers(&legacy), call.as_bytes()).is_ok());
+    for extra in [
+        ("mcp-name", "delete_everything"),
+        // Agreeing with the body is no exception: this era has no such header.
+        ("mcp-name", "get_weather"),
+        ("mcp-param-region", "us-west"),
+        ("Mcp-Param-Anything", ""),
+    ] {
+        let mut pairs = legacy.to_vec();
+        pairs.push(extra);
+        assert_eq!(
+            refused(&headers(&pairs), call),
+            RequestError::EraConflict,
+            "{extra:?}"
+        );
+    }
+    // `initialize` is legacy by its method, before any session exists.
+    assert!(classify(&HeaderMap::new(), INITIALIZE.as_bytes()).is_ok());
+    for extra in [("mcp-name", "get_weather"), ("mcp-param-region", "x")] {
+        assert_eq!(
+            refused(&headers(&[extra]), INITIALIZE),
+            RequestError::EraConflict,
+            "{extra:?}"
+        );
+    }
+}
+
+#[test]
+fn an_initialize_that_names_a_session_is_refused() {
+    // The gateway mints a session in its reply to `initialize`, so a client
+    // that names one has none to name. `Classified::session` is absent on
+    // `initialize`, and an identifier that a client chose must not become the
+    // session the gateway keeps.
+    for map in [
+        headers(&[("mcp-session-id", "old-session")]),
+        headers(&[
+            ("mcp-session-id", "old-session"),
+            ("mcp-protocol-version", "2025-06-18"),
+        ]),
+    ] {
+        assert_eq!(refused(&map, INITIALIZE), RequestError::SessionOnInitialize);
+    }
+    // Without one it is read, and it has no session.
+    let classified = classify(&HeaderMap::new(), INITIALIZE.as_bytes()).unwrap();
+    assert!(classified.session().is_none());
+    // A session header on the requests that follow is what it always was.
+    let follower = br#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#;
+    let session = headers(&[
+        ("mcp-session-id", "s"),
+        ("mcp-protocol-version", "2025-11-25"),
+    ]);
+    assert!(classify(&session, follower).unwrap().session().is_some());
+}
+
+#[test]
+fn an_id_is_read_by_its_value_and_answered_in_its_canonical_form() {
+    // Pins a decision (known limit M10): `tatarus-canon` holds a number by
+    // its value, so `1.0` and `1e0` are the integer 1 and `-0` is 0, and the
+    // gateway answers `1`, not what was written. A client that matches ids as
+    // text, and wrote one in another spelling, would not find its answer.
+    // Refusing the spelling needs the text of the number, which `Value` does
+    // not keep. An id that is not an integer is still refused.
+    let session = headers(&[
+        ("mcp-session-id", "s"),
+        ("mcp-protocol-version", "2025-11-25"),
+    ]);
+    for (written, read, answered) in [
+        ("1.0", 1, "1"),
+        ("1e0", 1, "1"),
+        ("10E-1", 1, "1"),
+        ("-0", 0, "0"),
+    ] {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":{written},"method":"ping"}}"#);
+        let classified = classify(&session, body.as_bytes()).unwrap();
+        let Request::Ping(id) = classified.request() else {
+            panic!("{written}");
+        };
+        assert_eq!(*id, RequestId::number(read).unwrap(), "{written}");
+        assert_eq!(
+            std::str::from_utf8(ping_reply(id).body().unwrap()).unwrap(),
+            format!(r#"{{"id":{answered},"jsonrpc":"2.0","result":{{}}}}"#),
+            "{written}"
+        );
+    }
+    for written in ["1.5", "0.1", "1e300", "true", "null", "[]"] {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":{written},"method":"ping"}}"#);
+        assert_eq!(refused(&session, &body), RequestError::BadId, "{written}");
+    }
+}
+
+#[test]
+fn a_retry_is_matched_to_its_ticket_only_by_the_ticket_it_names() {
+    // A client that follows the generic multi-round-trip pattern answers the
+    // gateway's prompt in `inputResponses` and has nothing else to send back.
+    // The answer says what the client chose. It does not name an approval, and
+    // the gateway does not look one up by recomputing the digest of the call:
+    // a retry that names no ticket is a new call, which is held again and gets
+    // a ticket of its own (known limit M12). The ticket is named in
+    // `_meta.tatarus.approvalTicketId` or in `X-Tatarus-Approval-Ticket`.
+    let ticket = "apr-123e4567-e89b-42d3-a456-426614174000";
+    let answer = r#","inputResponses":{"tatarus_approval":{"action":"accept"}}"#;
+    let call = |tail: &str, map: &HeaderMap| {
+        let Request::ToolsCall(call) = classify(map, modern_call_with_params_tail(tail).as_bytes())
+            .unwrap()
+            .into_request()
+        else {
+            panic!();
+        };
+        call
+    };
+
+    let map = spec_headers();
+    let alone = call(answer, &map);
+    assert!(alone.continuation().is_some());
+    assert_eq!(alone.approval_ticket(&map).unwrap(), None);
+
+    // The ticket is named in the header, or in the body, and it is the same
+    // ticket whether or not the answer comes with it.
+    let wanted = TicketId::parse(ticket).unwrap();
+    let in_header = with_header(
+        spec_headers(),
+        "x-tatarus-approval-ticket",
+        ticket.as_bytes(),
+    );
+    for tail in [answer, ""] {
+        let call = call(tail, &in_header);
+        assert_eq!(
+            call.approval_ticket(&in_header).unwrap(),
+            Some(wanted.clone()),
+            "header, {tail}"
+        );
+    }
+    let in_body = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"get_weather",
+        "arguments":{{}},"_meta":{{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{{}},
+        "tatarus":{{"approvalTicketId":"{ticket}"}}}}{answer}}}}}"#
+    );
+    let Request::ToolsCall(by_body) = classify(&map, in_body.as_bytes()).unwrap().into_request()
+    else {
+        panic!();
+    };
+    assert!(by_body.continuation().is_some());
+    assert_eq!(by_body.approval_ticket(&map).unwrap(), Some(wanted));
 }
 
 // ---- Totality ----------------------------------------------------------------

@@ -91,6 +91,11 @@ impl<'a> Upstream<'a> {
     /// The tool server speaks `revision`. A legacy server has issued
     /// `session` to the gateway; a modern one has no sessions. `gateway` is
     /// how the gateway introduces itself.
+    ///
+    /// `session` is the gateway's own: the one the tool server issued to it.
+    /// It is never the session header of the client's request, which
+    /// [`classify`](crate::classify) reads so that the gateway can authorise
+    /// the client's session again and look up the one it holds for it.
     #[must_use]
     pub const fn new(
         revision: Revision,
