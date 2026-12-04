@@ -135,6 +135,16 @@ pub struct Allowed<P> {
     /// What the call is addressed to, as the Engine resolved it from the
     /// validated request. The freshness ladder is applied to this before the
     /// call is sent.
+    ///
+    /// A model request that enables a registered provider-hosted tool is
+    /// not a plain model route, because a registered hosted tool is a tool.
+    /// The Engine resolves such a request to [`TargetKind::Tool`](crate::TargetKind::Tool),
+    /// in the classes of the route and of every hosted tool the request
+    /// enables together, with the most damaging of their effects. Resolved
+    /// as a model route it would take the ladder's exception for model
+    /// routes, and the provider would run a high-impact tool on behalf of a
+    /// node that can no longer hear a kill. This crate cannot check the
+    /// resolution: it sees only the target the Engine names.
     pub target: Target,
     /// What to send.
     pub payload: P,
@@ -259,15 +269,19 @@ pub trait Ports<P> {
     /// the pod instance and the route are in `call`.
     fn revocation(&mut self, call: &Call<'_>, token: Option<&TokenFacts>) -> Port<RevocationView>;
 
-    /// Gate 3: apply bulkheads and rate limits and reserve budget.
+    /// Gate 3: apply bulkheads and rate limits and reserve budget. An
+    /// answer that reserved and is then lost leaks the reservation: see
+    /// [`Verified::admit`](crate::Verified::admit).
     fn admit(&mut self, call: &Call<'_>, token: Option<&TokenFacts>) -> Port<AdmissionAnswer>;
 
     /// Gate 3: evaluate the route's require rules.
     fn route_rules(&mut self, call: &Call<'_>) -> Port<RouteRules>;
 
-    /// Gates 4 to 7: ask the Engine. `admitted` holds what the request must
-    /// carry: the call's tag, the verified token facts, the freshness state
-    /// gate 2 saw and whether the tree counts as live.
+    /// Gates 4 to 7: ask the Engine, once. `admitted` holds what the request
+    /// must carry: the call's tag, the verified token facts, the freshness
+    /// state gate 2 saw and whether the tree counts as live. The request is
+    /// not sent a second time on a transport error: see
+    /// [`Admitted::tag`](crate::Admitted::tag).
     fn engine(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> Port<EngineReply<P>>;
 
     /// Check the verified caller and the operation's resolved dispatch
