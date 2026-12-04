@@ -6,7 +6,7 @@ use std::time::Duration;
 use tatarus_core::limits::audit::INTENT_WITHOUT_OUTCOME_AFTER;
 use tatarus_core::{KeyCustody, OperationId, Outcome, Sha256Digest, UnixMillis};
 use tatarus_crypto::{Signer, dsse};
-use tatarus_wal::reconcile::RECEIPT_GRACE;
+use tatarus_wal::reconcile::{RECEIPT_GRACE, UNRESOLVED_OUTCOME_AFTER};
 use tatarus_wal::statement::{DispatchIntent, DispatchOutcome, Resolution, payload_type};
 use tatarus_wal::{
     Finding, FindingKind, ReceiptSummary, Statement, UnverifiedRecord, VerifiedRecord, WalRecord,
@@ -524,6 +524,132 @@ fn an_approval_use_with_no_intent_is_judged_from_its_own_time() {
 
 // ---- Conflicting intents --------------------------------------------------
 
+// ---- Unresolved outcome -----------------------------------------------------
+
+/// The first moment at which an `unknown` outcome written at [`NOW`] is
+/// reported as unresolved.
+fn unresolved_from() -> UnixMillis {
+    NOW.plus(UNRESOLVED_OUTCOME_AFTER)
+}
+
+/// An outcome that resolves an earlier one, written by another pod.
+fn resolution(w: &World, n: u8, at: UnixMillis, result: Outcome) -> VerifiedRecord {
+    w.pki.verified(
+        &w.another_engine_pod(),
+        &Statement::Outcome(DispatchOutcome {
+            resolved_by: Some(Resolution::Person),
+            ..outcome(&engine(), n, at, result)
+        }),
+    )
+}
+
+#[test]
+fn an_outcome_that_is_still_unknown_after_the_time_to_resolve_it_is_reported() {
+    let w = world();
+    let unknown = w.outcome(1, Outcome::Unknown, NOW);
+    let findings = run(
+        vec![w.intent(1), unknown.clone()],
+        &no_receipts(),
+        &[],
+        unresolved_from(),
+    );
+    assert_eq!(
+        findings,
+        vec![Finding {
+            kind: FindingKind::UnresolvedOutcome,
+            operation_id: Some(op(1)),
+            records: digests(&[&unknown]),
+        }]
+    );
+    // It cannot be closed by writing another unknown: a re-send, a status
+    // call or a person has to settle it.
+    assert_eq!(FindingKind::UnresolvedOutcome.close_as(), None);
+}
+
+#[test]
+fn an_unknown_outcome_is_not_reported_until_the_time_to_resolve_it_has_passed() {
+    let w = world();
+    let records = vec![w.intent(1), w.outcome(1, Outcome::Unknown, NOW)];
+    let just_before = unresolved_from().minus(Duration::from_millis(1));
+    assert!(
+        !kinds(&run(records.clone(), &no_receipts(), &[], just_before))
+            .contains(&FindingKind::UnresolvedOutcome)
+    );
+    assert!(
+        kinds(&run(records, &no_receipts(), &[], unresolved_from()))
+            .contains(&FindingKind::UnresolvedOutcome)
+    );
+}
+
+#[test]
+fn an_unknown_outcome_that_was_resolved_is_not_reported() {
+    let w = world();
+    let resolved_at = NOW.plus(Duration::from_secs(1));
+    for result in [Outcome::Committed, Outcome::Rejected, Outcome::NotSent] {
+        let records = vec![
+            w.intent(1),
+            w.outcome(1, Outcome::Unknown, NOW),
+            resolution(&w, 1, resolved_at, result),
+        ];
+        let findings = run(records, &receipts(&[1]), &[], overdue());
+        assert!(
+            !kinds(&findings).contains(&FindingKind::UnresolvedOutcome),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_resolution_that_is_itself_unknown_resolves_nothing() {
+    let w = world();
+    let first = w.outcome(1, Outcome::Unknown, NOW);
+    let later = NOW.plus(Duration::from_secs(60));
+    let second = resolution(&w, 1, later, Outcome::Unknown);
+    let records = vec![w.intent(1), first.clone(), second.clone()];
+    // The time to resolve it runs from the latest unknown, not the first.
+    assert!(
+        !kinds(&run(
+            records.clone(),
+            &no_receipts(),
+            &[],
+            unresolved_from()
+        ))
+        .contains(&FindingKind::UnresolvedOutcome)
+    );
+    let findings = run(
+        records,
+        &no_receipts(),
+        &[],
+        later.plus(UNRESOLVED_OUTCOME_AFTER),
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::UnresolvedOutcome)
+            .map(|f| f.records.clone())
+            .collect::<Vec<_>>(),
+        vec![digests(&[&first, &second])]
+    );
+}
+
+#[test]
+fn an_unknown_outcome_with_no_intent_is_counted_too() {
+    let w = world();
+    let findings = run(
+        vec![w.outcome(1, Outcome::Unknown, NOW)],
+        &no_receipts(),
+        &[],
+        unresolved_from(),
+    );
+    assert_eq!(
+        kinds(&findings),
+        vec![
+            FindingKind::OutcomeWithoutIntent,
+            FindingKind::UnresolvedOutcome
+        ]
+    );
+}
+
 #[test]
 fn two_different_intents_for_one_operation_are_reported() {
     let w = world();
@@ -615,8 +741,16 @@ fn only_a_committed_outcome_needs_a_receipt() {
     let w = world();
     for result in [Outcome::Rejected, Outcome::NotSent, Outcome::Unknown] {
         let records = vec![w.intent(7), w.outcome(7, result, NOW)];
-        assert!(
-            run(records, &no_receipts(), &[], overdue()).is_empty(),
+        // An unknown outcome that nobody has settled is a finding of its own
+        // kind, and no outcome but a committed one asks for a receipt.
+        let expected = if result == Outcome::Unknown {
+            vec![FindingKind::UnresolvedOutcome]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            kinds(&run(records, &no_receipts(), &[], overdue())),
+            expected,
             "{result:?}"
         );
     }
@@ -704,6 +838,8 @@ fn the_order_of_the_input_does_not_change_the_findings() {
         w.outcome(3, Outcome::Rejected, NOW),
         w.mint(4, Some(5)),
         w.approval(6, NOW),
+        w.intent(7),
+        w.outcome(7, Outcome::Unknown, NOW),
     ];
     let forward = run(records.clone(), &no_receipts(), &[], overdue());
     let mut reversed = records;
@@ -718,6 +854,7 @@ fn the_order_of_the_input_does_not_change_the_findings() {
     assert!(seen.contains(&FindingKind::OutcomeWithoutIntent));
     assert!(seen.contains(&FindingKind::MintWithoutIntent));
     assert!(seen.contains(&FindingKind::ApprovalUseWithoutOutcome));
+    assert!(seen.contains(&FindingKind::UnresolvedOutcome));
 }
 
 #[test]

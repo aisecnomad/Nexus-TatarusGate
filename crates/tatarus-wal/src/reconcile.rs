@@ -48,6 +48,14 @@ use crate::statement::{
 /// a receipt that is moments behind its outcome is not missing.
 pub const RECEIPT_GRACE: Duration = Duration::from_secs(30);
 
+/// How long an `unknown` outcome may stand before it is reported as
+/// unresolved. A re-send and a status call are made by the enforcement point
+/// that dispatched the call, within moments, and a person decides after
+/// that. The specification gives no number for this; the interval is the one
+/// it gives for an intent with no outcome, so that an operator has one
+/// number to remember.
+pub const UNRESOLVED_OUTCOME_AFTER: Duration = INTENT_WITHOUT_OUTCOME_AFTER;
+
 /// A statement whose record has been verified: the type that says a
 /// signature and an attribution were checked.
 ///
@@ -242,6 +250,12 @@ pub enum FindingKind {
     /// An approval was used and no outcome for its operation arrived in time.
     /// The approval is to be closed as unknown.
     ApprovalUseWithoutOutcome,
+    /// Every outcome of an operation is `unknown`, and the last was recorded
+    /// more than [`UNRESOLVED_OUTCOME_AFTER`] ago. Nobody has settled what
+    /// the backend did, and the tree's further high-impact calls to that
+    /// target stay held until someone does. The specification asks for these
+    /// to be counted per target.
+    UnresolvedOutcome,
     /// Two different intents were written for one operation ID.
     ConflictingIntents,
     /// An outcome of `committed` has no receipt, after the grace period.
@@ -252,13 +266,14 @@ pub enum FindingKind {
 
 impl FindingKind {
     /// Every kind.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::IntentWithoutOutcome,
         Self::OutcomeWithoutIntent,
         Self::OutcomeFromAnotherKey,
         Self::MintWithoutIntent,
         Self::HighImpactWithoutMint,
         Self::ApprovalUseWithoutOutcome,
+        Self::UnresolvedOutcome,
         Self::ConflictingIntents,
         Self::CommittedWithoutReceipt,
         Self::UnverifiedRecord,
@@ -286,6 +301,9 @@ impl FindingKind {
             Self::ApprovalUseWithoutOutcome => {
                 "An approval was used and no outcome arrived; close it as unknown."
             }
+            Self::UnresolvedOutcome => {
+                "An outcome is still unknown after the time to resolve it; a person has to decide."
+            }
             Self::ConflictingIntents => "Two different intents were written for one operation.",
             Self::CommittedWithoutReceipt => {
                 "The action committed and the ledger holds no receipt for it yet."
@@ -304,6 +322,7 @@ impl FindingKind {
             | Self::OutcomeFromAnotherKey
             | Self::MintWithoutIntent
             | Self::HighImpactWithoutMint
+            | Self::UnresolvedOutcome
             | Self::ConflictingIntents
             | Self::CommittedWithoutReceipt
             | Self::UnverifiedRecord => None,
@@ -372,6 +391,10 @@ fn digests<T>(records: &BTreeMap<Sha256Digest, T>) -> impl Iterator<Item = Sha25
 ///   no outcome, once `now` is at or after the operation's deadline plus
 ///   [`INTENT_WITHOUT_OUTCOME_AFTER`], or, for an operation with no intent,
 ///   the approval's own time plus the same interval.
+/// - **Unresolved outcome**: an operation whose outcomes are all `unknown`,
+///   once `now` is at or after the latest of them plus
+///   [`UNRESOLVED_OUTCOME_AFTER`]. A resolution that is itself `unknown`
+///   does not resolve it, and an operation with no intent is counted too.
 /// - **Conflicting intents**: more than one intent, by digest, for one
 ///   operation.
 /// - **Committed without receipt**: an outcome of `committed` that is at
@@ -481,6 +504,20 @@ pub fn reconcile(
                     );
                 }
             }
+        }
+        let unresolved = operation_outcomes
+            .values()
+            .all(|outcome| outcome.statement.outcome == Outcome::Unknown);
+        let latest = operation_outcomes
+            .values()
+            .map(|outcome| outcome.statement.time)
+            .max();
+        if unresolved && latest.is_some_and(|latest| now >= latest.plus(UNRESOLVED_OUTCOME_AFTER)) {
+            push(
+                FindingKind::UnresolvedOutcome,
+                Some(operation_id),
+                digests(operation_outcomes).collect(),
+            );
         }
         if !receipts.contains(operation_id) {
             for (digest, outcome) in operation_outcomes {
