@@ -1,0 +1,23 @@
+[package]
+name = "tatarus-merkle"
+description = "Merkle trees over SHA-256 as RFC 9162 defines them: the root of a receipt chain, inclusion and consistency proofs, and their verification."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
