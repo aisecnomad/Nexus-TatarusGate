@@ -509,14 +509,6 @@ fn a_newly_revoked_or_unverified_dispatch_closes_the_intent() {
         ),
         (Err(PortFailure::Unavailable), Reason::StaleFreshness),
         (Err(PortFailure::Malformed), Reason::StaleFreshness),
-        (
-            Ok(RevocationView {
-                listed: false,
-                freshness: Freshness::Restricted,
-                tree_predates_heartbeat: false,
-            }),
-            Reason::StaleFreshness,
-        ),
     ];
     for (at_dispatch, reason) in cases {
         let script = Script {
@@ -530,6 +522,36 @@ fn a_newly_revoked_or_unverified_dispatch_closes_the_intent() {
                 ..after_engine(reason, Stage::Dispatch)
             }
         );
+    }
+
+    // A copy that now says the tree began after its last heartbeat refuses
+    // even a harmless read, in every state from restricted on, although gate 2
+    // let the call through. A fresh copy or a warning does not.
+    for freshness in ALL_STATES {
+        let script = Script {
+            at_dispatch: Ok(RevocationView {
+                listed: false,
+                freshness,
+                tree_predates_heartbeat: false,
+            }),
+            ..Script::allowing()
+        };
+        if matches!(freshness, Freshness::Fresh | Freshness::Warning) {
+            let (verdict, _) = run(&ordinary_call(), script);
+            let Verdict::Forward(forward) = verdict else {
+                panic!("{freshness:?}: {verdict:?}");
+            };
+            let _closed = forward.dispatch().1.not_sent();
+        } else {
+            assert_eq!(
+                refused(&ordinary_call(), script),
+                Seen {
+                    operation: Some(operation()),
+                    ..after_engine(Reason::StaleFreshness, Stage::Dispatch)
+                },
+                "{freshness:?}"
+            );
+        }
     }
 }
 
