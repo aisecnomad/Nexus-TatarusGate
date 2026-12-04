@@ -103,15 +103,21 @@ class PolicyQualification(unittest.TestCase):
 
     def test_one_signed_denial_in_the_window_triggers_recovery(self):
         post = lab.post
+        issue = lab.issue
+        transactions = {}
+
+        def issue_probe(client, txn):
+            token = issue(client, txn)
+            transactions[token] = txn
+            return token
 
         def narrow_one_probe(client, port, token, body):
             request = parse(body)
-            txn = request["id"]
-            if txn.startswith("candidate-") and request["params"]["arguments"]["protocol"] == "A2A":
-                token = lab.issue(client, txn, scope="profile")
+            if request["id"].startswith("candidate-") and request["params"]["arguments"]["protocol"] == "A2A":
+                token = issue(client, transactions[token], scope="profile")
             return post(client, port, token, body)
 
-        with patch.object(lab, "post", narrow_one_probe):
+        with patch.object(lab, "issue", issue_probe), patch.object(lab, "post", narrow_one_probe):
             report = policy_rollout.run(self.stable, HEALTHY)
         self.assertEqual(report["candidate_health"], {"allowed": 1, "denied": 1, "errors": 0})
         self.assertEqual(report["outcome"], "rolled_back")
@@ -328,22 +334,39 @@ class PolicyQualification(unittest.TestCase):
         self.assertEqual(self.route(self.stable)["generation"], 3)
         self.assertFalse((self.stable / "receipts.jsonl").exists())
 
-    def test_closed_output_pipe_reports_the_installed_rollback_and_exits_two(self):
+    def run_with_closed_pipe(self, policy, stderr):
         source = self.parent / "policy.cedar"
-        source.write_text(DENY, encoding="utf-8")
+        source.write_text(policy, encoding="utf-8")
         read_fd, write_fd = os.pipe()
         os.close(read_fd)
         with os.fdopen(write_fd, "wb") as closed_pipe:
-            result = subprocess.run(
+            return subprocess.run(
                 [sys.executable, "-m", "tests.policy_rollout", "--team-policy", str(source), str(self.stable)],
                 cwd=Path(__file__).resolve().parents[1],
-                stdout=closed_pipe, stderr=subprocess.PIPE, text=True, timeout=60,
+                stdout=closed_pipe, stderr=stderr, text=True, timeout=60,
             )
+
+    def test_closed_output_pipe_reports_the_installed_rollback_and_exits_two(self):
+        result = self.run_with_closed_pipe(DENY, subprocess.PIPE)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("stable restart envelope for generation 3 was installed", result.stderr)
         self.assertIn("Could not complete reporting", result.stderr)
         self.assertNotIn("Exception ignored", result.stderr)
         self.assertEqual(self.route(self.stable)["generation"], 3)
+
+    def test_closed_combined_output_preserves_a_qualification_failure(self):
+        result = self.run_with_closed_pipe("invalid Cedar", subprocess.STDOUT)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(self.stable.exists())
+
+    def test_missing_standard_output_stops_before_provisioning(self):
+        errors = io.StringIO()
+        with patch.object(sys, "argv", ["rollout", str(self.stable)]), contextlib.redirect_stdout(None), \
+                contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
+            policy_rollout.main()
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("standard output is unavailable", errors.getvalue())
+        self.assertFalse(self.stable.exists())
 
     def test_wrong_fence_decision_blocks_publication(self):
         probe = policy_rollout.ProbeNode.probe

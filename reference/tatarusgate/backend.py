@@ -1,9 +1,9 @@
 """Pinned transport and the independently authenticated catalog backend."""
 
 import http.client
-import secrets
 import ssl
 import time
+import uuid
 
 import jwt
 import rfc8785
@@ -42,7 +42,7 @@ class Egress:
             raise Refusal(403, "insufficient_scope")
         claims = {"iss": LEAF_ISSUER, "aud": LEAF_AUDIENCE, "sub": parent["sub"], "txn": parent["txn"],
                   "scope": CATALOG_SCOPE, "iat": now, "exp": min(now + 60, parent["exp"]),
-                  "jti": secrets.token_hex(16), "pod_uid": "reference-gateway-1", "client_id": "gateway",
+                  "jti": str(uuid.uuid4()), "pod_uid": "reference-gateway-1", "client_id": "gateway",
                   "hops_left": 0, "act": {"sub": EGRESS, "act": parent["act"]},
                   "cnf": {"x5t#S256": self.binding}}
         return jwt.encode(claims, self.signer, algorithm="ES256",

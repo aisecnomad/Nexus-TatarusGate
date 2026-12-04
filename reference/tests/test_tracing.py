@@ -57,13 +57,15 @@ class TraceRoute(unittest.TestCase):
     def setUp(self):
         self.gateway_export.clear()
         self.catalog_export.clear()
+        self.txn = lab.new_txn()
 
     def spans(self):
         self.assertTrue(self.gateway_trace.provider.force_flush())
         self.assertTrue(self.catalog_trace.provider.force_flush())
         return self.gateway_export.get_finished_spans(), self.catalog_export.get_finished_spans()
 
-    def post(self, headers, txn="signed-txn"):
+    def post(self, headers, txn=None):
+        txn = self.txn if txn is None else txn
         return lab.post(self.client, self.gateway.server_port, lab.issue(self.client, txn), CALL, headers)
 
     def records(self):
@@ -89,7 +91,7 @@ class TraceRoute(unittest.TestCase):
         self.assertEqual(server.attributes["tatarus.receipt_hash"], receipt)
         self.assertEqual(server.attributes["tatarus.policy_bundle_version"], self.gateway.node.bundle)
         self.assertEqual(len({s.context.span_id for s in (*gateway, *catalog)}), 5)
-        records = [event for event in self.records() if event.get("txn") == "signed-txn"]
+        records = [event for event in self.records() if event.get("txn") == self.txn]
         self.assertEqual([event["reason"] for event in records], ["token_mint", "token_mint", "allow"])
         self.assertEqual({event["trace"] for event in records}, {TRACE_ID})
         self.assertEqual(digest(records[-1]), receipt)
@@ -120,7 +122,7 @@ class TraceRoute(unittest.TestCase):
                 allowed.update(("tatarus.enforcement_mode", "tatarus.policy_bundle_version"))
             self.assertEqual(set(span.attributes), allowed)
             self.assertFalse(span.events)
-            for private in ("private-", "signed-txn", "Model Context Protocol", "Bearer "):
+            for private in ("private-", self.txn, "Model Context Protocol", "Bearer "):
                 self.assertNotIn(private, span.to_json())
 
     def test_denials_with_absent_ambiguous_or_invalid_context_start_fresh_traces(self):
@@ -130,7 +132,7 @@ class TraceRoute(unittest.TestCase):
                  {"traceparent": PARENT.replace(PARENT_ID, "0" * 16)},
                  {"traceparent": "01" + PARENT[2:]}, {"traceparent": PARENT[:-2] + "zz"})
         receipts = set()
-        token = lab.issue(self.client, "invalid-context", scope="other")
+        token = lab.issue(self.client, self.txn, scope="other")
         for headers in cases:
             status, body, receipt = lab.post(self.client, self.gateway.server_port, token, CALL, headers)
             self.assertEqual((status, body), (403, {"error": "insufficient_scope"}))
@@ -139,7 +141,7 @@ class TraceRoute(unittest.TestCase):
         self.assertFalse(catalog)
         self.assertEqual(len(gateway), len(cases))
         self.assertEqual(len({s.context.trace_id for s in gateway}), len(cases))
-        signed = {digest(e): e for e in self.records() if e.get("txn") == "invalid-context"}
+        signed = {digest(e): e for e in self.records() if e.get("txn") == self.txn}
         self.assertEqual({s.attributes["tatarus.receipt_hash"] for s in gateway}, receipts)
         for span in gateway:
             record = signed[span.attributes["tatarus.receipt_hash"]]
@@ -175,7 +177,7 @@ class TraceRoute(unittest.TestCase):
             self.assertFalse({"txn", "sub", "actor"} & record.keys())
 
     def test_authenticated_denial_preserves_parent_and_signed_identity(self):
-        token = lab.issue(self.client, "restricted", scope="other")
+        token = lab.issue(self.client, self.txn, scope="other")
         status, body, receipt = lab.post(self.client, self.gateway.server_port, token, CALL, {
             "traceparent": PARENT, "baggage": "scope=catalog:read,txn=different",
         })
@@ -187,22 +189,23 @@ class TraceRoute(unittest.TestCase):
         self.assertEqual(span.attributes["tatarus.receipt_hash"], receipt)
         self.assertEqual(span.attributes["user.id"], "usr_0123456789abcdef")
         record, = [e for e in self.records() if digest(e) == receipt]
-        self.assertEqual((record["trace"], record["txn"], record["status"]), (TRACE_ID, "restricted", 403))
+        self.assertEqual((record["trace"], record["txn"], record["status"]), (TRACE_ID, self.txn, 403))
 
     def test_concurrent_calls_keep_their_own_receipt_and_parent(self):
         def invoke(n):
             header = {"traceparent": f"00-{n:032x}-{PARENT_ID}-00"}
-            return self.post(header, txn=f"parallel-{n}")
+            txn = lab.new_txn()
+            return txn, self.post(header, txn=txn)
 
         with ThreadPoolExecutor(4) as pool:
             replies = list(pool.map(invoke, range(1, 5)))
         gateway, catalog = self.spans()
         records = self.records()
-        for n, (status, _, receipt) in enumerate(replies, 1):
+        for n, (txn, (status, _, receipt)) in enumerate(replies, 1):
             self.assertEqual(status, 200)
             spans = [s for s in (*gateway, *catalog) if s.context.trace_id == n]
             self.assertEqual(len(spans), 5)
-            local = [e for e in records if e.get("txn") == f"parallel-{n}"]
+            local = [e for e in records if e.get("txn") == txn]
             self.assertEqual(len(local), 3)
             self.assertEqual({e["trace"] for e in local}, {f"{n:032x}"})
             self.assertEqual(digest(local[-1]), receipt)
