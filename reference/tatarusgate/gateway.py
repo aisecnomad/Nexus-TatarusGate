@@ -6,18 +6,18 @@ import json
 import os
 import sqlite3
 import time
-from http.server import BaseHTTPRequestHandler
 
 import rfc8785
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
 from . import evidence
-from .identity import authenticate
+from .identity import AUDIENCE, ISSUER, authenticate
+from .oauth import ProtectedResourceHandler
 from .backend import Egress
 from .transport import TLSServer
 from .config import Snapshot
-from .protocol import MAX_BODY, TOOL, VERSION, Refusal, descriptor_pin, rpc
+from .protocol import MAX_BODY, TOOL, VERSION, Refusal, admission_pin, rpc
 
 
 class Node:
@@ -81,7 +81,7 @@ class Node:
                 args = request["params"]["arguments"]
                 day_key = hmac.digest(self.mac_key, str(int(time.time()) // 86400).encode(), "sha256")
                 event["arguments_mac"] = hmac.new(day_key, rfc8785.dumps(args), hashlib.sha256).hexdigest()
-            if descriptor_pin(TOOL) != self.pin:
+            if admission_pin(TOOL) != self.pin:
                 raise Refusal(403, "tool_pin_mismatch")
             self.policy.check(claims)
 
@@ -117,7 +117,10 @@ class Node:
         return status, response, receipt
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(ProtectedResourceHandler):
+    resource = AUDIENCE
+    authorization_server = ISSUER
+
     def log_message(self, *args):
         pass  # Evidence records contain the allowlisted fields.
 
@@ -136,8 +139,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Tatarus-Receipt", receipt)
         if status == 503:
             self.send_header("Retry-After", "1")
-        if status == 401:
-            self.send_header("WWW-Authenticate", 'Bearer realm="reference"')
+        self.send_bearer_challenge(status, response.get("error"))
         self.end_headers()
         self.wfile.write(data)
 

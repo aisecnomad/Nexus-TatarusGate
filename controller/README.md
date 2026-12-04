@@ -1,8 +1,8 @@
-# Go control plane
+# Go differential verification
 
-The Go side of [ADR-0001](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7395445044):
-the Kubernetes-facing control plane. Everything on the decision path (data
-plane, Engine, trust services) is Rust and lives under `crates/`.
+The [architecture decision](../docs/adr/0001-language-follows-the-plane.md) assigns
+the Kubernetes control plane to Go. This module supplies Go verification for
+shared contracts. The controller and Registry arrive in Phase 2.
 
 ## Rules for code in this module
 
@@ -18,7 +18,13 @@ plane, Engine, trust services) is Rust and lives under `crates/`.
 | --- | --- |
 | `internal/jcs` | Strict RFC 8785 canonicalization with bounded, duplicate-key-rejecting parsing, `rfc8785-jcs-v2` tool pinning (byte-for-byte against the pinned Nexus-Symbiote vectors), and refusal of unsafe integers and lone surrogates. |
 | `internal/dsse` | Verify-only DSSE v1 for Ed25519: distinct-signer counting, bounded envelopes, no zero-signer acceptance. |
-| `internal/registry` | Registry admission (workload and `remote_saas_mcp` tracks), two-reviewer grants with rollback protection, tool pin drift quarantine, review expiry, ShadowScan capability card export, DSSE findings ingestion, and a default-deny SSRF-guarded fetch client. |
+| `internal/receipt` | Offline verification of signed Nexus-Symbiote runtime receipt projections, including signature, chain continuity, and an optional trusted final head. |
+
+For differential replay, `InventoryFingerprint` preserves the upstream digest of an explicit null description. Existing registration and drift checks call `HashToolDefinition`, which requires a string when a description is present. Both functions refuse unknown top-level fields. Raw JSON and typed numbers enforce the approved range before emitting canonical bytes. [Numeric decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7403249407) · [Descriptor decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
+
+## Differential receipt replay
+
+`internal/receipts` verifies signed Nexus-Symbiote runtime-receipt/v1 JSONL against a trusted Ed25519 key ring. Its tests compare hashes, signatures and the odd-leaf Merkle root with a chain generated and independently verified by Nexus-Symbiote at the pinned commit. Run `go test ./internal/receipts` from this module. The Verified CI Go lane checks that executable packages in the repository do not import these differential packages. [Fixture and provenance](../tests/fixtures/contracts/symbiote-receipts/README.md)
 
 ## Run
 
