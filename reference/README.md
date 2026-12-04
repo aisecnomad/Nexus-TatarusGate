@@ -36,6 +36,28 @@ The second response contains HTTP 200, the text `Model Context Protocol`, and th
 
 The inventory fingerprint reproduces the pinned Nexus-Symbiote result for both a missing description and an explicit JSON null. Live registration and serving use a separate check. An omitted description is allowed. A present description must be a string. Registration and every observed backend listing reject an unknown top-level field. [Descriptor profile decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
 
+## Follow a call through the gateway and catalog
+
+The gateway accepts one valid W3C version `00` HTTP `traceparent`. An absent, malformed or repeated header starts a fresh trace. Each downstream request gets its own span ID. The gateway sends only `traceparent` as trace metadata, and each listener chooses sampling locally. Authentication and transaction lineage come from the certificate-bound tokens. [W3C Trace Context](https://www.w3.org/TR/trace-context/)
+
+The trace ID is always in the signed local mint and decision records. To inspect spans, start each listener with `--trace-json` in its own terminal. These commands use the private state directory created by `init`.
+
+```sh
+.venv/bin/python -m tatarusgate backend --trace-json 2> .state/catalog-spans.jsonl
+```
+
+```sh
+.venv/bin/python -m tatarusgate serve --trace-json 2> .state/gateway-spans.jsonl
+```
+
+Run `.venv/bin/python -m tatarusgate call` in a third terminal. A successful call produces five spans with one trace ID. The gateway server span holds the same `tatarus.receipt_hash` as the CLI response. Its two client spans hold the local mint receipt hashes for `tools/list` and `tools/call`. Each has a matching catalog server span. Use the following command to see the parent-child relationships and receipt digests.
+
+```sh
+jq -r '[.context.trace_id, .context.span_id, .parent_id, .resource.attributes["service.name"], .attributes["mcp.method.name"], .attributes["tatarus.receipt_hash"]] | @tsv' .state/*-spans.jsonl
+```
+
+Recording is off by default. Enabling it writes JSON lines to standard error through a bounded in-memory queue. The exporter may drop spans under load. The signed receipt path is independent of that queue. Span attributes are limited to the HTTP method and status, validated MCP method, authenticated opaque user ID, enforcement mode, policy bundle digest and local receipt digest. This reference exercises MCP over HTTP with OpenTelemetry Python 1.45.3 and semantic conventions package 0.66b3. Cross-protocol propagation and GenAI model spans require the production adapters.
+
 ## Kill a transaction and verify the evidence
 
 ```sh

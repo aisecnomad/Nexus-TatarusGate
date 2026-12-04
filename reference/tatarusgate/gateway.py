@@ -3,25 +3,26 @@
 import hashlib
 import hmac
 import json
-import os
 import sqlite3
 import time
 
 import rfc8785
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from opentelemetry.trace import SpanKind, format_trace_id, get_current_span
 
 from . import evidence
 from .identity import AUDIENCE, ISSUER, authenticate
 from .oauth import ProtectedResourceHandler
 from .backend import Egress
 from .transport import TLSServer
+from .tracing import Tracing, http_status
 from .config import Snapshot
 from .protocol import TOOL, Refusal, admission_pin, check_request_headers, read_rpc
 
 
 class Node:
-    def __init__(self, state, backend_port=9444):
+    def __init__(self, state, backend_port=9444, *, tracing=None):
         self.db = state / "evidence.db"
         self.signer = serialization.load_pem_private_key((state / "audit.key").read_bytes(), None)
         self.issuer = serialization.load_pem_public_key((state / "issuer.pub").read_bytes())
@@ -37,18 +38,33 @@ class Node:
         self.pin = self.snapshot.pin
         self.policy = self.snapshot.policy
         self.bundle = self.snapshot.id
-        self.egress = Egress(state, backend_port, self.snapshot.backend)
+        self.tracing = tracing or Tracing("tatarusgate.gateway")
+        self.egress = Egress(state, backend_port, self.snapshot.backend, tracing=self.tracing)
 
     def decide(self, read_request, headers, peer, path):
+        with self.tracing.http_span(SpanKind.SERVER, headers) as span:
+            span.set_attribute("tatarus.enforcement_mode", "reference")
+            span.set_attribute("tatarus.policy_bundle_version", self.bundle)
+            try:
+                status, response, receipt = self._decide(read_request, headers, peer, path, span)
+            except (sqlite3.Error, OSError):
+                http_status(span, 503)
+                raise
+            http_status(span, status)
+            span.set_attribute("tatarus.receipt_hash", receipt)
+            return status, response, receipt
+
+    def _decide(self, read_request, headers, peer, path, span):
         event = {"policy": self.bundle, "route_generation": self.snapshot.generation,
                  "route_reviewers": self.snapshot.reviewers, "pin": self.pin,
-                 "mode": "reference", "trace": os.urandom(16).hex()}
+                 "mode": "reference", "trace": format_trace_id(span.get_span_context().trace_id)}
         claims = None
         try:
             if path != "/mcp/catalog":
                 raise Refusal(404, "unknown_route")
             check_request_headers(headers)
             claims = authenticate(headers.get("Authorization", ""), peer, self.issuer)
+            span.set_attribute("user.id", claims["sub"])
             event.update(actor=claims["act"]["sub"], sub=claims["sub"], txn=claims["txn"])
             with evidence.transaction(self.db) as conn:
                 if conn.execute("SELECT 1 FROM revoked WHERE txn=?", (claims["txn"],)).fetchone():
@@ -57,6 +73,7 @@ class Node:
             request = read_rpc(read_request, headers)
             method = request["method"]
             event["method"] = method
+            span.set_attribute("mcp.method.name", method)
             if method == "tools/call":
                 args = request["params"]["arguments"]
                 day_key = hmac.digest(self.mac_key, str(int(time.time()) // 86400).encode(), "sha256")
@@ -74,7 +91,8 @@ class Node:
                     mint_event = dict(event, method=backend_method, status=200, reason="token_mint")
                     if backend_method == "tools/list":
                         mint_event.pop("arguments_mac", None)
-                    evidence.append(conn, self.signer, mint_event)
+                    mint_receipt = evidence.append(conn, self.signer, mint_event)
+                get_current_span().set_attributes({"user.id": claims["sub"], "tatarus.receipt_hash": mint_receipt})
                 return token
 
             result = self.egress.forward(request, self.pin, mint)
@@ -125,8 +143,8 @@ class Handler(ProtectedResourceHandler):
 
 
 class Server(TLSServer):
-    def __init__(self, state, port, backend_port=9444):
-        self.node = Node(state, backend_port)
+    def __init__(self, state, port, backend_port=9444, *, tracing=None):
+        self.node = Node(state, backend_port, tracing=tracing)
         super().__init__(state, port, Handler)
         # The listener and credentials must be ready before existing nodes are fenced.
         try:
