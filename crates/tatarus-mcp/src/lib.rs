@@ -38,7 +38,10 @@
 //! 4. [`parse_response`] reads the tool server's answer, drops and counts
 //!    what is not a response, and [`classify_tool_call_result`] sorts it into
 //!    a completed call, a tool's own failure (`isError`), or a JSON-RPC error.
-//! 5. [`filter_tools_list`] rebuilds a tool list for the caller.
+//! 5. [`filter_tools_list`] rebuilds a tool list for the caller. A tool is in
+//!    it only if the caller is granted it and the Registry's pin check
+//!    approves the definition the server showed, so the check is an argument
+//!    and not something the caller is trusted to have done.
 //! 6. [`refusal_reply`], [`pause_reply`], [`outcome_unknown_reply`] and the
 //!    other builders in [`reply`] produce what the client is told.
 //!

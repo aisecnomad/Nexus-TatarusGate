@@ -25,4 +25,6 @@ mod properties;
 #[cfg(test)]
 mod resource;
 #[cfg(test)]
+mod served_list;
+#[cfg(test)]
 mod validation;

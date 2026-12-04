@@ -16,7 +16,7 @@ use tatarus_core::ToolName;
 use tatarus_mcp::{Era, SERVED_TOOL_MEMBERS, ToolsListError, filter_tools_list};
 use tatarus_registry::pin::{COVERED_MEMBERS, PinError, pin_tool_definition};
 
-fn visible() -> BTreeSet<ToolName> {
+fn granted() -> BTreeSet<ToolName> {
     BTreeSet::from([ToolName::parse("t").unwrap()])
 }
 
@@ -50,7 +50,16 @@ fn tool_with(member: &str, value: Value) -> Object {
 }
 
 fn served(tool: &Object) -> Result<Value, ToolsListError> {
-    filter_tools_list(&page(tool), &visible(), Era::Legacy).map(|list| list.result().clone())
+    // Every definition is approved, so that what is refused here is refused by
+    // the filter's own rules and not by a pin check. The filter and the pin
+    // check together are tested in `served_list.rs`.
+    filter_tools_list(
+        &page(tool),
+        &granted(),
+        |definitions| vec![true; definitions.len()],
+        Era::Legacy,
+    )
+    .map(|list| list.result().clone())
 }
 
 #[test]

@@ -4,13 +4,23 @@
 //! Architecture specification, "Tool, MCP, A2A and model mediation", "Pinning": a call
 //! carries no definition, so a definition is checked on every list. Only the changed item
 //! is hidden and denied; the rest of the list stays usable.
+//!
+//! The same holds for the instruction block of a server, which reaches the model as a tool
+//! description does and which no tool pin covers: [`Registry::instructions_are_approved`]
+//! compares it with the pin recorded for the backend.
+//!
+//! Neither check shows anything by itself. The gateway builds what the model sees from the
+//! server's text, so the checks are the arguments of that step (`filter_tools_list` and
+//! `ServerInitialize::result_with_instructions` in `tatarus-mcp`), and a result is built
+//! only from what they approve. [`ToolsListVerdict::visible_flags`] is the shape the first
+//! one takes.
 
 use std::collections::BTreeMap;
 
 use tatarus_canon::Value;
 use tatarus_core::{BackendName, ToolName};
 
-use crate::pin::{PinError, pin_tool_definition};
+use crate::pin::{PinError, pin_instructions, pin_tool_definition};
 use crate::registry::Registry;
 
 /// Why a served definition cannot be judged at all.
@@ -95,6 +105,17 @@ impl ToolsListVerdict {
             .enumerate()
             .filter(|(_, served)| served.verdict.is_visible())
             .map(|(position, _)| position)
+    }
+
+    /// One flag for each served definition, in the order they were served: `true` exactly
+    /// when the definition may be shown and called. This is what the gateway's list filter
+    /// takes from the check, so that a definition is shown only if this verdict says so.
+    #[must_use]
+    pub fn visible_flags(&self) -> Vec<bool> {
+        self.served
+            .iter()
+            .map(|served| served.verdict.is_visible())
+            .collect()
     }
 
     /// Whether the list matches the registered tools exactly: every definition visible and
@@ -183,5 +204,19 @@ impl Registry {
             served: verdicts,
             not_served,
         }
+    }
+
+    /// Whether `instructions` is the instruction block that the reviewers approved for
+    /// `backend`: the text, as the server sent it, has the pin recorded in the backend's
+    /// entry.
+    ///
+    /// `false` when the backend is not registered, when its entry records no pin (nobody
+    /// reviewed an instruction block for it, so a server that sends one is sending text no
+    /// reviewer saw), and when the pin of the text differs. The check never fails open.
+    #[must_use]
+    pub fn instructions_are_approved(&self, backend: &BackendName, instructions: &str) -> bool {
+        self.backend_by_name(backend)
+            .and_then(|entry| entry.instructions_pin.as_ref())
+            .is_some_and(|recorded| *recorded == pin_instructions(instructions))
     }
 }
