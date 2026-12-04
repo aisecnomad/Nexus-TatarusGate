@@ -13,6 +13,19 @@ products.
 
 Source: https://github.com/aisecnomad/Nexus-Symbiote (MIT licence).
 
+One file records Symbiote's outcomes rather than copying a Symbiote file. It
+is TatarusGate's shared descriptor contract from
+[pull request #12](https://github.com/aisecnomad/Nexus-TatarusGate/pull/12),
+byte for byte. Its `pin` values and refusals are what Symbiote's
+`runtime.tool_definition_digest` returns at the commit the file names.
+
+| File here | Source | Source commit | SHA-256 |
+|---|---|---|---|
+| `tool-descriptor-contract-388e0c8.json` | TatarusGate `tests/fixtures/contracts/symbiote-tool-pins/vectors.json` (#12); outcomes from Symbiote `76c28bebd417f8ea55000740bf7dd1e762b40a1a` | `388e0c888609402141d1ff94967239de0ef58394` | `791cbabc22b98d6de2a198f345a138ca1c3854488c57701ed148c7f37dfc3580` |
+
+When pull request #12 merges, the tests should read the shared fixture and
+this copy should go, so that the contract has one home.
+
 To refresh, copy the files from a reviewed Symbiote commit, update this table,
 and run `cargo test --workspace`. A reviewer checks the hashes against that
 commit.

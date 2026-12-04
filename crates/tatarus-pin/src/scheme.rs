@@ -61,12 +61,34 @@ impl fmt::Display for PinError {
 
 impl std::error::Error for PinError {}
 
+/// What a present `description: null` does to a digest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NullDescription {
+    /// Admission: MCP defines `description` as a string, so the tool stays
+    /// hidden.
+    Refuse,
+    /// Inventory: hashed as JSON `null`, as Nexus-Symbiote does.
+    Hash,
+}
+
 /// A computed pin: scheme, digest and the exact canonical text hashed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPin {
     /// Digest scheme name; the Registry stores it beside every digest.
     pub scheme: &'static str,
     /// SHA-256 of [`ToolPin::canonical`].
+    pub digest: Sha256Digest,
+    /// The canonical JSON that was hashed.
+    pub canonical: String,
+}
+
+/// A descriptor digest for matching an inventory or AgentBOM made by
+/// Nexus-Symbiote. It is not an admission pin; see [`inventory_fingerprint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryFingerprint {
+    /// Always [`TOOL_SCHEME`].
+    pub scheme: &'static str,
+    /// SHA-256 of [`InventoryFingerprint::canonical`].
     pub digest: Sha256Digest,
     /// The canonical JSON that was hashed.
     pub canonical: String,
@@ -83,10 +105,56 @@ pub struct ToolPin {
 /// One deliberate divergence, failing closed: `description: null` is refused
 /// here (Symbiote would hash a JSON `null`). MCP defines `description` as a
 /// string; a non-string has no agreed reading, so the tool stays hidden.
+/// [`inventory_fingerprint`] hashes it as Symbiote does (V10 `Split` in #1).
 ///
 /// # Errors
 /// [`PinError`]; the caller hides and denies the tool.
 pub fn tool_pin(descriptor: &Value) -> Result<ToolPin, PinError> {
+    let canonical = canonical_definition(descriptor, NullDescription::Refuse)?;
+    Ok(ToolPin {
+        scheme: TOOL_SCHEME,
+        digest: sha256(canonical.as_bytes()),
+        canonical,
+    })
+}
+
+/// The `rfc8785-jcs-v2` digest of a tool descriptor as Nexus-Symbiote
+/// computes it for an inventory or AgentBOM (V10 `Split` in #1).
+///
+/// It equals [`tool_pin`]'s digest for every descriptor that [`tool_pin`]
+/// accepts. It differs in one case: a present `description: null`, which
+/// Symbiote hashes as JSON `null` and admission refuses. A fingerprint
+/// therefore shows only that an inventory names this descriptor, never that
+/// the tool may be served or called, and its type cannot stand in for a
+/// [`ToolPin`]:
+///
+/// ```compile_fail,E0308
+/// use tatarus_canon::{Limits, parse};
+/// use tatarus_pin::{ToolPin, inventory_fingerprint};
+///
+/// fn admit(pin: ToolPin) -> ToolPin {
+///     pin
+/// }
+/// let descriptor = parse(br#"{"name":"lookup","description":null}"#, &Limits::default()).unwrap();
+/// admit(inventory_fingerprint(&descriptor).unwrap());
+/// ```
+///
+/// # Errors
+/// [`PinError`] for every descriptor Symbiote also refuses.
+pub fn inventory_fingerprint(descriptor: &Value) -> Result<InventoryFingerprint, PinError> {
+    let canonical = canonical_definition(descriptor, NullDescription::Hash)?;
+    Ok(InventoryFingerprint {
+        scheme: TOOL_SCHEME,
+        digest: sha256(canonical.as_bytes()),
+        canonical,
+    })
+}
+
+/// The canonical definition both digests hash.
+fn canonical_definition(
+    descriptor: &Value,
+    null_description: NullDescription,
+) -> Result<String, PinError> {
     let object = descriptor.as_object().ok_or(PinError::NotAnObject)?;
     if let Some(unknown) = object.keys().find(|k| !TOOL_FIELDS.contains(k)) {
         return Err(PinError::UnknownField(unknown.to_owned()));
@@ -98,14 +166,15 @@ pub fn tool_pin(descriptor: &Value) -> Result<ToolPin, PinError> {
         Some(_) => return Err(PinError::WrongType("name")),
     };
     let description = match object.get("description") {
-        None => String::new(),
-        Some(Value::String(s)) => s.clone(),
+        None => Value::String(String::new()),
+        Some(Value::String(s)) => Value::String(s.clone()),
+        Some(Value::Null) if null_description == NullDescription::Hash => Value::Null,
         Some(_) => return Err(PinError::WrongType("description")),
     };
 
     let mut definition = Object::new();
     insert(&mut definition, "name", Value::String(name))?;
-    insert(&mut definition, "description", Value::String(description))?;
+    insert(&mut definition, "description", description)?;
     if let Some(schema) = optional_object(object, "inputSchema")? {
         insert(&mut definition, "inputSchema", schema)?;
     }
@@ -124,13 +193,7 @@ pub fn tool_pin(descriptor: &Value) -> Result<ToolPin, PinError> {
         insert(&mut definition, "_meta", meta)?;
     }
 
-    let canonical =
-        canonical_string(&Value::Object(definition)).map_err(|_| PinError::Canonical)?;
-    Ok(ToolPin {
-        scheme: TOOL_SCHEME,
-        digest: sha256(canonical.as_bytes()),
-        canonical,
-    })
+    canonical_string(&Value::Object(definition)).map_err(|_| PinError::Canonical)
 }
 
 /// Parses untrusted descriptor bytes strictly, then pins them.
