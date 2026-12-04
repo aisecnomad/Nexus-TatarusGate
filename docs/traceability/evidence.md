@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 8 of 3,889 requirements have an entry (8 of 2,757 security-critical): 1 full and 7 partial, over 22 named tests.
+Branch `claude/confident-mayer-zdjd86`. 12 of 3,889 requirements have an entry (12 of 2,757 security-critical): 1 full and 11 partial, over 32 named tests.
 
 ## By section
 
@@ -21,7 +21,7 @@ Branch `claude/confident-mayer-zdjd86`. 8 of 3,889 requirements have an entry (8
 | Enforcement modes | MODE | 182 | 0 | 0 |
 | Request lifecycle | LIFE | 236 | 0 | 1 |
 | Identity and trust | IDN | 152 | 0 | 0 |
-| Delegation | DEL | 124 | 0 | 1 |
+| Delegation | DEL | 124 | 0 | 2 |
 | Authorization and policy | POL | 142 | 0 | 0 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
@@ -29,12 +29,12 @@ Branch `claude/confident-mayer-zdjd86`. 8 of 3,889 requirements have an entry (8
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
-| Supply chain and closed-loop governance | SUP | 138 | 0 | 1 |
+| Supply chain and closed-loop governance | SUP | 138 | 0 | 2 |
 | Revocation and kill switch | REV | 151 | 0 | 0 |
-| Key management | KEY | 146 | 0 | 0 |
+| Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 0 |
-| Deployment, availability and performance | DEP | 310 | 0 | 0 |
+| Deployment, availability and performance | DEP | 310 | 0 | 1 |
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
@@ -52,6 +52,18 @@ Partial; security-critical; components at level primitives.
 
 Tests:
 - `tatarus-mcp::lib::jsonrpc::tests::duplicate_members_are_refused_at_every_depth`
+
+### DEL-012: Issuer algorithm and keys are pinned; other, symmetric or none algorithms are refused
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A token whose header says `alg: none` has no signature segment and is refused when it is split (`EmptySegment`, or `SegmentCount` with two segments). A token that claims HS256 and carries an HMAC computed with the public key (raw bytes or SPKI) as the MAC key is refused under both the ES256 and the Ed25519 key (`InvalidLength`): verification uses the algorithm of the key the caller chose, never the header's, and the module has no MAC verification to be confused into.
+
+**Does not show.** That a token whose header names a different algorithm is refused. The test shows the opposite at this level: a token with an EdDSA header, signed by an ES256 key, verifies under that key, because the primitive does not read the header (its module documentation says the caller must check that `alg` names the algorithm of the key). No code in the workspace makes that check, because the Token Service and the PEP, which would, are built to the level of primitives only. Nor is it shown that an issuer's keys are pinned: choosing the key is the caller's job too.
+
+Tests:
+- `tatarus-crypto::lib::jws::tests::an_unsigned_token_is_refused_whatever_its_header_says`
+- `tatarus-crypto::lib::jws::tests::the_algorithm_is_the_keys_and_the_header_cannot_change_it`
 
 ### DEL-084: Two reviewers sign stateIsolation with the entry's grants
 
@@ -134,6 +146,47 @@ Tests:
 - `tatarus-registry::suite::load::another_file_with_the_same_version_is_refused`
 - `tatarus-registry::suite::load::a_file_that_fails_validation_does_not_advance_the_version`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
+
+### SUP-108: The Registry stores the scheme's name beside every digest
+
+Partial; security-critical; components at level library.
+
+**Shows.** The two kinds of digest the Registry holds for a tool and for a backend's instructions are a `Pin`, a struct of the scheme name and the digest, and every pin the crate makes carries `rfc8785-jcs-v2`. A tool pin or an instructions pin whose scheme is another name (`rfc8785-jcs-v1`, `sha1`) is refused even when its digest is right.
+
+**Does not show.** The third digest, `Registry::digest`, the SHA-256 of the signed file, is held and passed to the version guard with no scheme name beside it (read in `registry.rs`, not tested). A test that a pin with an empty scheme name is refused is missing; the refusal shown is for two named schemes.
+
+Tests:
+- `tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest`
+- `tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current`
+- `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
+- `tatarus-registry::suite::validation::an_instruction_pin_in_another_scheme_is_refused`
+
+### KEY-018: Each key in the key manager is usable by exactly one workload identity
+
+Partial; security-critical; components at level library.
+
+**Shows.** The key manager's access policy is a predicate (`permits_root`, `permits_master`). Over the ten workload identities the policy names, one for each of the root key classes and derivation masters, each key is permitted to exactly one of them, its own, and refused to the other nine; a caller the policy does not name is refused for the issuer root key.
+
+**Does not show.** That a request is refused for every caller the policy does not name: a stranger is tried against one key only. That anything calls the predicate on a request: there is no key manager service (the component is at level library), and the identity of the caller is whatever the caller passes in, not one authenticated by mTLS.
+
+Tests:
+- `tatarus-crypto::lib::keymanager::tests::each_key_is_usable_by_exactly_its_own_workload`
+
+### DEP-058: A Receipt WAL write is acknowledged by a quorum
+
+Partial; security-critical; components at level library.
+
+**Shows.** The writer counts an acknowledgement only when it names the digest of the record and comes from the replica of its slot; with three replicas it needs two. Against three real replica servers on loopback, a write is acknowledged by at least two distinct replicas and reaches all three; with one replica stopped it still succeeds with exactly the two others; with two stopped it fails with `NoQuorum` (fewer acknowledgements than the two needed) within the deadline plus a margin and is reported as `RecordUnavailable`, an outage, not a success.
+
+**Does not show.** Anything about deployment: the replicas are servers inside one test process on loopback, not on separate hosts or failure domains. A quorum here is a durability rule, not consensus (the crate says so): two replicas can hold a record the third lacks, and no test shows that a later read sees a record that only a quorum acknowledged. The Receipt WAL as a service of the platform is not built.
+
+Tests:
+- `tatarus-wal::lib::client::tests::two_acknowledgements_for_the_digest_reach_a_quorum_of_two`
+- `tatarus-wal::lib::client::tests::an_acknowledgement_for_another_digest_does_not_count_and_fails_the_slot`
+- `tatarus-wal::lib::client::tests::two_failures_of_three_make_a_quorum_of_two_impossible`
+- `tatarus-wal::suite::e2e::a_write_is_durable_on_a_quorum_and_reaches_every_replica`
+- `tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped`
+- `tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
