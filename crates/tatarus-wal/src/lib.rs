@@ -19,7 +19,7 @@
 //!   replica's store with its indexes.
 //! - [`server`], [`wire`] and [`client`]: the replica's three endpoints on
 //!   mutual TLS and the quorum client that writes to them.
-//! - [`reconcile`]: the pure function that finds an intent with no outcome,
+//! - [`reconcile()`]: the pure function that finds an intent with no outcome,
 //!   a token with no request, and the other things the records say about
 //!   each other.
 //!
