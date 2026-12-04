@@ -7,8 +7,9 @@ set -euo pipefail
 
 dest="${1:?usage: fetch_agentgateway.sh <dest-file>}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=agentgateway.lock
-source "$here/agentgateway.lock"
+# shellcheck source=read_lock.sh
+source "$here/read_lock.sh"
+read_lock "$here/agentgateway.lock" AGENTGATEWAY_
 
 url="https://github.com/agentgateway/agentgateway/releases/download/${AGENTGATEWAY_VERSION}/${AGENTGATEWAY_ASSET}"
 

@@ -139,8 +139,9 @@ jobs:
         id: pins
         run: |
           set -euo pipefail
-          # shellcheck disable=SC1091
-          source tools/ci/release.lock
+          # shellcheck source=tools/ci/read_lock.sh
+          source tools/ci/read_lock.sh
+          read_lock tools/ci/release.lock RELEASE_
           {
             echo "repository=$RELEASE_SOURCE_REPOSITORY"
             echo "builder=$RELEASE_BUILDER_ID"
