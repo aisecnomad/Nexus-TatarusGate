@@ -12,9 +12,9 @@ use tatarus_canon::{Limits, Value, parse};
 use tatarus_crypto::{Ed25519Signer, KeyedHasher, sha256};
 use tatarus_dataflow::{ActionClass, Effect, Taint, Zone};
 use tatarus_engine::{
-    Answer, ApprovalEvidence, Backend, BackendAnswer, CallHandle, Caller, ChainWal, Direction,
-    Engine, EngineConfig, FastPath, FastVerdict, Handled, MintAnswer, MintApproval, Ports,
-    TokenService, ToolCall, ToolEntry,
+    Answer, ApprovalEvidence, Autonomy, Backend, BackendAnswer, CallHandle, Caller, ChainWal,
+    Direction, Engine, EngineConfig, FastPath, FastVerdict, FreshnessLevel, Handled, MintAnswer,
+    MintApproval, Ports, SecurityState, TokenService, ToolCall, ToolEntry,
 };
 use tatarus_policy::{ANNOTATION_SEMANTICS_V1, BundleSource, BundleStore, NoAdvisor, PolicyBundle};
 use tatarus_receipt::{DispatchIntent, EnforcementMode, Outcome, rfc3339_millis, sign_checkpoint};
@@ -187,6 +187,8 @@ pub(crate) fn run(out: &Path) -> Result<String, Failure> {
         txn: "txn-demo".into(),
         actor_chain: vec!["agent:assistant".into()],
         trace_id: None,
+        // The demo wire is destructive, which only L4 and L5 may ask for.
+        autonomy: Autonomy::L4,
     };
     let body = |tool: &str, args: &str| {
         format!(
@@ -209,6 +211,10 @@ pub(crate) fn run(out: &Path) -> Result<String, Failure> {
             header_name: None,
             caller: caller.clone(),
             approval,
+            security: SecurityState {
+                revocation_list_seq: 1,
+                freshness: FreshnessLevel::Fresh,
+            },
             deadline_ms: now.saturating_add(30_000),
         };
         let mut ports = Ports {

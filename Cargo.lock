@@ -1450,6 +1450,7 @@ dependencies = [
  "tatarus-pin",
  "tatarus-policy",
  "tatarus-receipt",
+ "tatarus-revocation",
  "thiserror",
 ]
 

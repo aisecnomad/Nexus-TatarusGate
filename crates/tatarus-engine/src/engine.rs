@@ -19,7 +19,8 @@ use tatarus_approval::{ApprovalSubject, shape_digest};
 use tatarus_canon::{Limits, Object, Value, canonical_bytes, parse};
 use tatarus_crypto::{KeyedHasher, Sha256Digest, constant_time_eq, random_array, sha256};
 use tatarus_dataflow::{
-    CallFacts, ProvenanceIndex, Taint, TaintRule, TaintVerdict, Zone, evaluate as taint_rules,
+    ActionClass, Autonomy, CallFacts, Effect, ProvenanceIndex, Taint, TaintRule, TaintVerdict,
+    Zone, evaluate as taint_rules,
 };
 use tatarus_pin::{ApprovedItem, CallRefusal, ItemKey, PinVerifier, tool_pin};
 use tatarus_policy::{
@@ -30,6 +31,7 @@ use tatarus_receipt::{
     DispatchIntent, EnforcementMode, Event, InspectionDepth, MintHold, Outcome, ReceiptFields,
     rfc3339_millis,
 };
+use tatarus_revocation::{ActionClass as LadderClass, FreshnessLevel, permits};
 
 use crate::error::{CallerError, Reason, Stage};
 use crate::ports::{
@@ -44,6 +46,13 @@ pub const RULE_TAINT_EXFILTRATION: &str = "taint::exfiltration";
 pub const RULE_TAINT_MUTATION: &str = "taint::mutation";
 /// Rule id of the hold raised when fast-path inspection is unsure.
 pub const RULE_INSPECTION_UNSURE: &str = "inspection::unsure";
+/// Floor hold on every destructive call (specification, *High-impact
+/// actions*: "Destructive calls always need approval").
+pub const RULE_EFFECT_DESTRUCTIVE: &str = "effect::destructive";
+/// Receipt label for a refusal by the autonomy floor. Never shown to callers.
+const RULE_AUTONOMY_FLOOR: &str = "autonomy::effect-floor";
+/// Receipt label for a refusal by the freshness ladder. Never shown to callers.
+const RULE_FRESHNESS_LADDER: &str = "freshness::ladder";
 
 /// Node configuration.
 #[derive(Debug, Clone)]
@@ -73,6 +82,25 @@ pub struct Caller {
     pub actor_chain: Vec<String>,
     /// Trace id.
     pub trace_id: Option<String>,
+    /// The calling agent's autonomy level: the more restrictive of what its
+    /// AgentBOM requested and what its signed grant allows. The enforcement
+    /// point sets it from a verified grant, and sets `L1` when no valid
+    /// grant exists, because an unsigned value counts as the most dangerous.
+    pub autonomy: Autonomy,
+}
+
+/// The node's revocation state when gates 1 to 3 checked this call. The
+/// enforcement point takes it from its verified heartbeat
+/// (`tatarus_revocation::FreshnessMonitor`). It travels with the call, so the
+/// Engine decides on, and records, the state the call was checked against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecurityState {
+    /// Sequence number of the revocation list the node holds. The dispatch
+    /// intent records it, so reconciliation can show which list was in force.
+    pub revocation_list_seq: u64,
+    /// Position on the degradation ladder (specification, *Freshness and the
+    /// degradation ladder*).
+    pub freshness: FreshnessLevel,
 }
 
 /// Approval evidence for a retried call. Build it only from a ticket the
@@ -115,6 +143,8 @@ pub struct ToolCall<'a> {
     pub caller: Caller,
     /// Approval evidence, on a retry after approval.
     pub approval: Option<ApprovalEvidence>,
+    /// The node's revocation state for this call.
+    pub security: SecurityState,
     /// Call deadline, Unix ms.
     pub deadline_ms: u64,
 }
@@ -593,6 +623,33 @@ impl Engine {
         trail: &mut Trail,
     ) -> Result<Vec<Hold>, Answer> {
         let e = |r: Reason| Answer::Fail(self.err(call, r, Stage::Authorize));
+
+        // The autonomy floor (specification, *High-impact actions*): L1 and
+        // L2 may use read-only tools, L3 may also write, and only L4 and L5
+        // may ask for a destructive call. A refusal, so it comes before the
+        // freshness check and is never turned into a 503.
+        let needed = match v.entry.effect {
+            Effect::Destructive => Autonomy::L4,
+            Effect::Additive => Autonomy::L3,
+            Effect::ReadOnly if v.entry.classes.contains(&ActionClass::CodeExecution) => {
+                Autonomy::L3
+            }
+            Effect::ReadOnly => Autonomy::L1,
+        };
+        if call.caller.autonomy < needed {
+            trail.deciding_rule = Some(RULE_AUTONOMY_FLOOR.to_owned());
+            return Err(e(Reason::PolicyDenied));
+        }
+
+        // The freshness ladder. A node that cannot hear the Revocation
+        // service gives up capability in steps; a refused step is an outage
+        // (503 with Retry-After), never a refusal.
+        let live = self.trees.contains_key(&call.caller.txn);
+        if !permits(call.security.freshness, ladder_class(&v.entry, live)) {
+            trail.deciding_rule = Some(RULE_FRESHNESS_LADDER.to_owned());
+            return Err(e(Reason::DependencyUnavailable));
+        }
+
         let bundle = self
             .policy
             .current()
@@ -652,7 +709,7 @@ impl Engine {
             // wired, no record counts as in scope (the restrictive reading).
             record_in_task_scope: false,
             internal_record: v.entry.classes.is_empty(),
-            autonomy: tatarus_dataflow::Autonomy::L3,
+            autonomy: call.caller.autonomy,
         };
         if let TaintVerdict::RequireApproval(rules) = taint_rules(&taint, &facts) {
             for r in rules {
@@ -667,6 +724,15 @@ impl Engine {
                     source: HoldSource::Floor,
                 });
             }
+        }
+        // Destructive calls always need approval, whatever team policy says.
+        if v.entry.effect == Effect::Destructive {
+            holds.push(Hold {
+                rule_id: rule(RULE_EFFECT_DESTRUCTIVE),
+                approvers: ApproverSpec::Subject,
+                min_approvers: 1,
+                source: HoldSource::Floor,
+            });
         }
         Ok(holds)
     }
@@ -808,7 +874,7 @@ impl Engine {
             idempotency_key: idempotency_key(&v.arguments),
             registry_entry_version: v.entry.entry_version,
             bundle_version: run.trail.bundle_version.unwrap_or(0),
-            revocation_list_seq: 0,
+            revocation_list_seq: call.security.revocation_list_seq,
             deadline_ms: call.deadline_ms,
         };
         // No record, no action covers "a high-impact call, an approved action
@@ -1042,6 +1108,24 @@ fn policy_context(
 }
 
 /// Rule ids built from constants above; they are valid by construction.
+/// Where a call sits on the freshness ladder. Every tool with an action
+/// class or a destructive effect is high-impact. A call on a tree this
+/// Engine has not opened counts as starting a new tree.
+fn ladder_class(entry: &ToolEntry, live_tree: bool) -> LadderClass {
+    if entry.high_impact() {
+        LadderClass::HighImpact
+    } else if !live_tree {
+        LadderClass::NewDelegation
+    } else {
+        match entry.effect {
+            Effect::ReadOnly => LadderClass::ReadOnlyTool,
+            // No action class: an additive write to an internal record.
+            Effect::Additive => LadderClass::AdditiveInternalWrite,
+            Effect::Destructive => LadderClass::Write,
+        }
+    }
+}
+
 fn rule(id: &str) -> RuleId {
     #[allow(clippy::expect_used)]
     RuleId::new(id).expect("constant rule id is valid")

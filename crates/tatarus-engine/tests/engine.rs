@@ -183,6 +183,10 @@ struct World {
     wal: ChainWal,
     tokens: Tokens,
     backend: Upstream,
+    /// The calling agent's granted autonomy.
+    autonomy: Autonomy,
+    /// The node's revocation state.
+    security: SecurityState,
 }
 
 fn descriptor(name: &str, description: &str) -> Value {
@@ -257,6 +261,18 @@ fn world(pass_tainted: bool) -> World {
             Zone::Z2,
             false,
         ),
+        // No action class: an additive write to an internal record.
+        entry("add_note", Effect::Additive, &[], Zone::Z2, false),
+        // Destructive, and no team rule holds it.
+        entry("delete_note", Effect::Destructive, &[], Zone::Z2, false),
+        // Read-only, but it runs code.
+        entry(
+            "run_report",
+            Effect::ReadOnly,
+            &[ActionClass::CodeExecution],
+            Zone::Z2,
+            false,
+        ),
     ];
     let mut live = Vec::new();
     for t in tools {
@@ -274,6 +290,11 @@ fn world(pass_tainted: bool) -> World {
         wal: ChainWal::new(Ed25519Signer::from_seed(&[7; 32]).unwrap()),
         tokens: Tokens::default(),
         backend: Upstream::default(),
+        autonomy: Autonomy::L4,
+        security: SecurityState {
+            revocation_list_seq: 41,
+            freshness: FreshnessLevel::Fresh,
+        },
     }
 }
 
@@ -284,6 +305,7 @@ fn caller() -> Caller {
         txn: "txn-1".into(),
         actor_chain: vec!["agent:planner".into()],
         trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
+        autonomy: Autonomy::L4,
     }
 }
 
@@ -309,8 +331,12 @@ impl World {
             body,
             header_method: Some("tools/call"),
             header_name,
-            caller: caller(),
+            caller: Caller {
+                autonomy: self.autonomy,
+                ..caller()
+            },
             approval,
+            security: self.security,
             deadline_ms: T0 + 30_000,
         };
         let mut ports = Ports {
@@ -319,6 +345,32 @@ impl World {
             tokens: &mut self.tokens,
             backend: &mut self.backend,
             advisor,
+        };
+        self.engine.handle_tool_call(&call, &mut ports, T0)
+    }
+
+    /// A call on another delegation tree.
+    fn call_on_tree(&mut self, txn: &str, body: &[u8]) -> Handled {
+        let call = ToolCall {
+            server: SERVER,
+            body,
+            header_method: Some("tools/call"),
+            header_name: None,
+            caller: Caller {
+                txn: txn.into(),
+                autonomy: self.autonomy,
+                ..caller()
+            },
+            approval: None,
+            security: self.security,
+            deadline_ms: T0 + 30_000,
+        };
+        let mut ports = Ports {
+            fast_path: &mut self.fast,
+            wal: &mut self.wal,
+            tokens: &mut self.tokens,
+            backend: &mut self.backend,
+            advisor: &mut NoAdvisor,
         };
         self.engine.handle_tool_call(&call, &mut ports, T0)
     }
@@ -422,6 +474,7 @@ fn drifted_tool_is_uncallable_and_stale_pins_are_an_outage() {
         header_name: None,
         caller: caller(),
         approval: None,
+        security: late.security,
         deadline_ms: T0 + 630_000,
     };
     let mut ports = Ports {
@@ -496,6 +549,7 @@ fn a_tree_without_a_taint_record_is_treated_as_fully_tainted() {
             ..caller()
         },
         approval: None,
+        security: w.security,
         deadline_ms: T0 + 30_000,
     };
     let mut ports = Ports {
@@ -623,7 +677,9 @@ fn approve(tokens: &mut Tokens, h: &Handled, nonce: [u8; 32], expires: u64) -> A
             approver: caller().sub,
             approver_kind: PrincipalKind::Human,
             rule_id: rule.clone(),
-            entry_code: None,
+            // Typed from the independent notice. Entry mode applies to two
+            // approvals and to destructive and financial calls.
+            entry_code: Some(key.code(&ticket.h()).to_string()),
         };
         let standing = ApproverStanding {
             active: true,
@@ -690,7 +746,10 @@ fn approval_covers_exactly_the_request_that_is_sent() {
     assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
     assert_eq!(
         w.tokens.approved.last().unwrap(),
-        &vec!["payments::wires-need-approval".to_owned()]
+        &vec![
+            RULE_EFFECT_DESTRUCTIVE.to_owned(),
+            "payments::wires-need-approval".to_owned()
+        ]
     );
 }
 
@@ -801,17 +860,17 @@ fn the_mint_refuses_a_request_the_approvers_did_not_sign() {
     );
     assert!(w.backend.sent.is_empty());
     // The ticket is void now, so the signed request cannot use it either.
+    let Answer::Hold { request, .. } = &held.answer else {
+        panic!("{:?}", held.answer)
+    };
     let evidence = ApprovalEvidence {
-        approved_h: match &held.answer {
-            Answer::Hold { request, .. } => request
-                .subject([2; 32], T0 + 900_000, None)
-                .digest()
-                .unwrap(),
-            other => panic!("{other:?}"),
-        },
+        approved_h: request
+            .subject([2; 32], T0 + 900_000, None)
+            .digest()
+            .unwrap(),
         ticket_nonce: [2; 32],
         ticket_expires_at_ms: T0 + 900_000,
-        rules: vec![RuleId::new("payments::wires-need-approval").unwrap()],
+        rules: request.holds.iter().map(|h| h.rule_id.clone()).collect(),
         preview_digest: None,
     };
     assert_eq!(
@@ -930,6 +989,9 @@ fn high_impact_writes_intent_then_outcome_and_the_chain_verifies() {
     );
     assert_eq!(w.tokens.reported.len(), 1);
     assert_eq!(w.tokens.minted[0].shape_digest.len(), 71);
+    // The intent records the revocation list the node held (WP-EN1).
+    assert_eq!(w.tokens.minted[0].revocation_list_seq, 41);
+    assert!(intent.contains("\"revocation_list_seq\":41"), "{intent}");
 }
 
 #[test]
@@ -1058,4 +1120,151 @@ fn rejected_backend_calls_are_inspected_and_recorded_as_rejected() {
             ..
         }
     ));
+}
+
+// ------------------------------------------- autonomy and freshness (WP-EN1)
+
+fn reason_of(h: &Handled) -> Option<Reason> {
+    match &h.answer {
+        Answer::Fail(e) => Some(e.reason),
+        Answer::Hold { error, .. } => Some(error.reason),
+        Answer::Forward { .. } => None,
+    }
+}
+
+#[test]
+fn autonomy_decides_which_effects_an_agent_may_use() {
+    // Specification, High-impact actions: L1 and L2 read; L3 may also write;
+    // only L4 and L5 may ask for a destructive call.
+    let mut w = world(false);
+    let read = body("balance", "{}");
+    let note = body("add_note", r#"{"text":"called back"}"#);
+    let code = body("run_report", "{}");
+    let wire = body("wire", r#"{"amount":"5.00"}"#);
+
+    w.autonomy = Autonomy::L2;
+    assert_eq!(reason_of(&w.call(&read, None)), None);
+    for refused in [&note, &code, &wire] {
+        let h = w.call(refused, None);
+        assert_eq!(reason_of(&h), Some(Reason::PolicyDenied));
+        assert_eq!(fail(&h).http_status(), 403);
+    }
+
+    w.autonomy = Autonomy::L3;
+    assert_eq!(reason_of(&w.call(&note, None)), None);
+    assert_eq!(reason_of(&w.call(&code, None)), None);
+    assert_eq!(reason_of(&w.call(&wire, None)), Some(Reason::PolicyDenied));
+
+    w.autonomy = Autonomy::L4;
+    assert_eq!(
+        reason_of(&w.call(&wire, None)),
+        Some(Reason::ApprovalRequired)
+    );
+    assert_eq!(w.backend.sent.len(), 3, "the read, the note and the report");
+}
+
+#[test]
+fn an_approval_does_not_lift_the_autonomy_floor() {
+    let mut w = world(false);
+    let (wire, ev) = approved_wire(&mut w);
+    w.autonomy = Autonomy::L3;
+    assert_eq!(
+        reason_of(&w.call(&wire, Some(ev))),
+        Some(Reason::PolicyDenied)
+    );
+    assert!(w.backend.sent.is_empty() && w.tokens.minted.is_empty());
+}
+
+#[test]
+fn a_destructive_call_is_held_even_when_team_policy_permits_it() {
+    // "Destructive calls always need approval." The team policy permits
+    // every tool and has no rule for `delete_note`.
+    let mut w = world(false);
+    let delete = body("delete_note", r#"{"id":"n-1"}"#);
+    let held = w.call(&delete, None);
+    let Answer::Hold { request, .. } = &held.answer else {
+        panic!("{:?}", held.answer)
+    };
+    let rules: Vec<String> = request
+        .holds
+        .iter()
+        .map(|h| h.rule_id.to_string())
+        .collect();
+    assert_eq!(rules, vec![RULE_EFFECT_DESTRUCTIVE.to_owned()]);
+    assert!(w.backend.sent.is_empty());
+
+    let ev = approve(&mut w.tokens, &held, [3; 32], T0 + 900_000);
+    let h = w.call(&delete, Some(ev));
+    assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+    assert_eq!(w.backend.sent.len(), 1);
+}
+
+#[test]
+fn a_restricted_node_refuses_high_impact_and_new_trees_but_still_reads() {
+    for level in [FreshnessLevel::Restricted, FreshnessLevel::Paged] {
+        let mut w = world(false);
+        let (wire, ev) = approved_wire(&mut w);
+        w.security.freshness = level;
+
+        // High-impact, even approved: an outage, not a refusal.
+        let h = w.call(&wire, Some(ev));
+        let e = fail(&h).clone();
+        assert_eq!(
+            (e.reason, e.http_status()),
+            (Reason::DependencyUnavailable, 503)
+        );
+        assert!(e.retry_after_secs.is_some());
+        assert!(w.backend.sent.is_empty() && w.tokens.minted.is_empty());
+        assert!(!w.wal.jsonl().contains("\"event\":\"dispatch_intent\""));
+
+        // Reads and additive internal writes on a live tree still run.
+        assert_eq!(reason_of(&w.call(&body("balance", "{}"), None)), None);
+        assert_eq!(
+            reason_of(&w.call(&body("add_note", r#"{"text":"t"}"#), None)),
+            None
+        );
+        // A non-additive write is refused, and so is a tree the node never
+        // saw: starting a tree is a new delegation.
+        let delete = w.call(&body("delete_note", r#"{"id":"n-1"}"#), None);
+        assert_eq!(reason_of(&delete), Some(Reason::DependencyUnavailable));
+        let unseen = w.call_on_tree("txn-unseen", &body("balance", "{}"));
+        assert_eq!(reason_of(&unseen), Some(Reason::DependencyUnavailable));
+        w.chain_verifies();
+    }
+}
+
+#[test]
+fn a_contained_node_runs_only_reads_on_live_trees() {
+    let mut w = world(false);
+    w.security.freshness = FreshnessLevel::Contained;
+    assert_eq!(reason_of(&w.call(&body("balance", "{}"), None)), None);
+    let note = w.call(&body("add_note", r#"{"text":"t"}"#), None);
+    assert_eq!(reason_of(&note), Some(Reason::DependencyUnavailable));
+    assert_eq!(fail(&note).http_status(), 503);
+    assert_eq!(w.backend.sent.len(), 1);
+}
+
+#[test]
+fn a_fresh_or_warning_node_refuses_nothing_for_freshness() {
+    for level in [FreshnessLevel::Fresh, FreshnessLevel::Warning] {
+        let mut w = world(false);
+        w.security.freshness = level;
+        let (wire, ev) = approved_wire(&mut w);
+        let h = w.call(&wire, Some(ev));
+        assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+    }
+}
+
+#[test]
+fn an_autonomy_refusal_is_not_turned_into_an_outage_by_staleness() {
+    // Invariant 1: a refusal and an outage never become each other. A
+    // stale node still refuses what autonomy forbids, with 403.
+    let mut w = world(false);
+    w.autonomy = Autonomy::L1;
+    w.security.freshness = FreshnessLevel::Contained;
+    let h = w.call(&body("wire", r#"{"amount":"5.00"}"#), None);
+    assert_eq!(
+        (reason_of(&h), fail(&h).http_status()),
+        (Some(Reason::PolicyDenied), 403)
+    );
 }

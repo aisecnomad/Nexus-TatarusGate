@@ -16,7 +16,8 @@ mod wal;
 
 pub use engine::{
     Answer, ApprovalEvidence, Caller, Engine, EngineConfig, Handled, HoldRequest, Ports,
-    RULE_INSPECTION_UNSURE, RULE_TAINT_EXFILTRATION, RULE_TAINT_MUTATION, ToolCall,
+    RULE_EFFECT_DESTRUCTIVE, RULE_INSPECTION_UNSURE, RULE_TAINT_EXFILTRATION, RULE_TAINT_MUTATION,
+    SecurityState, ToolCall,
 };
 pub use error::{
     CallerError, DEFAULT_RETRY_AFTER_SECS, FailureKind, JSONRPC_HEADER_MISMATCH,
@@ -28,4 +29,6 @@ pub use ports::{
     MintApproval, TokenService, WalUnavailable,
 };
 pub use registry::{Registry, ToolEntry, class_name};
+pub use tatarus_dataflow::Autonomy;
+pub use tatarus_revocation::FreshnessLevel;
 pub use wal::ChainWal;

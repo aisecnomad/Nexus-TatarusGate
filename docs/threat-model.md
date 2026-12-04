@@ -114,10 +114,23 @@ These are open unless marked fixed; each names its work package in [`work-packag
 - Fix: rule 12's own answer, narrowing on typed grants (tool, resource, action, constraints) carried along the path. This needs the claim set from the missing Configuration tab (Q-2), so it goes to the maintainer as a specification question before WP-TS1 builds on it.
 - Maps to: CWE-269 (improper privilege management).
 
-**[Medium | High] The Engine fixes the agent's autonomy at L3.**
+**[High | High] Destructive calls ran without approval whenever team policy permitted them. Fixed.**
+- Where: `engine.rs`, `authorize`. Holds came only from Cedar policy and the taint rules.
+- Attack: a team policy permits a destructive tool and has no `require_approval` rule for it, by mistake or on purpose. The call is minted and sent with no person in the loop. The specification makes this a platform rule, so a team cannot weaken it: "Destructive calls always need approval, and only agents at L4 or L5 may ask" (*High-impact actions*). Delegation rule 11 gives a destructive tool its own scope that only an approved token carries.
+- Evidence: ✔ `engine.rs::a_destructive_call_is_held_even_when_team_policy_permits_it` registers `delete_note` (destructive, no class). The team policy permits every tool and has no rule for it. The test fails when the floor hold is disabled, because the call is forwarded, and passes with it.
+- Fixed on this branch: `authorize` adds a floor hold, `effect::destructive`, approved by the user, to every destructive call. Team or group holds come on top of it. The approval must name it, like every other hold.
+- Residual risk: the destructive scope at the backend (rule 11, "the backend, or the enforcement point in front of it, refuses the tool without it") needs the Token Service (WP-TS1).
+- Maps to: CWE-862 (missing authorization); OWASP Agentic: excessive agency.
+
+**[Medium | High] The Engine fixed the agent's autonomy at L3. Fixed.**
 - Where: `crates/tatarus-engine/src/engine.rs`, `authorize` (`autonomy: Autonomy::L3`).
-- Attack: today it is harmless. The only rule that reads autonomy is the mutation exemption, and that also needs `record_in_task_scope`, which the Engine hard-codes to `false`. Once task-scope checks land (WP-PO4), an L1 or L2 agent would get the additive-write exemption meant for L3+.
-- Fix: carry the autonomy level from the verified token or the Registry into `Caller`, and add a test that an L2 agent writing in-scope records is held. This must land with or before WP-PO4.
+- Attack: the mutation exemption reads autonomy. Once task-scope checks land (WP-PO4), an L1 or L2 agent would have got the additive-write exemption meant for L3 and above. The specification also limits effects by autonomy (*High-impact actions*): L1 and L2 may use read-only tools, L3 may also write, and only L4 and L5 may ask for a destructive call. Nothing enforced that.
+- Fixed on this branch:
+  - `Caller.autonomy` carries the level from the agent's signed grant. The enforcement point sets it to the more restrictive of what was requested and what was granted, and to `L1` when no valid grant exists.
+  - `authorize` refuses a call whose effect needs a higher level, with 403 `policy_denied`, before anything else runs. This includes a read-only tool in the code-execution class. The taint rules read the same value.
+  - An approval does not lift the floor.
+- Residual risk: the Engine trusts the level the enforcement point passes, as it trusts the rest of `Caller`. Verifying the signed grant belongs to Registry and AgentBOM verification, which is not yet a work package (`work-packages.md`).
+- Verify: ✔ `autonomy_decides_which_effects_an_agent_may_use`, `an_approval_does_not_lift_the_autonomy_floor` and `an_autonomy_refusal_is_not_turned_into_an_outage_by_staleness` fail when the floor is disabled and pass with it.
 
 **[Medium once keys can be enrolled; Low today | High] An Ed25519 public key may be a small-order point, which verifies signatures nobody made.**
 - Where: `crates/tatarus-crypto/src/lib.rs`, `Ed25519PublicKey`. The field is public, `from_spki_der` checks only the DER prefix and the length, and `verify` calls RFC 8032 verification, which does not exclude these keys.
@@ -136,13 +149,22 @@ These are open unless marked fixed; each names its work package in [`work-packag
 - Owner: lands when the decision crates move onto the shared foundation (item B in #1), which already refuses these keys. If B is not settled before enrolment work starts, apply the fix-now change here first.
 - Maps to: CWE-347.
 
-**[Medium | High] The Engine neither checks revocation nor reads freshness, and the dispatch intent records `revocation_list_seq: 0`.**
+**[Medium | High] The Engine read no freshness, and the dispatch intent recorded `revocation_list_seq: 0`. Fixed in the library.**
 - Where: `engine.rs`, `handle_tool_call` and `dispatch`.
 - Impact:
-  - The specification has gate 7 check revocation again on an approval retry. Nothing on the Engine path does that today, so it depends entirely on an enforcement point that does not exist yet.
-  - Reconciliation cannot prove which revocation list was in force at dispatch.
-  - 01JYWyP1 rated this Medium in [#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7395985809). I agree, and have raised it from Low.
-- Fix: pass the enforcement point's held list sequence and freshness state in `ToolCall`. Deny when the list is stale past the ladder, and record the sequence in the intent (WP-EN1).
+  - A node that cannot hear the Revocation service must give up capability in steps (*Freshness and the degradation ladder*). Nothing on the Engine path did, so it depended entirely on an enforcement point that does not exist yet.
+  - Reconciliation could not prove which revocation list was in force at dispatch.
+  - 01JYWyP1 rated this Medium in [#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7395985809).
+- Fixed on this branch:
+  - `ToolCall.security` carries the node's revocation state when gates 1 to 3 checked the call: the list sequence and the ladder level from the verified heartbeat.
+  - `authorize` applies the ladder with `tatarus_revocation::permits`, the same function the revocation crate uses, so there is one ladder. Restricted and Paged refuse high-impact calls, writes that are not additive internal writes, and calls on a tree this Engine has not opened. Contained also refuses additive writes. A refused step answers 503 `dependency_unavailable` with Retry-After, as the specification's status table requires for a stale node, and writes no intent and mints nothing.
+  - The dispatch intent records the sequence.
+  - The autonomy floor runs first, so a call autonomy forbids gets 403 even on a stale node (invariant 1).
+- Residual risk:
+  - The Engine trusts the state the enforcement point passes. A gateway that reports `Fresh` while stale defeats the ladder, so the heartbeat check (`FreshnessMonitor`) and authenticated time (WP-RV3) must run in the enforcement point.
+  - On an approval retry, the specification has the node check the revocation list again. That is gate 2, in the enforcement point. The Engine records the sequence it was given and does not consult the list itself. The Token Service also voids a ticket when a revocation reaches it (`VoidReason::Revoked`), which needs WP-TS1.
+  - Partition mode is not modelled.
+- Verify: ✔ `a_restricted_node_refuses_high_impact_and_new_trees_but_still_reads` and `a_contained_node_runs_only_reads_on_live_trees` fail when the ladder check is disabled and pass with it. `high_impact_writes_intent_then_outcome…` fails when the sequence is hard-coded to 0.
 
 **[Low | High] Engine receipts are the native chain, not `runtime-receipt/v1`.**
 - Where: `engine.rs` writes the native receipt chain. `crates/tatarus-receipt/src/v1.rs` maps to `runtime-receipt/v1`, but the Engine does not emit it.
