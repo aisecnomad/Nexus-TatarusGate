@@ -15,5 +15,11 @@ path = "src/lib.rs"
 name = "security-regression"
 path = "src/main.rs"
 
+[dependencies]
+tatarusgate-types = { path = "../../crates/tatarusgate-types" }
+tatarusgate-policy = { path = "../../crates/tatarusgate-policy" }
+tatarusgate-token = { path = "../../crates/tatarusgate-token" }
+tatarusgate-engine = { path = "../../crates/tatarusgate-engine" }
+
 [lints]
 workspace = true
