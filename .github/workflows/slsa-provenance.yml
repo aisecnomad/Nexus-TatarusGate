@@ -52,9 +52,9 @@ jobs:
     name: Sign the provenance (pinned SLSA generic generator)
     needs: [build]
     permissions:
-      actions: read
-      id-token: write
-      contents: read
+      actions: read # the generator reads the build job's artifact
+      id-token: write # Sigstore keyless signing of the attestation
+      contents: read # the generator checks out nothing else
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@f7dd8c54c2067bafc12ca7a55595d5ee9b75204a # v2.1.0
     with:
       base64-subjects: ${{ needs.build.outputs.hashes }}
