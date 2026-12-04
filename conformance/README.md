@@ -41,6 +41,24 @@ rules that the policy fixture decoder and the published policy rule schema must
 reject before evaluation. Each entry includes an `id` and the unmodified `rule`
 to pass to the decoder.
 
+[`vectors/token-profile.json`](vectors/token-profile.json) is the Phase 0 signed
+RFC 9068 ingress corpus for RMP-020. It carries public verification keys, the
+registered caller and an authenticated-peer certificate fixture. Use `verify_at`
+as the test clock and join the flattened JWS `protected`, `payload` and
+`signature` members with dots to replay each compact token. The ES256 issuer
+pins its algorithm and key ID. The RS256 refusal supplies the matching RSA
+verification key and keeps the issuer's ES256 algorithm pin to exercise the
+algorithm check independently. All signing keys were disposable. The reference
+gateway CI lane checks each case's signature and intended change before replay
+through the ingress verifier. The untrusted signer case supplies
+`fixture_signer_public_key_pem` for fixture signature verification. The ingress
+verifier uses the issuer pin.
+
+The Rust workspace also verifies each accepted token against the pinned issuer
+and decodes its signed `jti`, `txn` and `sub` with the kernel's identifier types.
+The reference corpus uses a canonical lowercase UUID for `jti` and a `del-`
+prefix followed by a canonical lowercase UUID for `txn`.
+
 The conformance package follows the repository's MIT licence.
 
 The architecture's Control matrix and Configuration reference were not in the

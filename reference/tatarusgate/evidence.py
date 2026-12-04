@@ -47,16 +47,24 @@ def append(conn, key, event):
     return digest(record)
 
 
+def verified_record(row, public_key, expected_seq, previous):
+    """Authenticate a local receipt and its signed commitment to the wire projection."""
+    seq, body, signature, wire = row
+    public_key.verify(signature, body)
+    record, projected = parse(body), parse(wire)
+    if (seq != expected_seq or record["seq"] != seq or record["previous"] != previous
+            or record["wire_digest"] != digest(projected) or wire != rfc8785.dumps(projected)
+            or body != rfc8785.dumps(record)):
+        raise ValueError("broken receipt chain")
+    return record, projected
+
+
 def verify(path, public_key):
     previous = GENESIS
     count = 0
     with transaction(path) as conn:
-        for seq, body, signature, wire in conn.execute("SELECT seq,body,signature,wire FROM receipt ORDER BY seq"):
-            public_key.verify(signature, body)
-            record = parse(body)
+        for row in conn.execute("SELECT seq,body,signature,wire FROM receipt ORDER BY seq"):
             count += 1
-            if (seq != count or record["seq"] != seq or record["previous"] != previous
-                    or record["wire_digest"] != digest(parse(wire)) or body != rfc8785.dumps(record)):
-                raise ValueError("broken receipt chain")
+            record, _ = verified_record(row, public_key, count, previous)
             previous = digest(record)
     return count, previous

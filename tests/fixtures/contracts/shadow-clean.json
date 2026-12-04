@@ -1,0 +1,51 @@
+{
+  "version": "0.1.4",
+  "finding_identity_schema": "shadowscan.finding-identity/v2",
+  "started_at": "2026-12-03T14:48:26+00:00",
+  "finished_at": "2026-12-03T14:48:26+00:00",
+  "inventory_size": 0,
+  "inventory_present": false,
+  "collection_scope": {
+    "schema": "shadowscan.collection-scope/v1",
+    "comparable": true,
+    "fingerprint": "9dd4983260f2d048f24f46c65b6636e644e200162087e1a375241a2a7a34a5d6",
+    "credential_identity_schema": "shadowscan.credential-identity/v1",
+    "credential_identity_scope": "run"
+  },
+  "summary": {
+    "complete": true,
+    "status": "complete",
+    "total": 0,
+    "shadow": 0,
+    "by_surface": {},
+    "by_kind": {},
+    "by_risk_level": {},
+    "frameworks": {},
+    "model_providers": {},
+    "errors": 0,
+    "incomplete_reasons": {},
+    "declared_omissions": 0,
+    "tolerated_gaps": 0
+  },
+  "stats": [
+    {
+      "connector": "code.filesystem",
+      "started_at": "2026-12-03T14:48:26+00:00",
+      "finished_at": "2026-12-03T14:48:26+00:00",
+      "findings": 0,
+      "objects_examined": 1,
+      "errors": [],
+      "warnings": [],
+      "skipped": false,
+      "skip_reason": null,
+      "cached": false,
+      "incomplete": false,
+      "coverage": null,
+      "incomplete_reasons": {},
+      "declared_omissions": 0,
+      "declared_paths": [],
+      "name": "code.filesystem"
+    }
+  ],
+  "findings": []
+}

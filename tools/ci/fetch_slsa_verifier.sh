@@ -5,8 +5,9 @@ set -euo pipefail
 
 dest="${1:?usage: fetch_slsa_verifier.sh <dest-dir>}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=slsa-verifier.lock
-source "$here/slsa-verifier.lock"
+# shellcheck source=read_lock.sh
+source "$here/read_lock.sh"
+read_lock "$here/slsa-verifier.lock" SLSA_VERIFIER_
 
 mkdir -p "$dest"
 binary="$dest/slsa-verifier"

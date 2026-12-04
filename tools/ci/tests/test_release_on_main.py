@@ -115,6 +115,78 @@ class ReleaseOnMain(unittest.TestCase):
                 self.assertEqual(code, 2, out)
                 self.assertIn("not a 40-hex commit SHA", out)
 
+    def run_script_in(self, environment, *args):
+        result = subprocess.run(
+            [str(SCRIPT), *args], cwd=self.repo, capture_output=True, text=True, env=environment,
+        )
+        return result.returncode, result.stdout + result.stderr
+
+    def test_a_real_run_gets_the_same_answer_as_this_test(self):
+        # The cases above run without the runner's variables. A script that
+        # passes them and behaves otherwise on the real GITHUB_SHA, the
+        # workflow's name or a tag ref would pass here and fail open in a
+        # release, so each case runs again with the variables a real run of
+        # the release workflow sets for that commit, and must end the same.
+        bare = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/nonexistent")}
+        for sha in (self.head, self.side):
+            for is_tag in ("true", "false"):
+                runner = dict(
+                    bare,
+                    CI="true",
+                    GITHUB_ACTIONS="true",
+                    GITHUB_WORKFLOW="SLSA provenance",
+                    GITHUB_JOB="gate",
+                    GITHUB_REPOSITORY="aisecnomad/Nexus-TatarusGate",
+                    GITHUB_SHA=sha,
+                    GITHUB_EVENT_NAME="push" if is_tag == "true" else "workflow_dispatch",
+                    GITHUB_REF="refs/tags/v1.0.0" if is_tag == "true" else "refs/heads/main",
+                    GITHUB_REF_NAME="v1.0.0" if is_tag == "true" else "main",
+                    GITHUB_REF_TYPE="tag" if is_tag == "true" else "branch",
+                    IS_TAG=is_tag,
+                    RUNNER_OS="Linux",
+                )
+                with self.subTest(sha=sha[:7], is_tag=is_tag):
+                    self.assertEqual(
+                        self.run_script_in(runner, sha, is_tag, "main"),
+                        self.run_script_in(bare, sha, is_tag, "main"),
+                    )
+        # The script follows its argument, not the environment: a release
+        # off main is refused even where every variable says dispatch.
+        dispatch = dict(
+            bare,
+            CI="true",
+            GITHUB_ACTIONS="true",
+            GITHUB_WORKFLOW="SLSA provenance",
+            GITHUB_SHA=self.side,
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            GITHUB_REF="refs/heads/main",
+            GITHUB_REF_NAME="main",
+            GITHUB_REF_TYPE="branch",
+            IS_TAG="false",
+        )
+        code, out = self.run_script_in(dispatch, self.side, "true", "main")
+        self.assertEqual(code, 1, out)
+        self.assertIn("REFUSED", out)
+
+    def test_the_script_uses_none_of_the_listed_ways_to_read_the_environment(self):
+        # The test above sets the variables a real run has. This one refuses
+        # a `$` name other than the script's arguments and its own variables,
+        # and the commands and paths listed below. A list cannot close the
+        # class (`set | grep NAME=` reads a variable no test sets), so review
+        # is the control for the rest.
+        code = "\n".join(
+            line for line in SCRIPT.read_text(encoding="utf-8").split("\n")
+            if not line.lstrip(" \t").startswith("#")
+        )
+        names = set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9#*@?!$-])", code))
+        self.assertEqual(names - {"sha", "is_tag", "main_ref", "status", "0", "1", "2", "3", "#", "*", "?"}, set())
+        self.assertNotIn("${!", code)
+        self.assertNotIn("/proc", code)
+        self.assertEqual(
+            re.findall(r"\b(eval|env|printenv|compgen|declare|typeset|local|export|source|exec|bash|sh|python3?|perl)\b", code),
+            [],
+        )
+
 
 def workflow_step(name):
     """The text of one step of the release workflow, from its `- name:` line
@@ -172,12 +244,20 @@ def code_lines(text):
     A `#` line that holds `${{` is kept. The runner expands expressions in a
     `run:` script before bash reads it, comments included, so
     `# ${{ fromJSON('"\\nexit 0"') }}` is a comment in the file and two lines,
-    the second `exit 0`, in the script that runs."""
-    return [
-        line
-        for line in text.split("\n")
-        if line.strip(" \t") and (not line.lstrip(" \t").startswith("#") or "${{" in line)
-    ]
+    the second `exit 0`, in the script that runs.
+
+    A `#` line or a blank line right after a line that ends in a backslash
+    is kept too: bash joins the two, so the command ends there and the lines
+    after it become commands of their own."""
+    lines = []
+    previous = ""
+    for line in text.split("\n"):
+        comment = line.lstrip(" \t").startswith("#")
+        continued = previous.rstrip(" \t").endswith("\\")
+        if (line.strip(" \t") or continued) and (not comment or "${{" in line or continued):
+            lines.append(line)
+        previous = line
+    return lines
 
 
 CONDITION_STEP = [
@@ -248,7 +328,8 @@ PINS_STEP = [
     '        id: pins',
     '        run: |',
     '          set -euo pipefail',
-    '          source tools/ci/release.lock',
+    '          source tools/ci/read_lock.sh',
+    '          read_lock tools/ci/release.lock RELEASE_',
     '          {',
     '            echo "repository=$RELEASE_SOURCE_REPOSITORY"',
     '            echo "builder=$RELEASE_BUILDER_ID"',
@@ -366,12 +447,135 @@ BUILD_AND_PROVENANCE_JOBS = [
     '    permissions:',
     "      actions: read # the generator reads the build job's artifact",
     '      id-token: write # Sigstore keyless signing of the attestation',
-    '      contents: read # the generator checks out nothing else',
+    "      contents: write # parse-time grant for the generator's upload-assets job; see above",
     '    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0 # zizmor: ignore[unpinned-uses]',
     '    with:',
     '      base64-subjects: ${{ needs.build.outputs.hashes }}',
     '      provenance-name: source.tar.gz.intoto.jsonl',
     '      upload-assets: false',
+]
+
+
+# The gate job up to and including the second check: the release decision.
+GATE_UNTIL_SECOND_CHECK = (
+    ["  gate:"] + GATE_JOB_HEADER + ["    steps:"] + CHECKOUT_STEP
+    + ["      - name: Release condition — the commit is on main"] + CONDITION_STEP
+    + ["      - name: Drill — a release on a commit that is not on main is refused"] + DRILL_STEP
+    + FETCH_STEPS
+    + ["      - name: Install the pinned slsa-verifier (SHA-256 checked before it runs)"] + INSTALL_VERIFIER_STEP
+    + ["      - name: Read the pins"] + PINS_STEP
+    + ["      - name: Gate, first check — slsa-verifier (signature, Rekor, source, tag, builder)"] + FIRST_CHECK_STEP
+    + ["      - name: Gate, second check — every value in tools/ci/release.lock"] + SECOND_CHECK_STEP
+)
+
+# The drills after the checks. They decide nothing, but each is the evidence
+# that a check refuses, so an `exit 0` at the top of one, or the right
+# repository in the wrong-source drill, must not pass unseen.
+DRILLS_AFTER_THE_CHECKS = [
+    '      - name: Drill — a dispatched build is not a release',
+    "        if: github.ref_type != 'tag'",
+    '        env:',
+    '          REPOSITORY: ${{ steps.pins.outputs.repository }}',
+    '          BUILDER: ${{ steps.pins.outputs.builder }}',
+    '        run: |',
+    '          set -euo pipefail',
+    '          if "$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
+    '               --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
+    '               --source-uri "github.com/$REPOSITORY" \\',
+    '               --source-tag v0.0.0 --builder-id "$BUILDER" >"$RUNNER_TEMP/verifier.out" 2>&1; then',
+    '            echo "::error::slsa-verifier accepted a dispatched branch build as tag v0.0.0"; exit 1',
+    '          fi',
+    '          grep -q "FAILED" "$RUNNER_TEMP/verifier.out"',
+    '          echo "slsa-verifier refused:"; sed \'s/^/  /\' "$RUNNER_TEMP/verifier.out"',
+    '          if python3 -I tools/ci/release_gate.py \\',
+    '               --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
+    '               --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
+    '               --tag v0.0.0 2>"$RUNNER_TEMP/gate.err"; then',
+    '            echo "::error::release_gate.py accepted a dispatched branch build"; exit 1',
+    '          fi',
+    '          grep -q "github_event_name is \'workflow_dispatch\'" "$RUNNER_TEMP/gate.err"',
+    '          grep -q "github_ref_type is \'branch\'" "$RUNNER_TEMP/gate.err"',
+    '          echo "refused as expected:"; sed \'s/^/  /\' "$RUNNER_TEMP/gate.err"',
+    '      - name: Drill — the wrong source is refused',
+    '        env:',
+    "          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}",
+    '          BUILDER: ${{ steps.pins.outputs.builder }}',
+    "          IS_TAG: ${{ github.ref_type == 'tag' }}",
+    '        run: |',
+    '          set -euo pipefail',
+    '          if "$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
+    '               --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
+    '               --source-uri github.com/aisecnomad/not-tatarusgate \\',
+    '               --source-tag "$TAG" --builder-id "$BUILDER" >"$RUNNER_TEMP/verifier.out" 2>&1; then',
+    '            echo "::error::slsa-verifier accepted a provenance for another repository"; exit 1',
+    '          fi',
+    '          grep -q "FAILED" "$RUNNER_TEMP/verifier.out"',
+    '          if [ "$IS_TAG" = "true" ]; then grep -q "not-tatarusgate" "$RUNNER_TEMP/verifier.out"; fi',
+    '          echo "slsa-verifier refused:"; sed \'s/^/  /\' "$RUNNER_TEMP/verifier.out"',
+    "          sed 's#^RELEASE_SOURCE_REPOSITORY=.*#RELEASE_SOURCE_REPOSITORY=aisecnomad/not-tatarusgate#' \\",
+    '            tools/ci/release.lock > "$RUNNER_TEMP/wrong-source.lock"',
+    '          grep -q \'RELEASE_SOURCE_REPOSITORY=aisecnomad/not-tatarusgate\' "$RUNNER_TEMP/wrong-source.lock"',
+    '          if python3 -I tools/ci/release_gate.py \\',
+    '               --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
+    '               --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
+    '               --tag "$TAG" --lock "$RUNNER_TEMP/wrong-source.lock" 2>"$RUNNER_TEMP/gate.err"; then',
+    '            echo "::error::release_gate.py accepted a provenance for another repository"; exit 1',
+    '          fi',
+    '          grep -q \'refused: source is\' "$RUNNER_TEMP/gate.err"',
+    '          echo "wrong source refused by both checks"',
+    '      - name: Drill — a tampered archive is refused',
+    '        env:',
+    "          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}",
+    '          REPOSITORY: ${{ steps.pins.outputs.repository }}',
+    '          BUILDER: ${{ steps.pins.outputs.builder }}',
+    "          IS_TAG: ${{ github.ref_type == 'tag' }}",
+    '        run: |',
+    '          set -euo pipefail',
+    '          cp "$RUNNER_TEMP/subject/$ARTIFACT" "$RUNNER_TEMP/tampered.tar.gz"',
+    '          printf \'\\0\' >> "$RUNNER_TEMP/tampered.tar.gz"',
+    '          if "$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/tampered.tar.gz" \\',
+    '               --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
+    '               --source-uri "github.com/$REPOSITORY" \\',
+    '               --source-tag "$TAG" --builder-id "$BUILDER" >"$RUNNER_TEMP/verifier.out" 2>&1; then',
+    '            echo "::error::slsa-verifier accepted an archive whose digest the attestation does not name"; exit 1',
+    '          fi',
+    '          grep -q "FAILED" "$RUNNER_TEMP/verifier.out"',
+    '          if [ "$IS_TAG" = "true" ]; then grep -q "$(sha256sum "$RUNNER_TEMP/tampered.tar.gz" | cut -d\' \' -f1)" "$RUNNER_TEMP/verifier.out"; fi',
+    '          echo "slsa-verifier refused:"; sed \'s/^/  /\' "$RUNNER_TEMP/verifier.out"',
+    '          if python3 -I tools/ci/release_gate.py \\',
+    '               --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
+    '               --artifact "$RUNNER_TEMP/tampered.tar.gz" \\',
+    '               --tag "$TAG" 2>"$RUNNER_TEMP/gate.err"; then',
+    '            echo "::error::release_gate.py accepted an archive whose digest the attestation does not name"; exit 1',
+    '          fi',
+    '          grep -q "is not the artifact\'s" "$RUNNER_TEMP/gate.err"',
+    '          echo "tampered archive refused by both checks"',
+    '      - name: Drill — a branch ref in the attestation is refused by the pinned-values check',
+    '        env:',
+    "          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}",
+    '        run: |',
+    '          set -euo pipefail',
+    '          python3 -I - "$RUNNER_TEMP/attestation/$PROVENANCE" "$RUNNER_TEMP/branch.intoto.jsonl" <<\'PY\'',
+    '          import base64, json, sys',
+    '          src, dst = sys.argv[1], sys.argv[2]',
+    '          env = json.load(open(src, encoding="utf-8"))',
+    '          st = json.loads(base64.b64decode(env["payload"]))',
+    '          cs = st["predicate"]["invocation"]["configSource"]',
+    '          cs["uri"] = cs["uri"].split("@", 1)[0] + "@refs/heads/main"',
+    '          st["predicate"]["invocation"].setdefault("environment", {})["github_ref"] = "refs/heads/main"',
+    '          st["predicate"]["invocation"]["environment"]["github_ref_type"] = "branch"',
+    '          env["payload"] = base64.b64encode(json.dumps(st).encode()).decode()',
+    '          json.dump(env, open(dst, "w", encoding="utf-8"))',
+    '          PY',
+    '          if python3 -I tools/ci/release_gate.py \\',
+    '               --provenance "$RUNNER_TEMP/branch.intoto.jsonl" \\',
+    '               --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
+    '               --tag "$TAG" 2>"$RUNNER_TEMP/gate.err"; then',
+    '            echo "::error::release_gate.py accepted a branch build"; exit 1',
+    '          fi',
+    '          grep -q "refused: source is" "$RUNNER_TEMP/gate.err"',
+    '          grep -q "github_ref_type is \'branch\'" "$RUNNER_TEMP/gate.err"',
+    '          echo "branch ref refused"',
 ]
 
 
@@ -402,6 +606,14 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         pins = workflow_step("Read the pins")
         self.assertEqual(code_lines(pins), PINS_STEP)
 
+    def test_a_blank_line_after_a_continued_line_is_code(self):
+        step = "          cmd \\\n\n            --flag"
+        self.assertEqual(code_lines(step), ["          cmd \\", "", "            --flag"])
+
+    def test_a_comment_after_a_continued_line_is_code(self):
+        step = "          cmd \\\n          # a note\n            --flag"
+        self.assertEqual(code_lines(step), ["          cmd \\", "          # a note", "            --flag"])
+
     def test_a_comment_that_holds_an_expression_is_code(self):
         # The runner expands it before bash runs the script.
         step = "          # ${{ fromJSON('\"\\nexit 0\"') }}\n          # a note\n          true"
@@ -423,28 +635,18 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
 
     def test_the_gate_job_up_to_the_second_check_is_exactly_this(self):
         # The steps above, in this order, with nothing between them: the
-        # release decision is made here. The drills after it are pinned by
-        # name and order only, in the test below.
+        # release decision is made here. The drills after it are pinned
+        # with the rest of the workflow, in test_the_whole_workflow_is_exactly_this.
         code = code_lines(WORKFLOW.read_text(encoding="utf-8"))
         start = code.index("  gate:")
         end = code.index("      - name: Drill — a dispatched build is not a release")
-        expected = (
-            ["  gate:"] + GATE_JOB_HEADER + ["    steps:"] + CHECKOUT_STEP
-            + ["      - name: Release condition — the commit is on main"] + CONDITION_STEP
-            + ["      - name: Drill — a release on a commit that is not on main is refused"] + DRILL_STEP
-            + FETCH_STEPS
-            + ["      - name: Install the pinned slsa-verifier (SHA-256 checked before it runs)"] + INSTALL_VERIFIER_STEP
-            + ["      - name: Read the pins"] + PINS_STEP
-            + ["      - name: Gate, first check — slsa-verifier (signature, Rekor, source, tag, builder)"] + FIRST_CHECK_STEP
-            + ["      - name: Gate, second check — every value in tools/ci/release.lock"] + SECOND_CHECK_STEP
-        )
-        self.assertEqual(code[start:end], expected)
+        self.assertEqual(code[start:end], GATE_UNTIL_SECOND_CHECK)
 
     def test_no_step_of_the_gate_job_can_fail_and_pass(self):
-        # The drills after the second check are pinned by name only, so these
-        # three things are what no step may do: ignore its own failure, be
-        # skipped by a condition the list below does not know, or ignore the
-        # status of a command.
+        # The whole workflow is pinned below; this test says why these three
+        # matter, so that an edit to the pin cannot slip one in unremarked: no
+        # step may ignore its own failure, be skipped by a condition the list
+        # below does not know, or ignore the status of a command.
         code = code_lines(WORKFLOW.read_text(encoding="utf-8"))
         job = code[code.index("  gate:"):]
         self.assertEqual([line for line in job if "continue-on-error" in line], [])
@@ -455,11 +657,13 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         self.assertEqual([line for line in job if "|| true" in line or "|| :" in line], [])
 
     def test_the_steps_of_the_gate_job(self):
-        lines = WORKFLOW.read_text(encoding="utf-8").split("\n")
+        # Comments are left out before the job is sliced, so a comment at a
+        # lower indentation cannot end the slice early.
+        lines = code_lines(WORKFLOW.read_text(encoding="utf-8"))
         start = lines.index("  gate:")
         job = []
         for line in lines[start + 1:]:
-            if line and not line.startswith("    "):
+            if not line.startswith("    "):
                 break
             job.append(line)
         # Any line at a step's indentation that starts with `-` is a step,
@@ -471,16 +675,28 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         self.assertEqual(code[code.index("  build:"):code.index("  gate:")], BUILD_AND_PROVENANCE_JOBS)
 
     def test_nothing_in_the_workflow_can_publish_or_write_to_the_repository(self):
-        # The header says the workflow does not publish a release. With
-        # `upload-assets: true` and `contents: write` on the generator's job it
-        # would attach the attestation to one, and `contents: write` on any job
-        # is a token that can push. The only write the workflow needs is the
-        # OIDC token the generator signs with.
+        # The header says the workflow does not publish a release. Two grants
+        # are written, both on the generator's job: the OIDC token it signs
+        # with, and the contents: write that GitHub requires of the caller
+        # because the generator's upload-assets job declares it (see the
+        # workflow). With `upload-assets: false` that job is skipped and never
+        # holds the token, so the flag must stay false.
         code = code_lines(WORKFLOW.read_text(encoding="utf-8"))
-        grants = [re.sub(r"\s*#.*$", "", line).strip() for line in code if re.search(r":\s*write\b", line)]
-        self.assertEqual(grants, ["id-token: write"])
+        writes = [line for line in code if re.search(r":\s*write\b", line)]
+        grants = [re.sub(r"\s*#.*$", "", line).strip() for line in writes]
+        self.assertEqual(grants, ["id-token: write", "contents: write"])
+        provenance = code[code.index("  provenance:"):code.index("  gate:")]
+        self.assertEqual([line for line in provenance if line in writes], writes)
         self.assertIn("      upload-assets: false", code)
         self.assertNotIn("      upload-assets: true", code)
+
+    def test_the_whole_workflow_is_exactly_this(self):
+        # Every line, comments aside, so that no line can be added anywhere
+        # without a change to this test in the same commit: a key after a
+        # comment, a step after the drills, or an `exit 0` inside a drill.
+        code = code_lines(WORKFLOW.read_text(encoding="utf-8"))
+        expected = WORKFLOW_HEADER + BUILD_AND_PROVENANCE_JOBS + GATE_UNTIL_SECOND_CHECK + DRILLS_AFTER_THE_CHECKS
+        self.assertEqual(code, expected)
 
     def test_no_defaults_block_can_change_their_shell(self):
         # `defaults: run: shell:` at the workflow or job level changes how
@@ -501,8 +717,10 @@ class NothingBeforeTheConditionCanChangeWhatItRuns(unittest.TestCase):
         WORKFLOW,
         SCRIPT,
         SCRIPT.parent / "fetch_slsa_verifier.sh",
+        SCRIPT.parent / "read_lock.sh",
         SCRIPT.parent / "release_gate.py",
-        # Both locks are `source`d by the release path, so they run as shell.
+        # Both locks are read by read_lock.sh and never sourced; they are held
+        # to the same rules, so that a reader of the diff reads them as it does.
         SCRIPT.parent / "release.lock",
         SCRIPT.parent / "slsa-verifier.lock",
     )
@@ -515,10 +733,10 @@ class NothingBeforeTheConditionCanChangeWhatItRuns(unittest.TestCase):
                     self.assertNotIn(name, text)
 
     def test_the_sourced_locks_are_assignments_only(self):
-        # Both locks are `source`d. Each line is a comment, a blank line, or a
-        # pinned name set to a value bash cannot expand or split, so the files
-        # run no command and set nothing else (release_gate.read_lock refuses
-        # the same lines in release.lock).
+        # Neither lock is sourced: read_lock.sh reads both. Each line is still a
+        # comment, a blank line, or a pinned name set to a value bash cannot
+        # expand or split, so a reader of the diff, read_lock.sh and
+        # release_gate.read_lock all read the files the same way.
         line_re = re.compile(r"([A-Z][A-Z0-9_]*)=([A-Za-z0-9._/:@+=-]+)")
         names = {
             "release.lock": {
@@ -552,11 +770,11 @@ class NothingBeforeTheConditionCanChangeWhatItRuns(unittest.TestCase):
                 self.assertEqual([hex(ord(c)) for c in odd], [])
 
     def test_in_the_gate_job_only_checkout_runs_before_the_condition(self):
-        lines = WORKFLOW.read_text(encoding="utf-8").split("\n")
+        lines = code_lines(WORKFLOW.read_text(encoding="utf-8"))
         start = lines.index("  gate:")
         job = []
         for line in lines[start + 1:]:
-            if line and not line.startswith("    "):
+            if not line.startswith("    "):
                 break
             job.append(line)
         # `-` alone on a line, with the step on the lines below, is a step too.
