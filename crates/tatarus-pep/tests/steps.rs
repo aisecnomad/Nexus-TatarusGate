@@ -149,7 +149,9 @@ fn an_allow_for_one_call_does_not_forward_another() {
     let (reply_a, reply_b) = (reply_for(&step_a), reply_for(&step_b));
 
     for (step, crossed) in [(step_a, reply_b), (step_b, reply_a)] {
-        let Verdict::Refuse(refused) = step.engine(crossed, Freshness::Fresh) else {
+        let Verdict::Refuse(refused) = step.engine(crossed, |_, _, _| {
+            panic!("unmatched allow must not reach the dispatch lookup")
+        }) else {
             panic!("forwarded one call on the allow for another");
         };
         policy_error(&refused);
@@ -179,7 +181,8 @@ fn a_reply_whose_tag_is_off_by_anything_is_not_about_this_call() {
             tag: EchoedTag::from_wire(stranger),
             answer: allow(harmless_tool()),
         });
-        let Verdict::Refuse(refused) = step.engine(reply, Freshness::Fresh) else {
+        let Verdict::Refuse(refused) = step.engine(reply, |_, _, _| copy_in(Freshness::Fresh))
+        else {
             panic!("forwarded on a reply tagged {stranger}");
         };
         policy_error(&refused);
@@ -194,7 +197,7 @@ fn an_allow_with_the_calls_own_tag_is_forwarded() {
         tag: echo(step.tag()),
         answer: allow(harmless_tool()),
     });
-    let Verdict::Forward(forward) = step.engine(reply, Freshness::Fresh) else {
+    let Verdict::Forward(forward) = step.engine(reply, |_, _, _| copy_in(Freshness::Fresh)) else {
         panic!("not forwarded");
     };
     let (payload, dispatched) = forward.dispatch();
@@ -217,7 +220,7 @@ fn the_state_when_the_reply_arrives_is_judged_as_well_as_the_state_at_gate_2() {
             tag: echo(step.tag()),
             answer: allow(harmless_tool()),
         });
-        match step.engine(reply, now) {
+        match step.engine(reply, |_, _, _| copy_in(now)) {
             Verdict::Forward(forward) => {
                 assert!(forwarded, "{at_gate_2:?} then {now:?}");
                 let _closed = forward.dispatch().1.not_sent();

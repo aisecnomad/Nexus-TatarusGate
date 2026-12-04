@@ -5,9 +5,9 @@
 //! match in every step lists every case; none has a branch that lets an
 //! unexpected answer through.
 
-use tatarus_core::{Outcome, Reason, ReasonKind, Refusal, Stage, TraceId};
+use tatarus_core::{OperationId, Outcome, Reason, ReasonKind, Refusal, Stage, TraceId};
 
-use crate::call::{Call, CallTag, Caller};
+use crate::call::{Call, CallTag, Caller, Target};
 use crate::freshness::Freshness;
 use crate::obligation::Obligation;
 use crate::ports::{
@@ -337,7 +337,8 @@ impl Admitted<'_> {
     ///
     /// The call is forwarded only on [`EngineAnswer::Allow`], in a reply
     /// that carries this call's tag, for a target the freshness ladder
-    /// permits in the staler of the state gate 2 saw and `now`. Every other
+    /// permits in the staler of the state gate 2 saw and the current view.
+    /// The current lookup runs only for a correctly tagged allow. Every other
     /// case releases the reservation:
     ///
     /// - An Engine that is down or late is `dependency_unavailable`, an
@@ -346,21 +347,22 @@ impl Admitted<'_> {
     ///   an unreadable reply, a reply about another call, a refusal the
     ///   Engine cannot have made, and a pause whose reason does not mean
     ///   "held for approval".
-    /// - An allow the ladder refuses is `stale_freshness`, an outage. Gate 2
-    ///   judged the target the adapter read before the body was validated,
-    ///   in the state of that moment; this judges the target the Engine
-    ///   resolved from the validated body, in the state of this moment. The
-    ///   refusal names the operation the Engine opened, to be closed as not
-    ///   sent.
+    /// - A current kill is `revoked`. An unavailable lookup or an allow the
+    ///   ladder refuses is `stale_freshness`. Both close the named operation
+    ///   as not sent.
     ///
     /// A refusal this function makes itself reports that nothing was sent.
     /// A refusal or a pause the Engine decided carries no outcome: the
     /// Engine already knows.
-    pub fn engine<P>(self, reply: Port<EngineReply<P>>, now: Freshness) -> Verdict<P> {
+    pub fn engine<P>(
+        self,
+        reply: Port<EngineReply<P>>,
+        current: impl FnOnce(&OperationId, &Target, Option<&TokenFacts>) -> Port<RevocationView>,
+    ) -> Verdict<P> {
         let Self {
             call,
             tag,
-            token: _,
+            token,
             freshness,
             tree_live,
             reservation,
@@ -387,14 +389,19 @@ impl Admitted<'_> {
         }
         match reply.answer {
             EngineAnswer::Allow(allowed) => {
-                if freshness.max(now).permits(&allowed.target, tree_live) {
-                    Verdict::Forward(Forward::new(allowed, tag, reservation, trace_id))
-                } else {
-                    Verdict::Refuse(
-                        not_sent(Reason::StaleFreshness, Stage::Dispatch)
-                            .for_operation(allowed.operation),
-                    )
-                }
+                let reason = match current(&allowed.operation, &allowed.target, token.as_ref()) {
+                    Ok(view) if view.listed => Reason::Revoked,
+                    Ok(view)
+                        if freshness.max(view.freshness).permits(
+                            &allowed.target,
+                            tree_live && view.tree_predates_heartbeat,
+                        ) =>
+                    {
+                        return Verdict::Forward(Forward::new(allowed, tag, reservation, trace_id));
+                    }
+                    Ok(_) | Err(_) => Reason::StaleFreshness,
+                };
+                Verdict::Refuse(not_sent(reason, Stage::Dispatch).for_operation(allowed.operation))
             }
             EngineAnswer::Refuse(refusal) => match engine_refusal(refusal, trace_id) {
                 Some(refusal) => {
@@ -552,8 +559,8 @@ fn engine_pause(given: &Refusal, trace_id: &TraceId) -> Option<Refusal> {
 /// Runs gates 1 to 7 for one call against `ports`.
 ///
 /// Each port is asked at most once and only if every earlier step allowed
-/// the call. The node's current freshness is read after the Engine has
-/// replied. A refusal whose [`Refused::decider`] is the enforcement point
+/// the call. An Engine allow is checked against the current revocation
+/// view before forwarding. A refusal whose [`Refused::decider`] is the enforcement point
 /// has no receipt until the adapter spools one.
 pub fn decide<P>(call: &Call<'_>, ports: &mut impl Ports<P>) -> Verdict<P> {
     let step = match authenticate(call) {
@@ -583,8 +590,9 @@ pub fn decide<P>(call: &Call<'_>, ports: &mut impl Ports<P>) -> Verdict<P> {
         Err(refused) => return Verdict::Refuse(refused),
     };
     let reply = ports.engine(call, &step);
-    let now = ports.freshness_now(call);
-    step.engine(reply, now)
+    step.engine(reply, |operation, target, token| {
+        ports.revocation_at_dispatch(call, token, operation, target)
+    })
 }
 
 #[cfg(test)]
