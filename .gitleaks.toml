@@ -1,0 +1,8 @@
+# Default rules stay in force. This file only names fixtures that match a
+# rule and are not credentials.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic JWT jti in the conformance test, not a credential"
+paths = ['''(^|/)conformance/test/kernel\.test\.ts$''']
