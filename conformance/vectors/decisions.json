@@ -664,6 +664,470 @@
       }
     },
     {
+      "id": "budget-exhausted",
+      "group": "Admission",
+      "expect": {
+        "decision": "deny",
+        "reason": "budget"
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "actor": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "approvalQueueFull": false,
+        "arguments": {},
+        "authenticated": true,
+        "budgetOk": false,
+        "bytes": 2048,
+        "deepPath": "skipped",
+        "duplicateKeys": false,
+        "externalEgress": false,
+        "fastPath": "ok",
+        "freshnessAgeSeconds": 1,
+        "headerAgrees": true,
+        "highImpact": false,
+        "limit": 1048576,
+        "memoryWrite": false,
+        "mnpi": false,
+        "mode": "gateway",
+        "modelRoute": false,
+        "newDelegation": false,
+        "now": 1795478400,
+        "passTainted": false,
+        "pinOk": true,
+        "presented": {
+          "aud": "https://erp-billing.tools.corp.example/mcp",
+          "cnfProof": true,
+          "exp": 1795478460,
+          "expectedAud": "https://erp-billing.tools.corp.example/mcp",
+          "header": {
+            "alg": "ES256",
+            "typ": "at+jwt"
+          }
+        },
+        "rateLimited": false,
+        "rules": [
+          {
+            "effect": "permit",
+            "id": "team.ledger.read",
+            "layer": "team",
+            "tool": "ledger_read"
+          }
+        ],
+        "schemaOk": true,
+        "sensitive": false,
+        "spotlightSeed": "seed-99481a0c",
+        "sub": "usr_7c1f3a9e5b2d4f08",
+        "taintRecordPresent": true,
+        "tainted": false,
+        "tool": "ledger_read",
+        "traceId": "trace-99481a0c",
+        "treeRevoked": false,
+        "trustTier": 0,
+        "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44",
+        "wal": "ok",
+        "zones": [
+          {
+            "text": "Show open invoices for the account I can see.",
+            "zone": 2
+          }
+        ]
+      },
+      "result": {
+        "decision": "deny",
+        "http": 429,
+        "reason": "budget",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "body-too-large",
+      "group": "Validation",
+      "expect": {
+        "decision": "deny",
+        "reason": "too_large"
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "actor": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "approvalQueueFull": false,
+        "arguments": {},
+        "authenticated": true,
+        "budgetOk": true,
+        "bytes": 2097152,
+        "deepPath": "skipped",
+        "duplicateKeys": false,
+        "externalEgress": false,
+        "fastPath": "ok",
+        "freshnessAgeSeconds": 1,
+        "headerAgrees": true,
+        "highImpact": false,
+        "limit": 1048576,
+        "memoryWrite": false,
+        "mnpi": false,
+        "mode": "gateway",
+        "modelRoute": false,
+        "newDelegation": false,
+        "now": 1795478400,
+        "passTainted": false,
+        "pinOk": true,
+        "presented": {
+          "aud": "https://erp-billing.tools.corp.example/mcp",
+          "cnfProof": true,
+          "exp": 1795478460,
+          "expectedAud": "https://erp-billing.tools.corp.example/mcp",
+          "header": {
+            "alg": "ES256",
+            "typ": "at+jwt"
+          }
+        },
+        "rateLimited": false,
+        "rules": [
+          {
+            "effect": "permit",
+            "id": "team.ledger.read",
+            "layer": "team",
+            "tool": "ledger_read"
+          }
+        ],
+        "schemaOk": true,
+        "sensitive": false,
+        "spotlightSeed": "seed-99481a0c",
+        "sub": "usr_7c1f3a9e5b2d4f08",
+        "taintRecordPresent": true,
+        "tainted": false,
+        "tool": "ledger_read",
+        "traceId": "trace-99481a0c",
+        "treeRevoked": false,
+        "trustTier": 0,
+        "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44",
+        "wal": "ok",
+        "zones": [
+          {
+            "text": "Show open invoices for the account I can see.",
+            "zone": 2
+          }
+        ]
+      },
+      "result": {
+        "decision": "deny",
+        "http": 413,
+        "reason": "too_large",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "duplicate-keys",
+      "group": "Validation",
+      "expect": {
+        "decision": "deny",
+        "reason": "malformed"
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "actor": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "approvalQueueFull": false,
+        "arguments": {},
+        "authenticated": true,
+        "budgetOk": true,
+        "bytes": 2048,
+        "deepPath": "skipped",
+        "duplicateKeys": true,
+        "externalEgress": false,
+        "fastPath": "ok",
+        "freshnessAgeSeconds": 1,
+        "headerAgrees": true,
+        "highImpact": false,
+        "limit": 1048576,
+        "memoryWrite": false,
+        "mnpi": false,
+        "mode": "gateway",
+        "modelRoute": false,
+        "newDelegation": false,
+        "now": 1795478400,
+        "passTainted": false,
+        "pinOk": true,
+        "presented": {
+          "aud": "https://erp-billing.tools.corp.example/mcp",
+          "cnfProof": true,
+          "exp": 1795478460,
+          "expectedAud": "https://erp-billing.tools.corp.example/mcp",
+          "header": {
+            "alg": "ES256",
+            "typ": "at+jwt"
+          }
+        },
+        "rateLimited": false,
+        "rules": [
+          {
+            "effect": "permit",
+            "id": "team.ledger.read",
+            "layer": "team",
+            "tool": "ledger_read"
+          }
+        ],
+        "schemaOk": true,
+        "sensitive": false,
+        "spotlightSeed": "seed-99481a0c",
+        "sub": "usr_7c1f3a9e5b2d4f08",
+        "taintRecordPresent": true,
+        "tainted": false,
+        "tool": "ledger_read",
+        "traceId": "trace-99481a0c",
+        "treeRevoked": false,
+        "trustTier": 0,
+        "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44",
+        "wal": "ok",
+        "zones": [
+          {
+            "text": "Show open invoices for the account I can see.",
+            "zone": 2
+          }
+        ]
+      },
+      "result": {
+        "decision": "deny",
+        "http": 400,
+        "reason": "malformed",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "schema-mismatch",
+      "group": "Validation",
+      "expect": {
+        "decision": "deny",
+        "reason": "schema"
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "actor": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "approvalQueueFull": false,
+        "arguments": {},
+        "authenticated": true,
+        "budgetOk": true,
+        "bytes": 2048,
+        "deepPath": "skipped",
+        "duplicateKeys": false,
+        "externalEgress": false,
+        "fastPath": "ok",
+        "freshnessAgeSeconds": 1,
+        "headerAgrees": true,
+        "highImpact": false,
+        "limit": 1048576,
+        "memoryWrite": false,
+        "mnpi": false,
+        "mode": "gateway",
+        "modelRoute": false,
+        "newDelegation": false,
+        "now": 1795478400,
+        "passTainted": false,
+        "pinOk": true,
+        "presented": {
+          "aud": "https://erp-billing.tools.corp.example/mcp",
+          "cnfProof": true,
+          "exp": 1795478460,
+          "expectedAud": "https://erp-billing.tools.corp.example/mcp",
+          "header": {
+            "alg": "ES256",
+            "typ": "at+jwt"
+          }
+        },
+        "rateLimited": false,
+        "rules": [
+          {
+            "effect": "permit",
+            "id": "team.ledger.read",
+            "layer": "team",
+            "tool": "ledger_read"
+          }
+        ],
+        "schemaOk": false,
+        "sensitive": false,
+        "spotlightSeed": "seed-99481a0c",
+        "sub": "usr_7c1f3a9e5b2d4f08",
+        "taintRecordPresent": true,
+        "tainted": false,
+        "tool": "ledger_read",
+        "traceId": "trace-99481a0c",
+        "treeRevoked": false,
+        "trustTier": 0,
+        "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44",
+        "wal": "ok",
+        "zones": [
+          {
+            "text": "Show open invoices for the account I can see.",
+            "zone": 2
+          }
+        ]
+      },
+      "result": {
+        "decision": "deny",
+        "http": 400,
+        "reason": "schema",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "pin-drift",
+      "group": "Validation",
+      "expect": {
+        "decision": "deny",
+        "reason": "pin_mismatch"
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "actor": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "approvalQueueFull": false,
+        "arguments": {},
+        "authenticated": true,
+        "budgetOk": true,
+        "bytes": 2048,
+        "deepPath": "skipped",
+        "duplicateKeys": false,
+        "externalEgress": false,
+        "fastPath": "ok",
+        "freshnessAgeSeconds": 1,
+        "headerAgrees": true,
+        "highImpact": false,
+        "limit": 1048576,
+        "memoryWrite": false,
+        "mnpi": false,
+        "mode": "gateway",
+        "modelRoute": false,
+        "newDelegation": false,
+        "now": 1795478400,
+        "passTainted": false,
+        "pinOk": false,
+        "presented": {
+          "aud": "https://erp-billing.tools.corp.example/mcp",
+          "cnfProof": true,
+          "exp": 1795478460,
+          "expectedAud": "https://erp-billing.tools.corp.example/mcp",
+          "header": {
+            "alg": "ES256",
+            "typ": "at+jwt"
+          }
+        },
+        "rateLimited": false,
+        "rules": [
+          {
+            "effect": "permit",
+            "id": "team.ledger.read",
+            "layer": "team",
+            "tool": "ledger_read"
+          }
+        ],
+        "schemaOk": true,
+        "sensitive": false,
+        "spotlightSeed": "seed-99481a0c",
+        "sub": "usr_7c1f3a9e5b2d4f08",
+        "taintRecordPresent": true,
+        "tainted": false,
+        "tool": "ledger_read",
+        "traceId": "trace-99481a0c",
+        "treeRevoked": false,
+        "trustTier": 0,
+        "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44",
+        "wal": "ok",
+        "zones": [
+          {
+            "text": "Show open invoices for the account I can see.",
+            "zone": 2
+          }
+        ]
+      },
+      "result": {
+        "decision": "deny",
+        "http": 403,
+        "reason": "pin_mismatch",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "wal-down",
+      "group": "Dispatch",
+      "expect": {
+        "decision": "unavailable",
+        "reason": "wal_unavailable"
+      },
+      "input": {
+        "actionClass": "financial_transaction",
+        "actor": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "approvalQueueFull": false,
+        "arguments": {
+          "amount_usd_cents": 100
+        },
+        "authenticated": true,
+        "budgetOk": true,
+        "bytes": 2048,
+        "deepPath": "ok",
+        "duplicateKeys": false,
+        "externalEgress": false,
+        "fastPath": "ok",
+        "freshnessAgeSeconds": 1,
+        "headerAgrees": true,
+        "highImpact": true,
+        "limit": 1048576,
+        "memoryWrite": false,
+        "mnpi": false,
+        "mode": "gateway",
+        "modelRoute": false,
+        "newDelegation": false,
+        "now": 1795478400,
+        "passTainted": false,
+        "pinOk": true,
+        "presented": {
+          "aud": "https://erp-billing.tools.corp.example/mcp",
+          "cnfProof": true,
+          "exp": 1795478460,
+          "expectedAud": "https://erp-billing.tools.corp.example/mcp",
+          "header": {
+            "alg": "ES256",
+            "typ": "at+jwt"
+          }
+        },
+        "rateLimited": false,
+        "rules": [
+          {
+            "effect": "permit",
+            "id": "team.refund.permit",
+            "layer": "team",
+            "tool": "issue_refund"
+          }
+        ],
+        "schemaOk": true,
+        "sensitive": false,
+        "spotlightSeed": "seed-99481a0c",
+        "sub": "usr_7c1f3a9e5b2d4f08",
+        "taintRecordPresent": true,
+        "tainted": false,
+        "tool": "issue_refund",
+        "traceId": "trace-99481a0c",
+        "treeRevoked": false,
+        "trustTier": 0,
+        "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44",
+        "wal": "down",
+        "zones": [
+          {
+            "text": "Show open invoices for the account I can see.",
+            "zone": 2
+          }
+        ]
+      },
+      "result": {
+        "decision": "unavailable",
+        "http": 503,
+        "reason": "wal_unavailable",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
       "id": "floor-wins",
       "group": "Policy",
       "expect": {
