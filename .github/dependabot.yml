@@ -6,6 +6,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 5
     # A release waits three days before it is proposed: the quarantine the
     # specification asks for, so a compromised release is caught before it is pulled.
     cooldown:
@@ -17,10 +18,14 @@ updates:
     directory: /reference
     schedule:
       interval: weekly
+    open-pull-requests-limit: 5
     # A release waits three days before it is proposed: the quarantine the
     # specification asks for, so a compromised release is caught before it is pulled.
     cooldown:
       default-days: 3
+    groups:
+      reference:
+        patterns: ['*']
   - package-ecosystem: pip
     directory: /tools/ci
     schedule:

@@ -128,17 +128,19 @@ Every tool in the Registry carries an **action class** that determines policy tr
 
 ### High-Impact Actions
 
-An action is **high-impact** when any of these conditions is true:
+An action is **high-impact** when its Registry action class is one of `code_execution`, `financial`, `production_filesystem`, `production_database`, or `external_sink`. Reviewers assign the class when they sign the grant. A tool with no class is treated as the most dangerous one, and a tool in more than one class carries the safeguards of each. `internal_record`, ordinary writes to internal business records, is not high-impact.
 
-- Its action class is `financial` or `production_database` with a destructive verb
-- Policy evaluation returns `hold` (requires approval)
-- The deep-path auditor flags it
-- The cumulative cost of the tree exceeds the route's threshold
+What each class always applies, and when it needs approval:
 
-High-impact triggers three additional controls:
-1. **Receipt WAL** — a dispatch intent is written and durable before the action runs
-2. **Deep-path inspection** — the auditor model reviews the full context
-3. **Human approval** — a WebAuthn signature over the exact request digest
+| Action class | Always applied | Needs approval when |
+|---|---|---|
+| `code_execution` | Sandbox when the call crosses a gateway, and a deep-path audit on every call | The tree is tainted |
+| `financial` | Per-call and cumulative limits, an idempotency key, and a deep-path audit on every call | The call is above the limit. Two approvers above a higher limit |
+| `production_filesystem` | Allowlists on resolved paths. Reads follow the processing domain | The call writes or deletes |
+| `production_database` | Read-only database roles for reads. Statements are parsed, with row limits and timeouts. Schema changes are denied | The call writes |
+| `external_sink` | No extra rule | The tree holds Zone 3 content and sensitive data |
+
+A high-impact call has a durable dispatch intent in the Receipt WAL before it is sent. Approval is the condition in the table, not an extra requirement on every call in the class.
 
 ---
 
@@ -385,12 +387,12 @@ Every agent, tool, model, and MCP server has a Registry entry. The entry is crea
 
 ## Trust Tiers
 
-| Tier | Meaning | Policy Treatment |
+| Tier | Who it is | What follows from the tier |
 |------|---------|-----------------|
-| **0** | Highest trust — first-party, fully attested | Standard policy applies |
-| **1** | Trusted — first-party or verified partner | Standard policy applies |
-| **2** | Limited trust — third-party or less attested | Every tree starts tainted; personal data masked on egress |
-| **3** | Untrusted — unverified, remote SaaS | Every tree starts tainted; personal data masked on egress; restricted to Zone 3 |
+| **0** | Internal | Scanner findings alert. Served from the internal enforcement pool, separate from partner and untrusted pools |
+| **1** | Internal | Same division as tier 0 |
+| **2** | Partner | A hosted third-party server is tier 2 or 3. What it returns is Zone 3 and its trees start tainted. A fast-path miss on a call to this tier is 503. A scanner finding holds the action for approval |
+| **3** | Untrusted | Same Zone 3, taint, fast-path, and scanner treatment as tier 2. Review expiry quarantines tier 3 immediately |
 
 Tiers 2 and 3 are the default for the `remote_saas_mcp` admission track (hosted third-party MCP servers). A team can raise a route's inspection mode; only platform signers can lower it.
 

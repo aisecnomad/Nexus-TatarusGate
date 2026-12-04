@@ -1,7 +1,11 @@
 import json
+import os
 import tempfile
+import threading
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
 import rfc8785
 from cryptography.exceptions import InvalidSignature
@@ -9,6 +13,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from tatarusgate import evidence, lab
 from tatarusgate.config import Snapshot, sign
+from tatarusgate.backend import CatalogServer
+from tatarusgate.gateway import Server
 from tatarusgate.protocol import Refusal
 
 
@@ -36,21 +42,23 @@ class SignedConfiguration(unittest.TestCase):
         signatures = [sign(self.payload, key) for key in self.keys]
         self.save({**self.payload, "team": "permit(principal,action,resource);"}, signatures)
         with self.assertRaises(InvalidSignature):
-            Snapshot(self.state, self.db)
+            Snapshot(self.state)
         self.save(self.payload, [signatures[0], signatures[0]])
         with self.assertRaises(ValueError):
-            Snapshot(self.state, self.db)
+            Snapshot(self.state)
 
     def test_expiry_and_wrong_floor(self):
         for change in ({"expires": 0}, {"floor": "different"}):
             self.save({**self.payload, **change})
             with self.assertRaises(ValueError):
-                Snapshot(self.state, self.db)
+                Snapshot(self.state)
 
     def test_rollback_equivocation_and_fencing(self):
-        first = Snapshot(self.state, self.db)
+        first = Snapshot(self.state)
+        first.activate(self.db)
         self.save({**self.payload, "generation": 2})
-        second = Snapshot(self.state, self.db)
+        second = Snapshot(self.state)
+        second.activate(self.db)
         with evidence.transaction(self.db) as conn:
             second.current(conn)
             with self.assertRaises(Refusal) as exc:
@@ -59,4 +67,62 @@ class SignedConfiguration(unittest.TestCase):
         for changed in (self.payload, {**self.payload, "generation": 2, "expires": self.payload["expires"] + 1}):
             self.save(changed)
             with self.assertRaises(ValueError):
-                Snapshot(self.state, self.db)
+                Snapshot(self.state).activate(self.db)
+
+    def test_failed_replacement_preserves_active_listener(self):
+        root = self.state.parent
+        with ExitStack() as stack:
+            def serve(server):
+                stack.enter_context(server)
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+                thread.start()
+                stack.callback(thread.join)
+                stack.callback(server.shutdown)
+                return server.server_port
+
+            def list_tools(port):
+                client = root / "client"
+                return lab.post(client, port, lab.issue(client, "rollout"),
+                                b'{"jsonrpc":"2.0","method":"tools/list","id":1}')
+
+            backend = serve(CatalogServer(root / "backend", 0))
+            first = serve(Server(self.state, 0, backend))
+            self.save({**self.payload, "generation": 2})
+            with self.assertRaises(OSError):
+                Server(self.state, first, backend)
+            self.assertEqual(list_tools(first)[0], 200)
+
+            exchange = self.state / "exchange.key"
+            original = exchange.read_bytes()
+            exchange.write_bytes((self.state / "audit.key").read_bytes())
+            with self.assertRaisesRegex(ValueError, "P-256"):
+                Server(self.state, 0, backend)
+            exchange.write_bytes(original)
+            self.assertEqual(list_tools(first)[0], 200)
+
+            second = serve(Server(self.state, 0, backend))
+            self.assertEqual(list_tools(first)[:2], (503, {"error": "stale_configuration"}))
+            self.assertEqual(list_tools(second)[0], 200)
+
+    def test_activation_rechecks_expiry_under_lock(self):
+        snapshot = Snapshot(self.state)
+        with patch("tatarusgate.config.time.time", return_value=snapshot.expires):
+            with self.assertRaisesRegex(ValueError, "expired"):
+                snapshot.activate(self.db)
+        with evidence.transaction(self.db) as conn:
+            self.assertIsNone(conn.execute("SELECT id FROM active").fetchone())
+
+    def test_private_keys_created_exclusively_with_owner_only_access(self):
+        root = self.state.parent.parent / "permissive"
+        previous = os.umask(0)
+        try:
+            lab.init(root)
+        finally:
+            os.umask(previous)
+        secrets = list(root.rglob("*.key"))
+        self.assertTrue(secrets)
+        for path in secrets:
+            with self.subTest(path=path.name):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                with self.assertRaises(FileExistsError):
+                    lab.write_secret(path, b"replacement")

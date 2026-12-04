@@ -16,4 +16,5 @@ if __name__ == "__main__":
     key = serialization.load_pem_public_key(args.trusted_public_key.read_bytes())
     result = verify_receipt_chain(args.receipts, trusted_keys={key_id(key): key}, require_signatures=True)
     print(result.to_dict())
-    raise SystemExit(int(not result.authenticated or result.count != 7))
+    passed = result.verified and result.authenticated and result.count == result.verified_signature_count == 7
+    raise SystemExit(int(not passed))
