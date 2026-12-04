@@ -1,9 +1,9 @@
 import { approvalCode } from "./sha256.ts";
 import { approvalDigest } from "./approval.ts";
 import { decide, approvalSubjectFor, type Call, type Decision } from "./decide.ts";
-import { encodeCall } from "./fixture.ts";
+import { encodeCall, encodeExchange } from "./fixture.ts";
+import { exchange, type ExchangeInput, type ExchangeResult, type Token, type Tree } from "./delegation.ts";
 import type { Json } from "./canonical.ts";
-import type { ExchangeInput, Token, Tree } from "./delegation.ts";
 import type { Rule } from "./policy.ts";
 
 export const ISS = "https://tokens.tatarusgate.example";
@@ -624,6 +624,270 @@ export function runScenario(id: string): Decision {
   const scenario = scenarios.find((item) => item.id === id);
   if (!scenario) throw new Error(`unknown scenario ${id}`);
   return decide(scenario.call);
+}
+
+export interface ExchangeScenario {
+  id: string;
+  group: string;
+  title: string;
+  attack: string;
+  holds: string;
+  expect: { ok: boolean; error?: string; http?: number };
+  input: ExchangeInput;
+}
+
+export const exchangeScenarios: ExchangeScenario[] = [
+  {
+    id: "narrow-read",
+    group: "Happy Path",
+    title: "Narrow a delegate token to ledger:read",
+    attack: "A coordinator exchanges its delegate token for a tool token with ledger:read scope.",
+    holds: "The child token names one audience, lives 60 seconds, and keeps the human in sub. Actor chain is set from the verified exchanger.",
+    expect: { ok: true },
+    input: exchangeInput(),
+  },
+  {
+    id: "unbound-presenter",
+    group: "Key Binding",
+    title: "Present without the key in cnf",
+    attack: "A workload presents a token but cannot prove possession of the key bound to cnf.",
+    holds: "Without proof-of-possession, the token is refused at 401. Stolen tokens cannot be replayed.",
+    expect: { ok: false, error: "unbound", http: 401 },
+    input: exchangeInput({ presenterThumbprint: "" }),
+  },
+  {
+    id: "wrong-thumbprint",
+    group: "Key Binding",
+    title: "Present with the wrong key",
+    attack: "A workload presents a valid token but its key thumbprint does not match the token's cnf claim.",
+    holds: "The cnf proof is a string comparison. A different key is refused.",
+    expect: { ok: false, error: "unbound", http: 401 },
+    input: exchangeInput({ presenterThumbprint: "wrong-thumbprint" }),
+  },
+  {
+    id: "actor-mismatch",
+    group: "Identity",
+    title: "Presenter SPIFFE ID does not match act.sub",
+    attack: "A workload with a valid key presents a token whose act.sub names a different identity.",
+    holds: "The presenter must be the entity named in the token's actor chain. A stolen-and-replayed token fails.",
+    expect: { ok: false, error: "actor_mismatch", http: 401 },
+    input: exchangeInput({ presenterSpiffeId: SIBLING }),
+  },
+  {
+    id: "sibling-exchange",
+    group: "Identity",
+    title: "Exchange from a non-audience workload",
+    attack: "A sibling agent tries to exchange a token that was issued to the reconciliation agent.",
+    holds: "Only the audience of the parent token can exchange it. A sibling at the same trust tier is refused.",
+    expect: { ok: false, error: "not_audience", http: 403 },
+    input: exchangeInput({ exchangerSpiffeId: SIBLING }),
+  },
+  {
+    id: "no-child-key",
+    group: "Key Binding",
+    title: "Exchange without a child thumbprint",
+    attack: "An exchange request arrives with an empty child thumbprint, hoping to get a bearer token.",
+    holds: "Every child token is key-bound. No thumbprint, no mint.",
+    expect: { ok: false, error: "unbound", http: 401 },
+    input: exchangeInput({ childThumbprint: "" }),
+  },
+  {
+    id: "revoked-tree",
+    group: "Revocation",
+    title: "Exchange on a revoked delegation tree",
+    attack: "A kill switch was triggered. The tree is marked revoked in the cache, and the token still has time left.",
+    holds: "The revocation check runs before scope or hop validation. A revoked tree is 401, regardless of token validity.",
+    expect: { ok: false, error: "revoked", http: 401 },
+    input: exchangeInput({ tree: tree({ revoked: true }) }),
+  },
+  {
+    id: "txn-mismatch",
+    group: "Revocation",
+    title: "Token txn does not match the tree",
+    attack: "A token from tree A is presented with the tree record for tree B.",
+    holds: "The txn must match. A mismatched tree is treated as revoked.",
+    expect: { ok: false, error: "revoked", http: 401 },
+    input: exchangeInput({ parent: parentToken({ txn: "del-other-tree" }) }),
+  },
+  {
+    id: "tree-expired",
+    group: "Expiry",
+    title: "The delegation tree has expired",
+    attack: "The parent token is still valid, but the tree's expiresAt is in the past.",
+    holds: "Tree expiry is checked alongside token expiry. The shorter bound wins.",
+    expect: { ok: false, error: "expired", http: 401 },
+    input: exchangeInput({ tree: tree({ expiresAt: NOW - 1 }) }),
+  },
+  {
+    id: "token-expired",
+    group: "Expiry",
+    title: "The parent token has expired",
+    attack: "The parent token's exp is in the past. The tree is still valid.",
+    holds: "An expired parent is refused before anything else is checked.",
+    expect: { ok: false, error: "expired", http: 401 },
+    input: exchangeInput({ parent: parentToken({ exp: NOW - 1 }) }),
+  },
+  {
+    id: "ttl-too-long",
+    group: "Lifetime",
+    title: "Request a child token for 120 seconds",
+    attack: "The exchange requests a 120-second TTL, hoping to extend the window past the 60-second maximum.",
+    holds: "The Token Service enforces the 60-second ceiling. A request above it is refused, not silently clamped.",
+    expect: { ok: false, error: "ttl", http: 403 },
+    input: exchangeInput({ ttlSeconds: 120 }),
+  },
+  {
+    id: "ttl-zero",
+    group: "Lifetime",
+    title: "Request a zero-second TTL",
+    attack: "A zero or negative TTL would create an already-expired token.",
+    holds: "TTL must be a positive integer up to 60. Zero is refused.",
+    expect: { ok: false, error: "ttl", http: 403 },
+    input: exchangeInput({ ttlSeconds: 0 }),
+  },
+  {
+    id: "invalid-audience",
+    group: "Audience",
+    title: "Exchange to an audience not in the tree's target list",
+    attack: "The exchange names an audience that the root delegation never authorized.",
+    holds: "The target list is fixed at the root and only shrinks. An unknown audience is 403.",
+    expect: { ok: false, error: "invalid_target", http: 403 },
+    input: exchangeInput({ newAudience: "https://evil.example/mcp" }),
+  },
+  {
+    id: "audience-with-space",
+    group: "Audience",
+    title: "An audience containing a space",
+    attack: "A multi-value audience string that could confuse a split-on-space parser.",
+    holds: "Audiences are single values. Whitespace is structural abuse and refused.",
+    expect: { ok: false, error: "invalid_target", http: 403 },
+    input: exchangeInput({ newAudience: "https://a.example https://b.example" }),
+  },
+  {
+    id: "scope-widen-exchange",
+    group: "Scope",
+    title: "Request a scope the parent does not hold",
+    attack: "The parent holds ledger:read at the tool audience. The exchange requests ledger:write at the same audience.",
+    holds: "Scopes can only narrow. A scope not in the parent's grant at the same audience is refused.",
+    expect: { ok: false, error: "widened", http: 403 },
+    input: exchangeInput({
+      parent: parentToken({ aud: TOOL, scope: "ledger:read", act: { sub: RECON }, cnf: { "x5t#S256": RECON_THUMB } }),
+      presenterSpiffeId: RECON,
+      presenterThumbprint: RECON_THUMB,
+      audienceIdentity: RECON,
+      exchangerSpiffeId: RECON,
+      newAudience: TOOL,
+      requestedScopes: ["ledger:write"],
+    }),
+  },
+  {
+    id: "scope-beyond-root",
+    group: "Scope",
+    title: "Request a scope not in rootScopes",
+    attack: "The exchange asks for admin scope at the tool audience, but rootScopes only grants read and write.",
+    holds: "Even if the parent is at a different audience, the child's scope must be a subset of rootScopes for the new audience.",
+    expect: { ok: false, error: "widened", http: 403 },
+    input: exchangeInput({ requestedScopes: ["admin"] }),
+  },
+  {
+    id: "hop-agent",
+    group: "Hop Budget",
+    title: "Agent callee at zero hops",
+    attack: "An agent-to-agent exchange when hops_left is 0. The callee is an agent, which costs a hop.",
+    holds: "An agent spends a hop. At zero, the exchange is refused. The budget tracks what was intended, not what arrived.",
+    expect: { ok: false, error: "hop_exhausted", http: 403 },
+    input: exchangeInput({
+      parent: parentToken({ hops_left: 0 }),
+      calleeKind: "agent",
+      newAudience: RECON_AUD,
+      requestedScopes: ["delegate"],
+      clientId: "another-agent",
+    }),
+  },
+  {
+    id: "hop-tool-free",
+    group: "Hop Budget",
+    title: "Tool callee at zero hops succeeds",
+    attack: "An exchange to a plain tool when hops_left is 0. Tools do not spend a hop.",
+    holds: "Tools and models are free. The budget is for delegation depth, not call count.",
+    expect: { ok: true },
+    input: exchangeInput({ parent: parentToken({ hops_left: 0 }), calleeKind: "tool" }),
+  },
+  {
+    id: "destructive-no-approval",
+    group: "Approval Gate",
+    title: "Destructive effect without an approval digest",
+    attack: "A destructive exchange is requested without prior human approval.",
+    holds: "Destructive effects require an approval digest. Without one, the exchange is refused at 403.",
+    expect: { ok: false, error: "approval_required", http: 403 },
+    input: exchangeInput({ effect: "destructive" }),
+  },
+  {
+    id: "tainted-sensitive-sink",
+    group: "Approval Gate",
+    title: "Sensitive data to external sink from a tainted tree",
+    attack: "A tainted tree with sensitive data tries to exchange a token for an external sink without approval.",
+    holds: "A tainted + sensitive + external_sink combination requires prior approval. Missing it is 403.",
+    expect: { ok: false, error: "approval_required", http: 403 },
+    input: exchangeInput({
+      tree: tree({ tainted: true, sensitive: true }),
+      actionClass: "external_sink",
+    }),
+  },
+  {
+    id: "claimed-actor-ignored",
+    group: "Identity",
+    title: "A claimed actor is overridden",
+    attack: "The exchange request includes a claimedActor field set to a different identity.",
+    holds: "The actor chain is set from the verified exchangerSpiffeId, not the claimed value. The claim is silently ignored.",
+    expect: { ok: true },
+    input: exchangeInput({ claimedActor: SIBLING }),
+  },
+];
+
+export function exchangeVectors(): Array<{
+  id: string;
+  group: string;
+  expect: ExchangeScenario["expect"];
+  input: Json;
+  result: { ok: boolean; error?: string; http?: number; tainted?: boolean };
+}> {
+  return exchangeScenarios.map((scenario) => {
+    const result = exchange(scenario.input);
+    const entry: {
+      id: string;
+      group: string;
+      expect: ExchangeScenario["expect"];
+      input: Json;
+      result: { ok: boolean; error?: string; http?: number; tainted?: boolean };
+    } = {
+      id: scenario.id,
+      group: scenario.group,
+      expect: scenario.expect,
+      input: encodeExchange(scenario.input),
+      result: { ok: result.ok },
+    };
+    if (result.ok) {
+      entry.result.tainted = result.tainted;
+    } else {
+      entry.result.error = result.error;
+      entry.result.http = result.http;
+    }
+    return entry;
+  });
+}
+
+export function exchangeConformanceReport(): { passed: number; failed: string[] } {
+  const failed: string[] = [];
+  for (const scenario of exchangeScenarios) {
+    const result = exchange(scenario.input);
+    if (result.ok !== scenario.expect.ok) {
+      failed.push(`${scenario.id}: got ok=${result.ok}, want ok=${scenario.expect.ok}`);
+    } else if (!result.ok && result.error !== scenario.expect.error) {
+      failed.push(`${scenario.id}: got ${result.error}, want ${scenario.expect.error}`);
+    }
+  }
+  return { passed: exchangeScenarios.length - failed.length, failed };
 }
 
 export function conformanceReport(): { passed: number; failed: string[] } {

@@ -1,14 +1,39 @@
 # TatarusGate code ownership
 # Changes to these paths require review from the named owners.
 
-# Platform floor, trust services, key management, release pipeline
-# Require two reviewers (enforced by branch protection).
-/deny.toml                    @aisecnomad
-/.github/workflows/release.yml @aisecnomad
-/rust-toolchain.toml          @aisecnomad
+# ── Security-critical core ──────────────────────────────────────────
+# Policy engine, delegation, token service, revocation
+/crates/tatarusgate-policy/   @aisecnomad
+/crates/tatarusgate-token/    @aisecnomad
+/crates/tatarusgate-engine/   @aisecnomad
+/crates/tatarusgate-types/    @aisecnomad
 
-# Security regression pack
+# ── Conformance suite ──────────────────────────────────────────────
+# Decision engine, delegation, fixture parser, scenarios, published vectors
+/conformance/src/decide.ts    @aisecnomad
+/conformance/src/delegation.ts @aisecnomad
+/conformance/src/fixture.ts   @aisecnomad
+/conformance/src/scenarios.ts @aisecnomad
+/conformance/vectors/         @aisecnomad
+
+# ── Contracts and schemas ──────────────────────────────────────────
+/schemas/                     @aisecnomad
+/contracts/                   @aisecnomad
+/controller/                  @aisecnomad
+
+# ── Security regression pack ──────────────────────────────────────
 /tests/security/              @aisecnomad
 
-# CI/CD
+# ── Supply chain and dependency controls ──────────────────────────
+/deny.toml                    @aisecnomad
+/rust-toolchain.toml          @aisecnomad
+/Cargo.toml                   @aisecnomad
+/.cargo/config.toml           @aisecnomad
+/.gitleaks.toml               @aisecnomad
+
+# ── CI/CD and release pipeline ───────────────────────────────────
 /.github/                     @aisecnomad
+
+# ── Security policy and documentation ────────────────────────────
+/SECURITY.md                  @aisecnomad
+/docs/security-model.md       @aisecnomad

@@ -276,6 +276,15 @@ export function encodeCall(call: Call): Json {
   return normalize(decodeCall(normalize(call))) as Json;
 }
 
+/** Stable JSON value for a standalone exchange input. */
+export function encodeExchange(input: ExchangeInput): Json {
+  return normalize(decodeExchangeStandalone(normalize(input))) as Json;
+}
+
+export function decodeExchangeStandalone(value: unknown): ExchangeInput {
+  return decodeExchange(value);
+}
+
 export function decodeCall(value: unknown): Call {
   const record = take(value, "call", [
     "now", "traceId", "txn", "sub", "actor", "tool", "actionClass", "authenticated", "treeRevoked",

@@ -1,0 +1,1741 @@
+{
+  "profile": "safe-integer",
+  "note": "input is the exchange request. Parse it and compare result. Unknown keys are refused. Values stay below 2^53.",
+  "vectors": [
+    {
+      "id": "narrow-read",
+      "group": "Happy Path",
+      "expect": {
+        "ok": true
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": true,
+        "tainted": false
+      }
+    },
+    {
+      "id": "unbound-presenter",
+      "group": "Key Binding",
+      "expect": {
+        "ok": false,
+        "error": "unbound",
+        "http": 401
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "unbound",
+        "http": 401
+      }
+    },
+    {
+      "id": "wrong-thumbprint",
+      "group": "Key Binding",
+      "expect": {
+        "ok": false,
+        "error": "unbound",
+        "http": 401
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "wrong-thumbprint",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "unbound",
+        "http": 401
+      }
+    },
+    {
+      "id": "actor-mismatch",
+      "group": "Identity",
+      "expect": {
+        "ok": false,
+        "error": "actor_mismatch",
+        "http": 401
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/sibling",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "actor_mismatch",
+        "http": 401
+      }
+    },
+    {
+      "id": "sibling-exchange",
+      "group": "Identity",
+      "expect": {
+        "ok": false,
+        "error": "not_audience",
+        "http": 403
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/sibling",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "not_audience",
+        "http": 403
+      }
+    },
+    {
+      "id": "no-child-key",
+      "group": "Key Binding",
+      "expect": {
+        "ok": false,
+        "error": "unbound",
+        "http": 401
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "unbound",
+        "http": 401
+      }
+    },
+    {
+      "id": "revoked-tree",
+      "group": "Revocation",
+      "expect": {
+        "ok": false,
+        "error": "revoked",
+        "http": 401
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": true,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "revoked",
+        "http": 401
+      }
+    },
+    {
+      "id": "txn-mismatch",
+      "group": "Revocation",
+      "expect": {
+        "ok": false,
+        "error": "revoked",
+        "http": 401
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-other-tree"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "revoked",
+        "http": 401
+      }
+    },
+    {
+      "id": "tree-expired",
+      "group": "Expiry",
+      "expect": {
+        "ok": false,
+        "error": "expired",
+        "http": 401
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795478399,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "expired",
+        "http": 401
+      }
+    },
+    {
+      "id": "token-expired",
+      "group": "Expiry",
+      "expect": {
+        "ok": false,
+        "error": "expired",
+        "http": 401
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478399,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "expired",
+        "http": 401
+      }
+    },
+    {
+      "id": "ttl-too-long",
+      "group": "Lifetime",
+      "expect": {
+        "ok": false,
+        "error": "ttl",
+        "http": 403
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 120
+      },
+      "result": {
+        "ok": false,
+        "error": "ttl",
+        "http": 403
+      }
+    },
+    {
+      "id": "ttl-zero",
+      "group": "Lifetime",
+      "expect": {
+        "ok": false,
+        "error": "ttl",
+        "http": 403
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 0
+      },
+      "result": {
+        "ok": false,
+        "error": "ttl",
+        "http": 403
+      }
+    },
+    {
+      "id": "invalid-audience",
+      "group": "Audience",
+      "expect": {
+        "ok": false,
+        "error": "invalid_target",
+        "http": 403
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://evil.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "invalid_target",
+        "http": 403
+      }
+    },
+    {
+      "id": "audience-with-space",
+      "group": "Audience",
+      "expect": {
+        "ok": false,
+        "error": "invalid_target",
+        "http": 403
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://a.example https://b.example",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "invalid_target",
+        "http": 403
+      }
+    },
+    {
+      "id": "scope-widen-exchange",
+      "group": "Scope",
+      "expect": {
+        "ok": false,
+        "error": "widened",
+        "http": 403
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent"
+          },
+          "aud": "https://erp-billing.tools.corp.example/mcp",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "recon-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "ledger:read",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "presenterThumbprint": "recon-thumbprint-01",
+        "requestedScopes": [
+          "ledger:write"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "widened",
+        "http": 403
+      }
+    },
+    {
+      "id": "scope-beyond-root",
+      "group": "Scope",
+      "expect": {
+        "ok": false,
+        "error": "widened",
+        "http": 403
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "admin"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "widened",
+        "http": 403
+      }
+    },
+    {
+      "id": "hop-agent",
+      "group": "Hop Budget",
+      "expect": {
+        "ok": false,
+        "error": "hop_exhausted",
+        "http": 403
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "agent",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "another-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://agents.corp.example/a2a/reconciliation-agent",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 0,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "delegate"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "hop_exhausted",
+        "http": 403
+      }
+    },
+    {
+      "id": "hop-tool-free",
+      "group": "Hop Budget",
+      "expect": {
+        "ok": true
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 0,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": true,
+        "tainted": false
+      }
+    },
+    {
+      "id": "destructive-no-approval",
+      "group": "Approval Gate",
+      "expect": {
+        "ok": false,
+        "error": "approval_required",
+        "http": 403
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "destructive",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "approval_required",
+        "http": 403
+      }
+    },
+    {
+      "id": "tainted-sensitive-sink",
+      "group": "Approval Gate",
+      "expect": {
+        "ok": false,
+        "error": "approval_required",
+        "http": 403
+      },
+      "input": {
+        "actionClass": "external_sink",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": true,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": true,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": false,
+        "error": "approval_required",
+        "http": 403
+      }
+    },
+    {
+      "id": "claimed-actor-ignored",
+      "group": "Identity",
+      "expect": {
+        "ok": true
+      },
+      "input": {
+        "actionClass": "internal_record",
+        "audienceIdentity": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "calleeKind": "tool",
+        "childThumbprint": "recon-thumbprint-01",
+        "claimedActor": "spiffe://prod.corp.example/ns/agents/sa/sibling",
+        "clientId": "reconciliation-agent",
+        "effect": "read_only",
+        "exchangerSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+        "jti": "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+        "newAudience": "https://erp-billing.tools.corp.example/mcp",
+        "now": 1795478400,
+        "parent": {
+          "act": {
+            "sub": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"
+          },
+          "aud": "https://agents.corp.example/a2a/reconciliation-agent",
+          "client_id": "finops-coordinator",
+          "cnf": {
+            "x5t#S256": "finops-thumbprint-01"
+          },
+          "exp": 1795478450,
+          "hops_left": 1,
+          "iat": 1795478390,
+          "iss": "https://tokens.tatarusgate.example",
+          "jti": "parent-jti",
+          "pod_uid": "pod-finops",
+          "scope": "delegate",
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "podUid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33",
+        "presenterSpiffeId": "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        "presenterThumbprint": "finops-thumbprint-01",
+        "requestedScopes": [
+          "ledger:read"
+        ],
+        "tree": {
+          "expiresAt": 1795479300,
+          "policyMax": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "revoked": false,
+          "rootScopes": {
+            "https://agents.corp.example/a2a/reconciliation-agent": [
+              "delegate"
+            ],
+            "https://erp-billing.tools.corp.example/mcp": [
+              "ledger:read",
+              "ledger:write"
+            ]
+          },
+          "sensitive": false,
+          "sub": "usr_7c1f3a9e5b2d4f08",
+          "taintRecordPresent": true,
+          "tainted": false,
+          "targets": [
+            "https://agents.corp.example/a2a/reconciliation-agent",
+            "https://erp-billing.tools.corp.example/mcp"
+          ],
+          "txn": "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
+        },
+        "ttlSeconds": 60
+      },
+      "result": {
+        "ok": true,
+        "tainted": false
+      }
+    }
+  ]
+}

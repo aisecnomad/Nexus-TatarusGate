@@ -4,12 +4,12 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { approvalDigest } from "../src/approval.ts";
 import { canonicalize } from "../src/canonical.ts";
-import { exchange, verifyTokenHeader } from "../src/delegation.ts";
+import { exchange, verifyTokenHeader, type ExchangeResult } from "../src/delegation.ts";
 import { evaluatePolicy } from "../src/policy.ts";
 import { GENESIS, reserve, verifyChain } from "../src/receipt.ts";
 import { hmacSha256, sha256Hex, toHex } from "../src/sha256.ts";
 import { decide, spotlight } from "../src/decide.ts";
-import { decodeCall, FixtureError } from "../src/fixture.ts";
+import { decodeCall, decodeExchangeStandalone, FixtureError } from "../src/fixture.ts";
 import {
   ALICE,
   FINOPS,
@@ -19,6 +19,9 @@ import {
   TXN,
   conformanceReport,
   decisionVectors,
+  exchangeConformanceReport,
+  exchangeScenarios,
+  exchangeVectors,
   exchangeInput,
   parentToken,
   runScenario,
@@ -255,4 +258,31 @@ test("every published scenario meets its expected verdict", () => {
   const report = conformanceReport();
   assert.deepEqual(report.failed, []);
   assert.equal(report.passed, scenarios.length);
+});
+
+test("the published exchange JSON vectors match the kernel", () => {
+  const published = JSON.parse(readFileSync(new URL("../vectors/exchanges.json", import.meta.url), "utf8"));
+  assert.equal(published.profile, "safe-integer");
+  assert.deepEqual(published.vectors, exchangeVectors());
+});
+
+test("a parsed exchange vector produces the same result as the scenario that wrote it", () => {
+  for (const vector of exchangeVectors()) {
+    const parsed = JSON.parse(JSON.stringify(vector.input));
+    const input = decodeExchangeStandalone(parsed);
+    const result = exchange(input);
+    assert.equal(result.ok, vector.result.ok, vector.id);
+    if (!result.ok) {
+      assert.equal(result.error, vector.result.error, vector.id);
+      assert.equal(result.http, vector.result.http, vector.id);
+    } else {
+      assert.equal(result.tainted, vector.result.tainted, vector.id);
+    }
+  }
+});
+
+test("every published exchange scenario meets its expected verdict", () => {
+  const report = exchangeConformanceReport();
+  assert.deepEqual(report.failed, []);
+  assert.equal(report.passed, exchangeScenarios.length);
 });
