@@ -10,6 +10,7 @@ import fnmatch
 import json
 import pathlib
 import re
+import subprocess
 import sys
 import unittest
 
@@ -22,6 +23,17 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 GOVERNANCE = ROOT / "docs" / "governance"
 VERIFIED_CI = ROOT / ".github" / "workflows" / "verified-ci.yml"
 GITHUB_ACTIONS_APP_ID = 15368
+
+
+def job_lines(code, name):
+    """The lines of one job of a workflow, read with code_lines."""
+    start = code.index(f"  {name}:")
+    lines = []
+    for line in code[start + 1:]:
+        if not line.startswith("    "):
+            break
+        lines.append(line)
+    return lines
 
 
 def rule(ruleset, kind):
@@ -90,13 +102,7 @@ class TheRustPoliciesCannotBeSwitchedOffByDeletion(unittest.TestCase):
         self.code = code_lines(VERIFIED_CI.read_text(encoding="utf-8"))
 
     def job(self, name):
-        start = self.code.index(f"  {name}:")
-        lines = []
-        for line in self.code[start + 1:]:
-            if not line.startswith("    "):
-                break
-            lines.append(line)
-        return lines
+        return job_lines(self.code, name)
 
     def test_deny_requires_its_policy_file(self):
         job = self.job("deny")
@@ -134,6 +140,72 @@ class TheWorkflowAuditSeesEveryWorkflow(unittest.TestCase):
         self.assertEqual(len(runs), 1, job)
         self.assertIn(" --strict-collection ", runs[0])
         self.assertTrue(runs[0].endswith(" .github/workflows"), runs[0])
+
+
+class TheGatesCannotBeWeakenedQuietly(unittest.TestCase):
+    """Each edit these tests stop passed every other check: a job that ignores
+    its own failure, a package installed without its hashes, cargo-deny with a
+    check or its lockfile dropped, a lane whose job no detector turns on, and
+    a lock file sourced again instead of read as data."""
+
+    def setUp(self):
+        self.code = code_lines(VERIFIED_CI.read_text(encoding="utf-8"))
+
+    def job(self, name):
+        return job_lines(self.code, name)
+
+    def test_no_job_or_step_ignores_its_own_failure(self):
+        # With continue-on-error a failed job reports success, and the
+        # aggregate check that the ruleset requires passes over it.
+        self.assertEqual([line for line in self.code if "continue-on-error" in line], [])
+
+    def test_every_package_install_is_hash_locked_or_offline(self):
+        installs = [line.strip() for line in self.code if "pip install" in line]
+        self.assertTrue(installs)
+        for line in installs:
+            with self.subTest(line=line):
+                if " --no-index " in f" {line} ":
+                    continue
+                self.assertIn(" --require-hashes ", f" {line} ")
+                self.assertIn(" --only-binary", line)
+
+    def test_the_dependency_policy_runs_whole(self):
+        runs = [line.strip() for line in self.job("deny") if line.strip().startswith("run:")]
+        self.assertEqual(runs, [
+            'run: test -f deny.toml || { echo "::error::deny.toml is missing; the Rust workspace needs its dependency policy"; exit 1; }',
+            "run: cargo install --locked --version 0.22.3 cargo-deny",
+            "run: cargo deny --locked --all-features check advisories bans licenses sources",
+        ])
+
+    def test_every_lane_a_job_waits_for_is_detected(self):
+        # A job that runs only when inventory reports its lane never runs if
+        # lanes.py stops reporting it, and a skipped job passes the aggregate.
+        used = set(re.findall(r"needs\.inventory\.outputs\.has_([a-z_]+)", "\n".join(self.code)))
+        self.assertTrue(used)
+        out = subprocess.run(
+            [sys.executable, "-I", str(ROOT / "tools" / "ci" / "lanes.py")],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertEqual(used - set(re.findall(r"(?m)^has_([a-z_]+)=", out)), set())
+        inventory = self.job("inventory")
+        for name in sorted(used):
+            with self.subTest(lane=name):
+                self.assertIn(f"      has_{name}: ${{{{ steps.lanes.outputs.has_{name} }}}}", inventory)
+
+    def test_no_lock_file_is_sourced(self):
+        paths = sorted((ROOT / "tools" / "ci").glob("*.sh")) + sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))
+        for path in paths:
+            for line in code_lines(path.read_text(encoding="utf-8")):
+                with self.subTest(path=path.name, line=line.strip()):
+                    self.assertNotRegex(line, r"(^|[;&|(\s])(source|\.)\s+\S*\.lock\b")
+        for script, lock, prefix in (
+            ("fetch_gitleaks.sh", "gitleaks.lock", "GITLEAKS_"),
+            ("fetch_agentgateway.sh", "agentgateway.lock", "AGENTGATEWAY_"),
+            ("fetch_slsa_verifier.sh", "slsa-verifier.lock", "SLSA_VERIFIER_"),
+        ):
+            with self.subTest(script=script):
+                code = code_lines((ROOT / "tools" / "ci" / script).read_text(encoding="utf-8"))
+                self.assertIn(f'read_lock "$here/{lock}" {prefix}', code)
 
 
 class TagRuleset(unittest.TestCase):

@@ -35,7 +35,7 @@ Two statements in the coordination ledger disagree on merge method. One says to 
 
 The recommended check names the GitHub Actions app (`integration_id` 15368, read from the check runs of this repository). Without it, a commit status called `Verified CI` posted by any other app or token would satisfy the rule.
 
-`tools/ci/tests/test_governance.py` keeps this file honest: the required check must be the `name:` of the aggregate job, and the workflow must have no path filter.
+`tools/ci/tests/test_governance.py` keeps this file honest: the required check must be the `name:` of the aggregate job, and the workflow must have no path filter. It also keeps the gates behind that check from being weakened without a test change: no job or step may carry `continue-on-error`, every `pip install` is hash-locked and binary-only or offline, the `deny` job runs cargo-deny exactly as pinned, every lane a job waits for is reported by `tools/ci/lanes.py`, and no lock file is sourced.
 
 Required approving reviews stay at zero until there is a second maintainer who can review. Requiring a signature on every commit is not in this ruleset. The history is not signed, and turning that rule on now would reject the current contributors. Signed commits and tags belong in the ruleset after the maintainers have published the keys they will sign with.
 
