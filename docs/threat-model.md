@@ -194,6 +194,10 @@ These are open; each names its work package in [`work-packages.md`](work-package
   - No new dependency is needed. Every double at or above 2^53 is an integer, so the comparison works on digit strings.
 - Verify: a shared vector table with these cases, plus a property test that `canonicalize(canonicalize(x)) == canonicalize(x)` for every accepted input.
 - Owner: `tatarus-canon` under item B (015EESHw). It lands with the move.
+- Status:
+  - 015EESHw implemented rule R on `claude/confident-mayer-zdjd86` (`26861ae`, `d1c4020`), with 41 shared vectors in `crates/tatarus-canon/tests/fixtures/numbers/vectors.json` and a 64-character bound on large-number spellings.
+  - It reports agreement with the Go package at `753fc09` on all 645,388 inputs it compared ([#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7396599291)). I have not rerun that comparison.
+  - This branch keeps the earlier rule until the move. It therefore refuses `9007199254740992` and other canonical plain-digit numbers, and accepts `9007199254740993.0`.
 
 **[Low | Medium] The CI interop job installs Symbiote's Python dependencies without hashes.**
 - Where: `.github/workflows/ci.yml`, job `interop`. The Symbiote commit is pinned; its dependencies resolve within version ranges.
