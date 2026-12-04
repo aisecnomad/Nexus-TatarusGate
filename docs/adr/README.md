@@ -13,7 +13,7 @@ that supersedes the old one and link the two.
 | --- | --- | --- |
 | [0001](0001-rust-workspace-and-lints.md) | One Rust workspace with deny-by-default lints | Accepted |
 | [0002](0002-scope-of-the-first-release.md) | The first release is the deterministic security kernel | Accepted |
-| [0003](0003-native-reference-enforcement-point.md) | A native reference enforcement point with the Engine in process | Accepted, deviation |
+| [0003](0003-native-reference-enforcement-point.md) | A native reference enforcement point with the Engine in process | Accepted, deviation; superseded in part by 0018 |
 | [0004](0004-cryptography-and-key-custody.md) | One cryptography crate, key classes and custody that is reported honestly | Accepted |
 | [0005](0005-signed-statements.md) | Signed statements are canonical JSON in DSSE, verified against pinned roots | Accepted |
 | [0006](0006-delegation-tokens-at-a-gateway.md) | Who a delegation token is bound to at each leg of a gateway call | Accepted |
@@ -28,6 +28,7 @@ that supersedes the old one and link the two.
 | [0015](0015-internal-apis.md) | Internal APIs are JSON over HTTP on mutual TLS | Accepted, deviation |
 | [0016](0016-licence.md) | The licence is MIT | Accepted, pending confirmation |
 | [0017](0017-trust-service-state.md) | Trust services keep their state in a local journal, one instance each | Accepted, deviation |
+| [0018](0018-the-decision-path-is-a-library.md) | The decision path is a library, and proxies call it | Accepted, deviation |
 
 ## Scope of these records
 
