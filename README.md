@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/banner.jpg" alt="Nexus TatarusGate — AI Agent Security Gateway" width="100%">
+</p>
+
 # Nexus TatarusGate
 
 **A security gateway for AI agents.** TatarusGate sits between your agents and everything they reach — models, tools, other agents, memory, and the outside world — and enforces deterministic security controls that no prompt can override.
@@ -13,6 +17,10 @@ AI gateways hold provider keys, cloud credentials, and a view of every prompt �
 What holds: deterministic policy evaluation, cryptographic delegation, hardware-rooted key management, human approval of exact actions, signed audit trails, and a kill switch that works in under a second.
 
 ## Architecture at a Glance
+
+<p align="center">
+  <img src="docs/images/gate-concept.jpg" alt="Nexus TatarusGate — Security Protocol Gateway" width="100%">
+</p>
 
 ```
                     ┌─────────────────────────────────────────────┐
