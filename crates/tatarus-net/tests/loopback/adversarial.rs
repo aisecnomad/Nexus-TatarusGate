@@ -665,20 +665,35 @@ async fn raw_http2(
 }
 
 /// What the server sent, read until it closed the connection or `PATIENCE`
-/// passed: the error code of every `GOAWAY` and the count of `RST_STREAM`.
+/// passed: the error code of every `GOAWAY`, the count of `RST_STREAM`, the
+/// acknowledgements of `PING` and `SETTINGS`, and the streams that got a
+/// `HEADERS` frame back (a response).
 #[derive(Debug, Default)]
 struct Frames {
     goaway_codes: Vec<u32>,
     resets: usize,
+    ping_acks: usize,
+    settings_acks: usize,
+    response_streams: Vec<u32>,
     closed: bool,
 }
 
 async fn frames_until_close(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) -> Frames {
+    frames_for(stream, PATIENCE).await
+}
+
+/// Like [`frames_until_close`], but stops reading after `window` when the
+/// connection is still open, so a test that expects it to stay open does not
+/// wait for `PATIENCE`.
+async fn frames_for(
+    stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+    window: Duration,
+) -> Frames {
     use tokio::io::AsyncReadExt;
 
     let mut seen = Frames::default();
     let mut pending: Vec<u8> = Vec::new();
-    let read = tokio::time::timeout(PATIENCE, async {
+    let read = tokio::time::timeout(window, async {
         let mut chunk = [0_u8; 4096];
         loop {
             match stream.read(&mut chunk).await {
@@ -696,8 +711,17 @@ async fn frames_until_close(stream: &mut tokio_rustls::client::TlsStream<TcpStre
         let Some((payload, next)) = after.split_at_checked(length) else {
             break;
         };
+        let flags = head[4];
         match head[3] {
+            1 => seen.response_streams.push(u32::from_be_bytes([
+                head[5] & 0x7f,
+                head[6],
+                head[7],
+                head[8],
+            ])),
             3 => seen.resets = seen.resets.saturating_add(1),
+            4 if flags & 1 == 1 => seen.settings_acks = seen.settings_acks.saturating_add(1),
+            6 if flags & 1 == 1 => seen.ping_acks = seen.ping_acks.saturating_add(1),
             7 => {
                 if let Some(code) = payload.get(4..8) {
                     seen.goaway_codes
@@ -842,5 +866,188 @@ async fn an_http2_peer_that_never_ends_a_header_block_is_closed() {
         started.elapsed()
     );
     assert_eq!(server.calls(), 0);
+    server.stop().await;
+}
+
+// ---- Frames that ask for an answer, sent in bulk --------------------------
+
+/// How much a peer that never reads can make the server take in before the
+/// server stops reading. Each answer the server owes is queued behind a socket
+/// that the peer does not drain, so the server must apply back-pressure and not
+/// grow a queue. The two socket buffers on loopback hold a few MiB; ten times
+/// that is far past them and far below what an unbounded queue would take in
+/// the time allowed.
+const UNREAD_FLOOD_BUDGET: usize = 64 << 20;
+
+/// Writes `frame` over and over without reading anything back, until the
+/// budget is written, the write fails, or `window` passes. Returns what it
+/// managed to write and how it ended.
+async fn flood_without_reading(
+    stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+    frame: &[u8],
+    window: Duration,
+) -> (usize, &'static str) {
+    use tokio::io::AsyncWriteExt;
+
+    let chunk: Vec<u8> = frame
+        .iter()
+        .copied()
+        .cycle()
+        .take(frame.len().saturating_mul(4096))
+        .collect();
+    let mut written = 0_usize;
+    let outcome = tokio::time::timeout(window, async {
+        while written < UNREAD_FLOOD_BUDGET {
+            if stream.write_all(&chunk).await.is_err() {
+                return "closed";
+            }
+            written = written.saturating_add(chunk.len());
+        }
+        "budget written"
+    })
+    .await
+    .unwrap_or("stalled");
+    (written, outcome)
+}
+
+/// Slow-reader exposure of `PING`: every ping is owed an acknowledgement, and
+/// a peer that sends pings and never reads makes the server hold them. Either
+/// the server closes the connection or it stops reading from it; what it must
+/// not do is keep reading and queue the answers.
+#[tokio::test]
+async fn an_http2_peer_that_sends_pings_and_never_reads_cannot_make_the_server_queue_the_answers() {
+    let pki = Pki::new();
+    let server = TestServer::start(
+        server_tls(&pki.workload("backend", None), false),
+        ServerLimits::default(),
+        describe,
+    )
+    .await;
+    let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+    let mut stream = raw_http2(server.addr, &client).await;
+
+    let mut ping = vec![0, 0, 8, 6, 0, 0, 0, 0, 0];
+    ping.extend_from_slice(&[7; 8]);
+    let (written, outcome) =
+        flood_without_reading(&mut stream, &ping, Duration::from_secs(5)).await;
+    assert_ne!(
+        outcome, "budget written",
+        "the server took in {written} bytes of pings from a peer that read nothing"
+    );
+    drop(stream);
+    server.stop().await;
+}
+
+/// The same for `SETTINGS`, which the server must also acknowledge.
+#[tokio::test]
+async fn an_http2_peer_that_sends_settings_and_never_reads_cannot_make_the_server_queue_the_answers()
+ {
+    let pki = Pki::new();
+    let server = TestServer::start(
+        server_tls(&pki.workload("backend", None), false),
+        ServerLimits::default(),
+        describe,
+    )
+    .await;
+    let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+    let mut stream = raw_http2(server.addr, &client).await;
+
+    let (written, outcome) = flood_without_reading(
+        &mut stream,
+        &[0, 0, 0, 4, 0, 0, 0, 0, 0],
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_ne!(
+        outcome, "budget written",
+        "the server took in {written} bytes of SETTINGS from a peer that read nothing"
+    );
+    drop(stream);
+    server.stop().await;
+}
+
+/// A peer that does read gets one acknowledgement per frame and no more, so
+/// the answers are not an amplifier, and a request sent after the flood on the
+/// same connection is still served.
+#[tokio::test]
+async fn pings_and_settings_in_bulk_are_answered_once_each_and_the_connection_still_serves() {
+    use tokio::io::AsyncWriteExt;
+
+    const COUNT: u64 = 5_000;
+    let pki = Pki::new();
+    let server = TestServer::start(
+        server_tls(&pki.workload("backend", None), false),
+        ServerLimits::default(),
+        describe,
+    )
+    .await;
+    let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+    let mut stream = raw_http2(server.addr, &client).await;
+
+    let mut burst = Vec::new();
+    for n in 0..COUNT {
+        burst.extend_from_slice(&[0, 0, 8, 6, 0, 0, 0, 0, 0]);
+        burst.extend_from_slice(&n.to_be_bytes());
+        burst.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    }
+    // A request for `GET /` on stream 1 (END_STREAM and END_HEADERS), after
+    // the flood.
+    burst.extend_from_slice(&[0, 0, 3, 1, 5, 0, 0, 0, 1, 0x82, 0x87, 0x84]);
+    stream.write_all(&burst).await.unwrap();
+
+    let seen = frames_for(&mut stream, Duration::from_secs(5)).await;
+    assert!(!seen.closed, "the server closed the connection: {seen:?}");
+    assert!(
+        seen.response_streams.contains(&1),
+        "the request after the flood was not answered: {seen:?}"
+    );
+    assert!(
+        seen.ping_acks <= usize::try_from(COUNT).unwrap(),
+        "{} acknowledgements for {COUNT} pings",
+        seen.ping_acks
+    );
+    // The empty `SETTINGS` of the preface is acknowledged too.
+    assert!(
+        seen.settings_acks <= usize::try_from(COUNT).unwrap() + 1,
+        "{} acknowledgements for {COUNT} settings frames",
+        seen.settings_acks
+    );
+    assert_eq!(server.calls(), 1);
+    drop(stream);
+    server.stop().await;
+}
+
+/// HTTP/2 "empty frames flood": `DATA` frames with no payload and no
+/// `END_STREAM` do no work for the peer and cost the server a frame each. The
+/// server must close the connection.
+#[tokio::test]
+async fn an_http2_peer_that_sends_empty_data_frames_is_closed() {
+    use tokio::io::AsyncWriteExt;
+
+    let pki = Pki::new();
+    let server = TestServer::start(
+        server_tls(&pki.workload("backend", None), false),
+        ServerLimits::default(),
+        describe,
+    )
+    .await;
+    let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+    let mut stream = raw_http2(server.addr, &client).await;
+
+    // HEADERS for stream 1 (`GET /`, END_HEADERS only, so the body stays
+    // open), then empty DATA frames without END_STREAM.
+    let mut burst = vec![0, 0, 3, 1, 4, 0, 0, 0, 1, 0x82, 0x87, 0x84];
+    for _ in 0..20_000 {
+        burst.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    }
+    stream.write_all(&burst).await.unwrap();
+
+    let seen = frames_until_close(&mut stream).await;
+    assert!(seen.closed, "the connection stayed open: {seen:?}");
+    assert!(
+        seen.goaway_codes.contains(&ENHANCE_YOUR_CALM),
+        "no GOAWAY ENHANCE_YOUR_CALM: {seen:?}"
+    );
+    drop(stream);
     server.stop().await;
 }

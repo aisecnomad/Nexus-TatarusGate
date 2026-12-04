@@ -278,9 +278,22 @@ Each line says how far the check went. None is a proof.
 - No coverage-guided fuzzing. The parsers have property tests and, for
   `tatarus-canon`, a differential run of 645,388 inputs against the Go
   package; none of that is a fuzzer.
-- No network attack other than the reset floods and the endless header block
-  of finding 3 was run against a listener: no slow-read, no oversized
-  `SETTINGS`, no `PING` or empty-frame flood.
+- The network attacks run against a listener are the reset floods and the
+  endless header block of finding 3, and three more that found no defect: a
+  `PING` flood and a `SETTINGS` flood from a peer that reads nothing (the
+  server stops reading after the socket buffers, about 7 MiB, and holds no
+  queue), the same two from a peer that reads (one acknowledgement per frame,
+  and a later request is still served), and 20,000 empty `DATA` frames
+  (closed with `ENHANCE_YOUR_CALM`). Not run: a slow read of a response body,
+  `SETTINGS` with extreme values, and `WINDOW_UPDATE` and `PRIORITY` floods.
+  The tests pin the behaviour of the pinned `hyper` and `h2`; they cannot
+  mutate either, so they guard an upgrade and not this repository's code.
+  The process's resident memory grew by at most 1 MiB in the unread runs
+  (14 to 15 MiB), measured in the exploration and not asserted by the tests,
+  because it is too noisy under parallel tests. That the answers wait in the
+  kernel's buffers and not in the process is inferred from that and from the
+  stall. The flooding peer is already an authenticated workload, so these are
+  limits on cost, not on access.
 - The advisory check is a snapshot: the database at `7a3b44c` and the lockfile
   at this commit. It says nothing about tomorrow, and it does not find an
   undisclosed flaw. The code of the 192 third-party packages was not read.
@@ -300,6 +313,9 @@ cargo tree -i ring --target all -e all     # prints "nothing to print"
 cargo test -p tatarus-core --test identifier_properties
 cargo test -p tatarus-net --test loopback http2_peer             # the two reset-flood tests
 cargo test -p tatarus-net --test loopback never_ends_a_header_block
+cargo test -p tatarus-net --test loopback never_reads_cannot_make   # PING and SETTINGS, unread
+cargo test -p tatarus-net --test loopback in_bulk_are_answered_once # PING and SETTINGS, read
+cargo test -p tatarus-net --test loopback sends_empty_data_frames   # empty DATA frames
 cargo test -p tatarus-mcp duplicate_members_are_refused_at_every_depth
 cargo test -p tatarus-crypto --lib jws                            # finding 8
 ```
