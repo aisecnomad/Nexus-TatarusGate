@@ -68,7 +68,9 @@ impl TrustRoot {
 #[serde(deny_unknown_fields)]
 pub struct TrustSigner {
     /// An opaque identifier of the person, such as `person:7f3a9c`. Never an
-    /// e-mail address or a name.
+    /// e-mail address or a name. The entries of one person carry exactly the
+    /// same subject: a file with two subjects that differ only in letter
+    /// case is refused, because they would count as two people.
     pub subject: PersonId,
     /// The person's public key.
     pub key: PublicKey,
@@ -179,6 +181,12 @@ pub enum TrustRootsError {
     /// cannot be counted as two people.
     #[error("two signers share a key")]
     DuplicateSignerKey,
+    /// Two signers have subjects that differ only in letter case, such as
+    /// `person:AB12` and `person:ab12`. A rule that needs two people counts
+    /// distinct subjects, so the two would count as two people, and whoever
+    /// reads the file would take them for one.
+    #[error("two signers have subjects that differ only in letter case")]
+    SubjectsDifferOnlyInCase,
     /// A key appears twice among the roots, or both as a root and as a
     /// signer. A root key certifies one class of working keys, and no key may
     /// be both a root and a person's key.
@@ -218,7 +226,8 @@ impl TrustRoots {
     /// Returns [`TrustRootsError`] for a digest mismatch, a file that is not
     /// strict JSON of the expected shape, or a file that breaks a structural
     /// rule: an empty root set, a root whose window is empty, a signer with
-    /// no role, two signers with one key, or a key used twice.
+    /// no role, two signers with one key, two signers whose subjects differ
+    /// only in letter case, or a key used twice.
     pub fn load(bytes: &[u8], expected_digest: &Sha256Digest) -> Result<Self, TrustRootsError> {
         let digest = sha256(bytes);
         if !constant_time_eq(digest.as_bytes(), expected_digest.as_bytes()) {
@@ -259,6 +268,11 @@ impl TrustRoots {
         }
 
         let mut signer_index = BTreeMap::new();
+        // Each person is counted by subject, exactly as written. Two spellings
+        // of one subject that differ in case would count as two people, so a
+        // file that has both is refused. A subject is ASCII, which makes
+        // lowercasing the whole of the folding.
+        let mut spellings: BTreeMap<String, &PersonId> = BTreeMap::new();
         for (position, signer) in document.signers.iter().enumerate() {
             if signer.roles.is_empty() {
                 return Err(TrustRootsError::SignerWithoutRole);
@@ -269,6 +283,13 @@ impl TrustRoots {
             }
             if signer_index.insert(key_id, position).is_some() {
                 return Err(TrustRootsError::DuplicateSignerKey);
+            }
+            let folded = signer.subject.as_str().to_ascii_lowercase();
+            if spellings
+                .insert(folded, &signer.subject)
+                .is_some_and(|earlier| *earlier != signer.subject)
+            {
+                return Err(TrustRootsError::SubjectsDifferOnlyInCase);
             }
         }
 
@@ -471,6 +492,31 @@ mod tests {
             try_load(&doc).unwrap_err(),
             TrustRootsError::DuplicateSignerKey
         );
+    }
+
+    #[test]
+    fn two_signers_whose_subjects_differ_only_in_case_are_refused() {
+        let (store, people) = world();
+        let doc = good_document(&store, &people);
+        // Bob's entry now names Alice in capitals: one person under two
+        // spellings, which a two-person rule would count as two.
+        let capitals = people[0].id.as_str().to_ascii_uppercase();
+        assert_ne!(capitals, people[0].id.as_str());
+        let bytes = edited_bytes(&doc, |json| {
+            json["signers"][1]["subject"] = capitals.as_str().into();
+        });
+        assert_eq!(
+            load_bytes(&bytes).unwrap_err(),
+            TrustRootsError::SubjectsDifferOnlyInCase
+        );
+
+        // The same subject on two entries is one person with two keys, and
+        // that is allowed.
+        let alice = people[0].id.as_str().to_owned();
+        let bytes = edited_bytes(&doc, |json| {
+            json["signers"][1]["subject"] = alice.as_str().into();
+        });
+        assert!(load_bytes(&bytes).is_ok());
     }
 
     #[test]
