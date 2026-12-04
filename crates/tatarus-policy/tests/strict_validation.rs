@@ -12,7 +12,9 @@ use common::{
 };
 use serde_json::json;
 use tatarus_core::EnforcementMode;
-use tatarus_policy::{DecisionInput, DenialDetail, FindingKind, TeamPolicy, evaluate};
+use tatarus_policy::{
+    BundleOwner, DecisionInput, DenialDetail, FindingKind, TeamPolicy, evaluate, lint,
+};
 
 /// Whether the team bundle is refused for failing open on a missing value.
 fn refused_as_fail_open(policies: &str) -> bool {
@@ -176,4 +178,95 @@ fn known_limit_a_permit_limited_by_an_unless_clause_grants_a_request_without_the
         &call(json!({ "amount_usd": decimal("50.0000") }), gateway),
     ));
     expect_deny(evaluate(&store, &call(json!({}), gateway)));
+}
+
+// ---- Names the schema does not declare ----------------------------------------
+
+/// The paths that the loader reports as not declared, for a team bundle of one
+/// forbid with this condition.
+fn undeclared(condition: &str) -> Vec<String> {
+    let schema = schema();
+    let text = format!(
+        r#"@id("x") forbid (principal, action == Tatarus::Action::"tools/call", resource)
+           when {{ {condition} }};"#
+    );
+    lint(
+        &BundleOwner::Team(namespace("finance")),
+        &source(&schema, &text, 2),
+    )
+    .into_iter()
+    .filter_map(|finding| {
+        if let FindingKind::UndeclaredAttribute(path) = finding.kind {
+            Some(path)
+        } else {
+            None
+        }
+    })
+    .collect()
+}
+
+#[test]
+fn a_has_test_of_a_name_the_schema_does_not_declare_is_reported_with_its_path() {
+    // Each is the fail-closed form with one name misspelt. The validator accepts
+    // every one, and each would match every call.
+    for (condition, path) in [
+        (
+            r#"if context.input has amout_usd
+               then context.input.amout_usd.greaterThan(decimal("500.0000")) else true"#,
+            "context.input.amout_usd",
+        ),
+        (
+            "if context.arg_zones has amout_usd then context.arg_zones.amout_usd >= 3 else true",
+            "context.arg_zones.amout_usd",
+        ),
+        (
+            "if context has hops_lft then context.hops_lft < 1 else true",
+            "context.hops_lft",
+        ),
+        (
+            "if context.tree has sensitive_dat then context.tree.sensitive_dat else true",
+            "context.tree.sensitive_dat",
+        ),
+        (
+            "if principal has trust_tir then principal.trust_tir > 1 else true",
+            "principal.trust_tir",
+        ),
+        (
+            "if resource has high_impct then resource.high_impct else true",
+            "resource.high_impct",
+        ),
+        // The extended form `x has a.b` tests `x.a` and `x.a.b`. Only the first
+        // name that is not declared is reported, not every step after it.
+        (
+            "context has tree.sensitive_dat",
+            "context.tree.sensitive_dat",
+        ),
+        ("context has tre.sensitive_data", "context.tre"),
+    ] {
+        assert_eq!(undeclared(condition), [path], "{condition}");
+    }
+}
+
+#[test]
+fn a_has_test_of_a_declared_name_is_not_reported() {
+    for condition in [
+        "context.input has amount_usd",
+        "context.input has note",
+        "context.arg_zones has amount_usd",
+        "context has hops_left",
+        "context.tree has sensitive_data",
+        "principal has trust_tier",
+        "resource has high_impact",
+        "context has tree.sensitive_data",
+    ] {
+        assert_eq!(undeclared(condition), Vec::<String>::new(), "{condition}");
+    }
+}
+
+#[test]
+fn the_message_names_the_path_and_what_to_check() {
+    let message =
+        FindingKind::UndeclaredAttribute("context.input.amout_usd".to_owned()).to_string();
+    assert!(message.contains("context.input.amout_usd"), "{message}");
+    assert!(message.contains("does not declare"), "{message}");
 }

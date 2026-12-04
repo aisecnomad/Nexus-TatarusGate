@@ -80,12 +80,12 @@ when {
 };
 ```
 
-Three rules follow from the specification:
+Four rules follow from the specification:
 
 - **A missing value restricts.** The `else` branch of a restricting rule is `true`. A rule that reads a value it cannot find must hold or deny, not pass.
 - **No `&&` or `||` guards in a restricting rule.** `context.input has x && <condition on x>` passes strict validation, and it does not match a call that leaves `x` out. The loader refuses a `forbid` or an approval rule written that way, and the validator rejects `!(context.input has x) || <condition on x>`. Use `if … then … else true`.
 - **Guards cover absence, not type.** A value of the wrong type never reaches a condition. The request is checked against the schema before any policy runs, and a mismatch is a deny with the reason `policy_error`.
-- **Check the spelling of a guarded name.** `has` on a name the schema does not declare is not an error: the test is false. A restricting rule written `if context.input has amuont_usd then … else true` loads, and it applies to every call. It fails closed, and nothing reports the mistake until the rule stops calls it was not written for.
+- **Check the spelling of a guarded name.** The loader refuses a rule that tests a name the schema does not declare with `has`, and the finding names the path, such as `context.input.amuont_usd`. (A plain read of such a name is a validation error already.) Cedar's validator accepts the `has` test and reads it as false for every call, so a restricting rule written `if context.input has amuont_usd then … else true` would apply to every call, and a rule that holds a call for approval would ask an approver about each one. Fix the spelling, or declare the argument in the schema.
 
 A `permit` is the other way round: a missing value must not grant. Write a limit in a permit as `when { if context.input has x then <the allowed case> else false }`.
 

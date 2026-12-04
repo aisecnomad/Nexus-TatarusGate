@@ -839,39 +839,36 @@ fn the_patterns_the_guide_rules_out_are_refused() {
 }
 
 /// "Check the spelling of a guarded name." A `has` test on a name the schema
-/// does not declare is not a finding: the test is false, and a restricting
-/// rule written with `else true` then applies to every call.
+/// does not declare is false for every request, so a restricting rule written
+/// with `else true` would apply to every call, and a hold would ask an
+/// approver about each one. The validator accepts it, so the loader does not:
+/// the finding names the path, and the bundle is refused.
 #[test]
-fn a_guard_on_a_name_the_schema_does_not_declare_loads_and_restricts_every_call() {
-    for rule in [
-        r#"@id("x") forbid (principal, action, resource)
-           when { if context.input has amuont_usd
-                  then context.input.amuont_usd.greaterThan(decimal("500.0000"))
-                  else true };"#,
+fn a_guard_on_a_name_the_schema_does_not_declare_is_refused_at_load() {
+    for (rule, path) in [
+        (
+            r#"@id("x") forbid (principal, action, resource)
+               when { if context.input has amuont_usd
+                      then context.input.amuont_usd.greaterThan(decimal("500.0000"))
+                      else true };"#,
+            "context.input.amuont_usd",
+        ),
         // The shape the Engine sent before the schema.
-        r#"@id("x") forbid (principal, action, resource)
-           when { if context has action_classes
-                  then context.action_classes.contains("financial_transaction")
-                  else true };"#,
+        (
+            r#"@id("x") forbid (principal, action, resource)
+               when { if context has action_classes
+                      then context.action_classes.contains("financial_transaction")
+                      else true };"#,
+            "context.action_classes",
+        ),
     ] {
-        assert_eq!(findings(rule), [], "{rule}");
-        let found = Example {
-            page: "this test",
-            line: 0,
-            owner: BundleOwner::Team(namespace("payments")),
-            text: rule.to_owned(),
-        };
-        let store = store_of(&found, true);
-        let small = with_amount(
-            call(
-                "payments",
-                "erp",
-                "add_note",
-                ActionClass::InternalRecord,
-                Effect::Additive,
-            ),
-            "1.0000",
+        assert_eq!(
+            findings(rule),
+            [FindingKind::UndeclaredAttribute(path.to_owned())],
+            "{rule}"
         );
-        assert_eq!(decide(&store, &small), deny("payments::x"), "{rule}");
+        let schema = schema();
+        let refused = TeamPolicy::load(namespace("payments"), &source(&schema, rule, 1));
+        assert!(refused.is_err(), "{rule}");
     }
 }

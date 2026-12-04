@@ -348,6 +348,17 @@ pub enum FindingKind {
         "restricting rule does not match when an attribute it tests with `has` is missing; write `if x has a then ... else true`"
     )]
     FailsOpenOnMissingValue,
+    /// A `has` test names an attribute that the schema does not declare, so the
+    /// test is false for every request. The validator accepts it, and a rule
+    /// written the fail-closed way, `if context.input has amout_usd then ...
+    /// else true`, then matches every call: a forbid that denies all of them, or
+    /// a hold that asks an approver about each one. A misspelt key in a JSON
+    /// rule compiles to exactly that. The text is the path of the first name
+    /// that is not declared, as written from the variable.
+    #[error(
+        "`has` tests `{0}`, which the schema does not declare, so the test is false for every request; check the spelling"
+    )]
+    UndeclaredAttribute(String),
     /// The policy could not be converted to the form in which its structure
     /// is inspected.
     #[error("policy structure cannot be inspected: {0}")]
@@ -409,6 +420,7 @@ impl FindingKind {
             | Self::WholeContextUse
             | Self::UnscopedPermit
             | Self::FailsOpenOnMissingValue
+            | Self::UndeclaredAttribute(_)
             | Self::NotInspectable(_)
             | Self::Validation(_)
             | Self::MisleadingText(_)
@@ -1213,6 +1225,27 @@ fn inspect_structure(
         }
     };
 
+    // The validator accepts a `has` test of a name that the schema does not
+    // declare: the test is false, and a read behind it is never reached. In a
+    // rule written the fail-closed way that makes the condition true for every
+    // request, so a misspelt name turns a limit into a rule that always
+    // applies. A rule whose tests the analysis cannot follow is reported below
+    // for the rules that need it, as before.
+    if let Ok(paths) = conditions.tested_paths() {
+        // Paths come in sorted order, so a path comes after its own prefixes:
+        // only the first undeclared name of a chain is reported.
+        let mut reported: Option<Vec<String>> = None;
+        for path in paths {
+            let covered = reported
+                .as_ref()
+                .is_some_and(|prefix| path.starts_with(prefix));
+            if !covered && !schema.declares(&path) {
+                kinds.push(FindingKind::UndeclaredAttribute(sanitize(&path.join("."))));
+                reported = Some(path);
+            }
+        }
+    }
+
     // A forbid that does not match when an optional attribute is missing
     // lets a request through by leaving the attribute out. Strict validation
     // forces a guard on the read, and `has x && read x` is a guard, so it
@@ -1379,7 +1412,7 @@ mod tests {
             &BASE_SCHEMA
                 .replace(
                     "input: {},",
-                    "input: { amount_usd?: decimal, note?: String, approved_rules?: Set<String> },",
+                    "input: { amount_usd?: decimal, note?: String, dry_run?: Bool, approved_rules?: Set<String> },",
                 )
                 .replace("arg_zones: {},", "arg_zones: { amount_usd?: Long },"),
         )
