@@ -171,10 +171,10 @@ These are open unless marked fixed; each names its work package in [`work-packag
 - Impact: Symbiote tooling cannot read Engine receipts directly. ADR-M001 leaves the detail binding open.
 - Fix: decide the binding (#1), then have the Engine emit both or derive one from the other with a test.
 
-**[Medium | Medium] Taint holds name the subject (the user) as approver.**
-- Where: `engine.rs` (`RULE_TAINT_EXFILTRATION`, `RULE_TAINT_MUTATION`).
-- Attack: a user who is being socially engineered approves their own data leaving.
-- The specification does not name the approver for taint holds. This is ledger question Q-3.
+**[Medium | Medium] Floor holds name the subject (the user) as approver.**
+- Where: `engine.rs` (`RULE_TAINT_EXFILTRATION`, `RULE_TAINT_MUTATION`, and `RULE_EFFECT_DESTRUCTIVE` since `9db0ec8`).
+- Attack: a user who is being socially engineered approves their own data leaving, or a destructive call on their own data.
+- The specification names the user for "actions on their own data" and otherwise a group named by policy, but it does not name the approver for these floor holds. This is ledger question Q-3. Team policy can add a group hold on top of a floor hold, and each rule's approvers must sign.
 
 **[Low | High] Engine state is in memory.**
 - Where: trees, provenance indexes and the in-process `ChainWal`.
