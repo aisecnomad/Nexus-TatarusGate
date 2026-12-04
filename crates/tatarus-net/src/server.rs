@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::hash::Hash;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -72,6 +73,13 @@ pub type ResponseBody<B> = Either<B, Full<Bytes>>;
 /// (`first_request_timeout`, `idle_timeout`, `max_connection_age`). A
 /// certificate is no defence against its own holder: any workload with a
 /// valid one can open connections and keep them alive with HTTP/2 pings.
+///
+/// The limits that keep a peer with no certificate at all from using up the
+/// listener are the handshake caps (`max_handshakes_per_source` inside
+/// `max_handshakes`) and `tls_handshake_timeout`. A connection counts against
+/// them until its handshake ends, and against `max_connections` only once it
+/// has succeeded, so sockets that never finish a handshake cannot take the
+/// place of an authenticated connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerLimits {
     /// How long a peer has to finish the TLS handshake.
@@ -81,9 +89,13 @@ pub struct ServerLimits {
     /// The largest request head, in bytes: the request line and all headers
     /// in HTTP/1.1, the header list in HTTP/2.
     pub max_header_bytes: usize,
-    /// How many connections are served at once, over all peers. A connection
-    /// beyond this is closed as soon as it is accepted, before any
-    /// handshake.
+    /// How many connections are served at once, over all peers.
+    ///
+    /// Over TLS a connection takes its place here only once its handshake has
+    /// succeeded; until then it counts against `max_handshakes`. When every
+    /// place is taken, a new connection is closed as soon as it is accepted,
+    /// before any handshake. One that finds the listener full when its
+    /// handshake ends is closed then, before a request is read.
     pub max_connections: usize,
     /// How many connections one peer may hold at once.
     ///
@@ -102,6 +114,30 @@ pub struct ServerLimits {
     /// well under `max_connections`, so that one caller cannot fill the
     /// listener.
     pub max_connections_per_peer: usize,
+    /// How many connections may be in their TLS handshake at once, over all
+    /// sources. A connection beyond this is closed as soon as it is accepted.
+    ///
+    /// A connection in its handshake has not proved who it is, so anyone who
+    /// can reach the port can hold one of these places, each for up to
+    /// `tls_handshake_timeout`. They are counted apart from
+    /// `max_connections`: holding all of them delays new connections and
+    /// takes nothing from those already authenticated. A Unix-socket listener
+    /// has no handshake and does not use this limit.
+    pub max_handshakes: usize,
+    /// How many connections from one source address may be in their TLS
+    /// handshake at once. A connection beyond this is closed as soon as it is
+    /// accepted.
+    ///
+    /// An IPv4 address counts as itself, also when a dual-stack listener
+    /// reports it mapped into IPv6. An IPv6 address counts by its /64 prefix,
+    /// the block one host is normally given, so a host cannot multiply its
+    /// allowance by changing the low bits of its address. Filling the
+    /// handshake pool then takes at least `max_handshakes` divided by this
+    /// many addresses. Clients behind one address translation share an
+    /// allowance: it bounds how many of them can be connecting at the same
+    /// instant, not how many can be connected. A Unix-socket listener does
+    /// not use this limit.
+    pub max_handshakes_per_source: usize,
     /// How many requests one HTTP/2 connection may have in flight.
     pub max_concurrent_streams: u32,
     /// How long a handler has to produce a response head. A handler that
@@ -147,6 +183,13 @@ impl Default for ServerLimits {
             // HTTP/1.1 ones; thirty-two is generous for one workload and a
             // thirty-second part of the listener.
             max_connections_per_peer: 32,
+            // An honest handshake lasts milliseconds, so a quarter of the
+            // listener is room for a crowd of peers reconnecting at once, and
+            // it is all that peers without a certificate can hold.
+            max_handshakes: 256,
+            // A sixteenth of the handshake pool: filling the pool takes
+            // sixteen addresses.
+            max_handshakes_per_source: 16,
             max_concurrent_streams: 100,
             request_timeout: Duration::from_secs(60),
             first_request_timeout: Duration::from_secs(10),
@@ -179,6 +222,11 @@ pub(crate) enum Refusal {
     ConnectionLimit,
     /// The peer already held its share.
     PeerLimit,
+    /// Too many connections were in their handshake.
+    HandshakeLimit,
+    /// The source address already had its share of connections in their
+    /// handshake.
+    SourceLimit,
     /// The TLS handshake failed.
     Handshake,
     /// The TLS handshake did not finish in time.
@@ -203,6 +251,8 @@ pub(crate) struct Refusals {
     next_report: AtomicU64,
     connection_limit: AtomicU64,
     peer_limit: AtomicU64,
+    handshake_limit: AtomicU64,
+    source_limit: AtomicU64,
     handshake: AtomicU64,
     handshake_timeout: AtomicU64,
     peer_not_permitted: AtomicU64,
@@ -216,6 +266,8 @@ impl Refusals {
             next_report: AtomicU64::new(0),
             connection_limit: AtomicU64::new(0),
             peer_limit: AtomicU64::new(0),
+            handshake_limit: AtomicU64::new(0),
+            source_limit: AtomicU64::new(0),
             handshake: AtomicU64::new(0),
             handshake_timeout: AtomicU64::new(0),
             peer_not_permitted: AtomicU64::new(0),
@@ -227,6 +279,8 @@ impl Refusals {
         match refusal {
             Refusal::ConnectionLimit => &self.connection_limit,
             Refusal::PeerLimit => &self.peer_limit,
+            Refusal::HandshakeLimit => &self.handshake_limit,
+            Refusal::SourceLimit => &self.source_limit,
             Refusal::Handshake => &self.handshake,
             Refusal::HandshakeTimeout => &self.handshake_timeout,
             Refusal::PeerNotPermitted => &self.peer_not_permitted,
@@ -264,6 +318,8 @@ impl Refusals {
     pub(crate) fn report(&self) {
         let connection_limit = self.connection_limit.swap(0, Ordering::Relaxed);
         let peer_limit = self.peer_limit.swap(0, Ordering::Relaxed);
+        let handshake_limit = self.handshake_limit.swap(0, Ordering::Relaxed);
+        let source_limit = self.source_limit.swap(0, Ordering::Relaxed);
         let handshake = self.handshake.swap(0, Ordering::Relaxed);
         let handshake_timeout = self.handshake_timeout.swap(0, Ordering::Relaxed);
         let peer_not_permitted = self.peer_not_permitted.swap(0, Ordering::Relaxed);
@@ -271,6 +327,8 @@ impl Refusals {
         if [
             connection_limit,
             peer_limit,
+            handshake_limit,
+            source_limit,
             handshake,
             handshake_timeout,
             peer_not_permitted,
@@ -284,6 +342,8 @@ impl Refusals {
         tracing::warn!(
             connection_limit,
             peer_limit,
+            handshake_limit,
+            source_limit,
             handshake_failed = handshake,
             handshake_timed_out = handshake_timeout,
             local_peer_not_permitted = peer_not_permitted,
@@ -301,7 +361,7 @@ fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-// ---- The per-peer cap -----------------------------------------------------
+// ---- The per-peer and per-source caps -------------------------------------
 
 /// Whom a connection counts against: the SPIFFE ID the peer proved and, if its
 /// certificate carries one, the pod instance.
@@ -320,25 +380,67 @@ impl PeerKey {
     }
 }
 
-/// How many connections each peer holds.
+/// Where a connection in its handshake comes from, as the per-source cap
+/// counts it: an IPv4 address, or the /64 prefix of an IPv6 address.
 ///
-/// The map has an entry only for a peer that holds at least one slot, and
-/// every slot sits inside a connection that holds a global permit, so it
-/// never has more entries than `max_connections`.
-pub(crate) struct PeerLimiter {
-    max: usize,
-    held: Mutex<HashMap<PeerKey, usize>>,
+/// A dual-stack listener reports an IPv4 peer as an IPv4-mapped IPv6
+/// address, and every such address lies in the prefix `::/64`. Counted by
+/// prefix, all IPv4 peers of that listener would share one allowance, so a
+/// mapped address counts as the IPv4 address it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SourceKey {
+    V4(Ipv4Addr),
+    V6Prefix([u16; 4]),
 }
 
-/// One connection's share of its peer's allowance. Dropping it gives the
+impl SourceKey {
+    pub(crate) fn of(address: IpAddr) -> Self {
+        match address.to_canonical() {
+            IpAddr::V4(v4) => Self::V4(v4),
+            IpAddr::V6(v6) => {
+                let [a, b, c, d, ..] = v6.segments();
+                Self::V6Prefix([a, b, c, d])
+            }
+        }
+    }
+}
+
+/// How many connections each key holds: each peer once its handshake has
+/// succeeded, or each source address while its handshake runs.
+///
+/// The map has an entry only for a key that holds at least one slot. A slot
+/// is taken only by a connection that already holds a permit of the pool its
+/// key is counted within (a global permit for a peer, a handshake permit for
+/// a source), so the map never has more entries than that pool has permits,
+/// however many keys peers make up.
+pub(crate) struct Limiter<K> {
+    max: usize,
+    held: Mutex<HashMap<K, usize>>,
+}
+
+/// The connections each authenticated peer holds.
+pub(crate) type PeerLimiter = Limiter<PeerKey>;
+
+/// The connections each source address has in their handshake.
+pub(crate) type SourceLimiter = Limiter<SourceKey>;
+
+/// One connection's share of its key's allowance. Dropping it gives the
 /// share back, on every way a connection can end: it finishes, fails,
 /// panics, or is aborted at shutdown.
-pub(crate) struct PeerSlot {
-    limiter: Arc<PeerLimiter>,
-    key: PeerKey,
+pub(crate) struct Slot<K: Eq + Hash> {
+    limiter: Arc<Limiter<K>>,
+    key: K,
 }
 
-impl PeerLimiter {
+impl<K: Eq + Hash> Limiter<K> {
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<K, usize>> {
+        // The map is a set of counters, valid at every point a panic could
+        // reach, so a poisoned lock is used as it is.
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<K: Eq + Hash + Clone> Limiter<K> {
     fn new(max: usize) -> Arc<Self> {
         Arc::new(Self {
             max,
@@ -346,14 +448,8 @@ impl PeerLimiter {
         })
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<PeerKey, usize>> {
-        // The map is a set of counters, valid at every point a panic could
-        // reach, so a poisoned lock is used as it is.
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// A slot for one more connection of `key`, or `None` at the cap.
-    pub(crate) fn acquire(self: &Arc<Self>, key: &PeerKey) -> Option<PeerSlot> {
+    pub(crate) fn acquire(self: &Arc<Self>, key: &K) -> Option<Slot<K>> {
         let mut held = self.held();
         if let Some(count) = held.get_mut(key) {
             if *count >= self.max {
@@ -366,14 +462,14 @@ impl PeerLimiter {
             }
             held.insert(key.clone(), 1);
         }
-        Some(PeerSlot {
+        Some(Slot {
             limiter: self.clone(),
             key: key.clone(),
         })
     }
 }
 
-impl Drop for PeerSlot {
+impl<K: Eq + Hash> Drop for Slot<K> {
     fn drop(&mut self) {
         let mut held = self.limiter.held();
         if let Some(count) = held.get_mut(&self.key) {
@@ -391,6 +487,8 @@ impl Drop for PeerSlot {
 pub(crate) struct Connections {
     permits: Arc<Semaphore>,
     peers: Arc<PeerLimiter>,
+    handshakes: Arc<Semaphore>,
+    sources: Arc<SourceLimiter>,
     refusals: Arc<Refusals>,
     shutdown: watch::Sender<()>,
     tasks: JoinSet<()>,
@@ -408,6 +506,47 @@ pub(crate) struct Admission {
     pub(crate) refusals: Arc<Refusals>,
 }
 
+/// What a connection holds from accept until its TLS handshake ends: a place
+/// in the handshake pool and one in its source's allowance. It takes a place
+/// among the served connections only when the handshake has succeeded.
+pub(crate) struct Pending {
+    handshake: OwnedSemaphorePermit,
+    source: Slot<SourceKey>,
+    permits: Arc<Semaphore>,
+    shutdown: watch::Receiver<()>,
+    peers: Arc<PeerLimiter>,
+    refusals: Arc<Refusals>,
+}
+
+impl Pending {
+    /// Exchanges the handshake places for a place among the served
+    /// connections, once the peer has proved who it is. `None` when the
+    /// listener filled up during the handshake; the refusal is counted. The
+    /// handshake places are given back either way.
+    fn authenticated(self) -> Option<Admission> {
+        let Self {
+            handshake,
+            source,
+            permits,
+            shutdown,
+            peers,
+            refusals,
+        } = self;
+        let permit = permits.try_acquire_owned();
+        drop((handshake, source));
+        let Ok(permit) = permit else {
+            refusals.note(Refusal::ConnectionLimit);
+            return None;
+        };
+        Some(Admission {
+            permit,
+            shutdown,
+            peers,
+            refusals,
+        })
+    }
+}
+
 impl Connections {
     pub(crate) fn new(limits: &ServerLimits) -> Self {
         Self {
@@ -415,6 +554,10 @@ impl Connections {
                 limits.max_connections.min(Semaphore::MAX_PERMITS),
             )),
             peers: PeerLimiter::new(limits.max_connections_per_peer),
+            handshakes: Arc::new(Semaphore::new(
+                limits.max_handshakes.min(Semaphore::MAX_PERMITS),
+            )),
+            sources: SourceLimiter::new(limits.max_handshakes_per_source),
             refusals: Arc::new(Refusals::new()),
             shutdown: watch::channel(()).0,
             tasks: JoinSet::new(),
@@ -431,6 +574,38 @@ impl Connections {
         };
         Some(Admission {
             permit,
+            shutdown: self.shutdown.subscribe(),
+            peers: self.peers.clone(),
+            refusals: self.refusals.clone(),
+        })
+    }
+
+    /// Places for one more connection from `source` to make its TLS
+    /// handshake, or `None` when the handshake pool, the source's allowance
+    /// or the listener is full. A refusal is counted and costs nothing more:
+    /// the caller drops the connection it has just accepted.
+    pub(crate) fn admit_handshake(&self, source: IpAddr) -> Option<Pending> {
+        // With every place among the served connections taken, a handshake
+        // could only end in a refusal. Only authenticated connections hold
+        // those places, so this spares the work and gives nobody a lever.
+        if self.permits.available_permits() == 0 {
+            self.refusals.note(Refusal::ConnectionLimit);
+            return None;
+        }
+        let Ok(handshake) = self.handshakes.clone().try_acquire_owned() else {
+            self.refusals.note(Refusal::HandshakeLimit);
+            return None;
+        };
+        // Taken while the handshake permit is held, which bounds the map of
+        // sources by `max_handshakes`.
+        let Some(source) = self.sources.acquire(&SourceKey::of(source)) else {
+            self.refusals.note(Refusal::SourceLimit);
+            return None;
+        };
+        Some(Pending {
+            handshake,
+            source,
+            permits: self.permits.clone(),
             shutdown: self.shutdown.subscribe(),
             peers: self.peers.clone(),
             refusals: self.refusals.clone(),
@@ -465,6 +640,8 @@ impl Connections {
         let Self {
             permits: _,
             peers: _,
+            handshakes: _,
+            sources: _,
             refusals,
             shutdown,
             mut tasks,
@@ -932,9 +1109,10 @@ where
             () = connections.reap() => {}
             accepted = listener.accept() => match accepted {
                 Ok((tcp, remote)) => {
-                    // A refusal is counted inside `admit` and the connection
-                    // is dropped here: nothing is read, written or logged.
-                    let Some(admission) = connections.admit() else {
+                    // A refusal is counted inside `admit_handshake` and the
+                    // connection is dropped here: nothing is read, written or
+                    // logged.
+                    let Some(pending) = connections.admit_handshake(remote.ip()) else {
                         continue;
                     };
                     connections.spawn(connection(
@@ -943,7 +1121,7 @@ where
                         tls.clone(),
                         limits,
                         handler.clone(),
-                        admission,
+                        pending,
                     ));
                 }
                 Err(error) => {
@@ -983,29 +1161,23 @@ fn refusal(
 
 /// Serves one connection from handshake to close.
 ///
-/// Everything the connection holds that a limit counts (the global permit,
-/// the peer's slot, the in-flight markers) is owned by this future or by
-/// values it creates, so it is released when the future ends, panics or is
-/// aborted.
+/// Everything the connection holds that a limit counts (the handshake places,
+/// the global permit, the peer's slot, the in-flight markers) is owned by
+/// this future or by values it creates, so it is released when the future
+/// ends, panics or is aborted.
 async fn connection<H, Fut, B>(
     tcp: TcpStream,
     remote: SocketAddr,
     tls: ServerTls,
     limits: ServerLimits,
     handler: H,
-    admission: Admission,
+    pending: Pending,
 ) where
     H: Fn(Request<Incoming>, Arc<PeerIdentity>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response<B>> + Send + 'static,
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let Admission {
-        permit: _permit,
-        shutdown,
-        peers,
-        refusals,
-    } = admission;
     // Responses are written whole; waiting to coalesce them only adds delay.
     // Failing to set the option changes nothing about correctness.
     if let Err(error) = tcp.set_nodelay(true) {
@@ -1019,17 +1191,29 @@ async fn connection<H, Fut, B>(
         Ok(Ok(accepted)) => accepted,
         Ok(Err(error)) => {
             // Anyone who can reach the port can fail a handshake at will.
-            refusals.note(Refusal::Handshake);
+            pending.refusals.note(Refusal::Handshake);
             tracing::debug!(%remote, error = ?error, "TLS handshake refused");
             return;
         }
         Err(_elapsed) => {
-            refusals.note(Refusal::HandshakeTimeout);
+            pending.refusals.note(Refusal::HandshakeTimeout);
             tracing::debug!(%remote, "TLS handshake timed out");
             return;
         }
     };
     let caller = peer.spiffe_id().clone();
+    // The peer has proved who it is: from here on the connection holds a
+    // place among the served ones, and no longer a handshake place.
+    let Some(Admission {
+        permit: _permit,
+        shutdown,
+        peers,
+        refusals,
+    }) = pending.authenticated()
+    else {
+        tracing::debug!(%remote, %caller, "listener full after the handshake; connection refused");
+        return;
+    };
     // The per-peer cap, before a byte is read and before the handler can
     // run. The slot lives to the end of this function.
     let Some(_slot) = peers.acquire(&PeerKey::of(&peer)) else {
@@ -1216,6 +1400,67 @@ mod tests {
         assert!(connections.admit().is_none());
         let report = connections.drain(Duration::from_millis(50)).await;
         assert_eq!(report.connections_cut_off, 1);
+    }
+
+    fn source(address: &str) -> SourceKey {
+        SourceKey::of(address.parse().unwrap())
+    }
+
+    #[test]
+    fn a_source_is_an_ipv4_address_or_the_prefix_of_an_ipv6_one() {
+        // An IPv6 host counts by its /64, whatever its low bits.
+        assert_eq!(
+            source("2001:db8:1:2::1"),
+            source("2001:db8:1:2:ffff:ffff:ffff:ffff")
+        );
+        assert_ne!(source("2001:db8:1:2::1"), source("2001:db8:1:3::1"));
+        // An IPv4 address counts as itself, also when it arrives mapped into
+        // IPv6; otherwise every IPv4 peer would share the prefix ::/64.
+        assert_eq!(source("::ffff:192.0.2.1"), source("192.0.2.1"));
+        assert_ne!(source("::ffff:192.0.2.1"), source("::ffff:192.0.2.2"));
+        assert_ne!(source("192.0.2.1"), source("192.0.2.2"));
+    }
+
+    #[test]
+    fn a_handshake_holds_its_places_until_it_ends_and_only_then_takes_a_served_one() {
+        let connections = Connections::new(&ServerLimits {
+            max_connections: 1,
+            max_handshakes: 2,
+            max_handshakes_per_source: 1,
+            ..ServerLimits::default()
+        });
+        let [a, b, c]: [IpAddr; 3] =
+            ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map(|address| address.parse().unwrap());
+        let first = connections.admit_handshake(a).unwrap();
+        assert!(
+            connections.admit_handshake(a).is_none(),
+            "one place per source"
+        );
+        let second = connections.admit_handshake(b).unwrap();
+        assert!(
+            connections.admit_handshake(c).is_none(),
+            "two places in all"
+        );
+        // A refusal by the pool leaves no entry for its source behind.
+        assert_eq!(connections.sources.held().len(), 2);
+        // A handshake that fails gives its places back.
+        drop(second);
+        let second = connections.admit_handshake(c).unwrap();
+        // One that succeeds takes the only served place and gives its
+        // handshake places back; the full listener is refused at accept.
+        let served = first.authenticated().unwrap();
+        assert_eq!(connections.handshakes.available_permits(), 1);
+        assert!(
+            connections.admit_handshake(a).is_none(),
+            "the listener is full"
+        );
+        // A handshake that ends while the listener is full is refused then.
+        assert!(second.authenticated().is_none());
+        assert_eq!(connections.handshakes.available_permits(), 2);
+        assert!(connections.sources.held().is_empty());
+        drop(served);
+        let again = connections.admit_handshake(a).unwrap();
+        assert!(again.authenticated().is_some());
     }
 
     #[test]

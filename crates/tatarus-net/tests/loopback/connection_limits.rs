@@ -1,6 +1,8 @@
 //! What one authenticated workload can make the server hold, and when the
 //! server lets go: the per-identity connection cap, the idle, first-request
-//! and age limits, and closing a connection whose authentication lapsed.
+//! and age limits, and closing a connection whose authentication lapsed. And
+//! what a peer with no certificate can hold: places to make a handshake, and
+//! never a place among the served connections.
 //!
 //! A certificate proves who a peer is, not that it behaves. A workload with a
 //! valid one can open connections and keep them alive with HTTP/2 pings, and
@@ -22,7 +24,7 @@ use rustls::pki_types::ServerName;
 use tatarus_core::ManualClock;
 use tatarus_net::{ClientTls, IdentitySource, PeerIdentity, ServerLimits, json_response};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::JoinHandle;
 
 use crate::common::{
@@ -718,6 +720,200 @@ async fn replacing_the_servers_trust_bundle_closes_connections_verified_against_
     server.stop().await;
 }
 
+// ---- What a peer without a certificate can hold ---------------------------
+
+/// A TCP connection to `addr` from the local address `source`, or from the
+/// one the system picks when `None`.
+async fn tcp_from(source: Option<IpAddr>, addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let Some(source) = source else {
+        return TcpStream::connect(addr).await;
+    };
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::new(source, 0))?;
+    socket.connect(addr).await
+}
+
+/// Whether a client with `tls`, connecting from `source`, is served within
+/// [`PATIENCE`]: its request reaches the handler and is answered. Finishing
+/// the TLS handshake is not enough, since in TLS 1.3 the client finishes
+/// before the server has judged it.
+async fn is_served(source: Option<IpAddr>, addr: SocketAddr, tls: &ClientTls) -> bool {
+    let attempt = async {
+        let Ok(tcp) = tcp_from(source, addr).await else {
+            return false;
+        };
+        let mut config = (*tls.rustls_config()).clone();
+        config.alpn_protocols = Vec::from([b"http/1.1".to_vec()]);
+        let name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+        let Ok(mut stream) = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+        else {
+            return false;
+        };
+        let request = b"GET /served HTTP/1.1\r\nHost: b\r\nConnection: close\r\n\r\n";
+        if stream.write_all(request).await.is_err() {
+            return false;
+        }
+        let mut head = [0_u8; 12];
+        stream.read_exact(&mut head).await.is_ok() && &head == b"HTTP/1.1 200"
+    };
+    tokio::time::timeout(PATIENCE, attempt)
+        .await
+        .unwrap_or(false)
+}
+
+/// Review of PR 20, item 6. Every accepted socket used to take a place among
+/// the served connections and keep it for the whole handshake timeout, so as
+/// many sockets as the listener had places, none of them sending a byte,
+/// turned every authenticated workload away. A peer that has not proved who
+/// it is now holds only a handshake place.
+#[tokio::test]
+async fn sockets_that_never_start_tls_take_no_place_from_authenticated_connections() {
+    let limits = ServerLimits {
+        max_connections: 3,
+        // Longer than the test, so that no idle socket is closed by it.
+        tls_handshake_timeout: Duration::from_secs(60),
+        ..ServerLimits::default()
+    };
+    let bench = Bench::describing(limits).await;
+    let addr = bench.server.addr;
+    let mut idle = Vec::new();
+    for _ in 0..3 {
+        idle.push(TcpStream::connect(addr).await.unwrap());
+    }
+    // Give the server time to accept all three before the client comes.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        is_served(None, addr, &bench.client("agent")).await,
+        "three sockets that never started TLS turned an authenticated client away"
+    );
+    assert_eq!(bench.server.calls(), 1);
+    drop(idle);
+    bench.server.stop().await;
+}
+
+/// Whether the server closes `tcp` within [`PATIENCE`]. The tests that use
+/// it set a handshake timeout longer than that, so a socket that holds a
+/// handshake place stays open past it.
+async fn is_closed_by_server(tcp: &mut TcpStream) -> bool {
+    let mut byte = [0_u8; 1];
+    matches!(
+        tokio::time::timeout(PATIENCE, tcp.read(&mut byte)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+/// Serves a client from `source` with `tls` within [`PATIENCE`], retrying
+/// while the server is still giving places back.
+async fn is_served_soon(source: Option<IpAddr>, addr: SocketAddr, tls: &ClientTls) -> bool {
+    tokio::time::timeout(PATIENCE, async {
+        while !is_served(source, addr, tls).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Linux routes all of 127.0.0.0/8 to the loopback interface, so the test
+/// can connect from a second address.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_source_address_cannot_take_the_handshake_places_of_others() {
+    let limits = ServerLimits {
+        max_handshakes_per_source: 2,
+        tls_handshake_timeout: Duration::from_secs(60),
+        ..ServerLimits::default()
+    };
+    let bench = Bench::describing(limits).await;
+    let addr = bench.server.addr;
+    let crowd = Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+    // Two sockets from one address that never start TLS: its whole share.
+    let mut idle = Vec::new();
+    for _ in 0..2 {
+        idle.push(tcp_from(crowd, addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A third from that address is closed as soon as it is accepted.
+    let mut third = tcp_from(crowd, addr).await.unwrap();
+    assert!(
+        is_closed_by_server(&mut third).await,
+        "one address held more handshake places than its share"
+    );
+    // A workload at another address is served.
+    let agent = bench.client("agent");
+    assert!(is_served(None, addr, &agent).await);
+    // The crowded address gets its places back when its sockets go.
+    drop(idle);
+    assert!(
+        is_served_soon(crowd, addr, &agent).await,
+        "the address's handshake places were never given back"
+    );
+    assert_eq!(bench.server.calls(), 2);
+    bench.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_full_handshake_pool_delays_new_connections_and_leaves_authenticated_ones_alone() {
+    let limits = ServerLimits {
+        max_handshakes: 2,
+        tls_handshake_timeout: Duration::from_secs(60),
+        ..ServerLimits::default()
+    };
+    let bench = Bench::describing(limits).await;
+    let addr = bench.server.addr;
+    let agent = bench.client("agent");
+    let mut held = held_http1(addr, &agent).await;
+    let mut idle = Vec::new();
+    for _ in 0..2 {
+        idle.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Every handshake place is taken: a new connection is closed as soon as
+    // it is accepted, whoever it would have turned out to be.
+    let mut late = TcpStream::connect(addr).await.unwrap();
+    assert!(is_closed_by_server(&mut late).await);
+    // The connection that had already proved who it is is still served. The
+    // rest of its first response is still unread; the second follows it.
+    held.write_all(b"GET /still HTTP/1.1\r\nHost: b\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answers = Vec::new();
+    tokio::time::timeout(PATIENCE, held.read_to_end(&mut answers))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&answers).contains("path=/still"),
+        "the authenticated connection was not served"
+    );
+    // New connections are served again once the pool has room.
+    drop(idle);
+    assert!(is_served_soon(None, addr, &agent).await);
+    assert_eq!(bench.server.calls(), 3);
+    bench.server.stop().await;
+}
+
+#[tokio::test]
+async fn zero_handshake_places_serve_nobody() {
+    for limits in [
+        ServerLimits {
+            max_handshakes: 0,
+            ..ServerLimits::default()
+        },
+        ServerLimits {
+            max_handshakes_per_source: 0,
+            ..ServerLimits::default()
+        },
+    ] {
+        let bench = Bench::describing(limits).await;
+        assert!(!is_served(None, bench.server.addr, &bench.client("agent")).await);
+        assert_eq!(bench.server.calls(), 0);
+        bench.server.stop().await;
+    }
+}
+
 // ---- Refusing costs little and writes little ------------------------------
 
 #[tokio::test]
@@ -787,6 +983,15 @@ fn the_defaults_bound_what_one_peer_can_hold() {
     assert!(
         limits.max_connections_per_peer.saturating_mul(8) <= limits.max_connections,
         "one identity may not hold more than an eighth of the listener"
+    );
+    assert!(limits.max_handshakes_per_source > 0);
+    assert!(
+        limits.max_handshakes_per_source.saturating_mul(8) <= limits.max_handshakes,
+        "one address may not hold more than an eighth of the handshake places"
+    );
+    assert!(
+        limits.max_handshakes < limits.max_connections,
+        "peers that have not authenticated get the smaller pool"
     );
     for (name, limit) in [
         ("idle_timeout", limits.idle_timeout),
