@@ -10,16 +10,19 @@ import rfc8785
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from opentelemetry.trace import SpanKind
 
-from .identity import EGRESS, LEAF_AUDIENCE, LEAF_ISSUER, authenticate, thumbprint
+from .identity import EGRESS, LEAF_AUDIENCE, LEAF_ISSUER, thumbprint
 from .protocol import (CATALOG, MAX_BODY, TOOL, VERSION, Refusal, admission_pin,
-                       check_request_headers, parse, read_rpc)
-from .transport import TLSServer
+                       parse, read_rpc)
+from .transport import TLSServer, traced_request
+from .tracing import Tracing, http_status, traceparent
 from .oauth import CATALOG_SCOPE, ProtectedResourceHandler
 
 
 class Egress:
-    def __init__(self, state, port, expected):
+    def __init__(self, state, port, expected, *, tracing=None):
+        self.tracing = tracing or Tracing("tatarusgate.gateway")
         self.port = port
         self.tls = ssl.create_default_context(cafile=str(state / "ca.pem"))
         self.tls.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -46,6 +49,11 @@ class Egress:
                           headers={"typ": "at+jwt", "kid": "reference-exchange"})
 
     def send(self, request, mint):
+        with self.tracing.http_span(SpanKind.CLIENT) as span:
+            span.set_attribute("mcp.method.name", request["method"])
+            return self._send(request, mint, span)
+
+    def _send(self, request, mint, span):
         conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.tls, timeout=1)
         try:
             conn.connect()
@@ -55,8 +63,10 @@ class Egress:
                        "Mcp-Method": request["method"], "Authorization": "Bearer " + mint(request["method"])}
             if request["method"] == "tools/call":
                 headers["Mcp-Name"] = TOOL["name"]
+            headers["traceparent"] = traceparent()
             conn.request("POST", "/mcp/catalog", body=rfc8785.dumps(request), headers=headers)
             reply = conn.getresponse()
+            http_status(span, reply.status)
             if reply.status in (401, 403):
                 raise Refusal(403, "backend_credential_rejected")
             if reply.status != 200:
@@ -100,17 +110,21 @@ class CatalogHandler(ProtectedResourceHandler):
         pass
 
     def do_POST(self):
+        peer = self.connection.getpeercert(binary_form=True)
+        with traced_request(self.server.tracing, self.path, self.headers, peer,
+                            self.server.issuer, leaf=True) as (span, identity):
+            self._respond(span, identity)
+
+    def _respond(self, span, identity):
         try:
-            if self.path != "/mcp/catalog":
-                raise Refusal(404, "unknown_route")
-            check_request_headers(self.headers)
-            claims = authenticate(self.headers.get("Authorization", ""),
-                                  self.connection.getpeercert(binary_form=True), self.server.issuer, leaf=True)
-            if CATALOG_SCOPE not in claims["scope"].split():
+            if isinstance(identity, Refusal):
+                raise identity
+            if CATALOG_SCOPE not in identity["scope"].split():
                 raise Refusal(403, "insufficient_scope")
-            if claims["scope"] != CATALOG_SCOPE:
+            if identity["scope"] != CATALOG_SCOPE:
                 raise Refusal(403, "leaf_scope_mismatch")
             request = read_rpc(self.rfile.read, self.headers)
+            span.set_attribute("mcp.method.name", request["method"])
             if request["method"] == "tools/list":
                 result = {"tools": [TOOL]}
             else:
@@ -119,6 +133,7 @@ class CatalogHandler(ProtectedResourceHandler):
             status, response = 200, {"jsonrpc": "2.0", "id": request["id"], "result": result}
         except Refusal as denied:
             status, response = denied.status, {"error": denied.reason}
+        http_status(span, status)
         data = rfc8785.dumps(response)
         self.send_response(status)
         self.send_bearer_challenge(status, response.get("error"))
@@ -129,6 +144,7 @@ class CatalogHandler(ProtectedResourceHandler):
 
 
 class CatalogServer(TLSServer):
-    def __init__(self, state, port):
+    def __init__(self, state, port, *, tracing=None):
+        self.tracing = tracing or Tracing("tatarusgate.catalog")
         self.issuer = serialization.load_pem_public_key((state / "exchange.pub").read_bytes())
         super().__init__(state, port, CatalogHandler)

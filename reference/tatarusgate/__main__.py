@@ -6,10 +6,12 @@ import sys
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
+from opentelemetry.sdk.trace.export import ConsoleSpanExporter
 
 from . import evidence, lab
 from .backend import CatalogServer
 from .gateway import Server
+from .tracing import Tracing
 
 
 def main():
@@ -17,10 +19,14 @@ def main():
     parser.add_argument("--state", type=Path, default=Path(".state"))
     cmd = parser.add_subparsers(dest="command", required=True)
     cmd.add_parser("init")
-    cmd.add_parser("backend").add_argument("--port", type=int, default=9444)
+    backend = cmd.add_parser("backend")
+    backend.add_argument("--port", type=int, default=9444)
     serve = cmd.add_parser("serve")
     serve.add_argument("--backend-port", type=int, default=9444)
     serve.add_argument("--port", type=int, default=9443)
+    for service in (serve, backend):
+        service.add_argument("--trace-json", action="store_true",
+                             help="write OpenTelemetry spans as JSON lines to standard error")
     call = cmd.add_parser("call")
     call.add_argument("--port", type=int, default=9443)
     call.add_argument("--txn", default="demo")
@@ -38,11 +44,20 @@ def main():
     if args.command == "init":
         lab.init(root)
     elif args.command in ("serve", "backend"):
-        service = (Server(node, args.port, args.backend_port) if args.command == "serve"
-                   else CatalogServer(root / "backend", args.port))
-        with service as server:
-            print(f"TatarusGate reference listening on 127.0.0.1:{server.server_port}", flush=True)
-            server.serve_forever()
+        exporter = (ConsoleSpanExporter(out=sys.stderr, formatter=lambda span: span.to_json(indent=None) + "\n")
+                    if args.trace_json else None)
+        gateway = args.command == "serve"
+        tracing = Tracing("tatarusgate.gateway" if gateway else "tatarusgate.catalog", exporter)
+        try:
+            service = (Server(node, args.port, args.backend_port, tracing=tracing) if gateway
+                       else CatalogServer(root / "backend", args.port, tracing=tracing))
+            with service as server:
+                print(f"TatarusGate reference listening on 127.0.0.1:{server.server_port}", flush=True)
+                server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            tracing.provider.shutdown()
     elif args.command == "call":
         client = root / "client"
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
