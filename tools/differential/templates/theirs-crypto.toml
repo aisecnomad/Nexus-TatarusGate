@@ -1,0 +1,12 @@
+[package]
+name = "theirs-crypto"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The versions are the ones the other crate pins. If it changes them or adds one, the build fails or the
+# result no longer means what it says: update this file and `crypto.toml` together.
+[dependencies]
+aws-lc-rs = "=1.19.0"
+thiserror = "=2.0.21"
+hex = "=0.4.3"

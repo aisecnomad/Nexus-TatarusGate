@@ -1,0 +1,12 @@
+[package]
+name = "diffcanon"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# Package names are changed so that cargo can hold both: it refuses two packages with one name.
+mine = { package = "tatarus-canon", path = "@REPO@/crates/tatarus-canon" }
+theirs = { package = "theirs-canon", path = "theirs" }
+
+[workspace]

@@ -1,0 +1,2304 @@
+# Requirements register: Compliance and certification posture.
+# Source: TatarusGate architecture specification (converted markdown), lines 2546 to 2651.
+# Line numbers in spec_lines and in notes refer to that converted file.
+# The section is mostly tables. Each cell that carries an obligation of its own is one
+# requirement: what is claimed and what is not, what the product provides, what the operator
+# must do, what is inherited from a provider, which evidence serves which framework, who signs
+# what, and each item of the evidence pack.
+# The section names no configuration settings. Keys under "tunables" are descriptive labels
+# chosen for this register; the values are exactly as the specification gives them.
+# Phase and edition: a statement of what is not claimed, a non-goal and a definition carry
+# phase "n/a" and edition "n/a". A positive claim about something the product delivers carries
+# the phase in which the roadmap (lines 2652 to 2728) delivers it. The roadmap names no phase
+# for the evidence pack, the control mappings or the control status sheet (see CMP-Q3); the
+# phase given for those is this register's reading and each such entry says so in notes.
+schema_version: 1
+section: "Compliance and certification posture"
+prefix: "CMP"
+spec_lines: [2546, 2651]
+issues:
+  - id: "CMP-Q1"
+    description: >-
+      The section relies three times on a "Control matrix tab" that is not in the document: for
+      the list of residual risks under each OWASP agentic risk (line 2556), for the mapping of
+      NIST SP 800-53 controls to mechanisms (line 2557), and for both the "where TatarusGate
+      helps" and the "evidence" cells of the NIST SP 800-53 Rev. 5 row (line 2583). Lines 2075
+      and 2674 say the same tab also lists the evidence an auditor can ask for under each risk
+      and the phase from which each acceptance test gates a release. The document does contain a
+      table of the ten OWASP risks with controls and what remains (lines 2064 to 2073), but no
+      NIST control identifiers at all.
+    spec_lines: [2556, 2583]
+    impact: >-
+      The NIST SP 800-53 mapping, the list of "mapped NIST controls" that the control status
+      sheet must cover (line 2634), and the acceptance test that stands behind each OWASP risk
+      cannot be taken from this document. An implementer cannot build the control status sheet
+      or say which acceptance tests gate which release until the matrix is supplied or written
+      again.
+  - id: "CMP-Q2"
+    description: >-
+      Three references point outside the document. "The first two rows answer the adversarial
+      review's question about control inheritance" (line 2590) names a review that is not
+      included and does not say which table the rows belong to: the sentence follows the
+      frameworks table, whose first two rows are SOC 2 and ISO/IEC 27001, but the subject,
+      control inheritance, is the topic of the shared-responsibility table, whose first two rows
+      are access control and workload identity. "The compliance owner the baseline left open"
+      (line 2604) names a baseline document that is not included. The product security statement
+      rests on "this document and the acceptance test results" (line 2596), and the acceptance
+      tests are listed only in the missing Control matrix tab.
+    spec_lines: [2590, 2604]
+    impact: >-
+      The question the two rows are meant to answer cannot be checked, so nobody can say
+      whether the answer is complete. This register records the sentence's own content (the
+      operator inherits nothing automatically) and not the reference.
+  - id: "CMP-Q3"
+    description: >-
+      No roadmap phase is named for the compliance deliverables: the tatarusctl evidence export
+      command, the control mappings, the shared-responsibility table, the product security
+      statement and the control status sheet. The only timing statements are "with every
+      release" (line 2634), "before Release 1a is generally available" (line 2632) and "FIPS
+      build: Release 2" (line 2638). The claims are also not qualified by release, although
+      several rest on mechanisms that arrive late: the auditor's measured results and
+      inspection (Article 15, line 2584) arrive in Phase 3b, after Release 1a; detection,
+      redaction and data zones (line 2572) arrive in Phase 3b; AgentBOM admission, information
+      barriers, MNPI controls, processing domains and the erasure orchestrator arrive in Phase
+      5; and line 2687 says a deployment that handles regulated data does not pass adoption step
+      1 before Release 2.
+    spec_lines: [2552, 2638]
+    impact: >-
+      It cannot be decided in which release the evidence export must first work, which of its
+      nine content items must be present in that release, or which rows of the claims and
+      frameworks tables may be stated to a customer of Release 1a or Release 1b. This register
+      assigns phase "1" to the export and to items whose source exists by then, and later phases
+      to items whose source arrives later; that assignment is a reading, not a statement of the
+      specification.
+  - id: "CMP-Q4"
+    description: >-
+      The evidence export is placed in Core "because two tiers of audit evidence were rejected
+      for receipts and the same reasoning applies here" (line 2608). Elsewhere two tiers do
+      exist: the Product capabilities table (line 96) and the Observability editions bullet
+      (line 2122) put signed, chained receipts, checkpoints and reconciliation in Core, and put
+      the Merkle-countersigned Audit Ledger in object-lock storage, the OCSF export pipeline and
+      the 400-day search index in Enterprise. The pack must contain "the result of verifying
+      every checkpoint" (line 2610) without saying whether that means the node's own checkpoint
+      signature (Core) or the ledger's countersignature (Enterprise). Other pack and evidence
+      items depend on Enterprise components: partition drill results (the global revocation
+      tier, line 102), object-lock configuration and barrier decisions (line 2588).
+    spec_lines: [2608, 2626]
+    impact: >-
+      A Core-only deployment cannot tell what a complete evidence pack contains: whether a pack
+      without ledger countersignatures passes, and whether items that only an Enterprise
+      component produces are omitted, marked not applicable or treated as gaps.
+  - id: "CMP-Q5"
+    description: >-
+      The evidence bundle is "signed" and built "for a period" (line 2608), and nothing else
+      about it is defined: which key signs it and who holds that key, the bundle's file format
+      and manifest, how a verifier checks it, how the period is given and whether its bounds are
+      inclusive, what role may run the export, whether running it leaves a receipt, and how
+      tenants are separated in a multi-tenant deployment. The command's arguments and output
+      are not given, and the missing "Configuration reference tab" is the likely home for them.
+    spec_lines: [2608, 2628]
+    impact: >-
+      The command line, the bundle format and the verification procedure have to be designed
+      rather than implemented from the text. An auditor cannot be told how to check the
+      signature until the signing key and its trust anchor are decided.
+  - id: "CMP-Q6"
+    description: >-
+      The frameworks table and the who-signs table cite evidence that is not among the nine
+      items of the evidence pack: the auditor's measured results (line 2584), the acceptance
+      test results published with each release (line 2586), erasure records (line 2587),
+      object-lock configuration (line 2588), list ages (line 2601), approver rotas (line 2600)
+      and the key manager's own audit log (line 2602). Barrier decisions and processing-domain
+      decisions are said to be in receipts, which the pack does carry. Line 2128 adds legal
+      holds, whose placing and lifting is receipted, and the pack does not mention them. The
+      pack "never" contains watch-list events (line 2628), while information-barrier
+      attestations rest on barrier decisions and list ages (line 2601), and it is not said
+      whether a barrier decision that a watch-list match caused counts as a watch-list event.
+    spec_lines: [2581, 2628]
+    impact: >-
+      An implementer cannot decide whether the evidence export must gather these items, or
+      whether they are produced by other means and by whom. A filter that keeps watch-list
+      events out of the pack cannot be written precisely until "watch-list event" is bounded
+      against ordinary barrier receipts.
+  - id: "CMP-Q7"
+    description: >-
+      Retention is stated three ways. The EU AI Act row says logs are "kept at least six months,
+      against a default of 400 days" (line 2584). Line 2128 says 400 days by default for
+      receipts, approvals and approval assertions and 30 days for request logs. The go-live list
+      says "400 days for receipts and approvals" and leaves out approval assertions (line 2646).
+      It is not said which records are the "logs" of Articles 19 and 26 (request logs at 30 days
+      are shorter than six months), nor whether the product refuses a retention setting below
+      six months or only defaults above it. The watch-list period is "set by compliance" here
+      (line 2646), while line 1388 gives a proposed default of five years.
+    spec_lines: [2584, 2646]
+    impact: >-
+      It cannot be decided whether retention has an enforced floor of six months, which stores
+      that floor covers, or what the evidence export does for a period whose records have
+      already expired under a shorter operator setting.
+  - id: "CMP-Q8"
+    description: >-
+      The cryptography claim says root keys "sit in a key manager validated to FIPS 140-3 Level
+      3" (line 2555) without condition. Line 1878 also allows a managed service backed by such a
+      module, line 1888 allows a module that holds 140-2 Level 3 while its 140-3 validation is
+      pending, recorded as an exception with an expiry, and line 2650 expects such exceptions to
+      exist at go-live. The validated module that the FIPS build links is not named in this
+      section, the FIPS build is an Enterprise deliverable of Release 2 (lines 102 and 2638),
+      and nothing is said about the claim for builds before it.
+    spec_lines: [2555, 2650]
+    impact: >-
+      The wording of the customer-facing cryptography claim cannot be fixed: it is either
+      unconditional, and then false for a deployment running under an exception, or conditional
+      on the deployment record, and then the claim belongs to the operator and not to the
+      product.
+  - id: "CMP-Q9"
+    description: >-
+      Build integrity is claimed as "all verifiable by the customer" (line 2554): the
+      provenance level, the signed bill of materials and the reproducible second build. Line
+      2526 says tatarusctl verify release checks the signature, the source named in the
+      provenance and the bill of materials, and line 2519 says publication waits until the
+      second builder's digests match. Neither says what the second builder publishes or how a
+      customer checks the second build, other than by rebuilding from source.
+    spec_lines: [2554, 2554]
+    impact: >-
+      The customer-side check for the reproducible second build cannot be specified: whether
+      the second builder publishes a signed attestation that tatarusctl verify release checks,
+      or whether "verifiable" means the customer must reproduce the build.
+  - id: "CMP-Q10"
+    description: >-
+      Several signers are roles this document does not define or fill. "The product's head of
+      security, a named person" is also "the compliance owner", and is not named (lines 2596 and
+      2604); the same person accepts open findings at the Release 1a exit gate (line 2669).
+      "The owner" who decides on the organisation's own certification (line 2636), the
+      "accountable AI owner" (line 2599), the "external assessor" (line 2598) and "the
+      custodians present" (line 2602) are not defined here. No signature mechanism is given for
+      any row: a key, a format or where the signed statement is published. "Customer-facing
+      compliance statement" (line 2604) is not bounded: it is unclear whether release
+      provenance, the control status sheet or the published acceptance test results count as
+      one and so cannot be issued until the person is named.
+    spec_lines: [2594, 2604]
+    impact: >-
+      The release process cannot implement a gate that withholds compliance statements until
+      the compliance owner is named, because neither the set of withheld documents nor the way
+      the naming and the signature are recorded is specified.
+  - id: "CMP-Q11"
+    description: >-
+      The control status sheet uses five statuses, "implemented, operated by the deployer,
+      inherited, partial or not supported" (line 2634), and none is defined. Their relation to
+      the three columns of the shared-responsibility table (product provides, operator must,
+      inherited from a provider) is not stated, nor is whether a control may carry more than one
+      status, what "partial" must disclose, the sheet's format, or where it is published. The
+      set of "mapped NIST controls" it covers is in the missing Control matrix tab.
+    spec_lines: [2634, 2634]
+    impact: >-
+      The schema of the status sheet and the check that every OWASP risk and every mapped NIST
+      control has exactly one status and a named test or record cannot be finalised.
+  - id: "CMP-Q12"
+    description: >-
+      Independent assurance is stated differently in two places. Here, findings of the
+      penetration test and the cryptographic design review "are tracked to closure and a summary
+      is published" (line 2632). The Phase 3a exit gate says findings "are closed, or accepted in
+      writing by the product's head of security" (line 2669). The scope of the penetration test
+      is not given, the cryptographic design review's scope is given as three items only (the
+      token profile, the approval binding and the receipt chain), and it is not said where or
+      when the summary is published or whether it lists accepted findings.
+    spec_lines: [2632, 2632]
+    impact: >-
+      The Release 1a gate cannot be coded without deciding whether an accepted but open finding
+      satisfies "tracked to closure", and the content of the published summary is undecided.
+  - id: "CMP-Q13"
+    description: >-
+      The data-protection row says tokens, receipts and telemetry carry "an opaque sub and no
+      other personal data" (line 2587). Line 875 says who approved is written into the decision
+      receipt, and line 2087 lists "the approvers" as a receipt field; neither says the approver
+      is recorded as an opaque identifier. The row also says the map from sub to a person "is a
+      single record that can be erased" without saying which component holds it, who may erase
+      it, or how erasure interacts with the 400-day retention and with legal holds (line 2128).
+    spec_lines: [2587, 2587]
+    impact: >-
+      The receipt schema cannot be confirmed free of personal data until the form of the
+      approver field is fixed, and the erasure path for the sub-to-person record has no owner
+      component.
+  - id: "CMP-Q14"
+    description: >-
+      The organisation-level assurance (ISO/IEC 27001 certification and a SOC 2 Type II report
+      covering development and release) "is proposed and is the owner's decision" and is
+      "started after Release 1a" with no completion date (line 2636).
+    spec_lines: [2636, 2636]
+    impact: >-
+      It is not a commitment. No customer-facing material may state it as planned or achieved
+      until the owner decides, and the SOC 2 and ISO/IEC 27001 "not claimed" row (line 2558)
+      applies to the product in either case.
+  - id: "CMP-Q15"
+    description: >-
+      "Before a regulated deployment goes live" (lines 2640 to 2650) is a list of imperatives
+      with no subject and no enforcement. "Regulated deployment" is not defined, and line 2687
+      uses a different term, "a deployment that handles regulated data". It is not said whether
+      the product checks any item (for example by refusing to enable a regulated route until
+      the owners are named in the deployment record) or whether the list is documentation only.
+      "The exception list" is not identified: candidates are the key manager exception with an
+      expiry in the deployment record (line 1888), the key inventory's exceptions (line 2620)
+      and floor changes with a named exception (line 2612).
+    spec_lines: [2640, 2650]
+    impact: >-
+      An implementer cannot decide whether to build a go-live gate or only publish a checklist,
+      nor which exceptions the review must cover.
+requirements:
+  - id: "CMP-001"
+    title: "TatarusGate is positioned as a control and a source of evidence"
+    statement: >-
+      Every compliance statement about the product describes TatarusGate as two things only: a
+      control that an organisation operates, and a source of evidence about that operation. The
+      compliance documentation states what is claimed, who is responsible for what, which
+      frameworks the evidence serves, and who signs.
+    spec_ref: "Compliance and certification posture > opening paragraph"
+    spec_lines: [2548, 2548]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Open the published compliance documentation for a release and confirm it has the four
+      parts (claims, responsibilities, frameworks, signers) and that its positioning sentence
+      describes the product as a control and a source of evidence and as nothing more.
+    security_critical: false
+  - id: "CMP-002"
+    title: "TatarusGate is not a certificate and holds none"
+    statement: >-
+      The product is never presented as a certificate, and no documentation, release note,
+      evidence bundle or console text states or implies that the product holds a certification,
+      attestation report or authorisation of its own.
+    spec_ref: "Compliance and certification posture > opening paragraph"
+    spec_lines: [2548, 2548]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Run a documentation check over the repository, the release notes and the text the
+      evidence export emits that fails on any sentence asserting the product is certified,
+      compliant, authorised or validated; confirm the check passes and that a planted sentence
+      "TatarusGate is SOC 2 certified" makes it fail.
+    security_critical: false
+  - id: "CMP-003"
+    title: "Build provenance is claimed at the SLSA Build level each release proves, with L3 as target"
+    statement: >-
+      For build integrity the product claims provenance at the SLSA Build level that the
+      release in question actually proves. Build L3 is the target, and a release that proves a
+      lower level is claimed at that lower level, never at the target.
+    spec_ref: "What is claimed and what is not > Build integrity > Claimed"
+    spec_lines: [2554, 2554]
+    kind: claim
+    components: [release-pipeline, docs]
+    phase: "0"
+    edition: n/a
+    tunables:
+      slsaBuildLevelTarget: "L3"
+    verification: >-
+      For a published release, read the SLSA Build level stated in its release notes and
+      compliance documentation and compare it with the level the release gate recorded as
+      verified for that release; they must be equal. Produce a release whose provenance reaches
+      only L2 and confirm the published claim for it says L2.
+    security_critical: true
+    notes: "Line 2500 gives the mechanism: the release gate publishes the level it verified."
+  - id: "CMP-004"
+    title: "A signed bill of materials is claimed for each release"
+    statement: >-
+      For build integrity the product claims that each release carries a signed bill of
+      materials.
+    spec_ref: "What is claimed and what is not > Build integrity > Claimed"
+    spec_lines: [2554, 2554]
+    kind: claim
+    components: [release-pipeline, docs]
+    phase: "0"
+    edition: n/a
+    verification: >-
+      For every artefact of a published release, fetch its bill of materials and verify its
+      signature against the published release identity; an artefact with no bill of materials,
+      or one whose signature does not verify, fails the check.
+    security_critical: true
+  - id: "CMP-005"
+    title: "A reproducible second build is claimed for each release"
+    statement: >-
+      For build integrity the product claims that each release was built a second time
+      reproducibly, so that the second build yields the same artefacts as the first.
+    spec_ref: "What is claimed and what is not > Build integrity > Claimed"
+    spec_lines: [2554, 2554]
+    kind: claim
+    components: [release-pipeline, docs]
+    phase: "0"
+    edition: n/a
+    verification: >-
+      For a published release, obtain the digests produced by the first and the second builder
+      and confirm they are identical for every artefact; a release with a mismatch or with no
+      second-build record fails the check.
+    security_critical: true
+    notes: "Line 2519: the second builder is under a different administrative domain and publication waits until the digests match."
+  - id: "CMP-006"
+    title: "Provenance, bill of materials and second build are all verifiable by the customer"
+    statement: >-
+      A customer can verify the three build-integrity claims for a release by itself, from
+      published material and without trusting a statement by the project: the provenance and
+      the SLSA Build level it proves, the signature on the bill of materials, and the
+      reproducible second build.
+    spec_ref: "What is claimed and what is not > Build integrity > Claimed"
+    spec_lines: [2554, 2554]
+    kind: behaviour
+    components: [release-pipeline, cli]
+    phase: "0"
+    edition: core
+    verification: >-
+      On a machine with no project credentials, download a release and run the documented
+      customer verification; it must confirm the provenance, the bill of materials signature
+      and the second-build result. Alter one byte of the artefact, and separately replace the
+      provenance with one that names another source, and confirm verification fails each time.
+    security_critical: true
+    notes: "How the second build is verified by a customer is not specified; see CMP-Q9."
+  - id: "CMP-007"
+    title: "Freedom from vulnerabilities is not claimed"
+    statement: >-
+      The build-integrity claims say how a release was built and what it contains. The product
+      does not claim that a release is free of vulnerabilities, and no documentation or release
+      material presents provenance, the bill of materials or the second build as such a claim.
+    spec_ref: "What is claimed and what is not > Build integrity > Not claimed"
+    spec_lines: [2554, 2554]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the published claims table carries the "not claimed" entry for build integrity,
+      and that the documentation check fails on a planted sentence stating a release is free of
+      vulnerabilities.
+    security_critical: false
+  - id: "CMP-008"
+    title: "The FIPS build links a validated cryptographic module"
+    statement: >-
+      The cryptography claim for the FIPS build is that the build links a validated
+      cryptographic module. The claim is made only for the FIPS build.
+    spec_ref: "What is claimed and what is not > Cryptography > Claimed"
+    spec_lines: [2555, 2555]
+    kind: claim
+    components: [release-pipeline, docs]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the FIPS build's bill of materials and linked libraries and confirm the
+      cryptographic module is the one named in the release's documentation with its validation
+      certificate; confirm a non-FIPS build's documentation does not carry this claim.
+    security_critical: true
+    notes: "The FIPS Linux build is an Enterprise deliverable (line 102) of Release 2 (line 2638). The module is not named in this section; see CMP-Q8."
+  - id: "CMP-009"
+    title: "Root keys sit in a key manager validated to FIPS 140-3 Level 3"
+    statement: >-
+      The cryptography claim for keys is that root keys are held in a key manager validated to
+      FIPS 140-3 Level 3.
+    spec_ref: "What is claimed and what is not > Cryptography > Claimed"
+    spec_lines: [2555, 2555]
+    kind: claim
+    components: [key-manager, docs]
+    phase: "0"
+    edition: n/a
+    tunables:
+      keyManagerValidation: "FIPS 140-3 Level 3"
+    verification: >-
+      Read the deployment record: it must name the key manager product, the module's
+      certificate and its validated level. Check the certificate against the validation
+      programme's public list, and confirm every root key in the key inventory is held in that
+      module.
+    security_critical: true
+    notes: "Lines 1878, 1888 and 2650 allow a managed service backed by such a module and a time-limited exception for a module still at 140-2 Level 3; see CMP-Q8 and CMP-121."
+  - id: "CMP-010"
+    title: "A validated product is not claimed"
+    statement: >-
+      The product itself is not claimed to be FIPS validated. Linking a validated module and
+      using a validated key manager are the whole of the cryptography claim, and no material
+      describes TatarusGate, or its FIPS build, as a validated product.
+    spec_ref: "What is claimed and what is not > Cryptography > Not claimed"
+    spec_lines: [2555, 2555]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the claims table carries this entry, and that the documentation check fails on a
+      planted phrase describing the product or the FIPS build as "FIPS validated" or "FIPS
+      certified".
+    security_critical: false
+  - id: "CMP-011"
+    title: "Cryptography done outside the validated module is not covered by the claim"
+    statement: >-
+      The validation claim covers only cryptographic operations performed inside the validated
+      module. Any cryptography the product performs outside that module is stated as not
+      covered.
+    spec_ref: "What is claimed and what is not > Cryptography > Not claimed"
+    spec_lines: [2555, 2555]
+    kind: claim
+    components: [docs, release-pipeline]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the claims table states the exclusion. For the FIPS build, list the cryptographic
+      operations in the binary that do not go through the validated module and confirm the
+      release documentation discloses each of them as outside the claim.
+    security_critical: false
+  - id: "CMP-012"
+    title: "Each OWASP agentic risk ASI01 to ASI10 has a named control and a piece of evidence"
+    statement: >-
+      For each of the ten OWASP agentic risks, ASI01 to ASI10, the product names at least one
+      control it implements and a piece of evidence that shows the control operating.
+    spec_ref: "What is claimed and what is not > OWASP agentic risks > Claimed"
+    spec_lines: [2556, 2556]
+    kind: claim
+    components: [docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Parse the published control mapping and fail unless each identifier ASI01, ASI02, ASI03,
+      ASI04, ASI05, ASI06, ASI07, ASI08, ASI09 and ASI10 has a non-empty control and a
+      non-empty evidence reference.
+    security_critical: false
+    notes: "Phase is this register's reading: the first release that carries a control status sheet is Release 1a. See CMP-Q1 and CMP-Q3."
+  - id: "CMP-013"
+    title: "Each OWASP agentic risk ASI01 to ASI10 has at least one acceptance test"
+    statement: >-
+      For each of the ten OWASP agentic risks, ASI01 to ASI10, at least one acceptance test
+      exists that exercises the control mapped to that risk.
+    spec_ref: "What is claimed and what is not > OWASP agentic risks > Claimed"
+    spec_lines: [2556, 2556]
+    kind: claim
+    components: [release-pipeline, docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      In CI, list the acceptance tests by the risk identifier they are tagged with and fail the
+      build when any of ASI01 to ASI10 has no test, or when a test named in the mapping does
+      not exist in the suite.
+    security_critical: false
+    notes: "The acceptance tests and the phase from which each gates a release are in the missing Control matrix tab (line 2674); see CMP-Q1."
+  - id: "CMP-014"
+    title: "Elimination of any OWASP agentic risk is not claimed"
+    statement: >-
+      The product does not claim that any of the OWASP agentic risks is eliminated. A mapped
+      control, its evidence and its test are presented as mitigation only.
+    spec_ref: "What is claimed and what is not > OWASP agentic risks > Not claimed"
+    spec_lines: [2556, 2556]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the claims table carries this entry and that the documentation check fails on a
+      planted sentence saying a risk is eliminated, prevented entirely or solved.
+    security_critical: false
+  - id: "CMP-015"
+    title: "Residual risks for the OWASP agentic risks are listed in the control matrix"
+    statement: >-
+      The control matrix published with the product lists the residual risks that remain under
+      the OWASP agentic risks after the mapped controls.
+    spec_ref: "What is claimed and what is not > OWASP agentic risks > Not claimed"
+    spec_lines: [2556, 2556]
+    kind: claim
+    components: [docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Open the published control matrix and confirm each of ASI01 to ASI10 has a residual-risk
+      entry; a risk with an empty residual-risk cell fails the check.
+    security_critical: false
+    notes: "The Control matrix tab is not in the document (CMP-Q1). Lines 2064 to 2073 hold a residual-risk column for the ten risks."
+  - id: "CMP-016"
+    title: "A mapping of NIST SP 800-53 controls to mechanisms is provided as assessment input"
+    statement: >-
+      The product provides, in its control matrix, a mapping from NIST SP 800-53 controls to the
+      product mechanisms that support them, in a form a FedRAMP assessment can take as input.
+    spec_ref: "What is claimed and what is not > NIST SP 800-53 > Claimed"
+    spec_lines: [2557, 2557]
+    kind: claim
+    components: [docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Open the published control matrix and confirm it contains NIST SP 800-53 control
+      identifiers, each with a named product mechanism; a listed control with no mechanism
+      fails the check.
+    security_critical: false
+    notes: "The mapping itself is in the missing Control matrix tab; see CMP-Q1. Phase is this register's reading (CMP-Q3)."
+  - id: "CMP-017"
+    title: "No NIST assessment or FedRAMP authorisation is claimed; the mapping does not replace an assessor"
+    statement: >-
+      The product claims neither an assessment against NIST SP 800-53 nor a FedRAMP
+      authorisation. The mapping is described as help for an assessor and never as a
+      substitute for one.
+    spec_ref: "What is claimed and what is not > NIST SP 800-53 > Not claimed"
+    spec_lines: [2557, 2557]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the claims table carries this entry and that the documentation check fails on a
+      planted phrase such as "FedRAMP authorised" or "assessed against NIST SP 800-53" applied
+      to the product.
+    security_critical: false
+  - id: "CMP-018"
+    title: "For SOC 2 and ISO/IEC 27001 the product supplies a mapping, a shared-responsibility table and an evidence pack"
+    statement: >-
+      For SOC 2 and ISO/IEC 27001 the product's contribution is three things: a mapping of the
+      framework's criteria or controls to product mechanisms, a shared-responsibility table,
+      and an evidence pack.
+    spec_ref: "What is claimed and what is not > SOC 2 and ISO/IEC 27001 > Claimed"
+    spec_lines: [2558, 2558]
+    kind: claim
+    components: [docs, cli]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      For a release, confirm all three exist: a published mapping for SOC 2 and for ISO/IEC
+      27001, the published shared-responsibility table, and an evidence bundle produced by
+      tatarusctl evidence export on the reference deployment.
+    security_critical: false
+    notes: "Phase is this register's reading (CMP-Q3)."
+  - id: "CMP-019"
+    title: "No SOC 2 report or ISO/IEC 27001 certificate is claimed for the product"
+    statement: >-
+      The product does not claim a SOC 2 report or an ISO/IEC 27001 certificate for itself, and
+      no material presents the mapping, the table or the evidence pack as one.
+    spec_ref: "What is claimed and what is not > SOC 2 and ISO/IEC 27001 > Not claimed"
+    spec_lines: [2558, 2558]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the claims table carries this entry and that the documentation check fails on a
+      planted phrase such as "SOC 2 compliant" or "ISO 27001 certified" applied to the product.
+    security_critical: false
+    notes: "A certification of the organisation that builds the product is a separate, proposed item; see CMP-112."
+  - id: "CMP-020"
+    title: "For the EU AI Act the product supplies evidence for three duties"
+    statement: >-
+      For the EU AI Act the product claims to supply evidence that supports three duties of a
+      deploying organisation: record-keeping, human oversight and cybersecurity.
+    spec_ref: "What is claimed and what is not > EU AI Act > Claimed"
+    spec_lines: [2559, 2559]
+    kind: claim
+    components: [docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Confirm the published mapping names, for each of record-keeping, human oversight and
+      cybersecurity, the product mechanism and the evidence item, and that each named evidence
+      item can be produced on the reference deployment.
+    security_critical: false
+    notes: "The article-level mapping is in CMP-056 to CMP-060. Phase is this register's reading (CMP-Q3)."
+  - id: "CMP-021"
+    title: "No EU AI Act conformity assessment is claimed"
+    statement: >-
+      The product does not claim, perform or stand in for a conformity assessment under the EU
+      AI Act.
+    spec_ref: "What is claimed and what is not > EU AI Act > Not claimed"
+    spec_lines: [2559, 2559]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the claims table carries this entry and that the documentation check fails on a
+      planted phrase such as "AI Act conformant" or "conformity assessed" applied to the product
+      or to systems that use it.
+    security_critical: false
+  - id: "CMP-022"
+    title: "The product takes no view on whether a system is high-risk under the EU AI Act"
+    statement: >-
+      The product, its documentation and its outputs express no view on whether any AI system
+      is high-risk under the EU AI Act. No command, report or evidence bundle emits a risk
+      classification.
+    spec_ref: "What is claimed and what is not > EU AI Act > Not claimed"
+    spec_lines: [2559, 2559]
+    kind: non_goal
+    components: [docs, cli]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the schema of the evidence bundle and of the control status sheet and confirm
+      neither has a field for an AI Act risk class; confirm the documentation says the
+      classification is the deploying organisation's.
+    security_critical: false
+  - id: "CMP-023"
+    title: "Responsibility is described across three parties: product, operator and providers"
+    statement: >-
+      TatarusGate is software that the organisation runs for itself. Responsibility for each
+      control area is therefore divided among three parties, and these terms are used with these
+      meanings throughout the compliance material: the product; the operator, which is the
+      organisation that runs the product; and the providers on which both the product and the
+      operator depend.
+    spec_ref: "Who is responsible for what > introduction"
+    spec_lines: [2563, 2565]
+    kind: definition
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the published shared-responsibility table has one column for each of the three
+      parties and one row for each of the nine areas: access control, workload identity, keys,
+      audit evidence, human oversight, data protection, supply chain, availability and
+      recovery, and change.
+    security_critical: false
+  - id: "CMP-024"
+    title: "Access control: the product provides default deny, the platform floor, signed grants and publish-time proofs"
+    statement: >-
+      In the access-control area the product is responsible for providing four mechanisms:
+      denial by default, the platform floor, signed grants and publish-time proofs.
+    spec_ref: "Who is responsible for what > Access control > The product provides"
+    spec_lines: [2567, 2567]
+    kind: claim
+    components: [engine, registry, pap, docs]
+    phase: "2"
+    edition: n/a
+    verification: >-
+      Confirm the shared-responsibility table lists the four mechanisms under the product, and
+      that the release's acceptance results include a passing test for each: a request with no
+      matching permit is denied, a team rule cannot permit what the floor forbids, an unsigned
+      grant is refused, and a bundle that fails a publish-time proof is not published.
+    security_critical: true
+  - id: "CMP-025"
+    title: "Access control: the operator writes and reviews policy, assigns trust tiers and reviews grants"
+    statement: >-
+      In the access-control area the operator is responsible for writing and reviewing policy,
+      assigning trust tiers and reviewing grants. The product does not do these for the
+      operator.
+    spec_ref: "Who is responsible for what > Access control > The operator must"
+    spec_lines: [2567, 2567]
+    kind: process
+    components: [operations, docs]
+    phase: "2"
+    edition: core
+    verification: >-
+      From an evidence pack for a period, confirm policy bundle history shows the operator's
+      signers on each bundle, the Registry snapshot shows a trust tier and a review date on
+      each entry, and each grant shows its reviewers; the status sheet marks these duties as
+      operated by the deployer.
+    security_critical: true
+  - id: "CMP-026"
+    title: "Access control: user authentication and lifecycle are inherited from the identity provider"
+    statement: >-
+      Authenticating users and managing the user lifecycle are not provided by the product.
+      They are inherited from the identity provider, and the shared-responsibility table says
+      so.
+    spec_ref: "Who is responsible for what > Access control > Inherited from a provider"
+    spec_lines: [2567, 2567]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the shared-responsibility table lists user authentication and lifecycle under the
+      provider column for access control, and that the control status sheet marks the matching
+      controls as inherited.
+    security_critical: false
+  - id: "CMP-027"
+    title: "Workload identity: the product binds tokens to an attested workload"
+    statement: >-
+      In the workload-identity area the product is responsible for binding the tokens it issues
+      and accepts to an attested workload.
+    spec_ref: "Who is responsible for what > Workload identity > The product provides"
+    spec_lines: [2568, 2568]
+    kind: claim
+    components: [token-service, pep, docs]
+    phase: "1"
+    edition: n/a
+    verification: >-
+      Confirm the table lists the binding under the product, and that the release's acceptance
+      results include a passing test in which a token presented by a workload other than the
+      attested one it was bound to is refused.
+    security_critical: true
+  - id: "CMP-028"
+    title: "Workload identity: the operator runs SPIRE, enrols nodes and keeps one agent per identity"
+    statement: >-
+      In the workload-identity area the operator is responsible for running SPIRE, enrolling
+      nodes and keeping one agent per identity.
+    spec_ref: "Who is responsible for what > Workload identity > The operator must"
+    spec_lines: [2568, 2568]
+    kind: process
+    components: [operations, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      On the deployment, list SPIRE registrations and confirm no SPIFFE ID is registered for
+      more than one agent, and that every node running an enforcement point is enrolled; the
+      status sheet marks the duty as operated by the deployer.
+    security_critical: true
+  - id: "CMP-029"
+    title: "Workload identity: node attestation is inherited from the platform"
+    statement: >-
+      Attestation of nodes is not provided by the product. It is inherited from the platform on
+      which the deployment runs, and the shared-responsibility table says so.
+    spec_ref: "Who is responsible for what > Workload identity > Inherited from a provider"
+    spec_lines: [2568, 2568]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the table lists node attestation under the provider column for workload identity
+      and the status sheet marks the matching controls as inherited.
+    security_critical: false
+  - id: "CMP-030"
+    title: "Keys: the product provides key classes, rotation, derived keys and degraded modes"
+    statement: >-
+      In the keys area the product is responsible for providing four things: defined key
+      classes, rotation, derived keys and degraded modes.
+    spec_ref: "Who is responsible for what > Keys > The product provides"
+    spec_lines: [2569, 2569]
+    kind: claim
+    components: [key-manager, token-service, docs]
+    phase: "1"
+    edition: n/a
+    verification: >-
+      Confirm the table lists the four under the product, and that the key inventory produced
+      by the evidence export shows a class and a rotation date for every key, and that the
+      release's acceptance results include a passing test for rotation and for behaviour when
+      the key manager is unreachable.
+    security_critical: true
+  - id: "CMP-031"
+    title: "Keys: the operator chooses the key manager, holds ceremonies and staffs custodians"
+    statement: >-
+      In the keys area the operator is responsible for choosing the key manager, holding the
+      key ceremonies and staffing the custodian roles.
+    spec_ref: "Who is responsible for what > Keys > The operator must"
+    spec_lines: [2569, 2569]
+    kind: process
+    components: [operations, key-manager]
+    phase: "0"
+    edition: core
+    verification: >-
+      Read the deployment record and the evidence pack: the record names the chosen key
+      manager, and the key inventory holds a ceremony record signed by the custodians present
+      for each root key.
+    security_critical: true
+  - id: "CMP-032"
+    title: "Keys: the key manager's validation and physical security are inherited"
+    statement: >-
+      The validation of the key manager and its physical security are not provided by the
+      product. They are inherited from the key manager's provider, and the shared-responsibility
+      table says so.
+    spec_ref: "Who is responsible for what > Keys > Inherited from a provider"
+    spec_lines: [2569, 2569]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the table lists validation and physical security under the provider column for
+      keys and the status sheet marks the matching controls as inherited.
+    security_critical: false
+  - id: "CMP-033"
+    title: "Audit evidence: the product provides signed, chained receipts, checkpoints and retention settings"
+    statement: >-
+      In the audit-evidence area the product is responsible for providing signed, hash-chained
+      receipts, checkpoints over them, and settings that control retention.
+    spec_ref: "Who is responsible for what > Audit evidence > The product provides"
+    spec_lines: [2570, 2570]
+    kind: claim
+    components: [audit-ledger, receipt-wal, pep, docs]
+    phase: "1"
+    edition: n/a
+    verification: >-
+      Confirm the table lists the three under the product. On the reference deployment, verify
+      a node's receipt chain and its checkpoints end to end, alter one receipt and confirm
+      verification fails, and confirm a retention setting exists and reads its default.
+    security_critical: true
+  - id: "CMP-034"
+    title: "Audit evidence: the operator chooses and locks the storage, verifies checkpoints and reviews alerts"
+    statement: >-
+      In the audit-evidence area the operator is responsible for choosing the storage that
+      holds the evidence and locking it, verifying checkpoints, and reviewing alerts.
+    spec_ref: "Who is responsible for what > Audit evidence > The operator must"
+    spec_lines: [2570, 2570]
+    kind: process
+    components: [operations, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      On the deployment, confirm the evidence store has object lock enabled and is
+      administered separately from the gateway, that a scheduled checkpoint verification has
+      run within the period with its result recorded, and that each alert in the period has a
+      recorded review.
+    security_critical: true
+  - id: "CMP-035"
+    title: "Audit evidence: object-lock durability is inherited from the storage provider"
+    statement: >-
+      The durability of object-lock storage is not provided by the product. It is inherited
+      from the storage provider, and the shared-responsibility table says so.
+    spec_ref: "Who is responsible for what > Audit evidence > Inherited from a provider"
+    spec_lines: [2570, 2570]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the table lists object-lock durability under the provider column for audit
+      evidence and the status sheet marks the matching controls as inherited.
+    security_critical: false
+  - id: "CMP-036"
+    title: "Human oversight: the product provides approval of the exact request, the kill switch and throughput limits"
+    statement: >-
+      In the human-oversight area the product is responsible for providing three mechanisms:
+      approval that is bound to the exact request, the kill switch, and throughput limits on
+      approvals.
+    spec_ref: "Who is responsible for what > Human oversight > The product provides"
+    spec_lines: [2571, 2571]
+    kind: claim
+    components: [approval-verifier, token-service, revocation, docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Confirm the table lists the three under the product, and that the release's acceptance
+      results include passing tests in which an approval for one request does not release a
+      request that differs in any argument, a kill stops high-impact work within its drill
+      figure, and approvals beyond the throughput limit are refused.
+    security_critical: true
+    notes: "The kill switch arrives in Phase 0; approval and throughput limits arrive in Phase 3a."
+  - id: "CMP-037"
+    title: "Human oversight: the operator staffs the rotas, trains approvers and runs the drills"
+    statement: >-
+      In the human-oversight area the operator is responsible for staffing the approver rotas,
+      training approvers and running the drills.
+    spec_ref: "Who is responsible for what > Human oversight > The operator must"
+    spec_lines: [2571, 2571]
+    kind: process
+    components: [operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From the evidence pack for a period, confirm approval drill results and a kill-drill
+      series exist for the period; from the operator's records, confirm each approver group has
+      a staffed rota and a training record for each approver.
+    security_critical: true
+  - id: "CMP-038"
+    title: "Human oversight: the authenticators are inherited from a provider"
+    statement: >-
+      The authenticators that approvers use are not provided by the product. They are inherited
+      from their provider, and the shared-responsibility table says so.
+    spec_ref: "Who is responsible for what > Human oversight > Inherited from a provider"
+    spec_lines: [2571, 2571]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the table lists the authenticators under the provider column for human oversight
+      and the status sheet marks the matching controls as inherited.
+    security_critical: false
+  - id: "CMP-039"
+    title: "Data protection: the product provides detection, redaction, data zones and erasure by key destruction"
+    statement: >-
+      In the data-protection area the product is responsible for providing four mechanisms:
+      detection of protected data, redaction, data zones, and erasure by destroying the key
+      under which stored content is encrypted.
+    spec_ref: "Who is responsible for what > Data protection > The product provides"
+    spec_lines: [2572, 2572]
+    kind: claim
+    components: [fast-path, engine, key-manager, docs]
+    phase: "3b"
+    edition: n/a
+    verification: >-
+      Confirm the table lists the four under the product, and that the release's acceptance
+      results include passing tests in which seeded personal data is detected and redacted on a
+      route set to redact, each input carries a zone label, and content stored under a destroyed
+      key can no longer be read, including after a restore from backup.
+    security_critical: true
+    notes: "Detection, redaction and data zones arrive in Phase 3b; Release 1a has none of them (line 2711)."
+  - id: "CMP-040"
+    title: "Data protection: the operator classifies data, records the legal basis and answers data-subject requests"
+    statement: >-
+      In the data-protection area the operator is responsible for classifying its data,
+      recording the legal basis for processing, and answering data-subject requests. The
+      product does none of these on the operator's behalf.
+    spec_ref: "Who is responsible for what > Data protection > The operator must"
+    spec_lines: [2572, 2572]
+    kind: process
+    components: [operations]
+    phase: "3b"
+    edition: core
+    verification: >-
+      From the operator's records, confirm a data classification exists for each route's data,
+      a legal basis is recorded for each processing purpose, and each data-subject request in
+      the period has a recorded outcome; the status sheet marks these duties as operated by the
+      deployer.
+    security_critical: true
+    notes: "Marked security-critical because a wrong classification lets data reach a route or domain that policy would have refused for its true class."
+  - id: "CMP-041"
+    title: "Data protection: cloud inspection services, where used, are inherited from a provider"
+    statement: >-
+      Where a deployment uses cloud inspection services, those services are not provided by the
+      product. They are inherited from their provider, and the shared-responsibility table says
+      so.
+    spec_ref: "Who is responsible for what > Data protection > Inherited from a provider"
+    spec_lines: [2572, 2572]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the table lists cloud inspection services, qualified by "where used", under the
+      provider column for data protection, and the status sheet marks the matching controls as
+      inherited in a deployment that enables such an adapter.
+    security_critical: false
+    notes: "Cloud DLP adapters are an Enterprise addition (line 95)."
+  - id: "CMP-042"
+    title: "Supply chain: the product provides admission checks, pins and drift detection"
+    statement: >-
+      In the supply-chain area the product is responsible for providing three mechanisms:
+      checks at admission, pins on admitted components, and detection of drift from what was
+      pinned.
+    spec_ref: "Who is responsible for what > Supply chain > The product provides"
+    spec_lines: [2573, 2573]
+    kind: claim
+    components: [registry, controller, docs]
+    phase: "2"
+    edition: n/a
+    verification: >-
+      Confirm the table lists the three under the product, and that the release's acceptance
+      results include passing tests in which a component that fails an admission check is not
+      admitted and a tool whose definition changed after it was pinned is caught.
+    security_critical: true
+    notes: "Registry pins arrive in Phase 2; AgentBOM admission arrives in Phase 5."
+  - id: "CMP-043"
+    title: "Supply chain: the operator approves components, runs scanners and acts on findings"
+    statement: >-
+      In the supply-chain area the operator is responsible for approving components, running
+      the scanners and acting on what they find.
+    spec_ref: "Who is responsible for what > Supply chain > The operator must"
+    spec_lines: [2573, 2573]
+    kind: process
+    components: [operations, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      From the evidence pack, confirm every Registry entry in the snapshot has admission
+      evidence naming its approvers and a review date; from the operator's records, confirm
+      scanner runs in the period and a recorded disposition for each finding.
+    security_critical: true
+  - id: "CMP-044"
+    title: "Supply chain: publishers' signatures and provenance are inherited"
+    statement: >-
+      The signatures and provenance that publishers attach to their components are not produced
+      by the product. They are inherited from the publishers, and the shared-responsibility
+      table says so.
+    spec_ref: "Who is responsible for what > Supply chain > Inherited from a provider"
+    spec_lines: [2573, 2573]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the table lists publishers' signatures and provenance under the provider column
+      for supply chain and the status sheet marks the matching controls as inherited.
+    security_critical: false
+  - id: "CMP-045"
+    title: "Availability and recovery: fail-closed behaviour per dependency, the availability model and runbooks"
+    statement: >-
+      In the availability and recovery area the product is responsible for providing three
+      things: fail-closed behaviour defined for each dependency, the availability model, and
+      the runbooks.
+    spec_ref: "Who is responsible for what > Availability and recovery > The product provides"
+    spec_lines: [2574, 2574]
+    kind: claim
+    components: [engine, pep, operations, docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Confirm the table lists the three under the product; that the release's acceptance
+      results include, for each dependency, a passing test in which its loss leads to the
+      documented refusal and not to an unchecked call; and that the repository holds the
+      availability model and a versioned runbook for each documented procedure.
+    security_critical: true
+    notes: "Phase is that of the rehearsed runbooks (Phase 3a); fail-closed behaviour of each dependency arrives with that dependency."
+  - id: "CMP-046"
+    title: "Availability and recovery: the operator sizes capacity, executes failover and rehearses"
+    statement: >-
+      In the availability and recovery area the operator is responsible for sizing capacity,
+      executing failover and rehearsing it.
+    spec_ref: "Who is responsible for what > Availability and recovery > The operator must"
+    spec_lines: [2574, 2574]
+    kind: process
+    components: [operations, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From the evidence pack for a period, confirm failover, partition and recovery drill
+      results exist and that measured availability is reported against the model; the status
+      sheet marks these duties as operated by the deployer.
+    security_critical: false
+  - id: "CMP-047"
+    title: "Availability and recovery: region and managed-database availability are inherited"
+    statement: >-
+      The availability of cloud regions and of managed databases is not provided by the
+      product. It is inherited from the providers, and the shared-responsibility table says so.
+    spec_ref: "Who is responsible for what > Availability and recovery > Inherited from a provider"
+    spec_lines: [2574, 2574]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the table lists region and managed-database availability under the provider
+      column for availability and recovery, and the status sheet marks the matching controls as
+      inherited.
+    security_critical: false
+  - id: "CMP-048"
+    title: "Change: the product provides signed bundles, two signers and staged rollout"
+    statement: >-
+      In the change area the product is responsible for providing three mechanisms: signed
+      policy bundles, a requirement for two signers, and staged rollout.
+    spec_ref: "Who is responsible for what > Change > The product provides"
+    spec_lines: [2575, 2575]
+    kind: claim
+    components: [pap, engine, controller, docs]
+    phase: "2"
+    edition: n/a
+    verification: >-
+      Confirm the table lists the three under the product, and that the release's acceptance
+      results include passing tests in which an unsigned bundle and a platform bundle with one
+      signer are both refused by the Engine, and a bundle reaches enforcement only through the
+      staged rollout.
+    security_critical: true
+  - id: "CMP-049"
+    title: "Change: the operator reviews, signs and keeps duties separate"
+    statement: >-
+      In the change area the operator is responsible for reviewing changes, signing them and
+      keeping the duties of author and signers separate.
+    spec_ref: "Who is responsible for what > Change > The operator must"
+    spec_lines: [2575, 2575]
+    kind: process
+    components: [operations, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      From the policy bundle history in an evidence pack, confirm each platform bundle has two
+      distinct signers; from the role assignments in the same pack, confirm no person holds both
+      roles that the two-person rule is meant to separate.
+    security_critical: true
+  - id: "CMP-050"
+    title: "Change: nothing is inherited from a provider"
+    statement: >-
+      In the change area no part of the control is inherited from a provider. The
+      shared-responsibility table shows "None" in the provider column, so change control is
+      wholly the product's mechanisms and the operator's duties.
+    spec_ref: "Who is responsible for what > Change > Inherited from a provider"
+    spec_lines: [2575, 2575]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the table's provider cell for change reads "None" and that the control status
+      sheet marks no change-management control as inherited.
+    security_critical: false
+  - id: "CMP-051"
+    title: "SOC 2: the evidence serves CC6, CC7, CC8, CC9.2, A1 and C1"
+    statement: >-
+      For the SOC 2 trust services criteria the product's mapping names six areas it helps
+      with: logical access (CC6), system operations (CC7), change management (CC8), vendor risk
+      (CC9.2), availability (A1) and confidentiality (C1).
+    spec_ref: "Frameworks the evidence serves > SOC 2 trust services criteria > Where TatarusGate helps"
+    spec_lines: [2581, 2581]
+    kind: claim
+    components: [docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Parse the published SOC 2 mapping and fail unless each of CC6, CC7, CC8, CC9.2, A1 and C1
+      is present with a named mechanism, and unless no criterion outside that list is claimed.
+    security_critical: false
+    notes: "Phase is this register's reading (CMP-Q3)."
+  - id: "CMP-052"
+    title: "SOC 2 evidence: receipts, signed policy history, registry inventory, drills and availability measurements"
+    statement: >-
+      The evidence offered for the SOC 2 criteria is five items: receipts, the policy history
+      with its signers, the registry inventory, drill results and the availability
+      measurements.
+    spec_ref: "Frameworks the evidence serves > SOC 2 trust services criteria > Evidence"
+    spec_lines: [2581, 2581]
+    kind: claim
+    components: [docs, cli, audit-ledger]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Produce an evidence bundle on the reference deployment and confirm each of the five
+      items is present and that the SOC 2 mapping cites each by the name it has in the bundle.
+    security_critical: false
+  - id: "CMP-053"
+    title: "ISO/IEC 27001:2022 Annex A: the evidence serves the listed control ranges"
+    statement: >-
+      For ISO/IEC 27001:2022 Annex A the product's mapping names these controls: access and
+      identity (5.15 to 5.18, 8.2 to 8.5), suppliers and the ICT supply chain (5.19 to 5.23),
+      incidents and continuity (5.24 to 5.30), records and personal data (5.33, 5.34),
+      deletion, masking and leakage prevention (8.10 to 8.12), logging, monitoring and clocks
+      (8.15 to 8.17), cryptography (8.24), and secure development and change (8.25 to 8.32).
+    spec_ref: "Frameworks the evidence serves > ISO/IEC 27001:2022 Annex A > Where TatarusGate helps"
+    spec_lines: [2582, 2582]
+    kind: claim
+    components: [docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Parse the published ISO/IEC 27001:2022 mapping and fail unless every control in the
+      ranges 5.15 to 5.18, 8.2 to 8.5, 5.19 to 5.23, 5.24 to 5.30, 5.33, 5.34, 8.10 to 8.12,
+      8.15 to 8.17, 8.24 and 8.25 to 8.32 is present with a named mechanism, and unless no
+      control outside those ranges is claimed.
+    security_critical: false
+    notes: "Phase is this register's reading (CMP-Q3)."
+  - id: "CMP-054"
+    title: "ISO/IEC 27001 evidence: the SOC 2 items plus key ceremony records and release provenance"
+    statement: >-
+      The evidence offered for ISO/IEC 27001:2022 Annex A is the same five items as for SOC 2
+      (receipts, policy history with signers, registry inventory, drill results and the
+      availability measurements) together with two more: key ceremony records and release
+      provenance.
+    spec_ref: "Frameworks the evidence serves > ISO/IEC 27001:2022 Annex A > Evidence"
+    spec_lines: [2582, 2582]
+    kind: claim
+    components: [docs, cli, key-manager, release-pipeline]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Produce an evidence bundle on the reference deployment and confirm all seven items are
+      present and that the ISO/IEC 27001 mapping cites each by the name it has in the bundle.
+    security_critical: false
+  - id: "CMP-055"
+    title: "NIST SP 800-53 Rev. 5: mapping and evidence are given only in the control matrix"
+    statement: >-
+      For NIST SP 800-53 Rev. 5 both the statement of where the product helps and the evidence
+      for it are given in the control matrix and nowhere else; the frameworks table refers to
+      the matrix for both.
+    spec_ref: "Frameworks the evidence serves > NIST SP 800-53 Rev. 5"
+    spec_lines: [2583, 2583]
+    kind: claim
+    components: [docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Confirm the published frameworks table points to the control matrix for this row, and
+      that the matrix gives, for each mapped NIST SP 800-53 Rev. 5 control, a mechanism and an
+      evidence item.
+    security_critical: false
+    notes: "The Control matrix tab is not in the document; see CMP-Q1."
+  - id: "CMP-056"
+    title: "EU AI Act Article 12: receipts record each decision automatically"
+    statement: >-
+      For Article 12 (record-keeping) of Regulation (EU) 2024/1689, the mechanism the product
+      offers is that a receipt is written for each decision automatically, with no action by
+      the operator or the agent.
+    spec_ref: "Frameworks the evidence serves > EU AI Act, Regulation (EU) 2024/1689 > Article 12"
+    spec_lines: [2584, 2584]
+    kind: claim
+    components: [pep, audit-ledger, docs]
+    phase: "1"
+    edition: n/a
+    verification: >-
+      On the reference deployment send one request of each decision type (allow, deny,
+      approval hold) and confirm one signed receipt per decision appears without any manual
+      step; confirm the published mapping cites Article 12 against receipts.
+    security_critical: true
+  - id: "CMP-057"
+    title: "EU AI Act Article 14: approval of the exact action, autonomy levels and the kill switch"
+    statement: >-
+      For Article 14 (human oversight) of Regulation (EU) 2024/1689, the mechanisms the product
+      offers are three: human approval of the exact action, autonomy levels, and the kill
+      switch.
+    spec_ref: "Frameworks the evidence serves > EU AI Act, Regulation (EU) 2024/1689 > Article 14"
+    spec_lines: [2584, 2584]
+    kind: claim
+    components: [approval-verifier, registry, revocation, docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Confirm the published mapping cites Article 14 against the three mechanisms and that the
+      release's acceptance results include a passing test for each: approval bound to the exact
+      request, an agent refused an action above its granted autonomy level, and a kill drill
+      within its figure.
+    security_critical: true
+  - id: "CMP-058"
+    title: "EU AI Act Article 15: policy outside the model, inspection, supply-chain admission and the auditor quality bar"
+    statement: >-
+      For Article 15 (accuracy, robustness and cybersecurity) of Regulation (EU) 2024/1689, the
+      mechanisms the product offers are four: policy enforced outside the model, inspection of
+      content, admission checks on the supply chain, and a published quality bar for the
+      auditor model.
+    spec_ref: "Frameworks the evidence serves > EU AI Act, Regulation (EU) 2024/1689 > Article 15"
+    spec_lines: [2584, 2584]
+    kind: claim
+    components: [engine, fast-path, deep-path, registry, docs]
+    phase: "3b"
+    edition: n/a
+    verification: >-
+      Confirm the published mapping cites Article 15 against the four mechanisms, that the
+      auditor quality bar and the auditor's measured results against it are published with the
+      release, and that the acceptance results include a passing test for each mechanism.
+    security_critical: false
+    notes: "Inspection and the auditor arrive in Phase 3b; Release 1a does not inspect content (line 2711). See CMP-Q3."
+  - id: "CMP-059"
+    title: "EU AI Act Articles 19 and 26: logs are kept at least six months, against a default of 400 days"
+    statement: >-
+      For Articles 19 and 26 of Regulation (EU) 2024/1689, logs are kept for at least six
+      months. The product's default retention is 400 days, which exceeds that minimum.
+    spec_ref: "Frameworks the evidence serves > EU AI Act, Regulation (EU) 2024/1689 > Articles 19 and 26"
+    spec_lines: [2584, 2584]
+    kind: limit
+    components: [audit-ledger, receipt-wal]
+    phase: "1"
+    edition: core
+    tunables:
+      logRetentionMinimum: "at least six months"
+      logRetentionDefault: "400 days"
+    verification: >-
+      On a deployment with default settings, read the retention setting and confirm it is 400
+      days. With a clock-shifted fixture, confirm a receipt written six months earlier is still
+      present and verifies, and that one written 399 days earlier is still present.
+    security_critical: true
+    notes: "Which records count as logs and whether a setting below six months is refused are not stated; see CMP-Q7."
+  - id: "CMP-060"
+    title: "EU AI Act evidence: receipts, checkpoints, approval records, kill-drill series and auditor results"
+    statement: >-
+      The evidence offered for the EU AI Act is four items: receipts with their checkpoints,
+      approval records, the kill-drill series, and the auditor's measured results.
+    spec_ref: "Frameworks the evidence serves > EU AI Act, Regulation (EU) 2024/1689 > Evidence"
+    spec_lines: [2584, 2584]
+    kind: claim
+    components: [docs, cli, audit-ledger, deep-path]
+    phase: "3b"
+    edition: n/a
+    verification: >-
+      Confirm the published mapping cites each of the four items and that each can be produced
+      for a period on the reference deployment: the first three from the evidence bundle, and
+      the auditor's measured results from the release's published results.
+    security_critical: false
+    notes: "The auditor's measured results are not among the nine items of the evidence pack; see CMP-Q6."
+  - id: "CMP-061"
+    title: "ISO/IEC 42001:2023: the evidence serves A.6.2.6, A.6.2.8, A.9 and A.10.3"
+    statement: >-
+      For ISO/IEC 42001:2023 the product's mapping names four controls: operation and
+      monitoring (A.6.2.6), event logs (A.6.2.8), responsible use (A.9) and suppliers (A.10.3).
+    spec_ref: "Frameworks the evidence serves > ISO/IEC 42001:2023 > Where TatarusGate helps"
+    spec_lines: [2585, 2585]
+    kind: claim
+    components: [docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Parse the published ISO/IEC 42001:2023 mapping and fail unless each of A.6.2.6, A.6.2.8,
+      A.9 and A.10.3 is present with a named mechanism, and unless no control outside that list
+      is claimed.
+    security_critical: false
+    notes: "Phase is this register's reading (CMP-Q3)."
+  - id: "CMP-062"
+    title: "ISO/IEC 42001 evidence: registry inventory, receipts and policy history"
+    statement: >-
+      The evidence offered for ISO/IEC 42001:2023 is three items: the registry inventory,
+      receipts and the policy history.
+    spec_ref: "Frameworks the evidence serves > ISO/IEC 42001:2023 > Evidence"
+    spec_lines: [2585, 2585]
+    kind: claim
+    components: [docs, cli, registry, audit-ledger]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Produce an evidence bundle on the reference deployment and confirm the three items are
+      present and that the ISO/IEC 42001 mapping cites each by the name it has in the bundle.
+    security_critical: false
+  - id: "CMP-063"
+    title: "NIST AI RMF 1.0: mechanisms are mapped to Govern, Map, Measure and Manage"
+    statement: >-
+      For NIST AI RMF 1.0 and its generative AI profile the product's mapping assigns
+      mechanisms to the four functions. Govern: roles and two-person rules. Map: the Registry
+      used as the inventory. Measure: acceptance tests, the adaptive attack loop and drills.
+      Manage: policy, approval and kill.
+    spec_ref: "Frameworks the evidence serves > NIST AI RMF 1.0 and its generative AI profile > Where TatarusGate helps"
+    spec_lines: [2586, 2586]
+    kind: claim
+    components: [docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Parse the published AI RMF mapping and fail unless each of Govern, Map, Measure and
+      Manage is present with exactly the mechanisms listed here.
+    security_critical: false
+    notes: "Phase is this register's reading (CMP-Q3)."
+  - id: "CMP-064"
+    title: "NIST AI RMF evidence: the acceptance test results published with each release"
+    statement: >-
+      The evidence offered for NIST AI RMF 1.0 and its generative AI profile is the acceptance
+      test results that are published with each release.
+    spec_ref: "Frameworks the evidence serves > NIST AI RMF 1.0 and its generative AI profile > Evidence"
+    spec_lines: [2586, 2586]
+    kind: claim
+    components: [docs, release-pipeline]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      For a published release, confirm an acceptance test results artefact is published beside
+      it and that the AI RMF mapping links to it.
+    security_critical: false
+  - id: "CMP-065"
+    title: "Data protection law: the evidence serves GDPR Articles 25, 32 and 17"
+    statement: >-
+      For data protection law (GDPR and similar laws) the product's mapping names three duties
+      it helps with: protection by design (Article 25), security of processing (Article 32) and
+      erasure (Article 17).
+    spec_ref: "Frameworks the evidence serves > Data protection law, GDPR and similar > Where TatarusGate helps"
+    spec_lines: [2587, 2587]
+    kind: claim
+    components: [docs]
+    phase: "3a"
+    edition: n/a
+    verification: >-
+      Parse the published data-protection mapping and fail unless Article 25, Article 32 and
+      Article 17 are each present with a named mechanism.
+    security_critical: false
+    notes: "Phase is this register's reading (CMP-Q3)."
+  - id: "CMP-066"
+    title: "Tokens, receipts and telemetry carry an opaque sub and no other personal data"
+    statement: >-
+      The only identifier of a person in any token the product issues, any receipt it writes
+      and any telemetry it emits is an opaque sub. None of the three carries any other personal
+      data, such as a name, an e-mail address or a directory identifier.
+    spec_ref: "Frameworks the evidence serves > Data protection law, GDPR and similar > Where TatarusGate helps"
+    spec_lines: [2587, 2587]
+    kind: invariant
+    components: [token-service, pep, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Drive requests for a test user whose name and e-mail address are known. Decode every
+      issued token, read every receipt and capture every span and metric for those requests,
+      and search them for the name, the e-mail address and the directory identifier; none may
+      appear, and the sub must not be derivable from them without the mapping record.
+    security_critical: true
+    notes: "Line 2136 fixes the tracing user attribute to the opaque sub on every route. The form of the approver field in receipts is not stated; see CMP-Q13."
+  - id: "CMP-067"
+    title: "The map from sub to a person is a single record that can be erased"
+    statement: >-
+      The link between an opaque sub and the person it stands for is held in exactly one record.
+      That record can be erased, and once it is erased no token, receipt or telemetry item that
+      carries the sub identifies the person.
+    spec_ref: "Frameworks the evidence serves > Data protection law, GDPR and similar > Where TatarusGate helps"
+    spec_lines: [2587, 2587]
+    kind: invariant
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      For a test user, search every store of the deployment for the pairing of the sub with
+      the user's identity and confirm it exists in one record only. Erase that record, then
+      confirm the user's past receipts still verify and that no remaining store resolves the
+      sub to the user.
+    security_critical: false
+    notes: "The component that holds the record is not named in this section; the components listed are this register's reading. See CMP-Q13."
+  - id: "CMP-068"
+    title: "Call arguments are stored as keyed hashes"
+    statement: >-
+      Where the product records the arguments of a call, it stores a keyed hash of them and not
+      the arguments themselves.
+    spec_ref: "Frameworks the evidence serves > Data protection law, GDPR and similar > Where TatarusGate helps"
+    spec_lines: [2587, 2587]
+    kind: invariant
+    components: [pep, audit-ledger, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a call whose arguments contain a known marker string. Search the receipt, the
+      Receipt WAL entry and the ledger for the marker and for its plain SHA-256 digest; neither
+      may appear. Confirm the stored value changes when the hashing key changes.
+    security_critical: true
+    notes: "Line 2091: the key is derived per node and per day, so low-entropy values cannot be guessed back from a plain digest."
+  - id: "CMP-069"
+    title: "Payload capture is off by default"
+    statement: >-
+      Capture of request and response payloads is disabled unless it has been turned on
+      explicitly. A deployment with default settings stores no payloads.
+    spec_ref: "Frameworks the evidence serves > Data protection law, GDPR and similar > Where TatarusGate helps"
+    spec_lines: [2587, 2587]
+    kind: behaviour
+    components: [pep, audit-ledger]
+    phase: "1"
+    edition: core
+    tunables:
+      payloadCapture: "off by default"
+    verification: >-
+      On a deployment with default settings, send a request whose body contains a known marker
+      string, then search every store, log and exported event for the marker; it must not be
+      found.
+    security_critical: true
+  - id: "CMP-070"
+    title: "Data protection evidence: processing-domain decisions in receipts, and erasure records"
+    statement: >-
+      The evidence offered for data protection law is two items: the processing-domain
+      decisions recorded in receipts, and records of erasures.
+    spec_ref: "Frameworks the evidence serves > Data protection law, GDPR and similar > Evidence"
+    spec_lines: [2587, 2587]
+    kind: claim
+    components: [docs, audit-ledger, memory-guard]
+    phase: "5"
+    edition: both
+    verification: >-
+      On a deployment with a processing-domain matrix, send a request whose data class is not
+      allowed in the target domain and confirm the receipt records the domain decision. Perform
+      an erasure and confirm a record of it exists and can be produced for the period.
+    security_critical: false
+    notes: "Processing-domain matrices and the erasure orchestrator are Enterprise additions delivered in Phase 5 (lines 95, 101 and 2672); erasure by key destruction is in Core. Erasure records are not among the nine items of the evidence pack; see CMP-Q6."
+  - id: "CMP-071"
+    title: "Financial-sector rules: information barriers and MNPI controls, non-rewritable records, resilience testing"
+    statement: >-
+      Where financial-sector rules apply to the deployment, the product's mapping names three
+      things it helps with: information barriers and MNPI controls, records that cannot be
+      rewritten, and operational-resilience testing.
+    spec_ref: "Frameworks the evidence serves > Financial-sector rules, where they apply > Where TatarusGate helps"
+    spec_lines: [2588, 2588]
+    kind: claim
+    components: [docs]
+    phase: "5"
+    edition: both
+    verification: >-
+      Confirm the published mapping lists the three items under financial-sector rules,
+      qualified as applying only where those rules apply, and names a mechanism for each.
+    security_critical: false
+    notes: "Information barriers, MNPI controls and object-lock storage are Enterprise (lines 95 and 96); drills are in Core. No specific financial rule is cited by the specification."
+  - id: "CMP-072"
+    title: "Financial-sector evidence: barrier decisions, object-lock configuration, failover and partition drill results"
+    statement: >-
+      The evidence offered for financial-sector rules is three items: information-barrier
+      decisions, the object-lock configuration of the record store, and the results of failover
+      and partition drills.
+    spec_ref: "Frameworks the evidence serves > Financial-sector rules, where they apply > Evidence"
+    spec_lines: [2588, 2588]
+    kind: claim
+    components: [docs, audit-ledger, operations]
+    phase: "5"
+    edition: both
+    verification: >-
+      On a deployment with barriers enabled, confirm a cross-barrier request yields a receipt
+      recording the barrier decision, that the record store's object-lock configuration can be
+      read and exported, and that failover and partition drill results exist for the period.
+    security_critical: false
+    notes: "Object-lock configuration is not among the nine items of the evidence pack; see CMP-Q6."
+  - id: "CMP-073"
+    title: "The operator inherits nothing from the product automatically"
+    statement: >-
+      Deploying the product gives the operator no control automatically. The operator operates
+      controls that the product makes possible, and no compliance material says or implies
+      that installing the product satisfies a control.
+    spec_ref: "Frameworks the evidence serves > closing paragraph"
+    spec_lines: [2590, 2590]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the published shared-responsibility material states this, and that in the control
+      status sheet the status "inherited" is used only for controls inherited from a provider
+      and never for a control the operator is said to inherit from the product.
+    security_critical: false
+    notes: "The sentence refers to an adversarial review and to 'the first two rows' without identifying them; see CMP-Q2."
+  - id: "CMP-074"
+    title: "The evidence pack shows that the operator operated its controls"
+    statement: >-
+      The evidence pack contains, for the period it covers, the records that show the operator
+      actually operated the controls assigned to it, so that an auditor can check operation and
+      not only design.
+    spec_ref: "Frameworks the evidence serves > closing paragraph"
+    spec_lines: [2590, 2590]
+    kind: behaviour
+    components: [cli, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      For each operator duty in the shared-responsibility table that has a matching pack item
+      (policy signers, grant reviews, checkpoint verification, drills, ceremonies, access
+      reviews), produce a bundle for a period in which the duty was performed and one in which
+      it was not, and confirm the two bundles differ in the corresponding item.
+    security_critical: true
+  - id: "CMP-075"
+    title: "The product's named head of security signs the security statement, mappings and responsibility table"
+    statement: >-
+      The product security statement, the control mappings and the shared-responsibility table
+      are signed by the product's head of security, who is a named person and not a team or a
+      role alias. What that person signs rests on the architecture specification and on the
+      acceptance test results.
+    spec_ref: "Who signs > row 1"
+    spec_lines: [2596, 2596]
+    kind: process
+    components: [docs, release-pipeline]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For a release, confirm each of the three documents carries a verifiable signature whose
+      signer is a named individual recorded as the product's head of security, and that each
+      cites the specification version and the acceptance test results it rests on.
+    security_critical: false
+    notes: "The signature mechanism is not specified; see CMP-Q10. Phase is this register's reading (CMP-Q3)."
+  - id: "CMP-076"
+    title: "Release provenance and the bill of materials are signed by two maintainers and the build system"
+    statement: >-
+      Release provenance and the bill of materials are signed by three parties together: two
+      maintainers and the build system. What they sign rests on the release pipeline.
+    spec_ref: "Who signs > row 2"
+    spec_lines: [2597, 2597]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      For a published release, verify the signatures on its provenance and its bill of
+      materials and confirm they come from the build system and from two distinct maintainers.
+      Attempt to publish with one maintainer signature and confirm the release gate refuses.
+    security_critical: true
+  - id: "CMP-077"
+    title: "Independent test results are signed by the external assessor"
+    statement: >-
+      Independent test results are signed by the external assessor that produced them, and not
+      by the project. They rest on a penetration test and a cryptographic design review.
+    spec_ref: "Who signs > row 3"
+    spec_lines: [2598, 2598]
+    kind: process
+    components: [docs, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Confirm the published summary of independent assurance names the external assessor and
+      carries the assessor's signature or signed letter, and that it refers to both the
+      penetration test and the cryptographic design review.
+    security_critical: false
+  - id: "CMP-078"
+    title: "AI governance statements are signed by the deploying organisation's accountable AI owner"
+    statement: >-
+      AI governance statements about a system that uses TatarusGate, namely its risk
+      classification, its conformity and its impact assessments, are signed by the accountable
+      AI owner of the deploying organisation. Those statements rest on the evidence pack.
+    spec_ref: "Who signs > row 4"
+    spec_lines: [2599, 2599]
+    kind: process
+    components: [operations, docs]
+    phase: "1"
+    edition: core
+    verification: >-
+      Confirm the deployment guide assigns these three statements to the deploying
+      organisation's accountable AI owner, and, for a deployment under audit, that each such
+      statement is signed by the person the deployment record names in that role and cites an
+      evidence bundle.
+    security_critical: false
+    notes: "Phase follows the evidence pack these statements rest on; see CMP-Q3."
+  - id: "CMP-079"
+    title: "TatarusGate never signs AI governance statements"
+    statement: >-
+      Neither the product nor the project that builds it ever signs a risk classification, a
+      conformity statement or an impact assessment for a system that uses TatarusGate. No
+      command or output of the product produces such a signed statement.
+    spec_ref: "Who signs > row 4"
+    spec_lines: [2599, 2599]
+    kind: non_goal
+    components: [docs, cli]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the manifest schema of the evidence bundle and the list of documents the project
+      signs for a release; neither contains a risk classification, a conformity statement or an
+      impact assessment.
+    security_critical: false
+  - id: "CMP-080"
+    title: "The assignment of human oversight is signed by the deploying organisation"
+    statement: >-
+      The statement that assigns human oversight for a deployment is signed by the deploying
+      organisation. It rests on the approver rotas and the drill results.
+    spec_ref: "Who signs > row 5"
+    spec_lines: [2600, 2600]
+    kind: process
+    components: [operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For a deployment under audit, confirm a signed assignment of human oversight exists,
+      issued by the deploying organisation, and that it cites the approver rotas in force and
+      the approval and kill drill results for the period.
+    security_critical: false
+  - id: "CMP-081"
+    title: "Information-barrier attestations are signed by the head of the compliance control room"
+    statement: >-
+      Attestations about information barriers are signed by the head of the compliance control
+      room. They rest on the barrier decisions and on the ages of the lists.
+    spec_ref: "Who signs > row 6"
+    spec_lines: [2601, 2601]
+    kind: process
+    components: [operations, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      For a deployment with barriers enabled, confirm each attestation is signed by the person
+      the deployment record names as head of the compliance control room, and that the barrier
+      decisions and the list ages it cites can be produced for the attested period.
+    security_critical: false
+    notes: "Information barriers and MNPI lists are Enterprise additions (line 95) delivered in Phase 5. Line 1386 names the head of the compliance control room in the deployment record."
+  - id: "CMP-082"
+    title: "Key ceremony records are signed by the custodians present"
+    statement: >-
+      The record of each key ceremony is signed by the custodians who were present at it. The
+      record rests on the key manager's own audit log.
+    spec_ref: "Who signs > row 7"
+    spec_lines: [2602, 2602]
+    kind: process
+    components: [key-manager, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      For each ceremony record in the key inventory, verify a signature from every custodian
+      listed as present, and reconcile the operations in the record with the key manager's own
+      audit log for the same time window; an operation in one and not the other fails the
+      check.
+    security_critical: true
+  - id: "CMP-083"
+    title: "The compliance owner is the named person who is the product's head of security"
+    statement: >-
+      The term "compliance owner" means the named person who signs the product security
+      statement, the control mappings and the shared-responsibility table, that is, the
+      product's head of security.
+    spec_ref: "Who signs > closing paragraph"
+    spec_lines: [2604, 2604]
+    kind: definition
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the project's governance record names one individual as both the product's head
+      of security and the compliance owner, and that the three signed documents carry that
+      individual's signature.
+    security_critical: false
+  - id: "CMP-084"
+    title: "No customer-facing compliance statement is issued until the compliance owner is named"
+    statement: >-
+      While no person has been named as compliance owner, the project issues no compliance
+      statement to customers.
+    spec_ref: "Who signs > closing paragraph"
+    spec_lines: [2604, 2604]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      With the compliance-owner field of the governance record empty, run the release process
+      and confirm it refuses to publish the product security statement, the control mappings
+      and the shared-responsibility table; name a person, rerun, and confirm they publish
+      signed by that person.
+    security_critical: false
+    notes: "Which documents count as customer-facing compliance statements is not stated; see CMP-Q10. The rule holds from the start of the project, so the earliest phase is given."
+  - id: "CMP-085"
+    title: "tatarusctl evidence export builds a signed evidence bundle for a period"
+    statement: >-
+      The command tatarusctl evidence export produces the evidence pack as one bundle that
+      covers a stated period and is signed, so that a recipient can detect any change to the
+      bundle after it was built.
+    spec_ref: "The evidence pack > introduction"
+    spec_lines: [2608, 2608]
+    kind: interface
+    components: [cli, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run tatarusctl evidence export for a period on the reference deployment and verify the
+      bundle's signature. Change one byte of any file in the bundle and confirm verification
+      fails. Confirm every record in the bundle falls inside the period requested.
+    security_critical: true
+    notes: "The signing key, the bundle format and the period arguments are not specified; see CMP-Q5. Phase is this register's reading (CMP-Q3)."
+  - id: "CMP-086"
+    title: "The evidence export is in the Core edition"
+    statement: >-
+      The evidence export is part of the Core edition and needs no Enterprise component or
+      licence. The stated reason is that a split of audit evidence into two tiers was rejected
+      for receipts and the same reasoning applies to the evidence pack.
+    spec_ref: "The evidence pack > introduction"
+    spec_lines: [2608, 2608]
+    kind: deployment
+    components: [cli]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a deployment built from the Core (MIT) source only, with no Enterprise component
+      installed, run tatarusctl evidence export and confirm it completes and yields a signed
+      bundle.
+    security_critical: false
+    notes: "Some evidence the pack lists is produced by Enterprise components; see CMP-Q4."
+  - id: "CMP-087"
+    title: "Evidence pack item 1: the receipts for the period"
+    statement: >-
+      The evidence pack contains the receipts written during the period it covers.
+    spec_ref: "The evidence pack > item 1"
+    spec_lines: [2610, 2610]
+    kind: interface
+    components: [cli, audit-ledger, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Generate a known number of decisions inside a period and some outside it, export the
+      period, and confirm the bundle holds exactly the receipts of the period, each of which
+      verifies against its node's chain.
+    security_critical: true
+  - id: "CMP-088"
+    title: "Evidence pack item 1: the result of verifying every checkpoint"
+    statement: >-
+      Alongside the receipts, the evidence pack records the result of verifying every
+      checkpoint that covers the period, one result per checkpoint.
+    spec_ref: "The evidence pack > item 1"
+    spec_lines: [2610, 2610]
+    kind: interface
+    components: [cli, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Export a period, count the checkpoints that cover it and confirm the bundle holds one
+      verification result for each. Corrupt one stored checkpoint, export again and confirm
+      that checkpoint's result is a failure and the others are unchanged.
+    security_critical: true
+    notes: "Whether the node signature, the ledger countersignature or both are verified is not stated; see CMP-Q4."
+  - id: "CMP-089"
+    title: "Evidence pack item 1: a list of any gaps in the receipts"
+    statement: >-
+      The evidence pack lists every gap in the receipt chains for the period. A pack for a
+      period with gaps never presents the receipts as complete.
+    spec_ref: "The evidence pack > item 1"
+    spec_lines: [2610, 2610]
+    kind: interface
+    components: [cli, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Kill a node so that its stream to the ledger ends without a flush, export the period and
+      confirm the bundle lists a gap for that node's chain after the last receipt the ledger
+      received. Export a period with no gap and confirm the list is present and empty.
+    security_critical: true
+    notes: "Line 2104 defines the gap the ledger marks when a node's stream ends without a flush, and says the evidence pack lists it."
+  - id: "CMP-090"
+    title: "Evidence pack item 2: policy bundle history with signers and publish-time proofs"
+    statement: >-
+      The evidence pack contains the history of policy bundles for the period, and for each
+      bundle its signers and its publish-time proofs.
+    spec_ref: "The evidence pack > item 2"
+    spec_lines: [2612, 2612]
+    kind: interface
+    components: [cli, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish two bundles inside a period, export it and confirm the bundle lists both
+      versions, the signers of each and the proof results recorded at publication.
+    security_critical: true
+  - id: "CMP-091"
+    title: "Evidence pack item 2: every floor change with its named exception"
+    statement: >-
+      The evidence pack lists every change to the platform floor made in the period, and for
+      each one the exception that was named for it.
+    spec_ref: "The evidence pack > item 2"
+    spec_lines: [2612, 2612]
+    kind: interface
+    components: [cli, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish a floor change that weakens the floor with an exception named by both signers,
+      export the period and confirm the bundle lists the change, the exception text and both
+      signers. A period with no floor change yields an empty list.
+    security_critical: true
+    notes: "Line 782: a floor change may weaken the previous floor only where both signers name the exception."
+  - id: "CMP-092"
+    title: "Evidence pack item 3: a Registry snapshot with admission evidence and review dates"
+    statement: >-
+      The evidence pack contains a snapshot of the Registry, and for each entry its admission
+      evidence and its review dates.
+    spec_ref: "The evidence pack > item 3"
+    spec_lines: [2614, 2614]
+    kind: interface
+    components: [cli, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Export a period and compare the bundle's Registry snapshot with the Registry's own
+      listing: every entry is present, and each has non-empty admission evidence and a review
+      date.
+    security_critical: false
+  - id: "CMP-093"
+    title: "Evidence pack item 4: approval records with assertion checks"
+    statement: >-
+      The evidence pack contains the approval records for the period, each with the result of
+      checking the approvers' assertions.
+    spec_ref: "The evidence pack > item 4"
+    spec_lines: [2616, 2616]
+    kind: interface
+    components: [cli, token-service, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve one held request and reject another inside a period, export it and confirm the
+      bundle holds both approval records, and that the approved one carries a passing assertion
+      check for each approver.
+    security_critical: true
+  - id: "CMP-094"
+    title: "Evidence pack item 4: approval drill results"
+    statement: >-
+      The evidence pack contains the results of the approval drills run in the period.
+    spec_ref: "The evidence pack > item 4"
+    spec_lines: [2616, 2616]
+    kind: interface
+    components: [cli, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run an approval drill for one approver group inside a period, export it and confirm the
+      drill, its group and its result are in the bundle.
+    security_critical: false
+  - id: "CMP-095"
+    title: "Evidence pack item 5: the kill-drill series"
+    statement: >-
+      The evidence pack contains the series of kill-drill results for the period.
+    spec_ref: "The evidence pack > item 5"
+    spec_lines: [2618, 2618]
+    kind: interface
+    components: [cli, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Export a period on a deployment that runs the continuous kill drill and confirm the
+      bundle holds a result for every drill run in the period, with its measured time.
+    security_critical: true
+    notes: "The continuous kill drill exists from Phase 0; the phase given is that of the export."
+  - id: "CMP-096"
+    title: "Evidence pack item 5: every freshness alert"
+    statement: >-
+      The evidence pack lists every freshness alert raised in the period.
+    spec_ref: "The evidence pack > item 5"
+    spec_lines: [2618, 2618]
+    kind: interface
+    components: [cli, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Withhold the Revocation service's freshness timestamps from one node until its alert
+      fires, export the period and confirm that alert is listed with the node and the time.
+    security_critical: true
+  - id: "CMP-097"
+    title: "Evidence pack item 6: the key inventory with classes, rotation dates, ceremony records and exceptions"
+    statement: >-
+      The evidence pack contains the key inventory: each key's class, its rotation dates, the
+      ceremony records, and every exception together with the date the exception expires.
+    spec_ref: "The evidence pack > item 6"
+    spec_lines: [2620, 2620]
+    kind: interface
+    components: [cli, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Export a period and confirm every key the deployment uses appears with a class and a
+      rotation date, that ceremony records are attached, and that a key manager exception
+      entered in the deployment record appears with its expiry. The inventory must contain no
+      key material.
+    security_critical: true
+  - id: "CMP-098"
+    title: "Evidence pack item 7: provenance and the bill of materials for every version that ran"
+    statement: >-
+      The evidence pack contains the provenance and the bill of materials of every product
+      version that ran in the deployment during the period.
+    spec_ref: "The evidence pack > item 7"
+    spec_lines: [2622, 2622]
+    kind: interface
+    components: [cli, release-pipeline]
+    phase: "1"
+    edition: core
+    verification: >-
+      Upgrade the reference deployment inside a period, export it and confirm the bundle holds
+      provenance and a bill of materials for both the old and the new version, each of which
+      verifies against the release identity.
+    security_critical: true
+  - id: "CMP-099"
+    title: "Evidence pack item 8: role assignments, access reviews and every two-person action"
+    statement: >-
+      The evidence pack contains the role assignments in force during the period, the access
+      reviews carried out in it, and every action that required two persons.
+    spec_ref: "The evidence pack > item 8"
+    spec_lines: [2624, 2624]
+    kind: interface
+    components: [cli, pap, audit-ledger]
+    phase: "2"
+    edition: core
+    verification: >-
+      Inside a period, change one role assignment, record one access review and perform one
+      two-person action. Export the period and confirm all three appear, the two-person action
+      with both identities.
+    security_critical: true
+  - id: "CMP-100"
+    title: "Evidence pack item 9: failover, partition and recovery drill results"
+    statement: >-
+      The evidence pack contains the results of the failover drills, the partition drills and
+      the recovery drills run in the period.
+    spec_ref: "The evidence pack > item 9"
+    spec_lines: [2626, 2626]
+    kind: interface
+    components: [cli, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run one drill of each of the three kinds inside a period, export it and confirm each
+      drill's result is in the bundle with its measured figures.
+    security_critical: false
+    notes: "Partition mode arrives in Phase 2, restore from backup in Phase 3a and the first regional failover in Phase 4; the earliest is given. See CMP-Q4 for the edition question on partition drills."
+  - id: "CMP-101"
+    title: "Evidence pack item 9: measured availability against the model"
+    statement: >-
+      The evidence pack reports the availability measured in the period beside the figure the
+      availability model predicts, so the two can be compared.
+    spec_ref: "The evidence pack > item 9"
+    spec_lines: [2626, 2626]
+    kind: interface
+    components: [cli, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      Export a period on the reference deployment and confirm the bundle states both the
+      measured availability and the modelled availability for the same scope, and that the
+      measured figure matches the deployment's own availability measurements for the period.
+    security_critical: false
+  - id: "CMP-102"
+    title: "The evidence pack holds hashes and metadata, never payloads"
+    statement: >-
+      The evidence pack contains only hashes and metadata. It never contains a request or
+      response payload, including on a deployment where payload capture is turned on.
+    spec_ref: "The evidence pack > closing paragraph"
+    spec_lines: [2628, 2628]
+    kind: invariant
+    components: [cli, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Turn payload capture on for a route, send requests whose bodies and arguments contain a
+      known marker string, export the period and search every file of the bundle, decompressed,
+      for the marker; it must not be found.
+    security_critical: true
+  - id: "CMP-103"
+    title: "Watch-list events are never in the evidence pack"
+    statement: >-
+      The evidence pack never contains a watch-list event, whatever period or scope is
+      exported.
+    spec_ref: "The evidence pack > closing paragraph"
+    spec_lines: [2628, 2628]
+    kind: invariant
+    components: [cli, audit-ledger]
+    phase: "5"
+    edition: both
+    verification: >-
+      On a deployment with a watch list, trigger a watch-list match for a fixture term inside a
+      period, export the period and confirm the bundle holds no record of the match and no
+      occurrence of the term or its hash.
+    security_critical: true
+    notes: "The export is Core; the watch list is an Enterprise addition delivered in Phase 5 (lines 95 and 2672). The boundary between a watch-list event and a barrier decision is not stated; see CMP-Q6."
+  - id: "CMP-104"
+    title: "An independent penetration test is done before Release 1a is generally available"
+    statement: >-
+      Release 1a does not become generally available until an independent penetration test of
+      the product has been carried out.
+    spec_ref: "Independent assurance > Before Release 1a is generally available"
+    spec_lines: [2632, 2632]
+    kind: process
+    components: [release-pipeline, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Before the Release 1a general-availability tag, confirm a penetration test report signed
+      by an external assessor exists and predates the tag; the release checklist fails without
+      it.
+    security_critical: true
+    notes: "The scope of the test is not given; see CMP-Q12."
+  - id: "CMP-105"
+    title: "A cryptographic design review covers the token profile, the approval binding and the receipt chain"
+    statement: >-
+      Release 1a does not become generally available until an independent cryptographic design
+      review has been carried out that covers three things: the token profile, the approval
+      binding and the receipt chain.
+    spec_ref: "Independent assurance > Before Release 1a is generally available"
+    spec_lines: [2632, 2632]
+    kind: process
+    components: [release-pipeline, token-service, approval-verifier, audit-ledger]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Before the Release 1a general-availability tag, confirm a cryptographic design review
+      report signed by an external assessor exists, predates the tag and has a section on each
+      of the token profile, the approval binding and the receipt chain.
+    security_critical: true
+  - id: "CMP-106"
+    title: "Findings of the independent test and review are tracked to closure"
+    statement: >-
+      Every finding of the independent penetration test and of the cryptographic design review
+      is tracked until it is closed.
+    spec_ref: "Independent assurance > Before Release 1a is generally available"
+    spec_lines: [2632, 2632]
+    kind: process
+    components: [operations, release-pipeline]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Reconcile the findings in the two reports with the project's tracker: every finding has
+      a tracked item, and each item is closed with a reference to the change and to the retest
+      that closed it.
+    security_critical: true
+    notes: "The Phase 3a exit gate (line 2669) also allows a finding to be accepted in writing by the product's head of security; see CMP-Q12."
+  - id: "CMP-107"
+    title: "A summary of the independent test and review is published"
+    statement: >-
+      A summary of the independent penetration test and the cryptographic design review, and
+      of the state of their findings, is published.
+    spec_ref: "Independent assurance > Before Release 1a is generally available"
+    spec_lines: [2632, 2632]
+    kind: process
+    components: [docs]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Confirm a public document for Release 1a summarises both pieces of work and the state of
+      their findings, and that it is linked from the release.
+    security_critical: false
+  - id: "CMP-108"
+    title: "Every release publishes the results of the acceptance tests that apply to it"
+    statement: >-
+      Each release is published together with the results of the acceptance tests that apply
+      to that release.
+    spec_ref: "Independent assurance > With every release"
+    spec_lines: [2634, 2634]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For every published release, confirm an acceptance test results artefact exists for that
+      exact version, lists each applicable test with its result, and is produced by the release
+      pipeline and not edited by hand; the release gate refuses to publish without it.
+    security_critical: false
+    notes: "Which tests apply to which release is in the missing Control matrix tab (line 2674); see CMP-Q1. Phase is that of the first release."
+  - id: "CMP-109"
+    title: "Every release publishes a control status sheet"
+    statement: >-
+      Each release is published together with a control status sheet for that release.
+    spec_ref: "Independent assurance > With every release"
+    spec_lines: [2634, 2634]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For every published release, confirm a control status sheet for that exact version is
+      published beside it; the release gate refuses to publish without it.
+    security_critical: false
+    notes: "Phase is that of the first release."
+  - id: "CMP-110"
+    title: "The status sheet gives each OWASP risk and mapped NIST control one of five statuses"
+    statement: >-
+      For each OWASP risk and for each mapped NIST control, the control status sheet states
+      which of five statuses applies to the control: implemented, operated by the deployer,
+      inherited, partial, or not supported.
+    spec_ref: "Independent assurance > With every release"
+    spec_lines: [2634, 2634]
+    kind: interface
+    components: [docs, release-pipeline]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Validate the sheet against a schema: every one of ASI01 to ASI10 and every NIST control
+      in the control mapping has a row, each row's status is one of the five values, and a row
+      with any other value, or a mapped control with no row, fails the check.
+    security_critical: false
+    notes: "The five statuses are not defined and the list of mapped NIST controls is in the missing Control matrix tab; see CMP-Q11 and CMP-Q1."
+  - id: "CMP-111"
+    title: "The status sheet names the test or record that shows each status"
+    statement: >-
+      For each control it lists, the control status sheet names the test or the record that
+      shows the stated status.
+    spec_ref: "Independent assurance > With every release"
+    spec_lines: [2634, 2634]
+    kind: interface
+    components: [docs, release-pipeline]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For every row of the sheet, resolve the named test to a test in the acceptance suite for
+      that release, or the named record to an item of the evidence pack or a published
+      document; a row whose reference is empty or does not resolve fails the check.
+    security_critical: false
+  - id: "CMP-112"
+    title: "Organisation-level ISO/IEC 27001 and SOC 2 Type II, started after Release 1a, is proposed"
+    statement: >-
+      For the organisation that builds TatarusGate, the proposal is ISO/IEC 27001 certification
+      and a SOC 2 Type II report, both covering development and release, with the work started
+      after Release 1a. This is a proposal only, and the decision belongs to the owner.
+    spec_ref: "Independent assurance > For the organisation that builds TatarusGate"
+    spec_lines: [2636, 2636]
+    kind: process
+    components: [operations, docs]
+    phase: "post-r2"
+    edition: n/a
+    tunables:
+      organisationAssurance: "ISO/IEC 27001 certification and a SOC 2 Type II report, started after Release 1a (proposed)"
+    verification: >-
+      Confirm the owner's decision on the proposal is recorded. Until a certificate or report
+      exists, confirm no project material states the organisation holds either; if the
+      decision is to proceed, confirm the audit scope covers development and release.
+    security_critical: false
+    notes: "The work starts after Release 1a and no completion date is given; the phase is this register's reading. See CMP-Q14."
+  - id: "CMP-113"
+    title: "The FIPS build is delivered in Release 2"
+    statement: >-
+      The FIPS build is delivered in Release 2 and not before. No earlier release offers a
+      FIPS build or carries the claim attached to one.
+    spec_ref: "Independent assurance > FIPS build"
+    spec_lines: [2638, 2638]
+    kind: deployment
+    components: [release-pipeline]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Confirm the Release 2 artefacts include a FIPS build on which the regression pack
+      passes, and that the artefacts and documentation of Release 1a and Release 1b include no
+      FIPS build and no FIPS claim.
+    security_critical: false
+    notes: "Line 102 lists the FIPS Linux build as an Enterprise addition; line 2672 makes the regression pack passing on the FIPS build a Phase 5 exit gate."
+  - id: "CMP-114"
+    title: "Before a regulated go-live, the compliance owner and the accountable AI owner are named"
+    statement: >-
+      Before a regulated deployment goes live, two people are named: the compliance owner and
+      the accountable AI owner.
+    spec_ref: "Before a regulated deployment goes live > item 1"
+    spec_lines: [2642, 2642]
+    kind: process
+    components: [operations, docs]
+    phase: "5"
+    edition: core
+    verification: >-
+      Before go-live, read the deployment record and confirm it names an individual in each of
+      the two roles; a record with either role empty fails the go-live checklist.
+    security_critical: false
+    notes: "Phase follows line 2687: a deployment that handles regulated data does not pass adoption step 1 before Release 2. Whether the product enforces any item of this list is not stated; see CMP-Q15."
+  - id: "CMP-115"
+    title: "Before a regulated go-live the organisation decides which agent uses fall under the AI Act, and their class"
+    statement: >-
+      Before a regulated deployment goes live, the deploying organisation decides which of its
+      agent uses fall under the AI Act and at what risk class each one falls.
+    spec_ref: "Before a regulated deployment goes live > item 2"
+    spec_lines: [2644, 2644]
+    kind: process
+    components: [operations]
+    phase: "5"
+    edition: core
+    verification: >-
+      Before go-live, confirm the deploying organisation holds a signed determination that
+      lists each agent use in the deployment with whether the AI Act applies and its risk
+      class, signed by the accountable AI owner.
+    security_critical: false
+  - id: "CMP-116"
+    title: "TatarusGate does not make the AI Act applicability or risk-class determination"
+    statement: >-
+      Deciding whether the AI Act applies to an agent use, and at what risk class, is a legal
+      determination. The product does not make it and provides no function that outputs one.
+    spec_ref: "Before a regulated deployment goes live > item 2"
+    spec_lines: [2644, 2644]
+    kind: non_goal
+    components: [docs, registry]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the Registry entry schema, the command reference and the evidence bundle schema
+      and confirm none computes or assigns an AI Act risk class; confirm the documentation
+      states the determination is a legal one for the deploying organisation.
+    security_critical: false
+  - id: "CMP-117"
+    title: "Before a regulated go-live, the 400-day retention for receipts and approvals is confirmed against local law"
+    statement: >-
+      Before a regulated deployment goes live, the retention period of 400 days for receipts
+      and approvals is confirmed against the law that applies locally, and changed in the
+      deployment's settings where that law requires a different period.
+    spec_ref: "Before a regulated deployment goes live > item 3"
+    spec_lines: [2646, 2646]
+    kind: process
+    components: [operations, audit-ledger]
+    phase: "5"
+    edition: core
+    tunables:
+      receiptAndApprovalRetention: "400 days"
+    verification: >-
+      Before go-live, confirm the deployment record holds a dated confirmation of the retention
+      period against named local law, and that the retention setting in force equals the
+      period the confirmation states.
+    security_critical: true
+    notes: "Line 2128 gives 400 days as the default for receipts, approvals and approval assertions; see CMP-Q7."
+  - id: "CMP-118"
+    title: "Before a regulated go-live, the watch-list retention period set by compliance is confirmed against local law"
+    statement: >-
+      The retention period of the watch list is set by the compliance function and not by the
+      platform team. Before a regulated deployment goes live, that period is confirmed against
+      the law that applies locally.
+    spec_ref: "Before a regulated deployment goes live > item 3"
+    spec_lines: [2646, 2646]
+    kind: process
+    components: [operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Before go-live on a deployment with a watch list, confirm the deployment record shows
+      the watch-list retention period, that it was set under compliance authority, and a dated
+      confirmation against named local law.
+    security_critical: false
+    notes: "Line 1388 gives a proposed default of five years for watch-list events, set by compliance per jurisdiction; see CMP-Q7."
+  - id: "CMP-119"
+    title: "Before a regulated go-live, the legal basis for watch-list monitoring is recorded"
+    statement: >-
+      Before a regulated deployment that uses the watch list goes live, the legal basis for
+      watch-list monitoring is recorded.
+    spec_ref: "Before a regulated deployment goes live > item 4"
+    spec_lines: [2648, 2648]
+    kind: process
+    components: [operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Before go-live on a deployment with a watch list, confirm a dated record of the legal
+      basis for the monitoring exists and names the jurisdiction it covers; without it the
+      go-live checklist fails.
+    security_critical: false
+  - id: "CMP-120"
+    title: "Before a regulated go-live, employee representatives are consulted where the law requires it"
+    statement: >-
+      Before a regulated deployment that uses watch-list monitoring goes live, employee
+      representatives are consulted in every jurisdiction whose law requires that
+      consultation.
+    spec_ref: "Before a regulated deployment goes live > item 4"
+    spec_lines: [2648, 2648]
+    kind: process
+    components: [operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Before go-live, confirm the deployment record states, for each jurisdiction in scope,
+      either that consultation is not required by law or the date and outcome of the
+      consultation.
+    security_critical: false
+  - id: "CMP-121"
+    title: "Before a regulated go-live, the exception list is reviewed, including a key manager still under FIPS 140-2"
+    statement: >-
+      Before a regulated deployment goes live, the list of exceptions is reviewed. The review
+      covers in particular any key manager that is still validated under FIPS 140-2 and not
+      under FIPS 140-3.
+    spec_ref: "Before a regulated deployment goes live > item 5"
+    spec_lines: [2650, 2650]
+    kind: process
+    components: [operations, key-manager]
+    phase: "5"
+    edition: core
+    verification: >-
+      Before go-live, list the exceptions in the deployment record and the key inventory and
+      confirm each has a dated review and an expiry that has not passed; a key manager whose
+      record shows FIPS 140-2 with no reviewed, unexpired exception fails the checklist.
+    security_critical: true
+    notes: "Line 1888: a module whose 140-3 validation is pending and that holds 140-2 Level 3 is recorded as an exception with an expiry. Which list is meant is not stated; see CMP-Q15."

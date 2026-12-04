@@ -1,0 +1,10 @@
+[package]
+name = "diffcanon-emit"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+mine = { package = "tatarus-canon", path = "@REPO@/crates/tatarus-canon" }
+
+[workspace]

@@ -1,16 +1,7 @@
-# Restrictive Clippy configuration for a security-critical codebase.
-# See CONTRIBUTING.md for the rationale.
-
-msrv = "1.100.0"
-
-# Cognitive complexity threshold — keep functions small and auditable
-cognitive-complexity-threshold = 25
-
-# Type complexity threshold
-type-complexity-threshold = 250
-
-# Too many arguments — sign of a function that should be restructured
-too-many-arguments-threshold = 7
-
-# Too many lines — keep functions auditable
-too-many-lines-threshold = 100
+# Tests assert with unwrap, expect, panics and indexing; library code may not.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true

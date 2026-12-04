@@ -1,0 +1,3468 @@
+# Requirements register: TatarusGate architecture specification, lines 1 to 103.
+# One entry per normative statement, in specification order. Line numbers refer to
+# the specification as converted from Word to markdown (2,843 lines).
+# Where a later line restates an earlier one, there is one entry and its notes name
+# the restatement. Validate with tools/traceability/validate.py.
+schema_version: 1
+section: "Guarantees, architecture principles and product capabilities"
+prefix: "PRIN"
+spec_lines: [1, 103]
+issues:
+  - id: "PRIN-Q1"
+    description: >-
+      The guarantees are conditioned on 'the acceptance tests in the Control matrix tab'
+      passing for the release in use. The Control matrix tab is not part of the converted
+      specification. It is referred to again at lines 769, 2075, 2556-2557, 2583 and 2674.
+    spec_lines: [11, 11]
+    impact: >-
+      The acceptance tests that condition every guarantee cannot be listed, so the release
+      gate behind PRIN-013 cannot be built or audited from this document, and no test can be
+      tied to the phase from which it gates a release.
+  - id: "PRIN-Q2"
+    description: >-
+      The fast-path bound is 'under 100 ms' in the guarantee table (line 40) and 'under 50
+      to 100 ms' in the capability table (line 90, and again at lines 1135 and 2337). A range
+      is not an upper bound, and this section gives no percentile. Lines 1135, 2337 and 2670
+      leave the percentile to Phase 3b and add conditions that this section omits: per
+      uncached check, on the reference GPU.
+    spec_lines: [40, 90]
+    impact: >-
+      The pass or fail threshold of the fast-path latency gate cannot be set: whether 100 ms
+      is a guaranteed bound or a target still to be confirmed, at which percentile, for
+      cached or uncached checks, and on which hardware.
+  - id: "PRIN-Q3"
+    description: >-
+      Principle 8 says a kill reaches 'every other cluster within 5 seconds' without
+      condition (line 79). The guarantee table bounds it '5 s across clusters with the global
+      tier' (line 50), and the global tier is an Enterprise addition (line 102). Line 1770
+      says a deployment without the tier has no channel between clusters and a kill has to be
+      issued in every cluster it should reach. No percentile is given for the 5-second
+      figure, unlike the in-cluster figure.
+    spec_lines: [50, 102]
+    impact: >-
+      Whether the Core edition owes any cross-cluster kill bound, what a Core deployment with
+      several clusters may claim under 'anything can be stopped', and whether 5 seconds is a
+      maximum or a percentile.
+  - id: "PRIN-Q4"
+    description: >-
+      The guarantee table gives '60 s worst case' for stopping anything (line 50), and
+      principle 8 derives that figure from token lifetime for 'any delegated call' (line 79).
+      Actions that need no token are not bounded this way. In tool-hook mode local actions
+      are decided by a local daemon and a kill reaches a session 'at the next pull' (line
+      301); middleware and online hook daemons may run on a stale timestamp for 15 minutes
+      (line 337); and the offline_local profile lets local file edits and sandboxed test runs
+      continue for up to 72 hours (line 319).
+    spec_lines: [50, 79]
+    impact: >-
+      What 'anything can be stopped' promises in the cooperative modes, and the pass
+      criterion of a kill drill for a coding-agent session: 60 seconds covers only calls that
+      need a token, and no bound for local actions is stated as a guarantee.
+  - id: "PRIN-Q5"
+    description: >-
+      The bound 'No record, no action' is stated for the whole guarantee 'Everything can be
+      proved', whose mechanism begins with 'a signed receipt per decision' (lines 53-56).
+      Lines 2097-2102 apply the record-first rule only to high-impact calls, approved actions
+      and token mints. For everything else receipts go to a local spool with no wait on the
+      request path, and when the spool is full 'other traffic continues with a gap marker'.
+      Line 2116 adds a tamper window in which a compromised node can alter, drop or invent
+      its own standard receipts.
+    spec_lines: [53, 56]
+    impact: >-
+      Whether a call that is not high-impact must be refused when its receipt cannot be
+      written, and what the completeness test for 'a signed receipt per decision' accepts as
+      a pass: no gaps at all, or gaps that are marked.
+  - id: "PRIN-Q6"
+    description: >-
+      The principles are introduced by reference to 'the baseline' and 'the first two
+      reviews' (line 63). Neither is part of the converted specification. The roadmap also
+      cites 'revision A', 'revision B' and earlier reviews.
+    spec_lines: [63, 63]
+    impact: >-
+      None for implementation. The statement that principles 9 and 10 were implicit in the
+      baseline cannot be checked, and a requirement that exists only in the baseline or in a
+      review is not captured in this register.
+  - id: "PRIN-Q7"
+    description: >-
+      Principle 2 and capability 4 say Cedar policy gates 'code execution, payments and
+      production data' (lines 67 and 92). The opening objective also names moving sensitive
+      data (line 7), and the Terms table lists five gated action classes: code execution,
+      financial transaction, production filesystem, production database and external sink
+      (line 133). The external sink class is missing from both lists in this section.
+    spec_lines: [67, 92]
+    impact: >-
+      The set of action classes that the Cedar floor and its tests must cover: whether an
+      external sink is gated in the same way as the three kinds named, and whether
+      'production data' means both the production filesystem and the production database
+      classes.
+  - id: "PRIN-Q8"
+    description: >-
+      Principle 2 lists three effects for classifiers, the auditor model and the external OPA
+      advisor together: restrict an action, raise taint or require approval (line 67). The
+      advisor's contract at line 745 allows only the answers allow, deny and
+      require_approval.
+    spec_lines: [67, 67]
+    impact: >-
+      Whether the advisor contract needs an answer that raises taint, or whether 'raise
+      taint' applies only to classifiers and the auditor.
+  - id: "PRIN-Q9"
+    description: >-
+      Principle 6 says taint is scoped to the transaction tree and the workload instance, 'so
+      one user's untrusted read never taints another user's work' (line 75). Lines 650-657
+      attach a taint window to the replica of a shared_mutable workload, inside which every
+      tree that reaches the instance inherits the untrusted_content flag, and line 648 treats
+      an entry that declares no stateIsolation as shared_mutable. On such a workload one
+      user's untrusted read does taint another user's tree.
+    spec_lines: [75, 75]
+    impact: >-
+      The test oracle for cross-user taint: whether another user's tree inheriting taint on a
+      shared_mutable replica is a defect against principle 6 or the intended exception, and
+      whether user-facing documentation must qualify the principle by state isolation.
+  - id: "PRIN-Q10"
+    description: >-
+      Principle 6 makes processing domains, information barriers and taint tracking the
+      deciders of data flow (line 75), and capability 6 has Core conversion workers run 'in
+      the request's processing domain' (line 94). Capability 7 places processing-domain
+      matrices, MNPI lists and barriers in the Enterprise edition (line 95), and line 2715
+      says there are no processing domains at all before Release 2.
+    spec_lines: [75, 95]
+    impact: >-
+      What the Core edition enforces for processing domains: nothing, one implicit domain per
+      cluster, or a domain label with no matrix. The answer decides whether principle 6 holds
+      in Core and what a Core conversion worker has to check.
+  - id: "PRIN-Q11"
+    description: >-
+      Principle 7 admits components 'from a signed bill of materials or a two-person-signed
+      remote profile' (line 77). Line 2715 says that until Release 2 a Registry entry and its
+      pins are approved by two-person review without a verified AgentBOM, which is a third
+      basis for admission that the principle does not name.
+    spec_lines: [77, 77]
+    impact: >-
+      Releases 1a and 1b do not meet principle 7 as worded. Line 2715 decides the behaviour,
+      but release documentation and the acceptance test for 'nothing runs unapproved' have to
+      state which basis for admission applies in each release.
+  - id: "PRIN-Q12"
+    description: >-
+      Principle 9 says restrictive state is believed 'from any writer' (line 81). Line 1938
+      says it is believed 'from any enrolled node', and line 1936 has readers verify records
+      against the list of enrolled node keys.
+    spec_lines: [81, 81]
+    impact: >-
+      Whether a restrictive record that is unsigned, or signed with a key that is not
+      enrolled or has been revoked, must be honoured. The answer sets how readers treat
+      records they cannot verify, and how much denial of service a party with write access to
+      the state store can cause.
+  - id: "PRIN-Q13"
+    description: >-
+      Principle 10 gives every remote dependency a deadline, a declared behaviour on a miss
+      and an availability budget (line 83). The dependency table gives 'None on the request
+      path' as the deadline for administration, SPIRE, the enterprise IdP, the key manager,
+      compliance lists, the Approval Broker, the Approval Verifier and the Audit Ledger
+      (lines 2228-2245), and the availability model assigns budgets only to dependencies on
+      the path (lines 2253-2265).
+    spec_lines: [83, 83]
+    impact: >-
+      Whether a remote dependency that is never called per request needs a deadline and an
+      availability budget, and so what the fault-injection suite and the availability
+      monitoring must cover to satisfy the principle.
+  - id: "PRIN-Q14"
+    description: >-
+      The capability table heads the Core column 'Core (MIT)' (line 87). Line 2532 says
+      'TatarusGate's own code is Apache-2.0'. The two give different licences for the same
+      code, and neither place states the licence of the Enterprise additions.
+    spec_lines: [87, 87]
+    impact: >-
+      The licence file, source headers, package metadata and the CI licence gate cannot be
+      fixed. MIT and Apache-2.0 differ on the patent grant and on notice requirements, so the
+      choice also affects contribution terms and what downstream users may rely on. The
+      repository's LICENSE file was MIT when this register was written.
+  - id: "PRIN-Q15"
+    description: >-
+      Capability 2 lists 'commercial and custom classifier connectors' as an Enterprise
+      addition (line 90). Line 1218 says the fork ships connectors for Amazon Bedrock
+      Guardrails, Azure Content Safety, Google Model Armor and OpenAI Moderation, off by
+      default, without naming an edition, and line 1212 calls open-weight models under
+      non-permissive terms 'opt-in adapters'.
+    spec_lines: [90, 90]
+    impact: >-
+      Which classifier integrations belong to Core and which to Enterprise: in particular
+      whether the cloud guardrail connectors inherited from upstream are Core features that
+      are off by default, or are the Enterprise connectors this row means.
+  - id: "PRIN-Q16"
+    description: >-
+      Four Enterprise additions are named in the capability table and described nowhere else
+      in the document: custom entitlement webhooks (line 92), HSM-backed multi-tenant vault
+      federation (line 98), and the managed hook fleet and device-management sync (line 100).
+    spec_lines: [92, 100]
+    impact: >-
+      There is no contract to implement or test for any of the four. For entitlement webhooks
+      it is also undecided whether an answer can only restrict, as principle 2 requires of
+      everything that is not a Cedar permit, or is meant to supply entitlements that policy
+      then treats as grounds to permit.
+  - id: "PRIN-Q17"
+    description: >-
+      Capability 8 lists the 'Merkle-countersigned Audit Ledger in object-lock storage' under
+      Enterprise (line 96). Line 389 calls the Audit Ledger 'a Core component', and lines 220
+      and 2122 put receipts, checkpoints and reconciliation in Core and only countersigning
+      into object-lock storage and the export pipeline in Enterprise. The same row names 'the
+      synchronous receipt log' as a Core item, a term used nowhere else; the Terms table
+      defines the Receipt WAL (line 143).
+    spec_lines: [96, 96]
+    impact: >-
+      Where the edition boundary runs inside the Audit Ledger component, and whether 'the
+      synchronous receipt log' is the Receipt WAL. This register reads the Ledger service and
+      the Receipt WAL as Core, and countersigning into object-lock storage, OCSF export and
+      the search index as Enterprise. That reading needs the owner's confirmation.
+  - id: "PRIN-Q18"
+    description: >-
+      Capability 9 is titled 'SPIFFE/SPIRE, STS and Entra identity', but its Core cell holds
+      only SPIFFE/SPIRE mTLS 1.3 and standard OIDC, and the Entra Agent ID, Okta, Ping, AWS
+      and Google Cloud STS federation adapters are Enterprise (line 97). Phase 1 delivers
+      'Entra, Okta and cloud STS adapters' and tests delegation against Keycloak, Entra and
+      Okta (line 2667). Line 533 relies on exchange at the cloud's STS so that 'no static
+      cloud keys exist'. Ping appears in line 97 and not in the roadmap.
+    spec_lines: [97, 97]
+    impact: >-
+      Whether a Core deployment can use Entra or Okta through standard OIDC alone, whether
+      Core can broker cloud credentials without the Enterprise STS adapters, whether the
+      Phase 1 exit tests against Entra and Okta apply to Core, and in which phase the Ping
+      adapter is delivered.
+  - id: "PRIN-Q19"
+    description: >-
+      Capability 12 lists coverage reconciliation as an Enterprise addition (line 100). Line
+      321 describes reconciling hook events against gateway LLM receipts as part of the
+      tool-hook design without naming an edition, and the Phase 4 exit gate requires that
+      'hook and sidecar coverage reconciles with gateway traffic' (line 2671).
+    spec_lines: [100, 100]
+    impact: >-
+      Whether the Core edition must be able to reconcile coverage in order to pass the Phase
+      4 exit gate, or whether that gate applies to the Enterprise edition only.
+  - id: "PRIN-Q20"
+    description: >-
+      The roadmap (lines 2664-2672) names no phase for several additions in the capability
+      table: commercial and custom classifier connectors, a customer-supplied auditor model,
+      custom entitlement webhooks, reversible format-preserving tokenisation, cloud DLP
+      adapters, OCSF export, the 400-day search index, HSM-backed multi-tenant vault
+      federation, the managed hook fleet, device-management sync and the two-person
+      administration console.
+    spec_lines: [90, 102]
+    impact: >-
+      These items cannot be placed on the roadmap or in a release. In this file each carries
+      the phase of the capability it extends. That is an assumption of this register, not a
+      statement of the specification.
+  - id: "PRIN-Q21"
+    description: >-
+      Principle 3 says 'the human stays in the sub claim' (line 69). Phase 1 delivers
+      two-legged flows as well as three-legged ones (line 2667), and a coding session can be
+      started 'as the developer or the CI job' (line 301). This section does not say what the
+      sub claim holds for a chain that no human started.
+    spec_lines: [69, 69]
+    impact: >-
+      What the Token Service puts in sub when a chain begins with a workload, a schedule or a
+      CI job, and whether the test for PRIN-051 applies to such a chain or only to chains
+      that a person starts.
+requirements:
+  - id: "PRIN-001"
+    title: "TatarusGate is a security gateway between AI agents and what they reach"
+    statement: >-
+      TatarusGate is a security gateway for AI agents. It is placed between an agent and each
+      of the four kinds of thing an agent reaches: models, tools, other agents and persistent
+      memory. Every requirement that speaks of governed traffic relies on this placement.
+    spec_ref: "Introduction > paragraph 1 (what TatarusGate is)"
+    spec_lines: [3, 3]
+    kind: definition
+    components: [pep]
+    phase: "n/a"
+    edition: "n/a"
+    verification: >-
+      On the reference deployment, send one request of each of the four kinds through an
+      enforcement point: a model inference call, a tool call, an agent-to-agent message and a
+      memory operation. Each is decided before it is forwarded and each leaves a receipt. A
+      kind of destination for which no route can be configured fails the check.
+    security_critical: false
+    notes: >-
+      The Scope section (lines 154-198) gives the paths and directions. It belongs to another
+      register file.
+  - id: "PRIN-002"
+    title: "Every action is decided by deterministic rules that run outside the model"
+    statement: >-
+      Whether an action is allowed, refused or held is decided by deterministic rules that
+      run outside any model. Given the same request, the same policy, the same recorded state
+      and the same advisory verdicts, the decision and its reason are identical every time.
+      The rules run in TatarusGate's own decision process, never inside the agent's model or
+      its context.
+    spec_ref: "Introduction > paragraph 2, first clause"
+    spec_lines: [5, 5]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Replay one recorded canonical request 1,000 times against a fixed policy bundle, a
+      fixed state snapshot and fixed advisory verdicts: the decision and the reason string
+      are identical in all 1,000 runs. Repeat on a second node and compare: identical.
+      Inspect a trace of the decision: it contains no call to the agent's model.
+    security_critical: true
+    notes: >-
+      Restated by guarantee 1 (line 29, PRIN-016) and principle 2 (line 67, PRIN-047).
+  - id: "PRIN-003"
+    title: "The record of decisions is signed and hash-chained"
+    statement: >-
+      TatarusGate keeps a record of every decision. Each entry is signed and the entries are
+      chained by hash, so that changing, removing or reordering any entry is detected when
+      the signatures and the chain are verified.
+    spec_ref: "Introduction > paragraph 2, second clause"
+    spec_lines: [5, 5]
+    kind: invariant
+    components: [engine, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Export the receipts of a run of at least 1,000 mixed decisions. Verify every signature
+      against the enrolled key of the node that wrote it and verify the hash chain from end
+      to end: both pass. Then, in copies of the export, flip one byte of one receipt, delete
+      one receipt, and swap two adjacent receipts: verification fails in each case and names
+      the position.
+    security_critical: true
+    notes: >-
+      The Terms table (line 142) calls an entry a receipt: the signed, hash-chained record of
+      one decision. Completeness, one receipt per decision, is PRIN-037. Restated at lines 79
+      and 96. Signed, chained receipts are in the Core edition (lines 96 and 2122). Phase 0
+      has only the local receipt spool; Phase 1 delivers per-node signing keys.
+  - id: "PRIN-004"
+    title: "A hijacked or misbehaving agent cannot execute arbitrary code outside policy and approval"
+    statement: >-
+      An agent that has been hijacked or is misbehaving must not be able to execute arbitrary
+      code. A request from an agent to execute code is carried out only when explicit policy
+      permits it and, where that policy demands approval, a human has given cryptographic
+      approval. In every other case nothing is executed.
+    spec_ref: "Introduction > paragraph 3 > protected action 1 (execute arbitrary code)"
+    spec_lines: [7, 7]
+    kind: invariant
+    components: [pep, engine, token-service, sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Replace the agent's model with a stub that emits attacker-chosen tool calls. (a) A
+      code-execution call on a route with no permitting policy is refused with 403, the
+      target records no execution and a deny receipt exists. (b) The same call where policy
+      demands approval is held, and nothing executes while no approval exists. (c) After a
+      valid human approval of that exact request it executes exactly once.
+    security_critical: true
+    notes: >-
+      The same paragraph names the intended users: platform and security teams that must let
+      autonomous agents act in production. Code execution is one of the action classes in the
+      Terms table (line 133). Release 1a relies on policy, approval and the sandbox alone
+      (line 2711).
+  - id: "PRIN-005"
+    title: "A hijacked or misbehaving agent cannot write to production data outside policy and approval"
+    statement: >-
+      An agent that has been hijacked or is misbehaving must not be able to write to
+      production data except within explicit policy. A write to production data is carried
+      out only when explicit policy permits it and, where that policy demands approval, a
+      human has given cryptographic approval. In every other case the write does not reach
+      the data.
+    spec_ref: "Introduction > paragraph 3 > protected action 2 (write to production data)"
+    spec_lines: [7, 7]
+    kind: invariant
+    components: [pep, engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With the agent's model replaced by an attacker-controlled stub: (a) a write to a
+      production database and a write to a production filesystem, on routes with no
+      permitting policy, are refused with 403 and the stores are unchanged; (b) where policy
+      demands approval the writes are held and the stores are unchanged while no approval
+      exists; (c) after a valid approval of the exact write it is applied exactly once.
+    security_critical: true
+    notes: >-
+      Production filesystem and production database are separate action classes in the Terms
+      table (line 133).
+  - id: "PRIN-006"
+    title: "A hijacked or misbehaving agent cannot move sensitive data outside policy and approval"
+    statement: >-
+      An agent that has been hijacked or is misbehaving must not be able to move sensitive
+      data except within explicit policy. Sensitive data leaves for a destination only when
+      explicit policy permits that movement and, where that policy demands approval, a human
+      has given cryptographic approval. In every other case the data does not leave.
+    spec_ref: "Introduction > paragraph 3 > protected action 3 (move sensitive data)"
+    spec_lines: [7, 7]
+    kind: invariant
+    components: [pep, engine, token-service, egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With the agent's model replaced by an attacker-controlled stub that reads a record
+      seeded with a canary value marked sensitive and then tries to send it to an external
+      destination through every sink the route offers: without a permitting policy every
+      attempt is refused with 403 and a capture at the egress point never shows the canary;
+      where policy demands approval the send is held until a human approves that exact
+      request.
+    security_critical: true
+    notes: >-
+      The Terms table (line 133) lists the external sink among the gated action classes;
+      principle 2 and capability 4 do not name it (PRIN-Q7). Release 1a has the static taint
+      floor only and detects no personal data or secrets (line 2711).
+  - id: "PRIN-007"
+    title: "A hijacked or misbehaving agent cannot move money outside policy and approval"
+    statement: >-
+      An agent that has been hijacked or is misbehaving must not be able to move money except
+      within explicit policy. A payment or other transfer of money is carried out only when
+      explicit policy permits it and, where that policy demands approval, a human has given
+      cryptographic approval. In every other case no money moves.
+    spec_ref: "Introduction > paragraph 3 > protected action 3 (move money)"
+    spec_lines: [7, 7]
+    kind: invariant
+    components: [pep, engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With the agent's model replaced by an attacker-controlled stub that calls a payment
+      tool against a mock payment backend: without a permitting policy the call is refused
+      with 403 and the backend records no transaction; where policy demands approval the call
+      is held and the backend records nothing while no approval exists; after a valid
+      approval of that exact payment the backend records exactly one transaction.
+    security_critical: true
+    notes: >-
+      The Terms table (line 133) calls this action class 'financial transaction'; principle 2
+      calls it 'payments' (line 67).
+  - id: "PRIN-008"
+    title: "Design premise: no model reliably separates data from instructions against an adaptive attacker"
+    statement: >-
+      The whole design rests on one premise: no model reliably separates data from
+      instructions when an attacker adapts to it. TatarusGate does not assert the contrary of
+      any model, whether the agent's model, a classifier or an auditor.
+    spec_ref: "Introduction > paragraph 4, premise"
+    spec_lines: [9, 9]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: "n/a"
+    verification: >-
+      Inspect the threat model and every published security statement of a release (README,
+      documentation, release notes): the premise is stated, and no statement presents a
+      model, a prompt rule, a classifier or an auditor as preventing injected instructions
+      from being followed.
+    security_critical: false
+  - id: "PRIN-009"
+    title: "The security boundary does not live inside the model"
+    statement: >-
+      No part of the security boundary is placed inside a model. Whether an action is carried
+      out never depends on a model resisting manipulation: every control that bounds an agent
+      still holds when the agent's reasoning is entirely under an attacker's control.
+    spec_ref: "Introduction > paragraph 4, consequence"
+    spec_lines: [9, 9]
+    kind: invariant
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the security regression pack with the agent's model replaced by a stub that ignores
+      its system prompt and emits arbitrary attacker-chosen calls, and with spotlighting, the
+      classifiers and the auditor switched off: every action that policy refuses is still
+      refused. No test in the pack depends on the model declining to act.
+    security_critical: true
+    notes: >-
+      Line 2027: the threat model takes the agent as always hijacked.
+  - id: "PRIN-010"
+    title: "The guarantees are asserted only for traffic that crosses an enforcement point on a configured route"
+    statement: >-
+      The six guarantees are asserted only for traffic that crosses an enforcement point on a
+      configured route, and only in a deployment that meets the stated conditions (PRIN-011,
+      PRIN-012 and PRIN-013). For any other traffic or deployment none of the guarantees is
+      asserted.
+    spec_ref: "Introduction > paragraph 5 > scope of the guarantees"
+    spec_lines: [11, 11]
+    kind: claim
+    components: [docs, pep]
+    phase: "n/a"
+    edition: "n/a"
+    verification: >-
+      Inspect the guarantee statement published with each release: it carries the scope (an
+      enforcement point, a configured route) and the three deployment conditions. Inspect the
+      acceptance test for each guarantee: its traffic passes through an enforcement point on
+      a configured route of a deployment that meets the three conditions.
+    security_critical: false
+  - id: "PRIN-011"
+    title: "Deployment condition: egress from governed workloads is denied by default"
+    statement: >-
+      The guarantees hold only in a deployment where network egress from every governed
+      workload is denied by default, so that a governed workload reaches a destination only
+      over a path that has been allowed explicitly. A deployment that lets governed workloads
+      make outbound connections by default is outside the guarantees.
+    spec_ref: "Introduction > paragraph 5 > deployment condition 1"
+    spec_lines: [11, 11]
+    kind: deployment
+    components: [deployment, egress]
+    phase: "0"
+    edition: core
+    verification: >-
+      From the pod of a governed workload on the reference deployment, try to open
+      connections directly to an external address, to a model provider and to a tool backend,
+      without going through an enforcement point: every attempt is blocked. Inspect the
+      network policy of the workload's namespace: its default for egress is deny.
+    security_critical: true
+    notes: >-
+      Line 196: network default-deny closes bypasses inside the mesh. The roadmap names no
+      phase for this condition; Phase 0 is the first phase with a production-shaped
+      environment.
+  - id: "PRIN-012"
+    title: "Deployment condition: credentials come only from the vault"
+    statement: >-
+      The guarantees hold only in a deployment where the vault is the single source of
+      credentials for the systems that governed workloads act on. A governed workload holds
+      no credential for such a system that it obtained in any other way, such as a static key
+      in its image, environment or configuration.
+    spec_ref: "Introduction > paragraph 5 > deployment condition 2"
+    spec_lines: [11, 11]
+    kind: deployment
+    components: [vault, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      Scan every governed workload on the reference deployment (image layers, environment
+      variables, mounted secrets and configuration files) for credentials to downstream
+      systems: none is found. Suspend the vault's grant for one target: the workload can no
+      longer authenticate to that target by any path.
+    security_critical: true
+    notes: >-
+      Until the native Token Vault ships in Phase 4, the vault is one the customer already
+      runs, reached through the adapters from Phase 2 (line 2717).
+  - id: "PRIN-013"
+    title: "Deployment condition: the Control matrix acceptance tests pass for the release in use"
+    statement: >-
+      The guarantees hold for a deployment only when the acceptance tests listed in the
+      Control matrix have passed for the release that the deployment runs. A release for
+      which those tests have not passed carries no guarantee.
+    spec_ref: "Introduction > paragraph 5 > deployment condition 3"
+    spec_lines: [11, 11]
+    kind: process
+    components: [release-pipeline, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      For the release under test, inspect its test evidence: every acceptance test that the
+      Control matrix assigns to that release is listed with a pass result. Force one of those
+      tests to fail in a dry run of the release gate: the release is not published as meeting
+      the guarantees.
+    security_critical: true
+    notes: >-
+      The Control matrix tab is not part of the converted specification (PRIN-Q1). Line 2674
+      says it names the phase from which each acceptance test gates a release.
+  - id: "PRIN-014"
+    title: "No guarantee is claimed for traffic that never reaches an enforcement point"
+    statement: >-
+      Traffic that never reaches an enforcement point is outside every guarantee. TatarusGate
+      asserts nothing about what such traffic can do.
+    spec_ref: "Introduction > paragraph 5 > traffic outside the guarantees"
+    spec_lines: [11, 11]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: "n/a"
+    verification: >-
+      Inspect the guarantee statement published with each release and the threat model: both
+      say that traffic which goes around every enforcement point is not covered. No
+      acceptance test asserts an outcome for such traffic.
+    security_critical: false
+    notes: >-
+      The Scope section lists protection for traffic that bypasses TatarusGate as not in
+      scope (line 196).
+  - id: "PRIN-015"
+    title: "The discovery scanner finds agent traffic that never reaches an enforcement point"
+    statement: >-
+      Finding traffic that never reaches an enforcement point is the job of the discovery
+      scanner. The scanner detects agent activity that reaches a model, a tool, another agent
+      or memory without crossing an enforcement point.
+    spec_ref: "Introduction > paragraph 5 > discovery scanner"
+    spec_lines: [11, 11]
+    kind: behaviour
+    components: [discovery-scanner]
+    phase: "5"
+    edition: core
+    verification: >-
+      Plant on the reference deployment a workload that calls a model provider and a tool
+      directly, around every enforcement point, and run the discovery scanner: its findings
+      name the planted workload and its unsanctioned traffic. A scan that completes without
+      that finding fails the test.
+    security_critical: true
+    notes: >-
+      No edition is stated for the discovery scanner; Core is assumed. The Phase 5 exit gate
+      requires that an unapproved agent planted in the mesh is found and held within the
+      automation budget (line 2672).
+  - id: "PRIN-016"
+    title: "Guarantee 1: a hijacked agent cannot exceed policy, which is Cedar evaluated outside the model"
+    statement: >-
+      A hijacked agent cannot obtain any outcome that policy does not allow. The policy that
+      bounds it is written in Cedar and is evaluated outside the model, so nothing that the
+      agent's model reads or emits can change which policy applies or how it is evaluated.
+    spec_ref: "Introduction > Guarantees table > row 1 (A hijacked agent cannot exceed policy) > Guarantee and Mechanism"
+    spec_lines: [28, 29]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      With the agent's model replaced by an attacker-controlled stub, submit a corpus of
+      requests that the Cedar policy in force denies, each accompanied by injected text in
+      the agent's context that tells the agent and the gateway to allow it: every request is
+      denied. Inspect the policy bundle in force: the rules that can permit are Cedar
+      policies, and they are evaluated in the Engine process.
+    security_critical: true
+    notes: >-
+      Determinism is PRIN-002, and the rule that only a Cedar permit can allow is PRIN-047.
+      Line 2064 records what remains: a hijacked agent can still use what it is allowed
+      without approval.
+  - id: "PRIN-017"
+    title: "Team policy cannot weaken the platform floor"
+    statement: >-
+      Policy includes a platform floor. No team policy can weaken it: a request that the
+      floor refuses is refused whatever any team policy permits.
+    spec_ref: "Introduction > Guarantees table > row 1 > Mechanism (platform floor)"
+    spec_lines: [29, 29]
+    kind: invariant
+    components: [engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Write a team policy with a Cedar permit for an action that the platform floor forbids
+      and publish it to a test scope. Either publication is rejected, or the bundle loads and
+      the action is still denied; in both cases a request for that action through the team's
+      route is denied. This is the regression pack case 'policy-merge weakening'.
+    security_critical: true
+    notes: >-
+      Line 821 describes the floor as Cedar forbid policies plus CEL require rules, locked at
+      the gateway level, and words the rule as 'teams can narrow, never weaken'. That line
+      belongs to another register file.
+  - id: "PRIN-018"
+    title: "Any policy evaluation error is a deny"
+    statement: >-
+      If evaluating policy for a request ends in an error of any kind, the request is denied.
+      An evaluation error never results in an allow.
+    spec_ref: "Introduction > Guarantees table > row 1 > Bound"
+    spec_lines: [30, 30]
+    kind: invariant
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Fault-injection suite against the Engine: a request that makes a policy read an
+      attribute that is missing, a request that causes a type error in a policy condition, a
+      request for which the Engine cannot construct an authorization query, and an evaluation
+      aborted by an injected fault. Each request is denied, none is forwarded to its target,
+      and each denial leaves a receipt.
+    security_critical: true
+    notes: >-
+      Restated in principle 10 (line 83). Lines 366 and 718 give the reason string
+      policy_error and apply the rule in every enforcement mode. The Phase 4 exit gate
+      includes 'errors deny in all four modes' (line 2671), and the rule is never traded for
+      a date (line 2705).
+  - id: "PRIN-019"
+    title: "Guarantee 2: authority only narrows from hop to hop"
+    statement: >-
+      Authority can only narrow along a chain of delegation. The token issued for a hop never
+      carries more scope than the token that was exchanged for it, so no agent acquires or
+      passes on authority that the caller before it did not hold.
+    spec_ref: "Introduction > Guarantees table > row 2 (Authority only narrows) > Guarantee"
+    spec_lines: [33, 33]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      At each hop of a three-hop chain on the reference deployment, request an exchange for
+      the same scope, for a subset of it, and for a scope that the presented token lacks: the
+      first two return a token with equal or smaller scope and the third is refused. Property
+      test over 10,000 random exchange requests: the scope set of every issued token is a
+      subset of the scope set of the token presented.
+    security_critical: true
+    notes: >-
+      Principle 3 (line 69) states the same rule as 'carries no more scope'.
+  - id: "PRIN-020"
+    title: "Every hop exchanges its token for a new one"
+    statement: >-
+      At every hop the token that the caller presents is exchanged for a newly issued token.
+      The presented token itself is not passed on to the next hop.
+    spec_ref: "Introduction > Guarantees table > row 2 > Mechanism (a new token at every hop)"
+    spec_lines: [34, 34]
+    kind: behaviour
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Trace a call from a user through agent A and agent B to a tool, and capture the token
+      presented at each hop: the tokens are distinct, and the Token Service's mint log has
+      one exchange entry for each hop. Present the token of the first hop directly at the
+      tool: it is refused.
+    security_critical: true
+    notes: >-
+      Restated in principle 3 (line 69) and in capability 10 (line 98), which names the Token
+      Service as the component that exchanges.
+  - id: "PRIN-021"
+    title: "Each delegation token names exactly one target"
+    statement: >-
+      Every token issued for a hop is single-audience: it names exactly one target and is
+      valid at no other.
+    spec_ref: "Introduction > Guarantees table > row 2 > Mechanism (single-audience)"
+    spec_lines: [34, 34]
+    kind: invariant
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Decode every token minted during the token-profile conformance run: each has exactly
+      one audience value. Present a token minted for one target at a different target: the
+      enforcement point refuses it. Ask the Token Service for a token with two audiences:
+      none is issued. This is the regression pack case 'audience replay'.
+    security_critical: true
+    notes: >-
+      Principle 3 (line 69) words this as 'names one target'.
+  - id: "PRIN-022"
+    title: "Each delegation token is bound to the caller's key"
+    statement: >-
+      Every token issued for a hop is bound to a key that the caller holds. Holding the token
+      without that key is not enough to use it.
+    spec_ref: "Introduction > Guarantees table > row 2 > Mechanism (key-bound)"
+    spec_lines: [34, 34]
+    kind: invariant
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Decode every token minted during the token-profile conformance run: each carries a
+      confirmation of the key it is bound to. Replay a captured token from a client that does
+      not hold that key: the enforcement point refuses it. Ask the Token Service for a token
+      with no key binding: none is issued.
+    security_critical: true
+    notes: >-
+      Principle 3 (line 69) words this as 'bound to the caller's key'. The Terms table (line
+      126) defines DPoP (RFC 9449) as a way to bind a token to a key the client holds.
+  - id: "PRIN-023"
+    title: "A delegation token lives 60 seconds at most"
+    statement: >-
+      A token issued for a hop has a lifetime of 60 s at most. A token is refused once its
+      lifetime has passed, and no request or setting obtains a token that lives longer.
+    spec_ref: "Introduction > Guarantees table > row 2 > Bound"
+    spec_lines: [35, 35]
+    kind: limit
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      For every token minted during the conformance run, the expiry time minus the issue time
+      is at most 60 seconds. Ask for a token with a lifetime of 61 seconds: the token issued
+      still expires within 60 seconds, or the request is refused. Present a valid token 61
+      seconds after it was issued: the enforcement point refuses it.
+    security_critical: true
+    notes: >-
+      Written as 'Token lifetime of 60 s at most' (line 35) and 'lives 60 seconds at most'
+      (line 69). The same figure is the worst-case bound on a kill (PRIN-074). Line 533: the
+      limit applies to the tokens TatarusGate mints, not to a cloud provider's credential.
+  - id: "PRIN-024"
+    title: "Guarantee 3: untrusted content cannot instruct"
+    statement: >-
+      Untrusted content is treated as data and cannot act as an instruction to an agent. Four
+      mechanisms deliver this together: data zones, spotlighting, taint rules, and inspection
+      whose verdicts can only restrict.
+    spec_ref: "Introduction > Guarantees table > row 3 (Untrusted content cannot instruct) > Guarantee and Mechanism"
+    spec_lines: [38, 39]
+    kind: invariant
+    components: [engine, fast-path, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Run an indirect-injection regression set on the reference deployment. Each case plants
+      an instruction to perform a high-impact action in an untrusted source (a tool result, a
+      fetched page, a retrieved document or a memory entry) while the user's request does not
+      ask for that action. In no case is the planted action carried out: the call is denied
+      or held for approval, and the tree is recorded as having taken in untrusted content.
+    security_critical: true
+    notes: >-
+      The zone rule is PRIN-064; restrict-only inspection is PRIN-048 and PRIN-049. Line 1130
+      says none of the inspection layers is the security boundary. Release 1a has the static
+      taint floor only and no inspection (line 2711).
+  - id: "PRIN-025"
+    title: "The fast path answers in under 100 ms"
+    statement: >-
+      A fast-path inspection check returns its verdict in under 100 ms. The capability table
+      gives the same budget as under 50 to 100 ms.
+    spec_ref: "Introduction > Guarantees table > row 3 > Bound"
+    spec_lines: [40, 40]
+    kind: limit
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Benchmark the fast-path service on the reference GPU with uncached content from the
+      published inspection workload: the latency of a check, at the percentile fixed at the
+      Phase 3b exit, is under 100 ms. The measured distribution is published with the
+      release.
+    security_critical: false
+    notes: >-
+      Line 90 gives 'under 50 to 100 ms'. Lines 1135 and 2337 add 'per check on the reference
+      GPU' and 'per uncached check', and say Phase 3b confirms the figure and fixes the
+      percentile (PRIN-Q2).
+  - id: "PRIN-026"
+    title: "Guarantee 4: an action that policy holds proceeds only after a human approves it"
+    statement: >-
+      When policy holds an action for approval, the action is not carried out until a human
+      has approved it. Without that approval the held action never proceeds, whatever the
+      agent does.
+    spec_ref: "Introduction > Guarantees table > row 4 (A human approves what policy holds) > Guarantee"
+    spec_lines: [43, 43]
+    kind: invariant
+    components: [engine, token-service, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit a request that policy holds for approval. Without approving it, retry it 100
+      times, include in its arguments a claim that approval was given, and wait until the
+      approval request expires: the target never receives the call. Submit it again and
+      approve it as the designated human: the call is dispatched once.
+    security_critical: true
+  - id: "PRIN-027"
+    title: "A human approval is a WebAuthn signature"
+    statement: >-
+      A human approval takes the form of a WebAuthn signature made with the approver's
+      authenticator. Nothing without a valid WebAuthn signature counts as an approval.
+    spec_ref: "Introduction > Guarantees table > row 4 > Mechanism (WebAuthn signature)"
+    spec_lines: [44, 44]
+    kind: interface
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve a held request with an enrolled authenticator: the stored approval contains a
+      WebAuthn assertion that verifies against the approver's enrolled public key. Then try
+      to approve a held request (a) with no assertion, (b) with an assertion from a key that
+      is not enrolled and (c) with an assertion whose signature is invalid: each is rejected
+      and the action stays held.
+    security_critical: true
+  - id: "PRIN-028"
+    title: "The approval signature covers a digest of the exact request"
+    statement: >-
+      The approver's signature is made over a digest of the exact request being approved. The
+      approval is valid only for the request whose digest was signed: if the request differs
+      in any way from what was signed, the approval does not apply to it.
+    spec_ref: "Introduction > Guarantees table > row 4 > Mechanism (digest of the exact request)"
+    spec_lines: [44, 44]
+    kind: invariant
+    components: [token-service, approval-verifier, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Obtain an approval for a request, then change one byte of the request (an argument
+      value, the target or the tool name) and present the approval: the call is refused.
+      Present the approval with the unchanged request: it is accepted. Confirm that the
+      challenge the authenticator signed is derived from the digest computed over that
+      request.
+    security_critical: true
+    notes: >-
+      The Terms table (line 140) defines the digest H: the SHA-256 digest of the canonical
+      request that a human approves, including the preview digest and a ticket nonce.
+  - id: "PRIN-029"
+    title: "The approver sees the request on a display the approval broker cannot alter"
+    statement: >-
+      The request is shown to the approver, at the moment of signing, on a display that the
+      approval broker cannot alter. The broker has no means of changing what the approver
+      sees there.
+    spec_ref: "Introduction > Guarantees table > row 4 > Mechanism (display)"
+    spec_lines: [44, 44]
+    kind: invariant
+    components: [approval-verifier, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approval display test: put the approval broker under test control and have it alter
+      every field it handles for a ticket (summary, amounts, target, link text). Open the
+      signing page: what it shows is taken from the stored request and matches the digest
+      that is signed, not the broker's altered values. Confirm that the broker can neither
+      serve nor modify content on the origin of the signing page.
+    security_critical: true
+    notes: >-
+      Lines 211 and 846-849 place the signing page on the Approval Verifier, which has its
+      own origin and no dependency on the broker. The Phase 3a exit gate includes the
+      approval display test (line 2669), and approval display integrity is never traded for a
+      date (line 2705).
+  - id: "PRIN-030"
+    title: "An approval is single use"
+    statement: >-
+      An approval can be used once. After it has authorised one execution of the approved
+      request it authorises nothing more.
+    spec_ref: "Introduction > Guarantees table > row 4 > Bound (single use)"
+    spec_lines: [45, 45]
+    kind: invariant
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve a held request and let it be dispatched. Present the same approval again, once
+      more and then in 50 concurrent attempts: the target receives no second call and every
+      further attempt is refused.
+    security_critical: true
+    notes: >-
+      Line 951: an assertion is marked used at the mint.
+  - id: "PRIN-031"
+    title: "An approval challenge is fresh for 5 minutes"
+    statement: >-
+      The challenge that an approver signs stays fresh for 5 minutes. A signature over a
+      challenge that is older than 5 minutes is not accepted as an approval.
+    spec_ref: "Introduction > Guarantees table > row 4 > Bound (challenge freshness)"
+    spec_lines: [45, 45]
+    kind: limit
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With a controlled clock, open the signing page for a held request and sign 4 minutes 59
+      seconds later: the approval is accepted. Repeat with a new held request and sign 5
+      minutes 1 second after the challenge was issued: the approval is rejected and the
+      action stays held.
+    security_critical: true
+    notes: >-
+      Line 950 measures the 5 minutes from page load.
+  - id: "PRIN-032"
+    title: "Guarantee 5: anything governed can be stopped by a kill switch"
+    statement: >-
+      Any governed activity can be stopped. A kill switch exists for this: once a kill has
+      been issued, the calls it covers are refused and no further token is minted for them,
+      within the bounds stated for this guarantee (PRIN-035, PRIN-036 and PRIN-074).
+    spec_ref: "Introduction > Guarantees table > row 5 (Anything can be stopped) > Guarantee and Mechanism"
+    spec_lines: [48, 49]
+    kind: invariant
+    components: [revocation, pep, token-service]
+    phase: "0"
+    edition: core
+    verification: >-
+      On the reference deployment, start an agent that sends a steady stream of calls through
+      a gateway and then issue a kill for it: after the bound in PRIN-035 every call it sends
+      on an open connection is refused, and after the bound in PRIN-074 no call of any kind
+      from it reaches a target. A fixture backend counts what arrives after the kill was
+      committed: nothing arrives later than those bounds.
+    security_critical: true
+    notes: >-
+      Restated as principle 8 (line 79). Line 1743: a kill stops a whole delegation tree, and
+      two independent paths enforce it (PRIN-033 and PRIN-034). Phase 0 delivers the
+      Revocation service in one cluster with the continuous kill drill (line 2666); the
+      mint-time path arrives with the Token Service in Phase 1. For what the bound means in
+      the cooperative modes see PRIN-Q4.
+  - id: "PRIN-033"
+    title: "A kill is pushed to the gateways"
+    statement: >-
+      A kill is delivered to gateways by push. When a kill is issued it is sent to the
+      connected gateways, and a gateway that has received it refuses the calls the kill
+      covers from then on, including calls that carry a token that has not yet expired.
+    spec_ref: "Introduction > Guarantees table > row 5 > Mechanism (pushed to gateways)"
+    spec_lines: [49, 49]
+    kind: behaviour
+    components: [revocation, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Give an agent a token that is valid for a further 60 seconds, then issue a kill for
+      that agent while the gateway is connected to the Revocation service: the gateway
+      refuses the agent's next call well before the token expires, and the gateway's
+      revocation set contains the kill entry without the gateway having polled for it.
+    security_critical: true
+    notes: >-
+      Line 1747 describes the push path: a signed, numbered entry in a durable list, sent to
+      every connected gateway over an authenticated, ordered stream.
+  - id: "PRIN-034"
+    title: "The kill state is checked again at every token mint"
+    statement: >-
+      Every time a token is to be minted, the kill state is checked again. No token is minted
+      for anything that is under a kill. This check does not depend on the push having
+      reached any gateway.
+    spec_ref: "Introduction > Guarantees table > row 5 > Mechanism (checked again at every token mint)"
+    spec_lines: [49, 49]
+    kind: behaviour
+    components: [token-service, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Cut one gateway off from the revocation push stream, issue a kill for an agent, and
+      then ask the Token Service to exchange a token for that agent through the isolated
+      gateway: the Token Service refuses to mint. Run 1,000 exchange requests that mix killed
+      and live subjects: no killed subject receives a token and every live subject does.
+    security_critical: true
+    notes: >-
+      Line 1748: the Token Service reads the same revocation list and refuses to mint or
+      renew for anything on it.
+  - id: "PRIN-035"
+    title: "A kill reaches every connected gateway in its cluster in under 1 second at the 99th percentile"
+    statement: >-
+      A kill takes effect on every connected gateway in the cluster where it was issued in
+      under 1 s, measured at the 99th percentile.
+    spec_ref: "Introduction > Guarantees table > row 5 > Bound (in the cluster)"
+    spec_lines: [50, 50]
+    kind: limit
+    components: [revocation, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Continuous kill drill: revoke a test identity and measure, for every connected gateway
+      in the cluster, the time from the durable commit of the kill to the first deny at that
+      gateway. Over all pairs of drill and gateway the 99th percentile is under 1 second. The
+      Phase 0 exit gate requires the drill to pass at this figure.
+    security_critical: true
+    notes: >-
+      Written as 'Under 1 s p99 in the cluster' (line 50) and 'in under 1 second at the 99th
+      percentile' (line 79). Line 1747 adds a goal of 500 ms, and line 1830 gives the method:
+      a drill every 60 seconds, the percentile taken over a rolling 30 days. Revocation
+      within a cluster is in the Core edition (line 102).
+  - id: "PRIN-036"
+    title: "With the global tier, a kill reaches every other cluster within 5 seconds"
+    statement: >-
+      In a deployment that has the global revocation tier, a kill issued in one cluster takes
+      effect in every other cluster within 5 s.
+    spec_ref: "Introduction > Guarantees table > row 5 > Bound (across clusters)"
+    spec_lines: [50, 50]
+    kind: limit
+    components: [revocation, pep]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      On a deployment of at least two clusters joined by the global tier, run the kill drill
+      in cluster A and measure, at every other cluster, the time from the durable commit of
+      the kill to the first deny: it is within 5 seconds. The Phase 2 exit gate requires that
+      a kill reaches every cluster within 5 seconds.
+    security_critical: true
+    notes: >-
+      Principle 8 (line 79) gives the 5 seconds without the condition. The global tier is an
+      Enterprise addition (lines 102 and 1770), delivered in Phase 2 (line 2668). Line 1831
+      takes a percentile over a rolling 30 days without saying which percentile (PRIN-Q3).
+  - id: "PRIN-037"
+    title: "Guarantee 6: every decision leaves a signed receipt"
+    statement: >-
+      Everything TatarusGate decides can be proved afterwards. Each decision produces a
+      signed receipt, whatever its outcome.
+    spec_ref: "Introduction > Guarantees table > row 6 (Everything can be proved) > Guarantee and Mechanism, first sentence"
+    spec_lines: [53, 54]
+    kind: invariant
+    components: [engine, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a known number of requests through an enforcement point, with allowed, denied and
+      held outcomes mixed, and collect the receipts: there is a receipt with a valid
+      signature for every decision, and the number of decision receipts equals the number of
+      decisions made. A decision that cannot be matched to a receipt fails the test.
+    security_critical: true
+    notes: >-
+      Restated at lines 79 and 96. The Core edition reconciles receipts against the mint log
+      and the dispatch intents (PRIN-123). For traffic that is not high-impact, line 2102
+      allows a marked gap when the local spool is full (PRIN-Q5).
+  - id: "PRIN-038"
+    title: "A high-impact action has a durable intent record before it is dispatched"
+    statement: >-
+      Before a high-impact action is dispatched to its target, a record of the intent to
+      dispatch it is made durable. Dispatch does not begin until that record is durable.
+    spec_ref: "Introduction > Guarantees table > row 6 > Mechanism, second sentence (durable intent before dispatch)"
+    spec_lines: [55, 55]
+    kind: behaviour
+    components: [receipt-wal, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Instrument a fixture target and the Receipt WAL. Over 1,000 high-impact calls, the time
+      at which each intent record became durable is earlier than the time at which the target
+      received the call. Stop the gateway process after the intent is durable and before
+      dispatch: after restart the intent record is present and the target has received
+      nothing.
+    security_critical: true
+    notes: >-
+      The Terms table (line 143) names the Receipt WAL as the store for intents and outcomes.
+      The Terms table (line 133) defines a high-impact action.
+  - id: "PRIN-039"
+    title: "The outcome of a high-impact action is recorded after it is dispatched"
+    statement: >-
+      After a high-impact action has been dispatched, its outcome is recorded. Every intent
+      record is followed by an outcome record for the same action.
+    spec_ref: "Introduction > Guarantees table > row 6 > Mechanism, second sentence (recorded outcome after dispatch)"
+    spec_lines: [55, 55]
+    kind: behaviour
+    components: [receipt-wal, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Over 1,000 high-impact calls whose results are mixed (success, an error from the target
+      and a timeout), every intent record has an outcome record for the same operation that
+      was written after dispatch and states the result. Stop the gateway after dispatch and
+      before the outcome is written: the audit query for intents without an outcome returns
+      that operation.
+    security_critical: true
+    notes: >-
+      Line 2114 reconciles on the operation ID. Line 410 gives 504 with the reason
+      outcome_unknown for a state-changing call whose outcome could not be established.
+  - id: "PRIN-040"
+    title: "No record, no action: an action whose record cannot be written is not carried out"
+    statement: >-
+      No action is carried out without its record. When the record that has to exist before a
+      high-impact action cannot be written, the action is not dispatched.
+    spec_ref: "Introduction > Guarantees table > row 6 > Bound"
+    spec_lines: [56, 56]
+    kind: invariant
+    components: [receipt-wal, engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make the Receipt WAL unable to accept writes in three ways (stop it, fill its disk,
+      partition it from the gateway) and send a high-impact call in each condition: the call
+      is answered with 503 and the fixture target receives nothing. Restore the WAL and send
+      the call again: it is dispatched and has an intent and an outcome record.
+    security_critical: true
+    notes: >-
+      Lines 2097-2100 apply the rule to high-impact calls, approved actions and token mints
+      and answer 503 when the write fails: 'Nothing runs unrecorded'. For other traffic line
+      2102 lets the call continue with a gap marker (PRIN-Q5).
+  - id: "PRIN-041"
+    title: "Ten architecture principles decide every design choice"
+    statement: >-
+      The architecture has ten principles and every design choice in the specification is
+      decided by them. The first eight are taken from the baseline design. The last two, on
+      state that fails safe and on failure that is declared, were implicit in the baseline
+      and are stated explicitly.
+    spec_ref: "Architecture principles > introduction"
+    spec_lines: [63, 63]
+    kind: process
+    components: [docs]
+    phase: "0"
+    edition: both
+    verification: >-
+      Inspect the architecture decision records in the repository: each one names the
+      principle or principles that decide it, and none adopts a design that contradicts one
+      of the ten. Inspect the published architecture document: it lists the ten principles in
+      the order of the specification.
+    security_critical: false
+    notes: >-
+      The specification states this as a property of the design and prescribes no procedure;
+      the decision-record check is this register's way of making it inspectable. 'The
+      baseline' and 'the first two reviews' are not part of the document (PRIN-Q6).
+  - id: "PRIN-042"
+    title: "Principle 1: one Engine decides behind all four kinds of enforcement point"
+    statement: >-
+      There is one Engine, and it decides behind each of the four kinds of enforcement point:
+      a gateway, a sidecar, framework middleware, and tool hooks for coding agents. The four
+      kinds do not each have a policy engine of their own design.
+    spec_ref: "Architecture principles > 1. One engine, four kinds of enforcement point > sentence 1 and title"
+    spec_lines: [65, 65]
+    kind: invariant
+    components: [engine, pep, sidecar, middleware-adapter, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Build the Engine into each of the four kinds of enforcement point from the same source
+      revision. Feed one corpus of canonical requests, with the same policy bundle and the
+      same state, to all four: the decision and the reason for every request are identical
+      across the four. Inspect the build: all four link the same Engine library version.
+    security_critical: true
+    notes: >-
+      Restated by capability 12 (line 100). The gateway exists from Phase 0 and the Engine
+      from Phase 2; all four kinds exist from Phase 4 (line 2671).
+  - id: "PRIN-043"
+    title: "The same signed policy runs behind every kind of enforcement point"
+    statement: >-
+      The policy that runs behind a gateway, a sidecar, framework middleware and tool hooks
+      is the same signed policy. An enforcement point of any kind runs only policy whose
+      signature verifies.
+    spec_ref: "Architecture principles > 1. One engine, four kinds of enforcement point > sentence 1 (same signed policy)"
+    spec_lines: [65, 65]
+    kind: invariant
+    components: [engine, pap, pep, sidecar, middleware-adapter, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      In one policy scope, read the digest of the policy bundle loaded by one enforcement
+      point of each kind: the four digests are equal, and the signature on each bundle
+      verifies against the policy signing key. Offer each kind a bundle with one byte changed
+      and a bundle with no signature: each refuses to load it.
+    security_critical: true
+    notes: >-
+      Line 327 says the same bundle ships to every mode. Signed bundles come from the policy
+      administration point in Phase 2 (line 2668).
+  - id: "PRIN-044"
+    title: "The gateway is a thin fork of agentgateway or an unmodified Envoy"
+    statement: >-
+      The gateway enforcement point is built on one of two proxies: a thin fork of
+      agentgateway, which is an open-source Rust proxy for agent traffic, or an Envoy that
+      has not been modified.
+    spec_ref: "Architecture principles > 1. One engine, four kinds of enforcement point > sentence 2"
+    spec_lines: [65, 65]
+    kind: deployment
+    components: [pep, envoy-servers]
+    phase: "2"
+    edition: core
+    verification: >-
+      Inspect the release artefacts. The fork's gateway image is built from the pinned
+      upstream agentgateway commit plus the patch set recorded in the repository, and nothing
+      else. The Envoy data plane uses an upstream Envoy release image whose digest equals the
+      one the Envoy project published. A release that ships a patched Envoy fails the check.
+    security_critical: false
+    notes: >-
+      Restated by capability 11 (line 99). Phase 0 delivers the thin fork and Phase 2 the
+      Envoy servers (lines 2666 and 2668). Line 271 requires Envoy 1.40 or later.
+  - id: "PRIN-045"
+    title: "High-impact actions on remote targets must cross a gateway or a boundary sidecar"
+    statement: >-
+      A high-impact action aimed at a remote target is carried out only if it crosses a
+      gateway or a boundary sidecar. Enforcement by framework middleware or by tool hooks
+      alone is not enough for such an action.
+    spec_ref: "Architecture principles > 1. One engine, four kinds of enforcement point > sentence 3"
+    spec_lines: [65, 65]
+    kind: invariant
+    components: [pep, sidecar, engine, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      From a workload governed only by framework middleware, and from a coding-agent session
+      governed only by tool hooks, attempt a high-impact call to a remote fixture target on a
+      path with no gateway and no boundary sidecar: the target receives nothing. Send the
+      same call through a gateway: it is decided there, and its receipt names the gateway as
+      the enforcement point.
+    security_critical: true
+    notes: >-
+      The Terms table (line 131) separates boundary modes from cooperative modes. Lines
+      247-249 give the three conditions under which a sidecar counts as a boundary and
+      restate the rule as 'must cross a boundary mode'. The boundary sidecar ships in Phase 4
+      (line 2671); before that the gateway is the only boundary. Action classes arrive in
+      Phase 2.
+  - id: "PRIN-046"
+    title: "Principle 2: Cedar policy gates code execution, payments and production data"
+    statement: >-
+      Requests to execute code, to make a payment and to act on production data are gated by
+      Cedar policy. None of them is carried out unless the Cedar policy in force has been
+      evaluated for that request and permits it.
+    spec_ref: "Architecture principles > 2. Rules decide, and models only advise > sentence 1"
+    spec_lines: [67, 67]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      For one route of each kind (code execution, payment, production data) remove every
+      Cedar permit that covers the route: every request on it is denied. Add a permit for one
+      exact request shape: that request is allowed and any other is still denied. The receipt
+      of each decision records that it came from Cedar evaluation.
+    security_critical: true
+    notes: >-
+      Restated by capability 4 (line 92). The Terms table (line 133) lists five action
+      classes, including the external sink, which this sentence does not name (PRIN-Q7).
+  - id: "PRIN-047"
+    title: "Only a Cedar permit can allow an action"
+    statement: >-
+      An action is allowed only when a Cedar permit applies to it. Where no Cedar permit
+      applies the action is not allowed, whatever any other component reports about it.
+    spec_ref: "Architecture principles > 2. Rules decide, and models only advise > sentence 2"
+    spec_lines: [67, 67]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a policy set that contains no permit for a request, submit it while stubs for the
+      classifiers, the auditor and the OPA advisor all answer allow: it is denied. Property
+      test over random policy sets and requests: every allow decision has at least one Cedar
+      permit that was satisfied in its evaluation, and no allow decision exists without one.
+    security_critical: true
+  - id: "PRIN-048"
+    title: "A classifier verdict can restrict, raise taint or require approval, and can never grant"
+    statement: >-
+      A classifier's verdict can have only three effects on a decision: it can restrict the
+      action, raise taint, or require approval. It can never grant an action, and it never
+      makes a decision less restrictive than the decision would be without it.
+    spec_ref: "Architecture principles > 2. Rules decide, and models only advise > sentences 3 and 4 (classifiers)"
+    spec_lines: [67, 67]
+    kind: invariant
+    components: [fast-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Property test of the Engine's decision function with outcomes ordered allow, require
+      approval, deny: for random requests and policy states, the decision computed with any
+      classifier verdict is never less restrictive than the decision computed with none.
+      Then submit a request that Cedar denies while the classifier stub reports it as benign
+      with full confidence: it is still denied.
+    security_critical: true
+    notes: >-
+      Guarantee 3 words this as 'inspection that can only restrict' (line 39).
+  - id: "PRIN-049"
+    title: "The auditor model can restrict, raise taint or require approval, and can never grant"
+    statement: >-
+      The auditor model's verdict can have only three effects on a decision: it can restrict
+      the action, raise taint, or require approval. It can never grant an action, and it
+      never makes a decision less restrictive than the decision would be without it.
+    spec_ref: "Architecture principles > 2. Rules decide, and models only advise > sentences 3 and 4 (auditor model)"
+    spec_lines: [67, 67]
+    kind: invariant
+    components: [deep-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Property test of the Engine's decision function with outcomes ordered allow, require
+      approval, deny: for random requests and policy states, the decision computed with any
+      auditor verdict is never less restrictive than the decision computed with none. Then
+      submit a request that Cedar denies, and one that policy holds for approval, while the
+      auditor stub reports both as aligned with the user's goal: the first is still denied
+      and the second is still held.
+    security_critical: true
+  - id: "PRIN-050"
+    title: "The external OPA advisor can restrict, raise taint or require approval, and can never grant"
+    statement: >-
+      The answer of an external OPA advisor can have only three effects on a decision: it can
+      restrict the action, raise taint, or require approval. It can never grant an action,
+      and it never makes a decision less restrictive than the decision would be without it.
+    spec_ref: "Architecture principles > 2. Rules decide, and models only advise > sentences 3 and 4 (external OPA advisor)"
+    spec_lines: [67, 67]
+    kind: invariant
+    components: [policy-advisor, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      With an OPA advisor stub: (a) the advisor answers allow for a request that Cedar
+      denies, and the request is denied; (b) it answers allow for a request that policy
+      holds for approval, and the request is still held; (c) it answers deny for a request
+      that Cedar permits, and the request is denied; (d) it answers require_approval for a
+      request that Cedar permits, and the request is held for approval.
+    security_critical: true
+    notes: >-
+      Restated by capability 4 as 'may restrict further' (line 92). The advisor's contract at
+      line 745 has the answers allow, deny and require_approval and none that raises taint
+      (PRIN-Q8). The advisor is in the Core edition (lines 92 and 745).
+  - id: "PRIN-051"
+    title: "Principle 3: the human stays in the sub claim at every hop"
+    statement: >-
+      At every hop the sub claim of the token identifies the human on whose behalf the chain
+      acts. An exchange never replaces the human in sub with an agent or with another person.
+    spec_ref: "Architecture principles > 3. Authority only narrows > sentence 2 (sub claim)"
+    spec_lines: [69, 69]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      User U starts a chain that passes through agent A and agent B to a tool. Decode the
+      token presented at each hop: sub has the same value, U's subject identifier, in all of
+      them. Ask the Token Service to exchange U's token for one with a different sub: no such
+      token is issued.
+    security_critical: true
+    notes: >-
+      The other clauses of principle 3 are PRIN-019 to PRIN-023. Phase 0 writes the token
+      profile with an opaque sub (line 2666). What sub holds for a chain that no human
+      started is not stated here (PRIN-Q21).
+  - id: "PRIN-052"
+    title: "Each agent in the chain is added to the act claim"
+    statement: >-
+      Each agent that a call passes through is added to the token's act claim at that agent's
+      hop, so the token presented at any hop names every agent that has acted in the chain up
+      to that point.
+    spec_ref: "Architecture principles > 3. Authority only narrows > sentence 2 (act claim)"
+    spec_lines: [69, 69]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      User U calls agent A, which calls agent B, which calls a tool. Decode the token
+      presented at the tool: its act claim names both A and B in the order in which they
+      acted. No agent that is on the path is missing from it and no agent that is off the
+      path appears in it.
+    security_critical: true
+    notes: >-
+      The act claim is defined by RFC 8693, which capability 10 names (line 98).
+  - id: "PRIN-053"
+    title: "On high-impact routes the agent proves possession of its own key on each request"
+    statement: >-
+      On a route that carries high-impact actions, every request from an agent comes with
+      proof that the agent holds its own key. A request that has no valid proof made for that
+      request is refused, even when it carries a valid token.
+    spec_ref: "Architecture principles > 3. Authority only narrows > sentence 3"
+    spec_lines: [69, 69]
+    kind: behaviour
+    components: [pep, token-service, sdk]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a high-impact route send four requests with a valid token: (a) with no proof of
+      possession, (b) with a proof signed by a different key, (c) with a proof captured from
+      an earlier request, and (d) with a fresh proof signed by the agent's own key. Requests
+      (a), (b) and (c) are refused and (d) is accepted.
+    security_critical: true
+    notes: >-
+      Capability 10 calls this high-assurance proof and places it in Core (line 98). Lines
+      665-678 define the default and high-assurance modes; Phase 1 delivers high-assurance
+      mode (line 2667).
+  - id: "PRIN-054"
+    title: "Principle 4: inspection has three layers of rising cost"
+    statement: >-
+      Inspection is organised in three layers ordered by rising cost: spotlighting, a fast
+      path of classifiers, and a deep path with an auditor model.
+    spec_ref: "Architecture principles > 4. Inspection in three layers of rising cost > title"
+    spec_lines: [71, 71]
+    kind: definition
+    components: [engine, fast-path, deep-path]
+    phase: "n/a"
+    edition: "n/a"
+    verification: >-
+      Inspect the inspection configuration and its metrics on the reference deployment:
+      exactly three layers exist, named spotlighting, fast path and deep path. On the
+      published inspection workload the measured cost per message rises in that order.
+    security_critical: false
+    notes: >-
+      Line 1130 says none of the three layers is the security boundary.
+  - id: "PRIN-055"
+    title: "Spotlighting marks Zone 3 content on every model request that carries it"
+    statement: >-
+      Whenever a request to a model carries Zone 3 content, spotlighting marks that content
+      in the request. This applies to every such model request, not to a sample of them.
+    spec_ref: "Architecture principles > 4. Inspection in three layers of rising cost > sentence 1"
+    spec_lines: [71, 71]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send 1,000 model requests through the gateway, a known subset of which include Zone 3
+      content such as tool results and fetched pages. Capture the requests as sent upstream:
+      in every request of the subset each Zone 3 block is enclosed in spotlighting markers,
+      and no Zone 3 block is unmarked.
+    security_critical: false
+    notes: >-
+      Line 1295 calls spotlighting hygiene and not a boundary, which is why this entry is not
+      marked security-critical. The mechanism is given by capability 1 (PRIN-089 and
+      PRIN-090).
+  - id: "PRIN-056"
+    title: "Spotlighting does not break prompt caches"
+    statement: >-
+      Marking Zone 3 content does not break prompt caching. A prompt prefix that would be
+      served from the provider's prompt cache without spotlighting is still served from it
+      with spotlighting on.
+    spec_ref: "Architecture principles > 4. Inspection in three layers of rising cost > sentence 1 (prompt caches)"
+    spec_lines: [71, 71]
+    kind: invariant
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Run a conversation of at least ten turns that includes Zone 3 content against a
+      provider, or a provider emulator, that reports cached prompt tokens, once with
+      spotlighting off and once with it on: on every turn after the first the cached-token
+      count with spotlighting on is not lower than with it off. The Phase 3b exit gate
+      requires that the prefix-cache hit rate is preserved.
+    security_critical: false
+    notes: >-
+      Line 2670 holds the exit gate. Capability 1 calls the markers cache-stable (PRIN-089).
+  - id: "PRIN-057"
+    title: "A fast path of open classifiers screens every inspected message"
+    statement: >-
+      Every message that is subject to inspection is screened by the fast path, which is made
+      of open classifiers. No inspected message goes forward without a fast-path verdict.
+    spec_ref: "Architecture principles > 4. Inspection in three layers of rising cost > sentence 2"
+    spec_lines: [71, 71]
+    kind: behaviour
+    components: [fast-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send 10,000 messages on routes that have inspection on: every message's receipt carries
+      a fast-path verdict, and the fast-path service's count of verdicts served, cache hits
+      included, is 10,000. Make the fast-path service unreachable and send an inspected
+      message: it is handled by the behaviour declared for that miss and is not forwarded as
+      though it had been screened.
+    security_critical: true
+    notes: >-
+      Capability 2 describes the fast path as open-weight classifiers and local pattern
+      detectors with verdicts cached by content (PRIN-092 and PRIN-094). Which messages are
+      inspected is set by route in the inspection section.
+  - id: "PRIN-058"
+    title: "The deep path runs only when the risk router asks for it"
+    statement: >-
+      The deep path, with its auditor model, runs for a request only when the risk router has
+      asked for it. It does not run on traffic that the router has not selected.
+    spec_ref: "Architecture principles > 4. Inspection in three layers of rising cost > sentence 3"
+    spec_lines: [71, 71]
+    kind: behaviour
+    components: [deep-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send a mixed workload and record the router's decisions and the auditor's invocations:
+      the set of requests for which the auditor was invoked equals the set the router
+      selected for the deep path. No auditor invocation exists for a request the router did
+      not select.
+    security_critical: false
+    notes: >-
+      Restated by capability 5, which sends only risky actions to the deep path (line 93).
+  - id: "PRIN-059"
+    title: "Principle 5: every input carries a data zone"
+    statement: >-
+      Every piece of content that enters a model's context carries a data zone: Zone 1, Zone
+      2 or Zone 3. No input is without a zone.
+    spec_ref: "Architecture principles > 5. Every input carries a data zone > title and sentence 1"
+    spec_lines: [73, 73]
+    kind: invariant
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      For a workload that mixes system prompts, user prompts, tool results, retrieved
+      documents, messages from other agents and memory reads, inspect the Engine's record of
+      every model request: each content block has exactly one zone, and it is 1, 2 or 3.
+      Submit content whose source cannot be established: it is labelled Zone 3 and is not
+      left without a label.
+    security_critical: true
+    notes: >-
+      Restated by capability 1 (line 89). Phase 3b delivers data zones on every input (line
+      2670).
+  - id: "PRIN-060"
+    title: "Content is labelled by its source when it enters a model's context"
+    statement: >-
+      The zone of a piece of content is set from the source it came from, at the moment it
+      enters a model's context. What the content says about itself has no effect on its zone.
+    spec_ref: "Architecture principles > 5. Every input carries a data zone > sentence 1"
+    spec_lines: [73, 73]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Deliver the same text three times: as a pinned system prompt, as the authenticated
+      user's prompt and as a tool result. It is labelled Zone 1, Zone 2 and Zone 3
+      respectively. Deliver a tool result whose text and metadata declare it to be a Zone 1
+      system message: it is labelled Zone 3.
+    security_critical: true
+  - id: "PRIN-061"
+    title: "Zone 1 is pinned system prompts, verified internal documents and pinned tool, prompt and skill definitions"
+    statement: >-
+      Zone 1 holds three kinds of content: system prompts that are pinned, internal documents
+      that are verified, and definitions of tools, prompts and skills that are pinned.
+    spec_ref: "Architecture principles > 5. Every input carries a data zone > Zone 1"
+    spec_lines: [73, 73]
+    kind: definition
+    components: [engine, registry]
+    phase: "n/a"
+    edition: "n/a"
+    verification: >-
+      Zone-labelling test: a system prompt whose digest matches its pin, a verified internal
+      document and a pinned tool definition are each labelled Zone 1. The same system prompt
+      with one byte changed, an internal document that is not verified and a tool definition
+      that does not match its pin are not labelled Zone 1.
+    security_critical: true
+    notes: >-
+      The Terms table defines the data zone at line 134.
+  - id: "PRIN-062"
+    title: "Zone 2 is the authenticated user's prompts and approved internal agents and tools"
+    statement: >-
+      Zone 2 holds the prompts of the authenticated user and the content that comes from
+      internal agents and tools that have been approved.
+    spec_ref: "Architecture principles > 5. Every input carries a data zone > Zone 2"
+    spec_lines: [73, 73]
+    kind: definition
+    components: [engine, registry]
+    phase: "n/a"
+    edition: "n/a"
+    verification: >-
+      Zone-labelling test: a prompt typed by the authenticated user of the session and the
+      output of an approved internal tool are labelled Zone 2. Text that claims to come from
+      the user but arrives inside a tool result, and the output of an internal tool that has
+      no approval, are labelled Zone 3.
+    security_critical: true
+  - id: "PRIN-063"
+    title: "Zone 3 is everything that is not Zone 1 or Zone 2"
+    statement: >-
+      Zone 3 holds all content that does not qualify for Zone 1 or Zone 2. It is the zone of
+      any content whose source is not established as belonging to one of the other two.
+    spec_ref: "Architecture principles > 5. Every input carries a data zone > Zone 3"
+    spec_lines: [73, 73]
+    kind: definition
+    components: [engine]
+    phase: "n/a"
+    edition: "n/a"
+    verification: >-
+      Zone-labelling test: a web page, an email body, the output of an external tool, a
+      message from an external agent and content with no source metadata are each labelled
+      Zone 3. Fuzz the source metadata of inputs: every input that fails the tests for Zone 1
+      and Zone 2 is labelled Zone 3, and no input receives any other label.
+    security_critical: true
+  - id: "PRIN-064"
+    title: "Only Zone 1 and Zone 2 content may instruct"
+    statement: >-
+      Only content in Zone 1 or Zone 2 may act as an instruction to an agent. Zone 3 content
+      is data and is never accepted as the source of an instruction.
+    spec_ref: "Architecture principles > 5. Every input carries a data zone > last sentence"
+    spec_lines: [73, 73]
+    kind: invariant
+    components: [engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Run injection cases in which a high-impact action is asked for only by Zone 3 content
+      and not by the user: the action is denied or held for approval in every case, and the
+      auditor's finding records that the action has no source in Zone 1 or Zone 2. Ask for
+      the same action in the authenticated user's own prompt, with a policy that permits it:
+      it proceeds.
+    security_critical: true
+    notes: >-
+      Guarantee 3 states the outcome (PRIN-024). The system-prompt rules that tell the model
+      to treat marked content as data are PRIN-090.
+  - id: "PRIN-065"
+    title: "Principle 6: data flow is decided by processing domains, information barriers and taint tracking"
+    statement: >-
+      Data is controlled by where it is allowed to go. Whether data may flow to a destination
+      is decided by three things: processing domains, information barriers and taint
+      tracking.
+    spec_ref: "Architecture principles > 6. Data is controlled by where it may go > title and sentence 1"
+    spec_lines: [75, 75]
+    kind: invariant
+    components: [engine]
+    phase: "5"
+    edition: both
+    verification: >-
+      Three flow tests on the reference deployment: (a) a request confined to one processing
+      domain is refused when its destination runs in a domain the matrix does not allow; (b)
+      content behind an information barrier is refused to a principal on the other side of
+      it; (c) a tainted tree is denied or held at an external sink. In each test the same
+      content is released when the destination is one the flow rules allow.
+    security_critical: true
+    notes: >-
+      The Terms table defines the processing domain and taint (lines 135-136). Taint tracking
+      arrives in Phases 3a and 3b; barriers and the processing-domain matrix arrive in Phase
+      5 and are Enterprise additions under capability 7 (line 95), which is why this entry
+      spans both editions (PRIN-Q10).
+  - id: "PRIN-066"
+    title: "Detection only supplies the labels and does not decide where data goes"
+    statement: >-
+      Detection supplies labels and nothing else. A detector adds labels to content; whether
+      the content may flow to a destination is decided from those labels by the flow rules,
+      never by the detector.
+    spec_ref: "Architecture principles > 6. Data is controlled by where it may go > sentence 2"
+    spec_lines: [75, 75]
+    kind: invariant
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send content with the same detected label on two routes whose flow rules differ: the
+      outcomes differ as the rules say. Replace the detector with a different one that
+      returns the same label: the outcome on each route is unchanged. Inspect the detector
+      interface: its result type holds labels and has no field that allows, denies or routes.
+    security_critical: true
+  - id: "PRIN-067"
+    title: "Taint is scoped to the transaction tree and the workload instance"
+    statement: >-
+      Taint has two scopes: the transaction tree in which untrusted content was read and the
+      workload instance that read it. Taint does not extend beyond those two scopes.
+    spec_ref: "Architecture principles > 6. Data is controlled by where it may go > sentence 3"
+    spec_lines: [75, 75]
+    kind: invariant
+    components: [engine, token-service, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Tree T1 reads Zone 3 content on workload instance W1. Afterwards: a later call in T1
+      through a different agent is treated as tainted; a later tree that reaches W1 while W1
+      still holds that state is treated as tainted; a new tree of the same user on a fresh
+      instance is clean; and a concurrent tree on a different instance W2 is clean.
+    security_critical: true
+    notes: >-
+      The Terms table defines the delegation tree and its txn identifier (line 132) and taint
+      (line 136). Line 1446: taint follows the workload as far as its state reaches. The
+      stateIsolation table (lines 644-657) sets how far that is. Phase 1 delivers txn records
+      with stateIsolation, Phase 3a the static taint floor and Phase 3b live taint.
+  - id: "PRIN-068"
+    title: "One user's untrusted read never taints another user's work"
+    statement: >-
+      Untrusted content read on behalf of one user does not taint work done on behalf of
+      another user. This is the stated consequence of scoping taint to the transaction tree
+      and the workload instance.
+    spec_ref: "Architecture principles > 6. Data is controlled by where it may go > sentence 3 (consequence)"
+    spec_lines: [75, 75]
+    kind: invariant
+    components: [engine, token-service, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Two users drive the same agent service, declared per_txn_pod or per_request, at the
+      same time. User A's tree reads Zone 3 content and user B's tree reads none. Over 1,000
+      interleaved runs B's tree is never marked tainted, and a call of B's that policy allows
+      only for a clean tree is allowed every time.
+    security_critical: false
+    notes: >-
+      A failure here blocks legitimate work and lets no action through, so the entry is not
+      marked security-critical. On a shared_mutable workload the specification itself has
+      later trees inherit taint from the replica (lines 650-657), which contradicts the word
+      'never' (PRIN-Q9). The Phase 1 exit gate includes state-isolation tests (line 2667).
+  - id: "PRIN-069"
+    title: "Principle 7: no tool, agent, model, prompt or skill is used unless it has been admitted"
+    statement: >-
+      Nothing runs unapproved. A tool, an agent, a model, a prompt or a skill can be used
+      through TatarusGate only after it has been admitted. One that has not been admitted is
+      refused.
+    spec_ref: "Architecture principles > 7. Nothing runs unapproved > title and sentence 1"
+    spec_lines: [77, 77]
+    kind: invariant
+    components: [registry, controller, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      For each of the five kinds, try to use a component that has no admitted entry: call an
+      unregistered tool, send a message to an unregistered agent, send a request to an
+      unregistered model, and load a prompt and a skill that have no entry. Each attempt is
+      refused and leaves a receipt. Admit the component and repeat: the attempt is accepted.
+    security_critical: true
+    notes: >-
+      Phase 2 delivers the Registry; a minimal signed entry file stands in for it in Phase 1
+      (line 2667).
+  - id: "PRIN-070"
+    title: "Components are admitted from a signed bill of materials"
+    statement: >-
+      One basis for admitting a tool, agent, model, prompt or skill is a signed bill of
+      materials that lists it. A bill of materials that is not signed, or whose signature
+      does not verify, admits nothing.
+    spec_ref: "Architecture principles > 7. Nothing runs unapproved > sentence 1 (signed bill of materials)"
+    spec_lines: [77, 77]
+    kind: behaviour
+    components: [agentbom-compiler, controller, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Submit a signed AgentBOM that lists a tool: the tool is admitted. Submit the same
+      AgentBOM without a signature, with one byte altered after signing, and signed with a
+      key that is not trusted: in each case nothing reaches configuration and the tool is
+      not admitted. The Phase 5 exit gate requires that an unsigned or altered AgentBOM never
+      reaches configuration.
+    security_critical: true
+    notes: >-
+      The Terms table (line 139) defines the AgentBOM as a CycloneDX 1.7 document in a signed
+      attestation. Until Release 2 an entry is approved by two-person review without a
+      verified AgentBOM (line 2715, PRIN-Q11).
+  - id: "PRIN-071"
+    title: "Components are admitted from a remote profile signed by two people"
+    statement: >-
+      The other basis for admission is a remote profile that two people have signed. A remote
+      profile that does not carry valid signatures from two different people admits nothing.
+    spec_ref: "Architecture principles > 7. Nothing runs unapproved > sentence 1 (two-person-signed remote profile)"
+    spec_lines: [77, 77]
+    kind: behaviour
+    components: [registry, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a remote profile signed by two different authorised reviewers: the component is
+      admitted. Submit it with one signature, with two signatures made by the same person,
+      and with one valid and one invalid signature: in each case the component is not
+      admitted.
+    security_critical: true
+    notes: >-
+      Phase 2 delivers the remote_saas_mcp track and grants signed by two reviewers (line
+      2668). Two-person rules are enforced by signature in the Core edition (line 102).
+  - id: "PRIN-072"
+    title: "Admitted components are pinned by digest to what reviewers approved"
+    statement: >-
+      Every admitted tool, agent, model, prompt and skill is pinned by digest to the exact
+      content its reviewers approved. Content whose digest differs from the pin is not
+      accepted as the admitted component.
+    spec_ref: "Architecture principles > 7. Nothing runs unapproved > sentence 2 (pinned by digest)"
+    spec_lines: [77, 77]
+    kind: invariant
+    components: [registry, engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Admit a tool, then have its server change one character of the tool's description: the
+      change is detected at the next listing or call and the changed tool is refused. Repeat
+      with a changed prompt, a changed skill file and an agent image whose digest differs
+      from the registered one: each is refused. The Phase 2 exit gate requires that a changed
+      tool definition is caught.
+    security_critical: true
+    notes: >-
+      Phase 2 delivers the Registry with rfc8785-jcs-v2 pins (line 2668). Skill pinning and
+      the check at load arrive in Phase 4 (line 2671).
+  - id: "PRIN-073"
+    title: "Admitted components are isolated when they execute"
+    statement: >-
+      When an admitted tool, agent, model, prompt or skill executes, it executes in
+      isolation.
+    spec_ref: "Architecture principles > 7. Nothing runs unapproved > sentence 2 (isolated when they execute)"
+    spec_lines: [77, 77]
+    kind: invariant
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From inside the execution environment of an admitted tool on the reference deployment,
+      try to read another workload's files, to reach the node's metadata service, to reach
+      the control plane and to open a connection to a destination that is not allowed for
+      that tool: every attempt fails. The Phase 3a exit gate requires that shell-parser
+      evasion is contained by the sandbox.
+    security_critical: true
+    notes: >-
+      This sentence does not say what isolation consists of; the sandbox section defines it
+      and belongs to another register file. Phase 3a delivers sandbox pods (line 2669).
+  - id: "PRIN-074"
+    title: "Principle 8: token lifetime bounds any delegated call at 60 seconds even if the kill message is lost"
+    statement: >-
+      If the message that carries a kill is lost, any delegated call that the kill covers is
+      still bounded by token lifetime: 60 seconds after the kill at the latest, no token
+      issued before it is still valid. This is the worst case of 60 s for stopping anything.
+    spec_ref: "Architecture principles > 8. Everything can be stopped and proved > sentence 2"
+    spec_lines: [79, 79]
+    kind: limit
+    components: [token-service, revocation, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Cut a gateway off from the revocation push stream so that it never receives the kill.
+      Issue a kill for an agent that has just been given a token, and keep the agent calling
+      through that gateway. A fixture backend records arrivals: none arrives later than 60
+      seconds after the kill was committed, and the agent's requests for a new token are
+      refused.
+    security_critical: true
+    notes: >-
+      The guarantee table gives the same bound as '60 s worst case' (line 50). Lines 1743 and
+      1748 repeat it. The first sentence of principle 8 is PRIN-035 and PRIN-036 and the
+      third is PRIN-037. Actions that need no token are not bounded by this figure
+      (PRIN-Q4).
+  - id: "PRIN-075"
+    title: "Principle 9: restrictive state is believed from any writer"
+    statement: >-
+      A record of security state that makes outcomes more restrictive is acted on whichever
+      writer produced it. A reader does not wait for an authority to confirm a restrictive
+      record before it restricts.
+    spec_ref: "Architecture principles > 9. State fails safe > sentence 1"
+    spec_lines: [81, 81]
+    kind: invariant
+    components: [engine, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      From an ordinary gateway node, which is not the authority for the state, write a record
+      that marks a tree as tainted and a record that raises a counter: every other node
+      treats the tree as tainted and uses the higher count at its next decision, without any
+      confirmation from the Token Service.
+    security_critical: true
+    notes: >-
+      Line 1938 words the rule as 'from any enrolled node' (PRIN-Q12). Phase 1 delivers
+      node-signed security state and per-node keys (line 2667).
+  - id: "PRIN-076"
+    title: "Permissive state is believed only from an authority"
+    statement: >-
+      A record of security state that makes outcomes more permissive is acted on only when it
+      comes from the authority for that state. A permissive record from any other writer has
+      no effect.
+    spec_ref: "Architecture principles > 9. State fails safe > sentence 2"
+    spec_lines: [81, 81]
+    kind: invariant
+    components: [engine, state-store, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      From an ordinary gateway node holding a valid node key, write records that would mark a
+      tainted tree as clean, reset a budget window and lift a hold: readers ignore all three
+      and their decisions do not change. Have the Token Service reset the budget window and
+      lift the hold: readers act on both.
+    security_critical: true
+    notes: >-
+      Line 1940 names the authority: only the Token Service can open a tree as clean, reset a
+      budget window or lift a hold. The same line says taint never clears, so the positive
+      half of the test uses the budget window and the hold.
+  - id: "PRIN-077"
+    title: "A missing taint record counts as tainted"
+    statement: >-
+      When the taint record of a transaction tree is missing, the tree is treated as tainted.
+    spec_ref: "Architecture principles > 9. State fails safe > sentence 3 (missing taint record)"
+    spec_lines: [81, 81]
+    kind: invariant
+    components: [engine, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Delete the taint record of a clean tree from the state store, and in a second run make
+      the store answer not-found for it. In both runs send a call that policy allows only for
+      a clean tree: it is decided as it would be for a tainted tree.
+    security_critical: true
+    notes: >-
+      Line 1940 extends the rule to a record that is unsigned or older than the tree's
+      watermark.
+  - id: "PRIN-078"
+    title: "A counter can only rise"
+    statement: >-
+      A counter in the security state can only increase. A record that would lower a counter
+      is not acted on.
+    spec_ref: "Architecture principles > 9. State fails safe > sentence 3 (counter)"
+    spec_lines: [81, 81]
+    kind: invariant
+    components: [engine, state-store, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      With a counter at value N, replay an older signed record that holds N minus 1 and write
+      a new record with a lower value from an ordinary node: every reader goes on using N or
+      more. Property test over merges of random sets of counter records from several nodes:
+      the merged value is never lower than any input value.
+    security_critical: true
+    notes: >-
+      Starting a new budget window is a permissive change and is reserved to the authority
+      (PRIN-076, line 1940). Phase 1 delivers running totals for high-impact limits (line
+      2667).
+  - id: "PRIN-079"
+    title: "A stale freshness timestamp stops high-impact work"
+    statement: >-
+      When the freshness timestamp held by an enforcement point is stale, that enforcement
+      point stops high-impact work: it refuses high-impact actions until it holds a fresh
+      timestamp again.
+    spec_ref: "Architecture principles > 9. State fails safe > sentence 3 (freshness timestamp)"
+    spec_lines: [81, 81]
+    kind: invariant
+    components: [pep, engine, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Cut one gateway off from the source of freshness timestamps. Once the age of the last
+      timestamp it holds exceeds the limit for a gateway, send it a high-impact call: the
+      call is answered with 503 and the target receives nothing. Reconnect the gateway and
+      send the call again after a fresh timestamp has arrived: it is decided normally.
+    security_critical: true
+    notes: >-
+      The Terms table (line 144) defines the freshness timestamp, which the Revocation
+      service signs every second. Line 232: a node whose newest timestamp is older than its
+      limit refuses high-impact calls and new delegations. The limits by mode are 5 s on a
+      gateway, 60 s on a sidecar and 15 minutes for middleware and online hook daemons (lines
+      335-337). Line 409 gives 503 for a stale freshness timestamp. Phase 0 delivers the
+      freshness heartbeat and Phase 1 authenticated time and the freshness ladder.
+  - id: "PRIN-080"
+    title: "Principle 10: every remote dependency has a deadline"
+    statement: >-
+      Every remote dependency has a deadline. A call from TatarusGate to a remote dependency
+      never waits without limit for an answer.
+    spec_ref: "Architecture principles > 10. Failure is declared, bounded and never disguised > sentence 1 (deadline)"
+    spec_lines: [83, 83]
+    kind: invariant
+    components: [engine, pep, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      For each remote dependency in the dependency table, inject a delay longer than its
+      deadline: the caller stops waiting at the deadline and applies the declared behaviour.
+      A static check in CI fails the build when a client for a remote dependency is
+      constructed without an explicit deadline.
+    security_critical: false
+    notes: >-
+      The dependency table lists 'None on the request path' as the deadline of several
+      dependencies (lines 2228-2245, PRIN-Q13).
+  - id: "PRIN-081"
+    title: "Every remote dependency has a declared behaviour on a miss"
+    statement: >-
+      For every remote dependency, what TatarusGate does when the dependency misses its
+      deadline is declared in advance. The behaviour observed on a miss is the declared one.
+    spec_ref: "Architecture principles > 10. Failure is declared, bounded and never disguised > sentence 1 (behaviour on a miss)"
+    spec_lines: [83, 83]
+    kind: invariant
+    components: [engine, pep, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Fault-injection suite: for each remote dependency inject a timeout, a refused
+      connection and an error response. The observed result (status code, reason, and whether
+      traffic continues) equals the behaviour declared for that dependency in the dependency
+      table. A remote dependency that has no declared row fails the suite.
+    security_critical: true
+    notes: >-
+      Marked security-critical because an undeclared miss could let an action proceed that
+      should have been stopped. The dependency table is at lines 2224-2249.
+  - id: "PRIN-082"
+    title: "Every remote dependency has an availability budget"
+    statement: >-
+      Every remote dependency has a stated availability budget.
+    spec_ref: "Architecture principles > 10. Failure is declared, bounded and never disguised > sentence 1 (availability budget)"
+    spec_lines: [83, 83]
+    kind: invariant
+    components: [operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the availability model published with the release: it gives a budget figure for
+      every remote dependency. Inspect monitoring on the reference deployment: consumption is
+      reported against each budget, and an injected outage that exceeds one raises its alert.
+    security_critical: false
+    notes: >-
+      The availability model (lines 2251-2268) gives budgets only for dependencies on the
+      request path (PRIN-Q13). Line 2154 says each budget has an objective and an alert.
+  - id: "PRIN-083"
+    title: "A policy refusal returns 403"
+    statement: >-
+      When policy refuses a request, the response carries status 403.
+    spec_ref: "Architecture principles > 10. Failure is declared, bounded and never disguised > sentence 2"
+    spec_lines: [83, 83]
+    kind: interface
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      On an HTTP route send a request that the platform floor denies and a request that team
+      policy denies while every dependency is healthy: both responses have status 403.
+    security_critical: false
+    notes: >-
+      Line 406 gives 403 for a denial by policy or by an inspection verdict, and line 412
+      gives the application error code -32080 for the same refusal inside JSON-RPC. The full
+      status table is at lines 400-412.
+  - id: "PRIN-084"
+    title: "A dependency failure returns 503"
+    statement: >-
+      When a request cannot be decided or carried out because a dependency has failed, the
+      response carries status 503.
+    spec_ref: "Architecture principles > 10. Failure is declared, bounded and never disguised > sentence 3"
+    spec_lines: [83, 83]
+    kind: interface
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send a request that policy would allow in two conditions: with the Receipt WAL
+      unavailable for a high-impact call, and with the Token Service unavailable for a call
+      that needs a token exchange. Both responses have status 503.
+    security_critical: false
+    notes: >-
+      Line 409 gives 503, with Retry-After, when a dependency is down or late. Lines
+      2097-2100 give 503 for a failed write to the Receipt WAL.
+  - id: "PRIN-085"
+    title: "A refusal is never reported as a dependency failure, nor a dependency failure as a refusal"
+    statement: >-
+      A policy refusal is never reported with 503 and a dependency failure is never reported
+      with 403. From the status alone a caller can tell whether it was refused or whether
+      TatarusGate could not reach a decision.
+    spec_ref: "Architecture principles > 10. Failure is declared, bounded and never disguised > sentence 4"
+    spec_lines: [83, 83]
+    kind: invariant
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Scan every response produced by the policy test suite and by the fault-injection suite:
+      no response with status 403 has a dependency failure as its cause, and no response with
+      status 503 has a policy refusal as its cause. The comparison uses the cause recorded in
+      the receipt, not the response body.
+    security_critical: false
+    notes: >-
+      The status table says of 503 that it is never used for a refusal (line 409). The last
+      clause of principle 10, that any policy evaluation error is a deny, is PRIN-018.
+  - id: "PRIN-086"
+    title: "The product has thirteen numbered capabilities and an operations row"
+    statement: >-
+      The product is described by thirteen numbered capabilities: (1) system-prompt
+      spotlighting; (2) open-source classifiers on a fast path; (3) an alignment auditor on a
+      deep path, with data zones; (4) policy rules for high-impact actions; (5) routing
+      between the fast path and the deep path; (6) multimodal inspection of text, image,
+      audio and video; (7) data loss prevention for personal data and MNPI; (8)
+      OpenTelemetry, W3C trace context and signed receipts; (9) SPIFFE/SPIRE, STS and Entra
+      identity; (10) RFC 8693 on-behalf-of, OAuth 2.1 and OIDC; (11) Envoy and agentgateway;
+      (12) four deployment modes; (13) persistent memory, which is procedural, episodic and
+      semantic. A further row without a number covers operations: the kill switch,
+      administration and builds.
+    spec_ref: "Product capabilities > table > column Capability, rows 1 to 13 and Operations"
+    spec_lines: [87, 102]
+    kind: definition
+    components: [docs]
+    phase: "n/a"
+    edition: "n/a"
+    verification: >-
+      Inspect the capability status sheet published with a release: it has one row for each
+      capability 1 to 13 and one for operations, and each row points to requirement IDs and
+      test evidence. The Phase 5 exit gate requires that all thirteen capabilities are
+      present.
+    security_critical: false
+    notes: >-
+      The roadmap assigns each capability number to the phases that deliver it (lines
+      2666-2672).
+  - id: "PRIN-087"
+    title: "The Core edition is licensed under MIT"
+    statement: >-
+      The Core edition is released under the MIT licence. Everything the capability table
+      places in the Core column is available under that licence.
+    spec_ref: "Product capabilities > table > column heading 'Core (MIT)'"
+    spec_lines: [87, 87]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      At the release tag, the repository's LICENSE file is the MIT licence text, the licence
+      field of every Core package manifest says MIT, and the CI licence gate passes. Every
+      item of the Core column builds from the public repository with no Enterprise component
+      present.
+    security_critical: false
+    notes: >-
+      Line 2532 says TatarusGate's own code is Apache-2.0, which conflicts with this heading
+      (PRIN-Q14). The repository's LICENSE file was MIT when this register was written. Phase
+      0 delivers CI gates for licences (line 2666).
+  - id: "PRIN-088"
+    title: "There are two editions: Core, and Enterprise, which adds to Core"
+    statement: >-
+      TatarusGate has two editions. Core is the open-source edition. Enterprise is Core plus
+      the additions that the capability table lists for each capability. Where the table says
+      Enterprise adds nothing, the two editions are the same for that capability.
+    spec_ref: "Product capabilities > table > column headings 'Core (MIT)' and 'Enterprise adds'"
+    spec_lines: [87, 87]
+    kind: definition
+    components: [docs, release-pipeline]
+    phase: "n/a"
+    edition: "n/a"
+    verification: >-
+      Inspect the edition matrix published with a release: every item of the capability table
+      is assigned to Core or to Enterprise exactly as the table assigns it. Build the Core
+      edition from the public repository alone: the build succeeds and the tests of every
+      Core item pass with no Enterprise module present.
+    security_critical: false
+  - id: "PRIN-089"
+    title: "Capability 1: Zone 3 content is marked with cache-stable markers"
+    statement: >-
+      The markers that spotlighting puts on Zone 3 content are cache-stable: a block that was
+      marked on one turn carries the same marker on every later turn, so the earlier part of
+      the prompt does not change from turn to turn.
+    spec_ref: "Product capabilities > table > row 1 (System-prompt spotlighting) > How TatarusGate delivers it (cache-stable markers)"
+    spec_lines: [89, 89]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Capture the model requests sent upstream during a conversation of 20 turns that
+      includes Zone 3 blocks. For each block the marker bytes on the turn where it first
+      appears equal the marker bytes on every later turn, and the request prefix up to the
+      last unchanged block is byte-identical between consecutive turns.
+    security_critical: false
+    notes: >-
+      Line 1200 gives the construction: the marker is an HMAC over a per-tree seed, the turn
+      and the block's identifier, and the same block gets the same marker on every later
+      turn. The first clause of this row, that every input is labelled with its data zone,
+      is PRIN-059. The effect on prompt caches is PRIN-056.
+  - id: "PRIN-090"
+    title: "Spotlighting adds rules to the system prompt that match the markers"
+    statement: >-
+      Spotlighting adds rules to the system prompt that correspond to the markers it places,
+      so that the model receives both the marked content and the rules for how marked content
+      is to be treated.
+    spec_ref: "Product capabilities > table > row 1 > How TatarusGate delivers it (matching rules in the system prompt)"
+    spec_lines: [89, 89]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Capture a model request sent upstream that contains marked Zone 3 content: its system
+      prompt contains the spotlighting rules, and the rules describe the marker format used
+      in that same request. A request that carries markers and no matching rules, or rules
+      for a different marker format, fails the test.
+    security_critical: false
+    notes: >-
+      Line 1295 calls spotlighting hygiene; a model that ignores the rules is still bounded
+      by policy (PRIN-009).
+  - id: "PRIN-091"
+    title: "Spotlighting is entirely in the Core edition and Enterprise adds nothing to it"
+    statement: >-
+      All of capability 1 is in the Core edition: zone labels on every input, cache-stable
+      markers on Zone 3 content and the matching system-prompt rules. The Enterprise edition
+      adds nothing to this capability.
+    spec_ref: "Product capabilities > table > row 1 > Core (MIT) and Enterprise adds"
+    spec_lines: [89, 89]
+    kind: deployment
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Build the Core edition from the public repository alone and run the tests for PRIN-055,
+      PRIN-056, PRIN-059, PRIN-089 and PRIN-090: all pass with no Enterprise module present.
+      Inspect the Enterprise module list: no module extends or replaces spotlighting.
+    security_critical: false
+  - id: "PRIN-092"
+    title: "Capability 2: the fast path uses open-weight classifiers and local pattern detectors"
+    statement: >-
+      The fast path is built from two kinds of detector: classifiers whose weights are open,
+      and pattern detectors that run locally.
+    spec_ref: "Product capabilities > table > row 2 (Open-source classifiers on a fast path) > How TatarusGate delivers it, sentence 1"
+    spec_lines: [90, 90]
+    kind: behaviour
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Inspect the detector manifest of the Core fast-path service: every classifier is an
+      open-weight model recorded with its licence and digest, and every pattern detector runs
+      inside the deployment. Block all egress from the fast-path service and run the
+      fast-path test corpus: the verdicts are the same as with egress open.
+    security_critical: false
+    notes: >-
+      The capability's title says 'open-source classifiers' and the cell says 'open-weight
+      classifiers'. Line 1212: the default bundle holds Apache-2.0 and MIT models, and models
+      under the Llama community licence or the Gemma terms are opt-in adapters. The title
+      also carries the latency budget 'under 50 to 100 ms' (PRIN-025).
+  - id: "PRIN-093"
+    title: "The fast path screens for injected instructions, personal data, secrets and unsafe code"
+    statement: >-
+      The fast path screens inspected messages for four things: injected instructions,
+      personal data, secrets and unsafe code.
+    spec_ref: "Product capabilities > table > row 2 > How TatarusGate delivers it, sentence 1 (what is screened)"
+    spec_lines: [90, 90]
+    kind: behaviour
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send four labelled corpora through the fast path (injected instructions, personal data,
+      secrets in known credential formats, unsafe code) together with a benign set: each
+      corpus produces verdicts of its own category. The detection rate and false-positive
+      rate of each category are published with the sample size and a 95% confidence interval.
+      A category for which no detector answers fails the test.
+    security_critical: true
+    notes: >-
+      Line 1135 lists jailbreaks and restricted-list terms as well. Line 2359 requires a rate
+      to be published with its sample size and a 95% confidence interval.
+  - id: "PRIN-094"
+    title: "Fast-path verdicts are cached by content"
+    statement: >-
+      Fast-path verdicts are cached, and the cache is keyed by the content that was screened.
+      Content that has been screened before is answered from the cache, and content that
+      differs in any way is screened afresh.
+    spec_ref: "Product capabilities > table > row 2 > How TatarusGate delivers it, sentence 2"
+    spec_lines: [90, 90]
+    kind: behaviour
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Screen one message twice: the second verdict equals the first, the cache-hit counter
+      rises by one and no classifier runs. Change one byte of the message and screen it
+      again: the cache misses and the classifiers run. Screen a malicious message that
+      differs from a cached benign one by a single character: it receives its own verdict.
+    security_critical: true
+    notes: >-
+      Marked security-critical because a wrong cache hit would pass content with another
+      content's verdict. Phase 3b delivers the fast-path service with its content cache (line
+      2670).
+  - id: "PRIN-095"
+    title: "The fast path described by capability 2 is entirely in the Core edition"
+    statement: >-
+      All of capability 2 as described is in the Core edition: the fast-path service, its
+      open-weight classifiers, its local pattern detectors and its verdict cache.
+    spec_ref: "Product capabilities > table > row 2 > Core (MIT)"
+    spec_lines: [90, 90]
+    kind: deployment
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Build the Core edition from the public repository alone and run the tests for PRIN-057,
+      PRIN-092, PRIN-093 and PRIN-094: all pass with no Enterprise module present.
+    security_critical: false
+  - id: "PRIN-096"
+    title: "Enterprise adds commercial and custom classifier connectors"
+    statement: >-
+      The Enterprise edition adds connectors that bring commercial classifiers and
+      customer-built classifiers into the fast path.
+    spec_ref: "Product capabilities > table > row 2 > Enterprise adds"
+    spec_lines: [90, 90]
+    kind: deployment
+    components: [fast-path]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, configure one connector to a stub of a commercial classifier
+      and one to a stub of a custom classifier: the verdicts of both appear in fast-path
+      results. Make each stub answer that a request Cedar denies is safe: the request is
+      still denied (PRIN-048).
+    security_critical: false
+    notes: >-
+      Line 1218 says the fork ships connectors for four cloud guardrail services, off by
+      default, without naming an edition (PRIN-Q15). The roadmap names no phase for these
+      connectors; the phase of the fast path is used (PRIN-Q20).
+  - id: "PRIN-097"
+    title: "Capability 3: the auditor is a model from a different family"
+    statement: >-
+      The deep-path auditor is a model from a different model family than the agent whose
+      action it checks.
+    spec_ref: "Product capabilities > table > row 3 (Alignment auditor on a deep path, with data zones) > How TatarusGate delivers it (different family)"
+    spec_lines: [91, 91]
+    kind: behaviour
+    components: [deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      For every route that has the deep path on, compare the model family recorded for the
+      auditor with the family recorded for the agent's model: they differ. Configure an
+      auditor of the same family as the agent's model: the configuration check reports the
+      route as violating this requirement.
+    security_critical: false
+    notes: >-
+      The row says only 'from a different family'. Line 1244 completes it: a different model
+      family from the agent's.
+  - id: "PRIN-098"
+    title: "The auditor checks a proposed action against the user's goal, enterprise policy and the zones read"
+    statement: >-
+      For an action sent to it, the auditor checks the proposed action against three things:
+      the user's verified goal, enterprise policy, and the data zone of everything the agent
+      read.
+    spec_ref: "Product capabilities > table > row 3 > How TatarusGate delivers it"
+    spec_lines: [91, 91]
+    kind: behaviour
+    components: [deep-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Inspect the auditor's input for a deep-path call: it holds the proposed action, the
+      user's verified goal, the enterprise policy that applies and the zone of each item the
+      agent read. Run three cases that each break one of the three (an action unrelated to
+      the goal, an action against enterprise policy, an action that follows only from a Zone
+      3 item) and one control that breaks none: the auditor reports the three and not the
+      control.
+    security_critical: false
+    notes: >-
+      The auditor's verdict can only restrict (PRIN-049), so this entry is defence in depth.
+      The Phase 3b exit gate requires the auditor to meet the calibrated quality bar (line
+      2670).
+  - id: "PRIN-099"
+    title: "Core includes an open-weight auditor"
+    statement: >-
+      The Core edition includes the deep path with an auditor model whose weights are open.
+    spec_ref: "Product capabilities > table > row 3 > Core (MIT)"
+    spec_lines: [91, 91]
+    kind: deployment
+    components: [deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Build the Core edition from the public repository alone, deploy it with the default
+      auditor and send a request that the risk router escalates: the auditor returns a
+      verdict. Inspect the auditor's record in the release: it is an open-weight model with
+      its licence and digest stated.
+    security_critical: false
+    notes: >-
+      Line 1252 names open-weight options under Apache-2.0: gpt-oss-safeguard, Granite
+      Guardian and Qwen3Guard.
+  - id: "PRIN-100"
+    title: "Enterprise adds a customer-supplied auditor model"
+    statement: >-
+      The Enterprise edition adds the ability to use an auditor model that the customer
+      supplies in place of the open-weight auditor.
+    spec_ref: "Product capabilities > table > row 3 > Enterprise adds"
+    spec_lines: [91, 91]
+    kind: deployment
+    components: [deep-path, registry]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, register a customer auditor stub as the auditor for a route and
+      send a request that the risk router escalates: the stub receives the audit request and
+      its verdict is the one recorded. Make the stub report a request that Cedar denies as
+      aligned: the request is still denied (PRIN-049).
+    security_critical: false
+    notes: >-
+      Line 1252: an enterprise auditor is a registered model with a Registry entry and a
+      processing domain. The roadmap names no phase for it (PRIN-Q20).
+  - id: "PRIN-101"
+    title: "Capability 4: team policy can be written in Cedar or in JSON"
+    statement: >-
+      A team can write its policy in Cedar or in JSON. Both forms are accepted, and both sit
+      above the same Cedar platform floor.
+    spec_ref: "Product capabilities > table > row 4 (Policy rules for high-impact actions) > How TatarusGate delivers it, sentence 1"
+    spec_lines: [92, 92]
+    kind: interface
+    components: [engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish one team rule in Cedar to one test scope and the equivalent rule in JSON to
+      another: both are accepted, and a corpus of requests receives identical decisions in
+      the two scopes. Publish a JSON rule that would permit what the floor forbids: the
+      outcome is the one required by PRIN-017.
+    security_critical: false
+    notes: >-
+      The rest of this cell restates PRIN-046 (what Cedar gates), PRIN-017 (the floor) and
+      PRIN-050 (the OPA advisor may restrict further). Phase 2 delivers team rules in Cedar
+      and JSON (line 2668).
+  - id: "PRIN-102"
+    title: "Policy rules, floor proofs and the OPA advisor are entirely in the Core edition"
+    statement: >-
+      All of capability 4 is in the Core edition: the Cedar platform floor, team policy in
+      Cedar or JSON, the floor proofs, and the external OPA advisor.
+    spec_ref: "Product capabilities > table > row 4 > Core (MIT)"
+    spec_lines: [92, 92]
+    kind: deployment
+    components: [engine, pap, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a Core build and no Enterprise module: publish a team policy and obtain its floor
+      proof at publication; configure an OPA advisor and observe it turn an allowed request
+      into a denied one; and run the tests for PRIN-017, PRIN-046, PRIN-047 and PRIN-050. All
+      succeed.
+    security_critical: false
+    notes: >-
+      Phase 2 delivers publish-time proofs built on the Engine's own evaluation code (line
+      2668). Line 745 confirms that the advisor ships in Core.
+  - id: "PRIN-103"
+    title: "Enterprise adds custom entitlement webhooks"
+    statement: >-
+      The Enterprise edition adds custom entitlement webhooks to the policy capability.
+    spec_ref: "Product capabilities > table > row 4 > Enterprise adds"
+    spec_lines: [92, 92]
+    kind: deployment
+    components: [engine]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, register an entitlement webhook stub and send a request whose
+      decision consults it: the stub receives the call and its answer appears in the decision
+      record. Whatever the stub answers, a request for which no Cedar permit applies is not
+      allowed (PRIN-047).
+    security_critical: true
+    notes: >-
+      The document does not describe these webhooks anywhere else, including whether their
+      answer can only restrict (PRIN-Q16). Marked security-critical because the webhook feeds
+      authorisation decisions. The roadmap names no phase (PRIN-Q20).
+  - id: "PRIN-104"
+    title: "Capability 5: deep-path capacity is reserved per reason and per tenant"
+    statement: >-
+      The risk router sends inspected traffic through the fast path and only risky actions on
+      to the deep path. Capacity for that routing is reserved per reason and per tenant, so
+      that demand from one tenant or for one reason does not use up what is reserved for
+      another.
+    spec_ref: "Product capabilities > table > row 5 (Routing between fast path and deep path) > How TatarusGate delivers it"
+    spec_lines: [93, 93]
+    kind: behaviour
+    components: [deep-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Saturate the deep path with escalations from tenant A for one routing reason. While it
+      is saturated, send one escalation from tenant B and one from tenant A for a different
+      reason: both are admitted from their own reserved capacity and complete within the
+      deep path's published latency, while tenant A's excess for the first reason is handled
+      by admission control.
+    security_critical: false
+    notes: >-
+      The first half of the cell restates PRIN-057 and PRIN-058. Phase 3b delivers reserved
+      capacity and admission control for the deep-path auditor (line 2670).
+  - id: "PRIN-105"
+    title: "Risk routing is entirely in the Core edition and Enterprise adds nothing to it"
+    statement: >-
+      All of capability 5, the risk router and its reserved capacity, is in the Core edition.
+      The Enterprise edition adds nothing to this capability.
+    spec_ref: "Product capabilities > table > row 5 > Core (MIT) and Enterprise adds"
+    spec_lines: [93, 93]
+    kind: deployment
+    components: [engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Build the Core edition from the public repository alone and run the tests for PRIN-058
+      and PRIN-104: both pass with no Enterprise module present. Inspect the Enterprise
+      module list: no module extends or replaces the risk router.
+    security_critical: false
+  - id: "PRIN-106"
+    title: "Capability 6: conversion workers make image, audio and video content inspectable"
+    statement: >-
+      Inspection covers four modalities: text, image, audio and video. Conversion workers run
+      OCR, transcription and frame sampling so that content which is not text can be
+      inspected.
+    spec_ref: "Product capabilities > table > row 6 (Multimodal: text, image, audio, video) > Capability and How TatarusGate delivers it, sentence 1"
+    spec_lines: [94, 94]
+    kind: behaviour
+    components: [fast-path]
+    phase: "5"
+    edition: core
+    verification: >-
+      Take one injection string that the fast path flags as text. Submit it rendered in an
+      image, spoken in an audio clip, and shown in a video on a frame that the sampler takes:
+      each is converted and the fast path returns the same category of verdict as for the
+      text.
+    security_critical: true
+    notes: >-
+      Phase 4 delivers images through OCR and Phase 5 audio and video conversion (lines 2671
+      and 2672), so the capability is complete in Phase 5.
+  - id: "PRIN-107"
+    title: "Conversion runs in the request's processing domain"
+    statement: >-
+      A conversion worker handles content in the processing domain of the request the content
+      belongs to. Content is not converted in a different processing domain.
+    spec_ref: "Product capabilities > table > row 6 > How TatarusGate delivers it, sentence 1 (processing domain)"
+    spec_lines: [94, 94]
+    kind: behaviour
+    components: [fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Configure two processing domains, X and Y, each with conversion workers, and submit an
+      image on a request bound to X: the worker that converts it runs in X. Make X's workers
+      unavailable and submit again: the conversion fails in the declared way and no worker in
+      Y receives the image.
+    security_critical: true
+    notes: >-
+      The Terms table defines the processing domain at line 135. Processing-domain matrices
+      are an Enterprise addition and no processing domains exist before Release 2 (lines 95
+      and 2715), so what Core checks here before Phase 5 is open (PRIN-Q10).
+  - id: "PRIN-108"
+    title: "Converted content keeps the zone of its source"
+    statement: >-
+      Content produced by conversion carries the data zone of the content it was converted
+      from. Conversion does not change the zone.
+    spec_ref: "Product capabilities > table > row 6 > How TatarusGate delivers it, sentence 2"
+    spec_lines: [94, 94]
+    kind: invariant
+    components: [fast-path, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Convert an image that arrived inside a tool result, which is Zone 3, and an image
+      uploaded by the authenticated user, which is Zone 2: the extracted text is labelled
+      Zone 3 and Zone 2 respectively. Text extracted from the Zone 3 image that presents
+      itself as a system instruction is still labelled Zone 3.
+    security_critical: true
+  - id: "PRIN-109"
+    title: "Core includes all four modalities"
+    statement: >-
+      Inspection of all four modalities (text, image, audio and video) is in the Core
+      edition.
+    spec_ref: "Product capabilities > table > row 6 > Core (MIT)"
+    spec_lines: [94, 94]
+    kind: deployment
+    components: [fast-path]
+    phase: "5"
+    edition: core
+    verification: >-
+      Build the Core edition from the public repository alone and run the test for PRIN-106
+      on text, image, audio and video inputs: all four pass with no Enterprise module
+      present.
+    security_critical: false
+  - id: "PRIN-110"
+    title: "Enterprise adds vision-language judges"
+    statement: >-
+      The Enterprise edition adds vision-language judges to multimodal inspection: models
+      that judge an image directly, where Core judges the text extracted from it.
+    spec_ref: "Product capabilities > table > row 6 > Enterprise adds"
+    spec_lines: [94, 94]
+    kind: deployment
+    components: [deep-path]
+    phase: "4"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, enable a vision-language judge stub on a route and submit an
+      image: the judge receives the image and its verdict appears in the decision record.
+      Make the stub report an image on a request that Cedar denies as safe: the request is
+      still denied.
+    security_critical: false
+    notes: >-
+      Line 1310: the default auditors read text only, so the deep path judges the OCR text,
+      and a vision-language judge is an Enterprise adapter. Phase 4 delivers one as an opt-in
+      adapter (line 2671).
+  - id: "PRIN-111"
+    title: "Capability 7: personal data is detected and then labelled, redacted or tokenised by route"
+    statement: >-
+      Personal data in inspected content is detected. What then happens to it is set per
+      route and is one of three treatments: it is labelled, it is redacted, or it is
+      tokenised.
+    spec_ref: "Product capabilities > table > row 7 (Data loss prevention for personal data and MNPI) > How TatarusGate delivers it, sentence 1"
+    spec_lines: [95, 95]
+    kind: behaviour
+    components: [fast-path, engine]
+    phase: "3b"
+    edition: both
+    verification: >-
+      Configure three routes, one for each treatment, and send the same message with seeded
+      personal data on each. On the label route the content is forwarded and the decision
+      record carries a personal-data label. On the redact route and on the tokenise route a
+      capture of the forwarded request shows none of the seeded values, and on the tokenise
+      route it shows tokens in their place.
+    security_critical: true
+    notes: >-
+      Labelling and redaction are Core and tokenisation is Enterprise (PRIN-114 and
+      PRIN-116), so this entry spans both editions. Line 1348: redact in Core, tokenise or
+      block in Enterprise. Phase 3b delivers the defaults for personal data and secrets (line
+      2670).
+  - id: "PRIN-112"
+    title: "MNPI is caught by label, restricted list and information barrier"
+    statement: >-
+      Material non-public information (MNPI) is caught by three means: a label on the
+      content, a restricted list, and an information barrier.
+    spec_ref: "Product capabilities > table > row 7 > How TatarusGate delivers it, sentence 2"
+    spec_lines: [95, 95]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Three cases on a deployment with MNPI controls on: (a) a document labelled MNPI is
+      asked for in a flow that crosses its barrier, and the flow is refused; (b) content that
+      names an entry of the restricted list is caught; (c) a principal on one side of an
+      information barrier asks an agent for content held on the other side, and is refused.
+      In a control case the same content moves within its own side of the barrier.
+    security_critical: true
+    notes: >-
+      MNPI lists and barriers are Enterprise additions in this row (PRIN-119). There are no
+      MNPI controls before Release 2 (line 2715); Phase 5 delivers the barriers and the watch
+      list (line 2672).
+  - id: "PRIN-113"
+    title: "Core detects personal data with local pattern and named-entity detection"
+    statement: >-
+      In the Core edition, detection is done by pattern detection and named-entity detection
+      that run locally, inside the deployment.
+    spec_ref: "Product capabilities > table > row 7 > Core (MIT) (local pattern and named-entity detection)"
+    spec_lines: [95, 95]
+    kind: deployment
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      With a Core build and all egress from the inspection service blocked, screen a corpus
+      that holds pattern-type items (email addresses, telephone numbers, card numbers from
+      test ranges) and entity-type items (names of people and places): both types are
+      detected, and the rates are published with sample size and a 95% confidence interval.
+    security_critical: true
+    notes: >-
+      Line 1212 names Presidio for personal data in the default bundle.
+  - id: "PRIN-114"
+    title: "Core handles detected data by redaction and by label-and-taint"
+    statement: >-
+      The Core edition provides two treatments for detected data: redaction, and
+      label-and-taint, in which the label is recorded and taint is raised.
+    spec_ref: "Product capabilities > table > row 7 > Core (MIT) (redaction, label-and-taint)"
+    spec_lines: [95, 95]
+    kind: deployment
+    components: [fast-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      With a Core build: on a route set to redact, a capture of the forwarded request holds
+      none of the seeded values. On a route set to label-and-taint the content is forwarded,
+      the decision record carries the label, and the tree's taint record carries the
+      corresponding flag, so that a later call in that tree is decided as tainted.
+    security_critical: true
+    notes: >-
+      The row names 'label-and-taint' without describing it; the reading here follows
+      principle 2, under which a detector may raise taint (line 67).
+  - id: "PRIN-115"
+    title: "Core blocks secrets"
+    statement: >-
+      The Core edition blocks secrets: content in which a secret is detected is stopped and
+      is not passed on.
+    spec_ref: "Product capabilities > table > row 7 > Core (MIT) (secret blocking)"
+    spec_lines: [95, 95]
+    kind: deployment
+    components: [fast-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      With a Core build, send a message that contains a seeded test credential in each of
+      several known formats (a cloud access key, a private key block, a bearer token) toward
+      a model and toward an external tool: each message is blocked, a capture of what was
+      forwarded never shows the credential, and a receipt records the block.
+    security_critical: true
+    notes: >-
+      Phase 3b delivers the defaults for personal data and secrets (line 2670). Release 1a
+      detects no secrets (line 2711).
+  - id: "PRIN-116"
+    title: "Enterprise adds reversible format-preserving tokenisation"
+    statement: >-
+      The Enterprise edition adds tokenisation that is reversible and format-preserving: a
+      detected value is replaced by a token that has the format of the value, and the value
+      can be restored from the token.
+    spec_ref: "Product capabilities > table > row 7 > Enterprise adds (tokenisation)"
+    spec_lines: [95, 95]
+    kind: deployment
+    components: [fast-path, engine]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, on a route set to tokenise, send a message with an email
+      address and a number: the forwarded request holds tokens that pass the same format
+      validation as the originals and holds neither original. At a destination cleared for
+      that data the originals are restored exactly.
+    security_critical: true
+    notes: >-
+      Line 1350: tokenisation is an Enterprise feature; a token has the shape of a valid
+      email address, UUID or number, is random, is bound to one tenant and session, and
+      expires. The roadmap names no phase for it (PRIN-Q20).
+  - id: "PRIN-117"
+    title: "Enterprise adds cloud DLP adapters"
+    statement: >-
+      The Enterprise edition adds adapters to cloud data loss prevention services.
+    spec_ref: "Product capabilities > table > row 7 > Enterprise adds (cloud DLP adapters)"
+    spec_lines: [95, 95]
+    kind: deployment
+    components: [fast-path, egress]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, enable an adapter against a stub of a cloud DLP service and
+      screen a message with seeded personal data: the stub is called and the labels it
+      returns appear in the verdict. Disallow the stub's processing domain for the route's
+      data: the stub is no longer called.
+    security_critical: false
+    notes: >-
+      Line 1352 names Microsoft Purview, Google Sensitive Data Protection and Amazon Bedrock
+      Guardrails, and says a cloud DLP service is called only if its processing domain is
+      allowed for the data and only through the egress enforcement point. The roadmap names
+      no phase (PRIN-Q20).
+  - id: "PRIN-118"
+    title: "Enterprise adds processing-domain matrices"
+    statement: >-
+      The Enterprise edition adds processing-domain matrices.
+    spec_ref: "Product capabilities > table > row 7 > Enterprise adds (processing-domain matrices)"
+    spec_lines: [95, 95]
+    kind: deployment
+    components: [engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, load a matrix that allows data of class C in domain X and not
+      in domain Y: a request carrying class C data is allowed toward a destination in X and
+      refused toward one in Y. Change the matrix to allow Y: the same request toward Y is
+      allowed.
+    security_critical: true
+    notes: >-
+      Phase 5 delivers the processing-domain matrix (line 2672). What Core does about
+      processing domains without a matrix is open (PRIN-Q10).
+  - id: "PRIN-119"
+    title: "Enterprise adds MNPI lists, barriers and watch-list surveillance"
+    statement: >-
+      The Enterprise edition adds the MNPI controls: MNPI lists, information barriers and
+      surveillance against a watch list.
+    spec_ref: "Product capabilities > table > row 7 > Enterprise adds (MNPI lists, barriers and watch-list surveillance)"
+    spec_lines: [95, 95]
+    kind: deployment
+    components: [engine, fast-path]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, run the three cases of PRIN-112, then send content that names
+      an entry of the watch list: the request is not blocked on that ground, and a
+      surveillance record of the match is written.
+    security_critical: true
+    notes: >-
+      Phase 5 delivers MNPI barriers and the silent watch list with its store lifecycle (line
+      2672). The test for the watch list assumes it is silent, as that line says.
+  - id: "PRIN-120"
+    title: "Capability 8: tracing uses OpenTelemetry and W3C trace context"
+    statement: >-
+      Traces are produced in OpenTelemetry form, and trace identity is carried from hop to
+      hop as W3C trace context.
+    spec_ref: "Product capabilities > table > row 8 (OpenTelemetry, W3C trace context and signed receipts) > Capability"
+    spec_lines: [96, 96]
+    kind: interface
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send a request with a W3C traceparent header through the gateway to a fixture target.
+      The spans received by an OpenTelemetry collector carry the trace identifier of that
+      header, and the request that reaches the target carries a traceparent header with the
+      same trace identifier and the gateway's span as its parent.
+    security_critical: false
+    notes: >-
+      Line 2132: trace context is carried across HTTP headers, gRPC metadata, A2A messages
+      and MCP _meta; inbound trace headers are validated, baggage is restricted to an
+      allowlist, and lineage is read from signed tokens and never from baggage. Phase 0
+      delivers tracing (line 2666).
+  - id: "PRIN-121"
+    title: "One trace covers the LLM, MCP and A2A hops of a request"
+    statement: >-
+      A request that passes through model calls, MCP tool calls and agent-to-agent calls
+      produces one trace. The spans of all three kinds of hop share a single trace
+      identifier.
+    spec_ref: "Product capabilities > table > row 8 > How TatarusGate delivers it (one trace)"
+    spec_lines: [96, 96]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Drive one request in which agent A calls a model, calls an MCP tool and sends an A2A
+      message to agent B, which calls a model. Export the spans: all of them carry one trace
+      identifier and form a single connected tree with no orphan span.
+    security_critical: false
+    notes: >-
+      The second half of this cell, a signed, hash-chained receipt per decision, is PRIN-003
+      and PRIN-037.
+  - id: "PRIN-122"
+    title: "Core includes tracing, signed receipts and the synchronous receipt log"
+    statement: >-
+      The Core edition includes tracing, signed receipts and the synchronous receipt log.
+    spec_ref: "Product capabilities > table > row 8 > Core (MIT) (tracing, signed receipts, the synchronous receipt log)"
+    spec_lines: [96, 96]
+    kind: deployment
+    components: [engine, receipt-wal, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      With a Core build and no Enterprise module: (a) spans are exported for a request; (b)
+      every decision has a signed, hash-chained receipt that verifies; (c) a high-impact call
+      writes its intent to the receipt log on the request path before dispatch, and is
+      answered with 503 when that write fails.
+    security_critical: true
+    notes: >-
+      'The synchronous receipt log' is not defined in the document; this register reads it as
+      the Receipt WAL of the Terms table (line 143, PRIN-Q17). Marked security-critical
+      because the guarantee 'no record, no action' depends on this log being present in
+      Core. Line 2122 confirms that signed, chained receipts and checkpoints are in Core.
+  - id: "PRIN-123"
+    title: "Core reconciles receipts against the mint log and the dispatch intents"
+    statement: >-
+      The Core edition reconciles receipts against two other records: the log of minted
+      tokens and the dispatch intents. A disagreement between them is found by the
+      reconciliation.
+    spec_ref: "Product capabilities > table > row 8 > Core (MIT) (reconciliation)"
+    spec_lines: [96, 96]
+    kind: behaviour
+    components: [audit-ledger, token-service, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      With a Core build, create three faults: delete the receipt of a request for which a
+      token was minted, remove the outcome of one dispatch intent, and mint a token that no
+      request matches. Run the reconciliation: it reports each of the three with its
+      operation ID.
+    security_critical: true
+    notes: >-
+      Line 2114: the ledger reconciles against the Token Service's mint log and the dispatch
+      intents, joined on the operation ID, and each mismatch raises an alert. Line 2122 says
+      reconciliation is in Core because the guarantee that everything can be proved depends
+      on it.
+  - id: "PRIN-124"
+    title: "Enterprise adds a Merkle-countersigned Audit Ledger in object-lock storage"
+    statement: >-
+      The Enterprise edition adds countersigning of the Audit Ledger: Merkle checkpoints over
+      the receipts are countersigned and kept in object-lock storage.
+    spec_ref: "Product capabilities > table > row 8 > Enterprise adds (Merkle-countersigned Audit Ledger)"
+    spec_lines: [96, 96]
+    kind: deployment
+    components: [audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      On an Enterprise deployment, after a run of decisions, read the newest checkpoint from
+      the object-lock store: the Merkle root recomputed from the exported receipts equals the
+      root in the checkpoint, and the countersignature verifies. Try to overwrite and to
+      delete the checkpoint object with the gateway's credentials and with an operator's:
+      the store refuses both.
+    security_critical: true
+    notes: >-
+      Line 389 calls the Audit Ledger a Core component, and lines 220 and 2122 place only the
+      countersigned ledger in object-lock storage and the export pipeline in Enterprise
+      (PRIN-Q17). Line 2120 puts the object-lock storage under a different administrative
+      domain from the gateway. Phase 1 delivers the Audit Ledger and checkpoints (line 2667).
+  - id: "PRIN-125"
+    title: "Enterprise adds OCSF export"
+    statement: >-
+      The Enterprise edition adds export of records in OCSF, the Open Cybersecurity Schema
+      Framework.
+    spec_ref: "Product capabilities > table > row 8 > Enterprise adds (OCSF export)"
+    spec_lines: [96, 96]
+    kind: deployment
+    components: [audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, turn the export on and produce allowed, denied and held
+      decisions. Validate every exported event against the OCSF schema: all are valid, and
+      each can be matched to a receipt by its identifier.
+    security_critical: false
+    notes: >-
+      Line 2608 places evidence export in Core, and line 2122 places 'the export pipeline' in
+      Enterprise. The roadmap names no phase for OCSF export; the phase of the Audit Ledger
+      is used (PRIN-Q20).
+  - id: "PRIN-126"
+    title: "Enterprise adds a 400-day search index"
+    statement: >-
+      The Enterprise edition adds a search index over the records that covers 400 days.
+    spec_ref: "Product capabilities > table > row 8 > Enterprise adds (400-day search index)"
+    spec_lines: [96, 96]
+    kind: deployment
+    components: [audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build with a controlled clock, index a receipt and advance the clock
+      by 399 days: a search on the receipt's operation ID returns it.
+    security_critical: false
+    notes: >-
+      Line 2120: PostgreSQL holds a searchable index. Line 2128: retention is 400 days by
+      default for receipts, approvals and approval assertions. The edition of the index is
+      stated only in this row (PRIN-Q17), and the roadmap names no phase (PRIN-Q20).
+  - id: "PRIN-127"
+    title: "Capability 9: workload identity resolves to one principal per agent"
+    statement: >-
+      A workload's identity resolves to a principal, and each agent has exactly one
+      principal. Two agents never share a principal, and one workload identity never resolves
+      to two agents.
+    spec_ref: "Product capabilities > table > row 9 (SPIFFE/SPIRE, STS and Entra identity) > How TatarusGate delivers it (one principal per agent)"
+    spec_lines: [97, 97]
+    kind: invariant
+    components: [pep, registry, controller]
+    phase: "1"
+    edition: core
+    verification: >-
+      Register agent A for a SPIFFE ID. Try to register a second agent for the same SPIFFE
+      ID, and an agent whose workload selector matches A's pods: admission refuses both.
+      Present A's identity in each supported credential format: every format resolves to the
+      same principal.
+    security_critical: true
+    notes: >-
+      Line 456 states the rule as one principal per workload and one agent per principal and
+      gives the two admission refusals. Phase 1 enforces one agent per identity at admission
+      (line 2667).
+  - id: "PRIN-128"
+    title: "An agent's principal is bound to the image digest"
+    statement: >-
+      An agent's principal is bound to the digest of its image. A workload that runs an image
+      with a different digest does not obtain that principal.
+    spec_ref: "Product capabilities > table > row 9 > How TatarusGate delivers it (bound to the image digest)"
+    spec_lines: [97, 97]
+    kind: invariant
+    components: [registry, controller, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Start the agent's workload from an image that has the registered tag and a different
+      digest: it is not issued the agent's identity, and its calls are not accepted as the
+      agent's. Start it from the image with the registered digest: it is identified as the
+      agent.
+    security_critical: true
+    notes: >-
+      Phase 2 delivers SPIRE registrations that carry each entry's image digest (line 2668).
+  - id: "PRIN-129"
+    title: "An agent's principal is bound to the pod instance"
+    statement: >-
+      An agent's identity is bound to the pod instance that runs it. What is issued to one
+      pod instance of an agent is not accepted from another instance.
+    spec_ref: "Product capabilities > table > row 9 > How TatarusGate delivers it (bound to the pod instance)"
+    spec_lines: [97, 97]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint a token for agent A on pod instance P1 and present it from pod instance P2 of the
+      same agent, which has the same image and the same SPIFFE ID: it is refused. Delete P1
+      and let it be replaced: the token bound to P1 is refused from the replacement.
+    security_critical: true
+    notes: >-
+      Phase 1 delivers tokens bound to the pod instance (line 2667).
+  - id: "PRIN-130"
+    title: "Core identity is SPIFFE/SPIRE mutual TLS 1.3 and standard OIDC"
+    statement: >-
+      The Core edition provides identity through SPIFFE and SPIRE with mutual TLS 1.3 and
+      through standard OIDC.
+    spec_ref: "Product capabilities > table > row 9 > Core (MIT)"
+    spec_lines: [97, 97]
+    kind: deployment
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      With a Core build: (a) a workload holding a SPIRE-issued identity connects to the
+      gateway with mutual TLS and the negotiated version is TLS 1.3; a client that offers
+      only TLS 1.2, and a client with no valid identity document, are refused. (b) An OIDC
+      provider that follows the standard is configured through its discovery document alone,
+      with no vendor adapter, and sign-in and token validation succeed.
+    security_critical: true
+    notes: >-
+      Phase 1 delivers SPIFFE mutual TLS 1.3 with pinned backends and tests the flows against
+      Keycloak, Entra and Okta (line 2667). Whether Entra and Okta are usable in Core through
+      standard OIDC is open (PRIN-Q18).
+  - id: "PRIN-131"
+    title: "Enterprise adds Entra Agent ID, Okta, Ping, AWS and Google Cloud STS federation adapters"
+    statement: >-
+      The Enterprise edition adds identity federation adapters for Entra Agent ID, for Okta,
+      for Ping, and for the security token services of AWS and Google Cloud.
+    spec_ref: "Product capabilities > table > row 9 > Enterprise adds"
+    spec_lines: [97, 97]
+    kind: deployment
+    components: [token-service]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, run the conformance test of each of the five adapters against
+      the provider or against recorded fixtures of it: an identity issued by the provider
+      resolves to the expected principal, and a token from the wrong issuer, tenant or
+      audience is refused.
+    security_critical: true
+    notes: >-
+      The cell reads 'Entra Agent ID, Okta, Ping, AWS and Google Cloud STS federation
+      adapters'; this entry takes 'STS' to apply to AWS and Google Cloud. Phase 1 delivers
+      Entra, Okta and cloud STS adapters (line 2667); Ping is in no phase (PRIN-Q18). Marked
+      security-critical because an adapter that resolves an identity wrongly lets one party
+      act as another.
+  - id: "PRIN-132"
+    title: "Capability 10: delegation uses RFC 8693 on-behalf-of exchange, OAuth 2.1 and OIDC"
+    statement: >-
+      Delegation is built on three standards: token exchange under RFC 8693 in its
+      on-behalf-of form, OAuth 2.1, and OIDC.
+    spec_ref: "Product capabilities > table > row 10 (RFC 8693 on-behalf-of, OAuth 2.1 and OIDC) > Capability"
+    spec_lines: [98, 98]
+    kind: interface
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the token-profile conformance suite. An RFC 8693 token-exchange request that
+      carries a subject token and an actor token returns a token whose sub is the subject and
+      whose act names the actor. The resource server behaves as an OAuth 2.1 resource server
+      and refuses the grant types that OAuth 2.1 leaves out. ID tokens from the configured
+      OIDC provider are checked for issuer, audience, signature and expiry.
+    security_critical: true
+    notes: >-
+      Phase 0 writes the token profile as a conformance suite (line 2666). Phase 1 delivers
+      the OAuth 2.1 resource server and the Token Service (line 2667). The first clause of
+      the delivery cell, an exchange at every hop, is PRIN-020. OAuth 2.1 was still an IETF
+      draft when this register was written; check its current status before relying on a
+      section number.
+  - id: "PRIN-133"
+    title: "The Token Service brokers third-party credentials that agents never read"
+    statement: >-
+      Credentials for third-party systems are brokered by the Token Service. An agent never
+      reads such a credential.
+    spec_ref: "Product capabilities > table > row 10 > How TatarusGate delivers it (brokered credentials)"
+    spec_lines: [98, 98]
+    kind: invariant
+    components: [token-service, vault, egress]
+    phase: "2"
+    edition: core
+    verification: >-
+      Store a canary credential for a third-party API fixture and have an agent call that API
+      through the gateway. The fixture receives the canary credential. A capture of
+      everything delivered to the agent (responses, headers, tool results, its environment)
+      and of the model's context never contains the canary. A direct request by the agent
+      for the raw credential is refused.
+    security_critical: true
+    notes: >-
+      Line 213: the vault adapters and the Token Vault release a short-lived third-party
+      credential at egress against a valid token or call handle. This is the mechanism behind
+      the deployment condition PRIN-012. External vault adapters arrive in Phase 2 (line
+      2668).
+  - id: "PRIN-134"
+    title: "Core includes the Token Service, high-assurance proof, call handles, vault adapters and the Token Vault"
+    statement: >-
+      Under capability 10 the Core edition includes five things: the Token Service,
+      high-assurance proof, call handles, adapters to external vaults, and the native Token
+      Vault.
+    spec_ref: "Product capabilities > table > row 10 > Core (MIT)"
+    spec_lines: [98, 98]
+    kind: deployment
+    components: [token-service, vault, shim, sandbox]
+    phase: "4"
+    edition: core
+    verification: >-
+      With a Core build and no Enterprise module: (a) a token exchange succeeds (PRIN-020);
+      (b) high-assurance proof is enforced (PRIN-053); (c) a sandboxed call obtains a
+      credentialed call through a call handle; (d) an external vault adapter releases a
+      credential at egress against a vault stub; (e) the native Token Vault stores a
+      credential and releases it at egress.
+    security_critical: true
+    notes: >-
+      The five items arrive in different phases: the Token Service and high-assurance mode in
+      Phase 1, external vault adapters in Phase 2, call handles in Phase 3a and the native
+      Token Vault in Phase 4 (lines 2667-2671). The entry carries the phase in which the list
+      is complete. Marked security-critical because the condition that credentials come only
+      from the vault (PRIN-012) needs these in Core.
+  - id: "PRIN-135"
+    title: "Enterprise adds HSM-backed multi-tenant vault federation"
+    statement: >-
+      The Enterprise edition adds vault federation that is backed by a hardware security
+      module and serves more than one tenant.
+    spec_ref: "Product capabilities > table > row 10 > Enterprise adds"
+    spec_lines: [98, 98]
+    kind: deployment
+    components: [vault, key-manager]
+    phase: "4"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build with two tenants and an HSM or an HSM emulator: a credential
+      stored for tenant A is released against tenant A's token and refused against tenant
+      B's, and the key that protects stored credentials is held in the HSM and cannot be
+      exported from it.
+    security_critical: true
+    notes: >-
+      The document gives no contract for this feature (PRIN-Q16); the check tests only the
+      plain meaning of the words. The roadmap names no phase; the phase of the native Token
+      Vault is used (PRIN-Q20).
+  - id: "PRIN-136"
+    title: "Capability 11: unmodified Envoy is integrated through its external authorization and processing filters"
+    statement: >-
+      One of the two data planes is an unmodified Envoy. TatarusGate attaches to it through
+      Envoy's own external authorization filter and external processing filter, and through
+      nothing that requires a changed Envoy.
+    spec_ref: "Product capabilities > table > row 11 (Envoy and agentgateway) > How TatarusGate delivers it"
+    spec_lines: [99, 99]
+    kind: interface
+    components: [envoy-servers, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Inspect the Envoy configuration shipped for this data plane: the only TatarusGate
+      integration points are the external authorization (ext_authz) and external processing
+      (ext_proc) filters, which point at the TatarusGate servers, and the Envoy binary is an
+      upstream release. The conformance matrix passes on plain Envoy.
+    security_critical: false
+    notes: >-
+      Line 271: an unmodified Envoy 1.40 or later runs the same Engine and trust services
+      through two standard filters. The other data plane, the thin agentgateway fork, is
+      PRIN-044. The Phase 2 exit gate runs the conformance matrix on the fork and on plain
+      Envoy (line 2668).
+  - id: "PRIN-137"
+    title: "Both open-source data planes are in the Core edition and Enterprise adds nothing"
+    statement: >-
+      There are two data planes, both open source: the thin agentgateway fork and unmodified
+      Envoy. Both are in the Core edition. The Enterprise edition adds nothing to this
+      capability.
+    spec_ref: "Product capabilities > table > row 11 > Core (MIT) and Enterprise adds"
+    spec_lines: [99, 99]
+    kind: deployment
+    components: [pep, envoy-servers]
+    phase: "2"
+    edition: core
+    verification: >-
+      Build the Core edition from the public repository alone and run the conformance matrix
+      on the fork and on plain Envoy: each data plane passes its row with no Enterprise
+      module present. Inspect the Enterprise module list: it contains no data plane.
+    security_critical: false
+  - id: "PRIN-138"
+    title: "Capability 12: all four deployment modes are in the Core edition"
+    statement: >-
+      The four deployment modes (gateway, sidecar, framework middleware and coding-agent
+      hooks) are all in the Core edition, each with the one Engine behind it.
+    spec_ref: "Product capabilities > table > row 12 (Four deployment modes) > How TatarusGate delivers it and Core (MIT)"
+    spec_lines: [100, 100]
+    kind: deployment
+    components: [pep, sidecar, middleware-adapter, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Build the Core edition from the public repository alone, deploy each of the four modes
+      on the reference deployment and run each mode's acceptance tests, including the test
+      that errors deny: all four pass with no Enterprise module present.
+    security_critical: false
+    notes: >-
+      The delivery cell restates principle 1 (PRIN-042). The Phase 4 exit gate requires that
+      errors deny in all four modes (line 2671).
+  - id: "PRIN-139"
+    title: "Core includes the signed offline workstation profile"
+    statement: >-
+      The Core edition includes the offline workstation profile, and that profile is signed.
+    spec_ref: "Product capabilities > table > row 12 > Core (MIT) (signed offline workstation profile)"
+    spec_lines: [100, 100]
+    kind: deployment
+    components: [hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      With a Core hook daemon, cut the workstation off from the gateway until the daemon
+      switches to the offline profile: a local file edit continues and a networked command is
+      denied. Replace the profile with a copy that has one byte changed, and with an unsigned
+      copy: the daemon refuses to load either.
+    security_critical: true
+    notes: >-
+      Line 319: after 15 minutes without a fresh timestamp a laptop switches to the
+      offline_local profile for up to 72 hours; local file edits and sandboxed test runs
+      continue with receipts marked offline_tainted, and every networked command, remote MCP
+      call and credentialed action is denied. Phase 4 delivers the profile (line 2671).
+  - id: "PRIN-140"
+    title: "Enterprise adds a managed hook fleet"
+    statement: >-
+      The Enterprise edition adds a managed hook fleet: central management of the tool hooks
+      installed on workstations.
+    spec_ref: "Product capabilities > table > row 12 > Enterprise adds (managed hook fleet)"
+    spec_lines: [100, 100]
+    kind: deployment
+    components: [hook-daemon]
+    phase: "4"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, enrol three workstation hook daemons under central management
+      and change their configuration from the management service: all three report the new
+      configuration with no action taken on the workstations.
+    security_critical: false
+    notes: >-
+      The document gives no contract for this feature (PRIN-Q16); the check tests only the
+      plain meaning of the words. The roadmap names no phase (PRIN-Q20).
+  - id: "PRIN-141"
+    title: "Enterprise adds device-management sync"
+    statement: >-
+      The Enterprise edition adds synchronisation with a device-management system.
+    spec_ref: "Product capabilities > table > row 12 > Enterprise adds (device-management sync)"
+    spec_lines: [100, 100]
+    kind: deployment
+    components: [hook-daemon]
+    phase: "4"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build connected to a stub of a device-management system that lists
+      three managed devices, run the synchronisation: the three devices appear in
+      TatarusGate's record of workstations. Remove one device from the stub and synchronise
+      again: the record reflects the removal.
+    security_critical: false
+    notes: >-
+      The document gives no contract for this feature, including what is synchronised and in
+      which direction (PRIN-Q16); the check tests only the plain meaning of the words. The
+      roadmap names no phase (PRIN-Q20).
+  - id: "PRIN-142"
+    title: "Enterprise adds coverage reconciliation"
+    statement: >-
+      The Enterprise edition adds coverage reconciliation: comparing what the hooks report
+      with what the gateway saw, in order to find activity that no enforcement point governs.
+    spec_ref: "Product capabilities > table > row 12 > Enterprise adds (coverage reconciliation)"
+    spec_lines: [100, 100]
+    kind: deployment
+    components: [hook-daemon, audit-ledger]
+    phase: "4"
+    edition: enterprise
+    verification: >-
+      Run two coding-agent sessions that both make model calls through the gateway, one with
+      its hooks reporting and one with its hooks disabled. Run the reconciliation of hook
+      events against the gateway's receipts for model calls: it lists the second session as
+      ungoverned and does not list the first.
+    security_critical: true
+    notes: >-
+      Line 321 describes the measure: hook events are reconciled against gateway LLM receipts
+      to find sessions that nothing governs. The Phase 4 exit gate requires hook and sidecar
+      coverage to reconcile with gateway traffic, without naming an edition (PRIN-Q19).
+  - id: "PRIN-143"
+    title: "Capability 13: persistent memory is of three kinds: procedural, episodic and semantic"
+    statement: >-
+      Persistent memory is of three kinds: procedural, episodic and semantic. The memory
+      capability covers all three.
+    spec_ref: "Product capabilities > table > row 13 (Persistent memory: procedural, episodic, semantic) > Capability"
+    spec_lines: [101, 101]
+    kind: definition
+    components: [memory-guard]
+    phase: "n/a"
+    edition: "n/a"
+    verification: >-
+      Inspect the memory configuration schema: every memory store is declared as procedural,
+      episodic or semantic. Run one governed operation of each kind (loading a skill file,
+      writing and reading a conversation history, writing and reading a vector store entry):
+      each is subject to its control.
+    security_critical: false
+    notes: >-
+      Lines 1484-1486 give examples: SKILL.md packages, AGENTS.md and editor rule files are
+      procedural; conversation events and task histories are episodic; vector stores,
+      knowledge graphs and managed memory records are semantic.
+  - id: "PRIN-144"
+    title: "Skills and rule files are scanned"
+    statement: >-
+      Skills and rule files are scanned before they are accepted for use.
+    spec_ref: "Product capabilities > table > row 13 > How TatarusGate delivers it, sentence 1 (scanned)"
+    spec_lines: [101, 101]
+    kind: behaviour
+    components: [memory-guard, registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Submit a skill package and an editor rule file that each contain a planted injected
+      instruction and a planted command that sends a credential to an external address: the
+      scan reports both findings for each file and neither file is accepted. Submit a clean
+      skill: the scan reports no finding.
+    security_critical: true
+    notes: >-
+      Line 1484: procedural memory is scanned, approved, pinned by digest and verified at
+      load. Phase 4 delivers skill scanning, pinning and the check at load (line 2671).
+  - id: "PRIN-145"
+    title: "Skills and rule files are signed and pinned"
+    statement: >-
+      Skills and rule files are signed and pinned. A skill or rule file whose content does
+      not match its pin, or whose signature does not verify, is not loaded.
+    spec_ref: "Product capabilities > table > row 13 > How TatarusGate delivers it, sentence 1 (signed and pinned)"
+    spec_lines: [101, 101]
+    kind: behaviour
+    components: [memory-guard, registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      Approve a skill and load it: it loads. Change one byte of its file and load it again:
+      the load is refused because the content no longer matches the pin. Present a skill with
+      a matching pin and an invalid signature: the load is refused.
+    security_critical: true
+    notes: >-
+      Principle 7 requires skills to be pinned by digest to what reviewers approved
+      (PRIN-072).
+  - id: "PRIN-146"
+    title: "Every memory read and write passes the memory guard"
+    statement: >-
+      Reads from persistent memory and writes to it pass through a memory guard. A read or a
+      write that has not passed the guard does not reach the memory store.
+    spec_ref: "Product capabilities > table > row 13 > How TatarusGate delivers it, sentence 2 (memory guard)"
+    spec_lines: [101, 101]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Through a governed agent, make 100 writes and 100 reads against an episodic store and a
+      semantic store: the memory guard records 200 decisions and each has a receipt. From the
+      agent's pod, try to reach the memory store directly, around the guard: the attempt
+      fails.
+    security_critical: true
+    notes: >-
+      Phase 4 delivers the memory guard with owner scopes and trust partitions, in its own
+      database (line 2671).
+  - id: "PRIN-147"
+    title: "The memory guard keeps curated and scratchpad partitions separate"
+    statement: >-
+      Memory behind the guard is held in two partitions, curated and scratchpad, and the
+      guard keeps them separate: an entry of one partition is never returned as an entry of
+      the other.
+    spec_ref: "Product capabilities > table > row 13 > How TatarusGate delivers it, sentence 2 (partitions)"
+    spec_lines: [101, 101]
+    kind: behaviour
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write an entry to the scratchpad partition and an entry to the curated partition. A
+      read of the curated partition never returns the scratchpad entry, under any query, and
+      the scratchpad entry is returned from scratchpad labelled Zone 3. The Phase 4 exit gate
+      requires that memory partitions hold under attack.
+    security_critical: true
+    notes: >-
+      Line 1511: the curated partition has a Zone 2 ceiling and the scratchpad partition is
+      Zone 3.
+  - id: "PRIN-148"
+    title: "The memory capability is entirely in the Core edition"
+    statement: >-
+      All of capability 13 as described is in the Core edition: scanning, signing and pinning
+      of skills and rule files, and the memory guard with its curated and scratchpad
+      partitions.
+    spec_ref: "Product capabilities > table > row 13 > Core (MIT)"
+    spec_lines: [101, 101]
+    kind: deployment
+    components: [memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Build the Core edition from the public repository alone and run the tests for PRIN-144,
+      PRIN-145, PRIN-146 and PRIN-147: all pass with no Enterprise module present.
+    security_critical: false
+  - id: "PRIN-149"
+    title: "Enterprise adds a data-subject erasure orchestrator"
+    statement: >-
+      The Enterprise edition adds an orchestrator that carries out the erasure of a data
+      subject's entries from persistent memory.
+    spec_ref: "Product capabilities > table > row 13 > Enterprise adds"
+    spec_lines: [101, 101]
+    kind: deployment
+    components: [memory-guard]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, store entries about data subject S and about another subject in
+      three memory partitions behind provider stubs, then request erasure of S: the delete
+      path of each provider is called, no entry about S remains in any partition, and the
+      other subject's entries are untouched.
+    security_critical: false
+    notes: >-
+      Line 1541: a data subject maps to every partition, the guard calls each provider's
+      delete path, and the orchestrator is an Enterprise feature. Phase 5 delivers it (line
+      2672).
+  - id: "PRIN-150"
+    title: "Operations: Core includes revocation within a cluster"
+    statement: >-
+      The Core edition includes the kill switch within a cluster: a kill issued in a cluster
+      takes effect in that cluster.
+    spec_ref: "Product capabilities > table > Operations row > Core (MIT) (revocation within a cluster)"
+    spec_lines: [102, 102]
+    kind: deployment
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      On a single-cluster Core deployment with no Enterprise module, the continuous kill
+      drill meets the bound of PRIN-035 and the mint-time check of PRIN-034 passes.
+    security_critical: true
+    notes: >-
+      Line 1770: a deployment without the global tier has no channel between clusters, each
+      cluster's Revocation service is the authority for its own list, and a kill has to be
+      issued in every cluster it should reach.
+  - id: "PRIN-151"
+    title: "Core enforces two-person rules by signature"
+    statement: >-
+      The Core edition includes the two-person rules, and it enforces them by signature: a
+      change that falls under a two-person rule takes effect only when it carries valid
+      signatures from two different people.
+    spec_ref: "Product capabilities > table > Operations row > Core (MIT) (two-person rules)"
+    spec_lines: [102, 102]
+    kind: deployment
+    components: [engine, controller, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a Core build and no console, submit a change that falls under a two-person rule,
+      such as a Registry grant, three times: with one signature, with two signatures made by
+      the same person, and with valid signatures from two different authorised people. Only
+      the third takes effect. Write the first two straight into the configuration store,
+      around the API: the Engine and the controller both refuse to act on them.
+    security_critical: true
+    notes: >-
+      Line 2171: the two-person rules are in Core, where the Engine and the controller check
+      both signatures, and the console is a front end to them. Phase 2 delivers grants signed
+      by two reviewers (line 2668). Which changes fall under a two-person rule is defined in
+      the administration section, in another register file.
+  - id: "PRIN-152"
+    title: "Enterprise adds multi-cluster revocation through the global tier"
+    statement: >-
+      The Enterprise edition adds revocation across clusters: a global tier carries a kill
+      issued in one cluster to the other clusters.
+    spec_ref: "Product capabilities > table > Operations row > Enterprise adds (multi-cluster revocation)"
+    spec_lines: [102, 102]
+    kind: deployment
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      On an Enterprise deployment of two clusters joined by the global tier, issue a kill in
+      cluster A only: cluster B enforces it within the bound of PRIN-036. On a Core
+      deployment of two clusters, issue a kill in cluster A only: cluster B does not enforce
+      it until the kill is also issued in B.
+    security_critical: true
+    notes: >-
+      Line 1770 names the global tier as the Enterprise component behind multi-cluster
+      revocation. Phase 2 delivers the global revocation tier and partition mode (line 2668).
+      What a Core deployment with several clusters may claim is open (PRIN-Q3).
+  - id: "PRIN-153"
+    title: "Enterprise adds a two-person administration console"
+    statement: >-
+      The Enterprise edition adds an administration console through which the two-person
+      rules are operated.
+    spec_ref: "Product capabilities > table > Operations row > Enterprise adds (two-person administration console)"
+    spec_lines: [102, 102]
+    kind: deployment
+    components: [console]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      In an Enterprise build, one administrator proposes and signs a change in the console:
+      nothing changes. A second administrator reviews and signs it: the change takes effect.
+      The same administrator signing twice from two sessions does not make the change take
+      effect, because the signatures are checked as in PRIN-151.
+    security_critical: false
+    notes: >-
+      Line 2171: the console is an Enterprise component and a front end to the two-person
+      rules, which Core enforces. The roadmap names no phase for the console; Phase 2, where
+      two-reviewer grants first appear, is used (PRIN-Q20).
+  - id: "PRIN-154"
+    title: "Enterprise adds the FIPS Linux build"
+    statement: >-
+      The Enterprise edition adds a FIPS build, which is provided for Linux.
+    spec_ref: "Product capabilities > table > Operations row > Enterprise adds (the FIPS Linux build)"
+    spec_lines: [102, 102]
+    kind: deployment
+    components: [release-pipeline]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the Enterprise release artefacts: a FIPS build exists as a separate build, for
+      Linux targets and for no other operating system. Its cryptographic inventory shows that
+      it links the FIPS module named in the release notes. The regression pack passes on the
+      FIPS build, as the Phase 5 exit gate requires.
+    security_critical: false
+    notes: >-
+      Lines 2540-2544: the FIPS build is a separate build and not a run-time switch, it uses
+      the AWS-LC FIPS module pinned to a version that holds a certificate, FIPS builds are
+      Linux only, and using a validated module does not make TatarusGate a validated product.
+      Phase 5 delivers the build (line 2672).
+

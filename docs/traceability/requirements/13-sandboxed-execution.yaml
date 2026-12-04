@@ -1,0 +1,1598 @@
+# Requirements register: Sandboxed execution.
+# Source: TatarusGate architecture specification (converted markdown), lines 1574 to 1627.
+# Line numbers in spec_lines and in notes refer to that converted file.
+schema_version: 1
+section: "Sandboxed execution"
+prefix: "SBX"
+spec_lines: [1574, 1627]
+issues:
+  - id: "SBX-Q1"
+    description: >-
+      The section forbids the proxy from spawning a tool server "in every mode, standalone
+      included" and says no MCP server or agent-written code runs inside an enforcement point, but
+      names no roadmap phase for either rule. Phase 0 runs the thin fork and unmodified upstream
+      on the reference rig (line 2666), and upstream starts stdio servers as child processes of
+      the proxy. The HTTP shim that replaces that behaviour arrives with sandbox pods in Phase 3a
+      (line 2669).
+    spec_lines: [1576, 1592]
+    impact: >-
+      An implementer cannot tell whether the fork must disable stdio child processes from its
+      first build in Phase 0 (so stdio servers are unsupported until Phase 3a) or only from Phase
+      3a. This register places the prohibition in Phase 0, the earliest phase in which the
+      enforcement point exists.
+  - id: "SBX-Q2"
+    description: >-
+      Outbound streams from a sandbox are scanned for secrets and for gateway-issued tokens. The
+      section does not say what the egress enforcement point does on a hit (cut the stream, block
+      the request, redact, or only raise a finding), which detector is used, or what reason string
+      or receipt records it. Line 2711 says that in Release 1a nothing detects or redacts personal
+      data or secrets, yet sandbox pods ship in Phase 3a (Release 1a) and defaults for secrets
+      ship in Phase 3b (line 2670).
+    spec_lines: [1600, 1600]
+    impact: >-
+      The phase in which the secret scan on sandbox egress must exist is undecidable (3a with the
+      sandbox, or 3b with secret detection), and a conformance test cannot assert the outcome of a
+      hit. This register places the secret scan in Phase 3b and the scan for gateway-issued tokens
+      in Phase 3a.
+  - id: "SBX-Q3"
+    description: >-
+      Under bearer_swap and native propagation the server presents a call handle, which is itself
+      a gateway-issued token, on its outbound request toward the egress enforcement point. The
+      rule that outbound streams are scanned for gateway-issued tokens does not say how the
+      presented handle is distinguished from a token being exfiltrated in a request body or to a
+      different destination.
+    spec_lines: [1600, 1618]
+    impact: >-
+      The scanner's exemption for a legitimately presented handle cannot be specified, so either
+      bearer_swap and native calls would be flagged or a handle hidden in a payload could pass.
+  - id: "SBX-Q4"
+    description: >-
+      The per-call deadline and the handle lifetime are given as 30 seconds "by default", with no
+      setting name, no statement of where the default is overridden (Registry entry, route or
+      profile), and no minimum or maximum. The value is not marked as proposed. The quotas on CPU,
+      memory and processes are required but no values or setting names are given.
+    spec_lines: [1587, 1608]
+    impact: >-
+      The reference sandbox profile cannot be written with concrete quota values, and a test
+      cannot assert the bounds within which an operator may change the 30-second deadline.
+  - id: "SBX-Q5"
+    description: >-
+      The isolation rules use three categories without defining them: "third-party code" (Kata),
+      "first-party code" (gVisor) and "untrusted code" (stays on Kata pools). The fallback profile
+      is accepted for third-party servers "written in interpreted languages", but the section does
+      not say who classifies a server, where the classification is recorded (for example the
+      sandbox profile in the Registry entry), or how a server in an interpreted language that
+      loads native extensions is treated.
+    spec_lines: [1584, 1585]
+    impact: >-
+      Admission cannot decide deterministically which runtime class a given third-party server may
+      use on a cluster without nested virtualisation, and a test for the fallback rule has no
+      defined classification input.
+  - id: "SBX-Q6"
+    description: >-
+      "Each pod has its own SPIFFE ID" can mean one SPIFFE ID per server workload (the Registry
+      entry records the workload's SPIFFE ID, line 1014) or a distinct ID per pod replica. Under
+      proxy_shim, load is met by adding pods, and a call handle is bound to "the server pod's
+      SVID".
+    spec_lines: [1586, 1608]
+    impact: >-
+      Whether a handle minted for one replica is refused when presented by another replica of the
+      same server depends on this reading, as does the SPIRE registration scheme for sandbox pods.
+  - id: "SBX-Q7"
+    description: >-
+      The egress enforcement point is the pod's only DNS resolver and resolves a name only after
+      the egress rule allows it. The section does not say what a sandbox receives for a name the
+      rule does not allow (a refused query, a not-found answer, or no answer), or whether the
+      refusal raises a finding.
+    spec_lines: [1588, 1598]
+    impact: >-
+      The observable result of a denied lookup cannot be asserted in a conformance test, and DNS
+      tunnelling detection has no defined signal.
+  - id: "SBX-Q8"
+    description: >-
+      The operation template describes the method, host, path pattern and argument positions of
+      the outbound request, and the shim presents the handle in Proxy-Authorization. The section
+      does not say how the egress enforcement point sees the method, path and body of a request
+      that the server sends over TLS to the upstream origin (termination at the egress point with
+      a trust anchor installed in the pod, plain HTTP from the pod to the egress point, or another
+      scheme). The same visibility is needed for the path or account pin on shared hosts and for
+      the scan of outbound streams.
+    spec_lines: [1598, 1616]
+    impact: >-
+      The transport between a sandbox and the egress enforcement point cannot be designed, and
+      template matching, path pinning and stream scanning are untestable until it is fixed.
+  - id: "SBX-Q9"
+    description: >-
+      The format of a call handle is not given here: its encoding, claim names, signature
+      algorithm, the key that signs it, and how the binding to the pod's SVID is expressed and
+      checked. For bearer_swap the inbound header is implied to be Authorization and for
+      proxy_shim it is Proxy-Authorization, but for native no header or field is named. How the
+      egress enforcement point learns that a call is still open or has ended is not stated.
+    spec_lines: [1606, 1618]
+    impact: >-
+      The Token Service, the shim, the SDK and the egress enforcement point cannot interoperate
+      from this section alone, and the check that a credential is injected only while the call is
+      open has no defined source of truth.
+  - id: "SBX-Q10"
+    description: >-
+      A handle is used once unless the Registry entry sets maxUses higher. The default is implied
+      to be 1 but is not written as a default, no upper bound is given, and the section does not
+      say whether every use must match the same approved values or how the use count is kept
+      consistent across several egress enforcement point replicas.
+    spec_lines: [1610, 1610]
+    impact: >-
+      A replay of the same matching request through a second egress replica may or may not be
+      refused, depending on an unstated consistency rule.
+  - id: "SBX-Q11"
+    description: >-
+      The reservation rule applies to a request that matches the method, host and path pattern of
+      "any template". The scope is not stated: every template in the Registry, the templates of
+      the same server, or the templates for the same origin and tenant. The refusal raises a
+      finding "against the server's entry", which is read here as the entry of the server that
+      sent the request. No reason string or status is given for the refusal, and the treatment of
+      two templates with overlapping path patterns is undefined.
+    spec_lines: [1610, 1610]
+    impact: >-
+      The egress matcher cannot be implemented without knowing which templates it must load for a
+      given pod, and a low-impact tool on one server could be refused because of an unrelated
+      server's template.
+  - id: "SBX-Q12"
+    description: >-
+      Under bearer_swap and native propagation, concurrency is "as the server allows", so several
+      handles for different users can be live in one pod at once. The section explains why serial
+      execution makes the binding sound under proxy_shim but does not say what stops a server in
+      the other two modes from attaching one user's handle to a request built from another user's
+      call, beyond the origin pin and, for high-impact tools, the operation template.
+    spec_lines: [1614, 1620]
+    impact: >-
+      The admission criteria for bearer_swap (which third-party servers may use it, and for which
+      action classes) cannot be decided, and the cross-user exposure in those modes is neither
+      closed nor recorded as accepted.
+  - id: "SBX-Q13"
+    description: >-
+      A sandbox "started for that txn alone" is terminated when the txn is revoked. The section
+      does not describe when a sandbox is started per txn rather than shared, how that is recorded,
+      or what happens to a shared pod whose open call is ended (for example whether the pod is
+      restarted to discard in-memory state). No time bound is given here for a kill to reach the
+      sandbox.
+    spec_lines: [1602, 1602]
+    impact: >-
+      The controller cannot decide which pods to terminate on a txn revocation, and the kill drill
+      has no sandbox-specific figure to measure against.
+  - id: "SBX-Q14"
+    description: >-
+      Code Mode is deferred with no phase, and its per-script caps on calls, bytes, memory and
+      time have no values or setting names. The sandbox operator "follows later" with no phase.
+      Phase 3a also delivers a "hardened fetch client" alongside sandbox pods (line 2669), which
+      this section does not describe.
+    spec_lines: [1622, 1626]
+    impact: >-
+      Code Mode and the operator cannot be scheduled or tested, and this register assigns them to
+      post-r2 by inference from "deferred" and "later".
+  - id: "SBX-Q15"
+    description: >-
+      A high-impact tool with no operation template is admitted only as first-party code with a
+      verified AgentBOM. AgentBOM verification arrives in Phase 5, and line 2715 says such a tool
+      is not admitted until Release 2. The section does not say how the Registry refuses such an
+      entry in Releases 1a and 1b (at publish, at admission, or at the first call) or with what
+      reason.
+    spec_lines: [1610, 1610]
+    impact: >-
+      The refusal point and its error for a template-less high-impact tool before Release 2 are
+      undefined.
+requirements:
+  - id: "SBX-001"
+    title: "No MCP server runs inside an enforcement point"
+    statement: >-
+      An enforcement point never hosts an MCP server in its own process, container or pod. An MCP
+      server always runs outside the enforcement point.
+    spec_ref: "Sandboxed execution > introduction"
+    spec_lines: [1576, 1576]
+    kind: invariant
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Configure a route to a stdio MCP server in each deployment mode, send a tool call and list
+      the processes and containers of the enforcement point: no MCP server process is a child of,
+      or co-located in the container of, the enforcement point, and the build contains no enabled
+      code path that starts one.
+    security_critical: true
+    notes: "No phase is named; placed in Phase 0, where the enforcement point first exists. See SBX-Q1."
+  - id: "SBX-002"
+    title: "No agent-written code runs inside an enforcement point"
+    statement: >-
+      An enforcement point never executes code written or generated by an agent. It contains no
+      facility that interprets or runs such code in its own process, container or pod.
+    spec_ref: "Sandboxed execution > introduction"
+    spec_lines: [1576, 1576]
+    kind: invariant
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send a request whose payload contains a script and asks for it to be executed, in each
+      deployment mode, and inspect the enforcement point with process tracing: it starts no
+      interpreter or child process, and an inventory of the enforcement point image lists no
+      enabled code-execution feature.
+    security_critical: true
+    notes: "No phase is named; placed in Phase 0. See SBX-Q1. Line 2068 restates this as no interpreter inside an enforcement point."
+  - id: "SBX-003"
+    title: "Tool servers run in pods of their own"
+    statement: >-
+      Every tool server runs in a pod that is separate from every enforcement point and is
+      dedicated to that server.
+    spec_ref: "Sandboxed execution > introduction"
+    spec_lines: [1576, 1576]
+    kind: deployment
+    components: [sandbox, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      On the reference deployment, list the pods that back each registered tool server: each
+      server has its own pod, and no such pod contains an enforcement point container or a second
+      tool server.
+    security_critical: true
+  - id: "SBX-004"
+    title: "Generated code, when supported, runs in a separate sandbox that reaches tools only through the gateway"
+    statement: >-
+      When execution of generated code is supported, that code runs in a sandbox separate from
+      enforcement points and from tool servers, and the only way it can reach a tool is through
+      the gateway.
+    spec_ref: "Sandboxed execution > introduction"
+    spec_lines: [1576, 1576]
+    kind: behaviour
+    components: [sandbox, pep]
+    phase: "post-r2"
+    edition: core
+    verification: >-
+      From inside a code sandbox, attempt a direct connection to a tool server's pod address and
+      to its upstream origin: both are refused at the network layer, and the same tool call sent
+      to the gateway produces a decision receipt.
+    security_critical: true
+    notes: "Generated-code execution (Code Mode) is deferred with no phase named; see SBX-079 to SBX-081 and SBX-Q14."
+  - id: "SBX-005"
+    title: "The sandbox is the boundary for code execution; parsing, scans and model audits only advise"
+    statement: >-
+      Confinement of executed code rests on the sandbox alone. Command parsing, static scans and
+      model audits are advisory signals: the product never relies on any of them as the control
+      that confines a hostile command, and a command that all three pass is still confined by the
+      sandbox.
+    spec_ref: "Sandboxed execution > introduction"
+    spec_lines: [1578, 1578]
+    kind: invariant
+    components: [sandbox, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run the shell-parser evasion corpus through a sandboxed command tool with the parser, the
+      static scan and the model audit each forced to return allow: every command that attempts to
+      read a credential, write outside permitted paths or reach an unlisted destination fails at
+      the sandbox, as shown by the sandbox and egress logs.
+    security_critical: true
+    notes: "The Phase 3a exit gate (line 2669) requires shell-parser evasion to be contained by the sandbox."
+  - id: "SBX-006"
+    title: "Definition: the five controls that confine a hostile command"
+    statement: >-
+      The controls that confine a hostile command are exactly these five: the isolation runtime,
+      the system-call filter, the read-only filesystem, the absence of credentials in the sandbox,
+      and an egress path that cannot be bypassed.
+    spec_ref: "Sandboxed execution > introduction"
+    spec_lines: [1578, 1578]
+    kind: definition
+    components: [sandbox, egress]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the reference sandbox profile and its documentation: each of the five controls is
+      present as a distinct, named setting, and the documentation lists no other control as a
+      confinement boundary for code execution.
+    security_critical: true
+  - id: "SBX-007"
+    title: "Each MCP server runs in one pod under a hardened runtime class"
+    statement: >-
+      Each MCP server, including a stdio server, runs in one pod of its own, and that pod is
+      scheduled under a hardened runtime class.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Isolation"
+    spec_lines: [1584, 1584]
+    kind: deployment
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For every sandboxed MCP server on the reference deployment, read the pod specification:
+      runtimeClassName is set to a hardened class from the reference profile, and a pod submitted
+      to a sandbox namespace with no runtime class or with the default runtime is refused at
+      admission.
+    security_critical: true
+  - id: "SBX-008"
+    title: "Third-party code runs under Kata Containers, a microVM"
+    statement: >-
+      A pod that runs third-party code uses the Kata Containers runtime class, which isolates the
+      pod in a microVM.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Isolation"
+    spec_lines: [1584, 1584]
+    kind: deployment
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register a third-party MCP server and inspect its pod: the runtime class is the Kata class
+      and the node reports a microVM for the pod. Submitting the same server with the gVisor class
+      on a cluster where Kata is available is refused.
+    security_critical: true
+    notes: "The fallback where nested virtualisation is unavailable is in SBX-011 to SBX-013."
+  - id: "SBX-009"
+    title: "First-party code runs under gVisor, a user-space kernel"
+    statement: >-
+      A pod that runs first-party code uses the gVisor runtime class, which places a user-space
+      kernel between the code and the host kernel.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Isolation"
+    spec_lines: [1584, 1584]
+    kind: deployment
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register a first-party MCP server and inspect its pod: the runtime class is the gVisor
+      class, and a system call issued in the pod is observed to be served by the gVisor kernel and
+      not by the host kernel.
+    security_critical: true
+  - id: "SBX-010"
+    title: "A shim turns stdio into Streamable HTTP"
+    statement: >-
+      A stdio MCP server is fronted by a shim that converts its stdio transport into Streamable
+      HTTP, so the gateway speaks Streamable HTTP to the server's pod.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Isolation"
+    spec_lines: [1584, 1584]
+    kind: interface
+    components: [shim, sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Deploy a stdio-only MCP server in a sandbox pod and call one of its tools through the
+      gateway: a packet capture between gateway and pod shows Streamable HTTP, the server process
+      receives the request on stdin and its stdout reply is returned to the caller.
+    security_critical: false
+  - id: "SBX-011"
+    title: "Fallback profile: gVisor with user namespaces, AppArmor and seccomp on dedicated, tainted nodes"
+    statement: >-
+      Where nested virtualisation is unavailable, the fallback sandbox profile is gVisor combined
+      with user namespaces, AppArmor and seccomp, and the pods run on worker nodes that are
+      dedicated to sandboxes and carry a taint.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Where nested virtualisation is unavailable"
+    spec_lines: [1585, 1585]
+    kind: deployment
+    components: [sandbox, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      On a cluster with no Kata node pool, deploy a server under the fallback profile and inspect
+      the pod and node: the runtime class is gVisor, a user namespace is in use, an AppArmor
+      profile and a seccomp profile are applied, the node is tainted, and no workload without the
+      matching toleration is scheduled on it.
+    security_critical: true
+  - id: "SBX-012"
+    title: "The fallback profile is accepted only for third-party servers written in interpreted languages"
+    statement: >-
+      Among third-party servers, the fallback profile is accepted only for those written in
+      interpreted languages.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Where nested virtualisation is unavailable"
+    spec_lines: [1585, 1585]
+    kind: deployment
+    components: [sandbox, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit two third-party servers for the fallback profile, one classified as interpreted and
+      one as a native binary: the first is admitted under the fallback profile and the second is
+      refused it.
+    security_critical: true
+    notes: "How a server is classified as interpreted is not defined; see SBX-Q5."
+  - id: "SBX-013"
+    title: "Native binaries and untrusted code stay on Kata pools"
+    statement: >-
+      A server that is a native binary, and any untrusted code, is scheduled only on Kata node
+      pools, also where the fallback profile is in use for other servers.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Where nested virtualisation is unavailable"
+    spec_lines: [1585, 1585]
+    kind: deployment
+    components: [sandbox, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      On a cluster with no Kata node pool, try to schedule a third-party native-binary server: it
+      is not scheduled under the fallback profile and stays pending or is refused until a Kata
+      pool exists.
+    security_critical: true
+    notes: "The text notes that many managed Kubernetes services offer microVMs only on bare-metal node pools. The term untrusted code is not defined; see SBX-Q5."
+  - id: "SBX-014"
+    title: "Each sandbox pod has its own SPIFFE ID"
+    statement: >-
+      Every MCP server pod holds a SPIFFE ID of its own and shares it with no other server.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Identity"
+    spec_lines: [1586, 1586]
+    kind: deployment
+    components: [sandbox, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Fetch the SVID issued to each of two different sandboxed servers: the SPIFFE IDs differ, and
+      a pod of one server cannot obtain an SVID for the other server's ID.
+    security_critical: true
+    notes: "Whether the ID is per server workload or per pod replica is ambiguous; see SBX-Q6."
+  - id: "SBX-015"
+    title: "A sandbox pod has a read-only root filesystem"
+    statement: >-
+      The root filesystem of every MCP server pod is mounted read-only.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Limits"
+    spec_lines: [1587, 1587]
+    kind: deployment
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      In a sandbox pod, attempt to create a file under the root filesystem: the write fails with a
+      read-only filesystem error, and a pod specification without readOnlyRootFilesystem set to
+      true is refused in a sandbox namespace.
+    security_critical: true
+  - id: "SBX-016"
+    title: "A sandbox pod has no Linux capabilities"
+    statement: >-
+      Every MCP server pod runs with all Linux capabilities dropped and none added.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Limits"
+    spec_lines: [1587, 1587]
+    kind: deployment
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Read the capability sets of the server process in a sandbox pod: the effective, permitted
+      and bounding sets are empty, and a pod specification that adds any capability is refused in
+      a sandbox namespace.
+    security_critical: true
+  - id: "SBX-017"
+    title: "A sandbox pod has no service-account token"
+    statement: >-
+      No Kubernetes service-account token is mounted in, or otherwise available to, an MCP server
+      pod.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Limits"
+    spec_lines: [1587, 1587]
+    kind: deployment
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      In a sandbox pod, look for a token under the standard service-account mount path and inspect
+      the pod specification: no token file exists, automatic token mounting is off, and no
+      projected token volume is present.
+    security_critical: true
+  - id: "SBX-018"
+    title: "A sandbox pod runs under a seccomp profile"
+    statement: >-
+      Every MCP server pod runs under a seccomp system-call filter.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Limits"
+    spec_lines: [1587, 1587]
+    kind: deployment
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Read the seccomp mode of the server process in a sandbox pod: it is in filter mode, a system
+      call outside the profile is refused, and a pod with an unconfined seccomp profile is refused
+      in a sandbox namespace.
+    security_critical: true
+  - id: "SBX-019"
+    title: "A sandbox pod has quotas on CPU, memory and processes"
+    statement: >-
+      Every MCP server pod carries a quota on CPU, a quota on memory and a quota on the number of
+      processes.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Limits"
+    spec_lines: [1587, 1587]
+    kind: limit
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      In a sandbox pod, run a fork bomb, a memory allocator and a CPU spinner in turn: process
+      creation stops at the process quota, the allocator is stopped at the memory quota, CPU use
+      is throttled at the CPU quota, and other pods on the node are unaffected.
+    security_critical: false
+    notes: "No quota values are given; see SBX-Q4."
+  - id: "SBX-020"
+    title: "Each call to a sandboxed server has a 30-second deadline by default"
+    statement: >-
+      Every call to a sandboxed MCP server has a deadline, and the default deadline is 30 seconds.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Limits"
+    spec_lines: [1587, 1587]
+    kind: limit
+    components: [sandbox, pep]
+    phase: "3a"
+    edition: core
+    tunables:
+      callDeadline: "30 seconds by default (the specification gives no setting name)"
+    verification: >-
+      With default settings, call a sandboxed tool that sleeps for 40 seconds: the call is ended
+      at 30 seconds and the caller receives a deadline error. A tool that replies in 29 seconds
+      succeeds.
+    security_critical: false
+    notes: "The setting name callDeadline is this register's placeholder, not the specification's; see SBX-Q4."
+  - id: "SBX-021"
+    title: "A sandbox pod's network is default-deny"
+    statement: >-
+      Network policy for every MCP server pod denies all traffic by default.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Network"
+    spec_lines: [1588, 1588]
+    kind: deployment
+    components: [sandbox, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From a sandbox pod, attempt connections to another pod, to the Kubernetes API server, to the
+      node address, to the cloud metadata address and to a public address: every attempt fails at
+      the network layer.
+    security_critical: true
+  - id: "SBX-022"
+    title: "A sandbox pod's only egress is through the egress enforcement point"
+    statement: >-
+      The only outbound destination a sandbox pod can reach is the egress enforcement point. All
+      traffic that leaves the pod for anywhere else passes through it.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Network"
+    spec_lines: [1588, 1588]
+    kind: deployment
+    components: [sandbox, egress, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From a sandbox pod, connect directly to an origin its Registry entry permits, bypassing the
+      egress enforcement point: the connection fails. The same request sent through the egress
+      enforcement point succeeds and is logged there.
+    security_critical: true
+  - id: "SBX-023"
+    title: "The egress enforcement point is the sandbox pod's only DNS resolver"
+    statement: >-
+      A sandbox pod resolves names only through the egress enforcement point. No other DNS
+      resolver is reachable from the pod.
+    spec_ref: "Sandboxed execution > MCP servers, including stdio servers > Network"
+    spec_lines: [1588, 1588]
+    kind: deployment
+    components: [sandbox, egress, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      In a sandbox pod, read the resolver configuration and send DNS queries over UDP and TCP port
+      53 to the cluster DNS service and to a public resolver: the configured resolver is the
+      egress enforcement point and the queries to the other resolvers get no answer.
+    security_critical: true
+  - id: "SBX-024"
+    title: "The proxy never spawns a tool server, in every mode including standalone"
+    statement: >-
+      TatarusGate disables upstream's behaviour of starting stdio servers as child processes of
+      the proxy. The proxy never starts a tool server process in any deployment mode, and
+      standalone mode is no exception.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > The proxy never spawns a tool server"
+    spec_lines: [1592, 1592]
+    kind: invariant
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Load, in the Kubernetes mode and in standalone mode, a configuration that declares a stdio
+      backend with a command line as upstream accepts it: the configuration is rejected or the
+      backend is refused, and process tracing shows that the proxy executes no child process.
+    security_critical: true
+    notes: "No phase is named; placed in Phase 0, where the fork first exists. See SBX-Q1. Line 1030 states the same rule under Transports."
+  - id: "SBX-025"
+    title: "A standalone site runs a stdio server behind the same HTTP shim in a separate container"
+    statement: >-
+      In a standalone deployment a stdio server runs in a container separate from the proxy, behind
+      the same HTTP shim that sandbox pods use.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > The proxy never spawns a tool server"
+    spec_lines: [1592, 1592]
+    kind: deployment
+    components: [shim, sandbox, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Follow the standalone installation for a stdio server: the server and shim start in their
+      own container, the proxy reaches the server over Streamable HTTP, and the server process is
+      not in the proxy's container or process tree.
+    security_critical: true
+  - id: "SBX-026"
+    title: "Sandbox images are pulled by digest"
+    statement: >-
+      The image of every sandbox is referenced and pulled by its digest, not by a mutable tag.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > Verified before scheduling"
+    spec_lines: [1594, 1594]
+    kind: deployment
+    components: [sandbox, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit a sandbox pod whose image is referenced by tag only: it is refused before scheduling.
+      The same pod referenced by digest is accepted, and the running image's digest equals the one
+      in the specification.
+    security_critical: true
+  - id: "SBX-027"
+    title: "A sandbox image's Sigstore signature is checked before scheduling"
+    statement: >-
+      Before a sandbox pod is scheduled, the Sigstore signature of its image is verified. A pod
+      whose image signature does not verify is not scheduled.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > Verified before scheduling"
+    spec_lines: [1594, 1594]
+    kind: behaviour
+    components: [sandbox, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit sandbox pods with an unsigned image and with an image signed by a key outside the
+      trusted set: neither is scheduled and no container starts. A correctly signed image is
+      scheduled.
+    security_critical: true
+  - id: "SBX-028"
+    title: "A sandbox image's build provenance is checked before scheduling"
+    statement: >-
+      Before a sandbox pod is scheduled, the build provenance of its image is verified. A pod whose
+      image has no provenance, or provenance that does not verify, is not scheduled.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > Verified before scheduling"
+    spec_lines: [1594, 1594]
+    kind: behaviour
+    components: [sandbox, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit a sandbox pod whose image is correctly signed but has no provenance attestation, and
+      one whose attestation has been altered: neither is scheduled. An image with valid provenance
+      is scheduled.
+    security_critical: true
+  - id: "SBX-029"
+    title: "No credentials exist inside a sandbox"
+    statement: >-
+      A sandbox holds no credential for any upstream system: none in its environment, its files,
+      its mounted volumes or the messages it receives.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > No credentials inside the sandbox"
+    spec_lines: [1596, 1596]
+    kind: invariant
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      During a credentialed call, dump the environment, the filesystem and the process memory of
+      the server pod and search them for the upstream credential used at egress: it is not found.
+      The pod specification mounts no secret that holds an upstream credential.
+    security_critical: true
+    notes: "The call handle a server may hold under bearer_swap or native is a gateway-issued handle, not the upstream credential."
+  - id: "SBX-030"
+    title: "The egress enforcement point injects credentials on the outbound connection"
+    statement: >-
+      The credential a sandboxed server's upstream request needs is added by the egress enforcement
+      point on the outbound connection, after the request has left the sandbox.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > No credentials inside the sandbox"
+    spec_lines: [1596, 1596]
+    kind: behaviour
+    components: [egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Capture a credentialed call on both sides of the egress enforcement point: the request
+      leaving the pod carries no upstream credential, and the request arriving at a test origin
+      carries it.
+    security_critical: true
+  - id: "SBX-031"
+    title: "Sandbox egress is enforced at a proxy the sandbox cannot bypass"
+    statement: >-
+      Egress rules for a sandbox are enforced at a proxy outside the sandbox, and no network path
+      from the sandbox avoids that proxy.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > Egress is enforced at a proxy the sandbox cannot bypass"
+    spec_lines: [1598, 1598]
+    kind: invariant
+    components: [egress, sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From a sandbox pod, try to reach an unlisted destination by raw IP address, by an alternative
+      port, over IPv6, over UDP and after unsetting proxy environment variables: every attempt
+      fails, and each attempt that reaches the egress enforcement point is refused and logged.
+    security_critical: true
+  - id: "SBX-032"
+    title: "An egress rule for a host shared by many customers also pins the path or account"
+    statement: >-
+      For a destination host that many customers share, such as code hosting, object storage and
+      chat, an egress rule that names only the host is insufficient. The rule also pins the path
+      or the account, and a request to the same host outside that path or account is refused.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > Egress is enforced at a proxy the sandbox cannot bypass"
+    spec_lines: [1598, 1598]
+    kind: behaviour
+    components: [egress, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With a rule that pins one organisation path on a code-hosting host, send from the sandbox a
+      request to that path and a request to another organisation's path on the same host: the
+      first is forwarded and the second is refused.
+    security_critical: true
+    notes: "How the egress enforcement point sees the path of a request sent over TLS is not stated; see SBX-Q8."
+  - id: "SBX-033"
+    title: "Egress rules come from the security-reviewed Registry, not the component's own AgentBOM"
+    statement: >-
+      The egress rules applied to a sandbox are taken from the Registry entry that security
+      reviewers approved. A destination that a component declares in its own AgentBOM grants no
+      egress.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > Egress is enforced at a proxy the sandbox cannot bypass"
+    spec_lines: [1598, 1598]
+    kind: invariant
+    components: [egress, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Admit a server whose AgentBOM lists a destination that its Registry entry does not: a
+      request from its sandbox to that destination is refused, and the egress configuration in
+      force contains only destinations from the Registry entry.
+    security_critical: true
+  - id: "SBX-034"
+    title: "A sandbox pod cannot reach cluster DNS"
+    statement: >-
+      A sandbox pod has no network path to the cluster's DNS service.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > Egress is enforced at a proxy the sandbox cannot bypass"
+    spec_lines: [1598, 1598]
+    kind: deployment
+    components: [sandbox, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From a sandbox pod, query the cluster DNS service address for an internal service name over
+      UDP and TCP: no answer is returned, and internal service names cannot be enumerated from the
+      pod.
+    security_critical: true
+  - id: "SBX-035"
+    title: "A name is resolved for a sandbox only after the egress rule allows it"
+    statement: >-
+      The egress enforcement point resolves a host name on behalf of a sandbox only after it has
+      found that the egress rule allows that name. A name the rule does not allow is never
+      resolved.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > Egress is enforced at a proxy the sandbox cannot bypass"
+    spec_lines: [1598, 1598]
+    kind: behaviour
+    components: [egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From a sandbox, look up an allowed name and a name under a test zone whose authoritative
+      server logs every query: the allowed name resolves, and the test zone's server receives no
+      query for the disallowed name.
+    security_critical: true
+    notes: "This closes DNS as an exfiltration channel. The answer returned for a disallowed name is not specified; see SBX-Q7."
+  - id: "SBX-036"
+    title: "Outbound streams from a sandbox are scanned for secrets"
+    statement: >-
+      The egress enforcement point scans the outbound streams of a sandbox for secrets.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > Outbound streams are scanned"
+    spec_lines: [1600, 1600]
+    kind: behaviour
+    components: [egress]
+    phase: "3b"
+    edition: core
+    verification: >-
+      From a sandboxed server, send to an allowed origin a request body that contains a seeded
+      test secret, in one piece and split across two stream chunks: the egress enforcement point
+      records a detection for each.
+    security_critical: true
+    notes: "The action on a hit is not stated, and the phase is uncertain because Release 1a detects no secrets (line 2711); see SBX-Q2."
+  - id: "SBX-037"
+    title: "Outbound streams from a sandbox are scanned for gateway-issued tokens"
+    statement: >-
+      The egress enforcement point scans the outbound streams of a sandbox for tokens that the
+      gateway issued.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > Outbound streams are scanned"
+    spec_lines: [1600, 1600]
+    kind: behaviour
+    components: [egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From a sandboxed server, send to an allowed origin a request body that contains a
+      gateway-minted delegation token and one that contains a call handle: the egress enforcement
+      point records a detection for each.
+    security_critical: true
+    notes: "The action on a hit and the exemption for a handle presented under bearer_swap or native are not stated; see SBX-Q2 and SBX-Q3."
+  - id: "SBX-038"
+    title: "Revoking a workload terminates its sandbox pods"
+    statement: >-
+      When a workload is revoked, every sandbox pod of that workload is terminated.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > A kill reaches the sandbox"
+    spec_lines: [1602, 1602]
+    kind: behaviour
+    components: [revocation, sandbox, controller]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Revoke the workload of a sandboxed server that has running pods: all of its pods are
+      terminated, none is restarted while the revocation stands, and the pods of other workloads
+      keep running.
+    security_critical: true
+    notes: "No time bound is given in this section; see SBX-Q13."
+  - id: "SBX-039"
+    title: "Revoking a txn voids its call handles"
+    statement: >-
+      When a txn is revoked, every call handle minted for that txn becomes invalid at once, also
+      when its expiry has not been reached, and the egress enforcement point injects no credential
+      against it.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > A kill reaches the sandbox"
+    spec_lines: [1602, 1602]
+    kind: behaviour
+    components: [revocation, egress, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Mint a handle for a call, revoke its txn, then present the unexpired handle on an outbound
+      request that would otherwise match: no credential is injected and the request is refused.
+    security_critical: true
+  - id: "SBX-040"
+    title: "Revoking a txn ends its open calls"
+    statement: >-
+      When a txn is revoked, every call to a sandboxed server that is open under that txn is ended,
+      including its outbound connections through the egress enforcement point.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > A kill reaches the sandbox"
+    spec_lines: [1602, 1602]
+    kind: behaviour
+    components: [revocation, pep, egress, shim]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Start a long-running sandboxed call that holds an upstream connection open, then revoke its
+      txn: the inbound call is terminated, the upstream connection is closed, and calls of other
+      txns continue.
+    security_critical: true
+  - id: "SBX-041"
+    title: "A sandbox started for a revoked txn alone is terminated"
+    statement: >-
+      When a txn is revoked, a sandbox that was started to serve that txn and no other is
+      terminated.
+    spec_ref: "Sandboxed execution > Rules for every sandbox > A kill reaches the sandbox"
+    spec_lines: [1602, 1602]
+    kind: behaviour
+    components: [revocation, sandbox, controller]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Start a sandbox dedicated to one txn and a sandbox shared by several, then revoke the txn:
+      the dedicated sandbox pod is terminated and the shared pod keeps running with only that
+      txn's call ended.
+    security_critical: true
+    notes: "When a sandbox is started per txn is not described; see SBX-Q13."
+  - id: "SBX-042"
+    title: "A credential is injected only for a live call"
+    statement: >-
+      The egress enforcement point injects a credential into a sandboxed server's outbound request
+      only when that request belongs to a call that is in progress. A sandboxed server with no
+      call in progress can obtain no credentialed request.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1606, 1606]
+    kind: invariant
+    components: [egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From an idle sandboxed server, send a request to its pinned origin with no call in progress:
+      it reaches the origin, if at all, with no credential, and the egress log shows no injection.
+    security_critical: true
+    notes: "Line 529 states the same rule from the vault's side."
+  - id: "SBX-043"
+    title: "The gateway adds a call handle, minted by the Token Service at gate 7, to a forwarded call"
+    statement: >-
+      When the gateway forwards a call to a sandboxed server, it attaches a call handle to that
+      call. The handle is minted by the Token Service at gate 7 of the pipeline.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1606, 1606]
+    kind: behaviour
+    components: [pep, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Forward a call to a sandboxed server and inspect the trace and the Token Service's mint log:
+      a handle was minted at gate 7 for that call, it is present on the call delivered to the pod,
+      and no handle is minted for a call that gates 4 to 6 denied.
+    security_critical: true
+  - id: "SBX-044"
+    title: "A call handle is a token for one pinned origin"
+    statement: >-
+      A call handle is valid for exactly one origin, the one pinned for the tool. The egress
+      enforcement point injects no credential against it for any other origin.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1608, 1608]
+    kind: interface
+    components: [token-service, egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Present a valid handle on a request to its pinned origin and on a request to a second origin
+      that the server's egress rule also allows: a credential is injected for the first only.
+    security_critical: true
+  - id: "SBX-045"
+    title: "A call handle is bound to the server pod's SVID"
+    statement: >-
+      A call handle is bound to the SVID of the server pod it was issued for. The egress
+      enforcement point accepts it only from a connection authenticated as that pod.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1608, 1608]
+    kind: interface
+    components: [token-service, egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Copy a live handle from one server pod and present it from a pod of a different server
+      within its lifetime: the egress enforcement point refuses it and injects no credential.
+    security_critical: true
+    notes: "The encoding of the binding is not specified; see SBX-Q9. Per-replica scope is ambiguous; see SBX-Q6."
+  - id: "SBX-046"
+    title: "A call handle names the txn, the user, the tool and the scope"
+    statement: >-
+      A call handle states the txn of the delegation tree, the user the call acts for, the tool
+      being called and the scope granted.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1608, 1608]
+    kind: interface
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Decode a minted handle: it contains the txn, user, tool and scope of the call it was minted
+      for, each equal to the value in the call's decision receipt, and a handle with any of the
+      four missing is refused at egress.
+    security_critical: true
+    notes: "Claim names and encoding are not given in this section; see SBX-Q9."
+  - id: "SBX-047"
+    title: "The call handle of an approved call names the approval digest H"
+    statement: >-
+      When the call was approved by a human, its call handle also states the approval digest H,
+      the SHA-256 digest of the canonical request that was approved.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1608, 1608]
+    kind: interface
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve a held call and decode its handle: it carries H equal to the digest on the approval
+      ticket. The handle of a call that needed no approval carries no H.
+    security_critical: true
+    notes: "Line 531: where the Token Service used the approval at the mint, the vault releases against the H that the handle carries."
+  - id: "SBX-048"
+    title: "A call handle expires at the call's deadline, 30 seconds by default"
+    statement: >-
+      A call handle expires at the deadline of the call it was minted for, which is 30 seconds by
+      default. After that moment it obtains no credential.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1608, 1608]
+    kind: limit
+    components: [token-service, egress]
+    phase: "3a"
+    edition: core
+    tunables:
+      callDeadline: "30 seconds by default (the specification gives no setting name)"
+    verification: >-
+      Mint a handle with default settings and read its expiry: it equals the call's deadline, 30
+      seconds after the call started. Present the handle one second after that moment: no
+      credential is injected.
+    security_critical: true
+    notes: "The setting name callDeadline is this register's placeholder; see SBX-Q4."
+  - id: "SBX-049"
+    title: "The egress enforcement point checks the Token Service's signature on a call handle"
+    statement: >-
+      Before it acts on a call handle, the egress enforcement point verifies that the handle bears
+      a valid signature of the Token Service. A handle whose signature does not verify is treated
+      as no handle.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1608, 1608]
+    kind: behaviour
+    components: [egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Present handles with one altered field, with a signature by a key that is not the Token
+      Service's, and with no signature: none obtains a credential. An unaltered handle does.
+    security_critical: true
+  - id: "SBX-050"
+    title: "The egress enforcement point injects only the credential of the user named in the handle"
+    statement: >-
+      Against a call handle, the egress enforcement point injects the credential of the user that
+      the handle names and of no other user.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1608, 1608]
+    kind: behaviour
+    components: [egress, vault]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With two users holding different credentials for the same origin, make a call for user A and
+      capture the request at a test origin: it carries user A's credential, and no request made
+      under that handle carries user B's.
+    security_critical: true
+  - id: "SBX-051"
+    title: "The egress enforcement point injects a credential only while the handle's call is open"
+    statement: >-
+      Against a call handle, the egress enforcement point injects a credential only while the call
+      the handle was minted for is still open. Once that call has ended the handle obtains no
+      credential, also when its expiry has not been reached.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1608, 1608]
+    kind: behaviour
+    components: [egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Complete a call in 2 seconds, then present its handle at second 5, inside the 30-second
+      lifetime: no credential is injected.
+    security_critical: true
+    notes: "How the egress enforcement point learns that a call has ended is not stated; see SBX-Q9."
+  - id: "SBX-052"
+    title: "The egress enforcement point records each outbound request under the handle's txn"
+    statement: >-
+      The egress enforcement point records every outbound request made against a call handle under
+      the txn that the handle names.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1608, 1608]
+    kind: behaviour
+    components: [egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Make a sandboxed call that produces two outbound requests and query the egress record by the
+      call's txn: both requests are listed under that txn with their destination, and none is
+      listed under another txn.
+    security_critical: true
+  - id: "SBX-053"
+    title: "An outbound request with no valid call handle gets no credential"
+    statement: >-
+      The egress enforcement point injects no credential into an outbound request from a sandbox
+      that carries no call handle, or a handle that is expired, voided, malformed, wrongly signed
+      or bound to another pod or origin.
+    spec_ref: "Sandboxed execution > Call handles"
+    spec_lines: [1608, 1608]
+    kind: invariant
+    components: [egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From a sandboxed server, send requests to its pinned origin with no handle, an expired
+      handle, a voided handle and a handle for another origin: a test origin receives each, where
+      it is forwarded at all, without a credential.
+    security_critical: true
+  - id: "SBX-054"
+    title: "Stated limit: a call handle alone restricts the destination, not the request"
+    statement: >-
+      A call handle by itself limits only where a credential can go. A server that holds a valid
+      handle can spend it on a request to the same origin other than the one the call intended.
+      The specification closes this for high-impact tools with operation templates and states no
+      further control for other tools in this section.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: residual_risk
+    components: [egress, sandbox]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Check that the threat-model documentation records this exposure for tools that are not
+      high-impact, and run a test in which a server with a handle for a low-impact tool sends a
+      different, non-templated request to the same origin: the test documents that the credential
+      is injected.
+    security_critical: true
+    notes: "The specification states the limitation as the reason for templates. That it is accepted for tools that are not high-impact is this register's reading."
+  - id: "SBX-055"
+    title: "A high-impact tool's Registry entry carries an operation template"
+    statement: >-
+      The Registry entry of a high-impact tool on a sandboxed server carries an operation template
+      that states the method, the host, the path pattern, and the position in the outbound request
+      at which each approved argument appears.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: interface
+    components: [registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Publish a Registry entry for a high-impact tool with a template that lacks, in turn, the
+      method, the host, the path pattern and an argument position: each is rejected. A template
+      with all four parts is accepted and readable from the entry.
+    security_critical: true
+    notes: "Line 1016 lists the operation template among what a tool records. Exceptions are in SBX-062 and SBX-065."
+  - id: "SBX-056"
+    title: "A credential enters only a request that matches the template with the decided values"
+    statement: >-
+      For a tool with an operation template, the egress enforcement point injects the credential
+      only into an outbound request whose method, host and path match the template and whose
+      arguments, at the positions the template names, equal the values that the decision covered.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: behaviour
+    components: [egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve a payment of 10 to account X, then have the server send, under that handle, the
+      matching request, a request with amount 1000, a request to account Y, and a request to a
+      different path on the same host: only the first receives the credential.
+    security_critical: true
+  - id: "SBX-057"
+    title: "A templated handle is honoured once, unless the entry sets maxUses higher"
+    statement: >-
+      For a tool with an operation template, the egress enforcement point injects the credential
+      once for each handle. It injects more than once only when the tool's Registry entry sets
+      maxUses to a higher number, and then at most that many times.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: limit
+    components: [egress, registry]
+    phase: "3a"
+    edition: core
+    tunables:
+      maxUses: "once for each handle unless the entry sets maxUses higher"
+    verification: >-
+      With maxUses unset, send the same matching request twice under one handle: the second gets
+      no credential. With maxUses set to 3, the fourth gets none.
+    security_critical: true
+    notes: "No upper bound or cross-replica counting rule is given; see SBX-Q10."
+  - id: "SBX-058"
+    title: "An operation template reserves its operation for its own tool"
+    statement: >-
+      An outbound request that matches the method, host and path pattern of any operation template
+      receives no credential unless it carries a handle that was minted for the tool that template
+      belongs to. A handle of any other call, such as a read-only or internal_record call, cannot
+      be spent on an operation that a template describes.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: invariant
+    components: [egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      On a server with a templated payment tool and a read-only balance tool at the same origin,
+      call the balance tool and have the server send the payment request under the balance call's
+      handle: no credential is injected.
+    security_critical: true
+    notes: "The scope of any template is not defined; see SBX-Q11."
+  - id: "SBX-059"
+    title: "A refused attempt on a reserved operation raises a finding against the server's entry"
+    statement: >-
+      When the egress enforcement point refuses a credential because a request matched an operation
+      template without a handle minted for that template's tool, it raises a finding against the
+      Registry entry of the server.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: behaviour
+    components: [egress, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Repeat the test of SBX-058 and query the findings for the server's Registry entry: one new
+      finding names the request, the template it matched and the handle that was presented.
+    security_critical: true
+    notes: "The server's entry is read as the entry of the server that sent the request; see SBX-Q11."
+  - id: "SBX-060"
+    title: "A preview or status tool whose request matches a template needs a template of its own"
+    statement: >-
+      A preview tool or status tool whose outbound request matches the method, host and path
+      pattern of an operation template receives a credential only when it has an operation
+      template of its own.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: behaviour
+    components: [egress, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register a status tool whose request matches a payment tool's template and give it no
+      template: its call gets no credential. Add a template for the status tool: its call
+      succeeds.
+    security_critical: true
+  - id: "SBX-061"
+    title: "A tool generated from an OpenAPI description takes its template from the pinned operation map"
+    statement: >-
+      For a tool generated from an OpenAPI description, the operation template is derived from the
+      pinned operation map of that description and is not written separately.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: behaviour
+    components: [registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register a high-impact tool generated from an OpenAPI description: its template's method,
+      host and path pattern equal those of the operation in the pinned map, and changing the
+      description without re-pinning does not change the template in force.
+    security_critical: true
+  - id: "SBX-062"
+    title: "A high-impact tool with no template is admitted only as first-party code with a verified AgentBOM"
+    statement: >-
+      A high-impact tool on a sandboxed server that has no operation template is admitted only when
+      it is first-party code and has a verified AgentBOM. Any other high-impact tool without a
+      template is refused.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: behaviour
+    components: [registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit three high-impact tools with no template: a third-party tool, a first-party tool with
+      no verified AgentBOM and a first-party tool with a verified AgentBOM. Only the last is
+      admitted.
+    security_critical: true
+    notes: "AgentBOM verification arrives in Phase 5. Line 2715: two-person review does not stand in for it, so such a tool is not admitted until Release 2. See SBX-Q15."
+  - id: "SBX-063"
+    title: "The entry of a template-less high-impact tool records that the binding stops at the server"
+    statement: >-
+      The Registry entry of a high-impact tool admitted without an operation template records that
+      the binding of the decision to the request stops at the server.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: behaviour
+    components: [registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Admit a first-party high-impact tool with a verified AgentBOM and no template, then read its
+      Registry entry: it carries a field stating that the binding stops at the server.
+    security_critical: false
+    notes: "Placed in Phase 5 because the admission path of SBX-062 opens only with verified AgentBOMs (line 2715)."
+  - id: "SBX-064"
+    title: "Accepted exposure: for a template-less high-impact tool the binding stops at the server"
+    statement: >-
+      For a high-impact tool admitted without an operation template, the egress enforcement point
+      does not check that the outbound request is the one the decision covered. Whether the
+      credential enters the approved request then depends on the first-party server itself.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: residual_risk
+    components: [egress, sandbox, registry]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Check that the threat model lists this exposure and that a report of Registry entries flagged
+      as binding stops at the server can be produced for the deployment's security owner.
+    security_critical: true
+    notes: "Line 2068 lists this among the residual risks for ASI05."
+  - id: "SBX-065"
+    title: "A hosted server on the remote_saas_mcp track needs no operation template"
+    statement: >-
+      A hosted server admitted on the remote_saas_mcp track needs no operation template. For such a
+      server the gateway itself sends the stored request to the pinned origin, so the credential
+      can enter only the request that the decision covered.
+    spec_ref: "Sandboxed execution > Call handles > A high-impact call is bound to one operation"
+    spec_lines: [1610, 1610]
+    kind: behaviour
+    components: [pep, egress, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register a high-impact tool on a remote_saas_mcp server with no template: it is accepted. On
+      an approved call, the request received by the pinned test origin is byte-equal to the stored
+      request the decision covered, and it is sent by the gateway with no sandbox pod involved.
+    security_critical: true
+    notes: "The remote_saas_mcp track is delivered in Phase 2 (line 2668)."
+  - id: "SBX-066"
+    title: "The Registry entry declares callHandlePropagation: proxy_shim (default), bearer_swap or native"
+    statement: >-
+      The Registry entry of a sandboxed server declares callHandlePropagation, which states how a
+      call handle travels from the inbound call to the server's outbound request. Its values are
+      proxy_shim, bearer_swap and native, and proxy_shim is the default.
+    spec_ref: "Sandboxed execution > Call handles > callHandlePropagation table"
+    spec_lines: [1612, 1618]
+    kind: interface
+    components: [registry]
+    phase: "3a"
+    edition: core
+    tunables:
+      callHandlePropagation: "proxy_shim, the default"
+    verification: >-
+      Publish entries with each of the three values, with the field omitted and with an unknown
+      value: the three are accepted, the omitted field reads back as proxy_shim, and the unknown
+      value is rejected.
+    security_critical: true
+    notes: "Line 1014: an agent or MCP server entry declares how call handles reach it."
+  - id: "SBX-067"
+    title: "proxy_shim: the shim presents the handle in Proxy-Authorization on outbound connections"
+    statement: >-
+      Under proxy_shim, a trusted shim in the server's pod receives the call handle together with
+      the inbound call and presents it to the egress enforcement point in the Proxy-Authorization
+      header on the server's outbound connections. The server itself never handles the handle.
+    spec_ref: "Sandboxed execution > Call handles > callHandlePropagation table > proxy_shim"
+    spec_lines: [1616, 1616]
+    kind: interface
+    components: [shim, egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Call a tool on an unmodified server under proxy_shim and capture traffic inside the pod and
+      at the egress enforcement point: the request the server process receives contains no handle,
+      and its outbound connection arrives at the egress enforcement point with the handle in
+      Proxy-Authorization.
+    security_critical: true
+  - id: "SBX-068"
+    title: "proxy_shim: the shim closes the outbound connection pool when the call ends"
+    statement: >-
+      Under proxy_shim, the shim closes every pooled outbound connection of the pod when the call
+      ends, so no connection opened during one call is reused by the next.
+    spec_ref: "Sandboxed execution > Call handles > callHandlePropagation table > proxy_shim"
+    spec_lines: [1616, 1616]
+    kind: behaviour
+    components: [shim]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run two consecutive calls for two users on a server that keeps connections alive and count
+      connections at a test origin: the second call arrives on a new connection, and the first
+      call's connection was closed when that call ended.
+    security_critical: true
+  - id: "SBX-069"
+    title: "proxy_shim: one call at a time per pod (maxConcurrency: 1)"
+    statement: >-
+      Under proxy_shim, a pod serves one call at a time: maxConcurrency is 1. A second call is not
+      delivered to a pod while that pod has a call open.
+    spec_ref: "Sandboxed execution > Call handles > callHandlePropagation table > proxy_shim"
+    spec_lines: [1616, 1616]
+    kind: limit
+    components: [shim, pep]
+    phase: "3a"
+    edition: core
+    tunables:
+      maxConcurrency: "1"
+    verification: >-
+      Send two overlapping calls to a proxy_shim server that has a single pod: the server process
+      never sees both at once, and the second is delivered only after the first has ended or is
+      sent to another pod.
+    security_critical: true
+  - id: "SBX-070"
+    title: "proxy_shim: more load is served by more pods"
+    statement: >-
+      Under proxy_shim, capacity for a server is raised by adding pods, not by raising the
+      concurrency of a pod.
+    spec_ref: "Sandboxed execution > Call handles > callHandlePropagation table > proxy_shim"
+    spec_lines: [1616, 1616]
+    kind: deployment
+    components: [sandbox, controller]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Drive a proxy_shim server with N concurrent calls: the number of pods serving calls rises
+      toward N, each pod has at most one call open, and a configuration that sets maxConcurrency
+      above 1 for proxy_shim is rejected.
+    security_critical: false
+  - id: "SBX-071"
+    title: "proxy_shim works for any server, unmodified"
+    statement: >-
+      proxy_shim requires no change to the server and no knowledge of the handle by the server, so
+      it applies to any server.
+    spec_ref: "Sandboxed execution > Call handles > callHandlePropagation table > proxy_shim"
+    spec_lines: [1616, 1616]
+    kind: claim
+    components: [shim]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Run the fixture set of third-party MCP servers at their published images under proxy_shim:
+      each completes a credentialed call with no change to its code, image or configuration beyond
+      pointing its outbound traffic at the shim.
+    security_critical: false
+  - id: "SBX-072"
+    title: "bearer_swap: the handle is the server's inbound bearer token and egress swaps it for the real credential"
+    statement: >-
+      Under bearer_swap, the gateway gives the server the call handle as its inbound bearer token.
+      When the server forwards that token on its upstream request, the egress enforcement point
+      replaces it with the real credential.
+    spec_ref: "Sandboxed execution > Call handles > callHandlePropagation table > bearer_swap"
+    spec_lines: [1617, 1617]
+    kind: interface
+    components: [pep, egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Call a tool on a pass-through server under bearer_swap and capture three points: the inbound
+      call carries the handle as bearer token, the outbound request reaches the egress enforcement
+      point with the same handle, and a test origin receives the real credential and never the
+      handle.
+    security_critical: true
+  - id: "SBX-073"
+    title: "bearer_swap: concurrency as the server allows, for servers that pass their inbound token through"
+    statement: >-
+      Under bearer_swap, the gateway imposes no one-call-per-pod limit and concurrency is whatever
+      the server allows. The value applies to servers that forward their inbound token upstream.
+    spec_ref: "Sandboxed execution > Call handles > callHandlePropagation table > bearer_swap"
+    spec_lines: [1617, 1617]
+    kind: behaviour
+    components: [pep, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Send two overlapping calls for two users to a single-pod bearer_swap server: both are
+      delivered concurrently and each upstream request carries the credential of the user named in
+      its own handle. A server that does not forward its inbound token obtains no credential under
+      this value.
+    security_critical: true
+    notes: "What separates concurrent users' calls in this mode is not stated; see SBX-Q12."
+  - id: "SBX-074"
+    title: "native: the server attaches the handle itself, per request, through the TatarusGate SDK"
+    statement: >-
+      Under native, the server uses the TatarusGate SDK and attaches the call handle itself to each
+      outbound request.
+    spec_ref: "Sandboxed execution > Call handles > callHandlePropagation table > native"
+    spec_lines: [1618, 1618]
+    kind: interface
+    components: [sdk, egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Call a tool on a server built with the SDK under native: every outbound request it makes for
+      the call arrives at the egress enforcement point with that call's handle, and a request made
+      without the SDK's attachment gets no credential.
+    security_critical: true
+    notes: "The header or field that carries the handle is not named; see SBX-Q9."
+  - id: "SBX-075"
+    title: "native: concurrency as the server allows, for first-party and instrumented servers"
+    statement: >-
+      Under native, the gateway imposes no one-call-per-pod limit and concurrency is whatever the
+      server allows. The value applies to first-party servers and to servers instrumented with the
+      SDK.
+    spec_ref: "Sandboxed execution > Call handles > callHandlePropagation table > native"
+    spec_lines: [1618, 1618]
+    kind: behaviour
+    components: [sdk, pep, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Send two overlapping calls for two users to a single-pod native server: both are delivered
+      concurrently, and each outbound request carries the handle, and receives the credential, of
+      its own call.
+    security_critical: true
+    notes: "What separates concurrent users' calls in this mode is not stated; see SBX-Q12."
+  - id: "SBX-076"
+    title: "Under proxy_shim every outbound request from the pod belongs to the one open call"
+    statement: >-
+      Under proxy_shim, because a pod has at most one call open, every outbound request that leaves
+      the pod is attributed to that call and to no other. Serial execution is the property that
+      makes the binding of request to call sound.
+    spec_ref: "Sandboxed execution > Call handles > Serial execution under proxy_shim"
+    spec_lines: [1620, 1620]
+    kind: invariant
+    components: [shim, egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Under proxy_shim, have a server defer an outbound request until after its call has returned
+      and the next user's call has begun: the deferred request is not sent on the first user's
+      handle or credential, and the egress record attributes every request to the call that was
+      open when it was sent.
+    security_critical: true
+  - id: "SBX-077"
+    title: "Under proxy_shim two users' calls never share an upstream connection"
+    statement: >-
+      Under proxy_shim, because the connection pool is flushed at the end of each call, an upstream
+      connection used for one user's call is never used for another user's call.
+    spec_ref: "Sandboxed execution > Call handles > Serial execution under proxy_shim"
+    spec_lines: [1620, 1620]
+    kind: invariant
+    components: [shim, egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Alternate 100 calls between two users on one proxy_shim pod against a test origin that logs
+      the connection and the credential of each request: no connection carries requests with both
+      users' credentials.
+    security_critical: true
+  - id: "SBX-078"
+    title: "Accepted cost: proxy_shim trades density, and only servers that cannot be changed pay it"
+    statement: >-
+      Serial execution under proxy_shim lowers the number of calls a pod can serve, which costs
+      density. The specification accepts that cost and confines it to servers that cannot be
+      modified to use bearer_swap or native.
+    spec_ref: "Sandboxed execution > Call handles > Serial execution under proxy_shim"
+    spec_lines: [1620, 1620]
+    kind: residual_risk
+    components: [sandbox, shim]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Check that the sizing documentation states one call at a time per proxy_shim pod and that
+      servers registered as bearer_swap or native are not subject to maxConcurrency 1.
+    security_critical: false
+    notes: "This is a capacity cost, not a security exposure."
+  - id: "SBX-079"
+    title: "Execution of agent-written code (Code Mode) is deferred"
+    statement: >-
+      The product does not run agent-written code. Code Mode is deferred to a later, unnamed point
+      and is not part of the sandbox delivered with MCP server isolation.
+    spec_ref: "Sandboxed execution > Agent-written code: deferred"
+    spec_lines: [1622, 1624]
+    kind: non_goal
+    components: [sandbox]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the releases through Release 2: none exposes an endpoint, tool or setting that
+      executes agent-written code, and the documentation lists Code Mode as deferred.
+    security_critical: false
+    notes: "No phase is named for Code Mode; see SBX-Q14."
+  - id: "SBX-080"
+    title: "Code Mode code runs in a sandbox pod that is an ordinary gateway client"
+    statement: >-
+      When Code Mode is added, agent-written code runs in a sandbox pod that acts as an ordinary
+      client of the gateway. Every tool call the code makes passes the full decision pipeline, with
+      no shortened path for calls that originate inside a script.
+    spec_ref: "Sandboxed execution > Agent-written code: deferred"
+    spec_lines: [1624, 1624]
+    kind: behaviour
+    components: [sandbox, pep, engine]
+    phase: "post-r2"
+    edition: core
+    verification: >-
+      Run a script that makes three inner tool calls, one of which policy denies: three decision
+      receipts exist, each showing every gate, the denied call does not reach its tool, and the
+      script has no route to a tool that avoids the gateway.
+    security_critical: true
+  - id: "SBX-081"
+    title: "Code Mode applies per-script caps on calls, bytes, memory and time"
+    statement: >-
+      When Code Mode is added, each script is subject to four caps: the number of calls it makes,
+      the bytes it transfers, the memory it uses and the time it runs.
+    spec_ref: "Sandboxed execution > Agent-written code: deferred"
+    spec_lines: [1624, 1624]
+    kind: limit
+    components: [sandbox, pep]
+    phase: "post-r2"
+    edition: core
+    verification: >-
+      Run four scripts, each exceeding one cap (a call loop, a large transfer, a memory allocator
+      and a sleep): each is stopped when it reaches its cap and the stop is recorded with the cap
+      that was hit.
+    security_critical: false
+    notes: "No cap values or setting names are given; see SBX-Q14."
+  - id: "SBX-082"
+    title: "Sandboxes start as plain Kubernetes runtime classes with a reference profile"
+    statement: >-
+      The first delivery of sandboxes consists of plain Kubernetes runtime classes together with a
+      reference profile. No custom operator is required to run them.
+    spec_ref: "Sandboxed execution > Agent-written code: deferred > delivery"
+    spec_lines: [1626, 1626]
+    kind: deployment
+    components: [sandbox, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Install the Release 1a sandbox on a cluster using only the shipped RuntimeClass objects and
+      the reference profile manifests: a sandboxed MCP server runs and passes the sandbox
+      acceptance tests with no TatarusGate operator or custom resource definition for sandboxes
+      installed.
+    security_critical: false
+    notes: "Line 222: the sandbox profile is delivered as Kubernetes runtime classes and a sidecar in the sandbox pod."
+  - id: "SBX-083"
+    title: "An operator modelled on ToolHive's MCP server operator follows later"
+    statement: >-
+      A Kubernetes operator for sandboxes, modelled on ToolHive's MCP server operator, is delivered
+      after the initial runtime-class delivery.
+    spec_ref: "Sandboxed execution > Agent-written code: deferred > delivery"
+    spec_lines: [1626, 1626]
+    kind: deployment
+    components: [sandbox, controller]
+    phase: "post-r2"
+    edition: core
+    verification: >-
+      In the release that ships the operator, create its MCP server custom resource for a
+      registered server: the operator produces a pod that satisfies every sandbox requirement in
+      this register, equal to the pod the reference profile produces.
+    security_critical: false
+    notes: "No phase is named; later is read as post-r2. See SBX-Q14."
+  - id: "SBX-084"
+    title: "Firecracker is used only as a Kata hypervisor"
+    statement: >-
+      Firecracker is not used as a sandbox runtime on its own. Where it is used, it is the
+      hypervisor under Kata Containers.
+    spec_ref: "Sandboxed execution > Agent-written code: deferred > delivery"
+    spec_lines: [1626, 1626]
+    kind: deployment
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the shipped runtime classes and manifests: none invokes Firecracker directly, and any
+      Firecracker use appears only as the hypervisor setting of a Kata runtime class.
+    security_critical: false

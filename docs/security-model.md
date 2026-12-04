@@ -155,7 +155,7 @@ A compromised Token Service is **not contained at all, only detected**, which is
 | **ASI09 — Human-agent trust exploitation** | Approval of raw arguments on a dedicated origin, an independent notice, code-entry mode, rate limits, drills. | A human who approves a harmful request that was shown accurately. A lying signing page for approvals in compare mode. |
 | **ASI10 — Rogue agents** | A named owner and an expiry for every agent, behaviour detection, the kill switch, discovery scans. | Agents that never touch an enforcement point, until discovery. Work that a backend accepted before the kill. |
 
-The [Control Matrix](compliance.md) names the evidence an auditor can ask for under each risk and maps to NIST SP 800-53.
+The specification's control matrix is not yet published in this repository. [Compliance](compliance.md) names the evidence an auditor can ask for under each risk and maps to NIST SP 800-53.
 
 ---
 

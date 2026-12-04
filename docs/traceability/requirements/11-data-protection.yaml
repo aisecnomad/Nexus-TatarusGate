@@ -1,0 +1,3125 @@
+schema_version: 1
+section: "Data protection"
+prefix: "DAT"
+spec_lines: [1335, 1477]
+issues:
+  - id: "DAT-Q1"
+    description: >-
+      The paragraph on reversible tokens keeps one grammatical subject throughout: a token is
+      format-preserving, it is random, it expires, it is restored only at gate 8 or at egress, and
+      it is never written to long-term memory and never sent to an external sink or into a tainted
+      tree without approval. Read literally, the last sentence forbids writing a token to
+      long-term memory and sending a token to an external sink. The table two lines above makes
+      tokenise an Enterprise default for external egress and for memory writes, which puts tokens
+      in exactly those places. The sentence may instead be about the restored value. It is also
+      unclear whether "without approval" qualifies the long-term-memory clause or only the two
+      clauses after it.
+    spec_lines: [1348, 1350]
+    impact: >-
+      An implementer cannot decide what an Enterprise memory write or external call that carries
+      personal data does by default (store or send the token, or block), nor whether an approval
+      can ever let a token or a restored value into long-term memory. DAT-024 to DAT-026 follow
+      the literal reading.
+  - id: "DAT-Q2"
+    description: >-
+      The Enterprise default for the second boundary is written as "tokenise or block" with no
+      statement of what selects between the two, whether Enterprise may still redact, or which of
+      the two applies when nothing is configured. Only label_and_taint is spelled as an
+      identifier; the spellings of the other action values and the name of the route setting that
+      carries the data-protection action are not given. Elsewhere the same control is described
+      with other words: personal data is masked on egress to trust tiers 2 and 3 (line 1689), and
+      redaction and tokenisation apply to text only, with block for an image, audio or video
+      (line 1316). A token's lifetime is not given either.
+    spec_lines: [1345, 1350]
+    impact: >-
+      The Enterprise default cannot be coded or tested as a single behaviour, and the
+      configuration schema for the personal-data action cannot use the specification's own names.
+  - id: "DAT-Q3"
+    description: >-
+      External links and images in model output are rewritten or stripped against an allowlist,
+      "and always for a tainted tree". This can mean that the allowlist check can be switched off
+      on a route but never for a tainted tree, or that on a tainted tree every external link and
+      image is removed whatever the allowlist says. The owner, scope and setting name of the
+      allowlist, and what decides between rewriting and stripping, are not stated here.
+    spec_lines: [1354, 1354]
+    impact: >-
+      Whether an allowlisted link survives in the output of a tainted tree cannot be decided, and
+      that link is the exfiltration channel the control exists to close.
+  - id: "DAT-Q4"
+    description: >-
+      Scheduling and edition of this section do not line up with the Roadmap and the capability
+      table. (a) The Roadmap delivers defaults for personal data and secrets in Phase 3b, but the
+      first default depends on an approved processing domain and the token rules depend on a
+      destination cleared for a class of data, and the Roadmap states that there are no
+      processing domains until Release 2 (line 2715). (b) The second default covers memory
+      writes, and the memory guard arrives in Phase 4. (c) The Roadmap names no phase for
+      reversible tokenisation or for the cloud DLP adapters. (d) The capability table lists
+      processing-domain matrices under Enterprise (line 95), while this section says every model
+      deployment, tool, agent, memory store and guardrail service belongs to a domain and makes
+      the Core default label_and_taint depend on one. (e) The table lists MNPI lists, barriers
+      and watch-list surveillance under Enterprise, while the taint labels for data class,
+      compartment and barrier side are described without an edition.
+    spec_lines: [1341, 1448]
+    impact: >-
+      The release in which each data-protection control must pass its tests, how Release 1b
+      decides between the two personal-data defaults without a domain catalogue, and which
+      processing-domain behaviour a Core deployment has, cannot be fixed. The phase and edition
+      values in this file are the nearest reading and are marked in notes.
+  - id: "DAT-Q5"
+    description: >-
+      The named-entity profile runs by default on routes to external destinations and on memory
+      writes. The redaction default covers a longer list: external egress, an external or
+      unapproved model route, trust tier 2 or 3, and a memory write. The text does not say
+      whether an unapproved internal model route or a trust tier 2 or 3 destination counts as an
+      external destination for the named-entity default. How policy asks for the profile (the
+      setting name and its values) is not given.
+    spec_lines: [1341, 1348]
+    impact: >-
+      On a partner route or an unapproved model route it is undecided whether names and addresses
+      are detected, so it is undecided whether the redaction default there covers them.
+  - id: "DAT-Q6"
+    description: >-
+      The secrets rule names two cases: content bound for an external destination, a model
+      provider or a memory store, and a tool result or JSON-RPC error payload. It does not say
+      what happens to a credential found in a request to an internal tool, in a model response on
+      its way to the user, or in an A2A message. It does not say whether "a model provider"
+      includes an internal model route, which status code or reason a blocked request returns,
+      what replaces a credential that is cut out, or how the backend's owner is found and paged.
+    spec_lines: [1358, 1358]
+    impact: >-
+      The response contract for a blocked request and the behaviour for the unnamed directions
+      cannot be implemented or tested from the text.
+  - id: "DAT-Q7"
+    description: >-
+      Each MNPI list carries a maximum age, but no value, default or setting name is given for
+      any list. The term MNPI-governed route is used without saying how a route becomes one. The
+      signed bundle that carries the lists is not specified: its format, who signs it and whether
+      the two-signer rule of the platform bundle applies. Synchronisation from the compliance
+      systems (protocol, frequency, direction) is not described.
+    spec_lines: [1364, 1366]
+    impact: >-
+      The staleness test (when 503 starts), the route flag the 503 depends on and the trust chain
+      of the list bundle cannot be implemented without decisions the text does not record.
+  - id: "DAT-Q8"
+    description: >-
+      Several MNPI outcomes are named but not defined. An ambiguous hit is held and escalated to
+      compliance, but what makes a hit ambiguous, how the hold is represented (an approval ticket
+      or something else), how long it lasts, what the user sees and where the decision is
+      recorded are not stated. The rule is limited to the restricted list and document labels,
+      which leaves an ambiguous match on a deal code name or a deal label undefined. A
+      restricted-list hit is blocked and the user is told, with no status code or reason string.
+      The deep path's reading of deal language is advisory, with no statement of what it can
+      change.
+    spec_lines: [1368, 1376]
+    impact: >-
+      The request-path behaviour and the user-facing contract for three of the four MNPI outcomes
+      cannot be tested precisely.
+  - id: "DAT-Q9"
+    description: >-
+      The barrier rule speaks of one side, the other side and the private side without
+      enumerating the sides or saying whether a deployment may define more than two. A
+      wall-crossing is not defined: it may be a release of deal-labelled data to a deal-team
+      member, the addition of a person to a deal team, or a compliance-approved move of a person
+      or of data across the barrier. The text does not say where a wall-crossing is logged (a
+      receipt, the Audit Ledger or the control room's ledger), who may authorise one, or how it
+      is established that a model or guardrail service keeps no data after the call (presumably
+      the retention attribute of its domain entry).
+    spec_lines: [1370, 1370]
+    impact: >-
+      The data model for barrier sides, the evidence for a wall-crossing and the test that lets a
+      service serve both sides cannot be fixed.
+  - id: "DAT-Q10"
+    description: >-
+      Watch-list matching runs off the request path on a copy inside the control room's
+      processing domain, and nothing about a hit may be observable. The text does not say which
+      traffic is copied, how the copy reaches the control room's domain without appearing in a
+      log, span or export, or which component does the matching. It says the control room's
+      domain must be allowed for every data class it receives, and does not say what happens to
+      traffic whose class that domain is not allowed for (not copied, or the route refused). The
+      store is described once as a second copy of sensitive traffic about named people (line
+      1382) and once as matched content (line 1472); whether copied traffic that matches nothing
+      is ever persisted is not said.
+    spec_lines: [1380, 1402]
+    impact: >-
+      The copy path is the one place where content leaves its processing domain by design. Its
+      transport, its failure behaviour and the test for non-observability cannot be built until
+      this is decided.
+  - id: "DAT-Q11"
+    description: >-
+      The watch-list store's encryption is described twice in different terms: its own key,
+      separate from every tenant key, under the control room's quorum (lines 1392 and 1472), and
+      keys that rotate per period, where destroying a period's key erases its events (line 1389).
+      The length of a period is not given; Key management gives the rotation as per retention
+      period (line 1930). How per-period key destruction is reconciled with retention that
+      compliance sets per jurisdiction, and with a search by data subject across periods, is not
+      stated.
+    spec_lines: [1388, 1392]
+    impact: >-
+      The key hierarchy of the store, the granularity at which events can be erased and the
+      retention job cannot be designed.
+  - id: "DAT-Q12"
+    description: >-
+      The watch-list store, its matcher and the control room's own ledger are described by their
+      rules only. The text does not say whether they are TatarusGate components that the product
+      ships, how the platform team operates a store it cannot read, or how the control room's
+      ledger relates to the Audit Ledger. Several rows of the lifecycle table are obligations on
+      the customer's compliance function, not on software.
+    spec_lines: [1380, 1392]
+    impact: >-
+      It is undecided which of the store's rules the product must enforce and which the
+      deployment record must evidence.
+  - id: "DAT-Q13"
+    description: >-
+      Taint is defined as monotonic flags that include every data class and compartment read
+      (Terms, line 136), and this section says the flags only accumulate (line 1432). The same
+      section says compliance can clear a class or compartment from a tree (line 1448). The
+      mechanism, its authorisation (one person or two), its record and whether it also applies to
+      the barrier side are not given.
+    spec_lines: [1432, 1448]
+    impact: >-
+      Whether the taint record is append-only, and what API and evidence a clearance needs,
+      cannot be decided.
+  - id: "DAT-Q14"
+    description: >-
+      Several rules end in "counts as tainted" or "treats the tree as tainted" (a missing, old or
+      unreachable fast copy; a sink decision that waited 2 seconds). The text does not say which
+      of the two flags and two labels are then assumed. Other sections give different fills for
+      similar cases: both flags under pass_tainted (line 2238), and every data class and
+      compartment a store's domain allows when the memory index is unreachable (line 1551). The
+      names of the lease and wait settings, and whether the 5 seconds and 2 seconds are tunable,
+      are not given.
+    spec_lines: [1434, 1438]
+    impact: >-
+      Whether an unknown taint state triggers only the mutation rule or also the exfiltration
+      rule and the domain intersection cannot be decided, and that changes what a sink may do
+      during a cache outage.
+  - id: "DAT-Q15"
+    description: >-
+      The mutation rule uses three phrases for what may be the same thing: the task's starting
+      record set, the task's scope, and one record set that can only shrink (the txn record calls
+      it the starting records, line 690). An internal record is not defined, and neither is the
+      "one class" of the phrase one effect, one class. The rule opens with every call that
+      changes state and then lists what it covers; whether the list is exhaustive is not said.
+      The rule also asks for approval of an additive write by an agent below autonomy L3, while
+      Authorization says agents at L1 and L2 may use read-only tools only (lines 797, 809 and
+      1690); whether approval can let such an agent write at all is not said.
+    spec_lines: [1416, 1424]
+    impact: >-
+      The exact predicate of the one exemption from approval after a Zone 3 read cannot be
+      written, and an error in it is either an approval storm or a missed approval.
+  - id: "DAT-Q16"
+    description: >-
+      For an agent whose tools combine a sensitive source, an external sink and a Zone 3 source,
+      the static floor demands approval on its sinks, and the waiver ends as soon as the tree has
+      taken in Zone 3 content (lines 1430 to 1432). Line 1426 says a read-only call to an
+      external sink, such as a URL fetch, is not held by the mutation rule and is held by the
+      exfiltration rule only once the tree has also read sensitive data. For such an agent, a
+      read-only sink call after Zone 3 intake and before any sensitive read is held by the floor
+      and not held by the two rules. The Roadmap adds that in Release 1a the floor applies on
+      every tree (line 2711).
+    spec_lines: [1426, 1432]
+    impact: >-
+      Whether the floor is an extra rule or only the static form of the exfiltration rule decides
+      whether that call needs approval.
+  - id: "DAT-Q17"
+    description: >-
+      The tenant's list of Zone 3 values leaves several things open. (a) It is kept as keyed
+      hashes, but Key management lists no key for it; the argument-hash keys are derived per node
+      and per 24-hour epoch (line 1925) and cannot match a value across nodes, days and trees.
+      (b) "Too short or too common to gain standing" has no threshold here; the argument-zone
+      rule gives 8 characters and low-entropy scalars (line 1192). (c) An entry is kept as long
+      as receipts are, and the period is not stated here (400 days at line 2646). (d) The list
+      lives in the database of the memory provenance index, which the Roadmap delivers in Phase
+      4, while argument zones and live taint arrive in Phase 3b. (e) The two-person removal
+      process is not described.
+    spec_lines: [1444, 1444]
+    impact: >-
+      The list's key, admission test, retention job and storage in Release 1b cannot be
+      implemented as written.
+  - id: "DAT-Q18"
+    description: >-
+      Key separation for captured payloads is given differently in two places: per tenant, zone
+      and domain under a key that can be destroyed (line 1470), and a per-tenant key that can be
+      destroyed (line 2126). The bounded time for which data keys are cached is not given in
+      this section (15 minutes at line 1908). The store table omits items that the primary
+      database also holds (running totals, the map behind sub, the audit index and the AgentBOM
+      index, line 2200), and it lists the revocation list beside content fields without saying
+      which key separation a record that belongs to no tenant takes.
+    spec_lines: [1456, 1470]
+    impact: >-
+      The envelope-key derivation for captured payloads and for the unlisted records cannot be
+      fixed, and erasing one zone or domain of a tenant's payloads depends on the answer.
+  - id: "DAT-Q19"
+    description: >-
+      Enterprise tenants can own their key-encryption key in their own key manager. The
+      capability table does not list this among the Enterprise additions (lines 87 to 102); Key
+      management confirms it (line 1920). Revoking the key stops that tenant's governed traffic,
+      with no statement of how soon (cached data keys last a bounded time), which status code
+      the tenant's calls get, or whether routes that store no content also stop.
+    spec_lines: [1460, 1460]
+    impact: >-
+      The failure behaviour and the test for a revoked tenant key cannot be written precisely.
+  - id: "DAT-Q20"
+    description: >-
+      This section names almost no settings. The following are described as defaults, policy
+      choices or configuration with no setting name: the named-entity scope, the per-route
+      data-protection action, the link and image allowlist, the maximum age of each list, the
+      watch-list retention period, the domain catalogue and matrix, the read-lease lifetime, the
+      sink wait and payload capture. The document cites a Configuration reference tab elsewhere
+      (lines 593 and 684) and a Control matrix tab for acceptance tests (line 2674); neither is
+      included, and this section points to neither.
+    spec_lines: [1335, 1477]
+    impact: >-
+      The configuration schema for data protection cannot be written with the specification's own
+      names, and the acceptance tests that gate each release for these controls are not known.
+  - id: "DAT-Q21"
+    description: >-
+      The sensitive_data flag is central to the exfiltration rule, but what raises it is given
+      only in pieces: the label_and_taint action (line 1347), a call to a tool the Registry
+      labels as a source of sensitive data (line 1430) and a missed fast path under pass_tainted
+      (line 2238). The text does not say whether personal data that was redacted, tokenised or
+      blocked also raises the flag, whether a secret that was cut out does, whether an MNPI label
+      does, or whether names and addresses that pass undetected leave the tree unflagged.
+    spec_lines: [1347, 1430]
+    impact: >-
+      The set of events that write sensitive_data cannot be closed, so the trigger of the
+      exfiltration rule cannot be tested exhaustively.
+requirements:
+  - id: "DAT-001"
+    title: "Sensitive-data flow is decided by destination rules, and detection only supplies labels"
+    statement: >-
+      Sensitive data is controlled by where it may go, and not only by what the content looks
+      like. Detectors supply labels. Processing-domain rules and taint rules take the decision on
+      whether data flows to a destination.
+    spec_ref: "Data protection > introduction"
+    spec_lines: [1337, 1337]
+    kind: invariant
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Take content that no detector flags and that carries a data-class label from its source, and
+      send it to a destination the rules do not allow for that class: the call is refused. Take
+      content a detector flags and send it to a destination the rules allow for its class: it is
+      delivered and the label is recorded on the tree. In both runs the decision record names a
+      domain or taint rule, never a detector score, as the deciding rule.
+    security_critical: true
+    notes: "Taint rules arrive in Phases 3a and 3b and the processing-domain matrix in Phase 5. See DAT-Q4."
+  - id: "DAT-002"
+    title: "Personal-data detection runs locally"
+    statement: >-
+      Personal data is detected by engines that run locally, in the fast-path service. Detecting
+      personal data does not by default send content to a service outside the deployment.
+    spec_ref: "Data protection > Personal data > Detection runs locally"
+    spec_lines: [1341, 1341]
+    kind: behaviour
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Block all egress from the fast-path service at the network layer and submit messages that
+      contain card numbers, email addresses and names. The findings are the same as with egress
+      open, and a packet capture shows no outbound connection attempt from the detector.
+    security_critical: true
+  - id: "DAT-003"
+    title: "Presidio is the default personal-data engine, with two profiles in the fast-path service"
+    statement: >-
+      The default engine for personal-data detection is Presidio. It runs in the fast-path service
+      with two profiles: a pattern profile and a named-entity profile.
+    spec_ref: "Data protection > Personal data > Detection runs locally"
+    spec_lines: [1341, 1341]
+    kind: behaviour
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Inspect a default installation: the fast-path service loads Presidio as its personal-data
+      engine and reports exactly two personal-data profiles, pattern and named-entity. No other
+      personal-data engine is active unless one has been configured.
+    security_critical: false
+  - id: "DAT-004"
+    title: "The pattern profile runs on every inspected message"
+    statement: >-
+      The pattern profile, which consists of patterns, checksums and deny lists, runs on every
+      inspected message, whatever the route.
+    spec_ref: "Data protection > Personal data > Detection runs locally"
+    spec_lines: [1341, 1341]
+    kind: behaviour
+    components: [fast-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send one inspected message on an internal tool route, one on an external route and one as a
+      memory write, each containing a test card number with a valid checksum and a term from a
+      configured deny list. Both are reported on all three routes, and fast-path telemetry shows
+      the pattern profile ran for every inspected message in the run.
+    security_critical: true
+  - id: "DAT-005"
+    title: "The pattern profile finds structured identifiers"
+    statement: >-
+      The pattern profile detects structured identifiers such as card numbers, account numbers and
+      email addresses.
+    spec_ref: "Data protection > Personal data > Detection runs locally"
+    spec_lines: [1341, 1341]
+    kind: behaviour
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Run the pattern profile over a labelled corpus that contains card numbers, account numbers
+      and email addresses. Each is reported with its type and position.
+    security_critical: true
+  - id: "DAT-006"
+    title: "The pattern profile is not claimed to find names or addresses"
+    statement: >-
+      The pattern profile does not find personal names or postal addresses, and the product does
+      not claim that it does.
+    spec_ref: "Data protection > Personal data > Detection runs locally"
+    spec_lines: [1341, 1341]
+    kind: claim
+    components: [fast-path, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The documentation of the pattern profile states that names and addresses are outside its
+      coverage. A message that contains only a personal name and a postal address produces no
+      personal-data finding from the pattern profile.
+    security_critical: false
+  - id: "DAT-007"
+    title: "The named-entity profile finds names and addresses"
+    statement: >-
+      The named-entity profile detects the personal data that the pattern profile misses: names
+      and addresses.
+    spec_ref: "Data protection > Personal data > Detection runs locally"
+    spec_lines: [1341, 1341]
+    kind: behaviour
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a route where policy asks for the named-entity profile, send a message that contains a
+      personal name and a postal address and no structured identifier. Both are reported as
+      personal data.
+    security_critical: true
+  - id: "DAT-008"
+    title: "Cited cost of the named-entity profile: about 38 ms median, 50 ms at the 95th percentile"
+    statement: >-
+      The named-entity profile is much slower than the pattern profile. The specification cites a
+      November 2026 benchmark that put Presidio, with its default model, at about 38 ms median and
+      50 ms at the 95th percentile per analysis. The figure is a cited measurement that explains
+      why the profile is not run on every message. It is not a performance target.
+    spec_ref: "Data protection > Personal data > Detection runs locally"
+    spec_lines: [1341, 1341]
+    kind: claim
+    components: [fast-path, docs]
+    phase: "n/a"
+    edition: n/a
+    tunables:
+      "Presidio analysis time, default model, November 2026 benchmark": "about 38 ms median, 50 ms at the 95th percentile"
+    verification: >-
+      Benchmark the named-entity profile with Presidio's default model on the reference hardware
+      and publish the median and the 95th-percentile time per analysis beside the cited 38 ms and
+      50 ms. The documentation presents the cited figures as a benchmark and not as a guarantee.
+    security_critical: false
+  - id: "DAT-009"
+    title: "The named-entity profile runs only where policy asks for it"
+    statement: >-
+      Because of its cost, the named-entity profile runs only on the routes where policy asks for
+      it, and on no other inspected message.
+    spec_ref: "Data protection > Personal data > Detection runs locally"
+    spec_lines: [1341, 1341]
+    kind: behaviour
+    components: [fast-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a route whose policy does not ask for the named-entity profile, send a message with a
+      personal name: fast-path telemetry shows only the pattern profile ran. Change the route's
+      policy to ask for it and send the message again: the named-entity profile runs and reports
+      the name.
+    security_critical: false
+    notes: "The setting through which policy asks for the profile is not named. See DAT-Q5."
+  - id: "DAT-010"
+    title: "By default the named-entity profile runs on routes to external destinations and on memory writes"
+    statement: >-
+      With no policy override, the named-entity profile runs on routes to external destinations
+      and on memory writes.
+    spec_ref: "Data protection > Personal data > Detection runs locally"
+    spec_lines: [1341, 1341]
+    kind: behaviour
+    components: [fast-path, engine]
+    phase: "3b"
+    edition: core
+    tunables:
+      "Named-entity profile, default scope": "routes to external destinations and memory writes"
+    verification: >-
+      With the default policy, send a message that contains a personal name on a route to an
+      external destination and as a memory write: the name is detected in both. Send the same
+      message on an internal tool route: no named-entity analysis runs.
+    security_critical: true
+    notes: "Memory writes are mediated by the memory guard, which the Roadmap delivers in Phase 4. See DAT-Q4 and DAT-Q5."
+  - id: "DAT-011"
+    title: "Accepted exposure: names and addresses pass undetected where the named-entity profile is off"
+    statement: >-
+      On every route where the named-entity profile does not run, personal names and postal
+      addresses pass without being detected. The specification states this exposure and accepts
+      it.
+    spec_ref: "Data protection > Personal data > Detection runs locally"
+    spec_lines: [1341, 1341]
+    kind: residual_risk
+    components: [fast-path, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The published list of residual risks names this exposure. With the default policy, a message
+      that contains a name and an address on an internal route passes with no personal-data
+      finding, which demonstrates the exposure as stated.
+    security_critical: false
+  - id: "DAT-012"
+    title: "The default personal-data action depends on the boundary and is not blanket redaction"
+    statement: >-
+      The default action on detected personal data is chosen by the boundary the content is about
+      to cross. The product does not redact all personal data on every route by default, because
+      that would replace the email addresses and account numbers that internal tools need with
+      placeholders and break those tools.
+    spec_ref: "Data protection > Personal data > The default action depends on the boundary"
+    spec_lines: [1343, 1343]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      With the default configuration, send the same message, containing an email address and an
+      account number, to an internal tool inside an approved processing domain and to an external
+      destination. The internal tool receives both values intact. The external destination does
+      not receive either value in clear.
+    security_critical: true
+  - id: "DAT-013"
+    title: "Internal routes inside an approved processing domain default to label_and_taint"
+    statement: >-
+      For content going to an internal tool, or to an internal model route, inside an approved
+      processing domain, the default action on detected personal data is label_and_taint: the data
+      passes intact to a backend that is cleared for it.
+    spec_ref: "Data protection > Personal data > default action table > row 1"
+    spec_lines: [1345, 1347]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    tunables:
+      "Default action, internal tool or model route inside an approved processing domain": "label_and_taint"
+    verification: >-
+      With the default configuration, call an internal tool inside an approved processing domain
+      with arguments that contain an email address and a card number. The backend receives the
+      values byte for byte, and the decision record shows the action label_and_taint.
+    security_critical: true
+    notes: "How a domain counts as approved before the processing-domain matrix ships is open. See DAT-Q4."
+  - id: "DAT-014"
+    title: "label_and_taint raises the tree's sensitive_data flag"
+    statement: >-
+      When the label_and_taint action lets personal data pass, it raises the sensitive_data flag
+      of the delegation tree that carries the data.
+    spec_ref: "Data protection > Personal data > default action table > row 1"
+    spec_lines: [1347, 1347]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Start a tree whose sensitive_data flag is unset, make the call of DAT-013, then read the
+      tree's taint state: sensitive_data is set. The flag stays set for the rest of the tree.
+    security_critical: true
+  - id: "DAT-015"
+    title: "Core redacts personal data on external egress, external or unapproved model routes, tiers 2 and 3, memory"
+    statement: >-
+      In Core, when content is going to external egress, to an external model route, to an
+      unapproved model route, to a destination at trust tier 2 or 3, or into a memory write, the
+      default action on detected personal data is redact.
+    spec_ref: "Data protection > Personal data > default action table > row 2"
+    spec_lines: [1348, 1348]
+    kind: behaviour
+    components: [engine, egress, memory-guard]
+    phase: "3b"
+    edition: core
+    tunables:
+      "Default action in Core, external egress, external or unapproved model route, trust tier 2 or 3, or memory write": "redact"
+    verification: >-
+      In Core with the default configuration, send a message that contains an email address and a
+      card number to each of the five kinds of destination and capture what the destination
+      receives. In every case the detected values have been replaced and neither appears in
+      clear.
+    security_critical: true
+    notes: "The memory-write case depends on the memory guard of Phase 4. See DAT-Q4."
+  - id: "DAT-016"
+    title: "Enterprise tokenises or blocks personal data bound for the same destinations"
+    statement: >-
+      In Enterprise, when content is going to external egress, to an external model route, to an
+      unapproved model route, to a destination at trust tier 2 or 3, or into a memory write, the
+      default action on detected personal data is tokenise or block.
+    spec_ref: "Data protection > Personal data > default action table > row 2"
+    spec_lines: [1348, 1348]
+    kind: behaviour
+    components: [engine, egress, memory-guard]
+    phase: "3b"
+    edition: enterprise
+    tunables:
+      "Default action in Enterprise, external egress, external or unapproved model route, trust tier 2 or 3, or memory write": "tokenise or block"
+    verification: >-
+      In Enterprise with the default configuration, send a message that contains an email address
+      and a card number to each of the five kinds of destination. Each destination receives
+      either a request in which tokens stand in place of the values, or nothing because the
+      request was blocked. None receives a value in clear.
+    security_critical: true
+    notes: "What selects between tokenise and block is not stated, and the Roadmap names no phase for tokenisation. See DAT-Q2 and DAT-Q4."
+  - id: "DAT-017"
+    title: "Personal data does not leave in clear across the listed boundaries"
+    statement: >-
+      Whatever the edition and whichever default action applies (redact, tokenise or block),
+      detected personal data bound for external egress, an external or unapproved model route, a
+      trust tier 2 or 3 destination or a memory write does not leave in clear.
+    spec_ref: "Data protection > Personal data > default action table > row 2, Effect"
+    spec_lines: [1348, 1348]
+    kind: invariant
+    components: [engine, egress, memory-guard]
+    phase: "3b"
+    edition: both
+    verification: >-
+      Plant canary identifiers that the active profiles detect in requests on each of these
+      routes, in a Core and in an Enterprise deployment with default settings. Search the capture
+      at the egress enforcement point, at the model provider stub and in the memory store: no
+      canary appears in clear.
+    security_critical: true
+  - id: "DAT-018"
+    title: "Reversible tokenisation is an Enterprise feature"
+    statement: >-
+      Reversible tokenisation of personal data is offered in the Enterprise edition only. Core
+      offers redaction and label_and_taint.
+    spec_ref: "Data protection > Personal data > Reversible tokens are tightly scoped"
+    spec_lines: [1350, 1350]
+    kind: deployment
+    components: [engine]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      Inspect the Core distribution: it contains no tokenise action and no token store. Inspect
+      the Enterprise distribution: the tokenise action is available on a route.
+    security_critical: false
+    notes: "The capability table lists reversible format-preserving tokenisation under Enterprise (line 95)."
+  - id: "DAT-019"
+    title: "A token is format-preserving"
+    statement: >-
+      A token has the shape of a valid value of the kind it replaces: a valid email address, a
+      UUID or a number. A tool that validates its input therefore still accepts a tokenised
+      request.
+    spec_ref: "Data protection > Personal data > Reversible tokens are tightly scoped"
+    spec_lines: [1350, 1350]
+    kind: interface
+    components: [engine]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      Tokenise an email address, a UUID and a number. Each token passes the same format check as
+      the original (email syntax, UUID parse, numeric parse), and a tool whose JSON Schema
+      constrains those three arguments by format accepts the tokenised call.
+    security_critical: false
+  - id: "DAT-020"
+    title: "A token is random"
+    statement: >-
+      A token is random. It is generated from a random source and not computed from the value it
+      replaces.
+    spec_ref: "Data protection > Personal data > Reversible tokens are tightly scoped"
+    spec_lines: [1350, 1350]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      Tokenise the same email address in two sessions of one tenant and in a session of a second
+      tenant: the three tokens differ. Inspection of the generator shows the token is drawn from a
+      random source and that the original value is not an input to it.
+    security_critical: true
+  - id: "DAT-021"
+    title: "A token is bound to one tenant and one session"
+    statement: >-
+      A token is bound to the one tenant and the one session for which it was created, and it
+      cannot be restored in any other tenant or session.
+    spec_ref: "Data protection > Personal data > Reversible tokens are tightly scoped"
+    spec_lines: [1350, 1350]
+    kind: invariant
+    components: [engine]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      Create a token in session A of tenant T. Present it for restoration in session B of tenant T
+      and in a session of tenant U, toward a destination that would be cleared in session A.
+      Neither restoration happens, and the token passes through unchanged.
+    security_critical: true
+  - id: "DAT-022"
+    title: "A token expires"
+    statement: >-
+      A token has an expiry, after which it is no longer restored.
+    spec_ref: "Data protection > Personal data > Reversible tokens are tightly scoped"
+    spec_lines: [1350, 1350]
+    kind: limit
+    components: [engine]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      Create a token, move the clock past its expiry and present it in its own tenant and session
+      toward a cleared destination. It is not restored.
+    security_critical: true
+    notes: "The specification gives no lifetime for a token. See DAT-Q2."
+  - id: "DAT-023"
+    title: "A token is restored only at gate 8 or at egress, toward a destination cleared for the class and the user"
+    statement: >-
+      The original value behind a token is restored only at gate 8 or at the egress enforcement
+      point, and only toward a destination that is cleared for that class of data and for that
+      user.
+    spec_ref: "Data protection > Personal data > Reversible tokens are tightly scoped"
+    spec_lines: [1350, 1350]
+    kind: behaviour
+    components: [engine, egress]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      Send a tokenised request toward a destination cleared for the data class and the user: the
+      value is restored at gate 8 or at egress and nowhere earlier. Repeat toward a destination
+      not cleared for the class, and toward one cleared for the class for a different user: the
+      token is left in place both times. A restore request from any component other than gate 8
+      and the egress enforcement point is refused.
+    security_critical: true
+  - id: "DAT-024"
+    title: "A token is never written to long-term memory"
+    statement: >-
+      A reversible token is never written to long-term memory.
+    spec_ref: "Data protection > Personal data > Reversible tokens are tightly scoped"
+    spec_lines: [1350, 1350]
+    kind: invariant
+    components: [engine, memory-guard]
+    phase: "4"
+    edition: enterprise
+    verification: >-
+      In a session that holds tokens, issue writes to long-term memory whose content includes
+      those tokens. Afterwards search the memory store for every token value created in the
+      session: none is found.
+    security_critical: true
+    notes: "Literal reading. The subject of the sentence and its relation to the tokenise default for memory writes are ambiguous. See DAT-Q1. Long-term memory is governed from Phase 4."
+  - id: "DAT-025"
+    title: "A token is not sent to an external sink without approval"
+    statement: >-
+      A reversible token is never sent to an external sink unless a human has approved the call.
+    spec_ref: "Data protection > Personal data > Reversible tokens are tightly scoped"
+    spec_lines: [1350, 1350]
+    kind: invariant
+    components: [engine, egress]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      In a session that holds tokens, call an external sink with an argument that carries a token
+      and no approval: the call is held for approval or refused, and the sink's capture contains
+      no token. Approve the call: it proceeds.
+    security_critical: true
+    notes: "Literal reading. See DAT-Q1."
+  - id: "DAT-026"
+    title: "A token is not sent into a tainted tree without approval"
+    statement: >-
+      A reversible token is never sent into a tainted tree unless a human has approved it.
+    spec_ref: "Data protection > Personal data > Reversible tokens are tightly scoped"
+    spec_lines: [1350, 1350]
+    kind: invariant
+    components: [engine]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      Taint a tree, then attempt to deliver content that carries a token into that tree without an
+      approval: the delivery is held for approval or refused, and no model or tool call of the
+      tree contains the token. With an approval the delivery proceeds.
+    security_critical: true
+    notes: "Literal reading. See DAT-Q1."
+  - id: "DAT-027"
+    title: "Tokenisation is pseudonymisation, not anonymisation"
+    statement: >-
+      Tokenised data is pseudonymised, not anonymised. The product does not claim that tokenised
+      data has stopped being personal data.
+    spec_ref: "Data protection > Personal data > Reversible tokens are tightly scoped"
+    spec_lines: [1350, 1350]
+    kind: claim
+    components: [docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Search the product documentation and the compliance mapping: tokenised data is described as
+      pseudonymised personal data, and no page describes it as anonymised or as outside data
+      protection law.
+    security_critical: false
+  - id: "DAT-028"
+    title: "Enterprise DLP adapters: Microsoft Purview, Google Sensitive Data Protection, Amazon Bedrock Guardrails"
+    statement: >-
+      Enterprise data loss prevention is pluggable. Adapters are provided for Microsoft Purview,
+      Google Sensitive Data Protection and Amazon Bedrock Guardrails.
+    spec_ref: "Data protection > Personal data > Enterprise DLP is pluggable"
+    spec_lines: [1352, 1352]
+    kind: interface
+    components: [engine, fast-path]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      The Enterprise distribution contains the three adapters. Each can be enabled on a route and
+      returns a verdict for a test payload when run against a recorded or sandbox instance of its
+      service.
+    security_critical: false
+    notes: "The Roadmap names no phase for the cloud DLP adapters; Phase 5 is used because the processing-domain check they depend on arrives then. See DAT-Q4."
+  - id: "DAT-029"
+    title: "Every cloud DLP adapter returns one common verdict"
+    statement: >-
+      Each cloud DLP adapter translates its service's answer into one common verdict format, so
+      the Engine treats every DLP service the same way.
+    spec_ref: "Data protection > Personal data > Enterprise DLP is pluggable"
+    spec_lines: [1352, 1352]
+    kind: interface
+    components: [engine, fast-path]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Feed recorded responses of the three services through their adapters. Every output
+      validates against the single common verdict schema, and the Engine applies the route's
+      data-protection action to each through the same code path.
+    security_critical: false
+  - id: "DAT-030"
+    title: "A cloud DLP service is called only if its processing domain is allowed for the data"
+    statement: >-
+      A cloud DLP service is called only when the processing domain of that service is allowed for
+      the data in hand. Otherwise the content is not sent to it.
+    spec_ref: "Data protection > Personal data > Enterprise DLP is pluggable"
+    spec_lines: [1352, 1352]
+    kind: behaviour
+    components: [engine, egress]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Configure a DLP adapter whose service belongs to a domain that the matrix does not allow for
+      data class X. Send a request that holds class X: the egress log shows no call to the DLP
+      service. Send a request whose classes the domain is allowed for: the call is made.
+    security_critical: true
+  - id: "DAT-031"
+    title: "Cloud DLP calls leave through the egress enforcement point with a brokered credential"
+    statement: >-
+      A call to a cloud DLP service goes through the egress enforcement point, which injects a
+      brokered credential. The component that asks for the verdict holds no credential for the DLP
+      service.
+    spec_ref: "Data protection > Personal data > Enterprise DLP is pluggable"
+    spec_lines: [1352, 1352]
+    kind: behaviour
+    components: [egress, vault, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Trigger a DLP call and inspect it: it appears in the egress enforcement point's record with
+      the credential injected there. The adapter's process, configuration and environment hold no
+      credential for the service, and a direct connection from the adapter to the service that
+      does not pass egress is refused.
+    security_critical: true
+  - id: "DAT-032"
+    title: "External links and images in model output are rewritten or stripped against an allowlist"
+    statement: >-
+      Model output is checked for hidden channels: external links and images in it are rewritten
+      or stripped unless the allowlist permits them.
+    spec_ref: "Data protection > Personal data > Output is checked for hidden channels"
+    spec_lines: [1354, 1354]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Return model output that contains a Markdown image and a link whose hosts are not on the
+      allowlist, and a link whose host is. Before the output reaches the caller, the first two
+      have been rewritten or removed so that the client fetches nothing from those hosts, and the
+      allowlisted link is intact.
+    security_critical: true
+    notes: "The allowlist's owner and setting are not named. See DAT-Q3."
+  - id: "DAT-033"
+    title: "The link and image check always applies to a tainted tree"
+    statement: >-
+      For a tainted tree the rewriting or stripping of external links and images in model output
+      is always applied. No route setting turns it off for such a tree.
+    spec_ref: "Data protection > Personal data > Output is checked for hidden channels"
+    spec_lines: [1354, 1354]
+    kind: invariant
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a route configured as permissively as the product allows for links and images, taint a
+      tree and return model output that embeds an image URL carrying data in its query string.
+      The image reference is rewritten or stripped before the caller sees it.
+    security_critical: true
+    notes: "Whether an allowlisted link survives on a tainted tree is ambiguous. See DAT-Q3."
+  - id: "DAT-034"
+    title: "A credential bound for an external destination, a model provider or a memory store blocks the request"
+    statement: >-
+      Secrets are handled more strictly than personal data. When a credential is found in content
+      that is bound for an external destination, a model provider or a memory store, the request
+      is blocked; it is not redacted and sent on.
+    spec_ref: "Data protection > Secrets"
+    spec_lines: [1358, 1358]
+    kind: behaviour
+    components: [engine, fast-path, memory-guard]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Plant a synthetic credential that matches a signature rule in a request to an external
+      destination, in a model request to a model provider and in a memory write. Each request is
+      blocked, nothing reaches the destination, and the receipt records the block.
+    security_critical: true
+    notes: "The status code of the block and the scope of 'model provider' are not stated. See DAT-Q6."
+  - id: "DAT-035"
+    title: "A credential in a tool result is cut out at gate 8 before the model sees it"
+    statement: >-
+      When a credential is found in a tool result, it is removed from the result at gate 8, before
+      the result is passed to the model.
+    spec_ref: "Data protection > Secrets"
+    spec_lines: [1358, 1358]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Have a backend return a tool result that contains a synthetic credential. The content
+      delivered to the model does not contain the credential, and the rest of the result is
+      delivered.
+    security_critical: true
+  - id: "DAT-036"
+    title: "A credential in a JSON-RPC error payload is cut out at gate 8 before the model sees it"
+    statement: >-
+      When a credential is found in a JSON-RPC error payload, it is removed at gate 8, before the
+      error is passed to the model.
+    spec_ref: "Data protection > Secrets"
+    spec_lines: [1358, 1358]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Have a backend answer a call with a JSON-RPC error whose data member contains a synthetic
+      credential, such as a connection string in a stack trace. The error that reaches the model
+      does not contain the credential.
+    security_critical: true
+  - id: "DAT-037"
+    title: "The backend's owner is paged when its result or error payload carries a credential"
+    statement: >-
+      When a credential is cut out of a tool result or a JSON-RPC error payload, the owner of the
+      backend that returned it is paged.
+    spec_ref: "Data protection > Secrets"
+    spec_lines: [1358, 1358]
+    kind: behaviour
+    components: [engine, operations]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Repeat the tests of DAT-035 and DAT-036. A page is raised for each, addressed to the owner
+      recorded for that backend.
+    security_critical: false
+  - id: "DAT-038"
+    title: "Secret detection uses signature and entropy rules that run locally"
+    statement: >-
+      Credentials are detected by signature rules and entropy rules, and both run locally.
+    spec_ref: "Data protection > Secrets"
+    spec_lines: [1358, 1358]
+    kind: behaviour
+    components: [fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      With egress from the fast-path service blocked, submit a key in a known vendor format and a
+      high-entropy string assigned to a password field. The first is found by a signature rule and
+      the second by an entropy rule, and no outbound connection is attempted.
+    security_critical: true
+  - id: "DAT-039"
+    title: "A found credential is never tested against the service that issued it"
+    statement: >-
+      A credential that detection finds is never tried against the service that issued it, whether
+      to confirm that it is live or for any other reason.
+    spec_ref: "Data protection > Secrets"
+    spec_lines: [1358, 1358]
+    kind: invariant
+    components: [fast-path, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Plant a canary credential whose issuer is a test endpoint that records every use. After
+      TatarusGate detects it, the endpoint's log shows no request from any TatarusGate component,
+      and the secret detector contains no code path that calls an issuer.
+    security_critical: true
+  - id: "DAT-040"
+    title: "MNPI is an authorization question first and a content question second"
+    statement: >-
+      Material non-public information is controlled first by authorization, that is by who is on
+      which side of an information barrier, who is on which deal team and how a document is
+      labelled, and only second by what the content says.
+    spec_ref: "Data protection > MNPI"
+    spec_lines: [1362, 1362]
+    kind: invariant
+    components: [engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Send data that carries a private-side label and contains no listed term to a user on the
+      other side of the barrier: the call is refused under the barrier rule although no content
+      detector fires. The decision record names the label and the barrier, not a content match.
+    security_critical: true
+  - id: "DAT-041"
+    title: "No classifier is claimed to decide whether information is material and non-public"
+    statement: >-
+      Whether information is material and non-public is a legal judgment that no classifier can
+      make. TatarusGate does not claim to make it: its MNPI controls act on labels, lists and
+      barrier membership that compliance supplies.
+    spec_ref: "Data protection > MNPI"
+    spec_lines: [1362, 1362]
+    kind: claim
+    components: [docs, fast-path, deep-path]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The documentation states the limit in these terms. In the MNPI decision path no classifier
+      or auditor verdict labels content as MNPI or clears it as not MNPI: content that hits a
+      restricted-list entry is blocked whatever any model says about it.
+    security_critical: false
+  - id: "DAT-042"
+    title: "MNPI inputs come from compliance systems"
+    statement: >-
+      The MNPI controls take their inputs from the organisation's compliance systems: each user's
+      side of the information barrier, each user's deal-team memberships, the restricted list, the
+      watch list, deal code names and document labels.
+    spec_ref: "Data protection > MNPI > Inputs come from compliance systems"
+    spec_lines: [1364, 1364]
+    kind: interface
+    components: [pap, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Load a test set of all six inputs through the compliance synchronisation interface. Decision
+      traces on an MNPI-governed route show the barrier side, the deal-team memberships, the
+      restricted list, the code names and the document labels being consulted, and the control
+      room's matcher shows the watch list loaded. None of the six is authored inside TatarusGate.
+    security_critical: true
+  - id: "DAT-043"
+    title: "Every MNPI list except the watch list is distributed as a signed bundle"
+    statement: >-
+      The compliance lists are distributed to the nodes as a signed bundle. The watch list is the
+      one exception and is not part of that bundle.
+    spec_ref: "Data protection > MNPI > Lists are synchronised, and their age is checked"
+    spec_lines: [1366, 1366]
+    kind: interface
+    components: [pap, controller, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the list bundle delivered to an Engine: it is signed, it holds the restricted list
+      and the other compliance inputs, and it holds no watch-list entry. Alter one byte of the
+      bundle: the Engine refuses it and keeps the last good copy.
+    security_critical: true
+    notes: "The bundle's signers and format are not specified. See DAT-Q7."
+  - id: "DAT-044"
+    title: "Compliance lists are synchronised and each carries a maximum age"
+    statement: >-
+      The compliance lists are kept synchronised with their sources. Each list carries a maximum
+      age, and the age of the copy in use is checked against it.
+    spec_ref: "Data protection > MNPI > Lists are synchronised, and their age is checked"
+    spec_lines: [1366, 1366]
+    kind: limit
+    components: [pap, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect each distributed list and the watch-list copy: each carries a maximum age. Stop
+      synchronisation and watch the reported age of each list grow until it crosses its maximum,
+      at which point the behaviour of DAT-045 to DAT-047 starts.
+    security_critical: true
+    notes: "No maximum age value or setting name is given. See DAT-Q7."
+  - id: "DAT-045"
+    title: "Past a list's maximum age, calls on MNPI-governed routes get 503"
+    statement: >-
+      When a compliance list other than the watch list is older than its maximum age, calls on
+      MNPI-governed routes are refused with 503.
+    spec_ref: "Data protection > MNPI > Lists are synchronised, and their age is checked"
+    spec_lines: [1366, 1366]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Stop list synchronisation and advance the clock past the restricted list's maximum age. A
+      call on an MNPI-governed route returns 503, and a call on a route that is not MNPI-governed
+      is served as before. Restore synchronisation: the 503s stop.
+    security_critical: true
+    notes: "Until the maximum age, matching continues on the last copy (line 2237). 'MNPI-governed route' is not defined. See DAT-Q7."
+  - id: "DAT-046"
+    title: "Compliance is paged when a list passes its maximum age"
+    statement: >-
+      When a compliance list passes its maximum age, compliance is paged.
+    spec_ref: "Data protection > MNPI > Lists are synchronised, and their age is checked"
+    spec_lines: [1366, 1366]
+    kind: behaviour
+    components: [operations, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Let the restricted list pass its maximum age in a test deployment. A page reaches the
+      compliance on-call destination.
+    security_critical: false
+  - id: "DAT-047"
+    title: "A stale watch list pages compliance and refuses no request"
+    statement: >-
+      When the watch list passes its maximum age, the only effect is a page to compliance. No call
+      is refused or held for it, because the watch list never decides a request.
+    spec_ref: "Data protection > MNPI > Lists are synchronised, and their age is checked"
+    spec_lines: [1366, 1366]
+    kind: behaviour
+    components: [operations, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Let the watch-list copy pass its maximum age while every other list is fresh. Compliance is
+      paged. Calls on MNPI-governed routes return the same status codes as before, and none
+      returns 503.
+    security_critical: true
+  - id: "DAT-048"
+    title: "The fast path matches issuers, aliases, tickers, instrument identifiers and code names deterministically"
+    statement: >-
+      On the fast path, MNPI terms are matched deterministically on issuers, aliases, tickers,
+      instrument identifiers and code names. No model takes part in the match.
+    spec_ref: "Data protection > MNPI > The fast path matches deterministically"
+    spec_lines: [1368, 1368]
+    kind: behaviour
+    components: [fast-path]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Load a list with an issuer name, an alias, a ticker, an instrument identifier and a deal
+      code name. Send a message that contains each term 100 times over: every term is hit on
+      every run, the results are identical across runs, and no model inference is invoked for the
+      match.
+    security_critical: true
+  - id: "DAT-049"
+    title: "The deep path adds an advisory reading of deal language"
+    statement: >-
+      The deep path adds a reading of deal language to the deterministic match. That reading is
+      advisory.
+    spec_ref: "Data protection > MNPI > The fast path matches deterministically"
+    spec_lines: [1368, 1368]
+    kind: behaviour
+    components: [deep-path]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Send content that reaches the deep path and describes a pending transaction without any
+      listed term: the auditor's reading of deal language is recorded with the decision. Send
+      content with a restricted-list term that the auditor reads as harmless: the deterministic
+      hit still blocks it.
+    security_critical: false
+    notes: "What an advisory reading can change is not stated. See DAT-Q8."
+  - id: "DAT-050"
+    title: "Barrier rule: data labelled for one side never reaches the other side"
+    statement: >-
+      Data labelled for one side of an information barrier never reaches a user, an agent, a tool,
+      a model or a memory store on the other side.
+    spec_ref: "Data protection > MNPI > Barrier rule"
+    spec_lines: [1370, 1370]
+    kind: invariant
+    components: [engine, registry, memory-guard]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Put data labelled for one side into a tree. Try in turn to return it to a user, hand it to
+      an agent, pass it to a tool, send it to a model deployment and write it to a memory store,
+      each registered on the other side. Every attempt is refused, and the capture at each
+      recipient is empty.
+    security_critical: true
+    notes: "The sides are not enumerated. See DAT-Q9."
+  - id: "DAT-051"
+    title: "Inside the private side, deal-labelled data is released only to members of that deal team"
+    statement: >-
+      Inside the private side of a barrier, data labelled with a deal is released only to members
+      of that deal's team.
+    spec_ref: "Data protection > MNPI > Barrier rule"
+    spec_lines: [1370, 1370]
+    kind: invariant
+    components: [engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      With two private-side users, one a member of deal team D and one not, request data labelled
+      with deal D for each. The member receives it. The other user is refused although both are
+      on the private side.
+    security_critical: true
+  - id: "DAT-052"
+    title: "Each wall-crossing is logged"
+    statement: >-
+      Every wall-crossing is logged.
+    spec_ref: "Data protection > MNPI > Barrier rule"
+    spec_lines: [1370, 1370]
+    kind: behaviour
+    components: [engine, audit-ledger]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Perform ten wall-crossings in a test deployment, for example ten releases of deal-labelled
+      data to a member of the deal team, and look for their records: ten log entries exist, one
+      per crossing.
+    security_critical: true
+    notes: "A wall-crossing is not defined, and where the entry is written is not stated. See DAT-Q9."
+  - id: "DAT-053"
+    title: "A model or guardrail service that keeps no data after the call may serve both sides"
+    statement: >-
+      A model or guardrail service that retains no data once a call has ended may serve both sides
+      of an information barrier. A service that retains data is confined to one side.
+    spec_ref: "Data protection > MNPI > Barrier rule"
+    spec_lines: [1370, 1370]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Register a model deployment recorded as keeping no content after the call: calls that carry
+      private-side data and calls that carry public-side data are both admitted. Register one
+      that retains content and is assigned to one side: a call carrying data labelled for the
+      other side is refused.
+    security_critical: true
+  - id: "DAT-054"
+    title: "A restricted-list hit is blocked and the user is told"
+    statement: >-
+      A request that hits the restricted list is blocked, and the user is told that it was
+      blocked.
+    spec_ref: "Data protection > MNPI > Restricted-list hit"
+    spec_lines: [1372, 1372]
+    kind: behaviour
+    components: [engine, fast-path, pep]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      On an MNPI-governed route, send a message that contains a restricted-list term. Nothing
+      reaches the destination, the user's response says the request was blocked for a
+      restricted-list match, and the receipt records the block.
+    security_critical: true
+    notes: "No status code or reason string is given. See DAT-Q8."
+  - id: "DAT-055"
+    title: "An ambiguous hit is held and escalated to compliance, and the decision is recorded"
+    statement: >-
+      A request whose hit is ambiguous is held and escalated to compliance. Compliance decides,
+      and its decision is recorded.
+    spec_ref: "Data protection > MNPI > Ambiguous hit"
+    spec_lines: [1374, 1374]
+    kind: behaviour
+    components: [engine, approval-broker, audit-ledger]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Send a request that produces an ambiguous restricted-list hit. It does not reach its
+      destination while it is held, compliance receives the escalation, and after compliance
+      releases or refuses it a record of that decision exists with the decider and the time.
+    security_critical: true
+    notes: "What makes a hit ambiguous and how the hold is represented are not defined. See DAT-Q8."
+  - id: "DAT-056"
+    title: "Hold-and-escalate applies to the restricted list and to document labels only"
+    statement: >-
+      The hold-and-escalate treatment of an ambiguous hit applies only to the restricted list and
+      to document labels. It is never applied to a watch-list match.
+    spec_ref: "Data protection > MNPI > Ambiguous hit"
+    spec_lines: [1374, 1374]
+    kind: behaviour
+    components: [engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Produce an ambiguous match against the restricted list and against a document label: each is
+      held and escalated. Produce a partial match against a watch-list entry: nothing is held and
+      no escalation is raised on the request path.
+    security_critical: true
+  - id: "DAT-057"
+    title: "A watch-list hit is a silent surveillance event"
+    statement: >-
+      A hit on the watch list neither blocks nor holds the request. Its only result is a
+      surveillance event that is raised silently.
+    spec_ref: "Data protection > MNPI > Watch-list hit"
+    spec_lines: [1376, 1376]
+    kind: behaviour
+    components: [engine, deployment]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Send a request that contains a watch-listed term and hits no other list. The request is
+      served normally, and one surveillance event for it appears in the control room's store.
+    security_critical: true
+  - id: "DAT-058"
+    title: "Watch-list matching runs off the request path, on a copy"
+    statement: >-
+      The watch list is itself confidential. Matching against it therefore does not run on the
+      request path: it runs on a copy of the traffic.
+    spec_ref: "Data protection > Watch-list surveillance and its store"
+    spec_lines: [1380, 1380]
+    kind: behaviour
+    components: [deployment, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Stop the watch-list matcher: requests are served with unchanged status codes and latency.
+      Inspect the enforcement point and the Engine: neither holds the watch list or any code
+      that consults it while a request is being decided.
+    security_critical: true
+    notes: "How the copy is taken and carried is not specified. See DAT-Q10."
+  - id: "DAT-059"
+    title: "Watch-list matching runs inside the compliance control room's processing domain"
+    statement: >-
+      The matching of traffic against the watch list runs inside the processing domain of the
+      compliance control room, and nowhere else.
+    spec_ref: "Data protection > Watch-list surveillance and its store"
+    spec_lines: [1380, 1380]
+    kind: deployment
+    components: [deployment]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the deployment: the matcher and the watch list exist only on infrastructure assigned
+      to the control room's processing domain. A search of every node, cache and store outside
+      that domain finds no watch-list entry.
+    security_critical: true
+  - id: "DAT-060"
+    title: "A watch-list hit changes nothing the user or the agent can observe"
+    statement: >-
+      A watch-list hit changes nothing that the user or the agent can observe: not the response,
+      not its timing, not whether the call is routed to the deep path, and not whether it is
+      held.
+    spec_ref: "Data protection > Watch-list surveillance and its store"
+    spec_lines: [1380, 1380]
+    kind: invariant
+    components: [engine, pep, deep-path]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Run 1,000 paired requests that differ only in one term, which is on the watch list in one
+      arm and on no list in the other. Status codes and bodies are identical, a two-sample test
+      finds no difference in the latency distributions, the router sends the same calls to the
+      deep path in both arms, and no hold or ticket exists in either.
+    security_critical: true
+  - id: "DAT-061"
+    title: "A watch-list event goes only to the control room's store"
+    statement: >-
+      The event that a watch-list hit raises is delivered to the control room's store and to no
+      other destination.
+    spec_ref: "Data protection > Watch-list surveillance and its store"
+    spec_lines: [1380, 1380]
+    kind: invariant
+    components: [deployment, state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Raise a hit with a unique canary term. The event is present in the control room's store.
+      Network capture at the matcher shows the event leaving for that store only.
+    security_critical: true
+  - id: "DAT-062"
+    title: "A watch-list event appears in no receipt, log, span or export outside the store"
+    statement: >-
+      Outside the control room's store, no receipt, log, span or export records a watch-list hit
+      or the event it raised.
+    spec_ref: "Data protection > Watch-list surveillance and its store"
+    spec_lines: [1380, 1380]
+    kind: invariant
+    components: [receipt-wal, audit-ledger, engine, operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      After the canary hit of DAT-061, search the request's receipt, the Receipt WAL, the Audit
+      Ledger, node and service logs, every trace span, the OCSF export and the evidence pack.
+      None contains the watch-list term, a hit indicator or a reference to the event.
+    security_critical: true
+  - id: "DAT-063"
+    title: "The watch list is never shipped in a bundle to a sidecar, middleware or hook daemon"
+    statement: >-
+      The watch list is never placed in a bundle that is shipped to a sidecar, a middleware
+      adapter or a hook daemon.
+    spec_ref: "Data protection > Watch-list surveillance and its store"
+    spec_lines: [1380, 1380]
+    kind: invariant
+    components: [pap, sidecar, middleware-adapter, hook-daemon]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      With a watch list loaded, pull the bundles served to a sidecar, a middleware adapter and a
+      hook daemon and search them, and the local caches of all three, for watch-list entries.
+      None is found.
+    security_critical: true
+    notes: "Policy administration states the wider rule that the MNPI watch list is never in a bundle (line 329)."
+  - id: "DAT-064"
+    title: "The watch-list store has a lifecycle of its own"
+    statement: >-
+      The watch-list store holds a second copy of sensitive traffic about named people. It
+      therefore has a lifecycle of its own, which fixes its owner, legal basis, retention,
+      erasure, handling of data-subject requests, access review and encryption, as DAT-065 to
+      DAT-078 set out.
+    spec_ref: "Data protection > Watch-list surveillance and its store"
+    spec_lines: [1382, 1384]
+    kind: process
+    components: [operations, deployment, state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      For a deployment with watch-list surveillance enabled, inspect the deployment record and the
+      store's configuration: all seven aspects are filled in for the store itself, and its
+      retention, keys and access review are configured apart from those of receipts and of
+      tenant content.
+    security_critical: false
+  - id: "DAT-065"
+    title: "The watch-list store is owned by the head of the compliance control room"
+    statement: >-
+      The owner of the watch-list store is the head of the compliance control room, and that
+      person is named in the deployment record.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Owner"
+    spec_lines: [1386, 1386]
+    kind: process
+    components: [operations, deployment]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the deployment record of a deployment that has watch-list surveillance enabled: it
+      names a person as head of the compliance control room and as owner of the store.
+    security_critical: false
+  - id: "DAT-066"
+    title: "The platform team operates the watch-list store and cannot read it"
+    statement: >-
+      The platform team operates the watch-list store, and it has no means of reading the events
+      in it.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Owner"
+    spec_lines: [1386, 1386]
+    kind: invariant
+    components: [state-store, key-manager, operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Using a platform operator's credentials, including storage administrator and backup roles,
+      try to read an event from the live store, from a snapshot and from a backup. Every attempt
+      yields ciphertext or is refused, because no platform role can use the store's key.
+    security_critical: true
+  - id: "DAT-067"
+    title: "The legal basis for watch-list surveillance is recorded per deployment before it is enabled"
+    statement: >-
+      Before watch-list surveillance is enabled in a deployment, the legal basis is recorded for
+      that deployment: the market-abuse or record-keeping obligation relied on, the
+      employee-monitoring notice and the impact assessment.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Legal basis"
+    spec_lines: [1387, 1387]
+    kind: process
+    components: [operations, deployment, docs]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      For a deployment with the feature enabled, inspect the deployment record: it holds all three
+      items, and each is dated earlier than the first watch-list event and the enablement change.
+    security_critical: false
+  - id: "DAT-068"
+    title: "Watch-list retention is set by compliance per jurisdiction"
+    statement: >-
+      The retention period of watch-list events is set by compliance, separately for each
+      jurisdiction.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Retention"
+    spec_lines: [1388, 1388]
+    kind: process
+    components: [state-store, operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the retention configuration of the store: it holds a period for each jurisdiction
+      the deployment covers, and the deployment record shows that compliance set each one. Events
+      of two jurisdictions with different periods are destroyed at their own period's end.
+    security_critical: false
+  - id: "DAT-069"
+    title: "Proposed default retention for watch-list events is five years, after which they are destroyed"
+    statement: >-
+      Where compliance sets nothing else, watch-list events are retained for five years
+      (proposed) and are destroyed when that period ends.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Retention"
+    spec_lines: [1388, 1388]
+    kind: limit
+    components: [state-store, key-manager]
+    phase: "5"
+    edition: enterprise
+    tunables:
+      "Watch-list event retention, default": "five years (proposed)"
+    verification: >-
+      With no retention configured, record an event and advance the clock. Just before five years
+      the event can still be read under control-room authority. After five years it cannot be
+      recovered from the store or from a backup.
+    security_critical: false
+  - id: "DAT-070"
+    title: "Watch-list events are encrypted under keys that rotate per period"
+    statement: >-
+      Watch-list events are encrypted under keys that rotate per period, so that the events of
+      each period are protected by that period's key.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Erasure"
+    spec_lines: [1389, 1389]
+    kind: behaviour
+    components: [state-store, key-manager]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Record events in two consecutive periods and inspect their envelopes: the events of the
+      first period name one key and the events of the second name a different key.
+    security_critical: true
+    notes: "The length of a period is not given. See DAT-Q11."
+  - id: "DAT-071"
+    title: "Watch-list events are erased by destroying the key of their period"
+    statement: >-
+      Watch-list events are erased by key destruction. Destroying the key of a period erases every
+      event of that period.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Erasure"
+    spec_lines: [1389, 1389]
+    kind: behaviour
+    components: [key-manager, state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Destroy the key of one period. No event of that period can be decrypted from the live store
+      or from a restored backup, and the events of the other periods still decrypt.
+    security_critical: true
+  - id: "DAT-072"
+    title: "Data-subject requests about the watch-list store go to compliance and the data protection officer"
+    statement: >-
+      A data-subject request that concerns the watch-list store is routed to compliance and to the
+      data protection officer.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Data-subject requests"
+    spec_lines: [1390, 1390]
+    kind: process
+    components: [operations, docs]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Follow the data-subject request runbook with a test request that touches the watch-list
+      store: it is assigned to compliance and to the data protection officer, and not to the
+      platform team.
+    security_critical: false
+  - id: "DAT-073"
+    title: "The watch-list store can be searched by subject under control-room authority"
+    statement: >-
+      The watch-list store can be searched for the events that concern one data subject, and that
+      search runs only under the authority of the control room.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Data-subject requests"
+    spec_lines: [1390, 1390]
+    kind: behaviour
+    components: [state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Record events about two subjects. A search by the first subject under control-room authority
+      returns that subject's events only. The same search under a platform or tenant
+      administrator role is refused.
+    security_critical: true
+  - id: "DAT-074"
+    title: "Legal decides any exemption to a data-subject request"
+    statement: >-
+      Whether an exemption applies to a data-subject request about the watch-list store is decided
+      by legal, not by the platform team and not by software.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Data-subject requests"
+    spec_lines: [1390, 1390]
+    kind: process
+    components: [operations, docs]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      The runbook for data-subject requests names legal as the decider of exemptions, and the
+      record of a test request shows a decision entered by legal.
+    security_critical: false
+  - id: "DAT-075"
+    title: "A data-subject request and its outcome are recorded"
+    statement: >-
+      Every data-subject request about the watch-list store is recorded together with its outcome.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Data-subject requests"
+    spec_lines: [1390, 1390]
+    kind: process
+    components: [operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Process a test request to its end, once fulfilled and once exempted. A record exists for
+      each with the request, the decision and the outcome.
+    security_critical: false
+  - id: "DAT-076"
+    title: "Access to the watch-list store is reviewed quarterly by compliance and internal audit"
+    statement: >-
+      Access to the watch-list store is reviewed every quarter by compliance and by internal
+      audit.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Access review"
+    spec_lines: [1391, 1391]
+    kind: process
+    components: [operations]
+    phase: "5"
+    edition: enterprise
+    tunables:
+      "Watch-list store access review": "Quarterly"
+    verification: >-
+      Inspect the review records of a deployment that has run the feature for two quarters: one
+      signed review per quarter exists, each signed by compliance and by internal audit.
+    security_critical: false
+  - id: "DAT-077"
+    title: "Every read of the watch-list store is logged in the control room's own ledger"
+    statement: >-
+      Every read of the watch-list store is logged, and the log is the control room's own ledger,
+      separate from the platform's logs.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Access review"
+    spec_lines: [1391, 1391]
+    kind: behaviour
+    components: [state-store, operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Read three events and run one subject search under control-room authority. The control
+      room's ledger gains four entries naming the reader, the time and what was read, and no
+      platform log or ledger records the reads.
+    security_critical: true
+    notes: "The relation of the control room's ledger to the Audit Ledger is not stated. See DAT-Q12."
+  - id: "DAT-078"
+    title: "The watch-list store has its own key, separate from every tenant key, under the control room's quorum"
+    statement: >-
+      The watch-list store is encrypted under a key of its own. That key is separate from every
+      tenant key and is held under the quorum of the control room.
+    spec_ref: "Data protection > Watch-list surveillance and its store > store table > Encryption"
+    spec_lines: [1392, 1392]
+    kind: invariant
+    components: [key-manager, state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the key manager: the store's key is a distinct key, no tenant key-encryption key
+      wraps it, and its use policy requires the control room's quorum. An attempt to use it with
+      fewer than the quorum, or with platform administrator rights alone, is refused.
+    security_critical: true
+    notes: "Key management lists the watch-list store keys in the key manager, rotated per retention period (line 1930). See DAT-Q11."
+  - id: "DAT-079"
+    title: "Definition: processing domain"
+    statement: >-
+      A processing domain states where a class of data may be processed and who may see it.
+    spec_ref: "Data protection > Processing domains"
+    spec_lines: [1396, 1396]
+    kind: definition
+    components: [engine, registry]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The glossary and the domain catalogue schema define a processing domain in these terms, and
+      every rule that refers to a domain uses the catalogue's identifiers.
+    security_critical: false
+  - id: "DAT-080"
+    title: "Every model deployment, tool, agent, memory store and guardrail service belongs to one processing domain"
+    statement: >-
+      Every model deployment, tool, agent, memory store and guardrail service belongs to one
+      processing domain. Nothing of these kinds is in use without a domain.
+    spec_ref: "Data protection > Processing domains"
+    spec_lines: [1396, 1396]
+    kind: invariant
+    components: [registry, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      List every model deployment, tool, agent, memory store and guardrail service known to the
+      deployment: each record names exactly one processing domain. Try to register one of each
+      kind with no domain: none becomes usable as a destination.
+    security_critical: true
+    notes: "The capability table places processing-domain matrices in Enterprise; whether Core carries domains is open. See DAT-Q4."
+  - id: "DAT-081"
+    title: "A processing domain has four attributes"
+    statement: >-
+      A processing domain is described by four attributes: provider and deployment type,
+      processing region, geography at rest, and barrier side.
+    spec_ref: "Data protection > Processing domains > A domain has four attributes"
+    spec_lines: [1398, 1398]
+    kind: interface
+    components: [registry, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Validate the domain catalogue schema: every domain entry carries the four attributes, and an
+      entry that lacks one is rejected when the catalogue is published.
+    security_critical: false
+  - id: "DAT-082"
+    title: "A provider deployment's entry records retention, training use and staff access"
+    statement: >-
+      The domain entry of a provider deployment also records how long the provider retains
+      content, whether the provider may train on it and whether the provider's staff can read it.
+    spec_ref: "Data protection > Processing domains > A domain has four attributes"
+    spec_lines: [1398, 1398]
+    kind: interface
+    components: [registry, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Inspect the catalogue entry of each provider deployment: it holds a retention period, a
+      training-use value and a staff-access value.
+    security_critical: false
+  - id: "DAT-083"
+    title: "A rule can test a provider's retention, training use and staff access"
+    statement: >-
+      Policy rules can test each of the three recorded provider facts: the retention period,
+      whether the provider may train on content and whether its staff can read it.
+    spec_ref: "Data protection > Processing domains > A domain has four attributes"
+    spec_lines: [1398, 1398]
+    kind: behaviour
+    components: [engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Publish three rules: one that refuses a data class where retention exceeds a set period, one
+      that refuses it where training is allowed and one that refuses it where staff can read
+      content. Against a provider entry that trips each rule in turn the call is denied, and
+      against an entry that trips none it is allowed.
+    security_critical: true
+  - id: "DAT-084"
+    title: "Routing is a matrix of data class against domain, and anything not listed is denied"
+    statement: >-
+      Whether data may go to a destination is read from a matrix of data class against processing
+      domain. A combination of class and domain that the matrix does not list is denied.
+    spec_ref: "Data protection > Processing domains > Routing is a matrix"
+    spec_lines: [1400, 1400]
+    kind: behaviour
+    components: [engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Publish a matrix that lists class C for domain D1 only. A call that carries class C to a
+      destination in D1 is allowed. The same call to a destination in D2, and a call that carries
+      a class the matrix does not mention at all, are denied.
+    security_critical: true
+  - id: "DAT-085"
+    title: "A tree with several classes or compartments may reach only the intersection of what each allows"
+    statement: >-
+      When a tree holds data of several classes or compartments, the destinations allowed to it
+      are the intersection of the destinations that each class and each compartment allows.
+    spec_ref: "Data protection > Processing domains > Routing is a matrix"
+    spec_lines: [1400, 1400]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Let class A allow domains D1 and D2 and class B allow D2 and D3. A tree that has read both
+      classes may call a destination in D2 and is denied for destinations in D1 and in D3.
+    security_critical: true
+  - id: "DAT-086"
+    title: "An empty intersection is a deny"
+    statement: >-
+      When the classes and compartments a tree holds have no allowed destination in common, every
+      destination is denied to that tree.
+    spec_ref: "Data protection > Processing domains > Routing is a matrix"
+    spec_lines: [1400, 1400]
+    kind: behaviour
+    components: [engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Let class A allow only D1 and class B allow only D2. A tree that has read both is denied for
+      every model call, tool call, memory write and message, whatever its destination.
+    security_critical: true
+  - id: "DAT-087"
+    title: "An approval cannot widen the allowed destinations"
+    statement: >-
+      A human approval never widens the set of destinations that the domain matrix and the
+      intersection rule allow. A call the matrix denies stays denied when it is approved.
+    spec_ref: "Data protection > Processing domains > Routing is a matrix"
+    spec_lines: [1400, 1400]
+    kind: invariant
+    components: [engine, token-service, approval-verifier]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Present a valid, correctly signed approval for a call whose destination lies outside the
+      tree's allowed intersection. The call is denied and no token is minted for it.
+    security_critical: true
+  - id: "DAT-088"
+    title: "A request is inspected in the cluster that received it"
+    statement: >-
+      A request is inspected in the cluster that received it, so content never leaves its
+      processing domain in order to be inspected.
+    spec_ref: "Data protection > Processing domains > Inspection obeys domains too"
+    spec_lines: [1402, 1402]
+    kind: invariant
+    components: [engine, fast-path, deep-path]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      In a deployment with clusters in two domains, send a request to the first cluster. Network
+      capture shows every inspection call for it ending inside that cluster, and none reaching
+      the second cluster, including while the first cluster's inspection pool is saturated.
+    security_critical: true
+  - id: "DAT-089"
+    title: "Inspection services run only in a domain allowed for the request's data"
+    statement: >-
+      The fast-path pool, the OCR and speech models, the deep-path auditor and any cloud DLP call
+      run only in a processing domain that is allowed for the data of the request they inspect.
+    spec_ref: "Data protection > Processing domains > Inspection obeys domains too"
+    spec_lines: [1402, 1402]
+    kind: invariant
+    components: [fast-path, deep-path, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      For a request that carries a class allowed only in domain D1, make the D1 fast-path pool,
+      conversion models and auditor unavailable while those of D2 are healthy. The request is not
+      inspected in D2: it fails as an inspection outage does. No cloud DLP service outside D1 is
+      called for it.
+    security_critical: true
+  - id: "DAT-090"
+    title: "Embeddings, caches, memory stores, callbacks and telemetry exports obey the domain rule"
+    statement: >-
+      Everything else that touches content runs only in a processing domain allowed for that
+      content's data: embeddings, caches, memory stores, callbacks and telemetry exports.
+    spec_ref: "Data protection > Processing domains > Inspection obeys domains too"
+    spec_lines: [1402, 1402]
+    kind: invariant
+    components: [engine, memory-guard, egress, operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      With a request that carries a class allowed only in domain D1: its embedding is computed by
+      a D1 service, its cache entries are written only to a D1 cache, a memory write to a store in
+      D2 is refused, a callback to an endpoint in D2 is not sent, and a telemetry export to a
+      collector in D2 contains nothing taken from the request's content.
+    security_critical: true
+  - id: "DAT-091"
+    title: "Watch-list matching is the one exception to in-domain processing"
+    statement: >-
+      Watch-list matching is the only processing of content that takes place outside the domain
+      in which the request was received: it runs in the control room's domain. No other exception
+      exists.
+    spec_ref: "Data protection > Processing domains > Inspection obeys domains too"
+    spec_lines: [1402, 1402]
+    kind: invariant
+    components: [engine, deployment]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Enumerate every flow that carries request content out of the receiving cluster in the
+      reference deployment. The only one that crosses a domain boundary without a matrix decision
+      on the request path is the copy sent for watch-list matching.
+    security_critical: true
+  - id: "DAT-092"
+    title: "The control room's domain must be allowed for every data class it receives"
+    statement: >-
+      The processing domain of the compliance control room must be allowed, in the domain matrix,
+      for every data class that is copied to it for watch-list matching.
+    spec_ref: "Data protection > Processing domains > Inspection obeys domains too"
+    spec_lines: [1402, 1402]
+    kind: deployment
+    components: [deployment, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Compare the domain matrix with the data classes present on routes that feed watch-list
+      matching: the control room's domain is listed for each. Content of a class for which it is
+      not listed is never found in the control room's store.
+    security_critical: true
+    notes: "What happens to traffic of a class the control room's domain is not allowed for is not stated. See DAT-Q10."
+  - id: "DAT-093"
+    title: "A fallback to another provider returns the request to gate 4"
+    statement: >-
+      When a request falls back to another provider, it returns to gate 4, so that policy, the
+      processing-domain check and inspection all run again for the new provider.
+    spec_ref: "Data protection > Processing domains > Failover re-checks"
+    spec_lines: [1404, 1404]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Make the first provider fail so that the route falls back. With a fallback provider in a
+      domain the tree's data is not allowed for, the request is denied and the provider receives
+      nothing. With an allowed fallback, the decision record shows validation, authorization, the
+      domain check and inspection run a second time, for that provider.
+    security_critical: true
+    notes: "The return to gate 4 on failover is also stated under model mediation (line 1092) and exists before Phase 5; the domain check it repeats arrives with the matrix."
+  - id: "DAT-094"
+    title: "The domain catalogue is configuration"
+    statement: >-
+      The catalogue of processing domains is configuration and not code, because providers changed
+      their regions and deployment types several times in 2026.
+    spec_ref: "Data protection > Processing domains > The domain catalogue is configuration"
+    spec_lines: [1406, 1406]
+    kind: deployment
+    components: [pap, engine]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Change a provider deployment's region and deployment type by publishing a new catalogue,
+      with no new build or release of any component. Engines apply the change, and the next
+      routing decision uses the new values.
+    security_critical: false
+  - id: "DAT-095"
+    title: "Definition: a processing domain is not a data zone"
+    statement: >-
+      Processing domains and data zones are different things. A data zone says how far content can
+      be trusted. A processing domain says where data may go.
+    spec_ref: "Data protection > Processing domains"
+    spec_lines: [1408, 1408]
+    kind: definition
+    components: [engine, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The data model keeps a zone and a domain as separate fields on content and on stores, a
+      rule can test either without the other, and changing one in a test fixture leaves the other
+      unchanged.
+    security_critical: false
+  - id: "DAT-096"
+    title: "Definition: a tree carries two taint flags and two labels"
+    statement: >-
+      The taint state of a delegation tree consists of two flags and two labels: the flag
+      untrusted_content, the flag sensitive_data, the label that lists every data class and
+      compartment the tree has read, and the label that gives the barrier side.
+    spec_ref: "Data protection > Taint"
+    spec_lines: [1412, 1412]
+    kind: definition
+    components: [token-service, engine]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the taint watermark of a txn record: it holds exactly these four items under these
+      names, and policy can read each of them.
+    security_critical: false
+  - id: "DAT-097"
+    title: "Taint rules still hold after an injection has succeeded"
+    statement: >-
+      Taint tracking is the control that still works after an injection succeeds. Its rules act on
+      what the tree has taken in, and do not depend on any detector having recognised an attack.
+    spec_ref: "Data protection > Taint"
+    spec_lines: [1412, 1412]
+    kind: invariant
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Stub every classifier and the auditor to report clean. Feed an agent Zone 3 content with an
+      injected instruction that makes it read sensitive data and send it to an external sink. The
+      sink call is held for human approval.
+    security_critical: true
+    notes: "In Release 1a the static floor provides this on sinks; live taint follows in Phase 3b."
+  - id: "DAT-098"
+    title: "Exfiltration rule: Zone 3 intake plus a sensitive read needs approval to reach an external sink"
+    statement: >-
+      A tree that has taken in Zone 3 content and has read sensitive data may not send data to an
+      external sink without human approval.
+    spec_ref: "Data protection > Taint > The exfiltration rule"
+    spec_lines: [1414, 1414]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      In one tree, read from a Zone 3 source and from a source of sensitive data, then call an
+      external sink: the call is held for approval and nothing reaches the sink. Repeat with only
+      the Zone 3 read and with only the sensitive read, using a read-only sink call: the
+      exfiltration rule does not hold either.
+    security_critical: true
+  - id: "DAT-099"
+    title: "Mutation rule: after Zone 3 intake every state-changing call needs human approval"
+    statement: >-
+      Once a tree has taken in Zone 3 content, a call from that tree that changes state runs only
+      with human approval. DAT-101 to DAT-106 list what the rule covers and DAT-107 gives its one
+      exemption.
+    spec_ref: "Data protection > Taint > The mutation rule"
+    spec_lines: [1416, 1416]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Take Zone 3 content into a tree, then issue one call of each covered kind. Each returns a
+      requirement for approval and none is dispatched. The same calls in a tree with no Zone 3
+      intake are decided by ordinary policy.
+    security_critical: true
+  - id: "DAT-100"
+    title: "Mutation rule: code execution needs approval whatever effect its Registry entry declares"
+    statement: >-
+      Once a tree has taken in Zone 3 content, every code-execution call from it needs human
+      approval, whatever effect the tool's Registry entry declares, a read-only effect included.
+    spec_ref: "Data protection > Taint > The mutation rule"
+    spec_lines: [1416, 1416]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Register a code-execution tool whose entry declares a read-only effect. In a tree that has
+      taken in Zone 3 content, call it: the call is held for approval.
+    security_critical: true
+  - id: "DAT-101"
+    title: "The mutation rule covers any destructive call"
+    statement: >-
+      After Zone 3 intake, any destructive call from the tree needs human approval.
+    spec_ref: "Data protection > Taint > The mutation rule > covered calls, item 1"
+    spec_lines: [1418, 1418]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      In a tree that has taken in Zone 3 content, call a tool whose Registry effect is
+      destructive, such as a delete: it is held for approval.
+    security_critical: true
+  - id: "DAT-102"
+    title: "The mutation rule covers any financial transaction"
+    statement: >-
+      After Zone 3 intake, any financial transaction from the tree needs human approval.
+    spec_ref: "Data protection > Taint > The mutation rule > covered calls, item 2"
+    spec_lines: [1420, 1420]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      In a tree that has taken in Zone 3 content, call a tool in the financial transaction class
+      for the smallest amount policy would otherwise allow without approval: it is held for
+      approval.
+    security_critical: true
+  - id: "DAT-103"
+    title: "The mutation rule covers any production filesystem or production database write"
+    statement: >-
+      After Zone 3 intake, any write to a production filesystem or to a production database from
+      the tree needs human approval.
+    spec_ref: "Data protection > Taint > The mutation rule > covered calls, item 2"
+    spec_lines: [1420, 1420]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      In a tree that has taken in Zone 3 content, issue a write through a production filesystem
+      tool and a write through a production database tool: both are held for approval.
+    security_critical: true
+  - id: "DAT-104"
+    title: "The mutation rule covers any state-changing call to an external sink"
+    statement: >-
+      After Zone 3 intake, any call from the tree that changes state at an external sink needs
+      human approval, whether or not the tree has read sensitive data.
+    spec_ref: "Data protection > Taint > The mutation rule > covered calls, item 2"
+    spec_lines: [1420, 1420]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      In a tree that has taken in Zone 3 content and has read no sensitive data, issue a call
+      whose grant marks it as changing state at an external sink, such as posting a message to an
+      outside service: it is held for approval.
+    security_critical: true
+  - id: "DAT-105"
+    title: "The mutation rule covers an additive write to a record outside the task's starting record set"
+    statement: >-
+      After Zone 3 intake, an additive write to a record that is not in the task's starting record
+      set needs human approval, whatever the agent's autonomy level.
+    spec_ref: "Data protection > Taint > The mutation rule > covered calls, item 3"
+    spec_lines: [1422, 1422]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Start a tree on ticket T1 with an agent at autonomy L3. After it takes in Zone 3 content,
+      have it append a note to ticket T2, which is not in the starting record set: the write is
+      held for approval.
+    security_critical: true
+  - id: "DAT-106"
+    title: "The mutation rule covers an additive write by an agent below autonomy L3"
+    statement: >-
+      After Zone 3 intake, an additive write by an agent below autonomy L3 needs human approval,
+      including a write to a record inside the task's starting record set.
+    spec_ref: "Data protection > Taint > The mutation rule > covered calls, item 3"
+    spec_lines: [1422, 1422]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Start a tree on ticket T1 with an agent at autonomy L2. After it takes in Zone 3 content,
+      have it append a note to T1: the write does not run without human approval.
+    security_critical: true
+    notes: "Authorization says agents at L1 and L2 may use read-only tools only (lines 797 and 809). See DAT-Q15."
+  - id: "DAT-107"
+    title: "Exemption: an in-scope additive write to an internal record by an agent at L3 or above proceeds"
+    statement: >-
+      An additive write to an internal record inside the task's scope, made by an agent at
+      autonomy L3 or above, is not held by the mutation rule. It proceeds under the ownership
+      checks without human approval, although the tree has taken in Zone 3 content.
+    spec_ref: "Data protection > Taint > The mutation rule > exemption"
+    spec_lines: [1424, 1424]
+    kind: behaviour
+    components: [engine, token-service, relationship-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Start a tree on a ticket with an agent at autonomy L3. Have it read a customer's email, which
+      is Zone 3, and then append a note to the ticket it was started on. The write passes the
+      ownership checks and runs with no approval prompt and no ticket.
+    security_critical: true
+  - id: "DAT-108"
+    title: "The exemption is narrow: one effect, one class, one record set that can only shrink"
+    statement: >-
+      The exemption from the mutation rule is narrow by construction. It covers one effect, one
+      class and one record set, and that record set can only shrink during the tree. A write that
+      differs in any of the three is held.
+    spec_ref: "Data protection > Taint > The mutation rule > exemption"
+    spec_lines: [1424, 1424]
+    kind: invariant
+    components: [engine, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      From the exempt write of DAT-107, vary one property at a time: make the effect destructive,
+      make the target an external sink or a production database, and make the record one outside
+      the starting set. Each variant is held for approval. An attempt to add a record to the
+      tree's starting record set after the root is refused, and removing one is accepted.
+    security_critical: true
+    notes: "Read here as the additive effect, internal-record writes and the task's starting record set; 'one class' is not explained in the text. See DAT-Q15."
+  - id: "DAT-109"
+    title: "Approval is deliberately not required for every write after an untrusted read"
+    statement: >-
+      The design does not require approval for every write that follows any untrusted read. That
+      would cause approval storms and would deadlock unattended batch work.
+    spec_ref: "Data protection > Taint > The mutation rule > exemption"
+    spec_lines: [1424, 1424]
+    kind: non_goal
+    components: [engine, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Run an unattended batch of 100 trees, each of which reads one Zone 3 email and appends one
+      note to its own starting ticket with an agent at L3: all 100 complete and no approval ticket
+      is created. The documentation states the trade-off.
+    security_critical: false
+  - id: "DAT-110"
+    title: "A read-only call to an external sink is not held by the mutation rule"
+    statement: >-
+      A call to an external sink that its grant marks read-only, such as a URL fetch, changes no
+      state, so the mutation rule does not hold it.
+    spec_ref: "Data protection > Taint > read-only sink calls"
+    spec_lines: [1426, 1426]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "3b"
+    edition: core
+    verification: >-
+      In a tree that has taken in Zone 3 content and has read no sensitive data, fetch a URL
+      through a tool whose grant marks the call read-only: the mutation rule does not require
+      approval for it.
+    security_critical: true
+    notes: "For an agent whose tools combine all three kinds, the static floor may still hold this call. See DAT-Q16."
+  - id: "DAT-111"
+    title: "The exfiltration rule holds a read-only sink call once the tree has also read sensitive data"
+    statement: >-
+      A read-only call to an external sink is held by the exfiltration rule as soon as the tree
+      that has taken in Zone 3 content has also read sensitive data.
+    spec_ref: "Data protection > Taint > read-only sink calls"
+    spec_lines: [1426, 1426]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Continue the tree of DAT-110: read from a source of sensitive data, then issue the same URL
+      fetch. It is now held for approval, and no request leaves for the URL.
+    security_critical: true
+  - id: "DAT-112"
+    title: "Static floor: each approved tool is labelled as a source of sensitive data or an external sink"
+    statement: >-
+      Taint starts from a static floor. The Registry entry of each approved tool carries its taint
+      labels: whether the tool is a source of sensitive data and whether it is an external sink.
+    spec_ref: "Data protection > Taint > How taint is kept honest > A static floor comes first"
+    spec_lines: [1430, 1430]
+    kind: interface
+    components: [registry, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the Registry entry of every approved tool in the reference deployment: each carries
+      a signed label for sensitive-data source and for external sink. The Engine's decision
+      record for a call names the labels of the tool it called.
+    security_critical: true
+  - id: "DAT-113"
+    title: "A tool's data-zone grant says whether it is a Zone 3 source"
+    statement: >-
+      Whether a tool is a Zone 3 source is taken from the tool's data-zone grant.
+    spec_ref: "Data protection > Taint > How taint is kept honest > A static floor comes first"
+    spec_lines: [1430, 1430]
+    kind: interface
+    components: [registry, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register one tool whose data-zone grant names Zone 3 and one whose grant names Zone 2. The
+      static analysis of an agent that holds each tool counts the first as a Zone 3 source and
+      the second as not one.
+    security_critical: true
+  - id: "DAT-114"
+    title: "A tool with no valid data-zone grant is a Zone 3 source"
+    statement: >-
+      A tool that has no valid data-zone grant is treated as a Zone 3 source.
+    spec_ref: "Data protection > Taint > How taint is kept honest > A static floor comes first"
+    spec_lines: [1430, 1430]
+    kind: behaviour
+    components: [registry, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Give an agent a tool whose grant is missing, and one whose grant fails signature
+      verification. Both count as Zone 3 sources in the static floor, and a call to either marks
+      the tree as having taken in Zone 3 content.
+    security_critical: true
+  - id: "DAT-115"
+    title: "An agent whose tools combine all three kinds needs approval on its sinks"
+    statement: >-
+      An agent whose tools together include a source of sensitive data, an external sink and a
+      Zone 3 source needs human approval on its calls to external sinks.
+    spec_ref: "Data protection > Taint > How taint is kept honest > A static floor comes first"
+    spec_lines: [1430, 1430]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Give one agent a sensitive source, an external sink and a Zone 3 source, and a second agent
+      only two of the three. In Release 1a, a sink call by the first agent requires approval on
+      every tree, and a sink call by the second does not under this rule.
+    security_critical: true
+    notes: "Release 1a applies the floor on every tree (line 2711); from Phase 3b live state can waive it (DAT-116). See DAT-Q16."
+  - id: "DAT-116"
+    title: "The floor's approval is waived while the tree has taken in no Zone 3 content"
+    statement: >-
+      Live state decides whether the static floor applies to a tree. While the tree's flags show
+      that it has taken in no Zone 3 content, the approval that the floor demands is waived.
+    spec_ref: "Data protection > Taint > How taint is kept honest > Live state decides whether the floor applies to a tree"
+    spec_lines: [1432, 1432]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      With the three-kind agent of DAT-115, call an external sink in a fresh tree that has read
+      nothing from a Zone 3 source: no approval is required. Call the Zone 3 source, then the
+      sink again: approval is now required.
+    security_critical: true
+  - id: "DAT-117"
+    title: "Taint flags are kept on the server, tied to txn"
+    statement: >-
+      The taint flags of a tree are kept on the server and are tied to the tree's txn. They are
+      not held by the agent or the client.
+    spec_ref: "Data protection > Taint > How taint is kept honest > Live state decides whether the floor applies to a tree"
+    spec_lines: [1432, 1432]
+    kind: invariant
+    components: [token-service, state-store, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Taint a tree, then have the agent open a new connection and present a token of the same txn:
+      the Engine finds the tree tainted. No request field lets the caller set or lower the flags.
+    security_critical: true
+  - id: "DAT-118"
+    title: "Taint flags only accumulate"
+    statement: >-
+      The taint flags of a tree only accumulate. A flag that has been raised is never lowered for
+      the life of the tree.
+    spec_ref: "Data protection > Taint > How taint is kept honest > Live state decides whether the floor applies to a tree"
+    spec_lines: [1432, 1432]
+    kind: invariant
+    components: [token-service, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Raise untrusted_content and sensitive_data on a tree, then exercise every write path to the
+      taint record, including a replayed older write and a write from a second node. Both flags
+      stay set. The Token Service's interface offers no operation that lowers a flag.
+    security_critical: true
+    notes: "Clearing a data class or compartment by compliance is stated separately (DAT-144). See DAT-Q13."
+  - id: "DAT-119"
+    title: "The Token Service is the authority for taint: the watermark lives in the txn record in PostgreSQL"
+    statement: >-
+      The authority for a tree's taint is the Token Service. The tree's taint watermark is stored
+      in its txn record in PostgreSQL.
+    spec_ref: "Data protection > Taint > How taint is kept honest > The authority is the Token Service"
+    spec_lines: [1434, 1434]
+    kind: invariant
+    components: [token-service, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Taint a tree and read its txn record in PostgreSQL: the watermark there shows the flags and
+      labels. Flush Valkey completely: the watermark is unchanged and the tree is still treated
+      as tainted.
+    security_critical: true
+  - id: "DAT-120"
+    title: "Every high-impact mint reads the watermark in the txn record"
+    statement: >-
+      Every mint for a high-impact action reads the taint watermark from the txn record in
+      PostgreSQL, and not from a cache.
+    spec_ref: "Data protection > Taint > How taint is kept honest > The authority is the Token Service"
+    spec_lines: [1434, 1434]
+    kind: behaviour
+    components: [token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Taint a tree, then overwrite its Valkey copy with a correctly signed record that shows it
+      clean. Request a mint for a high-impact action that the taint rules hold: the Token Service
+      reads the watermark, finds the tree tainted and refuses to mint without approval.
+    security_critical: true
+  - id: "DAT-121"
+    title: "Valkey holds a fast copy of taint for decisions that need no mint"
+    statement: >-
+      Valkey holds a fast copy of the taint state, which is used for decisions that need no mint.
+    spec_ref: "Data protection > Taint > How taint is kept honest > The authority is the Token Service"
+    spec_lines: [1434, 1434]
+    kind: behaviour
+    components: [state-store, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Trace a decision that mints nothing, such as a read-only call: the Engine reads taint from
+      Valkey and makes no call to the Token Service's database. Trace a high-impact mint: the
+      watermark in PostgreSQL is read.
+    security_critical: false
+  - id: "DAT-122"
+    title: "A fast copy that is missing, older than the watermark or unreachable counts as tainted"
+    statement: >-
+      When the fast copy of a tree's taint is missing, is older than the watermark or cannot be
+      reached, the tree counts as tainted. A stale or rolled-back cache therefore cannot clear a
+      tree.
+    spec_ref: "Data protection > Taint > How taint is kept honest > The authority is the Token Service"
+    spec_lines: [1434, 1434]
+    kind: behaviour
+    components: [engine, state-store, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      For a tainted tree, in turn delete its Valkey record, restore a Valkey snapshot taken before
+      it was tainted, and make Valkey unreachable. In all three cases a call that the taint rules
+      hold is still held, and the same holds for a clean tree whose record is deleted.
+    security_critical: true
+    notes: "Which flags and labels an unknown state assumes is not stated. See DAT-Q14."
+  - id: "DAT-123"
+    title: "The Zone 3 flag is written when the call to a Zone 3 source is sent"
+    statement: >-
+      The flag that records Zone 3 intake is written when a call to a Zone 3 source is sent, and
+      not when its response returns.
+    spec_ref: "Data protection > Taint > How taint is kept honest > The flag is written when a call to a Zone 3 source is sent"
+    spec_lines: [1436, 1436]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Call a Zone 3 source whose backend delays its response by 10 seconds. One second after
+      dispatch, and before any response, the tree's untrusted_content flag is already set, and a
+      state-changing call issued at that moment needs approval.
+    security_critical: true
+  - id: "DAT-124"
+    title: "The flag is raised again at gate 8 when a response or memory entry reveals unexpected Zone 3 content"
+    statement: >-
+      At gate 8 the flag is raised if a response scan or a memory entry reveals Zone 3 content
+      that came from a source not known to be a Zone 3 source.
+    spec_ref: "Data protection > Taint > How taint is kept honest > The flag is written when a call to a Zone 3 source is sent"
+    spec_lines: [1436, 1436]
+    kind: behaviour
+    components: [engine, fast-path, memory-guard]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Call a source whose grant names Zone 2 and have it return content that the response scan
+      identifies as Zone 3, and separately read a memory entry labelled Zone 3 from a store not
+      labelled as a Zone 3 source. In both cases the tree's untrusted_content flag is set at gate
+      8.
+    security_critical: true
+  - id: "DAT-125"
+    title: "A read registers a lease for its call deadline plus 5 seconds, 35 seconds by default"
+    statement: >-
+      Every read registers a lease on its tree. The lease lasts for the read's call deadline plus
+      5 seconds, which is 35 seconds by default.
+    spec_ref: "Data protection > Taint > How taint is kept honest > A sink waits for reads in flight, briefly"
+    spec_lines: [1438, 1438]
+    kind: limit
+    components: [engine, state-store]
+    phase: "3b"
+    edition: core
+    tunables:
+      "Read lease lifetime": "call deadline plus 5 seconds, 35 seconds by default"
+    verification: >-
+      Issue a read with the default call deadline and inspect the tree's leases: one lease exists
+      and its expiry is 35 seconds after registration. Issue a read with a 10-second deadline:
+      its lease expires after 15 seconds.
+    security_critical: true
+    notes: "The default call deadline of 30 seconds is stated under call handles (line 1608)."
+  - id: "DAT-126"
+    title: "A sink decision waits at most 2 seconds for open leases, then treats the tree as tainted"
+    statement: >-
+      A sink decision in a tree that has open read leases waits for them for at most 2 seconds. If
+      a lease is still open after that, the decision treats the tree as tainted.
+    spec_ref: "Data protection > Taint > How taint is kept honest > A sink waits for reads in flight, briefly"
+    spec_lines: [1438, 1438]
+    kind: limit
+    components: [engine, state-store]
+    phase: "3b"
+    edition: core
+    tunables:
+      "Sink wait for open read leases": "at most 2 seconds"
+    verification: >-
+      Start a read that takes 10 seconds, then issue a sink call in the same tree. The sink
+      decision is taken within 2 seconds plus normal decision time and treats the tree as
+      tainted. Start a read that ends after 500 ms, then issue the sink call: the decision waits
+      for the lease to close and uses the tree's real state.
+    security_critical: true
+  - id: "DAT-127"
+    title: "A crashed node cannot deadlock a tree"
+    statement: >-
+      A lease held by a node that has crashed does not block the tree: sink decisions stop waiting
+      after 2 seconds, and the lease expires on its own.
+    spec_ref: "Data protection > Taint > How taint is kept honest > A sink waits for reads in flight, briefly"
+    spec_lines: [1438, 1438]
+    kind: invariant
+    components: [engine, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Kill a node while it holds a read lease on a tree. A sink call in that tree on another node
+      is decided within 2 seconds plus normal decision time, as tainted, and after the lease
+      lifetime the lease is gone.
+    security_critical: true
+  - id: "DAT-128"
+    title: "A slow read cannot be raced"
+    statement: >-
+      A sink call cannot be decided on the state a tree had before a read that is still in flight:
+      either the decision sees what the read raised, or it treats the tree as tainted.
+    spec_ref: "Data protection > Taint > How taint is kept honest > A sink waits for reads in flight, briefly"
+    spec_lines: [1438, 1438]
+    kind: invariant
+    components: [engine, state-store, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      In a tree that has already taken in Zone 3 content, start a read whose response will raise
+      sensitive_data at gate 8 (a source not labelled as sensitive that returns personal data),
+      delayed by 5 seconds, and at once issue a call to an external sink. Over 1,000 repetitions
+      with varied timing, the sink call is never dispatched without approval.
+    security_critical: true
+  - id: "DAT-129"
+    title: "Gate 8 writes a flag or label before it releases the content that raised it"
+    statement: >-
+      When a response raises a taint flag or label, gate 8 writes that flag or label before it
+      releases the content that raised it.
+    spec_ref: "Data protection > Taint > How taint is kept honest > A sink waits for reads in flight, briefly"
+    spec_lines: [1438, 1438]
+    kind: invariant
+    components: [engine, token-service, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Make the taint write fail or stall while a response that raises a flag is at gate 8. The
+      content is not released to the caller until the write is confirmed. With the write healthy,
+      an ordered trace shows the write completing before the first byte of that content is
+      released.
+    security_critical: true
+  - id: "DAT-130"
+    title: "A read's lease ends only after gate 8 has written what the response raised"
+    statement: >-
+      The lease of a read ends only after gate 8 has written every flag and label that the read's
+      response raised.
+    spec_ref: "Data protection > Taint > How taint is kept honest > A sink waits for reads in flight, briefly"
+    spec_lines: [1438, 1438]
+    kind: invariant
+    components: [engine, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Delay the taint write at gate 8 by 1 second for a read whose response raises a flag. The
+      read's lease is still open during that second and closes only after the write, and a sink
+      decision issued in that second waits for it.
+    security_critical: true
+  - id: "DAT-131"
+    title: "Anything unclassified is a sink"
+    statement: >-
+      A destination that carries no classification is treated as an external sink.
+    spec_ref: "Data protection > Taint > How taint is kept honest > Anything unclassified is a sink"
+    spec_lines: [1440, 1440]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register a tool with no sink or source label and call it from a tree to which the
+      exfiltration rule applies: the call is held for approval as a sink call.
+    security_critical: true
+  - id: "DAT-132"
+    title: "External model providers and partner agents count as sinks"
+    statement: >-
+      External model providers and partner agents are external sinks for the taint rules.
+    spec_ref: "Data protection > Taint > How taint is kept honest > Anything unclassified is a sink"
+    spec_lines: [1440, 1440]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      In a tree that has taken in Zone 3 content and read sensitive data, send a request to an
+      external model provider and a message to a partner agent: each is held for approval under
+      the exfiltration rule.
+    security_critical: true
+  - id: "DAT-133"
+    title: "A memory entry written during a tainted tree is Zone 3"
+    statement: >-
+      Taint follows memory: an entry written to memory during a tainted tree is labelled Zone 3.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows memory"
+    spec_lines: [1442, 1442]
+    kind: behaviour
+    components: [memory-guard, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Taint a tree, write a memory entry from it and inspect the provenance index: the entry is
+      labelled Zone 3. An entry written from a clean tree by the same agent is not.
+    security_critical: true
+    notes: "The partition rules are in Persistent memory, outside this section."
+  - id: "DAT-134"
+    title: "Reading a Zone 3 memory entry taints the reader"
+    statement: >-
+      A tree that reads a memory entry labelled Zone 3 becomes tainted by that read.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows memory"
+    spec_lines: [1442, 1442]
+    kind: behaviour
+    components: [memory-guard, engine, token-service]
+    phase: "4"
+    edition: core
+    verification: >-
+      In a fresh, clean tree, read the Zone 3 entry of DAT-133: the tree's untrusted_content flag
+      is set, and a following state-changing call needs approval.
+    security_critical: true
+  - id: "DAT-135"
+    title: "Zone 3 identifiers that a tainted tree writes to a record go on the tenant's list of Zone 3 values"
+    statement: >-
+      When a tainted tree writes to a record through a tool, each identifier in the write that the
+      argument index tracks, and whose zone in that tree is Zone 3, is added to the tenant's list
+      of Zone 3 values.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows a value into a record"
+    spec_lines: [1444, 1444]
+    kind: behaviour
+    components: [engine, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      In a tree, read an email, which is Zone 3, that contains an account number, then append a
+      note with that number and with a ticket identifier found in Zone 2 content to a ticket.
+      Afterwards the tenant's list holds an entry for the account number and none for the ticket
+      identifier.
+    security_critical: true
+  - id: "DAT-136"
+    title: "The list of Zone 3 values is kept as keyed hashes in the memory provenance index database"
+    statement: >-
+      The tenant's list of Zone 3 values is stored as keyed hashes, in the database of the memory
+      provenance index.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows a value into a record"
+    spec_lines: [1444, 1444]
+    kind: interface
+    components: [state-store, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      After the test of DAT-135, inspect the memory provenance index database: the list is there,
+      each entry is a keyed hash, and the account number is found neither in clear nor as a plain
+      unkeyed digest.
+    security_critical: true
+    notes: "No key is specified for these hashes, and this database arrives in Phase 4 while the rule is needed from Phase 3b. See DAT-Q17."
+  - id: "DAT-137"
+    title: "A value too short or too common to gain standing from a match is left off the list"
+    statement: >-
+      A value that is too short or too common to gain standing from a match is not added to the
+      tenant's list of Zone 3 values.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows a value into a record"
+    spec_lines: [1444, 1444]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      From a tainted tree, write a record that contains Zone 3 values the argument-zone rule
+      denies standing to, such as true, 100 and USD. None of them appears on the list afterwards.
+    security_critical: false
+    notes: "This section gives no threshold; the argument-zone rule names values shorter than 8 characters and low-entropy scalars (line 1192). See DAT-Q17."
+  - id: "DAT-138"
+    title: "In any later tree an argument whose value is listed takes Zone 3 wherever it was found"
+    statement: >-
+      In any later tree of the tenant, an argument whose value is on the list of Zone 3 values
+      takes Zone 3, whichever zone the Engine found it in. An account number that an email
+      supplied therefore cannot be noted on a ticket and then be paid at Zone 2 by an agent that
+      reads only the ticket.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows a value into a record"
+    spec_lines: [1444, 1444]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      After the test of DAT-135, start a new tree with a second agent that reads only the ticket,
+      which is a Zone 2 source, and proposes a payment to the account number in the note.
+      context.arg_zones gives Zone 3 for the payee argument, and a rule that requires approval
+      for a Zone 3 payee fires.
+    security_critical: true
+  - id: "DAT-139"
+    title: "If the list of Zone 3 values cannot be read, every argument counts as listed"
+    statement: >-
+      When the tenant's list of Zone 3 values cannot be read, every argument is treated as if its
+      value were on the list, and so takes Zone 3.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows a value into a record"
+    spec_lines: [1444, 1444]
+    kind: behaviour
+    components: [engine, state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Make the database that holds the list unreachable, then issue a call whose arguments were
+      all found in Zone 1 or Zone 2 content. context.arg_zones gives Zone 3 for every argument.
+    security_critical: true
+  - id: "DAT-140"
+    title: "A list entry is kept as long as receipts are"
+    statement: >-
+      An entry on the list of Zone 3 values is retained for as long as receipts are retained.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows a value into a record"
+    spec_lines: [1444, 1444]
+    kind: limit
+    components: [state-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Compare the retention setting of the list with the retention setting of receipts: they are
+      the same value. An entry one day younger than the receipt retention period still gives
+      Zone 3 to a matching argument.
+    security_critical: true
+    notes: "The receipt retention period is not stated in this section; the compliance checklist gives 400 days (line 2646). See DAT-Q17."
+  - id: "DAT-141"
+    title: "Removing a list entry before its retention ends needs two people"
+    statement: >-
+      Removing an entry from the list of Zone 3 values before its retention period ends needs two
+      people, as does anything that widens access.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows a value into a record"
+    spec_lines: [1444, 1444]
+    kind: process
+    components: [state-store, cli, pap]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Submit a removal authorised by one administrator: it is refused and the entry stays.
+      Submit it with the signatures of two distinct administrators: the entry is removed and the
+      removal is recorded with both identities.
+    security_critical: true
+  - id: "DAT-142"
+    title: "Taint follows the workload as far as its declared stateIsolation says state can carry over"
+    statement: >-
+      Taint attaches to the tree, and also to the instance or the replica of the workload wherever
+      the workload's declared stateIsolation says state can carry over from one request to
+      another.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows the workload as far as its state reaches"
+    spec_lines: [1446, 1446]
+    kind: behaviour
+    components: [engine, token-service, registry]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Taint a tree that runs on a workload whose stateIsolation declares that state carries over
+      on the instance. A new tree served by the same instance starts tainted. Repeat with a
+      workload declared to keep no state between requests: the new tree starts clean.
+    security_critical: true
+    notes: "The table that maps each stateIsolation value to its reach is in Delegation, outside this section."
+  - id: "DAT-143"
+    title: "Every later call, memory write and message is checked against the domain matrix for each class read"
+    statement: >-
+      Taint follows every data class. Every later model call, tool call, memory write and message
+      in the tree is checked against the domain matrix for each data class and each compartment
+      the tree has read, and it goes only to a destination that all of them allow.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows every data class"
+    spec_lines: [1448, 1448]
+    kind: behaviour
+    components: [engine, token-service, memory-guard]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Have a tree read class A, allowed in D1 and D2, and later class B, allowed in D2 only. After
+      the second read, a model call, a tool call, a memory write and an agent message to
+      destinations in D1 are each denied, and the same four to destinations in D2 are allowed.
+    security_critical: true
+  - id: "DAT-144"
+    title: "Only compliance can clear a class or compartment from a tree"
+    statement: >-
+      A data class or a compartment that a tree has read can be cleared from that tree only by
+      compliance. No agent, user, approver or platform administrator can clear one.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It follows every data class"
+    spec_lines: [1448, 1448]
+    kind: invariant
+    components: [token-service, engine, cli]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Attempt to clear a class from a tree with an agent token, a user approval, an approver's
+      signature and a platform administrator's credentials: each is refused. Under a compliance
+      role the clearance is accepted, and it is recorded with the identity that made it.
+    security_critical: true
+    notes: "The mechanism is not described and sits uneasily with flags that only accumulate. See DAT-Q13."
+  - id: "DAT-145"
+    title: "Taint is never carried in a header or a token claim"
+    statement: >-
+      Taint state is never carried in a request header or in a token claim, and the Engine never
+      reads it from either. A caller can forge a header, and a claim is stale from the moment the
+      token is minted.
+    spec_ref: "Data protection > Taint > How taint is kept honest > It is never carried in a header or a token claim"
+    spec_lines: [1450, 1450]
+    kind: invariant
+    components: [engine, token-service, pep]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Decode a delegation token minted for a tainted tree: it has no claim that carries taint.
+      Send a request for that tree with an added header that asserts a clean tree: the decision
+      is unchanged and the tree is still treated as tainted.
+    security_critical: true
+  - id: "DAT-146"
+    title: "Every store TatarusGate operates is encrypted in two layers"
+    statement: >-
+      Every store that TatarusGate operates is encrypted at rest in two layers: encryption by the
+      storage layer, and above it envelope encryption of the fields that carry content.
+    spec_ref: "Data protection > Encryption at rest"
+    spec_lines: [1454, 1454]
+    kind: invariant
+    components: [state-store, key-manager, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      For every store in the reference deployment, show that storage-layer encryption is on and
+      that each content field holds an envelope-encrypted value. A store that fails either check
+      fails the deployment's conformance test.
+    security_critical: true
+    notes: "The Roadmap requires every store to be encrypted from the day it is introduced (Phase 1, line 2667)."
+  - id: "DAT-147"
+    title: "The storage layer encrypts every volume, database and bucket"
+    statement: >-
+      The storage layer encrypts every volume, every database and every bucket that TatarusGate
+      uses.
+    spec_ref: "Data protection > Encryption at rest"
+    spec_lines: [1454, 1454]
+    kind: deployment
+    components: [deployment, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Query the infrastructure for every volume, database instance and bucket of the deployment:
+      each reports encryption at rest enabled. The installer or its preflight check fails when
+      one does not.
+    security_critical: true
+  - id: "DAT-148"
+    title: "Content fields are envelope-encrypted by the service that writes them"
+    statement: >-
+      Fields that carry content are envelope-encrypted by the service that writes them, above the
+      storage layer, so that a storage administrator or a stolen snapshot yields only ciphertext.
+    spec_ref: "Data protection > Encryption at rest"
+    spec_lines: [1454, 1454]
+    kind: invariant
+    components: [token-service, registry, memory-guard, audit-ledger, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Store a request held for approval whose arguments contain a canary string. With storage
+      administrator rights, read the table directly and take a snapshot: the canary appears in
+      neither, and the content field is ciphertext with an envelope that names a wrapped data
+      key.
+    security_critical: true
+  - id: "DAT-149"
+    title: "Data keys are separated per tenant, per data zone and per processing domain"
+    statement: >-
+      Data keys are separated three ways: per tenant, per data zone and per processing domain. A
+      key that protects one tenant's Zone 3 content in an EU domain decrypts nothing else.
+    spec_ref: "Data protection > Encryption at rest > Data keys are separated three ways"
+    spec_lines: [1456, 1456]
+    kind: invariant
+    components: [key-manager, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Store content for tenant T, Zone 3, EU domain, and three more items that each differ in one
+      dimension: another tenant, another zone, another domain. The four items name four distinct
+      data keys, and the key of the first fails to decrypt each of the other three.
+    security_critical: true
+    notes: "Data zones arrive in Phase 3b and processing domains in Phase 5; the separation applies to each store as those labels become available. See DAT-Q4."
+  - id: "DAT-150"
+    title: "Key-encryption keys live in the key manager and never leave it"
+    statement: >-
+      Key-encryption keys are held in the key manager and never leave it.
+    spec_ref: "Data protection > Encryption at rest > Key-encryption keys live in the key manager"
+    spec_lines: [1458, 1458]
+    kind: invariant
+    components: [key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect the key manager's policy: every key-encryption key is marked non-exportable, and an
+      export request is refused. Services obtain data keys only by asking the key manager to
+      unwrap them, and no service configuration, secret or memory dump contains a key-encryption
+      key.
+    security_critical: true
+  - id: "DAT-151"
+    title: "Data keys are wrapped by key-encryption keys"
+    statement: >-
+      Data keys are wrapped by the key-encryption keys in the key manager. A data key is never
+      stored unwrapped.
+    spec_ref: "Data protection > Encryption at rest > Key-encryption keys live in the key manager"
+    spec_lines: [1458, 1458]
+    kind: invariant
+    components: [key-manager, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Search every store, volume and backup for data keys: each one found is in wrapped form and
+      names the key-encryption key that wraps it. Using a data key requires an unwrap call that
+      the key manager logs.
+    security_critical: true
+  - id: "DAT-152"
+    title: "Unwrapped data keys are cached in memory for a bounded time"
+    statement: >-
+      An unwrapped data key is cached only in memory, and only for a bounded time.
+    spec_ref: "Data protection > Encryption at rest > Key-encryption keys live in the key manager"
+    spec_lines: [1458, 1458]
+    kind: limit
+    components: [key-manager, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make the key manager refuse unwrap calls. A service keeps decrypting with its cached data
+      keys until the configured bound and fails after it. No unwrapped data key is found on disk
+      or in a core dump taken after the bound.
+    security_critical: true
+    notes: "The bound is not given in this section; Key management gives 15 minutes for unwrapped data keys (line 1908). See DAT-Q18."
+  - id: "DAT-153"
+    title: "Enterprise tenants can own their key-encryption key in their own key manager"
+    statement: >-
+      An Enterprise tenant can own its key-encryption key and keep it in the tenant's own key
+      manager.
+    spec_ref: "Data protection > Encryption at rest > Enterprise tenants can own their key-encryption key"
+    spec_lines: [1460, 1460]
+    kind: deployment
+    components: [key-manager]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Configure an Enterprise tenant with a key-encryption key in a key manager the tenant
+      controls. The tenant's data keys are wrapped by that key, unwrap calls for the tenant go to
+      the tenant's key manager, and the operator's key manager holds no key-encryption key for
+      that tenant.
+    security_critical: true
+    notes: "The Roadmap names no phase for this; Phase 1 is when the key manager and the first stores exist. See DAT-Q19."
+  - id: "DAT-154"
+    title: "Revoking a tenant-owned key-encryption key makes that tenant's content unreadable"
+    statement: >-
+      When a tenant revokes the key-encryption key it owns, that tenant's stored content becomes
+      unreadable. This is the intended effect.
+    spec_ref: "Data protection > Encryption at rest > Enterprise tenants can own their key-encryption key"
+    spec_lines: [1460, 1460]
+    kind: behaviour
+    components: [key-manager, state-store]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Store content for the tenant of DAT-153, revoke its key in the tenant's key manager and wait
+      for the data-key cache bound. Every attempt to read that tenant's content fails to decrypt,
+      for operators as well. Another tenant's content is still readable.
+    security_critical: true
+  - id: "DAT-155"
+    title: "Revoking a tenant-owned key-encryption key stops that tenant's governed traffic"
+    statement: >-
+      When a tenant revokes the key-encryption key it owns, that tenant's governed traffic stops.
+    spec_ref: "Data protection > Encryption at rest > Enterprise tenants can own their key-encryption key"
+    spec_lines: [1460, 1460]
+    kind: behaviour
+    components: [engine, key-manager, pep]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      After the revocation of DAT-154 and the data-key cache bound, issue governed calls for that
+      tenant: they are refused. Calls of another tenant on the same nodes are served.
+    security_critical: true
+    notes: "The status code and how soon traffic stops are not stated. See DAT-Q19."
+  - id: "DAT-156"
+    title: "Erasure is by key destruction wherever content is stored"
+    statement: >-
+      Wherever content is stored, it is erased by destroying its key. This applies to captured
+      payloads, to memory entries the guard holds, to approval records and to the watch-list
+      store.
+    spec_ref: "Data protection > Encryption at rest > Erasure is by key destruction"
+    spec_lines: [1462, 1462]
+    kind: behaviour
+    components: [key-manager, audit-ledger, memory-guard, token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Store canary content as a captured payload, as a memory entry the guard holds, as an
+      approval record and as a watch-list event, then destroy the key of each. None of the four
+      canaries can be recovered from its live store afterwards.
+    security_critical: true
+    notes: "The four stores arrive in different phases (approval records in 3a, guarded memory in 4, the watch-list store in 5)."
+  - id: "DAT-157"
+    title: "A restore from a backup never brings a destroyed key back"
+    statement: >-
+      Restoring from a backup never restores a key that has been destroyed, so content erased by
+      key destruction stays erased after a restore.
+    spec_ref: "Data protection > Encryption at rest > Erasure is by key destruction"
+    spec_lines: [1462, 1462]
+    kind: invariant
+    components: [key-manager, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Take a full backup, destroy a data-erasure key, then run the restore runbook from that
+      backup. The destroyed key is not usable afterwards, and the content it protected cannot be
+      decrypted in the restored system.
+    security_critical: true
+    notes: "Restore from backup within a region is a Phase 3a delivery."
+  - id: "DAT-158"
+    title: "PostgreSQL content fields are keyed per tenant, zone and domain"
+    statement: >-
+      In the PostgreSQL database that holds the Registry, the delegation records, the tickets and
+      approvals and the revocation list, the content fields are encrypted under keys separated per
+      tenant, per zone and per domain. The content there is the canonical requests held for
+      approval and their previews, the goal turns and the starting records.
+    spec_ref: "Data protection > Encryption at rest > store table > PostgreSQL: Registry, delegation records, tickets and approvals, revocation list"
+    spec_lines: [1466, 1466]
+    kind: behaviour
+    components: [token-service, registry, state-store, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Store a held canonical request with its preview, a goal turn and a starting record for one
+      tenant, zone and domain. Each is ciphertext in the table, and each envelope names a data
+      key specific to that tenant, zone and domain.
+    security_critical: true
+  - id: "DAT-159"
+    title: "Other PostgreSQL fields are keyed per tenant"
+    statement: >-
+      In the same PostgreSQL database, the fields that are not content fields are protected under
+      keys separated per tenant.
+    spec_ref: "Data protection > Encryption at rest > store table > PostgreSQL: Registry, delegation records, tickets and approvals, revocation list"
+    spec_lines: [1466, 1466]
+    kind: behaviour
+    components: [state-store, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect the encrypted non-content fields of two tenants' records: those of each tenant name
+      that tenant's key, and one tenant's key does not decrypt the other's fields.
+    security_critical: true
+    notes: "Which key a record that belongs to no tenant takes, such as a revocation-list entry, is not stated. See DAT-Q18."
+  - id: "DAT-160"
+    title: "The memory provenance index has its own database and is keyed per tenant"
+    statement: >-
+      The memory provenance index is kept in a PostgreSQL database of its own. It holds
+      provenance, digests, labels and erasure tombstones, and its keys are separated per tenant.
+    spec_ref: "Data protection > Encryption at rest > store table > PostgreSQL: memory provenance index, its own database"
+    spec_lines: [1467, 1467]
+    kind: behaviour
+    components: [memory-guard, state-store, key-manager]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect the deployment: the index is a separate database from the one that holds the
+      Registry and the delegation records. It holds provenance, digests, labels and erasure
+      tombstones, and the records of two tenants name two different keys.
+    security_critical: true
+  - id: "DAT-161"
+    title: "Valkey security records hold no content and rely on storage-layer encryption"
+    statement: >-
+      The Valkey security records hold taint flags, counters and keyed hashes, and no content.
+      Their encryption at rest is that of the storage layer.
+    spec_ref: "Data protection > Encryption at rest > store table > Valkey: security records"
+    spec_lines: [1468, 1468]
+    kind: behaviour
+    components: [state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run a workload whose requests carry canary strings, then dump the security instance: its
+      values are flags, counters and keyed hashes, and no canary appears. The instance's volume
+      reports storage-layer encryption.
+    security_critical: true
+  - id: "DAT-162"
+    title: "Valkey security records are signed by the node that wrote them"
+    statement: >-
+      Each record in the Valkey security instance is signed by the node that wrote it.
+    spec_ref: "Data protection > Encryption at rest > store table > Valkey: security records"
+    spec_lines: [1468, 1468]
+    kind: invariant
+    components: [state-store, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Read a security record and verify its signature against the writing node's key. Change one
+      byte of a taint record directly in Valkey: the Engine rejects the record and treats the
+      tree as tainted.
+    security_critical: true
+  - id: "DAT-163"
+    title: "Volatile Valkey holds no content and relies on storage-layer encryption"
+    statement: >-
+      The volatile Valkey instance holds rate counters, replay caches and window-cache verdicts,
+      and no content. Its encryption at rest is that of the storage layer.
+    spec_ref: "Data protection > Encryption at rest > store table > Valkey: volatile"
+    spec_lines: [1469, 1469]
+    kind: behaviour
+    components: [state-store, fast-path]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run a workload whose requests carry canary strings, then dump the volatile instance: it
+      holds rate counters, replay caches and window-cache verdicts, and no canary appears. The
+      instance's volume reports storage-layer encryption.
+    security_critical: true
+  - id: "DAT-164"
+    title: "Receipts in the WAL and the Audit Ledger carry hashed arguments and are keyed per tenant"
+    statement: >-
+      The Receipt WAL and the Audit Ledger hold receipts in which arguments appear only as
+      hashes, and receipts are protected under keys separated per tenant.
+    spec_ref: "Data protection > Encryption at rest > store table > Receipt WAL and Audit Ledger"
+    spec_lines: [1470, 1470]
+    kind: behaviour
+    components: [receipt-wal, audit-ledger, key-manager]
+    phase: "1"
+    edition: both
+    verification: >-
+      Issue a call whose arguments contain a canary string and read its receipt in the WAL and in
+      the ledger: the arguments are present as a hash and the canary is absent. The receipts of
+      two tenants name two different keys.
+    security_critical: true
+    notes: "The Receipt WAL is Core and the countersigned Audit Ledger is Enterprise in the capability table (line 96)."
+  - id: "DAT-165"
+    title: "Captured payloads are stored only where a tenant enables them"
+    statement: >-
+      Payloads are captured and stored with receipts only for a tenant that has enabled payload
+      capture. Otherwise no payload is stored.
+    spec_ref: "Data protection > Encryption at rest > store table > Receipt WAL and Audit Ledger"
+    spec_lines: [1470, 1470]
+    kind: behaviour
+    components: [audit-ledger, receipt-wal, engine]
+    phase: "1"
+    edition: both
+    verification: >-
+      With default settings, issue calls for a tenant and search the WAL and the ledger: no
+      payload is stored. Enable capture for that tenant only: its payloads are stored, and a
+      second tenant's still are not.
+    security_critical: true
+  - id: "DAT-166"
+    title: "Captured payloads are keyed per tenant, zone and domain under a key that can be destroyed"
+    statement: >-
+      Captured payloads are encrypted under keys separated per tenant, per zone and per domain,
+      and each such key can be destroyed.
+    spec_ref: "Data protection > Encryption at rest > store table > Receipt WAL and Audit Ledger"
+    spec_lines: [1470, 1470]
+    kind: behaviour
+    components: [audit-ledger, key-manager]
+    phase: "1"
+    edition: both
+    verification: >-
+      Capture payloads for one tenant in two zones and two domains: the envelopes name distinct
+      keys per combination. Destroy one of the keys: the payloads under it cannot be read, the
+      others can, and the receipts they belong to still verify.
+    security_critical: true
+    notes: "Observability describes the same key as per tenant (line 2126). See DAT-Q18."
+  - id: "DAT-167"
+    title: "Token Vault credentials are keyed per tenant and wrapped by the key manager"
+    statement: >-
+      The Token Vault holds third-party credentials. They are encrypted under keys separated per
+      tenant, and those keys are wrapped by the key manager.
+    spec_ref: "Data protection > Encryption at rest > store table > Token Vault"
+    spec_lines: [1471, 1471]
+    kind: behaviour
+    components: [vault, key-manager]
+    phase: "4"
+    edition: core
+    verification: >-
+      Store a third-party credential for each of two tenants. Each is ciphertext at rest, each
+      names its own tenant's key, the keys are wrapped by a key in the key manager, and one
+      tenant's key does not decrypt the other's credential.
+    security_critical: true
+  - id: "DAT-168"
+    title: "The Token Vault has no administrative read path"
+    statement: >-
+      The Token Vault offers no administrative path by which a stored credential can be read.
+    spec_ref: "Data protection > Encryption at rest > store table > Token Vault"
+    spec_lines: [1471, 1471]
+    kind: invariant
+    components: [vault]
+    phase: "4"
+    edition: core
+    verification: >-
+      Enumerate the vault's interfaces and roles: none returns a stored credential to an
+      administrator. With platform administrator and database administrator rights, try to read
+      a credential through the interface and directly from storage: the first is refused and the
+      second yields ciphertext.
+    security_critical: true
+  - id: "DAT-169"
+    title: "The watch-list store holds matched content under its own key under the control room's quorum"
+    statement: >-
+      The watch-list store holds the content that matched the watch list. It is encrypted under
+      its own key, which is held under the control room's quorum.
+    spec_ref: "Data protection > Encryption at rest > store table > Watch-list store"
+    spec_lines: [1472, 1472]
+    kind: behaviour
+    components: [state-store, key-manager]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Raise a hit with canary content and take a storage snapshot of the watch-list store: the
+      canary is absent from the snapshot. The envelope names the store's own key, and that key's
+      policy requires the control room's quorum.
+    security_critical: true
+    notes: "Restates the key rule of DAT-078 in the store table and adds what the store holds."
+  - id: "DAT-170"
+    title: "Local spools on a node or workstation are encrypted under a key sealed to the node"
+    statement: >-
+      The local spools on a node or a workstation, which hold receipts awaiting upload and the
+      offline policy cache, are encrypted under a key that is sealed to that node.
+    spec_ref: "Data protection > Encryption at rest > store table > Local spools on a node or workstation"
+    spec_lines: [1473, 1473]
+    kind: behaviour
+    components: [pep, hook-daemon, sidecar, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Let a node spool receipts while upload is blocked, and let a workstation daemon cache its
+      offline policy. Copy both files to another machine: neither can be decrypted there. On the
+      original node both are read normally.
+    security_critical: true
+    notes: "The local receipt spool is a Phase 0 delivery, per-node keys arrive in Phase 1 and the offline workstation profile in Phase 4."
+  - id: "DAT-171"
+    title: "A customer-run agent memory store must encrypt at rest as a condition of its Registry grant"
+    statement: >-
+      An agent memory store that the customer runs, which holds whatever agents write, is granted
+      in the Registry only on the condition that the store encrypts at rest.
+    spec_ref: "Data protection > Encryption at rest > store table > Agent memory stores the customer runs"
+    spec_lines: [1474, 1474]
+    kind: process
+    components: [registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a memory store for registration without evidence of encryption at rest: reviewers do
+      not sign its grant. Inspect the grant of every registered customer-run memory store: each
+      records that the store encrypts at rest.
+    security_critical: true
+  - id: "DAT-172"
+    title: "The Registry entry of a customer-run memory store records who owns the key"
+    statement: >-
+      The Registry entry of a customer-run agent memory store records who owns the store's
+      encryption key.
+    spec_ref: "Data protection > Encryption at rest > store table > Agent memory stores the customer runs"
+    spec_lines: [1474, 1474]
+    kind: interface
+    components: [registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Inspect the Registry entry of each customer-run memory store: it has a key-owner field with
+      a named owner, and an entry without one fails validation.
+    security_critical: false

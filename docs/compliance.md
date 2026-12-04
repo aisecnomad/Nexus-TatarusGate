@@ -68,7 +68,7 @@ TatarusGate is software the organization runs. Its auditors see three parties.
 
 | Framework | Where TatarusGate Helps | Evidence |
 |-----------|------------------------|----------|
-| **NIST SP 800-53 Rev. 5** | Control matrix maps mechanisms to control families | Control matrix (shipped with releases) |
+| **NIST SP 800-53 Rev. 5** | Control matrix maps mechanisms to control families | Control matrix (specified; not yet published) |
 | **ISO/IEC 42001:2023** | Operation/monitoring (A.6.2.6), event logs (A.6.2.8), responsible use (A.9), suppliers (A.10.3) | Registry inventory, receipts, policy history |
 | **NIST AI RMF 1.0** | Govern: roles, two-person rules. Map: Registry as inventory. Measure: acceptance tests, attack loop, drills. Manage: policy, approval, kill | Acceptance test results published per release |
 | **GDPR** | Protection by design (Art. 25), security of processing (Art. 32), erasure (Art. 17). Opaque sub in telemetry, arguments as keyed hashes, payload capture off by default | Processing-domain decisions, erasure records |
@@ -98,7 +98,7 @@ The pack holds hashes and metadata, never payloads. Watch-list events are never 
 |------|------|
 | **Before Release 1a GA** | Independent penetration test and cryptographic design review of the token profile, approval binding, and receipt chain. Findings tracked to closure; summary published |
 | **Every release** | Acceptance test results and a control status sheet — for each OWASP risk and NIST control, whether the control is implemented, operated by deployer, inherited, partial, or not supported |
-| **After Release 1a** (proposed) | ISO/IEC 27001 certification and SOC 2 Type II report covering development and release |
+| **Started after Release 1a** (proposed; the owner's decision; none held) | ISO/IEC 27001 certification and SOC 2 Type II report covering development and release |
 | **Release 2** | FIPS build |
 
 ## Before a Regulated Deployment Goes Live

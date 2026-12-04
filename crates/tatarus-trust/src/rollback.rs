@@ -1,0 +1,1184 @@
+//! Protection against rolling back to an older signed document.
+//!
+//! Every signed document that has a version (a policy bundle, a Registry
+//! file, the trust roots) goes through a [`VersionGuard`] before a node acts
+//! on it. An old document was once correctly signed, and an attacker who can
+//! replay it can undo a revocation or restore a policy that was withdrawn, so
+//! a valid signature is not enough: the node must also remember the newest
+//! version it has accepted, across restarts.
+//!
+//! # What the guard promises
+//!
+//! For each `(kind, scope)` pair:
+//!
+//! * a version lower than the highest accepted is refused;
+//! * the same version is accepted again only with the same content digest,
+//!   which is a reload, and refused with a different digest, because two
+//!   different documents may never share a version;
+//! * a higher version is accepted, and it is on stable storage **before**
+//!   [`VersionGuard::accept`] returns, so a restart right after the call
+//!   cannot be used to go back.
+//!
+//! # Where the guarantee ends
+//!
+//! The state file is protected by the permissions of its directory and by
+//! nothing else: it has no signature, because a key that could sign it would
+//! have to live where the attacker who can write the file could reach it.
+//! Whoever can replace the file can reset the guard. It must live on storage
+//! that only the node's own user can write, and which survives a restart.
+//! A *missing* file is a node's first start and starts with nothing
+//! accepted; an unreadable or corrupt file stops the node from accepting
+//! anything and is never read as "nothing accepted".
+//!
+//! One guard owns a state file at a time. [`VersionGuard::open`] takes an
+//! advisory lock on a second file beside it and refuses to open a file that
+//! another guard holds, because two guards over one file could each accept a
+//! version the other would have refused.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
+use tatarus_core::Sha256Digest;
+
+/// The value of the `schema` member of the state file.
+const STATE_SCHEMA: &str = "tatarusgate/version-guard/v1";
+
+/// The highest version a guard records: 2^53 - 1, the largest integer that
+/// canonical JSON, and every parser that reads numbers as doubles, holds
+/// exactly.
+pub const MAX_VERSION: u64 = 9_007_199_254_740_991;
+
+/// The most `(kind, scope)` pairs a guard tracks. A node tracks a handful.
+pub const MAX_ENTRIES: usize = 4096;
+
+/// The longest `kind` or `scope`.
+pub const MAX_NAME_LEN: usize = 128;
+
+/// The most bytes a state file may have. An entry is at most about 400 bytes
+/// (two names of [`MAX_NAME_LEN`], a digest and a version), and the file holds
+/// [`MAX_ENTRIES`] of them. The reader must accept every file the writer can
+/// produce: a guard that wrote a file its own `open` refuses would stop the
+/// node at its next restart. A test writes the largest state and reads it
+/// back.
+const MAX_STATE_BYTES: usize = MAX_ENTRIES * 1024 + 1024;
+const LIMITS: Limits = Limits::new(MAX_STATE_BYTES, 4, 100_000);
+
+/// The result of a successful [`VersionGuard::accept`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accepted {
+    /// A version higher than any before it, or the first. It has been
+    /// recorded on stable storage.
+    Advanced {
+        /// The highest version accepted before, if there was one.
+        previous: Option<u64>,
+    },
+    /// The version and the digest of the document already accepted: a reload.
+    /// Nothing was written.
+    Reload,
+}
+
+/// Why a version was refused, or why the guard cannot say.
+#[derive(Debug, thiserror::Error)]
+pub enum RollbackError {
+    /// The version is lower than the highest one accepted.
+    #[error("version {presented} is lower than the accepted version {highest}")]
+    Rollback {
+        /// The version that was presented.
+        presented: u64,
+        /// The highest version accepted for the pair.
+        highest: u64,
+    },
+    /// A different document carries a version that was already accepted.
+    #[error("a different document has already been accepted as version {version}")]
+    ConflictingDigest {
+        /// The version both documents claim.
+        version: u64,
+    },
+    /// The version is above [`MAX_VERSION`].
+    #[error("the version is above {MAX_VERSION}")]
+    VersionOutOfRange,
+    /// A kind or scope is empty, longer than [`MAX_NAME_LEN`], or has a
+    /// character outside letters, digits and `. _ : / -`.
+    #[error("a kind or scope is not 1 to {MAX_NAME_LEN} characters of [A-Za-z0-9._:/-]")]
+    InvalidName,
+    /// The guard already tracks [`MAX_ENTRIES`] pairs.
+    #[error("the guard tracks the most pairs it can")]
+    TooManyEntries,
+    /// The state file is not a state file this guard wrote. The guard does
+    /// not guess: it refuses to start, and a person decides.
+    #[error("the version state file is corrupt: {reason}")]
+    StateCorrupt {
+        /// What is wrong, as fixed text.
+        reason: &'static str,
+    },
+    /// The state file or the directory could not be read or written.
+    #[error("the version state could not be accessed ({what}): {source}")]
+    Io {
+        /// Which step failed, as fixed text.
+        what: &'static str,
+        /// The operating system's error.
+        #[source]
+        source: io::Error,
+    },
+    /// Another guard holds the state file.
+    #[error("another guard holds the version state file")]
+    Locked,
+    /// The path has no file name.
+    #[error("the state file path has no file name")]
+    InvalidPath,
+    /// An earlier write failed, so the guard no longer knows what is on
+    /// stable storage. It refuses everything until the node restarts and
+    /// reads the file again.
+    #[error("the guard is unusable after a failed write")]
+    Unusable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Entry {
+    version: u64,
+    digest: Sha256Digest,
+}
+
+type Entries = BTreeMap<(String, String), Entry>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateFile {
+    schema: String,
+    entries: Vec<StateEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateEntry {
+    kind: String,
+    scope: String,
+    version: u64,
+    digest: Sha256Digest,
+}
+
+#[derive(Debug)]
+struct Inner {
+    entries: Entries,
+    failed: bool,
+}
+
+/// A durable record of the highest version accepted for each kind of signed
+/// document and scope.
+///
+/// For each `(kind, scope)` pair, [`accept`](Self::accept) refuses a version
+/// lower than the highest accepted; accepts the same version only with the
+/// same content digest (a reload) and refuses it with another, because two
+/// different documents may never share a version; and records a higher
+/// version on stable storage before it returns.
+///
+/// The state file has no signature and is protected by the permissions of its
+/// directory alone: whoever can replace it can reset the guard, so it belongs
+/// on storage that only the node's own user can write and that survives a
+/// restart. A missing file is a first start. An unreadable or corrupt file
+/// fails [`open`](Self::open) and is never read as "nothing accepted". One
+/// guard owns a state file at a time: `open` refuses a file that another
+/// guard holds, because two guards could each accept a version the other
+/// would refuse.
+#[derive(Debug)]
+pub struct VersionGuard {
+    path: PathBuf,
+    temporary: PathBuf,
+    directory: PathBuf,
+    inner: Mutex<Inner>,
+    // Held for the life of the guard. The lock goes when the file closes.
+    _lock: File,
+}
+
+fn io_error(what: &'static str) -> impl FnOnce(io::Error) -> RollbackError {
+    move |source| RollbackError::Io { what, source }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
+fn check_name(name: &str) -> Result<(), RollbackError> {
+    if valid_name(name) {
+        Ok(())
+    } else {
+        Err(RollbackError::InvalidName)
+    }
+}
+
+/// The file beside `path` with `suffix` added to its name.
+fn sibling(path: &Path, suffix: &str) -> Result<PathBuf, RollbackError> {
+    let mut name: OsString = path
+        .file_name()
+        .ok_or(RollbackError::InvalidPath)?
+        .to_owned();
+    name.push(suffix);
+    Ok(path.with_file_name(name))
+}
+
+fn corrupt(reason: &'static str) -> RollbackError {
+    RollbackError::StateCorrupt { reason }
+}
+
+/// Reads the state file. A file that is not there is a first start. Anything
+/// else that is not a well-formed state file is an error.
+fn load(path: &Path) -> Result<Entries, RollbackError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Entries::new()),
+        Err(error) => return Err(io_error("state file")(error)),
+    };
+    // A link or a device at this path is somebody's decision to point the
+    // guard elsewhere.
+    if !metadata.is_file() {
+        return Err(corrupt("the path is not a regular file"));
+    }
+    let file = File::open(path).map_err(io_error("state file"))?;
+    let mut bytes = Vec::new();
+    let read_limit = u64::try_from(MAX_STATE_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(io_error("state file"))?;
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(corrupt("the file is too large"));
+    }
+
+    let state: StateFile =
+        parse_as(&bytes, &LIMITS).map_err(|_| corrupt("the file is not a version state"))?;
+    if state.schema != STATE_SCHEMA {
+        return Err(corrupt("the schema is unknown"));
+    }
+    if state.entries.len() > MAX_ENTRIES {
+        return Err(corrupt("too many entries"));
+    }
+    let mut entries = Entries::new();
+    for entry in state.entries {
+        if !valid_name(&entry.kind) || !valid_name(&entry.scope) {
+            return Err(corrupt("an entry has an invalid name"));
+        }
+        if entry.version > MAX_VERSION {
+            return Err(corrupt("an entry has an impossible version"));
+        }
+        let previous = entries.insert(
+            (entry.kind, entry.scope),
+            Entry {
+                version: entry.version,
+                digest: entry.digest,
+            },
+        );
+        if previous.is_some() {
+            return Err(corrupt("an entry appears twice"));
+        }
+    }
+    Ok(entries)
+}
+
+impl VersionGuard {
+    /// Opens the guard over the state file at `path`.
+    ///
+    /// The directory must exist. A missing state file is a first start. A
+    /// stray temporary file left by a crash is ignored: it is only ever the
+    /// half-written next state, and the file at `path` is the last one that
+    /// was fully written.
+    ///
+    /// # Errors
+    /// Returns [`RollbackError`] when the file exists and cannot be read or
+    /// is not a well-formed state file, and when another guard holds it. The
+    /// node must not accept anything until this succeeds.
+    pub fn open(path: &Path) -> Result<Self, RollbackError> {
+        let lock_path = sibling(path, ".lock")?;
+        let temporary = sibling(path, ".tmp")?;
+        let directory = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
+            Some(_) | None => PathBuf::from("."),
+        };
+
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(io_error("lock file"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(RollbackError::Locked),
+            Err(TryLockError::Error(error)) => return Err(io_error("lock file")(error)),
+        }
+
+        let entries = load(path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            temporary,
+            directory,
+            inner: Mutex::new(Inner {
+                entries,
+                failed: false,
+            }),
+            _lock: lock,
+        })
+    }
+
+    /// Decides whether a document of `kind` and `scope` with this `version`
+    /// and `content_digest` may be acted on, and records the decision.
+    ///
+    /// `kind` is the sort of document (`policy-bundle`, `registry`,
+    /// `trust-roots`) and `scope` is what it applies to (a tenant, the
+    /// platform). `content_digest` identifies the exact bytes, for example
+    /// [`VerifiedStatement::payload_digest`](crate::VerifiedStatement::payload_digest).
+    /// Call it after the signatures have been verified, and act on the
+    /// document only when it returns `Ok`.
+    ///
+    /// # Errors
+    /// Returns [`RollbackError::Rollback`] for a lower version and
+    /// [`RollbackError::ConflictingDigest`] for the same version with another
+    /// digest. When the new version cannot be written to stable storage the
+    /// call fails with [`RollbackError::Io`], and the guard refuses
+    /// everything afterwards: a version that is not durable must not be acted
+    /// on.
+    pub fn accept(
+        &self,
+        kind: &str,
+        scope: &str,
+        version: u64,
+        content_digest: &Sha256Digest,
+    ) -> Result<Accepted, RollbackError> {
+        check_name(kind)?;
+        check_name(scope)?;
+        if version > MAX_VERSION {
+            return Err(RollbackError::VersionOutOfRange);
+        }
+        let mut inner = self.inner.lock().map_err(|_| RollbackError::Unusable)?;
+        if inner.failed {
+            return Err(RollbackError::Unusable);
+        }
+
+        let key = (kind.to_owned(), scope.to_owned());
+        let previous = match inner.entries.get(&key) {
+            Some(current) => {
+                if version < current.version {
+                    return Err(RollbackError::Rollback {
+                        presented: version,
+                        highest: current.version,
+                    });
+                }
+                if version == current.version {
+                    return if current.digest == *content_digest {
+                        Ok(Accepted::Reload)
+                    } else {
+                        Err(RollbackError::ConflictingDigest { version })
+                    };
+                }
+                Some(current.version)
+            }
+            None => {
+                if inner.entries.len() >= MAX_ENTRIES {
+                    return Err(RollbackError::TooManyEntries);
+                }
+                None
+            }
+        };
+
+        // The new state goes to disk first. The in-memory state follows only
+        // when the write is durable, so the guard never says "accepted" about
+        // a version a restart would forget.
+        let mut next = inner.entries.clone();
+        next.insert(
+            key,
+            Entry {
+                version,
+                digest: *content_digest,
+            },
+        );
+        if let Err(error) = self.persist(&next) {
+            inner.failed = true;
+            return Err(error);
+        }
+        inner.entries = next;
+        Ok(Accepted::Advanced { previous })
+    }
+
+    /// The highest version accepted for `kind` and `scope` and the digest it
+    /// was accepted with, or `None` when nothing was accepted.
+    ///
+    /// # Errors
+    /// Returns [`RollbackError`] for an invalid name or an unusable guard.
+    pub fn highest(
+        &self,
+        kind: &str,
+        scope: &str,
+    ) -> Result<Option<(u64, Sha256Digest)>, RollbackError> {
+        check_name(kind)?;
+        check_name(scope)?;
+        let inner = self.inner.lock().map_err(|_| RollbackError::Unusable)?;
+        if inner.failed {
+            return Err(RollbackError::Unusable);
+        }
+        Ok(inner
+            .entries
+            .get(&(kind.to_owned(), scope.to_owned()))
+            .map(|entry| (entry.version, entry.digest)))
+    }
+
+    /// Writes `entries` as the new state: a temporary file, flushed to disk,
+    /// renamed over the state file, and the directory flushed.
+    ///
+    /// A crash before the rename leaves the old file and a stray temporary
+    /// file. A crash after the rename leaves the new file. There is no moment
+    /// at which the file at `path` is partly written.
+    fn persist(&self, entries: &Entries) -> Result<(), RollbackError> {
+        let state = StateFile {
+            schema: STATE_SCHEMA.to_owned(),
+            entries: entries
+                .iter()
+                .map(|((kind, scope), entry)| StateEntry {
+                    kind: kind.clone(),
+                    scope: scope.clone(),
+                    version: entry.version,
+                    digest: entry.digest,
+                })
+                .collect(),
+        };
+        let bytes = canonical_bytes_of(&state)
+            .map_err(|_| corrupt("the new state cannot be written as canonical JSON"))?;
+
+        // A leftover from an earlier crash is removed, and the new file is
+        // created exclusively, so a link planted at this name is not
+        // followed.
+        match fs::remove_file(&self.temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error("temporary file")(error)),
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&self.temporary)
+            .map_err(io_error("temporary file"))?;
+        file.write_all(&bytes).map_err(io_error("temporary file"))?;
+        file.sync_all().map_err(io_error("temporary file"))?;
+        drop(file);
+
+        fs::rename(&self.temporary, &self.path).map_err(io_error("rename"))?;
+        File::open(&self.directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(io_error("directory"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use proptest::prelude::*;
+    use tatarus_crypto::sha256;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn digest(text: &str) -> Sha256Digest {
+        sha256(text.as_bytes())
+    }
+
+    fn state_path(dir: &TempDir) -> PathBuf {
+        dir.path().join("versions.json")
+    }
+
+    fn open(dir: &TempDir) -> VersionGuard {
+        VersionGuard::open(&state_path(dir)).unwrap()
+    }
+
+    #[test]
+    fn the_first_version_is_accepted() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        assert_eq!(guard.highest("policy-bundle", "platform").unwrap(), None);
+        assert_eq!(
+            guard
+                .accept("policy-bundle", "platform", 5, &digest("a"))
+                .unwrap(),
+            Accepted::Advanced { previous: None }
+        );
+        assert_eq!(
+            guard.highest("policy-bundle", "platform").unwrap(),
+            Some((5, digest("a")))
+        );
+    }
+
+    #[test]
+    fn a_lower_version_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        guard
+            .accept("policy-bundle", "platform", 5, &digest("a"))
+            .unwrap();
+        for lower in [4, 1, 0] {
+            let error = guard
+                .accept("policy-bundle", "platform", lower, &digest("a"))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    RollbackError::Rollback { presented, highest: 5 } if presented == lower
+                ),
+                "{error:?}"
+            );
+            // Not even the digest of the version that was accepted helps.
+            assert!(
+                guard
+                    .accept("policy-bundle", "platform", lower, &digest("b"))
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            guard.highest("policy-bundle", "platform").unwrap(),
+            Some((5, digest("a")))
+        );
+    }
+
+    #[test]
+    fn the_same_version_with_the_same_digest_is_a_reload() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        guard
+            .accept("registry", "tenant-a", 3, &digest("a"))
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                guard
+                    .accept("registry", "tenant-a", 3, &digest("a"))
+                    .unwrap(),
+                Accepted::Reload
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_version_with_another_digest_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        guard
+            .accept("registry", "tenant-a", 3, &digest("a"))
+            .unwrap();
+        let error = guard
+            .accept("registry", "tenant-a", 3, &digest("b"))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RollbackError::ConflictingDigest { version: 3 }
+        ));
+        // The first document is still the one on record.
+        assert_eq!(
+            guard.highest("registry", "tenant-a").unwrap(),
+            Some((3, digest("a")))
+        );
+        assert_eq!(
+            guard
+                .accept("registry", "tenant-a", 3, &digest("a"))
+                .unwrap(),
+            Accepted::Reload
+        );
+    }
+
+    #[test]
+    fn a_higher_version_is_accepted_and_reports_the_one_it_replaced() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        guard
+            .accept("registry", "tenant-a", 3, &digest("a"))
+            .unwrap();
+        assert_eq!(
+            guard
+                .accept("registry", "tenant-a", 4, &digest("b"))
+                .unwrap(),
+            Accepted::Advanced { previous: Some(3) }
+        );
+        assert_eq!(
+            guard
+                .accept("registry", "tenant-a", 1000, &digest("c"))
+                .unwrap(),
+            Accepted::Advanced { previous: Some(4) }
+        );
+        // The older digest is no longer a reload, it is a rollback.
+        assert!(matches!(
+            guard.accept("registry", "tenant-a", 3, &digest("a")),
+            Err(RollbackError::Rollback { .. })
+        ));
+    }
+
+    #[test]
+    fn kinds_and_scopes_are_independent() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        guard
+            .accept("policy-bundle", "tenant-a", 9, &digest("a"))
+            .unwrap();
+        // Another scope, and another kind, start from nothing.
+        assert!(
+            guard
+                .accept("policy-bundle", "tenant-b", 1, &digest("b"))
+                .is_ok()
+        );
+        assert!(
+            guard
+                .accept("registry", "tenant-a", 1, &digest("c"))
+                .is_ok()
+        );
+        assert!(matches!(
+            guard.accept("policy-bundle", "tenant-a", 8, &digest("a")),
+            Err(RollbackError::Rollback { .. })
+        ));
+    }
+
+    #[test]
+    fn a_higher_version_is_still_enforced_after_the_file_is_opened_again() {
+        let dir = TempDir::new().unwrap();
+        {
+            let guard = open(&dir);
+            guard
+                .accept("trust-roots", "platform", 2, &digest("a"))
+                .unwrap();
+            guard
+                .accept("trust-roots", "platform", 6, &digest("b"))
+                .unwrap();
+            guard
+                .accept("registry", "tenant-a", 1, &digest("c"))
+                .unwrap();
+        }
+        let guard = open(&dir);
+        assert_eq!(
+            guard.highest("trust-roots", "platform").unwrap(),
+            Some((6, digest("b")))
+        );
+        assert!(matches!(
+            guard.accept("trust-roots", "platform", 5, &digest("b")),
+            Err(RollbackError::Rollback {
+                presented: 5,
+                highest: 6
+            })
+        ));
+        assert!(matches!(
+            guard.accept("trust-roots", "platform", 6, &digest("other")),
+            Err(RollbackError::ConflictingDigest { version: 6 })
+        ));
+        assert_eq!(
+            guard
+                .accept("trust-roots", "platform", 6, &digest("b"))
+                .unwrap(),
+            Accepted::Reload
+        );
+        assert_eq!(
+            guard
+                .accept("trust-roots", "platform", 7, &digest("d"))
+                .unwrap(),
+            Accepted::Advanced { previous: Some(6) }
+        );
+        assert!(matches!(
+            guard.accept("registry", "tenant-a", 0, &digest("c")),
+            Err(RollbackError::Rollback { .. })
+        ));
+    }
+
+    #[test]
+    fn the_new_version_is_on_disk_before_accept_returns() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        guard
+            .accept("policy-bundle", "platform", 4, &digest("a"))
+            .unwrap();
+        // Read by a second, independent reader while the first guard is
+        // still alive and has not been dropped or flushed.
+        let on_disk = load(&state_path(&dir)).unwrap();
+        let entry = on_disk
+            .get(&("policy-bundle".to_owned(), "platform".to_owned()))
+            .unwrap();
+        assert_eq!(entry.version, 4);
+        assert_eq!(entry.digest, digest("a"));
+        // No temporary file is left behind.
+        assert!(!dir.path().join("versions.json.tmp").exists());
+    }
+
+    #[test]
+    fn a_reload_writes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        guard
+            .accept("registry", "tenant-a", 3, &digest("a"))
+            .unwrap();
+        let before = fs::read(state_path(&dir)).unwrap();
+        fs::remove_file(state_path(&dir)).unwrap();
+        assert_eq!(
+            guard
+                .accept("registry", "tenant-a", 3, &digest("a"))
+                .unwrap(),
+            Accepted::Reload
+        );
+        assert!(
+            !state_path(&dir).exists(),
+            "a reload must not rewrite the file"
+        );
+        assert!(!before.is_empty());
+    }
+
+    // -- A broken state file stops the guard ----------------------------
+
+    fn write_state(dir: &TempDir, text: &[u8]) {
+        fs::write(state_path(dir), text).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_state_file_is_an_error_and_never_a_reset() {
+        let good_entry = format!(
+            r#"{{"digest":"{}","kind":"registry","scope":"tenant-a","version":9}}"#,
+            digest("a")
+        );
+        let duplicated = format!(
+            r#"{{"entries":[{good_entry},{good_entry}],"schema":"tatarusgate/version-guard/v1"}}"#
+        );
+        let bad_digest = r#"{"entries":[{"digest":"XYZ","kind":"registry","scope":"a","version":1}],"schema":"tatarusgate/version-guard/v1"}"#;
+        let bad_name = format!(
+            r#"{{"entries":[{{"digest":"{}","kind":"has space","scope":"a","version":1}}],"schema":"tatarusgate/version-guard/v1"}}"#,
+            digest("a")
+        );
+        let too_big = format!(
+            r#"{{"entries":[{{"digest":"{}","kind":"registry","scope":"a","version":9007199254740993}}],"schema":"tatarusgate/version-guard/v1"}}"#,
+            digest("a")
+        );
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty file", Vec::new()),
+            ("garbage", b"\x00\xff not json".to_vec()),
+            ("truncated", br#"{"entries":[{"digest":"#.to_vec()),
+            ("not an object", b"[]".to_vec()),
+            (
+                "wrong schema",
+                br#"{"entries":[],"schema":"other/v1"}"#.to_vec(),
+            ),
+            ("no schema", br#"{"entries":[]}"#.to_vec()),
+            (
+                "unknown member",
+                br#"{"entries":[],"extra":1,"schema":"tatarusgate/version-guard/v1"}"#.to_vec(),
+            ),
+            ("duplicate entry", duplicated.into_bytes()),
+            ("bad digest", bad_digest.as_bytes().to_vec()),
+            ("bad name", bad_name.into_bytes()),
+            ("version beyond 2^53", too_big.into_bytes()),
+            ("too large", vec![b' '; MAX_STATE_BYTES + 1]),
+        ];
+        for (label, bytes) in cases {
+            let dir = TempDir::new().unwrap();
+            write_state(&dir, &bytes);
+            let error = VersionGuard::open(&state_path(&dir)).unwrap_err();
+            assert!(
+                matches!(error, RollbackError::StateCorrupt { .. }),
+                "{label}: {error:?}"
+            );
+            // It stays an error, and the file is left for a person to look at.
+            assert!(VersionGuard::open(&state_path(&dir)).is_err(), "{label}");
+            assert_eq!(fs::read(state_path(&dir)).unwrap(), bytes, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_state_file_that_is_a_directory_or_a_link_is_refused() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(state_path(&dir)).unwrap();
+        assert!(matches!(
+            VersionGuard::open(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
+
+        let dir = TempDir::new().unwrap();
+        let real = dir.path().join("real.json");
+        {
+            let guard = VersionGuard::open(&real).unwrap();
+            guard.accept("registry", "a", 1, &digest("a")).unwrap();
+        }
+        symlink(&real, state_path(&dir)).unwrap();
+        assert!(matches!(
+            VersionGuard::open(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn a_state_file_that_cannot_be_inspected_is_an_error_and_not_a_first_start() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("a-file");
+        fs::write(&file, b"x").unwrap();
+        // The path runs through a regular file, so the file system answers
+        // with something other than "not found".
+        let error = load(&file.join("versions.json")).unwrap_err();
+        assert!(matches!(error, RollbackError::Io { .. }), "{error:?}");
+        // And a path that is simply not there is a first start.
+        assert!(load(&dir.path().join("none.json")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_directory_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("no-such-directory").join("versions.json");
+        assert!(matches!(
+            VersionGuard::open(&path),
+            Err(RollbackError::Io { .. })
+        ));
+        assert!(matches!(
+            VersionGuard::open(Path::new("/")),
+            Err(RollbackError::InvalidPath)
+        ));
+    }
+
+    // -- Crashes and failed writes --------------------------------------
+
+    #[test]
+    fn a_stray_temporary_file_from_a_crash_leaves_the_old_state() {
+        let dir = TempDir::new().unwrap();
+        {
+            let guard = open(&dir);
+            guard
+                .accept("policy-bundle", "platform", 5, &digest("a"))
+                .unwrap();
+        }
+        // A crash after the temporary file was written and before it was
+        // renamed leaves a file like this one. This one even holds a valid,
+        // higher state, and that must not be believed: only the file at the
+        // real path is a state that was completely written.
+        let newer = format!(
+            r#"{{"entries":[{{"digest":"{}","kind":"policy-bundle","scope":"platform","version":99}}],"schema":"tatarusgate/version-guard/v1"}}"#,
+            digest("b")
+        );
+        fs::write(dir.path().join("versions.json.tmp"), newer).unwrap();
+
+        let guard = open(&dir);
+        assert_eq!(
+            guard.highest("policy-bundle", "platform").unwrap(),
+            Some((5, digest("a")))
+        );
+        // The version the crashed write was going to record is not on record,
+        // so it is accepted now, as a fresh higher version.
+        assert_eq!(
+            guard
+                .accept("policy-bundle", "platform", 6, &digest("c"))
+                .unwrap(),
+            Accepted::Advanced { previous: Some(5) }
+        );
+        assert!(!dir.path().join("versions.json.tmp").exists());
+        drop(guard);
+        let guard = open(&dir);
+        assert_eq!(
+            guard.highest("policy-bundle", "platform").unwrap(),
+            Some((6, digest("c")))
+        );
+    }
+
+    #[test]
+    fn a_half_written_temporary_file_does_not_stop_the_guard() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("versions.json.tmp"),
+            b"{\"entries\":[{\"dig",
+        )
+        .unwrap();
+        let guard = open(&dir);
+        assert!(guard.accept("registry", "a", 1, &digest("a")).is_ok());
+        drop(guard);
+        assert!(open(&dir).highest("registry", "a").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_temporary_file_that_is_a_link_is_not_followed() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, b"precious").unwrap();
+        symlink(&target, dir.path().join("versions.json.tmp")).unwrap();
+        let guard = open(&dir);
+        guard.accept("registry", "a", 1, &digest("a")).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn a_write_that_fails_is_never_reported_as_accepted() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        guard.accept("registry", "a", 1, &digest("a")).unwrap();
+        // A directory where the temporary file must go makes the write fail.
+        let blocker = dir.path().join("versions.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        fs::write(blocker.join("occupied"), b"x").unwrap();
+
+        assert!(matches!(
+            guard.accept("registry", "a", 2, &digest("b")),
+            Err(RollbackError::Io { .. })
+        ));
+        // The guard no longer knows what is on disk, so it says nothing more.
+        assert!(matches!(
+            guard.accept("registry", "a", 2, &digest("b")),
+            Err(RollbackError::Unusable)
+        ));
+        assert!(matches!(
+            guard.accept("registry", "a", 1, &digest("a")),
+            Err(RollbackError::Unusable)
+        ));
+        assert!(matches!(
+            guard.highest("registry", "a"),
+            Err(RollbackError::Unusable)
+        ));
+        drop(guard);
+
+        // After a restart the file says what was durable: version 1.
+        fs::remove_dir_all(&blocker).unwrap();
+        let guard = open(&dir);
+        assert_eq!(
+            guard.highest("registry", "a").unwrap(),
+            Some((1, digest("a")))
+        );
+    }
+
+    #[test]
+    fn only_one_guard_holds_a_state_file() {
+        let dir = TempDir::new().unwrap();
+        let first = open(&dir);
+        assert!(matches!(
+            VersionGuard::open(&state_path(&dir)),
+            Err(RollbackError::Locked)
+        ));
+        // Another file in the same directory is another guard.
+        assert!(VersionGuard::open(&dir.path().join("other.json")).is_ok());
+        drop(first);
+        assert!(VersionGuard::open(&state_path(&dir)).is_ok());
+    }
+
+    #[test]
+    fn the_state_file_is_private_to_its_owner() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        guard.accept("registry", "a", 1, &digest("a")).unwrap();
+        let mode = fs::metadata(state_path(&dir)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "mode {mode:o}");
+    }
+
+    // -- Inputs ---------------------------------------------------------
+
+    #[test]
+    fn names_and_versions_are_checked() {
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        let long = "a".repeat(MAX_NAME_LEN + 1);
+        let longest = "a".repeat(MAX_NAME_LEN);
+        for bad in [
+            "",
+            "has space",
+            "new\nline",
+            "caf\u{e9}",
+            long.as_str(),
+            "a\\b",
+            "a\"b",
+        ] {
+            assert!(
+                matches!(
+                    guard.accept(bad, "scope", 1, &digest("a")),
+                    Err(RollbackError::InvalidName)
+                ),
+                "{bad:?}"
+            );
+            assert!(matches!(
+                guard.accept("kind", bad, 1, &digest("a")),
+                Err(RollbackError::InvalidName)
+            ));
+            assert!(matches!(
+                guard.highest(bad, "scope"),
+                Err(RollbackError::InvalidName)
+            ));
+        }
+        for good in [
+            "policy-bundle",
+            "tenant-a/route.1",
+            "a:b_c",
+            longest.as_str(),
+        ] {
+            assert!(
+                guard.accept(good, good, 1, &digest("a")).is_ok(),
+                "{good:?}"
+            );
+        }
+        assert!(guard.accept("v", "max", MAX_VERSION, &digest("a")).is_ok());
+        assert!(matches!(
+            guard.accept("v", "over", MAX_VERSION + 1, &digest("a")),
+            Err(RollbackError::VersionOutOfRange)
+        ));
+        assert!(matches!(
+            guard.accept("v", "over", u64::MAX, &digest("a")),
+            Err(RollbackError::VersionOutOfRange)
+        ));
+        // The highest version that can be written is read back after a restart.
+        drop(guard);
+        assert_eq!(
+            open(&dir).highest("v", "max").unwrap(),
+            Some((MAX_VERSION, digest("a")))
+        );
+    }
+
+    #[test]
+    fn the_guard_tracks_a_bounded_number_of_pairs() {
+        let dir = TempDir::new().unwrap();
+        // Build the state of a full guard without MAX_ENTRIES fsyncs.
+        let entries: Vec<String> = (0..MAX_ENTRIES)
+            .map(|i| {
+                format!(
+                    r#"{{"digest":"{}","kind":"k","scope":"s{i}","version":1}}"#,
+                    digest("a")
+                )
+            })
+            .collect();
+        write_state(
+            &dir,
+            format!(
+                r#"{{"entries":[{}],"schema":"tatarusgate/version-guard/v1"}}"#,
+                entries.join(",")
+            )
+            .as_bytes(),
+        );
+        let guard = open(&dir);
+        assert!(matches!(
+            guard.accept("k", "one-more", 1, &digest("a")),
+            Err(RollbackError::TooManyEntries)
+        ));
+        // Existing pairs still advance.
+        assert!(guard.accept("k", "s0", 2, &digest("b")).is_ok());
+    }
+
+    #[test]
+    fn a_state_file_the_guard_wrote_can_always_be_read_back() {
+        // The writer and the reader must agree on the largest state. A guard
+        // that could write a file its own `open` refuses would stop the node
+        // at the next restart, and a node that cannot start has no guard.
+        let dir = TempDir::new().unwrap();
+        let guard = open(&dir);
+        let mut entries = Entries::new();
+        for index in 0..MAX_ENTRIES {
+            entries.insert(
+                (format!("{index:0>MAX_NAME_LEN$}"), "s".repeat(MAX_NAME_LEN)),
+                Entry {
+                    version: MAX_VERSION,
+                    digest: digest("a"),
+                },
+            );
+        }
+        assert_eq!(entries.len(), MAX_ENTRIES);
+        guard.persist(&entries).unwrap();
+        drop(guard);
+        let reopened = VersionGuard::open(&state_path(&dir)).unwrap();
+        assert_eq!(
+            reopened
+                .highest(&format!("{:0>MAX_NAME_LEN$}", 7), &"s".repeat(MAX_NAME_LEN))
+                .unwrap(),
+            Some((MAX_VERSION, digest("a")))
+        );
+    }
+
+    #[test]
+    fn the_largest_version_a_double_cannot_hold_is_refused_in_the_state_file() {
+        // 2^53 parses (it is exactly representable), but it is not a version
+        // this guard could have written.
+        let text = format!(
+            r#"{{"entries":[{{"digest":"{}","kind":"registry","scope":"a","version":9007199254740992}}],"schema":"tatarusgate/version-guard/v1"}}"#,
+            digest("a")
+        );
+        let dir = TempDir::new().unwrap();
+        write_state(&dir, text.as_bytes());
+        assert!(matches!(
+            VersionGuard::open(&state_path(&dir)),
+            Err(RollbackError::StateCorrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn a_guard_is_usable_from_several_threads() {
+        let dir = TempDir::new().unwrap();
+        let guard = std::sync::Arc::new(open(&dir));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let guard = std::sync::Arc::clone(&guard);
+            handles.push(std::thread::spawn(move || {
+                (1u64..=5)
+                    .filter(|version| {
+                        guard
+                            .accept("registry", "a", *version, &digest(&format!("{version}")))
+                            .is_ok()
+                    })
+                    .count()
+            }));
+        }
+        let accepted: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        // Whatever the interleaving, every version was recorded at most once
+        // as an advance, and the highest ended up on record.
+        assert!(accepted >= 5);
+        assert_eq!(
+            guard.highest("registry", "a").unwrap().map(|h| h.0),
+            Some(5)
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// The guard agrees with a plain model of the rule, including across
+        /// restarts: every outcome, and every highest version afterwards.
+        #[test]
+        fn the_guard_follows_the_rule_across_restarts(
+            steps in prop::collection::vec((0usize..2, 0u64..6, 0usize..3, any::<bool>()), 1..14)
+        ) {
+            let dir = TempDir::new().unwrap();
+            let mut guard = open(&dir);
+            let mut model: HashMap<usize, (u64, usize)> = HashMap::new();
+            for (scope, version, content, restart) in steps {
+                if restart {
+                    drop(guard);
+                    guard = open(&dir);
+                }
+                let scope_name = format!("scope-{scope}");
+                let content_digest = digest(&format!("content-{content}"));
+                let result = guard.accept("registry", &scope_name, version, &content_digest);
+                match model.get(&scope).copied() {
+                    Some((highest, _)) if version < highest => {
+                        let rolled_back = matches!(result, Err(RollbackError::Rollback { .. }));
+                        prop_assert!(rolled_back);
+                    }
+                    Some((highest, held)) if version == highest => {
+                        if held == content {
+                            prop_assert!(matches!(result, Ok(Accepted::Reload)));
+                        } else {
+                            let conflicted =
+                                matches!(result, Err(RollbackError::ConflictingDigest { .. }));
+                            prop_assert!(conflicted);
+                        }
+                    }
+                    _ => {
+                        let advanced = matches!(result, Ok(Accepted::Advanced { .. }));
+                        prop_assert!(advanced);
+                        model.insert(scope, (version, content));
+                    }
+                }
+                let on_record = guard.highest("registry", &scope_name).unwrap();
+                prop_assert_eq!(
+                    on_record.map(|(v, _)| v),
+                    model.get(&scope).map(|(v, _)| *v)
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,2414 @@
+# Requirements register: Supply chain and closed-loop governance.
+# Source: TatarusGate architecture specification (converted markdown), lines 1628 to 1740.
+# Line numbers in spec_lines and in notes refer to that converted file.
+schema_version: 1
+section: "Supply chain and closed-loop governance"
+prefix: "SUP"
+spec_lines: [1628, 1740]
+issues:
+  - id: "SUP-Q1"
+    description: >-
+      The response table gives an automatic hold on the exact identity for a scanner finding about
+      something not in the inventory inside the mesh, and a hold that requires approval for an
+      inventoried workload at trust tier 2 or 3. The threat-model row for a compromised scanner or
+      CI (line 2023) says "Findings only propose, and automation has a budget". The two statements
+      disagree on whether a scanner finding can ever place a hold without a human.
+    spec_lines: [1704, 1705]
+    impact: >-
+      An implementer cannot decide whether the findings API may place holds automatically (as this
+      section says) or may only create proposals (as the threat model says), and therefore what a
+      compromised scanner identity can do.
+  - id: "SUP-Q2"
+    description: >-
+      Line 1683 says the reference projection lists remote MCP servers and A2A endpoints as
+      application components. Line 1720 says a later review of the tool's source reports that they
+      are exported as plain components. The two descriptions of the same projection differ, and the
+      text leaves the correction to the Phase 0 fixtures.
+    spec_lines: [1683, 1720]
+    impact: >-
+      The expected CycloneDX component type for remote MCP servers and A2A endpoints cannot be
+      asserted in a fixture or a compiler test until the recorded Phase 0 output settles it.
+  - id: "SUP-Q3"
+    description: >-
+      The CycloneDX projection carries a requested "assurance level" as a property beside trust
+      tier and autonomy level. The table of AgentBOM fields has no row for an assurance level, the
+      list of requests in Admission does not name it, and no gateway setting is derived from it.
+    spec_lines: [1685, 1720]
+    impact: >-
+      The compiler cannot decide whether the assurance-level property is ignored, validated or
+      mapped to a setting, nor what its permitted values are.
+  - id: "SUP-Q4"
+    description: >-
+      The automation budget is "at most three automatic holds in 10 minutes and 5% of backends in
+      an hour". Holds are placed on identities but the second figure counts backends. The text does
+      not say whether the windows slide or are fixed, whether the budget is per tenant, per cluster
+      or global, which of the two figures applies when they differ, whether the tier 2 and 3 holds
+      on inventoried workloads count against it, or what happens to a finding that arrives after
+      the budget is spent (dropped, turned into a proposal, alerted). No setting names are given
+      for the three figures (three holds, 10 minutes, 5%, 1 hour expiry), and the Configuration
+      reference tab that would name them is not in the document.
+    spec_lines: [1704, 1709]
+    impact: >-
+      The budget counter, its denominator and the over-budget behaviour cannot be implemented or
+      tested deterministically, and the settings cannot be named.
+  - id: "SUP-Q5"
+    description: >-
+      "Platform identities are exempt" does not say from what: from being held at all, or from
+      counting against the budget. Which identities are platform identities is not defined in this
+      section. "Every new rule starts in dry-run" does not say what a rule is (a response rule, a
+      scanner detection rule, an egress deny rule), how long dry-run lasts or who promotes it.
+    spec_lines: [1709, 1709]
+    impact: >-
+      The exemption list and the dry-run lifecycle cannot be implemented; a wrong reading could let
+      automation hold the Revocation service or the Token Service.
+  - id: "SUP-Q6"
+    description: >-
+      For an incomplete scan the response table freezes promotions "in regulated namespaces, and
+      everywhere for the workloads the missing connector covers". The exit-code table for code 3
+      says only "freeze promotions in regulated namespaces". "Regulated namespace" is not defined
+      in this section, and neither table says how a freeze is lifted or how the gateway learns
+      which workloads a connector covers.
+    spec_lines: [1707, 1733]
+    impact: >-
+      The scope of the promotion freeze on exit code 3 and its release condition are undecidable.
+  - id: "SUP-Q7"
+    description: >-
+      On the remote_saas_mcp track a changed tool, prompt, key or issuer "hides the changed item or
+      quarantines the server". The section does not say which change leads to which outcome. Line
+      1049 says repeated drift, or a change of identity or signature, quarantines the backend, which
+      suggests a changed key or issuer quarantines, but this section does not state it.
+    spec_lines: [1678, 1678]
+    impact: >-
+      The drift decision for a remote server (hide one item or quarantine the whole server) cannot
+      be tested per change type from this section alone.
+  - id: "SUP-Q8"
+    description: >-
+      A grant value with no valid signature "counts as the most dangerous one". The most dangerous
+      value is not listed per grant. It is evident for trust tier (3), data zone (Zone 3) and
+      effect (destructive), but not for action class, taint labels, autonomy level, processing
+      domain, state isolation, egress or the sandbox profile. For autonomy level and egress in
+      particular, the most dangerous value read literally (L5, any destination) would widen what
+      the workload may do if it were applied as a permission instead of as a classification.
+    spec_lines: [1656, 1656]
+    impact: >-
+      The Engine's fallback table for unsigned grant values cannot be written, and a literal reading
+      could fail open for autonomy level and egress.
+  - id: "SUP-Q9"
+    description: >-
+      The section opens with "nothing can be called until its signed evidence has been verified"
+      and requires the controller to approve an entry only when the SPIRE registration carries the
+      image digest from its AgentBOM. The roadmap delivers AgentBOM compilation and verification in
+      Phase 5, and line 2715 says that until Release 2 an entry and its pins are approved by
+      two-person review without a verified AgentBOM and the SPIRE registration takes its image
+      digest from the entry. The section does not say which admission checks (Sigstore image
+      signatures, SLSA provenance against pinned builders, signer-to-namespace binding) apply in
+      Phases 2 to 4.
+    spec_lines: [1630, 1666]
+    impact: >-
+      The admission checks that enforce between Phase 2 and Release 2 cannot be fixed from this
+      section, so the phase recorded against several requirements is an inference.
+  - id: "SUP-Q10"
+    description: >-
+      Fixture replay runs "against the compiler, the controller's verifier and the findings API on
+      every change" and is an exit criterion of Phase 0. The roadmap delivers AgentBOM compilation,
+      verification and the findings loop in Phase 5. The text does not say what stands in for those
+      three components in Phase 0.
+    spec_lines: [1737, 1737]
+    impact: >-
+      The Phase 0 exit gate cannot be met as written unless parsing and verification code for the
+      three interfaces is built in Phase 0; the scope of that early code is undefined.
+  - id: "SUP-Q11"
+    description: >-
+      The contract details are stated as checked against the source of Nexus-Symbiote and
+      Nexus-ShadowScan (aisecnomad/Nexus-Symbiote and aisecnomad/Nexus-ShadowScan, line 2825),
+      which is not in this document. The following are referred to but not specified: the
+      predicate type of the tool's inventory predicate, the encoding of the purpose "reviewed", the
+      Agent Capability Card schema at schema_version 2, the schema of a findings report (how it
+      names tenant, scope and inventory generation), the failure threshold and "adverse drift"
+      behind the scanner's exit codes, the pinned tool versions, the content of the four
+      shadowscan.yaml keys, the "supply-chain policy" document format, the "agent manifest" in
+      which a team requests a data zone, and the status codes and reason strings the three HTTP
+      endpoints return on refusal.
+    spec_lines: [1664, 1735]
+    impact: >-
+      None of the three HTTP endpoints, the Capability Card export or the attestation verifier can
+      be implemented to the contract without the tools' source or the recorded Phase 0 fixtures.
+  - id: "SUP-Q12"
+    description: >-
+      Line 1640 says each interface is an open format with a signature. Two rows of the contract
+      table name no signature: SARIF 2.1.0 for scanner results on a skill or repository, and the
+      inventory export of approved Registry entries (only the accompanying attestations are
+      described as signed). The section also describes no endpoint or behaviour that consumes
+      SARIF.
+    spec_lines: [1640, 1646]
+    impact: >-
+      Whether a SARIF result and the Capability Card export must be signed, by whom and in what
+      envelope, is undecided, as is the path by which SARIF results reach the Registry.
+  - id: "SUP-Q13"
+    description: >-
+      The AgentBOM field is "Maximum spend per trace" while the setting is "the budget for one
+      txn". The Terms table defines txn as the delegation tree; a trace is the OpenTelemetry trace.
+      The section does not say they are the same scope, nor the unit of spend.
+    spec_lines: [1693, 1693]
+    impact: >-
+      The scope and unit of the per-agent spend budget derived from an AgentBOM cannot be fixed.
+  - id: "SUP-Q14"
+    description: >-
+      "Receipts and spans are exported to a store the scanner can query, and an OpenTelemetry
+      collector endpoint only accepts writes." The store is not named, the scanner's authorisation
+      to query it is not described, and it is not stated whether this export is the Core tracing
+      and receipt export or the Enterprise OCSF export and search index (Product capabilities row
+      8). The second clause does not say which collector endpoint is meant or which party is
+      prevented from reading through it.
+    spec_lines: [1739, 1739]
+    impact: >-
+      The outward evidence path, its edition and its access control cannot be designed from this
+      section.
+  - id: "SUP-Q15"
+    description: >-
+      Several responses are "one command" or a human action with no command named: enforcing a
+      proposed revocation, confirming a hold within its 1 hour, lifting a quarantine, and the sweep
+      that lists and quarantines every backend containing a component version. Only tatarusctl
+      inventory export is named. The definition of a hold ("wait for approval or fail") does not
+      say who approves, how long a call waits, or what status a failed call returns. SPDX 3.0
+      import is "deferred" with no phase or release named.
+    spec_lines: [1683, 1711]
+    impact: >-
+      The CLI surface for the response actions, the approver group and timeout of a hold, and the
+      schedule of SPDX import cannot be fixed from this section.
+requirements:
+  - id: "SUP-001"
+    title: "Nothing is callable until its signed evidence has been verified"
+    statement: >-
+      No component (tool, backend, agent, skill, model or remote server) can be called through the
+      gateway until the signed evidence for it has been verified. A component whose evidence is
+      missing, unsigned or fails verification is not reachable.
+    spec_ref: "Supply chain and closed-loop governance > opening paragraph"
+    spec_lines: [1630, 1630]
+    kind: invariant
+    components: [controller, registry, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Register a backend with no signed evidence and a second with an altered signature, then call
+      a tool on each through an enforcement point. Both calls are refused and a deny receipt is
+      written; the same call to a backend with verified evidence is allowed.
+    security_critical: true
+    notes: "Phase is an inference: signed grants and the remote track arrive in Phase 2, AgentBOM verification in Phase 5 (see SUP-Q9)."
+  - id: "SUP-002"
+    title: "Anything running outside the approved inventory is found and contained"
+    statement: >-
+      A workload, agent or server that runs without an approved Registry entry is discovered by
+      comparing what is running against the approved inventory, and is then contained by the
+      response the evidence class calls for.
+    spec_ref: "Supply chain and closed-loop governance > opening paragraph"
+    spec_lines: [1630, 1630]
+    kind: behaviour
+    components: [discovery-scanner, controller, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Plant an unapproved agent with a mesh-attested identity in the reference deployment and run
+      a scan. A finding for that identity reaches the findings API and a hold is placed on it
+      within the automation budget (the Phase 5 exit gate).
+    security_critical: true
+  - id: "SUP-003"
+    title: "Governance loop: five steps, admission first, discovery and response second"
+    statement: >-
+      The governance loop has five steps. Steps 1 and 2 (build and attest, admit) are admission,
+      the first half of the loop. Steps 4 and 5 (discover and reconcile, respond by evidence) are
+      discovery and response, the second half. Step 3 is enforcement and recording at the
+      enforcement points.
+    spec_ref: "Supply chain and closed-loop governance > Governance loop figure and caption"
+    spec_lines: [1630, 1636]
+    kind: definition
+    components: [controller, registry, discovery-scanner]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the product documentation and the control mapping: each of the five steps is named,
+      steps 1 and 2 are labelled admission and steps 4 and 5 discovery and response, and each step
+      maps to at least one requirement in this register.
+    security_critical: false
+    notes: "The step names (Build and attest, Admit, Enforce and record, Discover and reconcile, Respond by evidence) come from the figure image5.png, not from the text."
+  - id: "SUP-004"
+    title: "The gateway depends on formats, never on one tool"
+    statement: >-
+      The gateway depends only on the interface formats of the contract table and never on a
+      particular tool. The build tool of step 1 and the scanner of step 4 can each be replaced by
+      any tool that emits the same format, in place of the reference adapter, without a change to
+      the gateway.
+    spec_ref: "Supply chain and closed-loop governance > The contract boundary"
+    spec_lines: [1636, 1640]
+    kind: invariant
+    components: [agentbom-compiler, controller, discovery-scanner]
+    phase: "5"
+    edition: core
+    verification: >-
+      Feed the compiler and the controller's verifier an AgentBOM attestation produced by a second
+      tool that conforms to the formats, and post a findings report produced by a second scanner.
+      Both are accepted with no gateway code change; a search of the gateway source finds no import
+      of, or call into, either reference tool on the admission or findings path.
+    security_critical: false
+  - id: "SUP-005"
+    title: "Each contract interface is an open format with a signature"
+    statement: >-
+      Every interface on the contract boundary is an open, published format that carries a
+      signature. The gateway does not accept an unsigned document on any of these interfaces.
+    spec_ref: "Supply chain and closed-loop governance > The contract boundary"
+    spec_lines: [1640, 1640]
+    kind: interface
+    components: [controller, registry, agentbom-compiler]
+    phase: "5"
+    edition: core
+    verification: >-
+      Submit an unsigned AgentBOM, an unsigned findings report and an image with no Sigstore
+      signature. Each is refused, and the refusal names the missing signature.
+    security_critical: true
+    notes: "The SARIF and inventory-export rows name no signature (see SUP-Q12)."
+  - id: "SUP-006"
+    title: "A component is described by a CycloneDX 1.7 JSON AgentBOM in a DSSE-wrapped in-toto statement"
+    statement: >-
+      The interface that states what a component is, is a CycloneDX 1.7 JSON AgentBOM carried
+      inside a DSSE envelope that wraps an in-toto statement. The reference adapter that produces
+      it is Nexus-Symbiote.
+    spec_ref: "Supply chain and closed-loop governance > The contract boundary > table row 'What a component is'"
+    spec_lines: [1644, 1644]
+    kind: interface
+    components: [agentbom-compiler, controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Present the recorded signed AgentBOM attestation fixture to the verifier: it parses as a DSSE
+      envelope whose payload is an in-toto statement carrying a CycloneDX 1.7 JSON document, and is
+      accepted. A bare CycloneDX file with no envelope is refused.
+    security_critical: true
+  - id: "SUP-007"
+    title: "Scanner results on a skill or repository are exchanged as SARIF 2.1.0"
+    statement: >-
+      The interface that states what a scanner found in a skill or a repository is SARIF 2.1.0.
+      The reference adapters are NVIDIA SkillSpector and other scanners that emit SARIF.
+    spec_ref: "Supply chain and closed-loop governance > The contract boundary > table row 'What a scanner found in a skill or a repository'"
+    spec_lines: [1645, 1645]
+    kind: interface
+    components: [registry, release-pipeline]
+    phase: "4"
+    edition: core
+    verification: >-
+      Submit a SARIF 2.1.0 result file from SkillSpector and one from a second scanner for the same
+      skill; both are ingested and attached to the skill's entry. A file that does not validate
+      against the SARIF 2.1.0 schema is refused.
+    security_critical: false
+    notes: "Phase 4 is where skill scanning ships. No signature or ingestion endpoint is stated (SUP-Q12)."
+  - id: "SUP-008"
+    title: "What is approved to run is an inventory export plus the original signed attestations"
+    statement: >-
+      The interface that states what is approved to run is an inventory export of the approved
+      Registry entries, together with the original signed attestations for those entries. The
+      reference consumer is Nexus-ShadowScan.
+    spec_ref: "Supply chain and closed-loop governance > The contract boundary > table row 'What is approved to run'"
+    spec_lines: [1646, 1646]
+    kind: interface
+    components: [registry, discovery-scanner]
+    phase: "5"
+    edition: core
+    verification: >-
+      Approve two entries, quarantine a third and leave a fourth in draft. The inventory export
+      lists exactly the two approved entries, and the attestation export returns their original
+      signed envelopes byte for byte.
+    security_critical: false
+  - id: "SUP-009"
+    title: "What was found running is a signed findings report posted to the findings API"
+    statement: >-
+      The interface that states what was found running is a signed findings report that the
+      scanner posts to the gateway's findings API. The reference adapter is Nexus-ShadowScan.
+    spec_ref: "Supply chain and closed-loop governance > The contract boundary > table row 'What was found running'"
+    spec_lines: [1647, 1647]
+    kind: interface
+    components: [controller, discovery-scanner]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post the recorded findings-report fixture for exit code 2 to the findings API: it is accepted
+      and produces the responses of the response table. Post the same body with the signature
+      removed: it is refused and produces no response action.
+    security_critical: true
+  - id: "SUP-010"
+    title: "Build integrity is carried by Sigstore signatures and SLSA build provenance"
+    statement: >-
+      The interface for build integrity is a Sigstore signature and SLSA build provenance. Any
+      builder that conforms to both can serve as the adapter; no single builder is required.
+    spec_ref: "Supply chain and closed-loop governance > The contract boundary > table row 'Build integrity'"
+    spec_lines: [1648, 1648]
+    kind: interface
+    components: [controller, release-pipeline]
+    phase: "5"
+    edition: core
+    verification: >-
+      Admit an image built by each of two different conforming builders that the namespace pins;
+      both pass. An image with no Sigstore signature, or with no SLSA provenance, is refused at
+      admission.
+    security_critical: true
+  - id: "SUP-011"
+    title: "A change in an adapter's output shows in the fixtures on the day it happens"
+    statement: >-
+      When the output of a reference adapter changes, the recorded fixtures expose the change as a
+      failing check on the day it happens. The formats, not the adapter, remain the contract, so
+      the delivery schedule does not depend on any single tool.
+    spec_ref: "Supply chain and closed-loop governance > The contract boundary > closing paragraph"
+    spec_lines: [1650, 1650]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Alter one field name in a recorded adapter output and run CI: fixture replay fails and names
+      the fixture and the field. Restore it and replay passes.
+    security_critical: false
+  - id: "SUP-012"
+    title: "An AgentBOM states facts and makes requests and grants nothing"
+    statement: >-
+      An AgentBOM carries facts and requests only. Nothing an AgentBOM contains is itself a grant:
+      no trust tier, autonomy level, data zone, egress destination or budget takes effect because
+      an AgentBOM names it.
+    spec_ref: "Supply chain and closed-loop governance > Admission > An AgentBOM states facts and makes requests"
+    spec_lines: [1654, 1654]
+    kind: invariant
+    components: [agentbom-compiler, controller, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Merge a validly signed AgentBOM that requests trust tier 0, autonomy level L5 and an extra
+      egress domain for an entry whose signed grants are tier 2, L2 and no such domain. The
+      effective configuration served to the Engine is tier 2, L2 and without the domain.
+    security_critical: true
+  - id: "SUP-013"
+    title: "Facts in an AgentBOM are digests, provenance and declared identities"
+    statement: >-
+      The facts an AgentBOM states are its digests, its provenance and its declared identities.
+      Facts are checked against evidence; they are not granted.
+    spec_ref: "Supply chain and closed-loop governance > Admission > An AgentBOM states facts and makes requests"
+    spec_lines: [1654, 1654]
+    kind: definition
+    components: [agentbom-compiler, controller]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the compiler's field classification table: digests, provenance and declared
+      identities are classed as facts, and each has a verification step and no grant lookup.
+    security_critical: false
+  - id: "SUP-014"
+    title: "Requests in an AgentBOM are trust tier, autonomy level, data zone, egress and budgets"
+    statement: >-
+      Trust tier, autonomy level, data zone, egress and budgets in or beside an AgentBOM are
+      requests. A request has no effect until a grant covers it.
+    spec_ref: "Supply chain and closed-loop governance > Admission > An AgentBOM states facts and makes requests"
+    spec_lines: [1654, 1654]
+    kind: definition
+    components: [agentbom-compiler, controller]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the compiler's field classification table: trust tier, autonomy level, data zone,
+      egress and budgets are classed as requests, and each is resolved against a signed grant
+      before it reaches configuration.
+    security_critical: false
+  - id: "SUP-015"
+    title: "A security-owned policy grants the requested values at approval"
+    statement: >-
+      The values an AgentBOM requests are granted at approval by a policy that security owns, not
+      by the team that owns the component.
+    spec_ref: "Supply chain and closed-loop governance > Admission > An AgentBOM states facts and makes requests"
+    spec_lines: [1654, 1654]
+    kind: process
+    components: [registry, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Attempt to approve an entry with grants signed only by members of the owning team who are not
+      security reviewers: approval is refused. Approve with security reviewers' signatures: the
+      entry moves to approved and the grants record the reviewers.
+    security_critical: true
+  - id: "SUP-016"
+    title: "The gateway applies the more restrictive of the requested and the granted value"
+    statement: >-
+      For every requested setting the gateway applies whichever of the requested value and the
+      granted value is more restrictive. A request above the grant is capped at the grant; a
+      request below the grant applies as requested.
+    spec_ref: "Supply chain and closed-loop governance > Admission > An AgentBOM states facts and makes requests"
+    spec_lines: [1654, 1654]
+    kind: behaviour
+    components: [agentbom-compiler, registry, engine]
+    phase: "5"
+    edition: core
+    verification: >-
+      For trust tier, autonomy level, egress and hop budget, run two cases each: request wider than
+      the grant, and request narrower than the grant. In all eight cases the effective value in the
+      served configuration equals the more restrictive of the two.
+    security_critical: true
+  - id: "SUP-017"
+    title: "Requested fields are never compiled straight into policy"
+    statement: >-
+      The compiler never turns a requested AgentBOM field directly into policy or configuration,
+      because doing so would let a team award itself a trust tier. A request reaches configuration
+      only through a signed grant.
+    spec_ref: "Supply chain and closed-loop governance > Admission > An AgentBOM states facts and makes requests"
+    spec_lines: [1654, 1654]
+    kind: invariant
+    components: [agentbom-compiler]
+    phase: "5"
+    edition: core
+    verification: >-
+      Compile an AgentBOM that requests tier 0 for an entry that has no signed trust-tier grant.
+      The compiled configuration does not contain tier 0 for that entry; it carries the value for a
+      missing grant (the most dangerous one).
+    security_critical: true
+  - id: "SUP-018"
+    title: "Grants are signed by the security reviewers who granted them"
+    statement: >-
+      The following grants on a Registry entry are signed by the security reviewers who granted
+      them: action class, effect, taint labels, data zone, trust tier, autonomy level, processing
+      domain, state isolation and egress.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Grants are signed"
+    spec_lines: [1656, 1656]
+    kind: invariant
+    components: [registry, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      For each of the nine grant types, change the stored value in the Registry database without
+      re-signing. The Engine detects the invalid signature for each one and does not apply the
+      changed value.
+    security_critical: true
+  - id: "SUP-019"
+    title: "Grants follow the same two-signer rule as the platform bundle"
+    statement: >-
+      A grant is valid only when it carries signatures from two distinct signers, under the same
+      two-signer rule that applies to the platform policy bundle.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Grants are signed"
+    spec_lines: [1656, 1656]
+    kind: invariant
+    components: [registry, engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Present a grant with one valid signature, and a grant signed twice by the same signer: the
+      Engine treats both as having no valid signature. A grant signed by two distinct pinned
+      signers is applied.
+    security_critical: true
+  - id: "SUP-020"
+    title: "The Engine verifies grant signatures itself"
+    statement: >-
+      The Engine verifies the reviewers' signature on every grant itself. It does not rely on the
+      controller, the Registry or any other component having verified it.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Grants are signed"
+    spec_lines: [1656, 1656]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Deliver to an Engine, over the normal configuration channel from a controller test double, a
+      grant whose signature is invalid. The Engine rejects it and reports the failure, although the
+      controller passed it on.
+    security_critical: true
+  - id: "SUP-021"
+    title: "The sandbox profile is a signed grant named by the digest of its content"
+    statement: >-
+      The sandbox profile of an entry is a signed grant like the others and is named by the digest
+      of its content, because it sets the runtime class, the capabilities and the network default
+      of the sandbox.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Grants are signed"
+    spec_lines: [1656, 1656]
+    kind: interface
+    components: [registry, engine, sandbox]
+    phase: "2"
+    edition: core
+    verification: >-
+      Change one capability in a sandbox profile without changing the name the entry refers to: the
+      content digest no longer matches the signed name and the profile is refused. An unsigned
+      profile is treated as the most dangerous value.
+    security_critical: true
+    notes: "The signed grant is a Registry feature of Phase 2; the sandbox that consumes the profile ships in Phase 3a."
+  - id: "SUP-022"
+    title: "Grants carry a version number that only rises"
+    statement: >-
+      Every set of grants carries a version number, and each new set for an entry has a higher
+      version than the one before. The version never decreases or repeats.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Grants are signed"
+    spec_lines: [1656, 1656]
+    kind: invariant
+    components: [registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish three successive grant sets for one entry and read their versions: each is strictly
+      greater than the last. An attempt to publish with an equal or lower version is refused by the
+      Registry.
+    security_critical: true
+  - id: "SUP-023"
+    title: "An Engine refuses older grants and keeps serving the ones it holds"
+    statement: >-
+      An Engine refuses a grant set whose version is older than the one it already holds for that
+      entry, and continues to serve the grants it holds, in the same way it treats an older policy
+      bundle.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Grants are signed"
+    spec_lines: [1656, 1656]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      With an Engine holding grants at version 7 for an entry, deliver a validly signed set at
+      version 6 that widens egress. The Engine rejects version 6, reports the rollback attempt and
+      decides the next call under version 7.
+    security_critical: true
+  - id: "SUP-024"
+    title: "A grant value with no valid signature counts as the most dangerous one"
+    statement: >-
+      A grant value that has no valid signature is treated as the most dangerous value of its
+      kind. A missing, unsigned or badly signed value never yields a more permissive result than a
+      signed one could.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Grants are signed"
+    spec_lines: [1656, 1656]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Remove the signature from a tool's effect grant (read-only) and from a source's trust-tier
+      grant (tier 0). The Engine then treats the tool as destructive and the source as tier 3, and
+      decisions on both follow those values.
+    security_critical: true
+    notes: "The most dangerous value is not listed per grant type (SUP-Q8)."
+  - id: "SUP-025"
+    title: "A team can raise a route's inspection mode"
+    statement: >-
+      A team may raise the inspection mode of one of its routes to a stricter one through its own
+      team policy, without the platform signers.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Grants are signed"
+    spec_lines: [1656, 1656]
+    kind: behaviour
+    components: [pap, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Publish a team-signed change that raises a route's inspection mode. It is accepted, and the
+      next call on that route is inspected at the stricter mode.
+    security_critical: false
+  - id: "SUP-026"
+    title: "Only the platform signers can lower a route's inspection mode"
+    statement: >-
+      Lowering the inspection mode of a route requires the platform signers. A change signed only
+      by a team that lowers a route's inspection mode is refused.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Grants are signed"
+    spec_lines: [1656, 1656]
+    kind: invariant
+    components: [pap, engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Publish a team-signed change that lowers a route's inspection mode: it is refused at publish
+      and, if delivered directly, by the Engine, and the route keeps its mode. The same change
+      signed by two platform signers is applied.
+    security_critical: true
+  - id: "SUP-027"
+    title: "AgentBOMs are compiled into configuration in CI through a reviewed pull request"
+    statement: >-
+      Compilation happens in CI. The AgentBOM tool and a compiler turn each signed AgentBOM into
+      gateway configuration, and that configuration enters only through a reviewed pull request.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Compilation happens in CI"
+    spec_lines: [1658, 1658]
+    kind: process
+    components: [agentbom-compiler, release-pipeline]
+    phase: "5"
+    edition: core
+    verification: >-
+      Inspect the configuration repository: every commit that changes compiled configuration comes
+      from a merged pull request with an approving review, and branch protection refuses a direct
+      push. The CI job log shows the compiler run on the signed AgentBOM.
+    security_critical: true
+  - id: "SUP-028"
+    title: "No Python runs in the cluster with write access"
+    statement: >-
+      No Python process runs inside the cluster with write access. The AgentBOM tool and the
+      compiler run in CI, and nothing they are built from holds credentials that can write to
+      cluster resources.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Compilation happens in CI"
+    spec_lines: [1658, 1658]
+    kind: deployment
+    components: [agentbom-compiler, deployment]
+    phase: "5"
+    edition: core
+    verification: >-
+      Enumerate the images deployed by the product's manifests and their role bindings: no
+      container that holds a create, update, patch or delete permission contains a Python
+      interpreter or runs the AgentBOM tool or compiler.
+    security_critical: true
+  - id: "SUP-029"
+    title: "The controller verifies the AgentBOM signature at reconcile time before it serves"
+    statement: >-
+      At reconcile time, before it serves any configuration, the controller verifies the signature
+      on the signed document the configuration was compiled from. Configuration whose document
+      fails signature verification is not served.
+    spec_ref: "Supply chain and closed-loop governance > Admission > The controller verifies before it serves"
+    spec_lines: [1660, 1660]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Apply configuration whose AgentBOM envelope has one payload byte altered, and configuration
+      with no envelope. The controller serves neither and records the failed check (the Phase 5
+      exit gate: an unsigned or altered AgentBOM never reaches configuration).
+    security_critical: true
+  - id: "SUP-030"
+    title: "The controller checks the signer's identity against pinned roots"
+    statement: >-
+      At reconcile time the controller checks the identity of the AgentBOM's signer against pinned
+      roots. A document signed correctly by a key that does not chain to a pinned root is refused.
+    spec_ref: "Supply chain and closed-loop governance > Admission > The controller verifies before it serves"
+    spec_lines: [1660, 1660]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Sign an otherwise valid AgentBOM with a key outside the pinned roots, and with a signer whose
+      root has expired (the 'expired signer' fixture). The controller refuses both and serves no
+      configuration from them.
+    security_critical: true
+  - id: "SUP-031"
+    title: "Every digest, SPIFFE ID and egress domain in configuration appears in the signed document"
+    statement: >-
+      At reconcile time the controller checks that every digest, every SPIFFE ID and every egress
+      domain in the configuration appears in the signed document. Configuration containing any of
+      these that the signed document does not contain is not served.
+    spec_ref: "Supply chain and closed-loop governance > Admission > The controller verifies before it serves"
+    spec_lines: [1660, 1660]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Starting from a verified configuration, add in turn one tool digest, one SPIFFE ID and one
+      egress domain that the signed AgentBOM does not list. Each of the three modified
+      configurations is refused at reconcile, and the refusal names the unmatched value.
+    security_critical: true
+  - id: "SUP-032"
+    title: "Each signer may attest only its own namespaces"
+    statement: >-
+      A signer's attestation is accepted only for the namespaces assigned to that signer. An
+      AgentBOM that a pinned signer signs for a namespace outside its own is refused.
+    spec_ref: "Supply chain and closed-loop governance > Admission > The controller verifies before it serves"
+    spec_lines: [1660, 1660]
+    kind: invariant
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Have the signer pinned for namespace A sign an AgentBOM for a workload in namespace B. The
+      controller refuses it; the same signer's AgentBOM for namespace A is accepted.
+    security_critical: true
+  - id: "SUP-033"
+    title: "An entry is approved only if its SPIRE registration carries the AgentBOM image digest"
+    statement: >-
+      The controller approves an entry only when the workload's SPIRE registration carries, as a
+      selector, the image digest stated in the entry's AgentBOM.
+    spec_ref: "Supply chain and closed-loop governance > Admission > The identity is tied to the image"
+    spec_lines: [1662, 1662]
+    kind: behaviour
+    components: [controller, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Submit an entry whose SPIRE registration has no image-digest selector, and one whose selector
+      names a digest other than the AgentBOM's. Neither is approved. With the matching selector the
+      entry is approved.
+    security_critical: true
+    notes: "Until Release 2 the registration takes its image digest from the Registry entry (line 2715)."
+  - id: "SUP-034"
+    title: "A pod running any other image under the same service account gets no SVID"
+    statement: >-
+      A pod that runs an image other than the approved one receives no SVID, even when it runs
+      under the same service account as the approved workload.
+    spec_ref: "Supply chain and closed-loop governance > Admission > The identity is tied to the image"
+    spec_lines: [1662, 1662]
+    kind: invariant
+    components: [controller, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      In the namespace and under the service account of an approved workload, start a pod from a
+      different image digest and request an SVID from the SPIRE agent. No SVID is issued, and a
+      call from the pod to an enforcement point fails mutual TLS.
+    security_critical: true
+  - id: "SUP-035"
+    title: "The supply-chain policy pins, per namespace, accepted builders and each builder's SLSA level"
+    statement: >-
+      For each namespace the supply-chain policy pins the builders whose provenance is accepted
+      and, for each such builder, the SLSA build level that builder can prove.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Provenance is checked against pinned builders"
+    spec_lines: [1664, 1664]
+    kind: interface
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Load a supply-chain policy that pins two builders with different SLSA levels for one
+      namespace and none for another. Admission in the first resolves each builder to its pinned
+      level; in the second every image is refused because no builder is pinned.
+    security_critical: true
+  - id: "SUP-036"
+    title: "Admission refuses an image whose provenance names a builder the namespace does not pin"
+    statement: >-
+      Admission refuses an image whose provenance names any builder other than the ones the
+      supply-chain policy pins for that namespace.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Provenance is checked against pinned builders"
+    spec_lines: [1664, 1664]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Admit an image with valid provenance from a builder that is not pinned for the namespace. It
+      is refused and never reaches configuration (the Phase 5 exit gate).
+    security_critical: true
+  - id: "SUP-037"
+    title: "Admission refuses an image whose provenance names an unpinned source repository"
+    statement: >-
+      Admission refuses an image whose provenance names a source repository that the namespace
+      does not pin, even when the builder is pinned.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Provenance is checked against pinned builders"
+    spec_lines: [1664, 1664]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Build an image on a pinned builder from a fork of the pinned repository and submit it. It is
+      refused, and the refusal names the source repository.
+    security_critical: true
+  - id: "SUP-038"
+    title: "The SLSA level is taken from the pinned builder, never from the provenance"
+    statement: >-
+      Admission takes an image's SLSA build level from the level pinned for its builder in the
+      supply-chain policy and never from the level the provenance document claims.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Provenance is checked against pinned builders"
+    spec_lines: [1664, 1664]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Submit provenance that claims a higher build level than the level pinned for its builder, in
+      a namespace that requires the higher level. The image is evaluated at the pinned level and
+      refused.
+    security_critical: true
+  - id: "SUP-039"
+    title: "A failed check blocks only the new configuration version"
+    statement: >-
+      When an admission check fails, only the new version of the configuration is blocked. The
+      last verified configuration keeps serving unchanged.
+    spec_ref: "Supply chain and closed-loop governance > Admission > A failed check blocks only the new version"
+    spec_lines: [1666, 1666]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      With verified configuration version N serving traffic, apply version N+1 with an altered
+      AgentBOM. Calls continue to be decided under version N with no errors, version N+1 is never
+      served, and the failed check is reported.
+    security_critical: true
+  - id: "SUP-040"
+    title: "AgentBOM verification runs in audit mode per namespace before it enforces"
+    statement: >-
+      AgentBOM verification is switched from audit mode to enforcement one namespace at a time. In
+      a namespace it first runs in audit mode, where a failure is recorded and does not block, and
+      only then enforces.
+    spec_ref: "Supply chain and closed-loop governance > Admission > A failed check blocks only the new version"
+    spec_lines: [1666, 1666]
+    kind: process
+    components: [controller, operations]
+    phase: "5"
+    edition: core
+    verification: >-
+      Set namespace A to audit and namespace B to enforce, then apply the same failing
+      configuration to both. In A it is served and an audit record of the failure is written; in B
+      it is blocked.
+    security_critical: false
+    notes: "Line 2397 gives two weeks of audit mode for tunable controls, AgentBOM verification among them."
+  - id: "SUP-041"
+    title: "The AgentBOM merges before the component rolls out"
+    statement: >-
+      The release order is fixed: the AgentBOM for a new component version is merged before that
+      version is rolled out, so that a legitimate upgrade is never reported as drift.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Release order"
+    spec_lines: [1668, 1668]
+    kind: process
+    components: [release-pipeline, operations]
+    phase: "5"
+    edition: core
+    verification: >-
+      Run the documented upgrade procedure on the reference deployment: the AgentBOM pull request
+      is merged first, the rollout follows, and no drift alert or tool hide fires during the
+      upgrade. Reversing the order produces a drift event.
+    security_critical: false
+  - id: "SUP-042"
+    title: "Two admission tracks: build evidence for workloads, endpoint evidence for hosted services"
+    statement: >-
+      There are two admission tracks. A component the organisation can build is admitted on
+      evidence about its build. A hosted service, which cannot offer build evidence, is admitted on
+      evidence about its endpoint and runs under tighter runtime limits.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks"
+    spec_lines: [1670, 1670]
+    kind: behaviour
+    components: [registry, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit one entry on each track with that track's complete evidence: both are admitted. Submit
+      a workload entry with only endpoint evidence: it is refused on the workload track.
+    security_critical: true
+  - id: "SUP-043"
+    title: "The workload track covers what the organisation builds or runs"
+    statement: >-
+      The workload track is for MCP servers, agents, skills and models that the organisation
+      builds or runs.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'For'"
+    spec_lines: [1674, 1674]
+    kind: definition
+    components: [registry]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the Registry schema: the workload track accepts entries of kind MCP server, agent,
+      skill and model, and requires build evidence for each.
+    security_critical: false
+  - id: "SUP-044"
+    title: "The remote_saas_mcp track covers MCP servers hosted by a third party"
+    statement: >-
+      The remote_saas_mcp track is for MCP servers that a third party hosts. No other kind of
+      component is admitted on it.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'For'"
+    spec_lines: [1674, 1674]
+    kind: definition
+    components: [registry]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the Registry schema and try to register an agent on the remote_saas_mcp track: the
+      track accepts only third-party-hosted MCP servers and the agent is refused.
+    security_critical: false
+  - id: "SUP-045"
+    title: "Workload-track evidence: signed AgentBOM, Sigstore signature on every image, SLSA provenance"
+    statement: >-
+      A workload-track entry is admitted only with a signed AgentBOM, a Sigstore signature on every
+      one of its images, and SLSA build provenance at the level its namespace requires.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Evidence'"
+    spec_lines: [1675, 1675]
+    kind: behaviour
+    components: [controller, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Submit four entries: complete evidence; no signed AgentBOM; one of two images unsigned; and
+      provenance below the namespace's required level. Only the first is admitted.
+    security_critical: true
+  - id: "SUP-046"
+    title: "Remote-track evidence: pinned HTTPS origin, pinned TLS key or OAuth issuer, two-reviewer snapshot"
+    statement: >-
+      A remote_saas_mcp entry is admitted only with a pinned HTTPS origin, a pinned TLS public key
+      or a pinned OAuth issuer, and a snapshot of the server's tools and prompts signed by two
+      reviewers.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Evidence'"
+    spec_lines: [1675, 1675]
+    kind: behaviour
+    components: [registry, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit remote entries that lack, in turn, the origin pin, both the key pin and the issuer
+      pin, and the second reviewer's signature on the snapshot. Each is refused; an entry with all
+      three is admitted.
+    security_critical: true
+  - id: "SUP-047"
+    title: "A workload's identity is a SPIFFE ID whose SPIRE registration carries the image digest"
+    statement: >-
+      The identity of a workload-track component is a SPIFFE ID, and the SPIRE registration behind
+      that ID carries the component's image digest.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Identity'"
+    spec_lines: [1676, 1676]
+    kind: interface
+    components: [registry, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      For every approved workload entry, read its SPIRE registration: a selector with the entry's
+      image digest is present. An SVID presented by a workload whose registration lacks the
+      selector is not accepted as that entry.
+    security_critical: true
+  - id: "SUP-048"
+    title: "A remote server is identified by its pinned origin and key and has no workload identity"
+    statement: >-
+      A remote_saas_mcp server is identified by its pinned origin and pinned key. It has no
+      workload identity, and the gateway does not issue or accept a SPIFFE identity for it.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Identity'"
+    spec_lines: [1676, 1676]
+    kind: interface
+    components: [registry, pep, egress]
+    phase: "2"
+    edition: core
+    verification: >-
+      Call a remote entry while the server presents a TLS key other than the pinned one: the
+      connection is refused. Inspect the entry and the SPIRE registrations: no SPIFFE ID exists
+      for the remote server.
+    security_critical: true
+  - id: "SUP-049"
+    title: "A workload-track entry holds trust tier 0 to 3, as granted"
+    statement: >-
+      A workload-track entry may hold any trust tier from 0 to 3, and the tier it holds is the one
+      its signed grant gives.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Trust'"
+    spec_lines: [1677, 1677]
+    kind: behaviour
+    components: [registry, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Grant tiers 0, 1, 2 and 3 to four workload entries; the Engine reports each entry at the
+      granted tier. A tier value outside 0 to 3 is refused at grant time.
+    security_critical: true
+  - id: "SUP-050"
+    title: "A remote_saas_mcp entry is trust tier 2 or 3 only"
+    statement: >-
+      A remote_saas_mcp entry can hold trust tier 2 or tier 3 only. A grant of tier 0 or tier 1 to
+      a remote entry is refused.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Trust'"
+    spec_lines: [1677, 1677]
+    kind: invariant
+    components: [registry, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Sign a tier 1 grant for a remote_saas_mcp entry with two valid reviewers and publish it. The
+      Registry refuses it, and an Engine that receives it directly treats the entry as tier 3.
+    security_critical: true
+  - id: "SUP-051"
+    title: "Everything a remote_saas_mcp server returns is Zone 3"
+    statement: >-
+      All content returned by a remote_saas_mcp server is labelled Zone 3, whatever zone was
+      requested for it.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Trust'"
+    spec_lines: [1677, 1677]
+    kind: invariant
+    components: [engine, registry]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Call a tool on a remote entry and inspect the zone label on the result in the receipt and in
+      the spotlighted model input: it is Zone 3. A Zone 1 or Zone 2 data-zone grant on a remote
+      entry is refused or has no effect.
+    security_critical: true
+  - id: "SUP-052"
+    title: "Delegation trees of a remote_saas_mcp server start tainted"
+    statement: >-
+      Every delegation tree that involves a remote_saas_mcp server starts with its taint set,
+      before any content has been read.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Trust'"
+    spec_lines: [1677, 1677]
+    kind: invariant
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Start a new tree whose first call goes to a remote entry and read the tree's taint record
+      before the result returns: the untrusted-content flag is already set, and a following call
+      to an external sink requires approval.
+    security_critical: true
+  - id: "SUP-053"
+    title: "Workload drift: a changed digest hides the changed tool"
+    statement: >-
+      On the workload track, when the digest of a tool no longer matches its pin, the gateway
+      hides that tool. The other tools of the backend remain available.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Drift'"
+    spec_lines: [1678, 1678]
+    kind: behaviour
+    components: [pep, engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Change the description of one of three pinned tools on a backend. The tool list served to
+      agents omits that tool, a call to it is denied, and the other two still work (the Phase 2
+      exit gate: a changed tool definition is caught).
+    security_critical: true
+  - id: "SUP-054"
+    title: "Remote drift: a changed tool, prompt, key or issuer hides the item or quarantines the server"
+    statement: >-
+      On the remote_saas_mcp track, a change to a pinned tool, a pinned prompt, the pinned key or
+      the pinned issuer either hides the changed item or quarantines the whole server. No such
+      change is served as if nothing had changed.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Drift'"
+    spec_lines: [1678, 1678]
+    kind: behaviour
+    components: [pep, engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Against a remote test server, change in turn one tool definition, one prompt, the TLS key and
+      the OAuth issuer. After each change the changed tool or prompt is no longer served, or the
+      entry is in the quarantined state; in no case does a call reach the changed item.
+    security_critical: true
+    notes: "Which change hides and which quarantines is not stated here (SUP-Q7)."
+  - id: "SUP-055"
+    title: "Workload credentials are injected at egress against a call handle"
+    statement: >-
+      For a workload-track component, credentials are injected at egress and only against a call
+      handle. The workload never holds the credential itself.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Credentials'"
+    spec_lines: [1679, 1679]
+    kind: behaviour
+    components: [egress, vault, sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Send an outbound request from a sandboxed workload with a valid call handle: the credential
+      appears only on the wire after the egress proxy. Send one with no handle or an expired
+      handle: no credential is attached. The workload's environment and memory contain no
+      credential.
+    security_critical: true
+  - id: "SUP-056"
+    title: "Remote-server credentials are injected at egress toward the pinned origin only"
+    statement: >-
+      For a remote_saas_mcp server, credentials are injected at egress and only on requests whose
+      destination is the entry's pinned origin. A request to any other origin carries no
+      credential.
+    spec_ref: "Supply chain and closed-loop governance > Admission > Two tracks > table row 'Credentials'"
+    spec_lines: [1679, 1679]
+    kind: behaviour
+    components: [egress, vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      Make the remote server answer with a redirect to another host, and separately issue a request
+      for the entry to a different origin. In neither case is the credential attached; a request
+      to the pinned origin carries it.
+    security_critical: true
+  - id: "SUP-057"
+    title: "The AgentBOM format is CycloneDX 1.7 JSON, referenced by digest"
+    statement: >-
+      An AgentBOM is a CycloneDX 1.7 JSON document, and every reference to it from configuration,
+      the Registry and receipts is by its digest.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures"
+    spec_lines: [1683, 1683]
+    kind: interface
+    components: [agentbom-compiler, registry, controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Compile a signed AgentBOM and inspect the Registry entry and compiled configuration: both
+      name the AgentBOM by digest, and the digest matches the stored document. A CycloneDX document
+      of another specification version or serialisation is refused.
+    security_critical: true
+  - id: "SUP-058"
+    title: "SPDX 3.0 import is deferred"
+    statement: >-
+      Importing an AgentBOM in SPDX 3.0 is not provided. It is deferred, and the gateway accepts
+      CycloneDX only.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures"
+    spec_lines: [1683, 1683]
+    kind: non_goal
+    components: [agentbom-compiler]
+    phase: "post-r2"
+    edition: n/a
+    verification: >-
+      Submit an SPDX 3.0 document as an AgentBOM: it is refused as an unsupported format, and the
+      product documentation lists SPDX 3.0 import as deferred.
+    security_critical: false
+    notes: "The text says 'deferred' without naming a phase or release (SUP-Q15)."
+  - id: "SUP-059"
+    title: "Reference projection of an agent repository into CycloneDX component types"
+    statement: >-
+      The reference projection lists the repository's agent as the main component, remote MCP
+      servers and A2A endpoints as application components, models as machine-learning models,
+      prompts, memory and retrieval sources as data, and tools, skills and guardrails as libraries.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures"
+    spec_lines: [1683, 1683]
+    kind: interface
+    components: [agentbom-compiler]
+    phase: "5"
+    edition: core
+    verification: >-
+      Parse the recorded CycloneDX projection fixture of a repository that has one agent, one
+      remote MCP server, one A2A endpoint, one model, one prompt, one memory source, one retrieval
+      source, one tool, one skill and one guardrail. Each appears under the component type stated
+      here, and the compiler maps each to the matching Registry kind.
+    security_critical: false
+    notes: "Line 1720 reports that remote MCP servers and A2A endpoints are exported as plain components (SUP-Q2)."
+  - id: "SUP-060"
+    title: "Each tool in an AgentBOM carries its definition hash and the scheme rfc8785-jcs-v2"
+    statement: >-
+      Every tool listed in an AgentBOM carries the hash of its definition together with the name of
+      the hash scheme, rfc8785-jcs-v2.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures"
+    spec_lines: [1683, 1683]
+    kind: interface
+    components: [agentbom-compiler, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Compile an AgentBOM in which one tool has no definition hash and another names no scheme: the
+      compiler refuses both. For a complete tool, recomputing the hash under rfc8785-jcs-v2 from
+      the tool descriptor gives the recorded value.
+    security_critical: true
+  - id: "SUP-061"
+    title: "Workload SPIFFE ID is a fact checked against signer prefixes and sets TLS pins and the principal"
+    statement: >-
+      The workload SPIFFE ID in an AgentBOM is a fact. It is checked against the SPIFFE ID prefixes
+      the document's signer may attest, and when it passes it sets the gateway's TLS pins for the
+      workload and the principal used in policy.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > table row 'Workload SPIFFE ID'"
+    spec_lines: [1687, 1687]
+    kind: behaviour
+    components: [agentbom-compiler, controller, engine]
+    phase: "5"
+    edition: core
+    verification: >-
+      Compile an AgentBOM whose SPIFFE ID lies under its signer's prefix: the configuration pins
+      TLS to that ID and policy evaluates with it as principal. Compile one whose SPIFFE ID lies
+      outside the signer's prefixes: it is refused.
+    security_critical: true
+  - id: "SUP-062"
+    title: "Per-tool definition digests in an AgentBOM are facts that become the tool pins"
+    statement: >-
+      The per-tool definition digest in an AgentBOM is a fact, and it becomes the gateway's pin for
+      that tool.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > table row 'Per-tool definition digest'"
+    spec_lines: [1688, 1688]
+    kind: behaviour
+    components: [agentbom-compiler, registry, pep]
+    phase: "5"
+    edition: core
+    verification: >-
+      Compile an AgentBOM with three tools and read the Registry: three pins equal the three
+      digests. Serve a tool whose live definition hashes differently and the tool is hidden.
+    security_critical: true
+  - id: "SUP-063"
+    title: "Trust tier, 0 to 3, is a request; tiers 0 and 1 get standard policy"
+    statement: >-
+      The trust tier in an AgentBOM, a value from 0 to 3, is a request. An entry whose effective
+      tier is 0 or 1 is governed by standard policy, with no tier-specific tainting or masking.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > table row 'Trust tier, 0 to 3'"
+    spec_lines: [1689, 1689]
+    kind: behaviour
+    components: [agentbom-compiler, engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Call a tier 0 and a tier 1 backend in fresh trees: neither tree starts tainted and personal
+      data is not masked on egress to them by reason of tier. An AgentBOM that requests tier 0
+      against a tier 1 grant yields tier 1.
+    security_critical: false
+    notes: "Tiers exist as Registry attributes from Phase 2; the AgentBOM request path arrives in Phase 5."
+  - id: "SUP-064"
+    title: "Trust tiers 2 and 3 start every tree tainted"
+    statement: >-
+      When the entry concerned has effective trust tier 2 or 3, every delegation tree involving it
+      starts tainted.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > table row 'Trust tier, 0 to 3'"
+    spec_lines: [1689, 1689]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Open a fresh tree with a tier 2 entry and another with a tier 3 entry and read each tree's
+      taint record at the first decision: the taint is set in both. The same test with a tier 1
+      entry shows no taint.
+    security_critical: true
+  - id: "SUP-065"
+    title: "Personal data is masked on egress to trust tiers 2 and 3"
+    statement: >-
+      Personal data in a request bound for an entry at effective trust tier 2 or 3 is masked
+      before it leaves.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > table row 'Trust tier, 0 to 3'"
+    spec_lines: [1689, 1689]
+    kind: behaviour
+    components: [engine, fast-path, egress]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send a tool call whose arguments contain a seeded e-mail address and national identifier to a
+      tier 2 backend and to a tier 3 backend. The request each backend receives has both values
+      masked; the same call to a tier 0 backend follows the route's ordinary default.
+    security_critical: true
+  - id: "SUP-066"
+    title: "Autonomy level, L1 to L5, is a request; L1 and L2 may use read-only tools"
+    statement: >-
+      The autonomy level in an AgentBOM, a value from L1 to L5, is a request. An agent whose
+      effective level is L1 or L2 may call read-only tools only.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > table row 'Autonomy level, L1 to L5'"
+    spec_lines: [1690, 1690]
+    kind: behaviour
+    components: [agentbom-compiler, engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      As an L1 agent and as an L2 agent, call a read-only tool (allowed), an additive tool (denied)
+      and a destructive tool (denied). An AgentBOM that requests L4 against an L2 grant yields L2.
+    security_critical: true
+    notes: "Levels exist as Registry attributes from Phase 2; the AgentBOM request path arrives in Phase 5."
+  - id: "SUP-067"
+    title: "Autonomy level L3 may write within ownership checks"
+    statement: >-
+      An agent whose effective autonomy level is L3 may call tools that write, provided the
+      ownership checks pass. It may not request destructive actions.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > table row 'Autonomy level, L1 to L5'"
+    spec_lines: [1690, 1690]
+    kind: behaviour
+    components: [engine, relationship-store]
+    phase: "2"
+    edition: core
+    verification: >-
+      As an L3 agent, write to a record the acting user owns (allowed), write to a record the user
+      does not own (denied), and call a destructive tool (denied).
+    security_critical: true
+  - id: "SUP-068"
+    title: "Autonomy levels L4 and L5 may request destructive actions, which always need approval"
+    statement: >-
+      An agent whose effective autonomy level is L4 or L5 may request destructive actions. Every
+      destructive action needs approval, at either level and without exception.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > table row 'Autonomy level, L1 to L5'"
+    spec_lines: [1690, 1690]
+    kind: behaviour
+    components: [engine, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      As an L4 agent and as an L5 agent, call a destructive tool: each call is held for approval
+      and runs only after a valid approval. No policy configuration lets the call run without one.
+    security_critical: true
+  - id: "SUP-069"
+    title: "Declared egress domains are a request that becomes the sandbox allowlist only after review"
+    statement: >-
+      The egress domains an AgentBOM declares are a request. They become the sandbox egress
+      allowlist only after review, and a domain that review has not granted is not on the
+      allowlist.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > table row 'Declared egress domains'"
+    spec_lines: [1691, 1691]
+    kind: behaviour
+    components: [agentbom-compiler, registry, sandbox, egress]
+    phase: "5"
+    edition: core
+    verification: >-
+      Declare domains A and B in an AgentBOM and grant only A in the signed egress grant. From the
+      sandbox, a request to A succeeds and a request to B is refused at the egress proxy.
+    security_critical: true
+  - id: "SUP-070"
+    title: "Maximum delegation hops is a request that sets the hop budget, never above the ceiling of 3"
+    statement: >-
+      The maximum number of delegation hops in an AgentBOM is a request. It sets the hop budget for
+      that agent, which is never above the platform ceiling of 3.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > table row 'Maximum delegation hops'"
+    spec_lines: [1692, 1692]
+    kind: limit
+    components: [agentbom-compiler, token-service, engine]
+    phase: "5"
+    edition: core
+    verification: >-
+      Compile AgentBOMs that request 2 and 5 hops. The effective hop budgets are 2 and 3. With the
+      budget at 3, a token exchange for a fourth hop is refused.
+    security_critical: true
+  - id: "SUP-071"
+    title: "Maximum spend per trace is a request that sets the txn budget, never above the team's budget"
+    statement: >-
+      The maximum spend per trace in an AgentBOM is a request. It sets the budget for one txn,
+      which is never above the budget of the team that owns the agent.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > table row 'Maximum spend per trace'"
+    spec_lines: [1693, 1693]
+    kind: limit
+    components: [agentbom-compiler, engine, token-service]
+    phase: "5"
+    edition: core
+    verification: >-
+      Compile an AgentBOM that requests a spend above the owning team's budget: the effective txn
+      budget equals the team's budget. Compile one that requests less: the effective budget equals
+      the request, and a call that would exceed it is refused.
+    security_critical: true
+    notes: "The relation of 'trace' to txn and the unit of spend are not stated (SUP-Q13)."
+  - id: "SUP-072"
+    title: "A data zone is requested in the agent manifest, since the reference tool has no field for it"
+    statement: >-
+      The reference AgentBOM tool has no field for a data zone. A team that wants one requests it
+      in its agent manifest.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > paragraph after the table"
+    spec_lines: [1695, 1695]
+    kind: interface
+    components: [agentbom-compiler, docs]
+    phase: "5"
+    edition: core
+    verification: >-
+      Inspect the recorded AgentBOM fixture: it has no data-zone field. Compile a repository whose
+      agent manifest requests a zone: the request is read from the manifest and appears as a
+      request, not a grant, in the compiler output.
+    security_critical: false
+    notes: "The agent manifest format is not defined in the document (SUP-Q11)."
+  - id: "SUP-073"
+    title: "The effective data zone comes only from the signed grants on the Registry entry"
+    statement: >-
+      The effective data zone of a source, like every other grant, comes only from the signed
+      grants on its Registry entry. A zone requested in a manifest or an AgentBOM never applies by
+      itself.
+    spec_ref: "Supply chain and closed-loop governance > What an AgentBOM configures > paragraph after the table"
+    spec_lines: [1695, 1695]
+    kind: invariant
+    components: [engine, registry]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Request Zone 1 in the agent manifest of a source whose Registry entry has no signed data-zone
+      grant: content from the source is labelled Zone 3. With a signed Zone 2 grant and a Zone 1
+      request, the content is labelled Zone 2.
+    security_critical: true
+  - id: "SUP-074"
+    title: "Definition of a deny"
+    statement: >-
+      A deny is the response that refuses calls to one tool or one backend. It is the first of four
+      responses of differing strength, chosen by how strong the evidence behind a finding is.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response"
+    spec_lines: [1699, 1699]
+    kind: definition
+    components: [engine, registry]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Place a deny on one tool and on one backend. Calls to that tool and to that backend are
+      refused with a deny receipt; calls by the same identity to other tools and backends are
+      unaffected.
+    security_critical: false
+  - id: "SUP-075"
+    title: "Definition of a hold"
+    statement: >-
+      A hold is the response that makes every call by one identity wait for approval or fail. It
+      applies to the identity, whatever tool or backend the call targets.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response"
+    spec_lines: [1699, 1699]
+    kind: definition
+    components: [engine, approval-broker]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Place a hold on one identity. Every call it makes is held until approved, or fails; none is
+      forwarded unapproved. Calls by other identities proceed normally.
+    security_critical: true
+    notes: "Approver, wait time and failure status are not stated (SUP-Q15)."
+  - id: "SUP-076"
+    title: "Definition of a quarantine: a Registry state lifted only by two people"
+    statement: >-
+      A quarantine is the Registry state that hides a backend. The backend stays hidden until two
+      people lift the quarantine; one person cannot.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response"
+    spec_lines: [1699, 1699]
+    kind: definition
+    components: [registry, engine]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Quarantine a backend: it disappears from tool lists and calls to it are refused. A lift
+      signed by one person is refused; a lift signed by two distinct authorised people restores it.
+    security_critical: true
+  - id: "SUP-077"
+    title: "Definition of a proposed revocation: nothing happens until a human enforces it"
+    statement: >-
+      A proposed revocation is a recorded proposal that has no effect on any call until a human
+      enforces it.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response"
+    spec_lines: [1699, 1699]
+    kind: definition
+    components: [revocation, controller]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Create a proposed revocation for an identity: the revocation list is unchanged and the
+      identity's calls still succeed. After a human enforces it, the identity appears on the
+      revocation list and its calls are refused.
+    security_critical: true
+  - id: "SUP-078"
+    title: "First-party cryptographic evidence denies the tool or backend at once, automatically"
+    statement: >-
+      When the evidence is first-party and cryptographic (a pinned digest no longer matches, a
+      signature fails or an identity is revoked), the affected tool or backend is denied at once
+      and automatically, with no human step.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'First-party and cryptographic'"
+    spec_lines: [1703, 1703]
+    kind: behaviour
+    components: [engine, pep, registry, revocation]
+    phase: "2"
+    edition: core
+    verification: >-
+      Trigger each of the three cases: alter a pinned tool definition, break the signature on a
+      backend's evidence, and revoke a backend's identity. In each case the next call to that tool
+      or backend is denied with no operator action, and a deny receipt names the cause.
+    security_critical: true
+  - id: "SUP-079"
+    title: "A scanner finding on an inventoried workload yields a proposed revocation a human enforces"
+    statement: >-
+      A scanner finding about a workload that is in the inventory, such as a drifted actor chain or
+      an unexpected dependency, produces a proposed revocation. A human enforces it with one
+      command; it is never enforced automatically.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Scanner finding about a workload in the inventory'"
+    spec_lines: [1704, 1704]
+    kind: behaviour
+    components: [controller, revocation, cli]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post a signed finding of an unexpected dependency in an approved workload. A proposed
+      revocation is recorded and the revocation list is unchanged. Run the single enforce command:
+      the identity is revoked and its next call is refused.
+    security_critical: true
+  - id: "SUP-080"
+    title: "Pending a proposed revocation, tiers 0 and 1 raise an alert only"
+    statement: >-
+      While a proposed revocation from a scanner finding on an inventoried workload awaits a human,
+      a workload at trust tier 0 or 1 gets an alert and nothing else: its calls are not held.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Scanner finding about a workload in the inventory'"
+    spec_lines: [1704, 1704]
+    kind: behaviour
+    components: [controller, operations]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post a finding about an approved tier 0 workload and one about a tier 1 workload. An alert is
+      raised for each, and both workloads' calls continue without a hold.
+    security_critical: false
+  - id: "SUP-081"
+    title: "Pending a proposed revocation, tiers 2 and 3 are held for approval"
+    statement: >-
+      While a proposed revocation from a scanner finding on an inventoried workload awaits a human,
+      a workload at trust tier 2 or 3 is placed under a hold that requires approval.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Scanner finding about a workload in the inventory'"
+    spec_lines: [1704, 1704]
+    kind: behaviour
+    components: [controller, engine, approval-broker]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post a finding about an approved tier 2 workload and one about a tier 3 workload. The next
+      call by each identity is held for approval and is not forwarded until approved.
+    security_critical: true
+  - id: "SUP-082"
+    title: "An uninventoried identity inside the mesh is held automatically, within the automation budget"
+    statement: >-
+      A scanner finding about something inside the mesh that is not in the inventory, such as an
+      unapproved agent or MCP server, places an automatic hold on that exact identity and on no
+      other, provided the automation budget allows it.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Scanner finding about something not in the inventory, inside the mesh'"
+    spec_lines: [1705, 1705]
+    kind: behaviour
+    components: [controller, engine, discovery-scanner]
+    phase: "5"
+    edition: core
+    verification: >-
+      Plant an unapproved agent in the mesh and post the scanner's signed finding against the
+      current inventory generation. A hold is placed on that SPIFFE ID alone, with no operator
+      action; a sibling workload in the same namespace is not held.
+    security_critical: true
+    notes: "Line 2023 says findings only propose (SUP-Q1)."
+  - id: "SUP-083"
+    title: "An automatic hold needs an inventory at least as new as the scan"
+    statement: >-
+      An automatic hold is placed only when the inventory the finding was compared with is at
+      least as new as the scan. A finding compared with an older inventory places no hold.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Scanner finding about something not in the inventory, inside the mesh'"
+    spec_lines: [1705, 1705]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Approve a new workload so the inventory generation advances, then post a finding that names
+      it as unapproved and cites the previous generation. No hold is placed.
+    security_critical: false
+    notes: "Guards availability: a stale inventory would hold a workload approved since the export."
+  - id: "SUP-084"
+    title: "An automatic hold needs a runtime identity that the mesh itself attested"
+    statement: >-
+      An automatic hold is placed only on a runtime identity that the mesh itself attested. A
+      finding that names an identity the mesh did not attest places no hold.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Scanner finding about something not in the inventory, inside the mesh'"
+    spec_lines: [1705, 1705]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post a signed finding that names a runtime identity taken from a self-declared label and not
+      from a SPIRE attestation. No hold is placed, and the finding is recorded for review.
+    security_critical: false
+    notes: "Guards availability: an asserted identity must not let a scanner input hold a victim workload."
+  - id: "SUP-085"
+    title: "A finding the scanner could not classify holds nothing"
+    statement: >-
+      A finding that the scanner could not classify never places a hold.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Scanner finding about something not in the inventory, inside the mesh'"
+    spec_lines: [1705, 1705]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Replay the recorded findings report that contains an unclassified finding. No hold exists
+      afterwards, and replay fails if one is placed.
+    security_critical: false
+  - id: "SUP-086"
+    title: "A finding outside the mesh alerts the owner"
+    statement: >-
+      A scanner finding about something outside the mesh that bypasses the gateway, such as an IDE
+      configuration, a SaaS grant or a cloud bot, raises an alert to its owner.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Scanner finding outside the mesh'"
+    spec_lines: [1706, 1706]
+    kind: behaviour
+    components: [controller, operations]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post a signed finding about a SaaS grant that reaches a model provider without the gateway.
+      An alert addressed to the recorded owner is raised and no hold or deny is placed.
+    security_critical: false
+  - id: "SUP-087"
+    title: "Outside the mesh, an IdP credential revocation and an egress deny rule are proposed, not enforced"
+    statement: >-
+      For a finding outside the mesh the gateway proposes a credential revocation at the identity
+      provider and an egress deny rule. A human enforces both; neither takes effect automatically.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Scanner finding outside the mesh'"
+    spec_lines: [1706, 1706]
+    kind: behaviour
+    components: [controller, egress, operations]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post a finding about a cloud bot outside the mesh. Two proposals are recorded, one for the
+      identity provider credential and one for an egress deny rule; the credential is still valid
+      and the egress rule set is unchanged until a human enforces each.
+    security_critical: false
+  - id: "SUP-088"
+    title: "An incomplete scan pages the scanner's owner"
+    statement: >-
+      When a scan is incomplete, for example because a connector was unreachable, the scanner's
+      owner is paged.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Incomplete scan'"
+    spec_lines: [1707, 1707]
+    kind: behaviour
+    components: [controller, operations]
+    phase: "5"
+    edition: core
+    verification: >-
+      Replay the recorded findings report for exit code 3. A page to the scanner's owner is
+      generated and names the unreachable connector.
+    security_critical: false
+  - id: "SUP-089"
+    title: "An incomplete scan freezes promotions in regulated namespaces and for the uncovered workloads"
+    statement: >-
+      When a scan is incomplete, promotions freeze in regulated namespaces, and in every namespace
+      for the workloads that the missing connector covers.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Incomplete scan'"
+    spec_lines: [1707, 1707]
+    kind: behaviour
+    components: [controller, registry, release-pipeline]
+    phase: "5"
+    edition: core
+    verification: >-
+      Report an incomplete scan in which one connector is missing. A promotion in a regulated
+      namespace is refused; a promotion of a workload covered by the missing connector in an
+      unregulated namespace is refused; a promotion of an uncovered workload in an unregulated
+      namespace proceeds.
+    security_critical: true
+    notes: "The exit-code table gives a narrower freeze (SUP-Q6)."
+  - id: "SUP-090"
+    title: "An incomplete scan holds and revokes nothing"
+    statement: >-
+      An incomplete scan never causes a hold or a revocation, whatever findings the report still
+      contains.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Incomplete scan'"
+    spec_lines: [1707, 1707]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Replay the recorded report from an incomplete scan that still lists an unmatched workload.
+      No hold and no revocation, proposed or enforced, results (the Phase 5 exit gate).
+    security_critical: false
+  - id: "SUP-091"
+    title: "Nothing an incomplete scan could not see is reported as clean"
+    statement: >-
+      After an incomplete scan, no workload or surface that the scan could not see is reported as
+      clean. Its status is shown as not scanned.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > table row 'Incomplete scan'"
+    spec_lines: [1707, 1707]
+    kind: invariant
+    components: [controller, discovery-scanner, console]
+    phase: "5"
+    edition: core
+    verification: >-
+      Report an incomplete scan that misses one connector and query the status of a workload that
+      connector covers through the API and the exported evidence. The status is 'not scanned' or
+      equivalent and never 'clean' or 'compliant'.
+    security_critical: true
+  - id: "SUP-092"
+    title: "Automation budget: at most three automatic holds in 10 minutes"
+    statement: >-
+      Automation places at most three automatic holds in 10 minutes. A fourth automatic hold within
+      the same 10 minutes is not placed.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > automation budget"
+    spec_lines: [1709, 1709]
+    kind: limit
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post findings for four distinct unapproved mesh identities within 10 minutes. Three holds are
+      placed and the fourth is not; the over-budget event is recorded and alerted.
+    security_critical: false
+    notes: "No setting name is given; window type, scope and over-budget behaviour are undefined (SUP-Q4)."
+  - id: "SUP-093"
+    title: "Automation budget: automatic holds cover at most 5% of backends in an hour"
+    statement: >-
+      Automation places automatic holds on at most 5% of backends in an hour.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > automation budget"
+    spec_lines: [1709, 1709]
+    kind: limit
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      In a deployment of 40 backends, post findings spaced more than 10 minutes apart so that only
+      the hourly figure binds. After holds covering 5% of backends (two) within the hour, a further
+      automatic hold is not placed.
+    security_critical: false
+    notes: "No setting name is given; the denominator and scope are undefined (SUP-Q4)."
+  - id: "SUP-094"
+    title: "An automatic hold expires after 1 hour unless a human confirms it"
+    statement: >-
+      A hold placed by automation expires 1 hour after it was placed unless a human has confirmed
+      it. A confirmed hold stays in force.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > automation budget"
+    spec_lines: [1709, 1709]
+    kind: limit
+    components: [controller, engine]
+    phase: "5"
+    edition: core
+    verification: >-
+      Place two automatic holds and confirm one. With the clock advanced past 1 hour, the
+      unconfirmed identity's calls are no longer held and the confirmed identity's calls still are;
+      a receipt records the expiry.
+    security_critical: false
+    notes: "No setting name is given (SUP-Q4)."
+  - id: "SUP-095"
+    title: "Platform identities are exempt from automatic holds"
+    statement: >-
+      Platform identities are exempt from automation: an automatic hold is never placed on a
+      platform identity.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > automation budget"
+    spec_lines: [1709, 1709]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post a signed finding that names the Revocation service's identity as an unapproved
+      workload. No hold is placed on it, and the attempt is alerted.
+    security_critical: true
+    notes: "The scope of the exemption and the list of platform identities are not defined (SUP-Q5). Marked security-critical because a hold on the Revocation service would impair the kill switch."
+  - id: "SUP-096"
+    title: "Every new automation rule starts in dry-run"
+    statement: >-
+      Every new rule in the automated response starts in dry-run, in which it records what it
+      would have done and takes no action.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > automation budget"
+    spec_lines: [1709, 1709]
+    kind: process
+    components: [controller, operations]
+    phase: "5"
+    edition: core
+    verification: >-
+      Add a new response rule and post a finding that matches it. A dry-run record of the intended
+      action is written and no hold, deny or proposal takes effect until the rule is promoted.
+    security_critical: false
+    notes: "What counts as a rule and how it leaves dry-run are not defined (SUP-Q5)."
+  - id: "SUP-097"
+    title: "The Registry indexes every AgentBOM"
+    statement: >-
+      The Registry keeps an index over every AgentBOM it holds, such that the backends containing
+      a given component version can be found.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > A vulnerable component can be quarantined in one step"
+    spec_lines: [1711, 1711]
+    kind: behaviour
+    components: [registry, state-store]
+    phase: "5"
+    edition: core
+    verification: >-
+      Admit three backends, two of which contain library X at version 1.2.3. Query the index for
+      X 1.2.3: exactly those two backends are returned.
+    security_critical: false
+  - id: "SUP-098"
+    title: "One command lists and quarantines every backend that contains a named component version"
+    statement: >-
+      A single command, given a component name and version, lists every backend whose AgentBOM
+      contains that component version and quarantines each of them.
+    spec_ref: "Supply chain and closed-loop governance > Discovery and response > A vulnerable component can be quarantined in one step"
+    spec_lines: [1711, 1711]
+    kind: behaviour
+    components: [cli, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      With two of three backends containing library X 1.2.3, run the command once for X 1.2.3. It
+      prints the two backends, both move to the quarantined state and calls to them are refused;
+      the third is untouched.
+    security_critical: true
+    notes: "The command name is not given (SUP-Q15). The runbook target is every affected backend listed and quarantined in 30 minutes (line 2428)."
+  - id: "SUP-099"
+    title: "Reference adapters: Nexus-Symbiote produces AgentBOMs, Nexus-ShadowScan discovers"
+    statement: >-
+      The reference adapters are the Nexus tools: Nexus-Symbiote produces AgentBOMs and
+      Nexus-ShadowScan discovers what is running. The contract details that revision B recorded as
+      checked against the source of both tools are kept as the adapter specification.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters: the Nexus tools"
+    spec_lines: [1715, 1715]
+    kind: definition
+    components: [agentbom-compiler, discovery-scanner]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the adapter specification in the repository: it names Nexus-Symbiote as the AgentBOM
+      producer and Nexus-ShadowScan as the scanner, and contains one entry for each contract row of
+      this section with a fixture that exercises it.
+    security_critical: false
+    notes: "The tools' source is outside the document (SUP-Q11)."
+  - id: "SUP-100"
+    title: "AgentBOM attestation: Ed25519 DSSE envelope around an in-toto Statement v1, purpose reviewed"
+    statement: >-
+      The reference AgentBOM attestation is a DSSE envelope signed with Ed25519 around an in-toto
+      Statement v1 that carries the tool's inventory predicate and the purpose reviewed.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'AgentBOM attestation'"
+    spec_lines: [1719, 1719]
+    kind: interface
+    components: [agentbom-compiler, controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Verify the recorded attestation fixture: the envelope signature is Ed25519 and verifies, the
+      payload is an in-toto Statement v1, the predicate is the tool's inventory predicate and the
+      purpose is reviewed. An envelope with another purpose or another statement version is
+      refused.
+    security_critical: true
+  - id: "SUP-101"
+    title: "The attestation binds the exact file digest and a run-stable content digest"
+    statement: >-
+      The reference attestation binds two digests: the digest of the exact file, and a content
+      digest that does not change between runs of the tool on the same input.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'AgentBOM attestation'"
+    spec_lines: [1719, 1719]
+    kind: interface
+    components: [agentbom-compiler, controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Run the tool twice on the same repository commit: the two content digests are equal.
+      Altering one byte of the AgentBOM file makes verification against the bound file digest
+      fail.
+    security_critical: true
+  - id: "SUP-102"
+    title: "CycloneDX projection is cyclonedx-1.7/3 with the native inventory embedded under its own digest"
+    statement: >-
+      The reference tool's CycloneDX projection is identified as cyclonedx-1.7/3, and it embeds the
+      tool's native inventory together with that inventory's own digest.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'CycloneDX projection'"
+    spec_lines: [1720, 1720]
+    kind: interface
+    components: [agentbom-compiler]
+    phase: "5"
+    edition: core
+    verification: >-
+      Parse the recorded projection fixture: its identifier is cyclonedx-1.7/3, the native
+      inventory is present, and recomputing the digest of the embedded inventory gives the digest
+      recorded beside it.
+    security_critical: false
+  - id: "SUP-103"
+    title: "Requested trust tier, assurance level and autonomy level are CycloneDX properties"
+    statement: >-
+      In the reference projection the requested trust tier, the requested assurance level and the
+      requested autonomy level are carried as CycloneDX properties.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'CycloneDX projection'"
+    spec_lines: [1720, 1720]
+    kind: interface
+    components: [agentbom-compiler]
+    phase: "5"
+    edition: core
+    verification: >-
+      Parse the recorded projection fixture: three properties carry the requested trust tier,
+      assurance level and autonomy level, and the compiler reads the tier and the autonomy level
+      from them as requests.
+    security_critical: false
+    notes: "No gateway setting is defined for the assurance level (SUP-Q3)."
+  - id: "SUP-104"
+    title: "The CycloneDX projection is for interchange and loses detail"
+    statement: >-
+      The CycloneDX projection is an interchange form and is lossy. A later review of the tool's
+      source reports that remote MCP servers and A2A endpoints are exported as plain components.
+      The projection is therefore not claimed to be a complete description of an agent.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'CycloneDX projection'"
+    spec_lines: [1720, 1720]
+    kind: claim
+    components: [agentbom-compiler, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Compare the recorded projection fixture with its embedded native inventory: the difference
+      list is not empty, it is checked into the repository beside the fixture, and the
+      documentation states the projection is lossy.
+    security_critical: false
+    notes: "Disagrees with the component types given at line 1683 (SUP-Q2)."
+  - id: "SUP-105"
+    title: "Admission verifies the native inventory and the signed envelope, never the projection alone"
+    statement: >-
+      Admission verifies the tool's native inventory and the signed envelope. It never admits a
+      component on the strength of the CycloneDX projection alone.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'CycloneDX projection'"
+    spec_lines: [1720, 1720]
+    kind: behaviour
+    components: [controller, agentbom-compiler]
+    phase: "5"
+    edition: core
+    verification: >-
+      Submit a projection whose embedded native inventory has been altered so that its digest no
+      longer matches, and a projection with no signed envelope. Both are refused. A projection
+      that omits a remote MCP server present in the native inventory still yields a Registry entry
+      for that server.
+    security_critical: true
+  - id: "SUP-106"
+    title: "Admission keeps a note of what the projection dropped"
+    statement: >-
+      At admission the gateway records what the CycloneDX projection dropped relative to the
+      native inventory, and keeps that note with the entry.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'CycloneDX projection'"
+    spec_lines: [1720, 1720]
+    kind: behaviour
+    components: [controller, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Admit the recorded fixture and read the entry's admission record: it lists the items and
+      fields present in the native inventory and absent from the projection.
+    security_critical: false
+  - id: "SUP-107"
+    title: "The reference tool's pins use rfc8785-jcs-v2, the gateway's own scheme, so no second digest"
+    statement: >-
+      The reference tool hashes tool definitions with rfc8785-jcs-v2, which is identical to the
+      gateway's scheme. The gateway therefore uses the tool's digest as its pin and computes no
+      second digest.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Tool pins'"
+    spec_lines: [1721, 1721]
+    kind: interface
+    components: [agentbom-compiler, registry, pep]
+    phase: "5"
+    edition: core
+    verification: >-
+      For each tool in the recorded fixture, compute the gateway's rfc8785-jcs-v2 hash of the live
+      tool descriptor: it equals the digest in the AgentBOM, and the Registry stores one digest per
+      tool.
+    security_critical: true
+  - id: "SUP-108"
+    title: "The Registry stores the scheme's name beside every digest"
+    statement: >-
+      The Registry stores the name of the hash scheme beside every digest it holds.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Tool pins'"
+    spec_lines: [1721, 1721]
+    kind: interface
+    components: [registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Read every pin row in the Registry: each has a non-empty scheme name. An attempt to write a
+      digest without a scheme name is refused.
+    security_critical: true
+  - id: "SUP-109"
+    title: "An older pin scheme is accepted only during a recorded migration"
+    statement: >-
+      A digest under a hash scheme older than the current one is accepted only while a recorded
+      migration is in progress. Outside a recorded migration it is refused.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Tool pins'"
+    spec_lines: [1721, 1721]
+    kind: behaviour
+    components: [registry, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Replay the 'older pin scheme' fixture with no migration recorded: it is refused. Record a
+      migration and replay: it is accepted and the acceptance cites the migration record. Close the
+      migration and it is refused again.
+    security_critical: true
+  - id: "SUP-110"
+    title: "Server instructions are pinned separately"
+    statement: >-
+      The instructions an MCP server presents are pinned with their own digest, separately from
+      the tool pins.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Tool pins'"
+    spec_lines: [1721, 1721]
+    kind: behaviour
+    components: [registry, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Change a server's instructions while leaving every tool definition unchanged. Drift is
+      detected on the instructions pin, and all tool pins still match.
+    security_critical: true
+  - id: "SUP-111"
+    title: "GET /v1/inventory/shadowscan returns approved entries as Agent Capability Cards, schema_version: 2"
+    statement: >-
+      GET /v1/inventory/shadowscan returns the approved Registry entries as Agent Capability Cards
+      with schema_version: 2.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Inventory for the scanner'"
+    spec_lines: [1722, 1722]
+    kind: interface
+    components: [registry, controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Call GET /v1/inventory/shadowscan on a deployment with approved, draft and quarantined
+      entries. The response contains one Agent Capability Card per approved entry and no others,
+      each with schema_version 2, and equals the recorded Capability Card export fixture in shape.
+    security_critical: false
+  - id: "SUP-112"
+    title: "tatarusctl inventory export returns the same Agent Capability Cards"
+    statement: >-
+      The command tatarusctl inventory export returns the approved entries as Agent Capability
+      Cards with schema_version: 2, the same content as GET /v1/inventory/shadowscan.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Inventory for the scanner'"
+    spec_lines: [1722, 1722]
+    kind: interface
+    components: [cli, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Run tatarusctl inventory export and call GET /v1/inventory/shadowscan against the same
+      inventory generation. The two outputs contain the same cards, each with schema_version 2.
+    security_critical: false
+  - id: "SUP-113"
+    title: "The scanner's inventory is Capability Cards, never a raw AgentBOM"
+    statement: >-
+      The scanner does not accept a raw AgentBOM as its inventory. The gateway therefore supplies
+      the scanner's inventory only as Agent Capability Cards.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Inventory for the scanner'"
+    spec_lines: [1722, 1722]
+    kind: interface
+    components: [registry, discovery-scanner]
+    phase: "5"
+    edition: core
+    verification: >-
+      Configure the pinned scanner with a raw AgentBOM as its inventory: it exits with code 1
+      (invalid inventory). Configure it with the gateway's export: the scan runs. The inventory
+      endpoints return no raw AgentBOM.
+    security_critical: false
+  - id: "SUP-114"
+    title: "GET /v1/inventory/attestations serves the original CI-signed envelopes"
+    statement: >-
+      GET /v1/inventory/attestations serves the original envelopes as CI signed them, unmodified,
+      so that the scanner verifies CI's signatures itself and does not have to trust the gateway.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Attestations for the scanner'"
+    spec_lines: [1723, 1723]
+    kind: interface
+    components: [registry, controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Fetch GET /v1/inventory/attestations and compare each envelope byte for byte with the one CI
+      produced: they are identical, and each verifies against CI's public key with no gateway key
+      involved.
+    security_critical: true
+  - id: "SUP-115"
+    title: "POST /v1/findings accepts a report in a DSSE signature from the scanner's workload identity"
+    statement: >-
+      POST /v1/findings accepts a findings report only when it is wrapped in a DSSE signature made
+      by the scanner's own workload identity.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Findings'"
+    spec_lines: [1724, 1724]
+    kind: interface
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post a report with a valid DSSE signature from the scanner's identity (accepted), the same
+      report unsigned (refused), and the same report with an altered payload (refused).
+    security_critical: true
+  - id: "SUP-116"
+    title: "Only the scanner's own workload identity may submit findings"
+    statement: >-
+      Only the scanner's own workload identity may submit to the findings API. A report from any
+      other identity is refused, even when it is validly signed by that other identity.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Findings'"
+    spec_lines: [1724, 1724]
+    kind: invariant
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post a well-formed report signed by an agent's workload identity and one signed by a CI
+      identity. Both are refused and no response action results. The threat model (line 1999) names
+      one allowlisted identity.
+    security_critical: true
+  - id: "SUP-117"
+    title: "A findings report names its tenant, its scope and its inventory generation"
+    statement: >-
+      Every findings report names the tenant it concerns, the scope of the scan and the inventory
+      generation it was compared with. A report that lacks any of the three is refused.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Findings'"
+    spec_lines: [1724, 1724]
+    kind: interface
+    components: [controller, discovery-scanner]
+    phase: "5"
+    edition: core
+    verification: >-
+      Post three signed reports, each omitting one of tenant, scope and inventory generation: all
+      three are refused. Replay the 'wrong tenant' fixture: it is refused.
+    security_critical: true
+  - id: "SUP-118"
+    title: "A report made against an older inventory generation can propose but never hold"
+    statement: >-
+      A findings report compared with an inventory generation older than the current one may lead
+      to proposals but never to a hold.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Findings'"
+    spec_lines: [1724, 1724]
+    kind: behaviour
+    components: [controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Replay the recorded report compared with an older inventory generation. Proposals may be
+      recorded; no hold exists afterwards, and replay fails if one is placed.
+    security_critical: false
+  - id: "SUP-119"
+    title: "The scanner reads exported gateway logs offline"
+    statement: >-
+      The scanner uses gateway logs as input by reading exported logs offline. It has no live
+      connection into the gateway's request path or its log stores.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Gateway logs as scanner input'"
+    spec_lines: [1725, 1725]
+    kind: interface
+    components: [discovery-scanner, audit-ledger]
+    phase: "5"
+    edition: core
+    verification: >-
+      Run the scanner's gateway surface against an exported log file with the gateway unreachable:
+      the scan of that surface completes. The scanner's identity holds no read permission on the
+      live receipt log.
+    security_critical: false
+  - id: "SUP-120"
+    title: "A caller name the gateway merely asserted is a candidate for review"
+    statement: >-
+      When an exported record carries a caller name that the gateway only asserted and did not
+      authenticate, the scanner treats that name as a candidate for review and not as an
+      established identity.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Gateway logs as scanner input'"
+    spec_lines: [1725, 1725]
+    kind: behaviour
+    components: [discovery-scanner]
+    phase: "5"
+    edition: core
+    verification: >-
+      Feed the scanner an exported record without the caller_identity_assurance field naming an
+      unapproved caller. The scanner's output lists the caller as a review candidate, and the
+      resulting finding places no hold.
+    security_critical: false
+  - id: "SUP-121"
+    title: "caller_identity_assurance is written only on records authenticated by mutual TLS or OIDC"
+    statement: >-
+      The log exporter writes caller_identity_assurance: "provider-authenticated-field" on a record
+      only when the caller on that record was authenticated by mutual TLS or by OIDC. On every
+      other record the field is absent.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Gateway logs as scanner input'"
+    spec_lines: [1725, 1725]
+    kind: interface
+    components: [audit-ledger, pep]
+    phase: "5"
+    edition: core
+    verification: >-
+      Export records for three calls: one authenticated by mutual TLS, one by OIDC and one in a
+      cooperative mode where the caller name came from an unauthenticated header. The first two
+      carry caller_identity_assurance equal to provider-authenticated-field; the third does not
+      carry the field.
+    security_critical: true
+  - id: "SUP-122"
+    title: "The scanner runs before merge in CI and on a schedule across its surfaces"
+    statement: >-
+      The scanner runs in two places: in CI before a change is merged, and on a schedule across
+      all of its surfaces.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > table row 'Where the scanner runs'"
+    spec_lines: [1726, 1726]
+    kind: process
+    components: [discovery-scanner, release-pipeline, operations]
+    phase: "5"
+    edition: core
+    verification: >-
+      Inspect the reference deployment: the CI pipeline has a required pre-merge scanner job, and a
+      scheduled job runs the scanner over its surfaces; the run history shows both executing.
+    security_critical: false
+  - id: "SUP-123"
+    title: "Scanner exit code 0: complete, nothing at or above threshold, no adverse drift; no effect"
+    statement: >-
+      Scanner exit code 0 means a complete scan with nothing at or above the failure threshold and
+      no adverse drift. It has no effect: no alert, hold, proposal or freeze results.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > exit-code table row 0"
+    spec_lines: [1730, 1730]
+    kind: interface
+    components: [discovery-scanner, controller, release-pipeline]
+    phase: "5"
+    edition: core
+    verification: >-
+      Replay the recorded findings report for exit code 0. The pipeline step passes and the gateway
+      records no hold, proposal, alert or freeze.
+    security_critical: false
+  - id: "SUP-124"
+    title: "Scanner exit code 1: set-up error; the pipeline fails and nothing is revoked"
+    statement: >-
+      Scanner exit code 1 means a set-up error: invalid configuration, invalid inventory or a
+      baseline hash mismatch. The pipeline fails, and nothing is revoked.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > exit-code table row 1"
+    spec_lines: [1731, 1731]
+    kind: interface
+    components: [discovery-scanner, controller, release-pipeline]
+    phase: "5"
+    edition: core
+    verification: >-
+      Run the scanner with an invalid shadowscan.yaml and replay the recorded exit code 1 report.
+      The pipeline step fails, and the gateway records no revocation, proposed or enforced.
+    security_critical: false
+  - id: "SUP-125"
+    title: "Scanner exit code 2: finding at or above threshold or adverse drift; follow the response table"
+    statement: >-
+      Scanner exit code 2 means a complete scan with a finding at or above the threshold, or
+      adverse drift. Its findings are handled according to the response table by evidence class.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > exit-code table row 2"
+    spec_lines: [1732, 1732]
+    kind: interface
+    components: [discovery-scanner, controller]
+    phase: "5"
+    edition: core
+    verification: >-
+      Replay the recorded exit code 2 report containing one finding of each scanner evidence class.
+      Each finding produces exactly the response the table gives for its class.
+    security_critical: true
+  - id: "SUP-126"
+    title: "Scanner exit code 3: incomplete scan; page the owner and freeze promotions"
+    statement: >-
+      Scanner exit code 3 means an incomplete scan. The owner is paged and promotions are frozen in
+      regulated namespaces.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > exit-code table row 3"
+    spec_lines: [1733, 1733]
+    kind: interface
+    components: [discovery-scanner, controller, release-pipeline]
+    phase: "5"
+    edition: core
+    verification: >-
+      Replay the recorded exit code 3 report. The scanner's owner is paged, a promotion in a
+      regulated namespace is refused, and no hold or revocation results.
+    security_critical: true
+    notes: "The response table widens the freeze to workloads the missing connector covers (SUP-Q6)."
+  - id: "SUP-127"
+    title: "shadowscan.yaml has four top-level keys: connectors, inventory, signatures and options"
+    statement: >-
+      The scanner is configured by a file named shadowscan.yaml with four top-level keys:
+      connectors, inventory, signatures and options.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > scanner configuration"
+    spec_lines: [1735, 1735]
+    kind: interface
+    components: [discovery-scanner, deployment]
+    phase: "5"
+    edition: core
+    verification: >-
+      Load the shadowscan.yaml shipped with the reference deployment in the pinned scanner: it is
+      accepted, and its top-level keys are exactly connectors, inventory, signatures and options.
+    security_critical: false
+  - id: "SUP-128"
+    title: "The scanner covers nine surfaces"
+    statement: >-
+      The scanner scans nine surfaces: code, identity, gateway, low-code, SaaS, cloud, endpoint,
+      network and runtime.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > scanner configuration"
+    spec_lines: [1735, 1735]
+    kind: interface
+    components: [discovery-scanner]
+    phase: "5"
+    edition: core
+    verification: >-
+      List the surfaces the pinned scanner reports and those the findings API accepts in a report's
+      scope: both sets are exactly code, identity, gateway, low-code, SaaS, cloud, endpoint,
+      network and runtime.
+    security_critical: false
+  - id: "SUP-129"
+    title: "Phase 0 fixtures confirm or correct the scanner's configuration keys and surfaces"
+    statement: >-
+      The four configuration keys and the nine surfaces were read from the scanner's source by
+      revision B. The Phase 0 fixtures confirm them or correct them, and the recorded fixtures
+      prevail over the text where they differ.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > scanner configuration"
+    spec_lines: [1735, 1735]
+    kind: process
+    components: [release-pipeline, discovery-scanner, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the Phase 0 exit record: it states, for the configuration keys and for the surfaces,
+      whether the recorded output of the pinned scanner confirmed the text or corrected it, and any
+      correction is reflected in the adapter specification.
+    security_critical: false
+  - id: "SUP-130"
+    title: "Real outputs of both tools are recorded in the repository as fixtures"
+    statement: >-
+      Real outputs of both reference tools are recorded in the repository: a signed AgentBOM
+      attestation, its CycloneDX projection, a Capability Card export, and one findings report for
+      each scanner exit code.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > Fixtures keep the contract honest"
+    spec_lines: [1737, 1737]
+    kind: process
+    components: [release-pipeline, agentbom-compiler, discovery-scanner]
+    phase: "0"
+    edition: core
+    verification: >-
+      List the fixture directory: it contains a signed AgentBOM attestation, its CycloneDX
+      projection, a Capability Card export and four findings reports, one each for exit codes 0, 1,
+      2 and 3, each with a record of the tool version that produced it.
+    security_critical: false
+  - id: "SUP-131"
+    title: "Rejected-case fixtures are recorded beside the real outputs"
+    statement: >-
+      Five rejected cases are recorded beside the real outputs and must be refused on replay: a
+      wrong tenant, a digest that does not match, an expired signer, an older pin scheme, and a
+      descriptor with an unknown field.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > Fixtures keep the contract honest"
+    spec_lines: [1737, 1737]
+    kind: process
+    components: [release-pipeline, agentbom-compiler, controller]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run fixture replay: each of the five rejected-case fixtures is refused by the component it
+      targets, and replay fails if any one of them is accepted.
+    security_critical: true
+  - id: "SUP-132"
+    title: "Four findings-report fixtures must hold nothing"
+    statement: >-
+      Four findings reports are recorded that must place no hold: one with a finding the scanner
+      could not classify, one compared with an older inventory generation, one that names a runtime
+      identity the mesh did not attest, and one from an incomplete scan that still reports an
+      unmatched workload.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > Fixtures keep the contract honest"
+    spec_lines: [1737, 1737]
+    kind: process
+    components: [release-pipeline, controller]
+    phase: "0"
+    edition: core
+    verification: >-
+      List the fixture directory: the four named reports are present. Replay each against the
+      findings API and query the hold list afterwards: it is empty for all four.
+    security_critical: false
+  - id: "SUP-133"
+    title: "Replay fails if any must-hold-nothing fixture places a hold"
+    statement: >-
+      Fixture replay fails when any of the four must-hold-nothing findings reports results in a
+      hold.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > Fixtures keep the contract honest"
+    spec_lines: [1737, 1737]
+    kind: process
+    components: [release-pipeline, controller]
+    phase: "0"
+    edition: core
+    verification: >-
+      Introduce a deliberate fault that lets an unclassified finding place a hold and run CI: the
+      replay job fails and names the fixture. Remove the fault and it passes.
+    security_critical: false
+  - id: "SUP-134"
+    title: "CI replays every fixture against the compiler, the controller's verifier and the findings API"
+    statement: >-
+      CI replays all recorded fixtures, accepted and rejected, against the compiler, the
+      controller's verifier and the findings API on every change.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > Fixtures keep the contract honest"
+    spec_lines: [1737, 1737]
+    kind: process
+    components: [release-pipeline, agentbom-compiler, controller]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the CI configuration: the fixture-replay job is required on every pull request and
+      every push, and its log shows each fixture exercised against the compiler, the controller's
+      verifier and the findings API.
+    security_critical: true
+    notes: "The three targets are delivered in Phase 5 by the roadmap (SUP-Q10)."
+  - id: "SUP-135"
+    title: "A new tool release is adopted by re-recording the fixtures in a reviewed pull request"
+    statement: >-
+      A new release of either reference tool is adopted only by re-recording the fixtures in a
+      reviewed pull request, so that drift appears as a failing check and is never first discovered
+      at a phase gate.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > Fixtures keep the contract honest"
+    spec_lines: [1737, 1737]
+    kind: process
+    components: [release-pipeline]
+    phase: "0"
+    edition: core
+    verification: >-
+      Raise the pinned version of one tool without re-recording: CI fails. Inspect the history of
+      the tool-version pin: every change to it arrives in a reviewed pull request that also changes
+      the fixtures.
+    security_critical: false
+  - id: "SUP-136"
+    title: "Passing fixture replay is a Phase 0 exit criterion and gates every later phase"
+    statement: >-
+      Passing fixture replay is an exit criterion of Phase 0. No later phase is scheduled before
+      fixture replay passes.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > Fixtures keep the contract honest"
+    spec_lines: [1737, 1737]
+    kind: process
+    components: [release-pipeline, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the Phase 0 exit record: it cites a passing fixture-replay run by commit, and the
+      schedule for Phase 1 is dated after that run.
+    security_critical: false
+  - id: "SUP-137"
+    title: "Receipts and spans are exported to a store the scanner can query"
+    statement: >-
+      Evidence flows outward as well: receipts and trace spans are exported to a store that the
+      scanner can query.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > closing paragraph"
+    spec_lines: [1739, 1739]
+    kind: behaviour
+    components: [audit-ledger, discovery-scanner]
+    phase: "5"
+    edition: core
+    verification: >-
+      Make a call through the gateway, then query the export store with the scanner's identity: the
+      receipt and the spans for that call are returned.
+    security_critical: false
+    notes: "The store and its edition are not named (SUP-Q14)."
+  - id: "SUP-138"
+    title: "The OpenTelemetry collector endpoint only accepts writes"
+    statement: >-
+      The OpenTelemetry collector endpoint accepts writes only. Nothing can be read back through
+      it.
+    spec_ref: "Supply chain and closed-loop governance > Reference adapters > closing paragraph"
+    spec_lines: [1739, 1739]
+    kind: invariant
+    components: [audit-ledger, deployment]
+    phase: "5"
+    edition: core
+    verification: >-
+      Send a span export to the collector endpoint: it is accepted. Attempt a query or read request
+      against the same endpoint with the scanner's and with an agent's identity: both are refused,
+      and the collector configuration exposes no read or query receiver.
+    security_critical: true
+    notes: "Which endpoint and which reader are meant is not stated (SUP-Q14)."

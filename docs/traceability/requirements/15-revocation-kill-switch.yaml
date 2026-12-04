@@ -1,0 +1,2774 @@
+# Requirements register: Revocation and kill switch.
+# Source: TatarusGate architecture specification (converted markdown), lines 1741 to 1871.
+# Line numbers in spec_lines and in notes refer to that converted file.
+# The section names no configuration settings and marks no value as "(proposed)". Keys under
+# "tunables" are descriptive labels chosen for this register; the values are exactly as the
+# specification gives them.
+schema_version: 1
+section: "Revocation and kill switch"
+prefix: "REV"
+spec_lines: [1741, 1871]
+issues:
+  - id: "REV-Q1"
+    description: >-
+      The cross-cluster figure has no percentile. The path table says a kill arrives "within 5
+      seconds in every other cluster" (line 1747), which reads as an absolute bound. The measuring
+      table says "the percentile is taken over all pairs of drill and cluster in a rolling 30
+      days" (line 1831) without naming a percentile. The in-cluster figure names the 99th
+      percentile; the cross-cluster figure does not say whether it shares it. The 500 ms goal
+      (line 1747) also has no percentile, no population and no statement of whether missing it
+      fails anything.
+    spec_lines: [1747, 1831]
+    impact: >-
+      The pass or fail rule of the cross-cluster kill drill, and of the Phase 2 exit gate "a kill
+      reaches every cluster within 5 seconds", cannot be coded. An implementer cannot decide
+      whether one slow cluster in 30 days fails the figure.
+  - id: "REV-Q2"
+    description: >-
+      Three revocation targets have no identifier. A tree is revoked by txn, a workload by SPIFFE
+      ID, an instance by pod_uid, a user by sub and a tenant by namespace, but "a tool or a
+      backend" (line 1758) names no key, and "its label" for a logical agent (line 1762) names no
+      claim or field. The gate 2 lookup elsewhere in the document (line 354) lists txn, workload,
+      pod instance, user, tool or backend, and tenant, and does not list a label, so the section
+      does not say where a label entry is enforced. It also does not say where the "advisory"
+      marking is recorded: on the list entry, on the receipt, or in the operator's response.
+    spec_lines: [1758, 1762]
+    impact: >-
+      The revocation entry schema, the keys of the in-memory set at the enforcement point and the
+      Token Service's mint-time lookup cannot be fixed for tools, backends and labelled agents. A
+      label kill that is enforced only at mint time has a different bound from one enforced at
+      gate 2, and the text does not say which applies.
+  - id: "REV-Q3"
+    description: >-
+      The kill procedure is called ordered (line 1764) but the text does not say whether each step
+      must complete before the next begins or only start in that order, what happens when a step
+      fails or times out (for example an agent that never answers CancelTask, or a vault that is
+      unreachable), or which steps apply to which entry type (a tool kill has no vault grants of
+      its own; a user kill has no SPIRE registration). Only two steps carry a time: the push
+      figure and the 60-second compatibility-key lease. Suspending vault grants, cancelling
+      tasks, voiding approvals, tickets and call handles, terminating sandboxes, removing the
+      SPIRE registration and blocking at egress have no deadline. The text also does not say
+      which component orchestrates the procedure or whether a partly completed kill is reported.
+    spec_lines: [1764, 1764]
+    impact: >-
+      The kill orchestrator's state machine, its retry and failure reporting, and the test that
+      asserts ordering cannot be written without choosing an interpretation. A strict
+      wait-for-completion reading lets a slow agent delay sandbox termination; a start-in-order
+      reading does not.
+  - id: "REV-Q4"
+    description: >-
+      The ladder (lines 1792 to 1798) is keyed to "staleness at a gateway" with rungs at 2.5 s,
+      5 s, 30 s and 15 minutes. The mode table (lines 1802 to 1806) gives a pulling sidecar a
+      budget of 60 s and middleware and hook daemons a budget of 15 minutes, and states only that
+      the latter then "deny where they would have asked". The section does not say what the
+      Restricted, Sustained partition and Contained rungs are for those modes, whether the
+      15-minute Contained rung for a pulling sidecar counts from loss of contact or from the end
+      of its 60 s budget, or what a middleware or hook node refuses between 5 s and 15 minutes.
+      Enforcement modes (line 319) separately moves a laptop that cannot refresh for 15 minutes to
+      the offline_local profile for up to 72 hours, which this section does not mention.
+    spec_lines: [1792, 1806]
+    impact: >-
+      The degradation state machine cannot be implemented for sidecar, middleware and hook modes.
+      On the permissive reading a pulling sidecar keeps dispatching high-impact calls for 60 s
+      and a middleware node for 15 minutes after the Revocation service is lost.
+  - id: "REV-Q5"
+    description: >-
+      Mode names differ between this section and Enforcement modes. This section has "Gateway and
+      boundary sidecar on the stream", "Sidecar that pulls" and "Middleware and hook daemon"
+      (lines 1804 to 1806). Enforcement modes has "Gateway", "Sidecar" and "Middleware and online
+      hook daemons" (lines 335 to 337), with the gateway on "the one-second stream" and no pull
+      behind it, and "deny instead of ask" where this section says "deny where they would have
+      asked". Neither place says what decides whether a boundary sidecar is on the stream or
+      pulls. The budgets and alert thresholds agree.
+    spec_lines: [1802, 1806]
+    impact: >-
+      An implementer cannot decide which staleness budget a boundary sidecar gets, or whether the
+      one-second pull behind the push is required of the gateway in every deployment.
+  - id: "REV-Q6"
+    description: >-
+      Staleness is not defined as a computation. The ladder is keyed to "staleness at a gateway",
+      the cluster rule to "global staleness" (line 1782), and the heartbeat carries both a
+      freshness timestamp and "the age of its last contact with the global tier" (line 1780). The
+      section does not say whether a node's staleness is local time minus the newest verified
+      freshness timestamp, whether the global age is added to it or compared separately, or
+      whether "the whole cluster follows the ladder" past 5 seconds means the cluster enters at
+      Restricted with the 30 s and 15 minute rungs counted from loss of global contact. A node
+      whose clock differs from the heartbeat by more than 500 ms "marks itself stale" (line 1838)
+      without a statement of which rung it enters or how it recovers. Behaviour when no Network
+      Time Security source can be reached is not stated.
+    spec_lines: [1780, 1838]
+    impact: >-
+      Two implementations can disagree by seconds on when a node becomes Restricted, and the
+      staleness-per-node metric cannot be compared across data planes. The clock-skew test has no
+      defined expected rung.
+  - id: "REV-Q7"
+    description: >-
+      Partition mode leaves several points open. "A long partition" (line 1814) has no threshold.
+      "Two administrators" is not mapped to a role; the section elsewhere says "two platform
+      administrators", "two people" and "the incident-commander role", and the console role list
+      (line 2163) has none named administrator. The mode restores "high-impact calls and new
+      delegations" but does not say whether it also stops the 15-minute Contained rung from
+      refusing every write. "Trees that start in this cluster" is the only population named,
+      although no request crosses regions. The number of 4-hour renewals is not limited. "Ends at
+      once when contact returns" does not say whether contact means one successful pull or a
+      completed snapshot and merge, or whether high-impact work is held between the two.
+    spec_lines: [1814, 1822]
+    impact: >-
+      The declaration object, its signer check, its expiry and renewal rule and the exit
+      transition cannot be fixed. If the mode ends on first contact but the merge takes longer, a
+      principal killed on the other side can act in the gap unless work is held, and the text
+      does not require that.
+  - id: "REV-Q8"
+    description: >-
+      The merge after a partition is stated as "a kill from either side winning" (line 1822). The
+      section does not say how a lift issued on one side during the partition is treated when the
+      other side still holds the kill, or how entries created locally during the partition
+      receive global sequence numbers, given that the global tier assigns them (line 1772) and a
+      cluster that sees a number it cannot connect to its own must take a full snapshot (line
+      1778). The same gap exists for a kill queued while the tier was unreachable (line 1774):
+      the queue's durability, retry and ordering are not stated.
+    spec_lines: [1772, 1822]
+    impact: >-
+      The list data model (local sequence versus global sequence, and the representation of a
+      lift) cannot be finalised, and the merge cannot be tested for the lift-versus-kill case.
+  - id: "REV-Q9"
+    description: >-
+      The Revocation API is described only in prose. No path, request or response schema, status
+      code or signature format is given for issuing a kill, lifting one, declaring partition mode
+      or reading the list; the only endpoint named is POST /v1/revocations/idp-events. Two
+      acknowledgement variants are required but not specified: "the operator is told that it is
+      not yet global" (line 1774) and "the acknowledgement says that the database has not stored
+      it yet" (line 1864). The entry format is also unspecified beyond signed, numbered, with an
+      owner, a reason and, for non-txn entries, a review date. This section gives no status code
+      for a request denied by a kill or refused by the ladder; other sections give 401 at gate 2
+      (line 354) and 503 with Retry-After for a stale node (line 409).
+    spec_lines: [1747, 1864]
+    impact: >-
+      Clients, the console and tatarusctl cannot be written against a stable contract, and a
+      conformance test cannot assert the two degraded acknowledgements at wire level.
+  - id: "REV-Q10"
+    description: >-
+      "Durable" has two meanings. The Revocation API acknowledges a kill "only once the entry is
+      durable", and the drill clock starts "at that commit" (line 1830). When PostgreSQL is down
+      a kill is acknowledged after it is written to the Receipt WAL, with the list updated later
+      (line 1864), so the commit that starts the clock is then a WAL write, which the text does
+      not say. The roadmap delivers the Revocation service in Phase 0 and the Receipt WAL in
+      Phase 1 (lines 2666 to 2667), so in Phase 0 the PostgreSQL-down behaviour has no stated
+      durable store.
+    spec_lines: [1830, 1864]
+    impact: >-
+      The start timestamp of every kill figure is undefined when the database is down, and a
+      Phase 0 implementation cannot decide whether to accept or refuse a kill while PostgreSQL is
+      unavailable.
+  - id: "REV-Q11"
+    description: >-
+      The continuous drill revokes "a test identity in each cluster" every 60 seconds (line
+      1830). Any entry other than a txn entry "stays in force until two people lift it" (line
+      1854), and lifting a workload, user, tool, backend or tenant needs an entry two people
+      signed (line 1784). The section does not say what kind of entry the drill writes, how it is
+      lifted or expired every minute without two people, or how drill entries are kept from
+      growing the list and the in-memory sets without bound. The drill is also defined only for
+      gateways; no drill population is given for sidecars, middleware or hook daemons.
+    spec_lines: [1830, 1854]
+    impact: >-
+      The drill cannot be implemented without either an exemption from the two-person lift rule
+      or a choice of txn-scoped test entries, and either choice changes what the drill proves.
+  - id: "REV-Q12"
+    description: >-
+      The 60-second claims rest on conditions the section does not state. "A stream on a node
+      that missed a kill ends within 60 seconds" (lines 1835 and 1842) relies on re-authorization
+      every 60 seconds plus a batched question to the Token Service; the re-authorization period
+      and the batch round trip together can exceed 60 seconds, and the behaviour when the Token
+      Service cannot be reached or answers late is not given. The headline bound "worst case is
+      bounded by token lifetime" (line 1743) does not hold under a tool hook, where a local action
+      needs no token and "the pull interval is its only bound" (line 1868); when pulls fail that
+      bound is the 15-minute budget (line 1806) or the 72-hour offline profile (line 319), not
+      the 10-second interval. A stale gateway in the Restricted or Contained rung still serves
+      model routes and read-only tools on live trees, and the section does not say whether token
+      expiry or the stream rule ends those for a killed tree when the Token Service is also
+      unreachable.
+    spec_lines: [1743, 1868]
+    impact: >-
+      The stream re-authorization timer, its failure behaviour and the published worst-case
+      figure per enforcement mode cannot be fixed. A deployment record that quotes 60 seconds for
+      tool-hook mode would overstate the control.
+  - id: "REV-Q13"
+    description: >-
+      Kill authority uses roles the document names differently elsewhere. This section has
+      namespace owners, users, "two people", "the incident-commander role" and "two platform
+      administrators" (lines 1846 to 1852). The console role list (line 2163) has a kill operator
+      and an incident commander and no namespace owner or platform administrator. "Anything
+      wider" is not defined: the section does not say whether a single tool or backend used by
+      several namespaces counts as wider, or whether "two people" must hold a particular role.
+      The break-glass for stopping the gateway, controller, Token Service or SPIRE has no stated
+      mechanism, expiry or relation to the break-glass bypass in Operations.
+    spec_lines: [1846, 1852]
+    impact: >-
+      The authorization check on the Revocation API (who may write which entry type at which
+      scope) cannot be expressed as policy, and the test for a refused wide kill has no defined
+      caller role.
+  - id: "REV-Q14"
+    description: >-
+      The two statements of the lift rule differ in coverage. Line 1784 requires a two-person
+      signed entry to lift an entry "for a workload, user, tool, backend or tenant". Line 1854
+      says any entry other than a txn entry "stays in force until two people lift it", which also
+      covers a pod_uid instance entry and a label entry. Line 1784 sits in the part of the
+      section that describes a deployment with the global tier, so its application to a
+      deployment without the tier rests on line 1854 alone. Whether a user who revoked their own
+      delegation or grant can undo it alone is not stated, and whether a txn entry can be lifted
+      at all before its record expires is not stated.
+    spec_lines: [1784, 1854]
+    impact: >-
+      The lift endpoint cannot decide whether a single signer may lift a pod_uid or label entry,
+      or whether a txn kill is reversible.
+  - id: "REV-Q15"
+    description: >-
+      The identity-provider signals are stated here in a shorter form than in Identity and trust
+      (lines 537 to 539). That section names RFC 7662 for introspection, names the 60-second
+      period sessionCheckInterval and marks it proposed, and extends the expiry rule to a session
+      whose "checks fail or get no answer"; this section gives 60 seconds unmarked and applies the
+      expiry rule only "where it offers neither". The closing sentence "The internal channel
+      itself is not part of that standard" (line 1858) has no clear antecedent: "that standard"
+      appears to mean Shared Signals and "the internal channel" the revocation stream, but
+      neither is said. How the signature on an event is verified, and against which keys, is not
+      given here.
+    spec_lines: [1858, 1858]
+    impact: >-
+      An implementer reading this section alone would not apply the expiry rule when an
+      introspection call fails, which lets a tree renew for a session that could not be checked.
+      The scope of the standards claim cannot be stated precisely in the documentation.
+  - id: "REV-Q16"
+    description: >-
+      Restore from backup re-applies "every revocation entry recorded in the receipts or the
+      Receipt WAL after the backup was taken" (line 1866). The section does not say where "the
+      receipts" are read from (the local spool, the regional log or the Enterprise Audit Ledger),
+      how the cluster proves the replay is complete before it resumes high-impact work, whether
+      lifts recorded after the backup are replayed too, or what the cluster does in a Core
+      deployment when a region and its receipts are lost and there is no global tier.
+    spec_lines: [1866, 1866]
+    impact: >-
+      The restore runbook's completion check cannot be automated, and a restore that replays
+      kills but not lifts leaves entries in force that two people had lifted.
+  - id: "REV-Q17"
+    description: >-
+      The roadmap names a phase for the Revocation service, heartbeat and drill (0), authenticated
+      time, the ladder and the identity-provider signals (1), and the global tier and partition
+      mode (2). It names none for the user's revocation page, the label entry, the
+      compatibility-key lease, the egress block, the three-case detector or the kill-procedure
+      steps that touch components delivered later (vault grants, approvals and tickets, call
+      handles, sandboxes). The phases recorded in this register for those statements follow the
+      earliest phase in which the constrained component exists and are assumptions.
+    spec_lines: [1762, 1848]
+    impact: >-
+      Release gating for those statements is not fixed by the specification; a release could ship
+      a kill procedure whose later steps are not yet implemented without the text saying so.
+requirements:
+  - id: "REV-001"
+    title: "A kill stops the whole delegation tree"
+    statement: >-
+      A kill applies to an entire delegation tree: once a tree is revoked, every token that
+      descends from the request that started it is refused, not only the token or hop named when
+      the kill was issued.
+    spec_ref: "Revocation and kill switch > opening paragraph, sentence 1"
+    spec_lines: [1743, 1743]
+    kind: invariant
+    components: [revocation, pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a tree with at least three hops and two live branches, revoke it by txn, then present
+      each outstanding token of every branch at a connected gateway and request a mint for each
+      branch. Every request is denied and no mint succeeds.
+    security_critical: true
+  - id: "REV-002"
+    title: "Worst case is bounded by token lifetime even if the kill message never arrives"
+    statement: >-
+      The time for which a revoked principal can keep acting is bounded by the token lifetime of
+      60 seconds even at an enforcement point that never receives the kill message, because no new
+      or renewed token is issued for it.
+    spec_ref: "Revocation and kill switch > opening paragraph, sentence 1; path table > Mint-time check"
+    spec_lines: [1743, 1748]
+    kind: invariant
+    components: [token-service, revocation, pep]
+    phase: "1"
+    edition: core
+    tunables:
+      tokenLifetime: "60 seconds"
+    verification: >-
+      Disconnect one gateway from the Revocation service push and pull paths, revoke a tree, and
+      keep sending that tree's requests through the disconnected gateway. The last accepted
+      request occurs no later than 60 seconds after the kill commit, and the Token Service log
+      shows no mint or renewal for the tree after the commit.
+    security_critical: true
+    notes: "The section itself states an exception under a tool hook (REV-142); see REV-Q12."
+  - id: "REV-003"
+    title: "Two independent paths enforce a kill: push and the mint-time check"
+    statement: >-
+      A kill is enforced by two paths that do not depend on each other: a push of the revocation
+      entry to the enforcement points, and a check of the same list by the Token Service when it
+      mints or renews. Failure of one path does not disable the other.
+    spec_ref: "Revocation and kill switch > opening paragraph, sentence 2; path table"
+    spec_lines: [1743, 1748]
+    kind: invariant
+    components: [revocation, pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run two fault tests. With the push stream blocked, revoke a tree and confirm the Token
+      Service refuses to mint for it. With the Token Service stopped, revoke a tree and confirm a
+      connected gateway denies a still-valid token of that tree at gate 2.
+    security_critical: true
+  - id: "REV-004"
+    title: "A revocation is a signed, numbered entry in a durable list"
+    statement: >-
+      Every revocation is stored as an entry in a durable list. Each entry carries a signature and
+      a number in the list's sequence.
+    spec_ref: "Revocation and kill switch > path table > Push > How it works"
+    spec_lines: [1747, 1747]
+    kind: interface
+    components: [revocation, state-store]
+    phase: "0"
+    edition: core
+    verification: >-
+      Issue three kills, restart every Revocation service replica, and read the list. All three
+      entries are present, their numbers are distinct and ordered, and each signature verifies
+      against the published revocation key. An entry whose bytes are altered fails verification.
+    security_critical: true
+    notes: "The entry format and signature algorithm are not given in this section; see REV-Q9."
+  - id: "REV-005"
+    title: "The Revocation service pushes entries to every connected gateway on an authenticated, ordered stream"
+    statement: >-
+      The Revocation service distributes each revocation entry to every gateway connected to it
+      over a stream that is authenticated and that delivers entries in order.
+    spec_ref: "Revocation and kill switch > path table > Push > How it works"
+    spec_lines: [1747, 1747]
+    kind: interface
+    components: [revocation, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Connect N gateways, issue a numbered series of kills and record what each gateway receives:
+      every gateway receives every entry in ascending number order. A client without valid
+      credentials cannot open the stream, and an entry injected by a party without the
+      revocation key is rejected by the gateway.
+    security_critical: true
+  - id: "REV-006"
+    title: "Each gateway holds received revocation entries in an in-memory set"
+    statement: >-
+      A gateway adds every revocation entry it receives to a set held in memory, so that the
+      lookup on the request path needs no call to another service.
+    spec_ref: "Revocation and kill switch > path table > Push > How it works"
+    spec_lines: [1747, 1747]
+    kind: behaviour
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      After a kill is pushed, cut the gateway off from the Revocation service and the database and
+      send a request matching the entry. The gateway still denies it, and a trace of the denied
+      request shows no outbound call for the revocation lookup.
+    security_critical: true
+  - id: "REV-007"
+    title: "A gateway denies requests that match a revocation entry at gate 2"
+    statement: >-
+      A gateway refuses, at gate 2 of its pipeline, every request that matches an entry in its
+      revocation set.
+    spec_ref: "Revocation and kill switch > path table > Push > How it works"
+    spec_lines: [1747, 1747]
+    kind: behaviour
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Revoke a test identity and send a request with an otherwise valid token for it. The request
+      is refused, the receipt names gate 2 as the deciding gate, and no later gate and no backend
+      sees the request.
+    security_critical: true
+    notes: "This section gives no status code; the gate table at line 354 gives 401 for gate 2."
+  - id: "REV-008"
+    title: "A gateway resets open streams that match a revocation entry"
+    statement: >-
+      When a revocation entry arrives, a gateway resets every open stream that matches it; it does
+      not wait for the stream to end or for the next request on it.
+    spec_ref: "Revocation and kill switch > path table > Push > How it works"
+    spec_lines: [1747, 1747]
+    kind: behaviour
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Open a long-lived stream for a test identity through a connected gateway, revoke the
+      identity and observe the connection: the stream is reset by the gateway and no further
+      bytes are forwarded in either direction after the reset.
+    security_critical: true
+  - id: "REV-009"
+    title: "In-cluster push: under 1 second at the 99th percentile on every connected gateway"
+    statement: >-
+      A kill takes effect on every connected gateway in the cluster where it was issued in under
+      1 second at the 99th percentile.
+    spec_ref: "Revocation and kill switch > path table > Push > How fast"
+    spec_lines: [1747, 1747]
+    kind: limit
+    components: [revocation, pep]
+    phase: "0"
+    edition: core
+    tunables:
+      inClusterKillP99: "under 1 second"
+    verification: >-
+      Read the continuous drill series defined in REV-089 to REV-094 for a rolling 30 days: the
+      99th percentile of commit-to-first-deny over all pairs of drill and connected gateway is
+      below 1 second.
+    security_critical: true
+  - id: "REV-010"
+    title: "In-cluster push has a goal of 500 ms"
+    statement: >-
+      The design goal for a kill to take effect on connected gateways in the issuing cluster is
+      500 ms. This is a goal beside the under-1-second figure, not a replacement for it.
+    spec_ref: "Revocation and kill switch > path table > Push > How fast"
+    spec_lines: [1747, 1747]
+    kind: limit
+    components: [revocation, pep]
+    phase: "0"
+    edition: core
+    tunables:
+      inClusterKillGoal: "500 ms"
+    verification: >-
+      The drill report publishes the in-cluster kill latency distribution against a 500 ms goal
+      line, so that the fraction of drill and gateway pairs at or under 500 ms can be read.
+    security_critical: false
+    notes: "No percentile or population is given for the goal; see REV-Q1."
+  - id: "REV-011"
+    title: "Cross-cluster push: within 5 seconds in every other cluster"
+    statement: >-
+      A kill issued in one cluster takes effect in every other cluster within 5 seconds.
+    spec_ref: "Revocation and kill switch > path table > Push > How fast"
+    spec_lines: [1747, 1747]
+    kind: limit
+    components: [revocation, pep]
+    phase: "2"
+    edition: enterprise
+    tunables:
+      crossClusterKill: "within 5 seconds"
+    verification: >-
+      In a deployment of at least three clusters with the global tier, issue a kill in one cluster
+      and record the first deny of the revoked identity in each other cluster: each occurs within
+      5 seconds of the commit. The drill series of REV-095 reports the same figure continuously.
+    security_critical: true
+    notes: "Applies only with the global tier (REV-039, REV-043). The percentile is not named; see REV-Q1."
+  - id: "REV-012"
+    title: "The Token Service refuses to mint for anything on the revocation list"
+    statement: >-
+      The Token Service reads the same revocation list that is pushed to the gateways and refuses
+      to mint a token for any principal, tree or target that is on it.
+    spec_ref: "Revocation and kill switch > path table > Mint-time check > How it works"
+    spec_lines: [1748, 1748]
+    kind: behaviour
+    components: [token-service, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      For each entry type (txn, SPIFFE ID, pod_uid, sub, tool, backend, namespace) write an entry
+      and request a token exchange that matches it. Each exchange is refused and no token is
+      issued; an exchange that matches no entry succeeds.
+    security_critical: true
+  - id: "REV-013"
+    title: "The Token Service refuses to renew for anything on the revocation list"
+    statement: >-
+      The Token Service refuses to renew a token or a delegation for anything that is on the
+      revocation list, in the same way that it refuses a first mint.
+    spec_ref: "Revocation and kill switch > path table > Mint-time check > How it works"
+    spec_lines: [1748, 1748]
+    kind: behaviour
+    components: [token-service, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a tree, renew it once successfully, revoke it, and request a second renewal. The
+      second renewal is refused and the tree's record shows no extension after the kill commit.
+    security_critical: true
+  - id: "REV-014"
+    title: "The mint-time path bounds a kill by the 60-second token lifetime"
+    statement: >-
+      The mint-time check takes effect within the token lifetime, which is 60 seconds: after that
+      interval no token issued before the kill is still valid.
+    spec_ref: "Revocation and kill switch > path table > Mint-time check > How fast"
+    spec_lines: [1748, 1748]
+    kind: limit
+    components: [token-service]
+    phase: "1"
+    edition: core
+    tunables:
+      tokenLifetime: "60 seconds"
+    verification: >-
+      Revoke a tree and inspect every token issued for it before the commit: each has an expiry no
+      later than 60 seconds after its issue time, and none is accepted at any enforcement point
+      more than 60 seconds after the commit.
+    security_critical: true
+  - id: "REV-015"
+    title: "A delegation tree can be revoked by txn"
+    statement: >-
+      The revocation list accepts an entry that names a delegation tree by its txn value, and that
+      entry revokes the tree.
+    spec_ref: "Revocation and kill switch > What can be revoked > bullet 1"
+    spec_lines: [1752, 1752]
+    kind: interface
+    components: [revocation, pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Write an entry keyed by a txn value. Requests carrying tokens with that txn are denied at
+      gate 2 and mints for it are refused, while a second tree of the same user and workload with
+      a different txn continues to work.
+    security_critical: true
+  - id: "REV-016"
+    title: "A workload can be revoked by SPIFFE ID"
+    statement: >-
+      The revocation list accepts an entry that names a workload by its SPIFFE ID, and that entry
+      revokes the workload.
+    spec_ref: "Revocation and kill switch > What can be revoked > bullet 2"
+    spec_lines: [1754, 1754]
+    kind: interface
+    components: [revocation, pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Write an entry keyed by a SPIFFE ID. Every instance of that workload is denied at gate 2 and
+      refused at the Token Service, and a workload with a different SPIFFE ID is unaffected.
+    security_critical: true
+  - id: "REV-017"
+    title: "One instance of a workload can be revoked by pod_uid"
+    statement: >-
+      The revocation list accepts an entry that names a single instance of a workload by its
+      pod_uid. The entry revokes that instance and leaves the workload's other instances running.
+    spec_ref: "Revocation and kill switch > What can be revoked > bullet 2"
+    spec_lines: [1754, 1754]
+    kind: interface
+    components: [revocation, pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run two replicas of one workload, write an entry keyed by the pod_uid of the first. Requests
+      and mints for the first replica are refused; requests and mints for the second, which has
+      the same SPIFFE ID, succeed.
+    security_critical: true
+  - id: "REV-018"
+    title: "A user can be revoked by sub, which ends every tree that user started"
+    statement: >-
+      The revocation list accepts an entry that names a user by the sub value. That entry ends
+      every delegation tree the user started, on every workload and route.
+    spec_ref: "Revocation and kill switch > What can be revoked > bullet 3"
+    spec_lines: [1756, 1756]
+    kind: behaviour
+    components: [revocation, pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start three trees for one sub through different agents and one tree for another sub. Write
+      an entry keyed by the first sub. All three of its trees are denied at gate 2 and refused at
+      the Token Service; the other user's tree continues.
+    security_critical: true
+  - id: "REV-019"
+    title: "A tool or a backend can be revoked"
+    statement: >-
+      The revocation list accepts an entry that names a tool, and an entry that names a backend.
+      Calls to a revoked tool or backend are refused and no token is minted for it.
+    spec_ref: "Revocation and kill switch > What can be revoked > bullet 4"
+    spec_lines: [1758, 1758]
+    kind: interface
+    components: [revocation, pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Write an entry for one tool and an entry for one backend. Calls to that tool, and to any
+      tool on that backend, are denied from every caller, and token exchanges with either as the
+      target are refused; calls to other tools and backends succeed.
+    security_critical: true
+    notes: "The key that identifies a tool or backend in an entry is not stated; see REV-Q2."
+  - id: "REV-020"
+    title: "A tenant kill by namespace refuses every route and workload in it at gate 2"
+    statement: >-
+      The revocation list accepts an entry that names a tenant by namespace. While it is in force,
+      every route in that namespace and every workload in that namespace is refused at gate 2.
+    spec_ref: "Revocation and kill switch > What can be revoked > bullet 5"
+    spec_lines: [1760, 1760]
+    kind: behaviour
+    components: [revocation, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Write an entry keyed by a namespace that owns two routes and two workloads. Requests to
+      either route from any caller are refused at gate 2, and requests from either workload to
+      routes in other namespaces are refused at gate 2. Another namespace's traffic is unaffected.
+    security_critical: true
+  - id: "REV-021"
+    title: "Under a tenant kill the Token Service mints nothing for an actor or an audience in the namespace"
+    statement: >-
+      While a namespace is revoked, the Token Service refuses to mint any token whose actor is in
+      that namespace and any token whose audience is in that namespace.
+    spec_ref: "Revocation and kill switch > What can be revoked > bullet 5"
+    spec_lines: [1760, 1760]
+    kind: behaviour
+    components: [token-service, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Revoke a namespace, then request (a) an exchange by an actor in it for an audience outside
+      it and (b) an exchange by an outside actor for an audience in it. Both are refused and no
+      token is issued.
+    security_critical: true
+  - id: "REV-022"
+    title: "A logical agent in a shared runtime can be revoked by its label, which stops the trees carrying it"
+    statement: >-
+      A logical agent that shares a runtime with other agents can be revoked by its label. The
+      entry stops every delegation tree that carries that label.
+    spec_ref: "Revocation and kill switch > What can be revoked > closing paragraph"
+    spec_lines: [1762, 1762]
+    kind: behaviour
+    components: [revocation, token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      In a shared runtime hosting two labelled logical agents, revoke one label. Trees carrying
+      that label are refused; trees carrying the other label in the same workload continue.
+    security_critical: true
+    notes: "The label field and the place of enforcement are not stated; see REV-Q2. Phase is an assumption; see REV-Q17."
+  - id: "REV-023"
+    title: "A label revocation is recorded as advisory"
+    statement: >-
+      A revocation by logical-agent label is recorded as advisory, and the product does not claim
+      that it stops the agent: only a kill of the workload that hosts the agent is certain to do
+      so.
+    spec_ref: "Revocation and kill switch > What can be revoked > closing paragraph"
+    spec_lines: [1762, 1762]
+    kind: claim
+    components: [revocation, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Issue a label revocation and read the stored record and the operator's response: both mark
+      the entry as advisory. The operator documentation states that a workload kill is required
+      for certainty.
+    security_critical: true
+    notes: "Where the advisory marking is stored is not stated; see REV-Q2."
+  - id: "REV-024"
+    title: "A kill is carried out as an ordered procedure"
+    statement: >-
+      A kill runs its steps in this order: stop minting at the Token Service; deny and reset
+      streams at the enforcement points; suspend vault grants; cancel tasks already delegated to
+      other agents; void pending approvals and tickets; void call handles and terminate sandboxes;
+      and, for a workload kill, remove the SPIRE registration and block the workload at egress.
+    spec_ref: "Revocation and kill switch > What can be revoked > A kill is an ordered procedure"
+    spec_lines: [1764, 1764]
+    kind: behaviour
+    components: [revocation, token-service, pep, vault, approval-broker, sandbox, egress]
+    phase: "1"
+    edition: core
+    verification: >-
+      Kill a workload that has a live tree, an open stream, a vault grant, a delegated A2A task, a
+      pending approval, a call handle and a sandbox. From the receipts and component logs, order
+      the first timestamp of each step: they appear in the stated order and none is missing.
+    security_critical: true
+    notes: "Whether each step must finish before the next starts is not stated; see REV-Q3. Later steps depend on components from Phases 2 and 3a; see REV-Q17."
+  - id: "REV-025"
+    title: "A kill suspends vault grants"
+    statement: >-
+      A kill suspends the vault grants of the revoked principal, so that no brokered third-party
+      credential is released for it while the entry is in force.
+    spec_ref: "Revocation and kill switch > What can be revoked > A kill is an ordered procedure"
+    spec_lines: [1764, 1764]
+    kind: behaviour
+    components: [vault, revocation]
+    phase: "2"
+    edition: core
+    verification: >-
+      Give a user a vault grant for a third-party API, kill the user, then make a call that needs
+      the grant through a fresh tree of an unrevoked test path that references the same grant.
+      The vault releases no credential and the grant's state reads suspended.
+    security_critical: true
+    notes: "Phase follows the external vault adapters; see REV-Q17."
+  - id: "REV-026"
+    title: "A kill cancels tasks already delegated to other agents with a token good for CancelTask alone"
+    statement: >-
+      A kill cancels every task the revoked tree has already delegated to other agents. Each
+      cancellation is sent with a token that authorizes the CancelTask operation and nothing else.
+    spec_ref: "Revocation and kill switch > What can be revoked > A kill is an ordered procedure"
+    spec_lines: [1764, 1764]
+    kind: behaviour
+    components: [revocation, token-service, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Delegate a long-running task to a fixture A2A agent, kill the tree and capture the outbound
+      call: a CancelTask request for that task arrives. Replay the captured token against
+      SendMessage and GetTask on the same agent: both are refused.
+    security_critical: true
+    notes: "This is a mint for a revoked tree made by the kill procedure itself; the section does not reconcile it with REV-012 beyond limiting the token to CancelTask."
+  - id: "REV-027"
+    title: "Each agent's answer to a cancellation is receipted"
+    statement: >-
+      The answer each agent returns to a CancelTask sent by a kill is written to a receipt, one
+      per agent, including when the answer is a failure.
+    spec_ref: "Revocation and kill switch > What can be revoked > A kill is an ordered procedure"
+    spec_lines: [1764, 1764]
+    kind: behaviour
+    components: [revocation, receipt-wal]
+    phase: "2"
+    edition: core
+    verification: >-
+      Kill a tree with tasks delegated to three fixture agents that answer success, error and
+      not-cancellable. Three receipts exist, each naming the agent, the task and the answer
+      received, and each verifies against the receipt chain.
+    security_critical: true
+    notes: "Behaviour when an agent does not answer is not stated; see REV-Q3."
+  - id: "REV-028"
+    title: "A kill voids pending approvals and tickets"
+    statement: >-
+      A kill voids every pending approval and every approval ticket that belongs to the revoked
+      principal or tree, so that a later human approval cannot release a held request.
+    spec_ref: "Revocation and kill switch > What can be revoked > A kill is an ordered procedure"
+    spec_lines: [1764, 1764]
+    kind: behaviour
+    components: [approval-broker, approval-verifier, token-service, revocation]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a high-impact request for approval, kill its tree, then complete the approval with a
+      valid approver signature. The ticket reads void, the approval is rejected and the held
+      request is never dispatched.
+    security_critical: true
+  - id: "REV-029"
+    title: "A kill voids call handles"
+    statement: >-
+      A kill voids every call handle issued to the revoked principal or tree, so that a handle
+      already inside a sandbox can no longer be redeemed for a call.
+    spec_ref: "Revocation and kill switch > What can be revoked > A kill is an ordered procedure"
+    spec_lines: [1764, 1764]
+    kind: behaviour
+    components: [sandbox, token-service, revocation]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Issue a call handle to a sandboxed run, kill the tree, then redeem the handle from the
+      sandbox. Redemption is refused and no backend call is made.
+    security_critical: true
+  - id: "REV-030"
+    title: "A kill terminates sandboxes"
+    statement: >-
+      A kill terminates the sandboxes that are running for the revoked principal or tree.
+    spec_ref: "Revocation and kill switch > What can be revoked > A kill is an ordered procedure"
+    spec_lines: [1764, 1764]
+    kind: behaviour
+    components: [sandbox, revocation]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Start a sandbox pod running a long loop for a tree, kill the tree and list the pods: the
+      sandbox pod is terminated and its process has exited, without waiting for the run to finish.
+    security_critical: true
+  - id: "REV-031"
+    title: "A workload kill also removes the workload's SPIRE registration"
+    statement: >-
+      When the revoked target is a workload, the kill also removes that workload's SPIRE
+      registration, so that it is issued no further SVID.
+    spec_ref: "Revocation and kill switch > What can be revoked > A kill is an ordered procedure"
+    spec_lines: [1764, 1764]
+    kind: behaviour
+    components: [revocation, controller]
+    phase: "1"
+    edition: core
+    verification: >-
+      Kill a workload by SPIFFE ID and list SPIRE registration entries: the workload's entry is
+      gone, and a restarted pod of that workload fails to obtain an SVID.
+    security_critical: true
+  - id: "REV-032"
+    title: "A workload kill also blocks the workload at egress"
+    statement: >-
+      When the revoked target is a workload, the kill also blocks that workload at egress, so that
+      it cannot reach destinations outside the mesh even without a token.
+    spec_ref: "Revocation and kill switch > What can be revoked > A kill is an ordered procedure"
+    spec_lines: [1764, 1764]
+    kind: behaviour
+    components: [egress, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Kill a workload, then from inside one of its pods open a connection to an external host that
+      was reachable before the kill. The connection is refused at the egress control.
+    security_critical: true
+    notes: "The roadmap names no phase for the egress block; see REV-Q17."
+  - id: "REV-033"
+    title: "A killed workload's compatibility key stops working within one 60-second lease"
+    statement: >-
+      A compatibility key that belongs to a killed workload stops working within one lease, and a
+      lease is 60 seconds, whatever nominal lifetime the key has left.
+    spec_ref: "Revocation and kill switch > What can be revoked > A kill is an ordered procedure"
+    spec_lines: [1764, 1764]
+    kind: limit
+    components: [pep, vault, revocation]
+    phase: "2"
+    edition: core
+    tunables:
+      compatibilityKeyLease: "60 seconds"
+    verification: >-
+      Issue a compatibility key to a workload, kill the workload and keep calling an LLM route
+      with the key from a gateway that did not receive the push. The last successful call is no
+      later than 60 seconds after the kill commit.
+    security_critical: true
+    notes: "Phase is an assumption; see REV-Q17. The lease mechanism is described at line 1106."
+  - id: "REV-034"
+    title: "No request crosses regions"
+    statement: >-
+      A request is served entirely within the region where it entered. No request is routed from
+      one region to another.
+    spec_ref: "Revocation and kill switch > Across clusters > paragraph 1"
+    spec_lines: [1768, 1768]
+    kind: invariant
+    components: [deployment, pep]
+    phase: "2"
+    edition: both
+    verification: >-
+      In a two-region deployment, inspect the route and backend configuration of every enforcement
+      point and a week of traces: no route names a backend or trust service in another region and
+      no trace has spans in two regions.
+    security_critical: false
+  - id: "REV-035"
+    title: "Each cluster runs its own Revocation service"
+    statement: >-
+      Every cluster has a Revocation service of its own; gateways in a cluster are served by that
+      cluster's service, not by one in another cluster.
+    spec_ref: "Revocation and kill switch > Across clusters > paragraph 1"
+    spec_lines: [1768, 1768]
+    kind: deployment
+    components: [revocation, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      In each cluster list the Revocation service deployment and the stream endpoint configured
+      on each gateway: every gateway points at the service in its own cluster.
+    security_critical: true
+  - id: "REV-036"
+    title: "A global tier ties the clusters' Revocation services together so that a kill crosses clusters"
+    statement: >-
+      A kill, unlike a request, crosses clusters and regions. A global tier links the per-cluster
+      Revocation services and carries entries between them.
+    spec_ref: "Revocation and kill switch > Across clusters > paragraph 1"
+    spec_lines: [1768, 1768]
+    kind: behaviour
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      With the global tier deployed across two clusters, issue a kill in the first and read the
+      list in the second: the entry is present there and its gateways deny the revoked identity.
+    security_critical: true
+  - id: "REV-037"
+    title: "The global tier is the Enterprise component behind multi-cluster revocation"
+    statement: >-
+      Multi-cluster revocation is delivered by the global tier, and the global tier is part of the
+      Enterprise edition. The Core edition delivers revocation within a cluster.
+    spec_ref: "Revocation and kill switch > Across clusters > paragraph 2"
+    spec_lines: [1770, 1770]
+    kind: deployment
+    components: [revocation, docs]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Inspect the Core build and its documentation: it contains no global tier component and
+      states that revocation is per cluster. The Enterprise distribution contains the global tier.
+    security_critical: false
+  - id: "REV-038"
+    title: "Without the global tier there is no channel between clusters"
+    statement: >-
+      A deployment that does not run the global tier has no revocation channel between its
+      clusters; a kill issued in one cluster is not carried to any other.
+    spec_ref: "Revocation and kill switch > Across clusters > paragraph 2"
+    spec_lines: [1770, 1770]
+    kind: residual_risk
+    components: [revocation, docs]
+    phase: "n/a"
+    edition: core
+    verification: >-
+      In a two-cluster Core deployment, issue a kill in the first cluster and confirm the revoked
+      identity is still served in the second. The deployment documentation states this exposure.
+    security_critical: true
+  - id: "REV-039"
+    title: "Without the global tier each cluster's Revocation service is the authority for its own list"
+    statement: >-
+      In a deployment without the global tier, the Revocation service of each cluster is the
+      authority for that cluster's revocation list.
+    spec_ref: "Revocation and kill switch > Across clusters > paragraph 2"
+    spec_lines: [1770, 1770]
+    kind: behaviour
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      In a Core cluster, issue a kill and observe that the entry is numbered, signed and served
+      as fresh by the cluster's own service with no dependency on any external list.
+    security_critical: true
+  - id: "REV-040"
+    title: "Without the global tier freshness is measured against the cluster's own list"
+    statement: >-
+      In a deployment without the global tier, a node's freshness is measured against the list of
+      its own cluster's Revocation service.
+    spec_ref: "Revocation and kill switch > Across clusters > paragraph 2"
+    spec_lines: [1770, 1770]
+    kind: behaviour
+    components: [revocation, pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      In a Core cluster with a healthy Revocation service, every gateway reports the Fresh state
+      and serves high-impact calls although no global tier exists.
+    security_critical: true
+  - id: "REV-041"
+    title: "Without the global tier a kill must be issued in every cluster it should reach"
+    statement: >-
+      In a deployment without the global tier, an operator who wants a kill to hold in several
+      clusters issues it separately in each of them.
+    spec_ref: "Revocation and kill switch > Across clusters > paragraph 2"
+    spec_lines: [1770, 1770]
+    kind: process
+    components: [operations, docs, revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      The kill runbook for Core deployments contains a step that issues the kill in every cluster
+      and a check that each cluster's list holds the entry.
+    security_critical: true
+  - id: "REV-042"
+    title: "The cross-cluster rules and partition mode describe only a deployment that has the global tier"
+    statement: >-
+      The cross-cluster rules of this section (list of record, accept-anywhere, the two carrying
+      paths, gap resync, global freshness, cluster degradation) and partition mode apply to a
+      deployment that runs the global tier, and are not claimed for one that does not.
+    spec_ref: "Revocation and kill switch > Across clusters > paragraph 2"
+    spec_lines: [1770, 1770]
+    kind: claim
+    components: [docs, revocation]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The Core documentation and the conformance matrix mark the cross-cluster and partition-mode
+      tests as Enterprise only and do not list them as passing for Core.
+    security_critical: false
+  - id: "REV-043"
+    title: "The global tier holds the list of record"
+    statement: >-
+      Where the global tier is deployed, its copy of the revocation list is the list of record
+      for all clusters.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 1"
+    spec_lines: [1772, 1772]
+    kind: invariant
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Make a cluster's local list diverge from the global list in a test, then reconnect: the
+      cluster converges on the global list's entries and sequence, and never the reverse.
+    security_critical: true
+  - id: "REV-044"
+    title: "The global tier runs in at least three regions"
+    statement: >-
+      The global tier is deployed in at least three regions.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 1"
+    spec_lines: [1772, 1772]
+    kind: deployment
+    components: [revocation, deployment]
+    phase: "2"
+    edition: enterprise
+    tunables:
+      globalTierRegions: "at least three"
+    verification: >-
+      List the global tier's replicas and their regions: three or more distinct regions hold one.
+      Take one region offline and confirm the tier keeps accepting and serving entries.
+    security_critical: true
+  - id: "REV-045"
+    title: "The global tier assigns every entry a global sequence number"
+    statement: >-
+      The global tier gives each revocation entry a sequence number that is global across
+      clusters.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 1"
+    spec_lines: [1772, 1772]
+    kind: interface
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Issue kills concurrently in three clusters and read the global list: every entry has a
+      distinct global sequence number and all clusters see the same number for the same entry.
+    security_critical: true
+  - id: "REV-046"
+    title: "Entries are signed with the revocation key, which only the Revocation services can use"
+    statement: >-
+      Revocation entries are signed with the revocation key. Only the Revocation services are able
+      to use that key; no other workload identity can sign with it.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 1"
+    spec_lines: [1772, 1772]
+    kind: invariant
+    components: [revocation, key-manager]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Verify every list entry against the revocation key. From the controller's identity, the
+      Token Service's identity and a gateway's identity, request a signature with the revocation
+      key from the key manager: each request is refused and logged.
+    security_critical: true
+    notes: "The key-use restriction itself is also stated for all editions under key management (line 1894)."
+  - id: "REV-047"
+    title: "A kill is accepted in any cluster and applied there at once"
+    statement: >-
+      Any cluster accepts a kill. The cluster that receives it applies it to its own gateways and
+      Token Service immediately, without waiting for the global tier.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 2"
+    spec_lines: [1774, 1774]
+    kind: behaviour
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Add 3 seconds of delay on the link to the global tier, issue a kill in a cluster and measure
+      the first deny at its gateways: it meets the in-cluster figure of under 1 second and does
+      not wait for the tier's acknowledgement.
+    security_critical: true
+  - id: "REV-048"
+    title: "The receiving cluster forwards the kill to the global tier"
+    statement: >-
+      The cluster that receives a kill forwards the entry to the global tier.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 2"
+    spec_lines: [1774, 1774]
+    kind: behaviour
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Issue a kill in one cluster and read the global list: the entry is present with a global
+      sequence number and names the cluster that received it.
+    security_critical: true
+  - id: "REV-049"
+    title: "If the global tier is unreachable the kill still holds locally and is queued"
+    statement: >-
+      When the receiving cluster cannot reach the global tier, the kill remains in force in that
+      cluster and is queued for delivery to the tier.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 2"
+    spec_lines: [1774, 1774]
+    kind: behaviour
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Block the link to the global tier, issue a kill and confirm local gateways deny the revoked
+      identity. Restore the link: the queued entry reaches the global list and other clusters
+      without being issued again.
+    security_critical: true
+    notes: "Queue durability and ordering are not stated; see REV-Q8."
+  - id: "REV-050"
+    title: "The operator is told when a kill is not yet global"
+    statement: >-
+      When a kill has been applied locally but has not reached the global tier, the operator who
+      issued it is told that it is not yet global.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 2"
+    spec_lines: [1774, 1774]
+    kind: interface
+    components: [revocation, cli, console]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Block the link to the global tier and issue a kill through the API, the CLI and the console:
+      each response states that the kill is local only and not yet global. With the link up the
+      statement is absent.
+    security_critical: true
+    notes: "The form of the notice is not specified; see REV-Q9."
+  - id: "REV-051"
+    title: "Each cluster holds an authenticated stream to the global tier over mTLS between federated SPIFFE trust domains"
+    statement: >-
+      The Revocation service of each cluster keeps an authenticated stream open to the global
+      tier. The stream uses mutual TLS between federated SPIFFE trust domains.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 3"
+    spec_lines: [1776, 1776]
+    kind: interface
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Capture the connection from a cluster's Revocation service to the global tier: both sides
+      present SVIDs from different trust domains and each validates the other against the
+      federated bundle. A peer with an SVID from an unfederated trust domain is rejected.
+    security_critical: true
+  - id: "REV-052"
+    title: "Each cluster also pulls from the global tier by sequence number every second"
+    statement: >-
+      In addition to the stream, the Revocation service of each cluster pulls entries from the
+      global tier by sequence number once every second.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 3"
+    spec_lines: [1776, 1776]
+    kind: behaviour
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    tunables:
+      globalPullInterval: "every second"
+    verification: >-
+      Observe a cluster's requests to the global tier for 60 seconds while the stream is healthy:
+      about 60 pull requests are made, each naming the highest sequence number the cluster holds.
+    security_critical: true
+  - id: "REV-053"
+    title: "A lost push from the global tier is repaired by the next pull"
+    statement: >-
+      An entry that fails to arrive over the stream from the global tier is obtained by the next
+      pull, so a single lost push delays the entry by no more than the pull interval.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 3"
+    spec_lines: [1776, 1776]
+    kind: behaviour
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Drop one pushed entry on the stream to a cluster with a fault injector, leaving pulls
+      working. The cluster holds the entry within the next one-second pull and its gateways deny
+      the revoked identity inside the 5-second cross-cluster figure.
+    security_critical: true
+  - id: "REV-054"
+    title: "A sequence gap forces a full signed snapshot before the cluster serves as fresh"
+    statement: >-
+      A cluster that sees a global sequence number it cannot connect to the sequence it holds
+      takes a complete, signed snapshot of the list, and does not present itself to its gateways
+      as fresh again until it has.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 4"
+    spec_lines: [1778, 1778]
+    kind: behaviour
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Deliver entry N+2 to a cluster that holds N and withhold N+1. The cluster stops advancing
+      the fresh state in its heartbeat, requests a snapshot, verifies its signature and only then
+      resumes fresh heartbeats. A snapshot with a bad signature is rejected and the cluster stays
+      not fresh.
+    security_critical: true
+  - id: "REV-055"
+    title: "The cluster heartbeat carries the global sequence number the cluster has reached"
+    statement: >-
+      Where the global tier is deployed, freshness is measured against the global list: the
+      heartbeat a cluster's Revocation service sends its gateways states the global sequence
+      number that cluster has reached.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 5"
+    spec_lines: [1780, 1780]
+    kind: interface
+    components: [revocation, pep]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Decode a heartbeat at a gateway: it contains a global sequence number equal to the highest
+      contiguous global entry the cluster holds, and the value is covered by the signature.
+    security_critical: true
+  - id: "REV-056"
+    title: "The cluster heartbeat carries the age of its last contact with the global tier"
+    statement: >-
+      The heartbeat a cluster's Revocation service sends its gateways states how long ago that
+      cluster last had contact with the global tier.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 5"
+    spec_lines: [1780, 1780]
+    kind: interface
+    components: [revocation, pep]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Block a cluster's link to the global tier and decode successive heartbeats at a gateway: the
+      age-of-last-contact field rises by about one second per heartbeat and is covered by the
+      signature. On reconnection it returns to near zero.
+    security_critical: true
+  - id: "REV-057"
+    title: "Past 5 seconds of global staleness the whole cluster follows the degradation ladder"
+    statement: >-
+      When a cluster's contact with the global tier is more than 5 seconds old, every node in
+      that cluster follows the degradation ladder, even though each node can still hear its own
+      cluster's Revocation service.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 6"
+    spec_lines: [1782, 1782]
+    kind: behaviour
+    components: [revocation, pep, engine]
+    phase: "2"
+    edition: enterprise
+    tunables:
+      globalStalenessBudget: "5 seconds"
+    verification: >-
+      Block a cluster's link to the global tier while leaving in-cluster heartbeats healthy. From
+      5 seconds after the last contact, every gateway in the cluster refuses high-impact calls and
+      new delegations and still serves model routes and read-only tools.
+    security_critical: true
+    notes: "How the cluster moves through the later rungs is not stated; see REV-Q6."
+  - id: "REV-058"
+    title: "An alert fires at 2.5 seconds of global staleness"
+    statement: >-
+      An alert is raised when a cluster's contact with the global tier is 2.5 seconds old.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 6"
+    spec_lines: [1782, 1782]
+    kind: limit
+    components: [revocation, operations]
+    phase: "2"
+    edition: enterprise
+    tunables:
+      globalStalenessAlert: "2.5 seconds"
+    verification: >-
+      Block a cluster's link to the global tier and record alert times: the global-staleness alert
+      for that cluster fires at 2.5 seconds after the last contact, before any call is refused.
+    security_critical: false
+  - id: "REV-059"
+    title: "An entry for a workload, user, tool, backend or tenant is lifted only by an entry two people signed"
+    statement: >-
+      Lifting is deliberately slower than killing. A revocation entry for a workload, a user, a
+      tool, a backend or a tenant is lifted only by a further list entry that carries the
+      signatures of two people.
+    spec_ref: "Revocation and kill switch > Across clusters > bullet 7"
+    spec_lines: [1784, 1784]
+    kind: invariant
+    components: [revocation]
+    phase: "2"
+    edition: both
+    verification: >-
+      For each of the five entry types submit a lift signed by one person, a lift signed twice by
+      the same person, and a lift signed by two distinct people. Only the third is accepted; after
+      the first two the entry is still enforced at gate 2 and at the Token Service.
+    security_critical: true
+    notes: "Stated among the global-tier rules; line 1854 states a wider form for every edition (REV-125). See REV-Q14."
+  - id: "REV-060"
+    title: "A node that cannot hear the Revocation service gives up capability in steps, most dangerous first"
+    statement: >-
+      A node that cannot hear the Revocation service neither stops all traffic at once nor carries
+      on unchanged. It withdraws capability in stages as staleness grows, and the most dangerous
+      capabilities are withdrawn first.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > paragraph 1"
+    spec_lines: [1788, 1788]
+    kind: invariant
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Cut a gateway off from the Revocation service and probe it once a second with a model call,
+      a read-only tool call, an additive internal write and a high-impact call. High-impact calls
+      are refused first, writes later, and model and read-only calls last; at no point before 5
+      seconds is everything refused, and at no point after 5 seconds is a high-impact call served.
+    security_critical: true
+  - id: "REV-061"
+    title: "The Revocation service sends a heartbeat every second"
+    statement: >-
+      The Revocation service sends a heartbeat to the nodes it serves once every second.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > paragraph 2"
+    spec_lines: [1790, 1790]
+    kind: limit
+    components: [revocation]
+    phase: "0"
+    edition: core
+    tunables:
+      heartbeatInterval: "every second"
+    verification: >-
+      Record heartbeats at a connected gateway for 10 minutes: about 600 arrive and the gap
+      between consecutive heartbeats stays close to 1 second.
+    security_critical: true
+  - id: "REV-062"
+    title: "The heartbeat carries a freshness timestamp signed with a key the controller cannot use"
+    statement: >-
+      Each heartbeat carries a freshness timestamp. The timestamp is signed with a key that the
+      controller is unable to use, so a compromised controller cannot forge a fresh heartbeat.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > paragraph 2"
+    spec_lines: [1790, 1790]
+    kind: invariant
+    components: [revocation, key-manager, controller, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      From the controller's workload identity request a signature with the freshness key: the key
+      manager refuses. Send a gateway a heartbeat signed with a controller-held key, and one with
+      a valid signature and an altered timestamp: the gateway rejects both and its staleness keeps
+      rising.
+    security_critical: true
+  - id: "REV-063"
+    title: "Ladder: under 2.5 s of staleness a gateway is Fresh and refuses nothing"
+    statement: >-
+      A gateway whose staleness is under 2.5 s is in the Fresh state. Everything runs and nothing
+      is refused on account of freshness.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > ladder table > Under 2.5 s"
+    spec_lines: [1794, 1794]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    tunables:
+      freshBelow: "2.5 s"
+    verification: >-
+      Delay heartbeats to a gateway by 2 seconds. The gateway reports Fresh, serves a high-impact
+      call and a new delegation, and raises no freshness alert.
+    security_critical: false
+  - id: "REV-064"
+    title: "Ladder: at 2.5 s of staleness a gateway enters Warning, alerts and still refuses nothing"
+    statement: >-
+      At 2.5 s of staleness a gateway enters the Warning state and an alert fires, this being half
+      of the staleness budget. Everything still runs and nothing is refused.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > ladder table > 2.5 s"
+    spec_lines: [1795, 1795]
+    kind: behaviour
+    components: [pep, engine, operations]
+    phase: "1"
+    edition: core
+    tunables:
+      warningAt: "2.5 s"
+    verification: >-
+      Stop heartbeats to a gateway. At 2.5 seconds its state reads Warning and an alert naming the
+      gateway is raised; a high-impact call sent at 3 seconds is still served.
+    security_critical: false
+  - id: "REV-065"
+    title: "At 5 s a Restricted gateway serves model routes, read-only tools and additive internal writes on live trees"
+    statement: >-
+      At 5 s of staleness a gateway enters the Restricted state. It continues to serve model
+      routes, read-only tools, and additive internal writes on delegation trees that were already
+      live.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > ladder table > 5 s > What still runs"
+    spec_lines: [1796, 1796]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    tunables:
+      restrictedAt: "5 s"
+    verification: >-
+      Stop heartbeats to a gateway and, at 10 seconds, send on a tree started before the outage a
+      model call, a read-only tool call and an additive write to an internal record. All three
+      are served and their receipts record the Restricted state.
+    security_critical: false
+    notes: "The table qualifies the list with 'on trees that are already live'; whether that qualifier covers model routes and read-only tools as well as additive writes is not explicit."
+  - id: "REV-066"
+    title: "Ladder: at 5 s a Restricted gateway refuses high-impact calls and new delegations"
+    statement: >-
+      From 5 s of staleness a gateway in the Restricted state refuses every high-impact call and
+      every new delegation.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > ladder table > 5 s > What is refused"
+    spec_lines: [1796, 1796]
+    kind: behaviour
+    components: [pep, engine, token-service]
+    phase: "1"
+    edition: core
+    tunables:
+      restrictedAt: "5 s"
+    verification: >-
+      Stop heartbeats to a gateway. From 5 seconds onward send a call in each high-impact action
+      class and a request that would start a new delegation: every one is refused, none reaches a
+      backend, and no dispatch intent is written for them.
+    security_critical: true
+    notes: "This section gives no status code; line 409 gives 503 with Retry-After for a stale node."
+  - id: "REV-067"
+    title: "Ladder: at 30 s the state is Sustained partition and the on-call operator is paged with the runbook"
+    statement: >-
+      At 30 s of staleness the state becomes Sustained partition. The on-call operator is paged
+      and the page carries the runbook. What runs and what is refused are the same as in the
+      Restricted state.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > ladder table > 30 s"
+    spec_lines: [1797, 1797]
+    kind: behaviour
+    components: [pep, engine, operations]
+    phase: "1"
+    edition: core
+    tunables:
+      sustainedPartitionAt: "30 s"
+    verification: >-
+      Stop heartbeats to a gateway. At 30 seconds a page reaches the on-call rotation and contains
+      a link to the revocation-partition runbook; a read-only tool call is still served and a
+      high-impact call is still refused.
+    security_critical: false
+  - id: "REV-068"
+    title: "At 15 minutes a Contained gateway serves only model routes and read-only tools on live trees"
+    statement: >-
+      At 15 minutes of staleness a gateway enters the Contained state. It serves model routes and
+      read-only tools only on trees that are already live, and for each tree only until that
+      tree's record expires.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > ladder table > 15 minutes > What still runs"
+    spec_lines: [1798, 1798]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    tunables:
+      containedAt: "15 minutes"
+    verification: >-
+      Keep a gateway cut off for 16 minutes with one live tree. A model call and a read-only tool
+      call on that tree are served; after the tree's record expires the same calls are refused.
+    security_critical: true
+  - id: "REV-069"
+    title: "Ladder: at 15 minutes a Contained gateway refuses every write and every new tree"
+    statement: >-
+      From 15 minutes of staleness a gateway in the Contained state refuses every write, including
+      additive internal writes, and refuses to start any new tree.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > ladder table > 15 minutes > What is refused"
+    spec_lines: [1798, 1798]
+    kind: behaviour
+    components: [pep, engine, token-service]
+    phase: "1"
+    edition: core
+    tunables:
+      containedAt: "15 minutes"
+    verification: >-
+      Keep a gateway cut off for 16 minutes. An additive internal write on a live tree is refused,
+      and a new request at entry that would start a tree is refused.
+    security_critical: true
+  - id: "REV-070"
+    title: "The staleness budget is longer where the path is slower, and an alert always fires at half of it"
+    statement: >-
+      The staleness budget of an enforcement mode is longer where the mode learns of a kill by a
+      slower path. In every mode an alert fires when staleness reaches half of that mode's budget.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > sentence before the mode table"
+    spec_lines: [1800, 1800]
+    kind: invariant
+    components: [pep, sidecar, middleware-adapter, hook-daemon, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      For each enforcement mode read the configured budget and alert threshold: the alert
+      threshold equals exactly half the budget (2.5 s of 5 s, 30 s of 60 s, 7.5 minutes of 15
+      minutes), and an induced outage raises the alert at that time.
+    security_critical: false
+  - id: "REV-071"
+    title: "Gateway and boundary sidecar on the stream learn of a kill by push with a pull every second behind it"
+    statement: >-
+      A gateway, and a boundary sidecar that is on the stream, learn of a kill by push. A pull
+      once every second runs behind the push as a second path.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > mode table > Gateway and boundary sidecar on the stream"
+    spec_lines: [1804, 1804]
+    kind: behaviour
+    components: [pep, sidecar, revocation]
+    phase: "0"
+    edition: core
+    tunables:
+      streamPullInterval: "every second"
+    verification: >-
+      At a gateway, block the push stream and leave the pull endpoint reachable, then issue a
+      kill: the gateway holds the entry within about one second through the pull. The gateway's
+      request log shows one pull per second while the stream is healthy.
+    security_critical: true
+    notes: "The boundary sidecar itself arrives in Phase 4. The Enforcement modes table (line 335) names only the stream for the gateway; see REV-Q5."
+  - id: "REV-072"
+    title: "Gateway and boundary sidecar on the stream: staleness budget 5 s, alert at 2.5 s"
+    statement: >-
+      For a gateway and for a boundary sidecar on the stream the staleness budget is 5 s and the
+      alert fires at 2.5 s.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > mode table > Gateway and boundary sidecar on the stream"
+    spec_lines: [1804, 1804]
+    kind: limit
+    components: [pep, sidecar]
+    phase: "1"
+    edition: core
+    tunables:
+      stalenessBudget: "5 s"
+      alertAt: "2.5 s"
+    verification: >-
+      Stop heartbeats to a gateway and to a boundary sidecar on the stream. Each raises its alert
+      at 2.5 s and refuses high-impact calls from 5 s.
+    security_critical: true
+  - id: "REV-073"
+    title: "A sidecar that pulls: pull every 10 s, staleness budget 60 s, alert at 30 s"
+    statement: >-
+      A sidecar that is not on the stream pulls the revocation list every 10 s. Its staleness
+      budget is 60 s and its alert fires at 30 s.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > mode table > Sidecar that pulls"
+    spec_lines: [1805, 1805]
+    kind: limit
+    components: [sidecar, revocation]
+    phase: "4"
+    edition: core
+    tunables:
+      pullInterval: "10 s"
+      stalenessBudget: "60 s"
+      alertAt: "30 s"
+    verification: >-
+      Observe a pulling sidecar: it requests the list every 10 s. Block its pulls: an alert fires
+      at 30 s, and from 60 s it refuses high-impact calls and new delegations.
+    security_critical: true
+    notes: "The rungs beyond the budget are not defined for this mode; see REV-Q4."
+  - id: "REV-074"
+    title: "Middleware and hook daemon: pull every 10 s, staleness budget 15 minutes, alert at 7.5 minutes"
+    statement: >-
+      A middleware adapter and a hook daemon pull the revocation list every 10 s. Their staleness
+      budget is 15 minutes and their alert fires at 7.5 minutes.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > mode table > Middleware and hook daemon"
+    spec_lines: [1806, 1806]
+    kind: limit
+    components: [middleware-adapter, hook-daemon, revocation]
+    phase: "4"
+    edition: core
+    tunables:
+      pullInterval: "10 s"
+      stalenessBudget: "15 minutes"
+      alertAt: "7.5 minutes"
+    verification: >-
+      Observe a middleware adapter and a hook daemon: each requests the list every 10 s. Block
+      their pulls: each raises an alert at 7.5 minutes and changes behaviour at 15 minutes as in
+      REV-075.
+    security_critical: true
+  - id: "REV-075"
+    title: "Past 15 minutes of staleness middleware and hook daemons deny where they would have asked"
+    statement: >-
+      Once a middleware adapter or a hook daemon has been stale for 15 minutes, every decision
+      that would have been a request for confirmation becomes a denial.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > mode table > Middleware and hook daemon"
+    spec_lines: [1806, 1806]
+    kind: behaviour
+    components: [middleware-adapter, hook-daemon, engine]
+    phase: "4"
+    edition: core
+    tunables:
+      denyInsteadOfAskAfter: "15 minutes"
+    verification: >-
+      Take an action for which policy returns ask. With a fresh node the user is prompted. With
+      pulls blocked for more than 15 minutes the same action is denied with no prompt, and the
+      receipt records the stale state as the reason.
+    security_critical: true
+  - id: "REV-076"
+    title: "The staleness detector separates three cases"
+    statement: >-
+      The detector distinguishes three situations because each has a different remedy: a single
+      node that cannot reach its cluster's Revocation service, a cluster whose Revocation service
+      is down, and a cluster that cannot reach the global tier.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > detector paragraph"
+    spec_lines: [1808, 1808]
+    kind: behaviour
+    components: [revocation, operations]
+    phase: "1"
+    edition: both
+    verification: >-
+      Inject each fault in turn (isolate one gateway; stop all Revocation replicas in a cluster;
+      block a cluster's link to the global tier). The alert raised names the correct case each
+      time and no two faults raise the same case.
+    security_critical: false
+    notes: "The third case exists only with the global tier (Enterprise, Phase 2)."
+  - id: "REV-077"
+    title: "A node that alone cannot reach its cluster's Revocation service drains and restarts"
+    statement: >-
+      When one node cannot reach its cluster's Revocation service while other nodes can, that
+      node drains its traffic and restarts.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > detector paragraph"
+    spec_lines: [1808, 1808]
+    kind: behaviour
+    components: [pep, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Isolate one gateway of several from the Revocation service. That gateway is removed from
+      load balancing, drains and is restarted; the other gateways keep serving in the Fresh state.
+    security_critical: true
+  - id: "REV-078"
+    title: "When a cluster's Revocation service is down its replicas fail over"
+    statement: >-
+      When the Revocation service of a cluster is down, the remedy is failover among its replicas.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > detector paragraph"
+    spec_lines: [1808, 1808]
+    kind: behaviour
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Stop the replica that is serving the heartbeat. Another replica takes over and gateways
+      receive signed heartbeats again before any gateway reaches the 5 s Restricted threshold.
+    security_critical: true
+  - id: "REV-079"
+    title: "A cluster that cannot reach the global tier is treated as partitioned"
+    statement: >-
+      A cluster that cannot reach the global tier is classified as partitioned, and the rules of
+      partition mode govern what may be done about it.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > detector paragraph"
+    spec_lines: [1808, 1808]
+    kind: behaviour
+    components: [revocation, operations]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Block a cluster's link to the global tier: the detector reports the cluster as partitioned,
+      does not drain nodes or fail over replicas, and the page offers partition mode as a remedy.
+    security_critical: false
+  - id: "REV-080"
+    title: "The Revocation service runs at least three replicas across zones"
+    statement: >-
+      The Revocation service of a cluster runs with at least three replicas, placed in different
+      zones.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > closing paragraph"
+    spec_lines: [1810, 1810]
+    kind: deployment
+    components: [revocation, deployment]
+    phase: "0"
+    edition: core
+    tunables:
+      revocationReplicas: "at least three"
+    verification: >-
+      List the Revocation service pods and their zones: at least three replicas exist and at
+      least three zones are represented. Remove one zone and confirm heartbeats and kills continue.
+    security_critical: true
+  - id: "REV-081"
+    title: "The Revocation service runs on reserved capacity and separate listeners"
+    statement: >-
+      The Revocation service runs on capacity reserved for it and is served on listeners separate
+      from those that carry other traffic, so that load elsewhere cannot starve it.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > closing paragraph"
+    spec_lines: [1810, 1810]
+    kind: deployment
+    components: [revocation, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the deployment: the Revocation pods have guaranteed resource reservations and their
+      endpoints are on listeners not shared with request traffic. Saturate the request listeners
+      of the gateways with load and confirm heartbeats and a drill kill still meet their figures.
+    security_critical: true
+  - id: "REV-082"
+    title: "The push and pull paths of the Revocation service fail independently"
+    statement: >-
+      The push path and the pull path of the Revocation service share no single point of failure:
+      a fault that stops one leaves the other working.
+    spec_ref: "Revocation and kill switch > Freshness and the degradation ladder > closing paragraph"
+    spec_lines: [1810, 1810]
+    kind: invariant
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Break the push stream endpoint and confirm gateways stay fresh and receive a kill through
+      pulls. Then restore it, break the pull endpoint and confirm the same through the stream.
+    security_critical: true
+  - id: "REV-083"
+    title: "Two administrators can declare partition mode for a partitioned cluster"
+    statement: >-
+      When a long partition leaves a healthy cluster unable to do high-impact work, partition mode
+      can be declared for that one cluster. The declaration needs two administrators.
+    spec_ref: "Revocation and kill switch > Partition mode > paragraph 1"
+    spec_lines: [1814, 1814]
+    kind: process
+    components: [revocation, operations, console]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      In a partitioned cluster submit a partition-mode declaration signed by one administrator,
+      then one signed by two. The first is refused and the cluster stays Restricted; the second
+      is accepted and applies only to the cluster named.
+    security_critical: true
+    notes: "The administrator role and the threshold for 'long' are not defined; see REV-Q7."
+  - id: "REV-084"
+    title: "Partition mode restores high-impact calls and new delegations for trees that start in the cluster"
+    statement: >-
+      While partition mode is in force, the cluster again serves high-impact calls and new
+      delegations, but only for trees that start in that cluster.
+    spec_ref: "Revocation and kill switch > Partition mode > What it restores"
+    spec_lines: [1816, 1816]
+    kind: behaviour
+    components: [revocation, pep, engine, token-service]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      In a cluster Restricted by loss of the global tier, declare partition mode. A new request at
+      entry starts a tree and its high-impact call is served; before the declaration the same
+      request was refused.
+    security_critical: true
+  - id: "REV-085"
+    title: "In partition mode the cluster treats its own list as authoritative for those trees"
+    statement: >-
+      In partition mode the cluster treats its own revocation list, rather than the global list,
+      as authoritative for the trees that start in it. Kills on the local list remain enforced.
+    spec_ref: "Revocation and kill switch > Partition mode > What it restores"
+    spec_lines: [1816, 1816]
+    kind: behaviour
+    components: [revocation, pep, token-service]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      In partition mode issue a kill locally: it is enforced at the cluster's gateways within the
+      in-cluster figure, and an identity already on the local list before the partition is still
+      refused.
+    security_critical: true
+  - id: "REV-086"
+    title: "A kill issued in another cluster during the partition is not seen in partition mode"
+    statement: >-
+      A cluster in partition mode cannot learn of a kill issued in another cluster while the
+      partition lasts, and may therefore serve high-impact work for a principal revoked elsewhere.
+      This exposure is the stated price of the mode.
+    spec_ref: "Revocation and kill switch > Partition mode > What it cannot know"
+    spec_lines: [1818, 1818]
+    kind: residual_risk
+    components: [revocation, docs]
+    phase: "n/a"
+    edition: enterprise
+    verification: >-
+      The partition-mode documentation and the declaration screen state this exposure. In a test,
+      revoke a user in cluster A while cluster B is in partition mode: B serves the user until
+      contact returns, and the reconciliation report of REV-092 then lists those actions.
+    security_critical: true
+  - id: "REV-087"
+    title: "The partition-mode exposure is accepted by two named people and recorded"
+    statement: >-
+      The exposure of partition mode is accepted by two named people, and their acceptance is
+      recorded with their identities.
+    spec_ref: "Revocation and kill switch > Partition mode > What it cannot know"
+    spec_lines: [1818, 1818]
+    kind: process
+    components: [revocation, operations, receipt-wal]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      After a declaration read the stored record: it names both people, states the exposure they
+      accepted, carries both signatures and is retrievable after the mode has ended.
+    security_critical: true
+  - id: "REV-088"
+    title: "Every receipt written in partition mode carries a flag"
+    statement: >-
+      Each receipt that a cluster writes while it is in partition mode is marked with a flag that
+      identifies it as written in that mode.
+    spec_ref: "Revocation and kill switch > Partition mode > How it is marked"
+    spec_lines: [1820, 1820]
+    kind: interface
+    components: [pep, engine, receipt-wal]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Collect receipts from a cluster before, during and after partition mode: every receipt
+      timestamped inside the mode carries the flag and none outside it does. The flag is covered
+      by the receipt signature.
+    security_critical: true
+  - id: "REV-089"
+    title: "Security is paged when partition mode starts"
+    statement: >-
+      The security team is paged at the moment partition mode starts in a cluster.
+    spec_ref: "Revocation and kill switch > Partition mode > How it is marked"
+    spec_lines: [1820, 1820]
+    kind: process
+    components: [operations, revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Declare partition mode in a test cluster: a page reaches the security rotation naming the
+      cluster and the two declarers, at the start of the mode and not at its end.
+    security_critical: true
+  - id: "REV-090"
+    title: "Partition mode expires after 4 hours unless two administrators renew it"
+    statement: >-
+      Partition mode ends by itself 4 hours after it was declared or last renewed. Renewing it
+      needs two administrators.
+    spec_ref: "Revocation and kill switch > Partition mode > How it ends"
+    spec_lines: [1822, 1822]
+    kind: limit
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    tunables:
+      partitionModeExpiry: "4 hours"
+    verification: >-
+      Declare partition mode and advance the clock 4 hours with no renewal: the cluster returns to
+      the ladder and refuses high-impact calls. Repeat with a renewal signed by one administrator
+      (refused, mode expires) and by two (accepted, mode continues).
+    security_critical: true
+  - id: "REV-091"
+    title: "Partition mode ends at once when contact with the global tier returns"
+    statement: >-
+      Partition mode ends immediately when the cluster regains contact with the global tier,
+      whatever time remains before its expiry.
+    spec_ref: "Revocation and kill switch > Partition mode > How it ends"
+    spec_lines: [1822, 1822]
+    kind: behaviour
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      Declare partition mode, then restore the link after 10 minutes: the mode's state reads
+      ended, receipts written afterwards carry no partition flag, and the global list is again
+      the authority.
+    security_critical: true
+    notes: "What counts as contact, and whether work is held until the merge completes, is not stated; see REV-Q7."
+  - id: "REV-092"
+    title: "After a partition the lists are merged and a kill from either side wins"
+    statement: >-
+      When partition mode ends through renewed contact, the cluster's list and the global list
+      are merged. A kill present on either side is in force in the merged list.
+    spec_ref: "Revocation and kill switch > Partition mode > How it ends"
+    spec_lines: [1822, 1822]
+    kind: behaviour
+    components: [revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      During a partition kill identity X only in the partitioned cluster and identity Y only in
+      another cluster. After contact returns both X and Y are refused in every cluster.
+    security_critical: true
+    notes: "Treatment of a lift issued on one side is not stated; see REV-Q8."
+  - id: "REV-093"
+    title: "A reconciliation report lists every flagged action taken by a principal the other side had revoked"
+    statement: >-
+      After the merge a reconciliation report is produced. It lists every action flagged as taken
+      in partition mode whose principal had been revoked on the other side of the partition.
+    spec_ref: "Revocation and kill switch > Partition mode > How it ends"
+    spec_lines: [1822, 1822]
+    kind: process
+    components: [revocation, audit-ledger, operations]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      During a partition revoke a user in another cluster and have that user perform three
+      high-impact actions in the partitioned cluster. After the merge the report lists exactly
+      those three receipts and no action by unrevoked principals.
+    security_critical: true
+  - id: "REV-094"
+    title: "Each kill figure is defined by a population, a window and two timestamps"
+    statement: >-
+      Every published kill figure is defined so that it can be falsified: it names the population
+      it is computed over, the time window, and the two timestamps between which it is measured.
+    spec_ref: "Revocation and kill switch > Measuring the kill > paragraph 1"
+    spec_lines: [1826, 1826]
+    kind: process
+    components: [revocation, operations, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      For each figure in the published kill report, the definition beside it states a population,
+      a window and a start and stop timestamp, and the number can be recomputed from the raw drill
+      records using only that definition.
+    security_critical: false
+  - id: "REV-095"
+    title: "A drill revokes a test identity in each cluster every 60 seconds"
+    statement: >-
+      A continuous drill revokes a test identity in every cluster once every 60 seconds.
+    spec_ref: "Revocation and kill switch > Measuring the kill > In-cluster kill"
+    spec_lines: [1830, 1830]
+    kind: process
+    components: [revocation, operations]
+    phase: "0"
+    edition: core
+    tunables:
+      killDrillInterval: "every 60 seconds"
+    verification: >-
+      Read the drill log of each cluster for one hour: about 60 drill revocations per cluster are
+      recorded, one per 60 seconds, each for a test identity and none for a production principal.
+    security_critical: true
+    notes: "How drill entries are lifted or expire is not stated; see REV-Q11."
+  - id: "REV-096"
+    title: "The Revocation API acknowledges a kill only once the entry is durable"
+    statement: >-
+      The Revocation API returns its acknowledgement of a kill only after the entry has been
+      durably committed. It never acknowledges a kill that a crash could lose.
+    spec_ref: "Revocation and kill switch > Measuring the kill > In-cluster kill"
+    spec_lines: [1830, 1830]
+    kind: invariant
+    components: [revocation, state-store]
+    phase: "0"
+    edition: core
+    verification: >-
+      Kill the Revocation service process at random points during 1,000 kill requests. Every
+      request that received an acknowledgement has its entry in the list after restart; no
+      acknowledged entry is missing.
+    security_critical: true
+    notes: "The durable store when PostgreSQL is down is the Receipt WAL (REV-137); see REV-Q10."
+  - id: "REV-097"
+    title: "The in-cluster clock starts at the durable commit and stops at the first deny at each connected gateway"
+    statement: >-
+      The in-cluster kill figure is measured, for each connected gateway, from the durable commit
+      of the entry to the first request that gateway denies for the revoked identity.
+    spec_ref: "Revocation and kill switch > Measuring the kill > In-cluster kill"
+    spec_lines: [1830, 1830]
+    kind: definition
+    components: [revocation, pep]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect a drill record: for each connected gateway it holds the commit timestamp taken at
+      the Revocation service and a first-deny timestamp taken at that gateway, and the published
+      latency equals their difference.
+    security_critical: false
+  - id: "REV-098"
+    title: "The in-cluster percentile is taken over all drill and gateway pairs in a rolling 30 days"
+    statement: >-
+      The 99th percentile of the in-cluster figure is computed over every pair of one drill and
+      one gateway, across a rolling window of 30 days.
+    spec_ref: "Revocation and kill switch > Measuring the kill > In-cluster kill"
+    spec_lines: [1830, 1830]
+    kind: definition
+    components: [revocation, operations]
+    phase: "n/a"
+    edition: n/a
+    tunables:
+      killFigureWindow: "rolling 30 days"
+    verification: >-
+      Recompute the percentile from the raw drill records of the last 30 days, treating each
+      drill and gateway pair as one sample: the result equals the published figure, and a
+      computation over per-drill averages does not.
+    security_critical: false
+  - id: "REV-099"
+    title: "The slowest gateway of each drill is published beside the percentile"
+    statement: >-
+      For every drill the latency of its slowest gateway is published next to the percentile, so
+      that the percentile does not hide a slow node.
+    spec_ref: "Revocation and kill switch > Measuring the kill > In-cluster kill"
+    spec_lines: [1830, 1830]
+    kind: process
+    components: [revocation, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Delay one gateway's stream by 3 seconds for one drill. The published series for that drill
+      shows a slowest-gateway value of about 3 seconds and names the gateway.
+    security_critical: false
+  - id: "REV-100"
+    title: "Disconnected or stale gateways are counted separately and never dropped from the figure"
+    statement: >-
+      A gateway that was disconnected or stale at the time of a drill is reported in a separate
+      count. It is never silently removed from the figure.
+    spec_ref: "Revocation and kill switch > Measuring the kill > In-cluster kill"
+    spec_lines: [1830, 1830]
+    kind: invariant
+    components: [revocation, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Disconnect two of ten gateways for a drill. The published record shows eight measured pairs
+      and a separate count of two disconnected or stale gateways; the total equals the number of
+      gateways registered at the time of the drill.
+    security_critical: true
+  - id: "REV-101"
+    title: "The cross-cluster figure uses the same drill, over all drill and cluster pairs in a rolling 30 days"
+    statement: >-
+      The cross-cluster kill figure of within 5 s is measured with the same drill at every cluster
+      other than the one that issued it. Its percentile is computed over every pair of one drill
+      and one cluster across a rolling 30 days.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Cross-cluster kill"
+    spec_lines: [1831, 1831]
+    kind: definition
+    components: [revocation, operations]
+    phase: "n/a"
+    edition: n/a
+    tunables:
+      crossClusterKill: "within 5 s"
+      killFigureWindow: "rolling 30 days"
+    verification: >-
+      Each drill record holds, for every other cluster, the time from the issuing cluster's commit
+      to the first deny in that cluster. Recompute the percentile from 30 days of those pairs and
+      compare it with the published figure.
+    security_critical: false
+    notes: "The percentile is not named; see REV-Q1."
+  - id: "REV-102"
+    title: "The 60 s mint bound is tested by revoking a tree and showing no token for it is minted afterwards"
+    statement: >-
+      The mint bound of 60 s is the token lifetime. It is tested by revoking a tree and showing
+      that no token for that tree is minted after the revocation.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Mint bound"
+    spec_lines: [1832, 1832]
+    kind: process
+    components: [token-service, revocation]
+    phase: "1"
+    edition: core
+    tunables:
+      mintBound: "60 s"
+    verification: >-
+      In CI revoke a live tree while a client requests exchanges and renewals for it in a loop for
+      120 seconds. The mint log contains no token for that txn with an issue time after the commit.
+    security_critical: true
+  - id: "REV-103"
+    title: "Last mint is measured from the commit to the last token minted, with a target of zero in the issuing cluster"
+    statement: >-
+      The last-mint figure is the time from the durable commit of a kill to the last token minted
+      for the revoked identity. In the cluster where the kill was issued its target is zero: no
+      token is minted after the commit.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Last mint"
+    spec_lines: [1833, 1833]
+    kind: limit
+    components: [token-service, revocation]
+    phase: "1"
+    edition: core
+    tunables:
+      lastMintTargetIssuingCluster: "zero"
+    verification: >-
+      Reconcile the mint log against the revocation list for the drill series: for every drill in
+      the issuing cluster the count of tokens minted for the revoked identity after the commit
+      timestamp is 0.
+    security_critical: true
+  - id: "REV-104"
+    title: "The Token Service reads the revocation list inside the mint transaction"
+    statement: >-
+      The Token Service checks the revocation list within the same transaction in which it mints,
+      so that a commit of a kill and a mint for the same identity cannot interleave in a way that
+      issues a token after the kill.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Last mint"
+    spec_lines: [1833, 1833]
+    kind: invariant
+    components: [token-service, state-store, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run a concurrency test that commits a kill while 1,000 mint requests for the same identity
+      are in flight. Every token issued has a transaction that committed before the kill, and no
+      mint transaction that began after the kill commit succeeds.
+    security_critical: true
+  - id: "REV-105"
+    title: "In another cluster the last-mint figure is the cross-cluster figure"
+    statement: >-
+      In a cluster other than the one where the kill was issued, the last token for the revoked
+      identity is minted no later than the cross-cluster kill figure allows.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Last mint"
+    spec_lines: [1833, 1833]
+    kind: limit
+    components: [token-service, revocation]
+    phase: "2"
+    edition: enterprise
+    tunables:
+      lastMintOtherCluster: "the cross-cluster figure (within 5 s)"
+    verification: >-
+      Issue a kill in cluster A while a client in cluster B requests mints for the same identity.
+      The last token minted in B has an issue time within 5 s of A's commit.
+    security_critical: true
+  - id: "REV-106"
+    title: "Last high-impact dispatch is measured from the commit to the last dispatch intent in the Receipt WAL"
+    statement: >-
+      The last-high-impact-dispatch figure is the time from the durable commit of a kill to the
+      last dispatch intent written for the revoked identity, and it is read from the Receipt WAL.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Last high-impact dispatch"
+    spec_lines: [1834, 1834]
+    kind: definition
+    components: [receipt-wal, revocation]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      For a drill that issues high-impact calls for the test identity, query the Receipt WAL for
+      dispatch intents of that identity and take the latest: the published figure equals its
+      timestamp minus the commit timestamp.
+    security_critical: false
+  - id: "REV-107"
+    title: "Last dispatch is bound by the in-cluster figure at a connected gateway and by the ladder at a stale one"
+    statement: >-
+      At a connected gateway the last high-impact dispatch for a revoked identity falls within
+      the in-cluster kill figure. At a stale gateway it is bounded by the freshness ladder, which
+      refuses high-impact calls once the staleness budget is spent.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Last high-impact dispatch"
+    spec_lines: [1834, 1834]
+    kind: limit
+    components: [pep, engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Issue a kill while the revoked identity sends high-impact calls through one connected and
+      one cut-off gateway. In the Receipt WAL the last intent from the connected gateway is under
+      1 second after the commit at the 99th percentile, and the last intent from the cut-off
+      gateway is no later than 5 s after its last heartbeat.
+    security_critical: true
+  - id: "REV-108"
+    title: "Stream end at a connected gateway: under 1 second from commit to reset of the last open stream"
+    statement: >-
+      At a connected gateway the last open stream of a revoked identity is reset in under 1 second
+      after the durable commit of the kill.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Stream end"
+    spec_lines: [1835, 1835]
+    kind: limit
+    components: [pep, revocation]
+    phase: "0"
+    edition: core
+    tunables:
+      streamEndConnected: "under 1 second"
+    verification: >-
+      Hold five open streams for a test identity on a connected gateway, issue a kill and record
+      the reset time of each: the latest reset is under 1 second after the commit.
+    security_critical: true
+  - id: "REV-109"
+    title: "Stream end at a node that missed the kill: within 60 seconds"
+    statement: >-
+      At a node that did not receive the kill, the last open stream of the revoked identity is
+      reset within 60 seconds of the durable commit.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Stream end"
+    spec_lines: [1835, 1835]
+    kind: limit
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    tunables:
+      streamEndMissedKill: "within 60 seconds"
+    verification: >-
+      Block push and pull to one gateway, hold an open stream on it for a test tree and issue a
+      kill. The stream is reset no later than 60 seconds after the commit.
+    security_critical: true
+    notes: "Depends on the re-authorization of REV-113 and REV-116; see REV-Q12."
+  - id: "REV-110"
+    title: "A fixture backend counts arrivals after the commit, and none arrives later than the last dispatch"
+    statement: >-
+      In the drill a fixture backend counts the calls that reach it after the commit of the kill.
+      No call may reach the backend later than the last high-impact dispatch recorded for the
+      revoked identity.
+    spec_ref: "Revocation and kill switch > Measuring the kill > At the resource"
+    spec_lines: [1836, 1836]
+    kind: process
+    components: [revocation, operations, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Compare the fixture backend's arrival log with the Receipt WAL for each drill: every arrival
+      after the commit matches a dispatch intent, and the latest arrival is not later than the
+      latest intent plus transit time. An arrival with no intent fails the drill.
+    security_critical: true
+  - id: "REV-111"
+    title: "Work a backend accepted before the kill is outside the figure"
+    statement: >-
+      The kill figures do not cover work that a backend had already accepted before the kill. The
+      product does not claim that a kill stops such work.
+    spec_ref: "Revocation and kill switch > Measuring the kill > At the resource"
+    spec_lines: [1836, 1836]
+    kind: claim
+    components: [docs, revocation]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The published definition of the kill figures and the operator documentation state this
+      exclusion. The drill report excludes calls whose dispatch intent precedes the commit.
+    security_critical: true
+  - id: "REV-112"
+    title: "The deployment record states per provider and backend whether an accepted call can be cancelled"
+    statement: >-
+      For every provider and every backend, the deployment record states whether a call that the
+      provider or backend has already accepted can be cancelled.
+    spec_ref: "Revocation and kill switch > Measuring the kill > At the resource"
+    spec_lines: [1836, 1836]
+    kind: process
+    components: [docs, operations, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Compare the deployment record with the configured providers and backends: each has an entry
+      with an explicit cancellable or not-cancellable statement, and a backend without one fails
+      the deployment check.
+    security_critical: false
+  - id: "REV-113"
+    title: "A node takes time from Network Time Security sources (RFC 8915)"
+    statement: >-
+      Because staleness and token expiry depend on clocks, a node obtains its time from Network
+      Time Security sources as defined in RFC 8915, not from unauthenticated time sources.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Time is authenticated"
+    spec_lines: [1838, 1838]
+    kind: deployment
+    components: [pep, engine, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect a node's time configuration: every configured source uses NTS and no plain NTP
+      source is present. Offer the node an unauthenticated NTP response with a shifted time: its
+      clock does not follow it.
+    security_critical: true
+  - id: "REV-114"
+    title: "A node checks its clock against the signed time in every heartbeat"
+    statement: >-
+      A node compares its own clock with the signed time carried in each heartbeat it receives
+      from the Revocation service.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Time is authenticated"
+    spec_lines: [1838, 1838]
+    kind: behaviour
+    components: [pep, engine, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Read a node's clock-skew metric while heartbeats flow: it is updated once per heartbeat and
+      equals local time minus the heartbeat's signed time.
+    security_critical: true
+  - id: "REV-115"
+    title: "A node whose clock differs from the heartbeat by more than 500 ms marks itself stale"
+    statement: >-
+      A node whose clock differs from the signed heartbeat time by more than 500 ms marks itself
+      stale, and the degradation ladder then applies to it.
+    spec_ref: "Revocation and kill switch > Measuring the kill > Time is authenticated"
+    spec_lines: [1838, 1838]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    tunables:
+      clockSkewTolerance: "500 ms"
+    verification: >-
+      Step a gateway's clock by 400 ms: it stays Fresh. Step it by 600 ms in either direction: it
+      reports itself stale although heartbeats still arrive, and it refuses high-impact calls as
+      the ladder prescribes.
+    security_critical: true
+    notes: "The rung a skewed node enters is not stated; see REV-Q6."
+  - id: "REV-116"
+    title: "A node re-authorizes every open stream itself every 60 seconds"
+    statement: >-
+      Because a client cannot present a fresh token in the middle of a stream, the node itself
+      re-authorizes every open stream once every 60 seconds.
+    spec_ref: "Revocation and kill switch > Long-lived streams"
+    spec_lines: [1842, 1842]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    tunables:
+      streamReauthInterval: "every 60 seconds"
+    verification: >-
+      Hold a stream open for 5 minutes and read the node's log: about five re-authorization
+      decisions are recorded for it, roughly 60 seconds apart, with no action by the client.
+    security_critical: true
+  - id: "REV-117"
+    title: "A node re-authorizes every open stream on every policy change"
+    statement: >-
+      A node also re-authorizes every open stream whenever policy changes, without waiting for
+      the next 60-second cycle.
+    spec_ref: "Revocation and kill switch > Long-lived streams"
+    spec_lines: [1842, 1842]
+    kind: behaviour
+    components: [pep, engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Open a stream that current policy allows, then publish a bundle that denies it. The stream
+      is reset when the node activates the bundle, before the next 60-second re-authorization.
+    security_critical: true
+  - id: "REV-118"
+    title: "Stream re-authorization checks the revocation set and policy"
+    statement: >-
+      Each re-authorization of a stream checks the stream against the node's revocation set and
+      against current policy, and ends the stream if either refuses it.
+    spec_ref: "Revocation and kill switch > Long-lived streams"
+    spec_lines: [1842, 1842]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      With push reset disabled by fault injection, add a matching revocation entry to the node's
+      set: the stream ends at the next re-authorization. Separately, change policy to deny the
+      stream's route: the stream ends at re-authorization.
+    security_critical: true
+  - id: "REV-119"
+    title: "Stream re-authorization asks the Token Service, in batches, whether each stream's tree is still live"
+    statement: >-
+      At each re-authorization the node asks the Token Service whether the delegation tree of
+      each open stream is still live. The questions are sent in batches, not one call per stream.
+    spec_ref: "Revocation and kill switch > Long-lived streams"
+    spec_lines: [1842, 1842]
+    kind: behaviour
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Hold 500 streams on one node and capture its calls to the Token Service during one cycle:
+      liveness for all 500 trees is requested in a small number of batched calls. End one tree at
+      the Token Service: its stream is reset at the next cycle and the other 499 continue.
+    security_critical: true
+    notes: "Behaviour when the Token Service does not answer is not stated; see REV-Q12."
+  - id: "REV-120"
+    title: "A stream lives for at most 1 hour"
+    statement: >-
+      No stream stays open for longer than 1 hour. A node ends a stream that reaches that age even
+      if every re-authorization has succeeded.
+    spec_ref: "Revocation and kill switch > Long-lived streams"
+    spec_lines: [1842, 1842]
+    kind: limit
+    components: [pep]
+    phase: "1"
+    edition: core
+    tunables:
+      maxStreamLifetime: "1 hour"
+    verification: >-
+      Hold a permitted stream open with periodic traffic. The node ends it no later than 1 hour
+      after it was opened.
+    security_critical: true
+  - id: "REV-121"
+    title: "A stream on a node that missed a kill ends within 60 seconds"
+    statement: >-
+      A stream that is open on a node which did not receive a kill is ended within 60 seconds,
+      through the node's own re-authorization against the Token Service.
+    spec_ref: "Revocation and kill switch > Long-lived streams"
+    spec_lines: [1842, 1842]
+    kind: limit
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    tunables:
+      streamEndMissedKill: "within 60 seconds"
+    verification: >-
+      Block the revocation push and pull to one node but leave the Token Service reachable. Kill a
+      tree with a stream open on that node: the node learns at re-authorization that the tree is
+      not live and resets the stream within 60 seconds of the commit.
+    security_critical: true
+    notes: "Restates the stream-end figure of REV-109 as a property of re-authorization."
+  - id: "REV-122"
+    title: "Namespace owners may kill inside their namespace"
+    statement: >-
+      A namespace owner is authorized to issue a kill for targets inside their own namespace, and
+      for no target outside it, acting alone.
+    spec_ref: "Revocation and kill switch > Who may kill > bullet 1"
+    spec_lines: [1846, 1846]
+    kind: behaviour
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      As the owner of namespace A, issue a kill for a workload in A (accepted) and for a workload
+      in namespace B (refused, and the refusal is receipted).
+    security_critical: true
+  - id: "REV-123"
+    title: "Users may kill their own delegations"
+    statement: >-
+      A user is authorized to revoke the delegations they started themselves, and no one else's.
+    spec_ref: "Revocation and kill switch > Who may kill > bullet 2"
+    spec_lines: [1848, 1848]
+    kind: behaviour
+    components: [revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      As user U revoke one of U's live trees (accepted, tree stops) and attempt to revoke a tree
+      started by user V (refused).
+    security_critical: true
+  - id: "REV-124"
+    title: "Each user has a page listing active delegations, standing grants and vault connections with a revoke button"
+    statement: >-
+      Every user has a page that lists their active delegations, their standing grants and their
+      vault connections. Each item has a revoke button, and the button writes to the same
+      revocation list that every other kill uses.
+    spec_ref: "Revocation and kill switch > Who may kill > bullet 2"
+    spec_lines: [1848, 1848]
+    kind: interface
+    components: [console, revocation, vault]
+    phase: "1"
+    edition: core
+    verification: >-
+      Sign in as a user with one live tree, one standing grant and one vault connection: the page
+      shows all three and nothing belonging to another user. Press revoke on the tree: an entry
+      appears in the revocation list with that user as owner and gateways deny the tree.
+    security_critical: true
+    notes: "The roadmap names no phase for this page; standing grants and vault connections depend on later phases. See REV-Q17."
+  - id: "REV-125"
+    title: "Anything wider needs two people or the incident-commander role"
+    statement: >-
+      A kill wider than a namespace owner's own namespace or a user's own delegations is accepted
+      only when two people authorize it or when the caller holds the incident-commander role.
+    spec_ref: "Revocation and kill switch > Who may kill > bullet 3"
+    spec_lines: [1850, 1850]
+    kind: behaviour
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Submit a kill for a tenant other than the caller's own (a) signed by one person without the
+      incident-commander role, (b) signed by two people, and (c) by one person holding the
+      incident-commander role. Only (b) and (c) are accepted.
+    security_critical: true
+    notes: "'Wider' and the roles of the two people are not defined; see REV-Q13."
+  - id: "REV-126"
+    title: "The gateway, controller, Token Service and SPIRE cannot be revoked by a kill entry"
+    statement: >-
+      The revocation list does not accept an entry that revokes the gateway, the controller, the
+      Token Service or SPIRE, because carrying out a kill depends on each of them.
+    spec_ref: "Revocation and kill switch > Who may kill > bullet 4"
+    spec_lines: [1852, 1852]
+    kind: invariant
+    components: [revocation, pep, controller, token-service]
+    phase: "0"
+    edition: core
+    verification: >-
+      Submit kill entries naming the SPIFFE IDs of the gateway, the controller, the Token Service
+      and the SPIRE server, with two-person and incident-commander authority. Each is refused and
+      no entry is written; a tenant kill of a namespace containing them does not stop them.
+    security_critical: true
+  - id: "REV-127"
+    title: "Stopping a platform component is a break-glass action needing two platform administrators and a stated reason"
+    statement: >-
+      Stopping the gateway, the controller, the Token Service or SPIRE is a separate break-glass
+      action. It requires two platform administrators and a stated reason.
+    spec_ref: "Revocation and kill switch > Who may kill > bullet 4"
+    spec_lines: [1852, 1852]
+    kind: process
+    components: [operations, revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Attempt the break-glass stop with one platform administrator, with two but no reason, and
+      with two and a reason. Only the last proceeds.
+    security_critical: true
+    notes: "The mechanism is not described; see REV-Q13."
+  - id: "REV-128"
+    title: "A break-glass stop of a platform component pages security and is receipted"
+    statement: >-
+      A break-glass stop of the gateway, the controller, the Token Service or SPIRE pages the
+      security team and is recorded in a receipt.
+    spec_ref: "Revocation and kill switch > Who may kill > bullet 4"
+    spec_lines: [1852, 1852]
+    kind: process
+    components: [operations, receipt-wal]
+    phase: "0"
+    edition: core
+    verification: >-
+      Perform the break-glass stop in a test deployment: a page reaches the security rotation, and
+      a signed receipt exists naming the component, both administrators and the reason.
+    security_critical: true
+  - id: "REV-129"
+    title: "Every revocation entry has an owner and a reason"
+    statement: >-
+      Every entry on the revocation list records an owner and a reason. An entry without either is
+      not accepted.
+    spec_ref: "Revocation and kill switch > Who may kill > closing paragraph"
+    spec_lines: [1854, 1854]
+    kind: interface
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Submit a kill with no owner and one with an empty reason: both are refused. Read any entry
+      on the list: its owner and reason fields are populated.
+    security_critical: false
+  - id: "REV-130"
+    title: "A txn entry expires with its record"
+    statement: >-
+      A revocation entry that names a tree by txn expires when that tree's delegation record
+      expires; it is not kept beyond the life of the record.
+    spec_ref: "Revocation and kill switch > Who may kill > closing paragraph"
+    spec_lines: [1854, 1854]
+    kind: behaviour
+    components: [revocation, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Revoke a tree by txn and advance time past the expiry of its delegation record: the entry is
+      no longer in the active list or the gateways' in-memory sets, and the tree cannot be renewed
+      or used because its record has expired.
+    security_critical: false
+  - id: "REV-131"
+    title: "Any entry other than a txn entry has a review date"
+    statement: >-
+      Every revocation entry that is not a txn entry carries a review date.
+    spec_ref: "Revocation and kill switch > Who may kill > closing paragraph"
+    spec_lines: [1854, 1854]
+    kind: interface
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Submit workload, user, tool, backend and tenant entries without a review date: each is
+      refused or is assigned one, and every stored non-txn entry has a review date field.
+    security_critical: false
+  - id: "REV-132"
+    title: "A non-txn entry stays in force until two people lift it"
+    statement: >-
+      A revocation entry that is not a txn entry remains in force until two people lift it. Its
+      review date does not end it, and neither does the passage of time.
+    spec_ref: "Revocation and kill switch > Who may kill > closing paragraph"
+    spec_lines: [1854, 1854]
+    kind: invariant
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Create a user entry with a review date in the past: it is still enforced. Submit a lift by
+      one person: refused, still enforced. Submit a lift signed by two distinct people: accepted,
+      and the user is served again.
+    security_critical: true
+    notes: "Covers pod_uid and label entries, which line 1784 does not list; see REV-Q14."
+  - id: "REV-133"
+    title: "Lifting an entry reaches every node as fast as the kill did"
+    statement: >-
+      A lift is distributed by the same means as a kill and reaches every node as quickly as the
+      kill did.
+    spec_ref: "Revocation and kill switch > Who may kill > closing paragraph"
+    spec_lines: [1854, 1854]
+    kind: limit
+    components: [revocation, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Lift a drill entry and measure, at each connected gateway, the time from the lift's commit
+      to the first request served for the identity: the distribution meets the in-cluster kill
+      figure of under 1 second at the 99th percentile.
+    security_critical: false
+  - id: "REV-134"
+    title: "Three signals end a user's trees: a pushed event, a poll and expiry"
+    statement: >-
+      A user's delegation trees are ended by any of three signals from the identity provider: an
+      event the provider pushes, a periodic poll of the session, and expiry when neither is
+      available.
+    spec_ref: "Revocation and kill switch > Signals from the identity provider"
+    spec_lines: [1858, 1858]
+    kind: behaviour
+    components: [revocation, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the identity-provider termination test three times, once per signal, against fixture
+      providers that support push, introspection only, and neither. In each run the terminated
+      user's trees stop without any operator action.
+    security_critical: true
+  - id: "REV-135"
+    title: "POST /v1/revocations/idp-events accepts signed session-revocation and user-deactivation events"
+    statement: >-
+      From Phase 1 the endpoint POST /v1/revocations/idp-events accepts signed session-revocation
+      events and signed user-deactivation events from Entra, from Okta and from SCIM lifecycle
+      hooks.
+    spec_ref: "Revocation and kill switch > Signals from the identity provider"
+    spec_lines: [1858, 1858]
+    kind: interface
+    components: [revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      POST a correctly signed session-revocation event and a user-deactivation event in each of
+      the Entra, Okta and SCIM formats to /v1/revocations/idp-events: each is accepted. The same
+      events with an invalid or missing signature are rejected and write nothing to the list.
+    security_critical: true
+    notes: "Signature verification keys and formats are not given in this section; see REV-Q15."
+  - id: "REV-136"
+    title: "The idp-events endpoint accepts security event tokens pushed over HTTP (RFC 8935)"
+    statement: >-
+      The endpoint POST /v1/revocations/idp-events also accepts security event tokens delivered
+      by push over HTTP as defined in RFC 8935.
+    spec_ref: "Revocation and kill switch > Signals from the identity provider"
+    spec_lines: [1858, 1858]
+    kind: interface
+    components: [revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Deliver a signed security event token for a session revocation using RFC 8935 push delivery
+      to the endpoint: it is acknowledged as that RFC requires and the subject is revoked. A token
+      with a bad signature is rejected with the RFC's error response.
+    security_critical: true
+  - id: "REV-137"
+    title: "The idp-events endpoint writes the sub to the revocation list at once"
+    statement: >-
+      On accepting an identity-provider event, the endpoint writes the affected user's sub to the
+      revocation list immediately, with no batching or review step in between.
+    spec_ref: "Revocation and kill switch > Signals from the identity provider"
+    spec_lines: [1858, 1858]
+    kind: behaviour
+    components: [revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      POST a valid user-deactivation event for a user with a live tree and time the result: a sub
+      entry is on the list when the endpoint responds, and connected gateways deny the user's
+      tree within the in-cluster kill figure measured from that write.
+    security_critical: true
+  - id: "REV-138"
+    title: "Where the IdP offers introspection the Token Service checks each live tree's session every 60 seconds"
+    statement: >-
+      Where the identity provider offers token introspection, the Token Service checks every
+      session that has a live tree once every 60 seconds.
+    spec_ref: "Revocation and kill switch > Signals from the identity provider"
+    spec_lines: [1858, 1858]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    tunables:
+      sessionCheck: "every 60 seconds"
+    verification: >-
+      With a fixture provider that supports introspection and no push, revoke a session at the
+      provider. The Token Service's log shows one introspection per live session per 60 seconds,
+      and the user's trees are ended no later than the check that follows the revocation.
+    security_critical: true
+    notes: "Identity and trust (line 539) names this sessionCheckInterval and marks it proposed; see REV-Q15."
+  - id: "REV-139"
+    title: "With no IdP session signal a tree is not renewed past the expiry of the last access token presented"
+    statement: >-
+      Where the identity provider offers neither pushed events nor introspection, the Token
+      Service does not renew a tree beyond the expiry time of the last access token that the
+      tree's session presented.
+    spec_ref: "Revocation and kill switch > Signals from the identity provider"
+    spec_lines: [1858, 1858]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      With a fixture provider that supports neither signal, start a tree from an access token that
+      expires in 10 minutes and present no later token. A renewal requested at 9 minutes succeeds
+      and one requested at 11 minutes is refused.
+    security_critical: true
+  - id: "REV-140"
+    title: "Managing Shared Signals streams and receiving events by polling follow after Release 2"
+    statement: >-
+      Management of Shared Signals streams, and receipt of identity-provider events by polling,
+      are not delivered in Release 2 or earlier; they follow after it.
+    spec_ref: "Revocation and kill switch > Signals from the identity provider"
+    spec_lines: [1858, 1858]
+    kind: non_goal
+    components: [revocation, docs]
+    phase: "post-r2"
+    edition: n/a
+    verification: >-
+      The Release 2 API reference contains no stream-management endpoints and no poll-based event
+      receiver, and the documentation lists both as planned after Release 2.
+    security_critical: false
+  - id: "REV-141"
+    title: "The internal channel is not claimed to be part of that standard"
+    statement: >-
+      The product does not claim that its internal channel for revocation is part of the Shared
+      Signals standard; only the externally facing receipt of events relates to it.
+    spec_ref: "Revocation and kill switch > Signals from the identity provider"
+    spec_lines: [1858, 1858]
+    kind: claim
+    components: [docs, revocation]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The standards-conformance statement in the documentation lists the event endpoint and does
+      not list the internal revocation stream as conforming to that standard.
+    security_critical: false
+    notes: "The antecedents of 'internal channel' and 'that standard' are not explicit; see REV-Q15."
+  - id: "REV-142"
+    title: "With the controller down an operator has three moves that do not need it"
+    statement: >-
+      When the controller is down, an operator can still stop a workload by any of three actions
+      that do not depend on the controller: deleting the workload's SPIRE registration, applying
+      a deny network policy, or scaling the workload to zero.
+    spec_ref: "Revocation and kill switch > When parts are missing > bullet 1"
+    spec_lines: [1862, 1862]
+    kind: process
+    components: [operations, controller, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      Stop the controller in a test cluster and execute each of the three actions from the
+      runbook against a test workload. Each succeeds and stops the workload's calls without any
+      controller process running.
+    security_critical: true
+  - id: "REV-143"
+    title: "With PostgreSQL down kills are still accepted and fanned out"
+    statement: >-
+      When PostgreSQL is unavailable, the Revocation service still accepts kills and still
+      distributes them to the gateways.
+    spec_ref: "Revocation and kill switch > When parts are missing > bullet 2"
+    spec_lines: [1864, 1864]
+    kind: behaviour
+    components: [revocation, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Stop PostgreSQL, issue a kill and observe connected gateways: the kill is acknowledged and
+      the gateways deny the revoked identity within the in-cluster figure.
+    security_critical: true
+    notes: "The Phase 0 behaviour, before the Receipt WAL exists, is not stated; see REV-Q10."
+  - id: "REV-144"
+    title: "With PostgreSQL down each kill is written to the Receipt WAL before it is acknowledged"
+    statement: >-
+      While PostgreSQL is unavailable, every kill is written to the Receipt WAL before the
+      Revocation API acknowledges it.
+    spec_ref: "Revocation and kill switch > When parts are missing > bullet 2"
+    spec_lines: [1864, 1864]
+    kind: invariant
+    components: [revocation, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      With PostgreSQL stopped, make the Receipt WAL unavailable too and issue a kill: no
+      acknowledgement is returned. Restore the WAL only: the kill is acknowledged and a WAL record
+      of the entry exists with a timestamp earlier than the acknowledgement.
+    security_critical: true
+  - id: "REV-145"
+    title: "The acknowledgement says that the database has not stored the kill yet"
+    statement: >-
+      The acknowledgement of a kill accepted while PostgreSQL is unavailable states that the
+      database has not yet stored the entry.
+    spec_ref: "Revocation and kill switch > When parts are missing > bullet 2"
+    spec_lines: [1864, 1864]
+    kind: interface
+    components: [revocation, cli, console]
+    phase: "1"
+    edition: core
+    verification: >-
+      Issue a kill with PostgreSQL stopped and with it running: the first acknowledgement carries
+      the not-yet-stored statement and the second does not.
+    security_critical: false
+    notes: "The form of the statement is not specified; see REV-Q9."
+  - id: "REV-146"
+    title: "A kill accepted while PostgreSQL was down is copied into the list when the store returns"
+    statement: >-
+      When PostgreSQL returns, every kill that was accepted during the outage is copied from the
+      Receipt WAL into the revocation list.
+    spec_ref: "Revocation and kill switch > When parts are missing > bullet 2"
+    spec_lines: [1864, 1864]
+    kind: behaviour
+    components: [revocation, receipt-wal, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Issue three kills with PostgreSQL stopped, restart it, then restart every Revocation
+      replica so that memory is empty. The list in PostgreSQL holds all three entries and
+      gateways still deny the three identities.
+    security_critical: true
+  - id: "REV-147"
+    title: "After a restore from backup the cluster applies every revocation entry recorded after the backup"
+    statement: >-
+      When PostgreSQL has been restored from a backup, the cluster applies every revocation entry
+      that the receipts or the Receipt WAL recorded after the backup was taken.
+    spec_ref: "Revocation and kill switch > When parts are missing > bullet 3"
+    spec_lines: [1866, 1866]
+    kind: behaviour
+    components: [revocation, receipt-wal, state-store, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Take a backup, issue five kills, restore the backup. After the restore procedure completes
+      the list holds all five entries and gateways deny the five identities.
+    security_critical: true
+    notes: "Restore from backup within a region is a Phase 3a deliverable. Source of 'the receipts' and treatment of lifts are not stated; see REV-Q16."
+  - id: "REV-148"
+    title: "After a restore the cluster serves no high-impact call or new delegation until the replay is done"
+    statement: >-
+      A cluster whose PostgreSQL was restored from a backup serves no high-impact call and no new
+      delegation until it has applied every revocation entry recorded after the backup.
+    spec_ref: "Revocation and kill switch > When parts are missing > bullet 3"
+    spec_lines: [1866, 1866]
+    kind: invariant
+    components: [revocation, pep, engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Restore a backup and pause the replay half-way. A high-impact call and a request starting a
+      new delegation are both refused. Let the replay finish: both are served.
+    security_critical: true
+  - id: "REV-149"
+    title: "A kill whose receipt was lost with a region is kept only if it had reached the global tier"
+    statement: >-
+      If a region is lost together with the receipt of a kill, that kill survives only when it
+      had already reached the global tier. A kill that had not, or any such kill in a deployment
+      without the tier, is lost.
+    spec_ref: "Revocation and kill switch > When parts are missing > bullet 3"
+    spec_lines: [1866, 1866]
+    kind: residual_risk
+    components: [revocation, receipt-wal, docs]
+    phase: "n/a"
+    edition: both
+    verification: >-
+      The recovery documentation states this exposure. In a test, issue a kill with the global
+      tier link blocked, destroy the region's stores and restore from an older backup: the kill
+      is absent and the recovery report says which acknowledged kills could not be recovered.
+    security_critical: true
+    notes: "The second sentence is supported by the data-survival table at line 2216, outside this section."
+  - id: "REV-150"
+    title: "Under a tool hook a local action needs no token, so the pull interval is its only bound"
+    statement: >-
+      In tool-hook mode a local action needs no token, so the 60-second token bound does not apply
+      to it. The only bound on how long a killed principal can keep taking local actions is the
+      interval at which the hook daemon pulls the revocation list.
+    spec_ref: "Revocation and kill switch > When parts are missing > bullet 4"
+    spec_lines: [1868, 1868]
+    kind: residual_risk
+    components: [hook-daemon, docs]
+    phase: "n/a"
+    edition: core
+    verification: >-
+      The tool-hook documentation states this bound. In a test, kill a user and keep issuing a
+      local file edit through the hook: the edit is refused no later than the first successful
+      pull after the kill commit, 10 s apart at most while pulls succeed.
+    security_critical: true
+    notes: "When pulls fail the bound is the 15-minute budget, not the pull interval; see REV-Q12."
+  - id: "REV-151"
+    title: "Kills are never published on a Redis channel or any message bus"
+    statement: >-
+      A kill is never distributed by publishing it on a Redis channel or similar message bus.
+      Such a channel delivers at most once, cannot be replayed, and would let anyone able to
+      publish on it stop production.
+    spec_ref: "Revocation and kill switch > When parts are missing > bullet 5"
+    spec_lines: [1870, 1870]
+    kind: non_goal
+    components: [revocation]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Search the Revocation service, gateway and Token Service source and deployment manifests:
+      no code path publishes or subscribes to a Redis channel or other message bus for revocation
+      entries, and a message published on any Redis instance in the deployment changes no
+      gateway's revocation set.
+    security_critical: true

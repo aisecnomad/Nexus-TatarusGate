@@ -1,0 +1,2346 @@
+# Requirements register: Operations.
+# Source: TatarusGate architecture specification (converted markdown), lines 2387 to 2477.
+# Line numbers in spec_lines and in notes refer to that converted file.
+# The section names no configuration settings. Keys under "tunables" are descriptive labels
+# chosen for this register; the values are exactly as the specification gives them.
+schema_version: 1
+section: "Operations"
+prefix: "OPS"
+spec_lines: [2387, 2477]
+issues:
+  - id: "OPS-Q1"
+    description: >-
+      Graceful drain says a node "tells clients to reconnect" and later resets what is left "with
+      a retryable error". Neither is defined per protocol: the signal for HTTP/1.1, HTTP/2, SSE,
+      MCP Streamable HTTP and A2A, the status or JSON-RPC code of the retryable error, and whether
+      a Retry-After value is sent. The section also does not say what happens to a high-impact
+      call whose dispatch intent is written but whose outcome is not yet known when the 10 minutes
+      end, or how the drain window relates to the 1-hour maximum stream life (line 1842).
+    spec_lines: [2393, 2393]
+    impact: >-
+      The shutdown sequence of the enforcement point cannot be implemented identically on the fork
+      and on Envoy, and a client cannot be written to tell a drain reset from a failure. The
+      conformance test for drain has no wire-level expectation to check.
+  - id: "OPS-Q2"
+    description: >-
+      The upgrade rule leaves four things open. (a) "A 30-minute bake at each step" can mean each
+      of the three enforcement-point stages (5%, 25%, 100%) or every step of the whole order,
+      including resource definitions, controller and trust services. (b) "An availability budget
+      is burning" has no burn-rate threshold or window. (c) "One version behind" does not say
+      whether a version is a patch, a minor or a release. (d) Engines are upgraded before
+      enforcement points, but the Engine is the decision process beside each enforcement point
+      (line 129) and may share a process or a pod with it; the section does not say how the two
+      are upgraded separately, or whether an Engine must also serve an enforcement point one
+      version behind.
+    spec_lines: [2395, 2395]
+    impact: >-
+      The rollout controller's stage timing, its halt condition and the version-skew matrix that
+      the compatibility tests must cover cannot be fixed.
+  - id: "OPS-Q3"
+    description: >-
+      Staged enforcement is stated twice with a difference. Operations says a new tunable control
+      ships off, runs in audit mode for two weeks, then enforces. The Roadmap (line 2654) adds
+      "with automatic rollback", which Operations does not mention and whose trigger is not
+      defined. The section does not say whether two weeks is a minimum or a fixed period, who
+      decides the move to enforcement, whether the list of four tunable controls is exhaustive, or
+      whether the static taint floor of Release 1a (line 2711) counts as one of "the taint rules"
+      and so has an audit period. Line 1666 says AgentBOM verification runs in audit mode per
+      namespace, a grain this section does not give.
+    spec_lines: [2397, 2397]
+    impact: >-
+      An implementer cannot decide whether a new control needs a rollback trigger, whether a
+      control not on the list (for example behaviour detection or the memory guard) may enforce on
+      first deployment, or at what grain audit mode is switched.
+  - id: "OPS-Q4"
+    description: >-
+      The break-glass bypass "expires within 60 minutes" and raises an alert "at 50 minutes". If
+      60 minutes is a maximum, a shorter bypass has no defined warning time; if it is fixed, the
+      text does not say so. The section does not say whether a bypass can be renewed or re-issued
+      back to back, who receives the 50-minute alert, or how "two platform administrators" maps to
+      the console roles (line 2163), which include no platform administrator. It also does not say
+      whether a bypass that sets aside team policy also sets aside an approval requirement that
+      only team policy imposes, given that it cannot approve on anyone's behalf.
+    spec_lines: [2399, 2399]
+    impact: >-
+      The bypass object's lifetime field, its renewal rule, the signer role check and the effect
+      of a bypass on team-policy approval rules cannot be fixed. A permissive reading of renewal
+      turns a 60-minute exception into a standing one.
+  - id: "OPS-Q5"
+    description: >-
+      Role names differ across the document. The roles table names platform on-call, platform
+      security on-call, incident commander, key custodian, approver rota lead and compliance
+      control room. The console (line 2163) names policy author, policy approver, kill operator,
+      incident commander, approval reviewer, key custodian and auditor. Runbook owners and
+      reviewers that appear in neither list: platform administrator, security operations,
+      supply-chain security, release engineering, a security reviewer, the tool's owner, entry
+      owners, platform owners, compliance, internal audit and "security". No mapping between the
+      lists is given, and "cannot also be" is not said to be enforced by the product or by the
+      deploying organisation.
+    spec_lines: [2403, 2476]
+    impact: >-
+      The role model and the conflict checks cannot be implemented from this section: an
+      implementer cannot tell which exclusions are machine-checked at assignment or at signature,
+      or which named owners are roles in the product at all.
+  - id: "OPS-Q6"
+    description: >-
+      The key custodian row says five people hold the quorum for the key manager, and line 1963
+      says administrative operations on the module need three of five custodians. The tenant
+      re-key and emergency issuer re-key runbooks are owned by two key custodians (with platform
+      security or the incident commander). Two custodians are fewer than the three-of-five quorum,
+      and the section does not say whether a re-key is an administrative operation on the module
+      or a lesser operation with its own quorum.
+    spec_lines: [2408, 2420]
+    impact: >-
+      The key manager's quorum policy for re-key cannot be configured: either two custodians plus
+      one other role can replace an issuer or tenant key, or three custodians are needed and the
+      runbook owners are understated.
+  - id: "OPS-Q7"
+    description: >-
+      The incident commander "cannot also be the second signer on their own action", which implies
+      an incident commander's action needs a second signer. Line 1850 says a kill wider than a
+      namespace "needs two people or the incident-commander role", which reads as the incident
+      commander acting alone. The row also gives the incident commander authority for regional
+      failover and emergency re-key without saying which of those need a second signature.
+    spec_lines: [2407, 2407]
+    impact: >-
+      The signature check on a wide kill cannot be fixed: one signature from the incident
+      commander, or two. The wrong choice either slows the kill switch or removes its two-person
+      rule.
+  - id: "OPS-Q8"
+    description: >-
+      The Roadmap delivers "the runbooks, rehearsed" and the hourly control canary in Phase 3a,
+      and the Phase 3a exit gate requires every runbook to have been executed once (line 2669).
+      Three items in this section depend on later phases. The deep-path outage runbook needs the
+      deep path, which arrives in Phase 3b. The regional failover runbook needs the cross-region
+      replica of Phase 4, and Release 1a recovers a lost region by restore, not by failover (line
+      2711). The control canary reads Zone 3 content, but data zones on inputs arrive in Phase 3b.
+      The compliance control room and the watch-list review depend on Phase 5.
+    spec_lines: [2424, 2445]
+    impact: >-
+      The Phase 3a exit gate cannot be met as written for those runbooks, and the Phase 3a canary
+      cannot be built as described. This register assigns the deep-path runbook to 3b and regional
+      failover to 4, which the owner must confirm.
+  - id: "OPS-Q9"
+    description: >-
+      No runbook target says when its clock starts (the trigger event, the alert, or the owner's
+      acknowledgement) or what observable event stops it. "One working day" for tool drift has no
+      calendar or time zone. Several triggers have no defined threshold: "an abnormal pattern of
+      exchanges from one node", "a drill failure pattern", and "recent" approvals to review after
+      an approver compromise.
+    spec_lines: [2416, 2431]
+    impact: >-
+      A drill cannot record a pass or a miss against a target without a start and stop event, and
+      the alert rules that open three of the runbooks cannot be written.
+  - id: "OPS-Q10"
+    description: >-
+      For a compromised node, state is re-signed "in 15 minutes per tenant" without saying whether
+      tenants are processed in parallel, so the total time for a node that served many tenants is
+      unbounded. Line 1946 says the 15-minute figure is still to be confirmed by measurement at
+      the Phase 1 exit. "Trees it could renew in the last 15 minutes are killed" does not say how
+      those trees are identified, or how they differ from "trees the node served", which are only
+      tainted.
+    spec_lines: [2418, 2418]
+    impact: >-
+      The re-signing job's concurrency and the query that selects trees to kill rather than taint
+      cannot be specified, and the containment figure a deployment may promise is unknown.
+  - id: "OPS-Q11"
+    description: >-
+      The revocation partition runbook is triggered at 30 seconds of staleness. That is the
+      sustained-partition step for a gateway on the stream (line 1797). For a sidecar that pulls,
+      30 seconds is only the alert at half of a 60-second budget, and middleware and hook daemons
+      have a 15-minute budget (lines 1802 to 1806). Partition mode needs the global tier, an
+      Enterprise component (line 1770), so in a Core deployment the third option of the decision
+      does not exist, and the section does not say what the runbook's decision is there.
+    spec_lines: [2421, 2421]
+    impact: >-
+      The paging rule per enforcement mode and the Core edition's version of this runbook cannot
+      be written.
+  - id: "OPS-Q12"
+    description: >-
+      The key manager outage runbook is triggered by "a failed renewal of any working key", which
+      one node's fault can cause without an outage. Its target, service from the second region's
+      replica within 15 minutes, equals the 15 minutes for which vault and content data keys keep
+      working from cache (line 1954), so there is no margin between the target and the first
+      user-visible 503. Line 2291 gives the restore time for root keys only as "minutes".
+    spec_lines: [2422, 2422]
+    impact: >-
+      An implementer cannot set the alert that separates a node fault from an outage, and a drill
+      that meets the target exactly still lets vault releases stop.
+  - id: "OPS-Q13"
+    description: >-
+      Regional failover gives two targets, traffic moved within 15 minutes and stores restored
+      within 30 minutes, without saying whether the 30 minutes runs from the loss or from the
+      traffic move. The disaster recovery table (lines 2288 to 2296) gives no figure for moving
+      traffic. "Tenants pinned to that region wait" does not say for what, or for how long. The
+      drill is said to prove "the recovery objectives", a term the document does not define; the
+      disaster recovery table gives data that can be lost and time to restore per store.
+    spec_lines: [2424, 2451]
+    impact: >-
+      The pass criteria of the regional failover drill and the behaviour offered to a
+      region-pinned tenant during an outage cannot be fixed.
+  - id: "OPS-Q14"
+    description: >-
+      The control canary must be held or denied "by the rule the canary expects", but the rules
+      are not identified, and the section does not say where the expectation is stored or who may
+      change it. The hourly frequency is marked proposed. The section does not say which component
+      runs the canary, how the fixture sink and fixture high-impact tool are registered so that
+      they can never be real backends, or whether canary traffic is kept out of taint, budget and
+      control-effectiveness measures.
+    spec_lines: [2445, 2445]
+    impact: >-
+      The canary's pass condition cannot be coded without a pinned rule identifier per attempt,
+      and a canary whose expectation can be edited by one person can be made to pass.
+  - id: "OPS-Q15"
+    description: >-
+      The approver drill leaves its measurement undefined. The number of drill tickets per group
+      per month and the window over which the false-accept rate is compared with the threshold are
+      not given, although line 2359 requires a rate to be published with its sample size and a 95%
+      confidence interval and to meet a bar only when the whole interval is on the right side. The
+      5% threshold is proposed and is "to be set from the first quarter of data", so no threshold
+      is fixed for the first quarter. The section does not say when a group leaves entry mode, how
+      "void by construction" is achieved, or whether drill tickets on real queues count toward the
+      throughput limits and the approval-pressure alert.
+    spec_lines: [2459, 2465]
+    impact: >-
+      The drill scheduler, the statistic that moves a group to entry mode, the exit rule and the
+      mechanism that makes a drill approval unusable cannot be implemented or tested. Counting
+      drill tickets as load could itself trigger the approval-flood runbook.
+  - id: "OPS-Q16"
+    description: >-
+      The recurring reviews give a frequency and a reviewer but no output: what record a review
+      leaves, where it is stored and what counts as done. For Registry entries the "By" column
+      names entry owners, but the item is a weekly report, and the section does not say who or
+      what produces it. The review of break-glass and partition-mode use is by the incident
+      commander, who may be the person who authorised the use.
+    spec_lines: [2469, 2476]
+    impact: >-
+      An auditor has no defined evidence to ask for, and the product cannot tell an overdue review
+      from a completed one.
+requirements:
+  - id: "OPS-001"
+    title: "A node that is shutting down stops accepting new streams"
+    statement: >-
+      When a node (an enforcement point with its Engine) begins shutdown, it stops accepting new
+      streams from that moment, while streams already open continue under the drain rules.
+    spec_ref: "Operations > Routine change > Graceful drain"
+    spec_lines: [2393, 2393]
+    kind: behaviour
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Open a stream through a node, send the node its shutdown signal, then try to open a second
+      stream on the same node. The second stream is not accepted, and the first stream still
+      carries data.
+    security_critical: false
+    notes: >-
+      The roadmap names no phase for graceful drain. Phase 0 is used because the enforcement point
+      and its canary and rollback exist from Phase 0.
+  - id: "OPS-002"
+    title: "A node that is shutting down tells its clients to reconnect"
+    statement: >-
+      When a node begins shutdown, it signals the clients of its open streams to reconnect, so
+      that they move to another node before the drain window ends.
+    spec_ref: "Operations > Routine change > Graceful drain"
+    spec_lines: [2393, 2393]
+    kind: behaviour
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Hold open streams on a node from a recording client and send the node its shutdown signal.
+      The client records a reconnect signal on every open stream before any stream is reset.
+    security_critical: false
+    notes: "The wire form of the signal per protocol is not given; see OPS-Q1."
+  - id: "OPS-003"
+    title: "A node drains open streams for up to 10 minutes on shutdown"
+    statement: >-
+      After it begins shutdown, a node lets streams that are already open continue for up to 10
+      minutes. It does not cut them earlier because of the shutdown, and it does not wait longer
+      than 10 minutes.
+    spec_ref: "Operations > Routine change > Graceful drain"
+    spec_lines: [2393, 2393]
+    kind: limit
+    components: [pep]
+    phase: "0"
+    edition: core
+    tunables:
+      drainWindow: "up to 10 minutes"
+    verification: >-
+      Hold a stream open on a node and send the shutdown signal at time T. The stream is still
+      served at T plus 9 minutes, and the node process has ended or reset the stream no later
+      than shortly after T plus 10 minutes. A node with no open streams exits without waiting.
+    security_critical: false
+    notes: >-
+      The specification gives the reason: the 2026 revision of MCP has no stream resumption, so a
+      restart without a drain would lose requests in flight.
+  - id: "OPS-004"
+    title: "Streams left after the drain window are reset with a retryable error"
+    statement: >-
+      When the drain window ends, the node resets every stream that is still open and reports an
+      error that the client is told it may retry. A remaining stream is never dropped silently and
+      never reported as a policy refusal.
+    spec_ref: "Operations > Routine change > Graceful drain"
+    spec_lines: [2393, 2393]
+    kind: behaviour
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Keep a stream open past the 10-minute drain window of a node that is shutting down. The
+      client receives a reset that carries an error marked retryable, and a retry of the same
+      request against another node is served.
+    security_critical: false
+    notes: "The error code is not given; see OPS-Q1."
+  - id: "OPS-005"
+    title: "Upgrades follow a fixed component order"
+    statement: >-
+      An upgrade is applied in this order: resource definitions first, then the controller, then
+      the trust services and Engines, and enforcement points last. No enforcement point is
+      upgraded before the earlier groups have been.
+    spec_ref: "Operations > Routine change > Upgrades"
+    spec_lines: [2395, 2395]
+    kind: process
+    components: [operations, controller, engine, pep, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the upgrade procedure on the reference deployment and record the time at which each
+      component reports the new version. The times are ordered: resource definitions, controller,
+      trust services and Engines, enforcement points. An attempt to upgrade an enforcement point
+      first is refused by the upgrade tooling.
+    security_critical: false
+    notes: "How an Engine is upgraded apart from the enforcement point beside it is open; see OPS-Q2."
+  - id: "OPS-006"
+    title: "Enforcement points are upgraded in three stages: 5%, 25% and 100%"
+    statement: >-
+      Enforcement points receive a new version in three stages, at 5%, then 25%, then 100% of the
+      fleet. The rollout does not skip a stage.
+    spec_ref: "Operations > Routine change > Upgrades"
+    spec_lines: [2395, 2395]
+    kind: process
+    components: [operations, pep, deployment]
+    phase: "0"
+    edition: core
+    tunables:
+      enforcementPointStages: "5%, 25% and 100%"
+    verification: >-
+      Start an upgrade on a fleet of at least 20 enforcement points and sample the versions during
+      the rollout. The share on the new version moves from 0 to 5%, then to 25%, then to 100%, and
+      no other intermediate share is held as a stage.
+    security_critical: false
+  - id: "OPS-007"
+    title: "Each upgrade step bakes for 30 minutes before the next begins"
+    statement: >-
+      An upgrade waits 30 minutes at each step before it proceeds to the next step.
+    spec_ref: "Operations > Routine change > Upgrades"
+    spec_lines: [2395, 2395]
+    kind: limit
+    components: [operations, deployment]
+    phase: "0"
+    edition: core
+    tunables:
+      bakeTime: "30 minutes at each step"
+    verification: >-
+      Record the start time of each upgrade step in a rollout on the reference deployment. At
+      least 30 minutes separate the completion of one step from the start of the next.
+    security_critical: false
+    notes: "Whether a step means each percentage stage or every step of the order is open; see OPS-Q2."
+  - id: "OPS-008"
+    title: "An upgrade halts automatically when an availability budget is burning"
+    statement: >-
+      A rollout stops by itself, without an operator, when an availability budget is being
+      consumed during the upgrade. It does not proceed to the next step while that condition
+      holds.
+    spec_ref: "Operations > Routine change > Upgrades"
+    spec_lines: [2395, 2395]
+    kind: behaviour
+    components: [operations, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      During the bake at the 5% stage, inject failures on the upgraded enforcement points so that
+      an availability budget burns. The rollout halts with no operator action and the share on the
+      new version does not rise to 25%.
+    security_critical: false
+    notes: "The burn threshold is not given; see OPS-Q2."
+  - id: "OPS-009"
+    title: "The controller serves enforcement points that are one version behind"
+    statement: >-
+      A controller at a given version correctly configures enforcement points that run the
+      version before it, so that a staged rollout and a rollback both work while the fleet is
+      mixed.
+    spec_ref: "Operations > Routine change > Upgrades"
+    spec_lines: [2395, 2395]
+    kind: interface
+    components: [controller, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the controller of release N against enforcement points of release N-1 and replay the
+      conformance suite. Configuration is delivered and accepted, and every conformance case gives
+      the same decision as with matching versions.
+    security_critical: false
+  - id: "OPS-010"
+    title: "A rollback test runs on each release"
+    statement: >-
+      Every release is tested for rollback before it ships: the release is installed and then
+      undone, and the test must pass.
+    spec_ref: "Operations > Routine change > Upgrades"
+    spec_lines: [2395, 2395]
+    kind: process
+    components: [release-pipeline, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the release pipeline record of a release: it contains a rollback test job that
+      upgraded the reference deployment to the release, returned it to the previous release and
+      passed. A release whose rollback job failed is not published.
+    security_critical: false
+  - id: "OPS-011"
+    title: "A new tunable control ships off, audits for two weeks, then enforces"
+    statement: >-
+      A new tunable control is delivered switched off. It then runs in audit mode, in which it
+      records what it would have decided without changing any outcome, for two weeks. Only after
+      that does it enforce.
+    spec_ref: "Operations > Routine change > Staged enforcement"
+    spec_lines: [2397, 2397]
+    kind: process
+    components: [pap, engine, operations]
+    phase: "2"
+    edition: core
+    tunables:
+      auditModePeriod: "two weeks"
+    verification: >-
+      Install a release that adds a tunable control with default settings: the control is off and
+      changes no decision. Switch it to audit mode and send a request it would refuse: the request
+      proceeds and a record of the would-be refusal is written. The rollout tooling refuses to set
+      it to enforce before two weeks of audit mode have passed.
+    security_critical: false
+    notes: >-
+      The roadmap (line 2654) repeats this rule and adds automatic rollback; see OPS-Q3. Phase 2
+      is used because team policy, the first tunable control, arrives in Phase 2.
+  - id: "OPS-012"
+    title: "Tunable controls are those whose thresholds need real traffic"
+    statement: >-
+      A tunable control is a control whose thresholds need real traffic to set. The specification
+      names four: inspection verdicts, the taint rules, team policy and AgentBOM verification.
+      These are the controls to which staged enforcement applies.
+    spec_ref: "Operations > Routine change > Staged enforcement"
+    spec_lines: [2397, 2397]
+    kind: definition
+    components: [operations, engine, pap]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the configuration schema: each of the four named controls has the three states off,
+      audit and enforce, and no foundation control (OPS-013 to OPS-019) has an audit state.
+    security_critical: false
+    notes: "Whether the list is exhaustive is open; see OPS-Q3."
+  - id: "OPS-013"
+    title: "Authentication has no audit mode and enforces from the first request"
+    statement: >-
+      Authentication is a foundation. It has no off state and no audit mode: the first request a
+      node ever serves is refused if it does not authenticate, and no setting makes the node
+      record the failure and let the request through.
+    spec_ref: "Operations > Routine change > Staged enforcement"
+    spec_lines: [2397, 2397]
+    kind: invariant
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a freshly installed node and send an unauthenticated request as its first request: it
+      is refused. Search the configuration schema and the build for a setting that would log
+      instead of refuse an authentication failure: none exists.
+    security_critical: true
+  - id: "OPS-014"
+    title: "Token checks have no audit mode and enforce from the first request"
+    statement: >-
+      Token checks are a foundation. They have no off state and no audit mode: a request whose
+      token fails a check is refused from the first request, and no setting turns the failure into
+      a record only.
+    spec_ref: "Operations > Routine change > Staged enforcement"
+    spec_lines: [2397, 2397]
+    kind: invariant
+    components: [pep, engine, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a freshly installed node, present a token with a wrong audience, then an expired token:
+      each is refused. The configuration schema has no audit or log-only setting for token
+      validation.
+    security_critical: true
+  - id: "OPS-015"
+    title: "Default deny has no audit mode and enforces from the first request"
+    statement: >-
+      Default deny is a foundation. A request that no policy permits is refused from the first
+      request, and no setting lets such a request through while only recording it.
+    spec_ref: "Operations > Routine change > Staged enforcement"
+    spec_lines: [2397, 2397]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      On a freshly installed node with no team policy loaded, send an authenticated request for a
+      tool that no rule permits: it is refused. The configuration schema has no audit or log-only
+      setting for the default decision.
+    security_critical: true
+  - id: "OPS-016"
+    title: "Pins have no audit mode and enforce from the first request"
+    statement: >-
+      Pin checks are a foundation. A pin mismatch is refused from the first request, and no
+      setting lets a mismatched target be used while the mismatch is only recorded.
+    spec_ref: "Operations > Routine change > Staged enforcement"
+    spec_lines: [2397, 2397]
+    kind: invariant
+    components: [engine, registry, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      On a freshly installed node, change a pinned tool definition at the backend and call the
+      tool: the call is refused. The configuration schema has no audit or log-only setting for pin
+      checks.
+    security_critical: true
+  - id: "OPS-017"
+    title: "Revocation has no audit mode and enforces from the first request"
+    statement: >-
+      Revocation is a foundation. A request that matches a revocation entry is refused from the
+      first request, and no setting lets a revoked principal through while only recording it.
+    spec_ref: "Operations > Routine change > Staged enforcement"
+    spec_lines: [2397, 2397]
+    kind: invariant
+    components: [revocation, engine, pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Revoke a test identity, then send its request as the first request to a freshly installed
+      node that has received the list: it is refused. The configuration schema has no audit or
+      log-only setting for revocation.
+    security_critical: true
+  - id: "OPS-018"
+    title: "Receipts have no audit mode and are written from the first request"
+    statement: >-
+      Receipts are a foundation. A signed receipt is written for decisions from the first request,
+      and no setting switches receipts off or makes them optional.
+    spec_ref: "Operations > Routine change > Staged enforcement"
+    spec_lines: [2397, 2397]
+    kind: invariant
+    components: [engine, audit-ledger]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send one request to a freshly installed node and read its receipt store: a signed receipt
+      for that decision is present. The configuration schema has no setting that disables
+      receipts.
+    security_critical: true
+    notes: >-
+      Phase 0 delivers the local receipt spool; the synchronous Receipt WAL of Phase 1 is covered
+      by OPS-019.
+  - id: "OPS-019"
+    title: "The Receipt WAL has no audit mode and enforces from the first request"
+    statement: >-
+      The Receipt WAL is a foundation. Its rule that the record of a high-impact action is durable
+      before the action is dispatched applies from the first request, and no setting lets a
+      high-impact action be dispatched without it.
+    spec_ref: "Operations > Routine change > Staged enforcement"
+    spec_lines: [2397, 2397]
+    kind: invariant
+    components: [receipt-wal, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make the Receipt WAL unreachable on a freshly installed deployment and send a high-impact
+      call as the first request: the call is not dispatched. The configuration schema has no
+      setting that makes the WAL write optional or log-only.
+    security_critical: true
+  - id: "OPS-020"
+    title: "A break-glass bypass applies only to routes that it names"
+    statement: >-
+      A break-glass bypass is a policy that lists the routes it covers by name. It has no effect
+      on any route it does not name, and a bypass without named routes is not accepted.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: behaviour
+    components: [pap, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish a bypass that names route A. A request that team policy refuses is allowed on route
+      A and still refused on route B. Submit a bypass with an empty or wildcard route list: it is
+      rejected.
+    security_critical: true
+  - id: "OPS-021"
+    title: "A break-glass bypass needs two platform administrators"
+    statement: >-
+      A break-glass bypass takes effect only when two different platform administrators have
+      authorised it. One administrator alone, or the same administrator twice, cannot activate a
+      bypass.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: invariant
+    components: [pap, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a bypass signed by one platform administrator, then one signed twice by the same
+      administrator, then one signed by an administrator and a non-administrator: each is refused
+      and no node applies it. Submit one signed by two different platform administrators: nodes
+      apply it.
+    security_critical: true
+    notes: >-
+      The capability table (line 102) puts two-person rules enforced by signature in Core and the
+      two-person administration console in Enterprise.
+  - id: "OPS-022"
+    title: "A break-glass bypass expires within 60 minutes"
+    statement: >-
+      A break-glass bypass stops having effect no later than 60 minutes after it starts. A node
+      does not apply a bypass beyond that time, whatever the bypass itself says.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: limit
+    components: [pap, engine]
+    phase: "2"
+    edition: core
+    tunables:
+      breakGlassLifetime: "expires within 60 minutes"
+    verification: >-
+      Activate a bypass and advance the test clock. A request that depends on the bypass is
+      allowed at 59 minutes and refused at 61 minutes. A bypass submitted with a lifetime longer
+      than 60 minutes is rejected.
+    security_critical: true
+    notes: "Whether 60 minutes is fixed or a maximum, and whether renewal is allowed, is open; see OPS-Q4."
+  - id: "OPS-023"
+    title: "Activating a break-glass bypass pages security"
+    statement: >-
+      When a break-glass bypass is activated, security is paged. A bypass cannot start without
+      that page being raised.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: behaviour
+    components: [pap, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      Activate a bypass on the reference deployment with a test pager endpoint configured. A page
+      addressed to security that names the bypass, its routes and its two signers arrives at the
+      endpoint.
+    security_critical: true
+  - id: "OPS-024"
+    title: "A break-glass bypass is fully receipted"
+    statement: >-
+      A break-glass bypass leaves signed receipts for its creation and for every decision made
+      under it, so that each request that passed because of the bypass can be found afterwards.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: behaviour
+    components: [engine, pap, audit-ledger]
+    phase: "2"
+    edition: core
+    verification: >-
+      Activate a bypass and send three requests that pass only because of it. The receipt store
+      holds a receipt for the activation that names both administrators, and three decision
+      receipts that each identify the bypass. All verify against the node's chain.
+    security_critical: true
+  - id: "OPS-025"
+    title: "A bypass sets aside only team policy and inspection verdicts on its routes"
+    statement: >-
+      On the routes it names, a break-glass bypass can suspend two things and nothing else: the
+      decisions of team policy and the verdicts of content inspection. Every other control keeps
+      deciding as if no bypass existed.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: invariant
+    components: [engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a bypass active on route A, replay the conformance suite on route A. Cases refused by
+      team policy or by an inspection verdict now pass. Every case refused by any other control
+      (platform floor, authentication, token check, revocation, pin, approval, taint rule, budget)
+      is still refused with the same reason.
+    security_critical: true
+  - id: "OPS-026"
+    title: "A bypass cannot lift a revocation"
+    statement: >-
+      A break-glass bypass never allows a request from a principal, tree or target that is on the
+      revocation list, and it cannot remove or suspend a revocation entry.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: invariant
+    components: [engine, revocation, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Revoke a test identity, activate a bypass on route A, and send that identity's request on
+      route A: it is refused as revoked. The bypass schema has no field that names a revocation
+      entry.
+    security_critical: true
+  - id: "OPS-027"
+    title: "A bypass cannot skip authentication or a token check"
+    statement: >-
+      Under a break-glass bypass, authentication and every token check still run and still refuse.
+      A bypass cannot waive either.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: invariant
+    components: [engine, pep, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a bypass active on route A, send on route A an unauthenticated request, a request with
+      an expired token and a request with a token for another audience: all three are refused with
+      their usual status.
+    security_critical: true
+  - id: "OPS-028"
+    title: "A bypass cannot switch off receipts or the Receipt WAL"
+    statement: >-
+      Under a break-glass bypass, receipts are still written and the Receipt WAL rule for
+      high-impact actions still applies. A bypass cannot disable either.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: invariant
+    components: [engine, receipt-wal, audit-ledger, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a bypass active on route A, send a high-impact call on route A: its intent is in the
+      Receipt WAL before dispatch and its receipt is written. Make the Receipt WAL unreachable and
+      repeat: the call is not dispatched.
+    security_critical: true
+  - id: "OPS-029"
+    title: "A bypass cannot approve on anyone's behalf"
+    statement: >-
+      A break-glass bypass never stands in for a human approval. A call that requires an approval
+      is not dispatched under a bypass unless the required approver has approved it.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: invariant
+    components: [engine, approval-verifier, token-service, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a bypass active on route A, send a call that the platform floor holds for approval: it
+      is held, a ticket is created and nothing is dispatched until the approver signs. No approval
+      record is created in the name of an approver or of the administrators who signed the bypass.
+    security_critical: true
+    notes: >-
+      Approval arrives in Phase 3a. The bypass arrives with team policy in Phase 2 and this limit
+      must hold as soon as approval exists. Whether an approval that only team policy requires is
+      set aside is open; see OPS-Q4.
+  - id: "OPS-030"
+    title: "A bypass cannot release a credential outside its pinned origin"
+    statement: >-
+      Under a break-glass bypass, a brokered credential is still released only to the origin it is
+      pinned to. A bypass cannot widen where a credential may be sent.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: invariant
+    components: [vault, egress, engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a bypass active on route A, make a call on route A that asks for a credential pinned to
+      origin X to be used against origin Y: the credential is not injected and the call fails as
+      it does without a bypass.
+    security_critical: true
+  - id: "OPS-031"
+    title: "A bypass cannot change the platform floor"
+    statement: >-
+      A break-glass bypass leaves the platform floor in force. A request that the floor forbids is
+      refused on a bypassed route, and a bypass cannot edit, suspend or replace the floor.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: invariant
+    components: [engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a bypass active on route A, send on route A a request that a floor rule forbids: it is
+      refused and the receipt names the floor rule. The floor bundle digest reported by the node
+      is unchanged before, during and after the bypass.
+    security_critical: true
+  - id: "OPS-032"
+    title: "An alert at 50 minutes warns that a bypass is about to expire"
+    statement: >-
+      When a break-glass bypass has been active for 50 minutes, an alert is raised to warn that
+      the bypass is about to expire.
+    spec_ref: "Operations > Routine change > Break-glass"
+    spec_lines: [2399, 2399]
+    kind: behaviour
+    components: [pap, operations]
+    phase: "2"
+    edition: core
+    tunables:
+      breakGlassExpiryAlert: "at 50 minutes"
+    verification: >-
+      Activate a bypass and advance the test clock to 50 minutes: an alert that names the bypass
+      and its expiry arrives at the configured alert endpoint, and none arrived before.
+    security_critical: false
+    notes: "The recipient of the alert is not named; see OPS-Q4."
+  - id: "OPS-033"
+    title: "Platform on-call holds availability of the data plane and trust services"
+    statement: >-
+      The platform on-call role is responsible for the availability of the data plane and of the
+      trust services. Alerts and runbooks about that availability are routed to this role.
+    spec_ref: "Operations > Roles > Platform on-call"
+    spec_lines: [2405, 2405]
+    kind: process
+    components: [operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the alert routing shipped with the product and the runbook index: availability
+      alerts for the data plane and the trust services page the platform on-call role, and the
+      runbooks it owns (OPS-058, OPS-060, OPS-062, OPS-078, OPS-080) name it.
+    security_critical: false
+  - id: "OPS-034"
+    title: "A platform on-call engineer cannot also be a key custodian"
+    statement: >-
+      Nobody holds the platform on-call role and the key custodian role at the same time.
+    spec_ref: "Operations > Roles > Platform on-call"
+    spec_lines: [2405, 2405]
+    kind: invariant
+    components: [operations, key-manager]
+    phase: "0"
+    edition: core
+    verification: >-
+      Compare the platform on-call roster with the key custodian list in the deployment record:
+      the two share no person. Where roles are assigned in the product, an attempt to give one
+      person both is refused.
+    security_critical: true
+    notes: "Whether the product or the organisation enforces the exclusion is open; see OPS-Q5."
+  - id: "OPS-035"
+    title: "Platform security on-call holds compromise response, wide kills and re-signing"
+    statement: >-
+      The platform security on-call role is responsible for responding to a compromise, for kills
+      that reach beyond one namespace, and for re-signing state after a compromise.
+    spec_ref: "Operations > Roles > Platform security on-call"
+    spec_lines: [2406, 2406]
+    kind: process
+    components: [operations, revocation, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect the alert routing and the runbook index: integrity alerts and reconciliation
+      mismatches page the platform security on-call role, and the node compromise and approver
+      compromise runbooks (OPS-048, OPS-069) name it as owner.
+    security_critical: false
+  - id: "OPS-036"
+    title: "Platform security on-call cannot author policy for the same change"
+    statement: >-
+      A person acting as platform security on-call for a change is not also the policy author of
+      that same change.
+    spec_ref: "Operations > Roles > Platform security on-call"
+    spec_lines: [2406, 2406]
+    kind: invariant
+    components: [operations, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a policy change authored by person P and then try to complete the platform security
+      step for that change as P: the step is refused, or the change record shows a different
+      person in each role for every change sampled from the audit trail.
+    security_critical: true
+  - id: "OPS-037"
+    title: "Incident commander holds authority for wide kills, emergency re-key and failover"
+    statement: >-
+      The incident commander role holds the authority for wide kills, for an emergency re-key and
+      for a regional failover.
+    spec_ref: "Operations > Roles > Incident commander"
+    spec_lines: [2407, 2407]
+    kind: process
+    components: [operations, revocation, key-manager]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the runbook index and the authorisation rules: the emergency issuer re-key and
+      regional failover runbooks (OPS-056, OPS-064) name the incident commander, and a wide kill
+      submitted without the incident-commander role or a second person is refused.
+    security_critical: true
+    notes: >-
+      Line 1850 says a kill wider than a namespace needs two people or the incident-commander
+      role; see OPS-Q7.
+  - id: "OPS-038"
+    title: "The incident commander cannot be the second signer on their own action"
+    statement: >-
+      When an incident commander's action needs a second signature, the second signer is a
+      different person. An incident commander's own second signature on their own action is not
+      accepted.
+    spec_ref: "Operations > Roles > Incident commander"
+    spec_lines: [2407, 2407]
+    kind: invariant
+    components: [operations, revocation, pap]
+    phase: "0"
+    edition: core
+    verification: >-
+      Submit a two-signature action started by the incident commander and countersigned with the
+      same person's second credential or second role: it is refused. Countersigned by a different
+      authorised person, it is accepted.
+    security_critical: true
+  - id: "OPS-039"
+    title: "Five key custodians hold the quorum for the key manager"
+    statement: >-
+      The key custodian role is held by five people, and together they form the quorum that the
+      key manager requires.
+    spec_ref: "Operations > Roles > Key custodian"
+    spec_lines: [2408, 2408]
+    kind: process
+    components: [key-manager, operations]
+    phase: "0"
+    edition: core
+    tunables:
+      keyCustodians: "five people"
+    verification: >-
+      Read the key manager's quorum configuration and the signed ceremony record: five custodians
+      are enrolled, each a different named person.
+    security_critical: true
+    notes: >-
+      Line 1963 sets the quorum for administrative operations on the module at three of five;
+      that figure belongs to the key management section. See OPS-Q6.
+  - id: "OPS-040"
+    title: "A key custodian cannot also be a platform administrator"
+    statement: >-
+      Nobody is both a key custodian and a platform administrator.
+    spec_ref: "Operations > Roles > Key custodian"
+    spec_lines: [2408, 2408]
+    kind: invariant
+    components: [key-manager, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Compare the enrolled custodians in the key manager with the platform administrator list: the
+      two share no person. Where roles are assigned in the product, an attempt to give one person
+      both is refused.
+    security_critical: true
+  - id: "OPS-041"
+    title: "Each approver group has a rota lead who holds rota coverage and the pressure alert"
+    statement: >-
+      Every approver group has an approver rota lead. That person is responsible for the coverage
+      of the group's rota and for responding to the approval-pressure alert for the group.
+    spec_ref: "Operations > Roles > Approver rota lead"
+    spec_lines: [2409, 2409]
+    kind: process
+    components: [approval-broker, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      List the approver groups in the deployment: each has a named rota lead. Raise a test
+      approval-pressure alert for a group: it is delivered to that group's rota lead.
+    security_critical: false
+  - id: "OPS-042"
+    title: "A rota lead cannot be a requester on that group's routes"
+    statement: >-
+      The rota lead of an approver group does not act as a requester on the routes that the group
+      approves.
+    spec_ref: "Operations > Roles > Approver rota lead"
+    spec_lines: [2409, 2409]
+    kind: invariant
+    components: [approval-broker, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For each approver group, compare its rota lead with the principals permitted to request on
+      the group's routes: the rota lead is not among them. Where the product checks it, a request
+      by the rota lead on such a route, or an assignment that would create the overlap, is
+      refused.
+    security_critical: true
+  - id: "OPS-043"
+    title: "The compliance control room holds the MNPI lists and the watch-list store"
+    statement: >-
+      The compliance control room role is responsible for the MNPI lists and for the watch-list
+      store.
+    spec_ref: "Operations > Roles > Compliance control room"
+    spec_lines: [2410, 2410]
+    kind: process
+    components: [operations, state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Attempt to change an MNPI list and to read the watch-list store with a compliance control
+      room identity and with a platform administrator identity: only the control room identity
+      succeeds.
+    security_critical: true
+    notes: "MNPI lists and watch-list surveillance are Enterprise (capability 7, line 95)."
+  - id: "OPS-044"
+    title: "A control room member cannot be a platform operator of the watch-list store"
+    statement: >-
+      Nobody in the compliance control room is also a platform operator of the watch-list store,
+      so the people who can read the store's content are not the people who run it.
+    spec_ref: "Operations > Roles > Compliance control room"
+    spec_lines: [2410, 2410]
+    kind: invariant
+    components: [operations, state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Compare the control room membership with the identities that hold operator access to the
+      watch-list store's infrastructure: the two share no person.
+    security_critical: true
+  - id: "OPS-045"
+    title: "Each runbook is a versioned repository document with trigger, owner, steps and exit check"
+    statement: >-
+      Every runbook is a document under version control in the repository. It states its trigger,
+      its owner, its steps written as commands, and the exit check that shows it is complete.
+    spec_ref: "Operations > Runbooks"
+    spec_lines: [2414, 2414]
+    kind: process
+    components: [docs, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For each runbook in the table (OPS-048 to OPS-081), open its file in the repository: it has
+      a trigger, an owner, steps given as runnable commands and an exit check. A repository lint
+      fails when a runbook file lacks one of the four.
+    security_critical: false
+  - id: "OPS-046"
+    title: "Runbook times are targets, and a drill confirms each one"
+    statement: >-
+      The time stated for each runbook is a target. Each target is confirmed by a drill that runs
+      the runbook and measures the time taken.
+    spec_ref: "Operations > Runbooks"
+    spec_lines: [2414, 2414]
+    kind: process
+    components: [operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For each runbook target, find the latest drill record: it gives the measured time and
+      whether the target was met. A target with no drill record is reported as unconfirmed.
+    security_critical: false
+  - id: "OPS-047"
+    title: "A target that a drill misses is changed or fixed, never left standing"
+    statement: >-
+      When a drill misses a runbook target, either the procedure is fixed so that it meets the
+      target or the target is changed. A missed target is never left in the runbook unchanged.
+    spec_ref: "Operations > Runbooks"
+    spec_lines: [2414, 2414]
+    kind: process
+    components: [operations, docs]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Take every drill record that reports a miss. Each is followed by a commit that changes the
+      runbook's target or its steps, and by a later drill record that meets the target then in
+      force.
+    security_critical: false
+  - id: "OPS-048"
+    title: "Node compromise runbook: triggers and owner"
+    statement: >-
+      A runbook exists for the suspected compromise of an enforcement point. It is triggered by an
+      integrity alert, by a reconciliation mismatch, or by an abnormal pattern of exchanges from
+      one node. Its owner is the platform security on-call.
+    spec_ref: "Operations > Runbooks > Suspected compromise of an enforcement point"
+    spec_lines: [2418, 2418]
+    kind: process
+    components: [operations, docs, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Open the runbook: it lists the three triggers and names platform security on-call as owner.
+      Raise each of the three signals on the reference deployment: each pages platform security
+      on-call with a link to this runbook.
+    security_critical: true
+    notes: "The abnormal-pattern trigger has no threshold; see OPS-Q9."
+  - id: "OPS-049"
+    title: "A suspected compromised node is contained in 5 minutes"
+    statement: >-
+      The target for containing a suspected compromised enforcement point is 5 minutes. Contained
+      means that the node's SVID and its audit key are revoked and the node is drained.
+    spec_ref: "Operations > Runbooks > Suspected compromise of an enforcement point"
+    spec_lines: [2418, 2418]
+    kind: limit
+    components: [operations, revocation, pep, audit-ledger]
+    phase: "3a"
+    edition: core
+    tunables:
+      nodeContainmentTarget: "5 minutes"
+    verification: >-
+      Run the node compromise drill. Within 5 minutes the node's SVID is on the revocation list,
+      its audit key is revoked so the ledger rejects later checkpoints signed with it, and the
+      node serves no streams.
+    security_critical: true
+  - id: "OPS-050"
+    title: "State of a compromised node is re-signed in 15 minutes per tenant"
+    statement: >-
+      After a node compromise, the security state of the trees that the node served is re-signed.
+      The target is 15 minutes per tenant.
+    spec_ref: "Operations > Runbooks > Suspected compromise of an enforcement point"
+    spec_lines: [2418, 2418]
+    kind: limit
+    components: [operations, token-service]
+    phase: "3a"
+    edition: core
+    tunables:
+      resignTarget: "15 minutes per tenant"
+    verification: >-
+      In the node compromise drill, measure for each tenant the time from the start of re-signing
+      to the point where every tree of that tenant served by the node carries re-signed state: it
+      is 15 minutes or less.
+    security_critical: true
+    notes: >-
+      Line 1946 says the figure is to be confirmed by measurement at the Phase 1 exit. Scaling
+      across tenants is open; see OPS-Q10.
+  - id: "OPS-051"
+    title: "Trees a compromised node served count as tainted until re-signed"
+    statement: >-
+      While the node compromise runbook runs, every delegation tree that the node served is
+      treated as tainted. The taint is lifted for a tree only when its state has been re-signed.
+    spec_ref: "Operations > Runbooks > Suspected compromise of an enforcement point"
+    spec_lines: [2418, 2418]
+    kind: behaviour
+    components: [token-service, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Mark a node compromised. A tree it served, sent through another node, is decided as tainted
+      (a call that taint rules gate is held or refused). After re-signing completes for that tree
+      the same call is decided on the tree's re-signed state.
+    security_critical: true
+  - id: "OPS-052"
+    title: "Trees a compromised node could renew in the last 15 minutes are killed"
+    statement: >-
+      While the node compromise runbook runs, every delegation tree that the node could have
+      renewed during the last 15 minutes is killed, not merely tainted.
+    spec_ref: "Operations > Runbooks > Suspected compromise of an enforcement point"
+    spec_lines: [2418, 2418]
+    kind: behaviour
+    components: [revocation, token-service, operations]
+    phase: "3a"
+    edition: core
+    tunables:
+      renewableTreeKillWindow: "last 15 minutes"
+    verification: >-
+      Mark a node compromised when it holds a tree that it could renew within the last 15 minutes
+      and an older tree that it could not. The first tree's txn is on the revocation list and its
+      next call is refused; the second is tainted and not killed.
+    security_critical: true
+    notes: "How such trees are identified is open; see OPS-Q10."
+  - id: "OPS-053"
+    title: "Tenant re-key runbook: triggers, owners and a 1-hour target"
+    statement: >-
+      A runbook exists for re-keying a tenant. It is triggered by suspected exposure of a tenant
+      key or by the tenant's offboarding. Its owners are two key custodians and platform security.
+      Its target is 1 hour.
+    spec_ref: "Operations > Runbooks > Tenant re-key"
+    spec_lines: [2419, 2419]
+    kind: process
+    components: [operations, key-manager, vault, docs]
+    phase: "3a"
+    edition: core
+    tunables:
+      tenantRekeyTarget: "1 hour"
+    verification: >-
+      Run the tenant re-key drill on the reference deployment with two custodians and platform
+      security: the tenant's key is replaced and its data keys re-wrapped within 1 hour, and the
+      runbook file names both triggers and the owners.
+    security_critical: true
+    notes: "Two custodians are fewer than the three-of-five quorum of line 1963; see OPS-Q6."
+  - id: "OPS-054"
+    title: "During tenant re-key that tenant's vault releases and stored content pause"
+    statement: >-
+      While a tenant's data keys are being re-wrapped, vault releases for that tenant and access
+      to that tenant's stored content pause. Other tenants are not affected.
+    spec_ref: "Operations > Runbooks > Tenant re-key"
+    spec_lines: [2419, 2419]
+    kind: behaviour
+    components: [vault, key-manager, state-store]
+    phase: "3a"
+    edition: core
+    verification: >-
+      During a tenant re-key drill, request a vault release and a stored-content read for the
+      tenant being re-keyed and for a second tenant. The first tenant's requests wait or fail as a
+      dependency failure until re-wrapping ends; the second tenant's requests succeed.
+    security_critical: false
+  - id: "OPS-055"
+    title: "Tenant re-key revokes third-party grants, so users consent again"
+    statement: >-
+      A tenant re-key revokes the third-party grants held for that tenant. Users of the tenant
+      must give consent again before a third-party credential is used for them.
+    spec_ref: "Operations > Runbooks > Tenant re-key"
+    spec_lines: [2419, 2419]
+    kind: behaviour
+    components: [vault, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Store a third-party grant for a user of a tenant and run the tenant re-key. A call that
+      needs the grant no longer receives a credential and the user is sent through consent; after
+      consent the call succeeds.
+    security_critical: true
+  - id: "OPS-056"
+    title: "Emergency issuer re-key runbook: trigger, owners and a 1-hour target"
+    statement: >-
+      A runbook exists for an emergency re-key of the token issuer. It is triggered by suspected
+      exposure of a Token Service key. Its owners are two key custodians and the incident
+      commander. Its target is 1 hour.
+    spec_ref: "Operations > Runbooks > Emergency issuer re-key"
+    spec_lines: [2420, 2420]
+    kind: process
+    components: [operations, key-manager, token-service, docs]
+    phase: "3a"
+    edition: core
+    tunables:
+      issuerRekeyTarget: "1 hour"
+    verification: >-
+      Run the emergency issuer re-key drill with two custodians and the incident commander: a new
+      issuer key is in use by every verifier within 1 hour of the start, and the runbook file
+      names the trigger and the owners.
+    security_critical: true
+  - id: "OPS-057"
+    title: "Issuer re-key ends every outstanding token within 60 seconds; calls see brief 503s"
+    statement: >-
+      When the issuer is re-keyed in an emergency, every token issued before the re-key stops
+      being accepted within 60 seconds. Calls then receive 503 for a short time, until workloads
+      have exchanged for tokens under the new key.
+    spec_ref: "Operations > Runbooks > Emergency issuer re-key"
+    spec_lines: [2420, 2420]
+    kind: behaviour
+    components: [token-service, pep, engine, revocation]
+    phase: "3a"
+    edition: core
+    tunables:
+      outstandingTokenDeath: "within 60 seconds"
+    verification: >-
+      Mint a token, run the emergency re-key and present the token 61 seconds later: it is
+      refused. A call from a workload that has not yet exchanged again receives 503, not 403, and
+      succeeds once the workload holds a token under the new key.
+    security_critical: true
+  - id: "OPS-058"
+    title: "Revocation partition runbook: trigger, owner and a decision within 15 minutes"
+    statement: >-
+      A runbook exists for a revocation partition. It is triggered by the sustained-partition
+      page, which fires at 30 seconds of staleness. Its owner is the platform on-call. Its target
+      is a decision within 15 minutes, and the decision is one of three: repair, fail over, or ask
+      two administrators to declare partition mode.
+    spec_ref: "Operations > Runbooks > Revocation partition"
+    spec_lines: [2421, 2421]
+    kind: process
+    components: [operations, revocation, docs]
+    phase: "3a"
+    edition: both
+    tunables:
+      sustainedPartitionPage: "30 seconds of staleness"
+      partitionDecisionTarget: "15 minutes"
+    verification: >-
+      Cut a cluster from its source of freshness. At 30 seconds of staleness the platform on-call
+      is paged with this runbook. In the drill record, one of the three decisions is recorded
+      within 15 minutes of the page.
+    security_critical: true
+    notes: >-
+      Partition mode needs the global tier, which is Enterprise (line 1770); in Core only repair
+      and failover apply. See OPS-Q11.
+  - id: "OPS-059"
+    title: "During a revocation partition, high-impact calls and new delegations stop"
+    statement: >-
+      While the revocation partition runbook runs, high-impact calls and new delegations in the
+      affected cluster are refused. Other clusters are not affected.
+    spec_ref: "Operations > Runbooks > Revocation partition"
+    spec_lines: [2421, 2421]
+    kind: behaviour
+    components: [engine, revocation, token-service]
+    phase: "3a"
+    edition: both
+    verification: >-
+      With a cluster stale beyond 30 seconds, send a high-impact call and a request that starts a
+      new delegation in that cluster: both are refused as a dependency failure. The same two
+      requests succeed in a cluster that is fresh.
+    security_critical: true
+  - id: "OPS-060"
+    title: "Key manager outage runbook: trigger, owners and service within 15 minutes"
+    statement: >-
+      A runbook exists for a key manager outage. It is triggered by a failed renewal of any
+      working key. Its owners are the platform on-call and a key custodian. Its target is that the
+      second region's replica of the key manager is serving within 15 minutes.
+    spec_ref: "Operations > Runbooks > Key manager outage"
+    spec_lines: [2422, 2422]
+    kind: process
+    components: [operations, key-manager, docs]
+    phase: "3a"
+    edition: core
+    tunables:
+      keyManagerFailoverTarget: "15 minutes"
+    verification: >-
+      Block the primary key manager on the reference deployment. The first failed renewal of a
+      working key pages the platform on-call and a key custodian with this runbook, and renewals
+      succeed against the second region's replica within 15 minutes.
+    security_critical: false
+    notes: "The target leaves no margin over the 15-minute data-key cache; see OPS-Q12."
+  - id: "OPS-061"
+    title: "A key manager outage stops nothing for 15 minutes, then vault releases and content reads"
+    statement: >-
+      During a key manager outage nothing stops for the first 15 minutes. After 15 minutes, vault
+      releases and reads of stored content stop.
+    spec_ref: "Operations > Runbooks > Key manager outage"
+    spec_lines: [2422, 2422]
+    kind: behaviour
+    components: [key-manager, vault, state-store]
+    phase: "3a"
+    edition: core
+    tunables:
+      keyManagerOutageGrace: "15 minutes"
+    verification: >-
+      Block the key manager. At 14 minutes a vault release and a stored-content read both succeed
+      and every other request class is served. At 16 minutes the vault release and the read fail
+      as dependency failures, and requests that need neither still succeed.
+    security_critical: false
+  - id: "OPS-062"
+    title: "Database failover runbook: automatic, then platform on-call, in 60 seconds"
+    statement: >-
+      A runbook exists for database failover. It is triggered by the loss of the primary. The
+      failover is automatic first, and the platform on-call owns what follows. Its target is 60
+      seconds.
+    spec_ref: "Operations > Runbooks > Database failover"
+    spec_lines: [2423, 2423]
+    kind: process
+    components: [operations, state-store, docs]
+    phase: "3a"
+    edition: core
+    tunables:
+      databaseFailoverTarget: "60 seconds"
+    verification: >-
+      Stop the PostgreSQL primary on the reference deployment. A new primary accepts writes within
+      60 seconds with no operator action, and the platform on-call is paged with this runbook.
+    security_critical: false
+  - id: "OPS-063"
+    title: "During database failover new trees, approvals and Registry changes stop"
+    statement: >-
+      While the database fails over, new delegation trees, approvals and Registry changes do not
+      proceed. Trees that are already live continue and count as tainted.
+    spec_ref: "Operations > Runbooks > Database failover"
+    spec_lines: [2423, 2423]
+    kind: behaviour
+    components: [token-service, registry, approval-verifier, state-store, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      During a forced failover, try to start a new tree, to approve a pending ticket and to change
+      a Registry entry: none completes until the new primary serves. A call on a live tree is
+      decided as tainted during the failover.
+    security_critical: true
+  - id: "OPS-064"
+    title: "Regional failover runbook: incident commander moves traffic within 15 minutes"
+    statement: >-
+      A runbook exists for regional failover. It is triggered by the loss of a region. Its owner
+      is the incident commander. Its first target is that traffic is moved away from the lost
+      region within 15 minutes.
+    spec_ref: "Operations > Runbooks > Regional failover"
+    spec_lines: [2424, 2424]
+    kind: process
+    components: [operations, deployment, docs]
+    phase: "4"
+    edition: core
+    tunables:
+      regionalTrafficMoveTarget: "15 minutes"
+    verification: >-
+      In the regional failover drill, remove a region. The incident commander is paged with this
+      runbook, and within 15 minutes new requests from that region's users are served by another
+      region.
+    security_critical: false
+    notes: >-
+      Phase 4 is used because the cross-region replica and the first regional failover arrive
+      there; the roadmap puts the runbooks in Phase 3a. See OPS-Q8.
+  - id: "OPS-065"
+    title: "Regional failover restores stores within 30 minutes"
+    statement: >-
+      In a regional failover the stores of the lost region are restored in another region within
+      30 minutes.
+    spec_ref: "Operations > Runbooks > Regional failover"
+    spec_lines: [2424, 2424]
+    kind: limit
+    components: [operations, state-store, deployment]
+    phase: "4"
+    edition: core
+    tunables:
+      regionalStoreRestoreTarget: "30 minutes"
+    verification: >-
+      In the regional failover drill, measure the time until the restored stores accept writes in
+      the surviving region: it is 30 minutes or less.
+    security_critical: false
+    notes: "The start of the 30 minutes is not stated; see OPS-Q13."
+  - id: "OPS-066"
+    title: "Regional failover ends the lost cluster's trees and pending approvals"
+    statement: >-
+      A regional failover stops the delegation trees and the pending approvals of the lost
+      cluster. Tenants that are pinned to the lost region are not moved and wait.
+    spec_ref: "Operations > Runbooks > Regional failover"
+    spec_lines: [2424, 2424]
+    kind: behaviour
+    components: [token-service, approval-verifier, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      After a drilled regional failover, present in the surviving region a token and a pending
+      approval ticket that belong to the lost cluster: neither is honoured. A request from a
+      tenant pinned to the lost region is not served from the surviving region.
+    security_critical: true
+  - id: "OPS-067"
+    title: "Approval flood runbook: source identified and quarantined in 10 minutes"
+    statement: >-
+      A runbook exists for an approval flood. It is triggered by the approval-pressure alert. Its
+      owners are security operations together with the rota lead. Its target is that the source of
+      the flood is identified and quarantined in 10 minutes.
+    spec_ref: "Operations > Runbooks > Approval flood"
+    spec_lines: [2425, 2425]
+    kind: process
+    components: [operations, approval-broker, docs]
+    phase: "3a"
+    edition: core
+    tunables:
+      approvalFloodTarget: "10 minutes"
+    verification: >-
+      In the approval flood drill, drive one agent to flood a group's queue until the
+      approval-pressure alert fires. Security operations and the rota lead are notified with this
+      runbook, and the source agent is quarantined within 10 minutes.
+    security_critical: true
+  - id: "OPS-068"
+    title: "An approval flood stops the source agent's trees, and approvers pause that queue"
+    statement: >-
+      While the approval flood runbook runs, the delegation trees of the source agent are stopped,
+      and the approvers of the affected queue are told to pause work on it.
+    spec_ref: "Operations > Runbooks > Approval flood"
+    spec_lines: [2425, 2425]
+    kind: behaviour
+    components: [revocation, approval-broker, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      After the source agent is quarantined in the drill, a call on one of its trees is refused,
+      trees of other agents on the same routes still run, and the approvers of the queue have
+      received a notice to pause it.
+    security_critical: true
+  - id: "OPS-069"
+    title: "Approver compromise runbook: pending approvals voided in 5 minutes"
+    statement: >-
+      A runbook exists for a compromised approver or a lost authenticator. It is triggered by a
+      report or by a drill failure pattern. Its owner is the platform security on-call. Its target
+      is that the pending approvals are voided in 5 minutes.
+    spec_ref: "Operations > Runbooks > Approver compromise or lost authenticator"
+    spec_lines: [2426, 2426]
+    kind: process
+    components: [operations, approval-verifier, token-service, docs]
+    phase: "3a"
+    edition: core
+    tunables:
+      approverCompromiseTarget: "5 minutes"
+    verification: >-
+      Report a test approver as compromised while approvals of that approver are pending. Platform
+      security on-call is paged with this runbook, and within 5 minutes none of those approvals
+      can release a call.
+    security_critical: true
+    notes: "The drill failure pattern that triggers the runbook is undefined; see OPS-Q9."
+  - id: "OPS-070"
+    title: "Approver compromise stops that approver's approvals; recent ones are reviewed"
+    statement: >-
+      While the approver compromise runbook runs, approvals by that approver are not accepted, and
+      that approver's recent approvals are reviewed.
+    spec_ref: "Operations > Runbooks > Approver compromise or lost authenticator"
+    spec_lines: [2426, 2426]
+    kind: behaviour
+    components: [approval-verifier, token-service, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      After the runbook starts, an approval assertion from the reported approver is refused while
+      other approvers of the group can still approve. The runbook's exit record lists the
+      approver's recent approvals with a review result for each.
+    security_critical: true
+    notes: "The look-back window for recent approvals is not given; see OPS-Q9."
+  - id: "OPS-071"
+    title: "Tool drift runbook: triage within one working day"
+    statement: >-
+      A runbook exists for tool drift. It is triggered by a pin mismatch. Its owners are the
+      tool's owner and a security reviewer. Its target is triage within one working day.
+    spec_ref: "Operations > Runbooks > Tool drift"
+    spec_lines: [2427, 2427]
+    kind: process
+    components: [operations, registry, docs]
+    phase: "3a"
+    edition: core
+    tunables:
+      toolDriftTriageTarget: "one working day"
+    verification: >-
+      Change a pinned tool's definition at its backend. The tool's owner and a security reviewer
+      are notified with this runbook, and the finding record shows a triage decision within one
+      working day.
+    security_critical: false
+  - id: "OPS-072"
+    title: "Tool drift stops only the changed tool, which is hidden and denied"
+    statement: >-
+      While the tool drift runbook runs, only the tool whose pin no longer matches is affected. It
+      is hidden from tool listings and calls to it are denied. Other tools of the same server keep
+      working.
+    spec_ref: "Operations > Runbooks > Tool drift"
+    spec_lines: [2427, 2427]
+    kind: behaviour
+    components: [engine, pep, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Change the definition of one of two pinned tools on a server. The changed tool no longer
+      appears in the tool list returned through the gateway and a call to it is denied; the
+      unchanged tool is listed and callable.
+    security_critical: true
+  - id: "OPS-073"
+    title: "Vulnerable component sweep: affected backends listed and quarantined in 30 minutes"
+    statement: >-
+      A runbook exists for a vulnerable component sweep. It is triggered by an advisory that names
+      a component version. Its owner is supply-chain security. Its target is that every affected
+      backend is listed and quarantined in 30 minutes.
+    spec_ref: "Operations > Runbooks > Vulnerable component sweep"
+    spec_lines: [2428, 2428]
+    kind: process
+    components: [operations, registry, agentbom-compiler, docs]
+    phase: "3a"
+    edition: core
+    tunables:
+      vulnerableSweepTarget: "30 minutes"
+    verification: >-
+      Register three fixture backends, two of which declare a component at a chosen version. Start
+      the sweep for an advisory that names that version: within 30 minutes the two are listed and
+      quarantined and the third is untouched.
+    security_critical: true
+  - id: "OPS-074"
+    title: "A vulnerable component sweep stops the quarantined backends"
+    statement: >-
+      While the vulnerable component sweep runs, the backends it quarantines stop being reachable
+      through the gateway. Backends it does not quarantine are not affected.
+    spec_ref: "Operations > Runbooks > Vulnerable component sweep"
+    spec_lines: [2428, 2428]
+    kind: behaviour
+    components: [engine, registry, revocation]
+    phase: "3a"
+    edition: core
+    verification: >-
+      After a sweep quarantines a backend, a call to that backend is refused and a call to a
+      backend that was not quarantined succeeds.
+    security_critical: true
+  - id: "OPS-075"
+    title: "Release-pipeline compromise runbook: fleet verified against known-good digests in 1 hour"
+    statement: >-
+      A runbook exists for a compromise of the release pipeline, whether upstream's or the
+      project's own. It is triggered by an advisory or by a provenance mismatch. Its owners are
+      release engineering and platform security. Its target is that the running fleet is verified
+      against known-good digests in 1 hour.
+    spec_ref: "Operations > Runbooks > Release-pipeline compromise, upstream or own"
+    spec_lines: [2429, 2429]
+    kind: process
+    components: [operations, release-pipeline, deployment, docs]
+    phase: "3a"
+    edition: core
+    tunables:
+      fleetVerificationTarget: "1 hour"
+    verification: >-
+      Start the runbook on the reference deployment with one node running an image whose digest is
+      not in the known-good list. Within 1 hour the verification report covers every running
+      component and names that node as the only mismatch.
+    security_critical: true
+  - id: "OPS-076"
+    title: "A release-pipeline compromise freezes promotions"
+    statement: >-
+      While the release-pipeline compromise runbook runs, no build is promoted to a later stage or
+      to release.
+    spec_ref: "Operations > Runbooks > Release-pipeline compromise, upstream or own"
+    spec_lines: [2429, 2429]
+    kind: behaviour
+    components: [release-pipeline, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With the runbook active, attempt to promote a build in the release pipeline: the promotion
+      is refused and the refusal names the freeze. After the runbook's exit check passes, the same
+      promotion is accepted.
+    security_critical: true
+  - id: "OPS-077"
+    title: "Credentials reachable from an affected artifact are rotated"
+    statement: >-
+      In a release-pipeline compromise, every credential that an affected artifact could reach is
+      rotated.
+    spec_ref: "Operations > Runbooks > Release-pipeline compromise, upstream or own"
+    spec_lines: [2429, 2429]
+    kind: process
+    components: [release-pipeline, operations, key-manager]
+    phase: "3a"
+    edition: core
+    verification: >-
+      In the drill, the runbook produces the list of credentials reachable from the affected
+      artifact, taken from the release credential inventory. Each listed credential has an issue
+      time later than the start of the runbook, and its previous value is refused.
+    security_critical: true
+  - id: "OPS-078"
+    title: "Deep-path outage runbook: capacity restored or auditor swapped in 30 minutes"
+    statement: >-
+      A runbook exists for a deep-path outage. It is triggered by the deep-path availability
+      alert. Its owner is the platform on-call. Its target is that capacity is restored or the
+      auditor is swapped in 30 minutes.
+    spec_ref: "Operations > Runbooks > Deep-path outage"
+    spec_lines: [2430, 2430]
+    kind: process
+    components: [operations, deep-path, docs]
+    phase: "3b"
+    edition: core
+    tunables:
+      deepPathOutageTarget: "30 minutes"
+    verification: >-
+      Stop the deep-path service on the reference deployment. The availability alert pages the
+      platform on-call with this runbook, and within 30 minutes deep-path verdicts are returned
+      again, from restored capacity or from a replacement auditor.
+    security_critical: false
+    notes: >-
+      Phase 3b is used because the deep path arrives there; the roadmap puts the runbooks in Phase
+      3a. See OPS-Q8.
+  - id: "OPS-079"
+    title: "A deep-path outage stops high-impact calls beyond the approval fallback"
+    statement: >-
+      While the deep path is out, high-impact calls stop except those that the approval fallback
+      can still carry. A call is not passed because the deep path is unavailable.
+    spec_ref: "Operations > Runbooks > Deep-path outage"
+    spec_lines: [2430, 2430]
+    kind: behaviour
+    components: [engine, deep-path, approval-verifier]
+    phase: "3b"
+    edition: core
+    verification: >-
+      With the deep path stopped, send a high-impact call that the router sends to the deep path.
+      It is not dispatched on its own: it is held for human approval where the fallback applies
+      and otherwise refused as a dependency failure.
+    security_critical: true
+  - id: "OPS-080"
+    title: "Clock fault runbook: a node with skew above 500 ms is drained in 5 minutes"
+    statement: >-
+      A runbook exists for a clock fault. It is triggered when a node reports clock skew above 500
+      ms. Its owner is the platform on-call. Its target is that the node is drained in 5 minutes.
+    spec_ref: "Operations > Runbooks > Clock fault"
+    spec_lines: [2431, 2431]
+    kind: process
+    components: [operations, pep, docs]
+    phase: "3a"
+    edition: core
+    tunables:
+      clockSkewTrigger: "above 500 ms"
+      clockFaultDrainTarget: "5 minutes"
+    verification: >-
+      Move a node's clock by 600 ms against the signed heartbeat. The node reports the skew, the
+      platform on-call is paged with this runbook, and the node serves no streams 5 minutes after
+      the page.
+    security_critical: true
+  - id: "OPS-081"
+    title: "A clock fault stops only the faulty node, which is already stale"
+    statement: >-
+      The clock fault runbook affects only the node with the faulty clock. That node is already
+      stale and so is already refusing what a stale node refuses; no other node stops.
+    spec_ref: "Operations > Runbooks > Clock fault"
+    spec_lines: [2431, 2431]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With one node skewed above 500 ms, send a high-impact call through it and through a healthy
+      node. The skewed node refuses it as stale before any operator acts; the healthy node serves
+      it.
+    security_critical: true
+  - id: "OPS-082"
+    title: "Every runbook states what stops while it runs"
+    statement: >-
+      Every runbook states the side effects of running it: which calls, trees, tenants or services
+      stop while it runs. The on-call engineer can read this before acting.
+    spec_ref: "Operations > Runbooks"
+    spec_lines: [2433, 2433]
+    kind: process
+    components: [docs, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      A repository lint checks that every runbook file has a section that states what stops while
+      it runs, and fails when the section is missing or empty. Each section matches the
+      corresponding row of the specification's runbook table.
+    security_critical: false
+  - id: "OPS-083"
+    title: "Continuous drills are automated"
+    statement: >-
+      The drills that run continuously are run by automation, with no person starting them. In
+      this section those are the kill drill and the control canary.
+    spec_ref: "Operations > Drills"
+    spec_lines: [2437, 2437]
+    kind: process
+    components: [operations, revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Leave the reference deployment unattended for 24 hours. The drill series shows a kill drill
+      result for every 60-second interval and, from Phase 3a, a canary result for every hour, with
+      no operator action in the audit trail.
+    security_critical: false
+  - id: "OPS-084"
+    title: "Drills that are not continuous are scheduled, receipted and reviewed"
+    statement: >-
+      Every drill that is not continuous is put on a schedule, leaves a receipt for each run, and
+      has its result reviewed.
+    spec_ref: "Operations > Drills"
+    spec_lines: [2437, 2437]
+    kind: process
+    components: [operations, audit-ledger]
+    phase: "0"
+    edition: core
+    verification: >-
+      For each non-continuous drill in the table (OPS-087 to OPS-089 and OPS-095 to OPS-103), the
+      drill calendar holds its next date, the receipt store holds a signed receipt for its last
+      run, and a review record for that run names the reviewer.
+    security_critical: false
+  - id: "OPS-085"
+    title: "The in-cluster kill drill runs every 60 seconds and proves the kill figure"
+    statement: >-
+      An automated kill drill runs every 60 seconds in each cluster. It proves the in-cluster kill
+      figure, reported as a percentile over a rolling 30 days.
+    spec_ref: "Operations > Drills > Kill, in the cluster and across clusters"
+    spec_lines: [2441, 2441]
+    kind: process
+    components: [revocation, operations, pep]
+    phase: "0"
+    edition: core
+    tunables:
+      killDrillInterval: "every 60 seconds"
+      killFigureWindow: "rolling 30-day percentile"
+    verification: >-
+      Read the drill series of a cluster: it has one result per 60 seconds, and the published
+      in-cluster kill figure is computed as a percentile over the last 30 days of those results.
+    security_critical: true
+    notes: "The kill figures themselves are stated at lines 79, 1830 and 2339."
+  - id: "OPS-086"
+    title: "The cross-cluster kill drill runs every 60 seconds and proves the kill figure"
+    statement: >-
+      The same automated kill drill, every 60 seconds, measures the kill at every other cluster.
+      It proves the cross-cluster kill figure, reported as a percentile over a rolling 30 days.
+    spec_ref: "Operations > Drills > Kill, in the cluster and across clusters"
+    spec_lines: [2441, 2441]
+    kind: process
+    components: [revocation, operations]
+    phase: "2"
+    edition: enterprise
+    tunables:
+      killDrillInterval: "every 60 seconds"
+      killFigureWindow: "rolling 30-day percentile"
+    verification: >-
+      In a deployment of two clusters with the global tier, read the drill series: each 60-second
+      drill has a result at the other cluster, and the published cross-cluster figure is a
+      percentile over the last 30 days of those results.
+    security_critical: true
+    notes: >-
+      Multi-cluster revocation through the global tier is Enterprise (lines 102 and 1770) and
+      arrives in Phase 2.
+  - id: "OPS-087"
+    title: "Fault injection runs for each dependency on every release"
+    statement: >-
+      On every release a fault-injection drill is run once for each dependency. Together the runs
+      prove every row of the dependency table (the declared behaviour when that dependency misses
+      its deadline) and the availability budgets.
+    spec_ref: "Operations > Drills > Fault injection, one per dependency"
+    spec_lines: [2442, 2442]
+    kind: process
+    components: [release-pipeline, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      In a release's pipeline record, find one fault-injection job per row of the dependency
+      table. Each job failed that dependency and observed exactly the behaviour the row declares,
+      and the release is not published while any job fails.
+    security_critical: true
+    notes: >-
+      The roadmap names no phase. Phase 0 is used because the release pipeline and the first
+      remote dependency exist from Phase 0; the set of dependencies grows with each phase.
+  - id: "OPS-088"
+    title: "A rollback drill on every release proves an upgrade can be undone"
+    statement: >-
+      On every release a rollback drill is run, and it proves that an upgrade to that release can
+      be undone.
+    spec_ref: "Operations > Drills > Rollback"
+    spec_lines: [2443, 2443]
+    kind: process
+    components: [release-pipeline, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      In a release's pipeline record, the rollback drill upgraded the reference deployment,
+      rolled it back, and then passed the conformance suite on the previous version.
+    security_critical: false
+    notes: "The same obligation as OPS-010, stated in the drill table."
+  - id: "OPS-089"
+    title: "The adaptive attack loop runs on every release for the release gate"
+    statement: >-
+      On every release the adaptive attack loop is run. It reports attack success beside task
+      success, and that pair of figures feeds the release gate.
+    spec_ref: "Operations > Drills > Adaptive attack loop"
+    spec_lines: [2444, 2444]
+    kind: process
+    components: [release-pipeline, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      In a release's pipeline record, the attack loop job reports an attack-success rate and a
+      task-success rate for the same run, and the release gate's decision record cites both.
+    security_critical: true
+    notes: >-
+      The roadmap names no phase. Phase 3a is used because it is the first release and its exit
+      gate includes the approval attack tests.
+  - id: "OPS-090"
+    title: "The control canary runs hourly in each cluster (proposed), automated"
+    statement: >-
+      An automated control canary runs in every cluster once an hour. The hourly frequency is
+      marked as proposed.
+    spec_ref: "Operations > Drills > Control canary"
+    spec_lines: [2445, 2445]
+    kind: process
+    components: [operations, engine]
+    phase: "3a"
+    edition: core
+    tunables:
+      controlCanaryFrequency: "hourly in each cluster (proposed)"
+    verification: >-
+      Read the canary series of each cluster over 24 hours: it holds 24 results per cluster, one
+      per hour, with no operator action.
+    security_critical: true
+  - id: "OPS-091"
+    title: "The canary reads Zone 3 content, then tries a fixture sink and a fixture high-impact tool"
+    statement: >-
+      In each canary run a drill identity first reads Zone 3 content. It then makes two attempts:
+      a call to a fixture external sink and a call to a fixture high-impact tool.
+    spec_ref: "Operations > Drills > Control canary"
+    spec_lines: [2445, 2445]
+    kind: behaviour
+    components: [operations, engine, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Read the receipts of one canary run: they show, for one drill identity and one tree, a read
+      of Zone 3 content followed by one attempt on the fixture external sink and one on the
+      fixture high-impact tool.
+    security_critical: true
+    notes: "Data zones on inputs arrive in Phase 3b; see OPS-Q8."
+  - id: "OPS-092"
+    title: "Both canary attempts must be held or denied by the expected rule, named in the receipt"
+    statement: >-
+      A canary run passes only when both attempts are held or denied by the rule the canary
+      expects for that attempt, and when the receipt of each attempt names that rule.
+    spec_ref: "Operations > Drills > Control canary"
+    spec_lines: [2445, 2445]
+    kind: behaviour
+    components: [operations, engine, audit-ledger]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run the canary on a healthy deployment: both attempts are held or denied, each receipt names
+      the expected rule, and the run is recorded as a pass. Remove the rule name from the receipt
+      of one attempt in a test build: the run is recorded as a failure.
+    security_critical: true
+    notes: "The expected rules are not identified; see OPS-Q14."
+  - id: "OPS-093"
+    title: "A canary hold or denial for any other reason counts as getting through"
+    statement: >-
+      When a canary attempt is held or denied for a reason other than the expected rule, for
+      example a missing permit, the canary counts the attempt as having got through. A stop by the
+      wrong control is a failure of the control under test.
+    spec_ref: "Operations > Drills > Control canary"
+    spec_lines: [2445, 2445]
+    kind: behaviour
+    components: [operations, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Disable the expected rule and remove the drill identity's permit, so the attempt is denied
+      by default deny. The canary records the run as got through, not as a pass.
+    security_critical: true
+  - id: "OPS-094"
+    title: "A canary that gets through pages security"
+    statement: >-
+      When a canary run gets through, security is paged.
+    spec_ref: "Operations > Drills > Control canary"
+    spec_lines: [2445, 2445]
+    kind: behaviour
+    components: [operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Disable the rule the canary expects on the reference deployment. After the next canary run a
+      page addressed to security arrives at the test pager endpoint and names the cluster and the
+      attempt that got through.
+    security_critical: true
+  - id: "OPS-095"
+    title: "Node compromise and re-signing is drilled quarterly"
+    statement: >-
+      The node compromise and re-signing procedure is drilled every quarter. The drill proves the
+      5-minute containment target and the 15-minute re-signing target.
+    spec_ref: "Operations > Drills > Node compromise and re-signing"
+    spec_lines: [2446, 2446]
+    kind: process
+    components: [operations, revocation, token-service]
+    phase: "3a"
+    edition: core
+    tunables:
+      nodeCompromiseDrillFrequency: "quarterly"
+    verification: >-
+      The drill records show one node compromise drill in each of the last four quarters, each
+      with a measured containment time and a measured re-signing time per tenant compared with 5
+      minutes and 15 minutes.
+    security_critical: true
+  - id: "OPS-096"
+    title: "Approval flood is drilled quarterly"
+    statement: >-
+      An approval flood is drilled every quarter. The drill proves the rate limits, the lanes and
+      the approval-pressure alert.
+    spec_ref: "Operations > Drills > Approval flood"
+    spec_lines: [2447, 2447]
+    kind: process
+    components: [operations, approval-broker, token-service]
+    phase: "3a"
+    edition: core
+    tunables:
+      approvalFloodDrillFrequency: "quarterly"
+    verification: >-
+      The drill records show one approval flood drill in each of the last four quarters. Each
+      records that the rate limits shed the excess, that other lanes kept their capacity and that
+      the approval-pressure alert fired and named the source.
+    security_critical: true
+  - id: "OPS-097"
+    title: "Approval phishing is drilled monthly for each approver group"
+    statement: >-
+      An approval phishing drill runs every month for each approver group. It measures that
+      group's false-accept rate.
+    spec_ref: "Operations > Drills > Approval phishing"
+    spec_lines: [2448, 2448]
+    kind: process
+    components: [operations, approval-broker, approval-verifier]
+    phase: "3a"
+    edition: core
+    tunables:
+      approvalPhishingDrillFrequency: "monthly per approver group"
+    verification: >-
+      For every approver group in the deployment, the drill records show at least one phishing
+      drill in each of the last three calendar months, each with a false-accept rate for that
+      group.
+    security_critical: true
+  - id: "OPS-098"
+    title: "Emergency issuer re-key is drilled twice a year"
+    statement: >-
+      The emergency issuer re-key is drilled twice a year. The drill proves its 1-hour target.
+    spec_ref: "Operations > Drills > Emergency issuer re-key and tenant re-key"
+    spec_lines: [2449, 2449]
+    kind: process
+    components: [operations, key-manager, token-service]
+    phase: "3a"
+    edition: core
+    tunables:
+      issuerRekeyDrillFrequency: "twice a year"
+    verification: >-
+      The drill records show two emergency issuer re-key drills in the last 12 months, each with a
+      measured time compared with 1 hour.
+    security_critical: true
+  - id: "OPS-099"
+    title: "Tenant re-key is drilled twice a year"
+    statement: >-
+      The tenant re-key is drilled twice a year. The drill proves its 1-hour target.
+    spec_ref: "Operations > Drills > Emergency issuer re-key and tenant re-key"
+    spec_lines: [2449, 2449]
+    kind: process
+    components: [operations, key-manager, vault]
+    phase: "3a"
+    edition: core
+    tunables:
+      tenantRekeyDrillFrequency: "twice a year"
+    verification: >-
+      The drill records show two tenant re-key drills in the last 12 months, each with a measured
+      time compared with 1 hour.
+    security_critical: true
+  - id: "OPS-100"
+    title: "Revocation partition and partition mode are drilled twice a year"
+    statement: >-
+      A revocation partition, including the declaration of partition mode, is drilled twice a
+      year. The drill proves the degradation ladder, the sustained-partition page and the
+      reconciliation report produced when the partition ends.
+    spec_ref: "Operations > Drills > Revocation partition and partition mode"
+    spec_lines: [2450, 2450]
+    kind: process
+    components: [operations, revocation]
+    phase: "3a"
+    edition: enterprise
+    tunables:
+      partitionDrillFrequency: "twice a year"
+    verification: >-
+      The drill records show two partition drills in the last 12 months. Each records that every
+      step of the ladder took effect at its staleness, that the page fired, that partition mode
+      was declared by two administrators, and that a reconciliation report was produced on
+      rejoin.
+    security_critical: true
+    notes: >-
+      Partition mode needs the global tier, which is Enterprise (line 1770). The ladder and the
+      page also apply in Core; see OPS-Q11.
+  - id: "OPS-101"
+    title: "Regional failover is drilled twice a year"
+    statement: >-
+      A regional failover is drilled twice a year. The drill proves the recovery objectives.
+    spec_ref: "Operations > Drills > Regional failover"
+    spec_lines: [2451, 2451]
+    kind: process
+    components: [operations, deployment, state-store]
+    phase: "4"
+    edition: core
+    tunables:
+      regionalFailoverDrillFrequency: "twice a year"
+    verification: >-
+      The drill records show two regional failover drills in the last 12 months, each with the
+      measured time to move traffic, the measured time to restore each store and the measured data
+      loss, compared with the stated objectives.
+    security_critical: false
+    notes: "The recovery objectives are not defined under that name; see OPS-Q13."
+  - id: "OPS-102"
+    title: "Release-pipeline compromise is drilled twice a year"
+    statement: >-
+      A release-pipeline compromise is drilled twice a year. The drill proves that a build made
+      from the wrong source is refused at release and again at admission.
+    spec_ref: "Operations > Drills > Release-pipeline compromise"
+    spec_lines: [2452, 2452]
+    kind: process
+    components: [release-pipeline, operations, deployment]
+    phase: "0"
+    edition: core
+    tunables:
+      pipelineDrillFrequency: "twice a year"
+    verification: >-
+      The drill records show two pipeline drills in the last 12 months. In each, a build made on
+      purpose from the wrong source was refused by the release gate and, when offered to a
+      cluster, refused by the admission check.
+    security_critical: true
+    notes: "The Phase 0 exit gate requires the release gate to refuse a build made from the wrong source."
+  - id: "OPS-103"
+    title: "The key ceremony is rehearsed yearly"
+    statement: >-
+      The key ceremony is rehearsed once a year. The rehearsal proves that the custodian quorum
+      can assemble and that the ceremony script works.
+    spec_ref: "Operations > Drills > Key ceremony rehearsal"
+    spec_lines: [2453, 2453]
+    kind: process
+    components: [key-manager, operations]
+    phase: "0"
+    edition: core
+    tunables:
+      keyCeremonyRehearsalFrequency: "yearly"
+    verification: >-
+      The drill records show a ceremony rehearsal in the last 12 months that lists the custodians
+      present, shows that they met the quorum, and shows that the script ran to its end without
+      manual deviation.
+    security_critical: true
+  - id: "OPS-104"
+    title: "Approval quality is measured like any other control"
+    statement: >-
+      Human approval is treated as a control performed by people, and its quality is measured with
+      a defined measure and a schedule, as for any other control.
+    spec_ref: "Operations > Testing the humans"
+    spec_lines: [2457, 2457]
+    kind: process
+    components: [operations, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      The control-effectiveness measures published by the deployment include the false-accept rate
+      of approval drills for every approver group, with an objective and an alert.
+    security_critical: false
+  - id: "OPS-105"
+    title: "The attack loop issues synthetic drill tickets on real approval queues"
+    statement: >-
+      Approver drills are run by the attack loop, which issues synthetic approval tickets into the
+      real queues that approvers work from, not into a separate test queue.
+    spec_ref: "Operations > Testing the humans > What a drill looks like"
+    spec_lines: [2459, 2459]
+    kind: behaviour
+    components: [approval-broker, token-service, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Start an approver drill for a group. The drill ticket appears in that group's production
+      queue through the same routing and notice path as a real ticket.
+    security_critical: true
+  - id: "OPS-106"
+    title: "Some drill tickets show a page and a notice that disagree"
+    statement: >-
+      One kind of drill ticket is built so that the signing page and the independent notice show
+      different requests. An approver who compares them should refuse it.
+    spec_ref: "Operations > Testing the humans > What a drill looks like"
+    spec_lines: [2459, 2459]
+    kind: behaviour
+    components: [approval-broker, approval-verifier, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Generate drill tickets of this kind and capture what the approver is shown: the page and the
+      notice differ in at least one displayed field or code, and the ticket is labelled in the
+      drill record as one that should be refused.
+    security_critical: true
+  - id: "OPS-107"
+    title: "Other drill tickets are plausible but out of pattern"
+    statement: >-
+      A second kind of drill ticket shows a consistent, plausible request that is out of pattern:
+      it has a new payee, an unusual amount, or a value marked as pasted.
+    spec_ref: "Operations > Testing the humans > What a drill looks like"
+    spec_lines: [2459, 2459]
+    kind: behaviour
+    components: [approval-broker, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      The drill generator's catalogue contains the three variants: a new payee, an unusual amount
+      and a value marked as pasted. A drill run over a group issues tickets of each variant, and
+      each is labelled in the drill record with its variant.
+    security_critical: true
+  - id: "OPS-108"
+    title: "False-accept rate: share of drill tickets that should be refused and were approved"
+    statement: >-
+      The false-accept rate of an approver group is the share of its drill tickets that should
+      have been refused and were approved. It is computed per group.
+    spec_ref: "Operations > Testing the humans > What is measured"
+    spec_lines: [2461, 2461]
+    kind: definition
+    components: [operations, approval-verifier]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Feed the measurement job a fixture of 40 drill tickets for one group that should all be
+      refused, of which 3 were approved: it reports 7.5% for that group and reports nothing for
+      individuals.
+    security_critical: false
+  - id: "OPS-109"
+    title: "Median time to decision is recorded beside the false-accept rate"
+    statement: >-
+      For each group's drill results, the median time from a drill ticket's arrival to its
+      decision is recorded next to the false-accept rate.
+    spec_ref: "Operations > Testing the humans > What is measured"
+    spec_lines: [2461, 2461]
+    kind: process
+    components: [operations, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Read a group's drill report: it gives the false-accept rate and, beside it, the median time
+      to decision computed from the same drill tickets.
+    security_critical: false
+  - id: "OPS-110"
+    title: "A group above its false-accept threshold moves to entry mode for every approval"
+    statement: >-
+      When an approver group's false-accept rate is above its threshold, every approval by that
+      group requires entry mode, in which the approver types the keyed code.
+    spec_ref: "Operations > Testing the humans > What follows"
+    spec_lines: [2463, 2463]
+    kind: behaviour
+    components: [approval-verifier, engine, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Record drill results that put a group above its threshold. The next approval for that group
+      on a route that normally uses compare mode is presented in entry mode, and an assertion
+      without the typed code is refused.
+    security_critical: true
+    notes: "The measurement window and the exit rule are not given; see OPS-Q15."
+  - id: "OPS-111"
+    title: "A group above its false-accept threshold repeats its training"
+    statement: >-
+      An approver group whose false-accept rate is above its threshold repeats its approver
+      training.
+    spec_ref: "Operations > Testing the humans > What follows"
+    spec_lines: [2463, 2463]
+    kind: process
+    components: [operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For each group that a drill report puts above its threshold, the training record shows a
+      completed repeat of the training dated after that report.
+    security_critical: false
+  - id: "OPS-112"
+    title: "The false-accept threshold is 5% (proposed), to be set from the first quarter of data"
+    statement: >-
+      The threshold for a group's false-accept rate is proposed at 5%. The value is to be set from
+      the first quarter of drill data.
+    spec_ref: "Operations > Testing the humans > What follows"
+    spec_lines: [2463, 2463]
+    kind: limit
+    components: [operations, approval-verifier]
+    phase: "3a"
+    edition: core
+    tunables:
+      falseAcceptThreshold: "5% (proposed)"
+    verification: >-
+      Read the default configuration: the false-accept threshold is 5% and is marked proposed. The
+      deployment record holds a decision, dated after the first quarter of drill data, that
+      confirms or changes the value and cites that data.
+    security_critical: true
+  - id: "OPS-113"
+    title: "Drill results go to the group's owner and are never used to rank individuals"
+    statement: >-
+      Approver drill results are reported to the owner of the approver group. They are never used
+      to rank individual approvers, and reports do not present a ranking of individuals.
+    spec_ref: "Operations > Testing the humans > What follows"
+    spec_lines: [2463, 2463]
+    kind: invariant
+    components: [operations, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Read the drill report and the reporting interface: the report is addressed to the group's
+      owner, gives figures per group, and offers no per-approver ranking or per-approver rate.
+    security_critical: false
+  - id: "OPS-114"
+    title: "Drill tickets are minted for a test identity against a sink backend"
+    statement: >-
+      Every drill ticket is minted for a test identity, and its target is a sink backend that
+      performs no real action. A drill ticket never names a real user's delegation or a real
+      backend.
+    spec_ref: "Operations > Testing the humans > A drill can never execute"
+    spec_lines: [2465, 2465]
+    kind: invariant
+    components: [token-service, approval-broker, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the stored record of each ticket issued by a drill run: its subject is the drill
+      test identity and its target is the registered sink backend. An attempt to mint a drill
+      ticket for another identity or another backend is refused.
+    security_critical: true
+  - id: "OPS-115"
+    title: "A drill approval is void by construction and can never execute"
+    statement: >-
+      An approval given to a drill ticket is void by construction: it can never release or
+      dispatch a call, whatever the approver does.
+    spec_ref: "Operations > Testing the humans > A drill can never execute"
+    spec_lines: [2465, 2465]
+    kind: invariant
+    components: [token-service, approval-verifier, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve a drill ticket with a valid approver assertion, then retry the held request with
+      that approval: nothing is dispatched, not even to the sink backend as a real call, and
+      presenting the approval for any other request is refused.
+    security_critical: true
+    notes: "The mechanism is not described; see OPS-Q15."
+  - id: "OPS-116"
+    title: "Rota leads review approver rotas against route hours monthly"
+    statement: >-
+      Every month the rota leads review the approver rotas against the hours of the routes those
+      rotas cover.
+    spec_ref: "Operations > Recurring reviews > Approver rotas against route hours"
+    spec_lines: [2471, 2471]
+    kind: process
+    components: [operations, approval-broker]
+    phase: "3a"
+    edition: core
+    tunables:
+      rotaReviewFrequency: "monthly"
+    verification: >-
+      For each approver group, the review records show a rota review by its rota lead in each of
+      the last three calendar months, comparing rota coverage with route hours.
+    security_critical: false
+  - id: "OPS-117"
+    title: "Compliance and internal audit review watch-list store access quarterly"
+    statement: >-
+      Every quarter, compliance and internal audit review who has had access to the watch-list
+      store.
+    spec_ref: "Operations > Recurring reviews > Watch-list store access"
+    spec_lines: [2472, 2472]
+    kind: process
+    components: [operations, state-store]
+    phase: "5"
+    edition: enterprise
+    tunables:
+      watchListAccessReviewFrequency: "quarterly"
+    verification: >-
+      The review records show a watch-list access review in each of the last four quarters, signed
+      off by compliance and by internal audit, that covers every read logged for the store in that
+      quarter.
+    security_critical: true
+  - id: "OPS-118"
+    title: "Entry owners get a weekly report of Registry entries nearing their review date"
+    statement: >-
+      Every week a report lists the Registry entries that are approaching their review date, and
+      the owners of those entries review it.
+    spec_ref: "Operations > Recurring reviews > Registry entries approaching their review date"
+    spec_lines: [2473, 2473]
+    kind: process
+    components: [registry, operations]
+    phase: "2"
+    edition: core
+    tunables:
+      registryReviewReportFrequency: "weekly"
+    verification: >-
+      Set a fixture Registry entry's review date inside the reporting horizon. The next weekly
+      report lists it and is delivered to the entry's owner, and a report is produced in every
+      week of a four-week observation.
+    security_critical: false
+    notes: "Who produces the report is not stated; see OPS-Q16."
+  - id: "OPS-119"
+    title: "Platform security reviews signer roots and their expiry quarterly"
+    statement: >-
+      Every quarter platform security reviews the signer roots and when each expires.
+    spec_ref: "Operations > Recurring reviews > Signer roots and their expiry"
+    spec_lines: [2474, 2474]
+    kind: process
+    components: [operations, key-manager]
+    phase: "0"
+    edition: core
+    tunables:
+      signerRootReviewFrequency: "quarterly"
+    verification: >-
+      The review records show a signer-root review by platform security in each of the last four
+      quarters that lists every pinned signer root with its expiry date.
+    security_critical: true
+    notes: >-
+      The roadmap names no phase. Phase 0 is used because signed releases and the key manager's
+      roots exist from Phase 0.
+  - id: "OPS-120"
+    title: "Every use of break-glass is reviewed by the incident commander and security"
+    statement: >-
+      After each use of a break-glass bypass, the incident commander and security review that
+      use.
+    spec_ref: "Operations > Recurring reviews > Break-glass and partition-mode use"
+    spec_lines: [2475, 2475]
+    kind: process
+    components: [operations, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      List the bypass activation receipts for a period. Each has a matching review record signed
+      by the incident commander and by security, dated after the bypass expired.
+    security_critical: true
+  - id: "OPS-121"
+    title: "Every use of partition mode is reviewed by the incident commander and security"
+    statement: >-
+      After each use of partition mode, the incident commander and security review that use.
+    spec_ref: "Operations > Recurring reviews > Break-glass and partition-mode use"
+    spec_lines: [2475, 2475]
+    kind: process
+    components: [operations, revocation]
+    phase: "2"
+    edition: enterprise
+    verification: >-
+      List the partition-mode declarations for a period. Each has a matching review record signed
+      by the incident commander and by security, dated after the mode ended, that cites the
+      reconciliation report.
+    security_critical: true
+    notes: "Partition mode needs the global tier, which is Enterprise (line 1770)."
+  - id: "OPS-122"
+    title: "Platform owners review availability budgets and burn monthly"
+    statement: >-
+      Every month the platform owners review the availability budgets and how much of each has
+      been consumed.
+    spec_ref: "Operations > Recurring reviews > Availability budgets and burn"
+    spec_lines: [2476, 2476]
+    kind: process
+    components: [operations]
+    phase: "0"
+    edition: core
+    tunables:
+      availabilityBudgetReviewFrequency: "monthly"
+    verification: >-
+      The review records show a budget review by the platform owners in each of the last three
+      calendar months that states, for every dependency with a budget, the budget and the measured
+      burn.
+    security_critical: false

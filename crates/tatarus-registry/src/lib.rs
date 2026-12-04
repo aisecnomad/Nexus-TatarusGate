@@ -1,0 +1,93 @@
+//! The signed Registry of Nexus TatarusGate: agents, backends, tools, typed grants, pins and drift verdicts.
+//!
+//! The Registry is the inventory of what may be called and what each thing is allowed to be:
+//! which workloads are agents, which servers offer which tools, what each tool's pinned
+//! definition is, and the grants that security reviewers signed for it. In this release it is
+//! one signed file that every enforcement point and the Token Service load and verify for
+//! themselves (Architecture specification, "Roadmap": a minimal signed entry file stands in
+//! for the Registry until Phase 2). Nothing in it is trusted because of where it came from.
+//! It is trusted because two reviewers signed it.
+//!
+//! # From bytes to a [`Registry`]
+//!
+//! [`Registry::load`] is the only way to get one. It reads a DSSE envelope, verifies that
+//! two different people in the role `registry_reviewer` signed [`PAYLOAD_TYPE`], reads the
+//! payload as a [`RegistryFile`], checks the trust domain and every rule in
+//! [`validate`], and only then asks the caller's [`VersionGuard`](tatarus_trust::VersionGuard) to record the version.
+//! The order matters, and each step is documented where it is made. A value of type
+//! [`Registry`] has private fields, so code that holds one cannot have skipped a step.
+//!
+//! ```text
+//! envelope bytes ──► strict JSON ──► signatures (two people) ──► canonical payload ──► typed file
+//!      ──► the file reads back to the signed bytes ──► trust domain ──► rules ──► version guard
+//! ```
+//!
+//! # Unknown means dangerous
+//!
+//! A grant that the file does not record is read as the most dangerous value, through an
+//! accessor of the entry that applies the default of `tatarus-core`. The raw members are
+//! private, so no caller can read a grant without its default:
+//!
+//! | Not recorded | Read as |
+//! |---|---|
+//! | `action_classes` of a tool | every high-impact class |
+//! | `effect` | destructive |
+//! | `idempotent` | not idempotent |
+//! | `source_labels` | a source of untrusted content and of sensitive data |
+//! | `output_zone` | Zone 3 |
+//! | `trust_tier` of an agent or a backend | tier 3, untrusted |
+//! | `autonomy_level` | L1, which may use read-only tools only |
+//! | `state_isolation` | `shared_mutable` |
+//! | `agentic` of a backend | agentic, so calling it spends a hop |
+//!
+//! A tool that records nothing is therefore destructive, so it needs a scope of its own, and
+//! it is in every high-impact class, so it needs a stated preview. A file that leaves these
+//! out is refused by [`validate`] until a reviewer states what they approved.
+//!
+//! # Pins and drift
+//!
+//! Every tool carries the definition the reviewers approved and its [`pin`]. A loaded
+//! registry has checked that the pin is the digest of the definition. The gateway serves the
+//! approved definition and never the server's live text, and [`Registry::check_tools_list`]
+//! decides, for each definition a server serves, whether it is still the approved one.
+//!
+//! # Security considerations
+//!
+//! * The file is read from untrusted bytes: the size is limited before parsing, and the
+//!   parser refuses duplicate members, lone surrogates and integers a double cannot hold.
+//! * A reviewer's tool should call [`validate`] and [`lint`] before it asks for signatures.
+//!   `lint` reports combinations that are allowed and usually wrong.
+//! * The crate reads no clock, no environment variable and no network. The one file it
+//!   touches is the version state of the [`VersionGuard`](tatarus_trust::VersionGuard) that the caller passes in.
+//! * `Registry::load` needs a [`VersionGuard`](tatarus_trust::VersionGuard), which exists on Unix only.
+
+mod agent;
+mod approval;
+mod backend;
+mod drift;
+mod error;
+mod file;
+mod isolation;
+mod lint;
+pub mod pin;
+mod registry;
+mod rules;
+mod sign;
+
+pub use agent::{AgentEntry, EdgeEntry, Grant};
+pub use approval::{
+    ApproverEntry, Credential, CredentialId, CredentialIdError, GroupEntry, RotaEntry,
+    RotaSchedule, Shift,
+};
+pub use backend::{BackendEntry, CumulativeLimit, RouteEntry, SourceLabels, ToolEntry};
+pub use drift::{InvalidReason, ServedTool, ToolVerdict, ToolsListVerdict};
+pub use error::{EntryKind, Helper, RegistryError, TextField, ValidationError};
+pub use file::{RegistryFile, SCHEMA};
+pub use isolation::StateIsolation;
+pub use lint::{Finding, FindingCode, ROTA_LOOKAHEAD, lint};
+pub use registry::{
+    Audience, MAX_ENVELOPE_BYTES, PAYLOAD_TYPE, REQUIRED_SIGNERS, Registry, VERSION_KIND,
+    VERSION_SCOPE,
+};
+pub use rules::validate;
+pub use sign::{SignRegistryError, sign_registry};
