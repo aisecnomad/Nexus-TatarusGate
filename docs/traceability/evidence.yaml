@@ -44,9 +44,13 @@ evidence:
       That a token whose header names a different algorithm is refused. The test shows the opposite
       at this level: a token with an EdDSA header, signed by an ES256 key, verifies under that key,
       because the primitive does not read the header (its module documentation says the caller must
-      check that `alg` names the algorithm of the key). No code in the workspace makes that check,
+      check that `alg` names the algorithm of the key). No code on this branch makes that check,
       because the Token Service and the PEP, which would, are built to the level of primitives only.
       Nor is it shown that an issuer's keys are pinned: choosing the key is the caller's job too.
+      On `claude/zealous-bardeen-biriqv` at `d9b5bfa`, `tatarus-token` makes it (`AlgNotPinned`,
+      `AlgRefused`); its test `profile::refuses_alg_none_and_symmetric_confusion` is not on this branch
+      and so is not listed. I ran it there: it passes, and it fails when the pinned-algorithm check
+      is removed, which shows that a token with a lying header verifies without that check.
 
   - requirement: DEL-084
     covers: partial
@@ -111,8 +115,11 @@ evidence:
       order the members were inserted in does not.
     not_shown: >
       That the Engine computes the pin over the descriptor a model can actually see: the Engine and the
-      AgentBOM compiler are not built. The fourteen vectors are the reference tool's published file as
-      this repository holds it; no test runs the reference tool.
+      AgentBOM compiler are not built. The fourteen vectors are the reference tool's file as this
+      repository holds it. The file is byte-identical (SHA-256 `f736e12f…474c`, compared) to the copy
+      under `tests/fixtures/contracts/symbiote/` on `origin/feat/tatarusgate-architecture-v1`, whose
+      PROVENANCE.md says it came from Nexus-Symbiote at `76c28be`; that source was not re-fetched, and no
+      test runs the reference tool.
 
   - requirement: MED-070
     covers: partial
@@ -127,7 +134,8 @@ evidence:
       current, and the Registry refuses it even when its digest is right.
     not_shown: >
       That one digest serves both the pin and an AgentBOM: the AgentBOM compiler is not built. The
-      match with the reference tool is a match with its published vectors, not with a run of the tool.
+      match with the reference tool is a match with its vectors (byte-identical to the copy with a
+      provenance note on the architecture branch, see MED-068), not with a run of the tool.
 
   - requirement: SUP-022
     covers: partial

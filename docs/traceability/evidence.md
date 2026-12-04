@@ -59,7 +59,7 @@ Partial; security-critical; components at level primitives.
 
 **Shows.** A token whose header says `alg: none` has no signature segment and is refused when it is split (`EmptySegment`, or `SegmentCount` with two segments). A token that claims HS256 and carries an HMAC computed with the public key (raw bytes or SPKI) as the MAC key is refused under both the ES256 and the Ed25519 key (`InvalidLength`): verification uses the algorithm of the key the caller chose, never the header's, and the module has no MAC verification to be confused into.
 
-**Does not show.** That a token whose header names a different algorithm is refused. The test shows the opposite at this level: a token with an EdDSA header, signed by an ES256 key, verifies under that key, because the primitive does not read the header (its module documentation says the caller must check that `alg` names the algorithm of the key). No code in the workspace makes that check, because the Token Service and the PEP, which would, are built to the level of primitives only. Nor is it shown that an issuer's keys are pinned: choosing the key is the caller's job too.
+**Does not show.** That a token whose header names a different algorithm is refused. The test shows the opposite at this level: a token with an EdDSA header, signed by an ES256 key, verifies under that key, because the primitive does not read the header (its module documentation says the caller must check that `alg` names the algorithm of the key). No code on this branch makes that check, because the Token Service and the PEP, which would, are built to the level of primitives only. Nor is it shown that an issuer's keys are pinned: choosing the key is the caller's job too. On `claude/zealous-bardeen-biriqv` at `d9b5bfa`, `tatarus-token` makes it (`AlgNotPinned`, `AlgRefused`); its test `profile::refuses_alg_none_and_symmetric_confusion` is not on this branch and so is not listed. I ran it there: it passes, and it fails when the pinned-algorithm check is removed, which shows that a token with a lying header verifies without that check.
 
 Tests:
 - `tatarus-crypto::lib::jws::tests::an_unsigned_token_is_refused_whatever_its_header_says`
@@ -110,7 +110,7 @@ Partial; security-critical; components at level library, none, primitives.
 
 **Shows.** `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one of those seven members changes the pin; changing a member the scheme does not cover does not; the order the members were inserted in does not.
 
-**Does not show.** That the Engine computes the pin over the descriptor a model can actually see: the Engine and the AgentBOM compiler are not built. The fourteen vectors are the reference tool's published file as this repository holds it; no test runs the reference tool.
+**Does not show.** That the Engine computes the pin over the descriptor a model can actually see: the Engine and the AgentBOM compiler are not built. The fourteen vectors are the reference tool's file as this repository holds it. The file is byte-identical (SHA-256 `f736e12f…474c`, compared) to the copy under `tests/fixtures/contracts/symbiote/` on `origin/feat/tatarusgate-architecture-v1`, whose PROVENANCE.md says it came from Nexus-Symbiote at `76c28be`; that source was not re-fetched, and no test runs the reference tool.
 
 Tests:
 - `tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_canonical_string`
@@ -125,7 +125,7 @@ Partial; security-critical; components at level library, none, primitives.
 
 **Shows.** The scheme is named `rfc8785-jcs-v2`, every pin the Registry produces carries that name, and the digests equal the 14 vectors of the reference tool's file. A pin in any other scheme is never current, and the Registry refuses it even when its digest is right.
 
-**Does not show.** That one digest serves both the pin and an AgentBOM: the AgentBOM compiler is not built. The match with the reference tool is a match with its published vectors, not with a run of the tool.
+**Does not show.** That one digest serves both the pin and an AgentBOM: the AgentBOM compiler is not built. The match with the reference tool is a match with its vectors (byte-identical to the copy with a provenance note on the architecture branch, see MED-068), not with a run of the tool.
 
 Tests:
 - `tatarus-registry::suite::pin_vectors::there_are_fourteen_vectors_with_distinct_ids`

@@ -155,7 +155,24 @@ reason = "brings its own TLS, proxy and redirect behaviour; use tatarus-net"
 - Verify: `cargo test -p tatarus-core --test identifier_properties`.
 - Maps to: CWE-20, CWE-918 (a host that is an address).
 
-**[Info | High] 5. Build-time code execution**
+**[Low | High] 5. A test of mine did not test what its comment said (closed here)**
+- Where: `crates/tatarus-mcp/src/jsonrpc.rs`,
+  `duplicate_members_are_refused_at_every_depth`. Two of its inputs were
+  written as "a duplicate hidden behind an escape" and were byte-identical to
+  the plain duplicate cases next to them.
+- Attack: none. The parser was right and the test passed. The risk is a reader
+  who relies on "the MCP parser is tested against a member that repeats under a
+  `\u` escape" when no test sent one.
+- Evidence (verified): with real escapes (`"\u006dethod"`, `"\u006eame"`) the
+  test passes, so the code did refuse them. A scan of the tests of the eleven
+  crates for the same pattern (one literal bound to different names in one
+  function) found no other case; that is a heuristic over text.
+- Fix (done): the two inputs now contain an escape.
+- Verify: `cargo test -p tatarus-mcp duplicate_members_are_refused_at_every_depth`.
+  I did not mutate the parser to see this test fail without its escape handling.
+- Maps to: CWE-1164 (irrelevant code) is the nearest; this is a test-quality finding.
+
+**[Info | High] 6. Build-time code execution**
 - Where: the dependency graph for `x86_64-unknown-linux-gnu`, which has 192
   third-party packages (verified with `cargo tree` and `cargo metadata`).
 - Attack: a build script or a procedural macro runs on the machine that
@@ -176,7 +193,7 @@ reason = "brings its own TLS, proxy and redirect behaviour; use tatarus-net"
   `custom-build` and `proc-macro`.
 - Maps to: OWASP LLM03, CWE-1357.
 
-**[Info | Medium] 6. A host may be written in Punycode**
+**[Info | Medium] 7. A host may be written in Punycode**
 - Where: `ResourceUri::check_host`. It accepts `xn--` labels, since they are
   lower-case letters, digits and hyphens.
 - Attack: an approval screen that shows the host decoded could show a name
@@ -224,4 +241,6 @@ cargo install cargo-deny --locked          # 0.22.3 was used
 cargo deny --locked check                  # with the policy of finding 1
 cargo tree -i ring --target all -e all     # prints "nothing to print"
 cargo test -p tatarus-core --test identifier_properties
+cargo test -p tatarus-net --test loopback http2_peer     # the two reset-flood tests
+cargo test -p tatarus-mcp duplicate_members_are_refused_at_every_depth
 ```
