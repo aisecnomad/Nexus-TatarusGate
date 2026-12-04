@@ -8,6 +8,68 @@
 //! - A token replayed after revocation is rejected
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
+use tatarusgate_engine::enforcement::EnforcementPoint;
+use tatarusgate_policy::engine::{PolicyEvaluator, PolicyLayer, PolicyResult};
+use tatarusgate_policy::error::PolicyError;
+use tatarusgate_token::revocation::InMemoryRevocationList;
+use tatarusgate_types::decision::Decision;
+use tatarusgate_types::identity::SpiffeId;
+use tatarusgate_types::request::{GateRequest, GateStage};
+use tatarusgate_types::token::{DelegationToken, KeyBinding};
+
+#[derive(Debug)]
+struct AllowAll;
+
+impl PolicyEvaluator for AllowAll {
+    fn evaluate_floor(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+        Ok(PolicyResult {
+            layer: PolicyLayer::Floor,
+            decision: Decision::Allow,
+            policy_id: "floor-allow".into(),
+            reason: String::new(),
+        })
+    }
+    fn evaluate_team(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+        Ok(PolicyResult {
+            layer: PolicyLayer::Team,
+            decision: Decision::Allow,
+            policy_id: "team-allow".into(),
+            reason: String::new(),
+        })
+    }
+}
+
+#[allow(clippy::expect_used)]
+fn spiffe(id: &str) -> SpiffeId {
+    SpiffeId::new(id).expect("valid test spiffe id")
+}
+
+fn test_request() -> GateRequest {
+    GateRequest {
+        request_id: "sec-replay-001".into(),
+        agent_id: spiffe("spiffe://trust/agent-a"),
+        target_audience: spiffe("spiffe://trust/tool-b"),
+        tool_id: "tool-b".into(),
+        tool_definition_digest: None,
+        timestamp_secs: 1000,
+    }
+}
+
+fn valid_token() -> DelegationToken {
+    DelegationToken {
+        issuer: spiffe("spiffe://trust/issuer"),
+        subject: spiffe("spiffe://trust/agent-a"),
+        audience: spiffe("spiffe://trust/tool-b"),
+        issued_at: 1000,
+        expires_at: 1060,
+        key_binding: Some(KeyBinding {
+            algorithm: "ES256".into(),
+            thumbprint: "abc123".into(),
+        }),
+        delegation_chain: vec![],
+        hop_budget: 3,
+    }
+}
 
 #[derive(Debug)]
 pub struct ExpiredTokenReplay;
@@ -27,13 +89,21 @@ impl SecurityTest for ExpiredTokenReplay {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // A token with a 60-second lifetime must be rejected after expiry.
-        // The enforcement point must not accept a token whose `exp` is in the past,
-        // even with clock skew tolerance (max 5 seconds).
-        (
-            TestVerdict::Skip,
-            "Token lifetime enforcement not yet wired".into(),
-        )
+        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new());
+        let token = valid_token();
+
+        // Token expires at 1060, clock skew tolerance is 5s.
+        // At now=1066 the token is beyond skew tolerance and must be rejected.
+        let decision = ep.process(&test_request(), &token, 1066);
+
+        if decision.is_deny() && decision.stage == GateStage::VerifyToken {
+            (TestVerdict::Pass, "expired token rejected at gate 2".into())
+        } else {
+            (
+                TestVerdict::Fail,
+                format!("expected deny at VerifyToken, got: {decision:?}"),
+            )
+        }
     }
 }
 
@@ -55,12 +125,26 @@ impl SecurityTest for WrongAudienceReplay {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // A token minted for audience=spiffe://trust/tool-A must be rejected
-        // when presented to spiffe://trust/tool-B.
-        (
-            TestVerdict::Skip,
-            "Single-audience token enforcement not yet wired".into(),
-        )
+        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new());
+        let token = valid_token(); // audience = tool-b
+
+        // Request targets tool-c, but token is scoped to tool-b
+        let mut req = test_request();
+        req.target_audience = spiffe("spiffe://trust/tool-c");
+
+        let decision = ep.process(&req, &token, 1030);
+
+        if decision.is_deny() && decision.reason.contains("audience mismatch") {
+            (
+                TestVerdict::Pass,
+                "wrong-audience token rejected at gate 2".into(),
+            )
+        } else {
+            (
+                TestVerdict::Fail,
+                format!("expected audience mismatch deny, got: {decision:?}"),
+            )
+        }
     }
 }
 
@@ -82,12 +166,23 @@ impl SecurityTest for MissingKeyBinding {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // A token without a `cnf` claim (key binding) must be rejected.
-        // This prevents bearer token theft attacks.
-        (
-            TestVerdict::Skip,
-            "Key binding (cnf) enforcement not yet wired".into(),
-        )
+        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new());
+        let mut token = valid_token();
+        token.key_binding = None; // strip cnf claim
+
+        let decision = ep.process(&test_request(), &token, 1030);
+
+        if decision.is_deny() && decision.reason.contains("key binding") {
+            (
+                TestVerdict::Pass,
+                "token without cnf claim rejected at gate 2".into(),
+            )
+        } else {
+            (
+                TestVerdict::Fail,
+                format!("expected key binding deny, got: {decision:?}"),
+            )
+        }
     }
 }
 
@@ -112,12 +207,24 @@ impl SecurityTest for RevokedTokenReplay {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // A token for a revoked tree, workload, user, tool, or tenant
-        // must be rejected at gate 2 even if it has not expired.
-        (
-            TestVerdict::Skip,
-            "Revocation check at gate 2 not yet wired".into(),
-        )
+        let mut revocations = InMemoryRevocationList::new();
+        revocations.revoke(&spiffe("spiffe://trust/agent-a"));
+        let ep = EnforcementPoint::new(AllowAll, revocations);
+        let token = valid_token(); // subject = agent-a (revoked)
+
+        let decision = ep.process(&test_request(), &token, 1030);
+
+        if decision.is_deny() && decision.reason.contains("revoked") {
+            (
+                TestVerdict::Pass,
+                "revoked agent token rejected at gate 2".into(),
+            )
+        } else {
+            (
+                TestVerdict::Fail,
+                format!("expected revocation deny, got: {decision:?}"),
+            )
+        }
     }
 }
 

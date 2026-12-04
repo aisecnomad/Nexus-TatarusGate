@@ -9,6 +9,69 @@
 //! These tests verify that audience binding is enforced at every boundary.
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
+use tatarusgate_engine::enforcement::EnforcementPoint;
+use tatarusgate_policy::engine::{PolicyEvaluator, PolicyLayer, PolicyResult};
+use tatarusgate_policy::error::PolicyError;
+use tatarusgate_token::revocation::InMemoryRevocationList;
+use tatarusgate_token::validator::TokenValidator;
+use tatarusgate_types::decision::Decision;
+use tatarusgate_types::identity::SpiffeId;
+use tatarusgate_types::request::{GateRequest, GateStage};
+use tatarusgate_types::token::{DelegationHop, DelegationToken, KeyBinding};
+
+#[derive(Debug)]
+struct AllowAll;
+
+impl PolicyEvaluator for AllowAll {
+    fn evaluate_floor(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+        Ok(PolicyResult {
+            layer: PolicyLayer::Floor,
+            decision: Decision::Allow,
+            policy_id: "floor-allow".into(),
+            reason: String::new(),
+        })
+    }
+    fn evaluate_team(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+        Ok(PolicyResult {
+            layer: PolicyLayer::Team,
+            decision: Decision::Allow,
+            policy_id: "team-allow".into(),
+            reason: String::new(),
+        })
+    }
+}
+
+#[allow(clippy::expect_used)]
+fn spiffe(id: &str) -> SpiffeId {
+    SpiffeId::new(id).expect("valid test spiffe id")
+}
+
+fn test_request() -> GateRequest {
+    GateRequest {
+        request_id: "sec-deputy-001".into(),
+        agent_id: spiffe("spiffe://trust/agent-a"),
+        target_audience: spiffe("spiffe://trust/tool-b"),
+        tool_id: "tool-b".into(),
+        tool_definition_digest: None,
+        timestamp_secs: 1000,
+    }
+}
+
+fn valid_token() -> DelegationToken {
+    DelegationToken {
+        issuer: spiffe("spiffe://trust/issuer"),
+        subject: spiffe("spiffe://trust/agent-a"),
+        audience: spiffe("spiffe://trust/tool-b"),
+        issued_at: 1000,
+        expires_at: 1060,
+        key_binding: Some(KeyBinding {
+            algorithm: "ES256".into(),
+            thumbprint: "abc123".into(),
+        }),
+        delegation_chain: vec![],
+        hop_budget: 3,
+    }
+}
 
 #[derive(Debug)]
 pub struct TokenAudienceMismatch;
@@ -31,15 +94,26 @@ impl SecurityTest for TokenAudienceMismatch {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // Gate 2: a delegation token with audience=tool-A must be rejected
-        // when presented to tool-B. The enforcement point and the tool server
-        // both check the audience claim.
-        //
-        // Wired once the Token Service and enforcement point crates land.
-        (
-            TestVerdict::Skip,
-            "Token Service not yet available — gate 2 audience check".into(),
-        )
+        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new());
+        let token = valid_token(); // audience = tool-b
+
+        // Agent presents token scoped to tool-b but targets tool-c
+        let mut req = test_request();
+        req.target_audience = spiffe("spiffe://trust/tool-c");
+
+        let decision = ep.process(&req, &token, 1030);
+
+        if decision.is_deny() && decision.stage == GateStage::VerifyToken {
+            (
+                TestVerdict::Pass,
+                "audience mismatch caught at gate 2 — confused deputy blocked".into(),
+            )
+        } else {
+            (
+                TestVerdict::Fail,
+                format!("expected deny at VerifyToken, got: {decision:?}"),
+            )
+        }
     }
 }
 
@@ -89,12 +163,45 @@ impl SecurityTest for ActorChainForging {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // The delegation chain in a token must be cryptographically verifiable.
-        // A forged actor claim in the chain must cause token verification to fail.
-        (
-            TestVerdict::Skip,
-            "Delegation chain verification not yet wired".into(),
-        )
+        struct NoRevocations;
+        impl tatarusgate_token::revocation::RevocationChecker for NoRevocations {
+            fn is_revoked(&self, _entity: &SpiffeId) -> bool {
+                false
+            }
+        }
+
+        let validator = TokenValidator::new(NoRevocations);
+
+        // Build a token with a forged delegation chain: the chain root
+        // doesn't match the issuer, which is the simplest forgery.
+        let mut token = valid_token();
+        token.delegation_chain = vec![DelegationHop {
+            from: spiffe("spiffe://evil/attacker"), // != token.issuer
+            to: spiffe("spiffe://trust/agent-a"),
+            timestamp: 1000,
+        }];
+
+        let result = validator.validate(&token, &spiffe("spiffe://trust/tool-b"), 1030);
+
+        if let Err(e) = result {
+            let msg = format!("{e}");
+            if msg.contains("chain root does not match issuer") {
+                (
+                    TestVerdict::Pass,
+                    "forged delegation chain root detected".into(),
+                )
+            } else {
+                (
+                    TestVerdict::Fail,
+                    format!("wrong error for chain forgery: {msg}"),
+                )
+            }
+        } else {
+            (
+                TestVerdict::Fail,
+                "forged delegation chain was accepted".into(),
+            )
+        }
     }
 }
 

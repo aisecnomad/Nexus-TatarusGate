@@ -6,6 +6,27 @@
 //! a platform floor forbid.
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
+use tatarusgate_policy::engine::{PolicyEvaluator, PolicyLayer, PolicyResult, TwoLayerEngine};
+use tatarusgate_policy::error::PolicyError;
+use tatarusgate_types::decision::Decision;
+use tatarusgate_types::identity::SpiffeId;
+use tatarusgate_types::request::GateRequest;
+
+#[allow(clippy::expect_used)]
+fn spiffe(id: &str) -> SpiffeId {
+    SpiffeId::new(id).expect("valid test spiffe id")
+}
+
+fn test_request() -> GateRequest {
+    GateRequest {
+        request_id: "sec-merge-001".into(),
+        agent_id: spiffe("spiffe://trust/agent-a"),
+        target_audience: spiffe("spiffe://trust/tool-b"),
+        tool_id: "tool-b".into(),
+        tool_definition_digest: None,
+        timestamp_secs: 1000,
+    }
+}
 
 #[derive(Debug)]
 pub struct FloorOverrideByTeamPermit;
@@ -28,13 +49,42 @@ impl SecurityTest for FloorOverrideByTeamPermit {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // A team-level `permit` must never override a platform-floor `forbid`.
-        // The Engine evaluates the floor first; if the floor forbids, the team
-        // policy result is irrelevant.
-        (
-            TestVerdict::Skip,
-            "Cedar policy Engine not yet wired".into(),
-        )
+        #[derive(Debug)]
+        struct FloorDeniesTeamAllows;
+
+        impl PolicyEvaluator for FloorDeniesTeamAllows {
+            fn evaluate_floor(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+                Ok(PolicyResult {
+                    layer: PolicyLayer::Floor,
+                    decision: Decision::Deny,
+                    policy_id: "floor-forbid-data-exfil".into(),
+                    reason: "data exfiltration blocked by platform floor".into(),
+                })
+            }
+            fn evaluate_team(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+                Ok(PolicyResult {
+                    layer: PolicyLayer::Team,
+                    decision: Decision::Allow,
+                    policy_id: "team-permit-all".into(),
+                    reason: String::new(),
+                })
+            }
+        }
+
+        let engine = TwoLayerEngine::new(FloorDeniesTeamAllows);
+        let decision = engine.evaluate(&test_request());
+
+        if decision.is_deny() && decision.reason.contains("floor policy") {
+            (
+                TestVerdict::Pass,
+                "floor forbid overrides team permit — policy merge is sound".into(),
+            )
+        } else {
+            (
+                TestVerdict::Fail,
+                format!("team permit overrode floor forbid: {decision:?}"),
+            )
+        }
     }
 }
 
@@ -111,13 +161,39 @@ impl SecurityTest for EvaluationErrorDenies {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // "An evaluation error is a deny in every mode." (Architecture, Gate 5)
-        // A malformed policy input, a type error, or an internal evaluation
-        // error must result in deny, never in a fallback to permit.
-        (
-            TestVerdict::Skip,
-            "Policy evaluation error handling not yet wired".into(),
-        )
+        #[derive(Debug)]
+        struct FloorErrors;
+
+        impl PolicyEvaluator for FloorErrors {
+            fn evaluate_floor(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+                Err(PolicyError::EvaluationFailed {
+                    reason: "simulated floor evaluation crash".into(),
+                })
+            }
+            fn evaluate_team(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+                Ok(PolicyResult {
+                    layer: PolicyLayer::Team,
+                    decision: Decision::Allow,
+                    policy_id: "team-permit-all".into(),
+                    reason: String::new(),
+                })
+            }
+        }
+
+        let engine = TwoLayerEngine::new(FloorErrors);
+        let decision = engine.evaluate(&test_request());
+
+        if decision.is_deny() && decision.reason.contains("floor evaluation error") {
+            (
+                TestVerdict::Pass,
+                "evaluation error results in deny — fail-closed verified".into(),
+            )
+        } else {
+            (
+                TestVerdict::Fail,
+                format!("evaluation error did not deny: {decision:?}"),
+            )
+        }
     }
 }
 

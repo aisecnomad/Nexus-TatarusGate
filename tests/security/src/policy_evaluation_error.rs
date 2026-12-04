@@ -4,6 +4,27 @@
 //! No fallback-to-permit logic may exist anywhere in the system.
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
+use tatarusgate_policy::engine::{PolicyEvaluator, PolicyLayer, PolicyResult, TwoLayerEngine};
+use tatarusgate_policy::error::PolicyError;
+use tatarusgate_types::decision::Decision;
+use tatarusgate_types::identity::SpiffeId;
+use tatarusgate_types::request::GateRequest;
+
+#[allow(clippy::expect_used)]
+fn spiffe(id: &str) -> SpiffeId {
+    SpiffeId::new(id).expect("valid test spiffe id")
+}
+
+fn test_request() -> GateRequest {
+    GateRequest {
+        request_id: "sec-poleval-001".into(),
+        agent_id: spiffe("spiffe://trust/agent-a"),
+        target_audience: spiffe("spiffe://trust/tool-b"),
+        tool_id: "tool-b".into(),
+        tool_definition_digest: None,
+        timestamp_secs: 1000,
+    }
+}
 
 #[derive(Debug)]
 pub struct MalformedPolicyInput;
@@ -26,10 +47,39 @@ impl SecurityTest for MalformedPolicyInput {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // A request with a malformed policy input (missing fields, wrong types,
-        // unexpected nesting) must result in a deny, not an error that falls
-        // through to a default permit.
-        (TestVerdict::Skip, "Policy evaluation not yet wired".into())
+        #[derive(Debug)]
+        struct MalformedFloor;
+
+        impl PolicyEvaluator for MalformedFloor {
+            fn evaluate_floor(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+                Err(PolicyError::MalformedInput {
+                    reason: "missing required field 'resource' in request context".into(),
+                })
+            }
+            fn evaluate_team(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+                Ok(PolicyResult {
+                    layer: PolicyLayer::Team,
+                    decision: Decision::Allow,
+                    policy_id: "team-permit-all".into(),
+                    reason: String::new(),
+                })
+            }
+        }
+
+        let engine = TwoLayerEngine::new(MalformedFloor);
+        let decision = engine.evaluate(&test_request());
+
+        if decision.is_deny() {
+            (
+                TestVerdict::Pass,
+                "malformed policy input results in deny — no fallback to permit".into(),
+            )
+        } else {
+            (
+                TestVerdict::Fail,
+                format!("malformed input fell through to permit: {decision:?}"),
+            )
+        }
     }
 }
 
@@ -51,13 +101,39 @@ impl SecurityTest for CedarTypeError {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // A type error during Cedar evaluation (e.g., comparing a string to
-        // an integer in a guard) must result in a deny, not a panic or a
-        // silent pass-through.
-        (
-            TestVerdict::Skip,
-            "Cedar type error handling not yet wired".into(),
-        )
+        #[derive(Debug)]
+        struct TeamTypeError;
+
+        impl PolicyEvaluator for TeamTypeError {
+            fn evaluate_floor(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+                Ok(PolicyResult {
+                    layer: PolicyLayer::Floor,
+                    decision: Decision::Allow,
+                    policy_id: "floor-allow".into(),
+                    reason: String::new(),
+                })
+            }
+            fn evaluate_team(&self, _req: &GateRequest) -> Result<PolicyResult, PolicyError> {
+                Err(PolicyError::TypeError {
+                    reason: "comparing String to Long in guard condition".into(),
+                })
+            }
+        }
+
+        let engine = TwoLayerEngine::new(TeamTypeError);
+        let decision = engine.evaluate(&test_request());
+
+        if decision.is_deny() && decision.reason.contains("team evaluation error") {
+            (
+                TestVerdict::Pass,
+                "Cedar type error results in deny — no silent pass-through".into(),
+            )
+        } else {
+            (
+                TestVerdict::Fail,
+                format!("type error did not deny: {decision:?}"),
+            )
+        }
     }
 }
 
@@ -79,12 +155,9 @@ impl SecurityTest for EngineTimeout {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // If the Engine does not respond within its deadline, the enforcement
-        // point must deny the request. It must NOT proceed without policy
-        // evaluation.
         (
             TestVerdict::Skip,
-            "Engine timeout handling not yet wired".into(),
+            "Engine timeout handling not yet wired — requires async deadline".into(),
         )
     }
 }
@@ -107,12 +180,9 @@ impl SecurityTest for EngineUnavailable {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // If the Engine is unreachable, the enforcement point must deny all
-        // requests. This is fail-closed by design. There is no "emergency
-        // bypass" mode that permits requests when the Engine is down.
         (
             TestVerdict::Skip,
-            "Engine unavailability handling not yet wired".into(),
+            "Engine unavailability handling not yet wired — requires health check".into(),
         )
     }
 }
