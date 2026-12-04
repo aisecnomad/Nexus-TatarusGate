@@ -227,33 +227,15 @@ fn entry(
 }
 
 fn world(pass_tainted: bool) -> World {
-    let mut store = BundleStore::new();
-    store
-        .install(
-            PolicyBundle::load(&BundleSource {
-                version: 3,
-                annotation_semantics: ANNOTATION_SEMANTICS_V1.into(),
-                team_namespace: "payments".into(),
-                floor: FLOOR.into(),
-                team: TEAM.into(),
-                decimal_paths: Vec::new(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-    let mut engine = Engine::new(
-        EngineConfig {
-            node_id: "node-a".into(),
-            mode: tatarus_receipt::EnforcementMode::Gateway,
-            pass_tainted,
-            pin_max_age_secs: 300,
-        },
-        store,
-        KeyedHasher::from_bytes(b"receipt-arguments-key-0000000001"),
-        20_000,
-        *b"argument-index-key-0000000000001",
-    );
-    let tools = [
+    let source = BundleSource {
+        version: 3,
+        annotation_semantics: ANNOTATION_SEMANTICS_V1.into(),
+        team_namespace: "payments".into(),
+        floor: FLOOR.into(),
+        team: TEAM.into(),
+        decimal_paths: Vec::new(),
+    };
+    let tools = vec![
         entry("balance", Effect::ReadOnly, &[], Zone::Z2, true),
         entry(
             "wire",
@@ -283,6 +265,25 @@ fn world(pass_tainted: bool) -> World {
             false,
         ),
     ];
+    world_with(pass_tainted, &source, tools)
+}
+
+/// A world serving `source`, with `tools` registered and pinned.
+fn world_with(pass_tainted: bool, source: &BundleSource, tools: Vec<ToolEntry>) -> World {
+    let mut store = BundleStore::new();
+    store.install(PolicyBundle::load(source).unwrap()).unwrap();
+    let mut engine = Engine::new(
+        EngineConfig {
+            node_id: "node-a".into(),
+            mode: tatarus_receipt::EnforcementMode::Gateway,
+            pass_tainted,
+            pin_max_age_secs: 300,
+        },
+        store,
+        KeyedHasher::from_bytes(b"receipt-arguments-key-0000000001"),
+        20_000,
+        *b"argument-index-key-0000000000001",
+    );
     let mut live = Vec::new();
     for t in tools {
         let d = descriptor(&t.name, "approved");
@@ -1621,4 +1622,93 @@ fn a_wire_over_the_daily_limit_is_refused_and_keeps_its_approval() {
         tokens.ledger.ticket_mut(&[2; 32]).unwrap().state(T0),
         TicketState::Approved
     );
+}
+
+// ------------------------------------------------- compiled JSON rules
+
+#[test]
+fn a_compiled_rule_on_an_action_class_holds_only_the_calls_it_names() {
+    // The specification's own JSON rule example, run through the Engine's
+    // real policy context. The compiler used to read `context.action_class`,
+    // which the Engine never sends (it sends the set `action_classes`), so
+    // every call to the tool was denied as `policy_error`.
+    let rules = tatarus_policy::compile_rules(
+        "payments",
+        br#"[
+          {"id":"tools","match":{"tools":["issue_refund","send_email"]},"effect":"permit"},
+          {"id":"refunds-over-500-need-approval","action_class":"financial_transaction",
+           "match":{"tool":"issue_refund"},"when":{"arguments.amount_usd":{"gt":500}},
+           "effect":"require_approval","approvers":{"group":"finance-leads"}},
+          {"id":"no-external-sink","action_class":"external_sink",
+           "match":{"tools":["issue_refund","send_email"]},"effect":"deny"}
+        ]"#,
+    )
+    .unwrap();
+    let source = BundleSource {
+        version: 3,
+        annotation_semantics: ANNOTATION_SEMANTICS_V1.into(),
+        team_namespace: "payments".into(),
+        floor: String::new(),
+        team: rules.cedar_text(),
+        decimal_paths: rules.decimal_paths.iter().cloned().collect(),
+    };
+    let tools = vec![
+        entry(
+            "issue_refund",
+            Effect::Additive,
+            &[ActionClass::FinancialTransaction],
+            Zone::Z2,
+            false,
+        ),
+        entry(
+            "send_email",
+            Effect::Additive,
+            &[ActionClass::ExternalSink],
+            Zone::Z2,
+            false,
+        ),
+    ];
+    let mut w = world_with(false, &source, tools);
+
+    let small = w.call(&body("issue_refund", r#"{"amount_usd":10}"#), None);
+    assert!(
+        matches!(small.answer, Answer::Forward { .. }),
+        "{:?}",
+        small.answer
+    );
+    let large = w.call(&body("issue_refund", r#"{"amount_usd":600}"#), None);
+    let Answer::Hold { request, error } = &large.answer else {
+        panic!("{:?}", large.answer)
+    };
+    assert_eq!(error.reason, Reason::ApprovalPendingGroup);
+    assert_eq!(
+        request
+            .holds
+            .iter()
+            .map(|h| h.rule_id.to_string())
+            .collect::<Vec<_>>(),
+        vec!["payments::refunds-over-500-need-approval".to_owned()]
+    );
+    // Both tools are in the deny rule's scope; its class picks out the
+    // one in `external_sink`, which the refund is not.
+    let mail = w.call(&body("send_email", r#"{"to":"a@example.com"}"#), None);
+    assert_eq!(fail(&mail).reason, Reason::PolicyDenied);
+    assert_eq!(w.backend.sent.len(), 1);
+    w.chain_verifies();
+}
+
+#[test]
+fn the_rule_compiler_and_the_engine_name_the_same_classes() {
+    let engine: BTreeSet<&str> = [
+        ActionClass::CodeExecution,
+        ActionClass::FinancialTransaction,
+        ActionClass::ProductionFilesystem,
+        ActionClass::ProductionDatabase,
+        ActionClass::ExternalSink,
+    ]
+    .into_iter()
+    .map(class_name)
+    .collect();
+    let compiler: BTreeSet<&str> = tatarus_policy::ACTION_CLASSES.into_iter().collect();
+    assert_eq!(engine, compiler);
 }

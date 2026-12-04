@@ -24,9 +24,27 @@
 //! * Unknown members, operators, effects or path shapes are compile errors;
 //!   nothing is ignored. Every identifier and string is validated or escaped,
 //!   so rule content can never inject Cedar syntax.
+//! * `action_class` names one of [`ACTION_CLASSES`] and compiles to
+//!   `context.action_classes.contains(..)`, the set the Engine sends (a tool
+//!   can be in more than one class). Any other name is a compile error: a
+//!   misspelt class would otherwise compile to a rule that never matches.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+
+/// The action classes a rule may name, as the Engine spells them in
+/// `context.action_classes`.
+///
+/// `internal_record` is not here: the Engine sends it as an empty set,
+/// which a rule cannot name without also matching a tool that has no class
+/// at all, and the specification treats that tool as the most dangerous.
+pub const ACTION_CLASSES: [&str; 5] = [
+    "code_execution",
+    "financial_transaction",
+    "production_filesystem",
+    "production_database",
+    "external_sink",
+];
 
 use tatarus_canon::{Decimal4, Limits, Number, Object, Value, parse};
 
@@ -302,8 +320,14 @@ fn compile_one(
     if let Some(class) = rule.get("action_class") {
         let class = class
             .as_str()
+            .filter(|c| ACTION_CLASSES.contains(c))
             .ok_or_else(|| member_err(&label, "action_class"))?;
-        conditions.push(format!("context.action_class == {}", cedar_string(class)));
+        // Unguarded on purpose: the Engine always sends the set, and a
+        // context without it is an evaluation error, which denies.
+        conditions.push(format!(
+            "context.action_classes.contains({})",
+            cedar_string(class)
+        ));
     }
     if let Some(when) = rule.get("when") {
         let when = when.as_object().ok_or_else(|| member_err(&label, "when"))?;

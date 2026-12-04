@@ -47,5 +47,6 @@ pub use decision::{
 };
 pub use lint::{APPROVED_RULES_ATTR, INPUT_ATTR, LintError, LintWarning, ZONE_ATTRS};
 pub use rules::{
-    CompileError, CompiledRule, CompiledRules, ISO_4217_CODES, compile_rules, is_identifier,
+    ACTION_CLASSES, CompileError, CompiledRule, CompiledRules, ISO_4217_CODES, compile_rules,
+    is_identifier,
 };

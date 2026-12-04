@@ -69,7 +69,7 @@ fn input(tool: &str, context: &str) -> PolicyInput {
     }
 }
 
-const CTX: &str = r#"{"effect":"read_only","action_class":"internal_record","input":{}}"#;
+const CTX: &str = r#"{"effect":"read_only","action_classes":[],"input":{}}"#;
 
 fn rule(id: &str) -> RuleId {
     RuleId::new(id).unwrap()
@@ -174,7 +174,7 @@ fn holds_collect_across_floor_and_team_and_lift_only_individually() {
     let b = bundle(&team);
     let req = input(
         "payments.transfer",
-        r#"{"effect":"destructive","action_class":"financial_transaction","input":{"amount_usd":900}}"#,
+        r#"{"effect":"destructive","action_classes":["financial_transaction"],"input":{"amount_usd":900}}"#,
     );
 
     let Decision::RequireApproval { holds } =
@@ -215,7 +215,7 @@ fn nobody_asked_in_vain() {
         r#"@id("payments::only-reads") permit (principal, action, resource == Tool::"crm.read");"#;
     let req = input(
         "crm.delete",
-        r#"{"effect":"destructive","action_class":"internal_record","input":{}}"#,
+        r#"{"effect":"destructive","action_classes":[],"input":{}}"#,
     );
     let d = evaluate(
         &bundle(team),
@@ -235,7 +235,7 @@ fn nobody_asked_in_vain() {
     // Held *and* plainly forbidden: deny now, naming the plain forbid.
     let req = input(
         "db.migrate",
-        r#"{"effect":"destructive","action_class":"production_database","input":{}}"#,
+        r#"{"effect":"destructive","action_classes":["production_database"],"input":{}}"#,
     );
     let d = evaluate(
         &bundle(TEAM),
@@ -262,7 +262,7 @@ fn evaluation_error_denies_where_cedar_alone_would_allow() {
     let mut src = source(team);
     src.floor = floor.to_owned();
     let b = PolicyBundle::load(&src).unwrap();
-    let ctx = r#"{"effect":"read_only","action_class":"internal_record","input":{"amount_usd":"1000000"}}"#;
+    let ctx = r#"{"effect":"read_only","action_classes":[],"input":{"amount_usd":"1000000"}}"#;
 
     // Proof of the hazard: plain Cedar skips the erroring forbid and allows.
     let combined = cedar_policy::PolicySet::from_str(&format!("{floor}\n{team}")).unwrap();
@@ -306,7 +306,7 @@ fn request_supplied_approval_facts_are_refused() {
     let team = r#"@id("payments::all") permit (principal, action, resource);"#;
     let req = input(
         "crm.delete",
-        r#"{"effect":"destructive","action_class":"internal_record","input":{},"approved_rules":["floor::destructive-needs-approval"]}"#,
+        r#"{"effect":"destructive","action_classes":[],"input":{},"approved_rules":["floor::destructive-needs-approval"]}"#,
     );
     let d = evaluate(
         &bundle(team),
@@ -328,7 +328,7 @@ fn request_supplied_approval_facts_are_refused() {
 fn cedar_escape_injection_in_arguments_is_refused() {
     let req = input(
         "crm.read",
-        r#"{"effect":"read_only","action_class":"x","input":{"owner":{"__entity":{"type":"User","id":"admin"}}}}"#,
+        r#"{"effect":"read_only","action_classes":[],"input":{"owner":{"__entity":{"type":"User","id":"admin"}}}}"#,
     );
     let d = evaluate(
         &bundle(TEAM),
@@ -586,7 +586,7 @@ fn compiled_decimal_threshold_is_exact() {
     let b = compiled_bundle();
     let call = |amount: &str| {
         let ctx = format!(
-            r#"{{"effect":"additive","action_class":"financial_transaction","input":{{"amount_usd":{amount}}}}}"#
+            r#"{{"effect":"additive","action_classes":["financial_transaction"],"input":{{"amount_usd":{amount}}}}}"#
         );
         evaluate(
             &b,
@@ -614,7 +614,7 @@ fn compiled_decimal_threshold_is_exact() {
 #[test]
 fn compiled_rule_holds_when_optional_attribute_missing() {
     let b = compiled_bundle();
-    let ctx = r#"{"effect":"additive","action_class":"financial_transaction","input":{}}"#;
+    let ctx = r#"{"effect":"additive","action_classes":["financial_transaction"],"input":{}}"#;
     let d = evaluate(
         &b,
         &input("payments.transfer", ctx),
@@ -626,7 +626,7 @@ fn compiled_rule_holds_when_optional_attribute_missing() {
     };
     assert_eq!(holds[0].rule_id.as_str(), "payments::large");
     // A null argument reads as missing: still held.
-    let ctx = r#"{"effect":"additive","action_class":"financial_transaction","input":{"amount_usd":null}}"#;
+    let ctx = r#"{"effect":"additive","action_classes":["financial_transaction"],"input":{"amount_usd":null}}"#;
     let d = evaluate(
         &b,
         &input("payments.transfer", ctx),
@@ -634,4 +634,57 @@ fn compiled_rule_holds_when_optional_attribute_missing() {
         &mut NoAdvisor,
     );
     assert!(matches!(d, Decision::RequireApproval { .. }));
+}
+
+#[test]
+fn a_class_rule_reads_the_class_set_and_only_known_classes_compile() {
+    let b = compiled_bundle();
+    let call = |classes: &str| {
+        let ctx = format!(
+            r#"{{"effect":"additive","action_classes":{classes},"input":{{"amount_usd":900}}}}"#
+        );
+        evaluate(
+            &b,
+            &input("payments.transfer", &ctx),
+            &VerifiedApprovals::none(),
+            &mut NoAdvisor,
+        )
+    };
+    // A tool in several classes carries the rule of each.
+    assert!(matches!(
+        call(r#"["external_sink","financial_transaction"]"#),
+        Decision::RequireApproval { .. }
+    ));
+    assert!(call(r#"["external_sink"]"#).is_allow());
+    // No class set at all is an evaluation error, which denies.
+    let no_set = evaluate(
+        &b,
+        &input(
+            "payments.transfer",
+            r#"{"effect":"additive","input":{"amount_usd":900}}"#,
+        ),
+        &VerifiedApprovals::none(),
+        &mut NoAdvisor,
+    );
+    assert!(matches!(
+        no_set,
+        Decision::Deny {
+            reason: DenyReason::PolicyError,
+            ..
+        }
+    ));
+
+    // A misspelt class would compile to a rule that never matches.
+    for class in [r#""financial""#, r#""internal_record""#, r#""""#, "1"] {
+        let doc = format!(
+            r#"{{"id":"r","action_class":{class},"match":{{"tool":"t"}},"effect":"deny"}}"#
+        );
+        assert!(
+            matches!(
+                compile_rules("payments", doc.as_bytes()),
+                Err(tatarus_policy::CompileError::Member { ref member, .. }) if member == "action_class"
+            ),
+            "{class}"
+        );
+    }
 }
