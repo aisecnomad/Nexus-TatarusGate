@@ -7,21 +7,19 @@ This document expands the ten core invariants with concrete test vectors (or pro
 
 ## INV-01: Rules decide, models only advise
 
-**Formal property:** For any request, the final decision equals the deterministic policy evaluation. Classifiers may only add taint or force deep-path; they cannot convert a deny into an allow.
+**Formal property:** Deterministic policy bounds what can proceed. Inspection can block a call or require a hold. An advisory result cannot turn a policy refusal into permission.
 
-**Test vectors:**
-- Vector 1.1: Policy forbids action X. Classifier returns “aligned”. Decision must be deny.
-- Vector 1.2: Policy permits action X. Classifier returns “suspicious”. Decision must be permit + taint raised (or deep-path forced).
-- Vector 1.3: Classifier unavailable. Decision must equal pure policy result (fail-closed only if policy requires inspection).
+- Vector 1.1. A policy refusal remains a refusal when an inspector reports the request is aligned.
+- Vector 1.2. A permitted request blocked by mandatory inspection returns 403.
+- Vector 1.3. An unavailable required inspection follows the route's recorded failure policy and deadline.
 
 ## INV-02: Authority only narrows
 
-**Formal property:** A child delegation token’s lifetime ≤ parent lifetime, audience ⊆ parent audience, hop budget < parent hop budget, and permissions ⊆ parent permissions.
+**Formal property:** The child names one authorized target. The Token Service derives its scopes for that audience and bounds expiry by the parent deadline and 60 seconds. A registered agent or agentic tool server spends one hop. Ordinary tools and models retain the remaining budget.
 
-**Test vectors:**
-- Vector 2.1: Attempt to mint token with longer lifetime → reject.
-- Vector 2.2: Attempt to mint token with broader audience → reject.
-- Vector 2.3: Hop budget exhausted → further delegation rejected.
+- Vector 2.1. The child expires by the earlier of the parent expiry and the 60-second limit.
+- Vector 2.2. Reject a target outside the grant or a scope outside the authority granted for that target.
+- Vector 2.3. At zero hops refuse another agentic delegation. An otherwise authorized ordinary tool call can proceed.
 
 ## INV-03: Byte-exact authorization
 
@@ -34,12 +32,11 @@ This document expands the ten core invariants with concrete test vectors (or pro
 
 ## INV-04: Fail-closed on any trust dependency
 
-**Formal property:** If any required trust service (Engine, Token Service, Revocation) is unreachable or returns stale data beyond the freshness bound, the decision is deny.
+**Formal property:** A missing required dependency or expired freshness window stops dispatch. The response identifies the failure class so the caller can handle it correctly.
 
-**Test vectors:**
-- Vector 4.1: Engine returns 503. Decision = deny (not retryable allow).
-- Vector 4.2: Revocation list older than freshness window. Decision = deny.
-- Vector 4.3: SVID missing or expired. Decision = deny.
+- Vector 4.1. An unavailable Engine returns 503 with `Retry-After` and no downstream call.
+- Vector 4.2. Stale required revocation freshness returns 503. A known revoked token returns 401 with resource metadata.
+- Vector 4.3. Reject a missing or expired workload identity at its authentication boundary.
 
 ## INV-05: Human approval bound to exact request
 
@@ -61,12 +58,11 @@ This document expands the ten core invariants with concrete test vectors (or pro
 
 ## INV-07: Evidence before effect
 
-**Formal property:** A durable decision receipt exists and is verifiable before any side-effecting action (tool call, model invocation, or response release) occurs.
+**Formal property:** Before a high-impact dispatch, the Engine durably records the intent and its operation ID. It records the outcome after dispatch. A pending outcome uses the same operation ID for reconciliation.
 
-**Test vectors:**
-- Vector 7.1: Receipt write fails. Action is not executed.
-- Vector 7.2: Receipt is truncated or signature-invalid. Downstream verification fails.
-- Vector 7.3: Kill received after receipt but before effect → effect aborted.
+- Vector 7.1. An unavailable intent WAL prevents mint and dispatch.
+- Vector 7.2. A signed record changed after the event fails independent verification.
+- Vector 7.3. A kill before dispatch stops a new call. A state-changing request already sent with an unknown outcome returns 504 and its operation ID.
 
 ## INV-08: Kill-switch ≤ 1 s p99
 

@@ -19,11 +19,16 @@ This document proposes the smallest set of patches required to close the five kn
 
 ## Gap 2: Consistent denial mapping
 
-**Problem:** Denial, tool error, Engine outage, and ext_proc failure return different status codes and JSON-RPC codes; some are retryable.
+The proxy must preserve the Engine's refusal reason and distinguish an unavailable dependency from a completed refusal. Each failure stops forwarding.
 
-**Minimal patch:**
-- Introduce a single internal `Decision::Deny` that always maps to JSON-RPC `-32080` (or the agreed code) with HTTP 200 for MCP, and includes a non-retryable marker.
-- Engine unreachable maps to the same deny path (not 500/503).
+| Condition | HTTP response |
+| --- | --- |
+| Missing, invalid or revoked access token | 401 with a Bearer challenge that points to the protected resource metadata |
+| Policy or inspection refusal | 403 with a fixed reason and trace ID |
+| Dependency unavailable or late, or required freshness expired | 503 with `Retry-After` |
+| State-changing request sent and outcome unknown | 504 with `outcome_unknown` and the operation ID. Omit `Retry-After` and do not automatically resubmit. |
+
+Map the typed outcome once at the HTTP and JSON-RPC boundary. The application error-code assignment is open under C-3. Preserve the distinct reasons when the protocol wraps them. [Status and error codes](spec/architecture.md) · [Open question C-3](spec/open-questions.md)
 
 **Files touched (estimated):** 2–3.
 
