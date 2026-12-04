@@ -3,7 +3,9 @@
 import contextlib
 import io
 import json
+import os
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +23,11 @@ from tests import policy_rollout
 HEALTHY = 'permit(principal, action == Action::"read", resource == Tool::"catalog_lookup");'
 DENY = 'forbid(principal, action, resource);'
 POLICY_ERROR = 'permit(principal, action, resource) when { context.unavailable };'
+
+
+def append_route_whitespace(root):
+    path = root / "node" / "route.json"
+    path.write_bytes(path.read_bytes() + b"\n")
 
 
 class PolicyQualification(unittest.TestCase):
@@ -170,3 +177,217 @@ class PolicyQualification(unittest.TestCase):
         with patch.object(lab, "post", corrupt_receipt), self.assertRaises(InvalidSignature):
             policy_rollout.run(self.stable, HEALTHY)
         self.assert_stable_baseline()
+
+    def after_probe(self, label, action):
+        original = policy_rollout.ProbeNode.probe
+
+        def observed(node, port, payload, protocol, stage):
+            decision = original(node, port, payload, protocol, stage)
+            if stage == label:
+                action(node)
+            return decision
+
+        return patch.object(policy_rollout.ProbeNode, "probe", observed)
+
+    def cli_failure(self, policy=None):
+        argv = ["rollout", str(self.stable)]
+        if policy is not None:
+            source = self.parent / "policy.cedar"
+            source.write_text(policy, encoding="utf-8")
+            argv.extend(["--team-policy", str(source)])
+        errors, output = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", argv), contextlib.redirect_stderr(errors), contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as failure:
+                policy_rollout.main()
+        self.assertEqual(failure.exception.code, 2)
+        self.assertEqual(output.getvalue(), "")
+        return errors.getvalue()
+
+    def test_unexpected_exception_and_invalid_signature_are_qualification_failures(self):
+        for error, message in ((KeyError("fixture-secret"), "unexpected KeyError"),
+                               (InvalidSignature(), "invalid signature")):
+            with self.subTest(error=type(error).__name__), patch.object(policy_rollout, "run", side_effect=error):
+                output = self.cli_failure(HEALTHY)
+                self.assertIn(message, output)
+                self.assertNotIn("fixture-secret", output)
+
+    def test_replaying_an_older_generation_requires_its_exact_refusal(self):
+        for name, error, message in (("accepted", None, "activated an older signed generation"),
+                                     ("other-error", ValueError("storage error"), "storage error")):
+            with self.subTest(name=name):
+                self.stable = self.parent / name
+                with patch.object(policy_rollout.Snapshot, "activate", side_effect=error), \
+                        self.assertRaisesRegex(ValueError, message):
+                    policy_rollout.run(self.stable, HEALTHY)
+                self.assert_stable_baseline()
+
+    def test_prepublication_envelopes_must_match_byte_for_byte(self):
+        for target, message in (("canary", "qualified canary envelope changed"),
+                                ("stable", "stable restart configuration changed")):
+            with self.subTest(target=target):
+                self.stable = self.parent / target
+
+                def change_encoding(node):
+                    append_route_whitespace(node.root if target == "canary" else self.stable)
+
+                with self.after_probe("fenced-canary", change_encoding), self.assertRaisesRegex(ValueError, message):
+                    policy_rollout.run(self.stable, HEALTHY)
+                self.assert_stable_baseline()
+
+    def test_active_canary_must_have_the_qualified_digest_and_reviewers(self):
+        current = policy_rollout.Snapshot.current
+        for field, other in (("id", "0" * 64), ("reviewers", [])):
+            with self.subTest(field=field):
+                self.stable = self.parent / field
+
+                def inconsistent_snapshot(snapshot, conn):
+                    current(snapshot, conn)
+                    setattr(snapshot, field, other)
+
+                with patch.object(policy_rollout.Snapshot, "current", inconsistent_snapshot), \
+                        self.assertRaisesRegex(ValueError, "active canary differs"):
+                    policy_rollout.run(self.stable, HEALTHY)
+                self.assert_stable_baseline()
+
+    def test_a_shorter_signed_stable_history_blocks_publication(self):
+        def shorten_stable_history(_node):
+            with evidence.transaction(self.stable / "node" / "evidence.db", write=True) as conn:
+                conn.execute("DELETE FROM receipt WHERE seq=(SELECT max(seq) FROM receipt)")
+
+        with self.after_probe("fenced-canary", shorten_stable_history), \
+                self.assertRaisesRegex(ValueError, "stable history changed"):
+            policy_rollout.run(self.stable, HEALTHY)
+        self.assert_stable_baseline()
+
+    def test_source_size_limit_is_checked_before_the_rig_is_created(self):
+        with patch.object(policy_rollout, "MAX_BODY", len(HEALTHY.encode()) - 1):
+            self.assertIn("team policy exceeds", self.cli_failure(HEALTHY))
+        self.assertFalse(self.stable.exists())
+
+    def test_envelope_limit_includes_both_signatures(self):
+        with patch.object(policy_rollout, "MAX_BODY", len(HEALTHY.encode()) + 1):
+            self.assertIn("signed candidate exceeds", self.cli_failure(HEALTHY))
+        with evidence.transaction(self.stable / "node" / "evidence.db") as conn:
+            self.assertEqual(conn.execute("SELECT generation FROM active").fetchall(), [])
+
+    def test_builtin_drill_verifies_the_expected_denials_before_publication(self):
+        window = policy_rollout.ProbeNode.window
+        for name, counts in (("healthy", {"allowed": 2, "denied": 0, "errors": 0}),
+                             ("mixed", {"allowed": 0, "denied": 1, "errors": 1})):
+            with self.subTest(name=name):
+                self.stable = self.parent / name
+
+                def sample(node, port, payload, stage):
+                    observed = window(node, port, payload, stage)
+                    return counts if stage == "candidate" else observed
+
+                with patch.object(policy_rollout.ProbeNode, "window", sample):
+                    self.assertIn("default deny drill", self.cli_failure())
+                self.assert_stable_baseline()
+
+    def test_failure_to_start_stable_reports_installed_generation_before_activation(self):
+        start = policy_rollout.start_listener
+
+        def start_unless_published(stack, command):
+            root = Path(command[command.index("--state") + 1])
+            if root == self.stable and "serve" in command and self.route(root)["generation"] == 2:
+                raise OSError("fixture listener unavailable")
+            return start(stack, command)
+
+        with patch.object(policy_rollout, "start_listener", start_unless_published):
+            output = self.cli_failure(HEALTHY)
+        self.assertIn("stable restart envelope for generation 2 was installed", output)
+        self.assertIn("fixture listener unavailable", output)
+        self.assertEqual(self.route(self.stable)["generation"], 2)
+        with evidence.transaction(self.stable / "node" / "evidence.db") as conn:
+            self.assertEqual(conn.execute("SELECT generation FROM active").fetchone(), (1,))
+
+    def test_changed_stable_envelope_after_activation_reports_publication(self):
+        def change_encoding(node):
+            append_route_whitespace(node.root)
+
+        with self.after_probe("fenced-stable", change_encoding):
+            output = self.cli_failure(HEALTHY)
+        self.assertIn("stable restart envelope for generation 2 was installed", output)
+        self.assertIn("stable did not receive the qualified envelope", output)
+        with evidence.transaction(self.stable / "node" / "evidence.db") as conn:
+            self.assertEqual(conn.execute("SELECT generation FROM active").fetchone(), (2,))
+
+    def test_final_export_failure_reports_the_installed_recovery_generation(self):
+        export = policy_rollout.ProbeNode.export
+
+        def export_canary_only(node):
+            if node.root == self.stable:
+                raise OSError("fixture export unavailable")
+            return export(node)
+
+        with patch.object(policy_rollout.ProbeNode, "export", export_canary_only):
+            output = self.cli_failure(DENY)
+        self.assertIn("stable restart envelope for generation 3 was installed", output)
+        self.assertIn("fixture export unavailable", output)
+        self.assertEqual(self.route(self.stable)["generation"], 3)
+        self.assertFalse((self.stable / "receipts.jsonl").exists())
+
+    def run_with_closed_pipe(self, policy, stderr):
+        source = self.parent / "policy.cedar"
+        source.write_text(policy, encoding="utf-8")
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        with os.fdopen(write_fd, "wb") as closed_pipe:
+            return subprocess.run(
+                [sys.executable, "-m", "tests.policy_rollout", "--team-policy", str(source), str(self.stable)],
+                cwd=Path(__file__).resolve().parents[1],
+                stdout=closed_pipe, stderr=stderr, text=True, timeout=60,
+            )
+
+    def test_closed_output_pipe_reports_the_installed_rollback_and_exits_two(self):
+        result = self.run_with_closed_pipe(DENY, subprocess.PIPE)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("stable restart envelope for generation 3 was installed", result.stderr)
+        self.assertIn("Could not complete reporting", result.stderr)
+        self.assertNotIn("Exception ignored", result.stderr)
+        self.assertEqual(self.route(self.stable)["generation"], 3)
+
+    def test_closed_combined_output_preserves_a_qualification_failure(self):
+        result = self.run_with_closed_pipe("invalid Cedar", subprocess.STDOUT)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(self.stable.exists())
+
+    def test_missing_standard_output_stops_before_provisioning(self):
+        errors = io.StringIO()
+        with patch.object(sys, "argv", ["rollout", str(self.stable)]), contextlib.redirect_stdout(None), \
+                contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
+            policy_rollout.main()
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("standard output is unavailable", errors.getvalue())
+        self.assertFalse(self.stable.exists())
+
+    def test_wrong_fence_decision_blocks_publication(self):
+        probe = policy_rollout.ProbeNode.probe
+
+        def decide(node, port, payload, protocol, label):
+            observed = probe(node, port, payload, protocol, label)
+            return (200, "allow") if label == "fenced-canary" else observed
+
+        with patch.object(policy_rollout.ProbeNode, "probe", decide), \
+                self.assertRaisesRegex(ValueError, "fenced-canary returned an unexpected catalog decision"):
+            policy_rollout.run(self.stable, HEALTHY)
+        self.assert_stable_baseline()
+
+    def test_shutdown_failure_reports_published_generation_before_export(self):
+        start = policy_rollout.start_listener
+
+        def start_with_cleanup(stack, command):
+            port = start(stack, command)
+            root = Path(command[command.index("--state") + 1])
+            if root == self.stable and "serve" in command and self.route(root)["generation"] == 2:
+                def fail_cleanup():
+                    raise OSError("fixture cleanup unavailable")
+                stack.callback(fail_cleanup)
+            return port
+
+        with patch.object(policy_rollout, "start_listener", start_with_cleanup):
+            output = self.cli_failure(HEALTHY)
+        self.assertIn("stable restart envelope for generation 2 was installed", output)
+        self.assertIn("fixture cleanup unavailable", output)
+        self.assertFalse((self.stable / "receipts.jsonl").exists())

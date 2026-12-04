@@ -136,6 +136,7 @@ jobs:
     timeout-minutes: 10
     defaults:
       run:
+        shell: bash
         working-directory: reference
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -237,12 +238,13 @@ jobs:
       # evidence.py asks cargo to list each test that evidence.yaml names, so it
       # runs here, after the test build, and not in the traceability lane.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: hashFiles('tools/traceability/evidence.py') != ''
+        if: needs.inventory.outputs.has_traceability == 'true'
         with:
           python-version: "3.12"
       - name: Every test named as evidence exists and the evidence page is current
-        if: hashFiles('tools/traceability/evidence.py') != ''
+        if: needs.inventory.outputs.has_traceability == 'true'
         run: |
+          test -f tools/traceability/evidence.py || { echo "::error::tools/traceability/evidence.py is missing"; exit 1; }
           python -m venv "$RUNNER_TEMP/traceability"
           "$RUNNER_TEMP/traceability/bin/python" -m pip install --require-hashes --only-binary=':all:' -r tools/ci/requirements-traceability.txt
           "$RUNNER_TEMP/traceability/bin/python" tools/traceability/evidence.py --check
@@ -271,6 +273,7 @@ jobs:
     timeout-minutes: 15
     defaults:
       run:
+        shell: bash
         working-directory: controller
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -316,6 +319,7 @@ jobs:
         # Each contract keeps a SHA256SUMS beside its vectors; all of them are
         # checked, wherever they sit under the fixtures directory.
         run: |
+          test -f tests/fixtures/contracts/tatarus-canon/SHA256SUMS || { echo "::error::tests/fixtures/contracts/tatarus-canon/SHA256SUMS is missing; the canon vectors need their digests"; exit 1; }
           found=0
           while IFS= read -r -d '' manifest; do
             found=1
@@ -353,6 +357,7 @@ jobs:
     timeout-minutes: 15
     defaults:
       run:
+        shell: bash
         working-directory: conformance
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

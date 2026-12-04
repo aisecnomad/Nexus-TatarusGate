@@ -118,8 +118,23 @@ class TheRustPoliciesCannotBeSwitchedOffByDeletion(unittest.TestCase):
         self.assertIn('          if [ -z "$msrv" ]; then echo "::error::no rust-version in the root Cargo.toml"; exit 1; fi', job)
         self.assertFalse([line for line in job if line.strip().startswith("if:") and line.startswith("        ")], job)
 
+    def test_the_canon_manifest_is_required(self):
+        # The step the deleted rust-workspace.yml ran failed when this file was missing; the loop
+        # over every manifest passes when it is, so the file is required on its own line.
+        self.assertIn(
+            '          test -f tests/fixtures/contracts/tatarus-canon/SHA256SUMS || { echo "::error::tests/fixtures/contracts/tatarus-canon/SHA256SUMS is missing; the canon vectors need their digests"; exit 1; }',
+            self.job("contracts"),
+        )
+
+    def test_the_evidence_check_fails_when_its_tool_is_gone(self):
+        job = self.job("rust")
+        self.assertIn('          test -f tools/traceability/evidence.py || { echo "::error::tools/traceability/evidence.py is missing"; exit 1; }', job)
+        self.assertNotIn("hashFiles('tools/traceability/evidence.py')", "\n".join(self.code))
+
     def test_both_exist_today(self):
         self.assertTrue((ROOT / "deny.toml").is_file())
+        self.assertTrue((ROOT / "tests" / "fixtures" / "contracts" / "tatarus-canon" / "SHA256SUMS").is_file())
+        self.assertTrue((ROOT / "tools" / "traceability" / "evidence.py").is_file())
         self.assertRegex((ROOT / "Cargo.toml").read_text(encoding="utf-8"), r'(?m)^rust-version = "[0-9][0-9.]*"$')
 
 
@@ -166,7 +181,16 @@ class TheGatesCannotBeWeakenedQuietly(unittest.TestCase):
         # step may pick another shell, and no script may turn the options off.
         start = self.code.index("defaults:")
         self.assertEqual(self.code[start:start + 3], ["defaults:", "  run:", "    shell: bash"])
-        self.assertEqual([line.strip() for line in self.code if "shell:" in line], ["shell: bash"])
+        self.assertEqual({line.strip() for line in self.code if "shell:" in line}, {"shell: bash"})
+        # A job that declares its own `defaults.run` replaces the workflow's whole, not key by key:
+        # run 47399629484 ran the 16 steps of the three jobs that set only a working-directory
+        # as `bash -e {0}`. Each such job says `shell: bash` again.
+        jobs = self.code[self.code.index("jobs:") + 1:]
+        for name in [m.group(1) for line in jobs if (m := re.fullmatch(r"  ([a-z][a-z-]*):", line))]:
+            job = self.job(name)
+            if "    defaults:" in job:
+                with self.subTest(job=name):
+                    self.assertIn("        shell: bash", job)
         for line in self.code:
             with self.subTest(line=line.strip()):
                 self.assertNotRegex(line, r"\bset\s+(\S+\s+)*[+][a-zA-Z]*[eo]|\+o\s+pipefail")
