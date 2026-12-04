@@ -116,14 +116,16 @@ These are open unless marked fixed; each names its work package in [`work-packag
   - Deliberately, no constructor for tests exists. Any helper that hands out an assertion for any approver would be the same bypass.
 - Structural fix (not done):
   - `RegisteredCredential` is still whatever the caller passes, so the caller decides which key speaks for which approver. Once the Registry exists, its record of the credential, signed by two administrators, should be the only way to build one.
-  - Move the DER handling to ring's `ECDSA_P256_SHA256_ASN1` behind `tatarus-crypto`, a request posted to the crate's owner in #1.
+  - When pull request #20's `tatarus-crypto` lands, call its `PublicKey::verify_es256_der` (aws-lc-rs, `ECDSA_P256_SHA256_ASN1`) and delete this parser, as agreed with the crate's owner in #1. `tests/es256_der.rs` is the table both readers must pass.
 - Residual:
   - A compromised page on the Verifier's own origin can still show request A and have the authenticator sign B's challenge. Entry mode stops that where it applies, because the ticket checks B's code. Secure Payment Confirmation, which would put the payee and amount in the browser's own dialog, is not built, so `payment.get` is refused.
   - The verifier does not check attestation, so an authenticator that falsely reports user verification is believed. Enterprise attestation at registration (WP-AP1) is the control.
   - The caller must look the credential up by `rawId` in the Registry. It must store the returned counter with a compare-and-set on the old value, or clone detection is lost; a replay still fails at the ticket, which uses each challenge once.
   - `backed_up` is reported, not enforced. Whether a synced passkey may approve a high-assurance call is an open question below.
   - An Ed25519 approver key that is a small-order point verifies forged signatures (finding below).
+  - ECDSA is malleable: `(r, n - s)` is a second valid signature that anyone can compute, and strict DER does not remove it. Nothing keys on the bytes of a signature. Even with an authenticator that keeps no counter, the twin cannot approve twice: the ticket uses each challenge once and counts one approver once per rule.
 - Verify: ✔ 26 tests pass. ✔ 40 mutants, one per check, each fail a test and are reverted. Among them: the counter checked before the signature, the challenge without `H` or without its label, `crossOrigin` read leniently, size caps off by one, every DER strictness rule, and every origin and RP ID rule. A known-answer test pins the challenge derivation, so the Verifier and the Token Service cannot drift apart.
+  - ✔ `tests/es256_der.rs`, ported from pull request #20, respells real signatures 29 ways, and `verify_assertion` refuses each as a bad signature. A deliberately lenient control reader accepts 15 of them, which shows they are the same signature in another spelling. The other 14 are not signatures, or hold values outside 1..n. Five parser mutants are each caught by the table and, separately, by the parser test. A sixth, which reads a lone zero as a value, is caught only by the parser test, because the verifier refuses zero anyway. Three mutants of the table itself are caught.
   - ✔ A `compile_fail` doctest on `VerifiedAssertion` builds one by hand. It failed before the fields were made private ("Test compiled successfully") and passes after. Stable rustdoc does not check the expected error code, so I compiled the snippet as an ordinary test: its only error is E0451, private fields.
 - Maps to: CWE-347, CWE-346.
 
