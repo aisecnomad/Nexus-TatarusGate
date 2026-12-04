@@ -638,7 +638,10 @@ fn verify_root_signed(
 
     // The root must have been in force when it signed. It need not be in
     // force now: a root may be retired while the certificates it signed are
-    // still inside their (at most 12 hour) windows.
+    // still usable. A window is at most 12 hours, and it may open up to 12
+    // hours after the certificate was issued, because keys are published
+    // ahead of use. So the last certificate a root signs is usable for almost
+    // 24 hours after the root ends, and a root is retired with that in mind.
     let signed_in_force = verified.signers().iter().any(|id| {
         roots
             .root_of_class_by_key(root_class, id)
@@ -1852,6 +1855,38 @@ mod tests {
         );
         let envelope = store.forge(RootKeyClass::Issuer, &ahead);
         assert!(verify_key_certificate(&envelope, &roots, class, opens).is_ok());
+    }
+
+    #[test]
+    fn the_last_certificate_a_root_signs_is_usable_for_almost_a_day_after_the_root_ends() {
+        // The root has to be in force when it signs, and not afterwards. A
+        // window is at most 12 hours and may open 12 hours after the date, so
+        // a key certified in the last moment of a root is usable until 24
+        // hours after the root ends, which is twice what a 12-hour window
+        // suggests. This pins that bound: whoever retires a root plans for it,
+        // and revokes the working keys when it cannot wait.
+        let store = Store::new();
+        let key = working_key();
+        let class = WorkingKeyClass::TokenSigning;
+        let root_ends = T0.plus(HOUR);
+        let mut retired = store.certifying_roots();
+        retired[0].not_after = root_ends;
+        let roots = load(&document(KeyCustody::Evaluation, retired, Vec::new()));
+
+        let issued_at = root_ends.minus(millisecond());
+        let opens = issued_at.plus(twelve_hours());
+        let closes = opens.plus(twelve_hours());
+        let cert = certificate(class, &key.public_key(), issued_at, opens, closes);
+        let envelope = store.forge(RootKeyClass::Issuer, &cert);
+
+        let last_moment = closes.minus(millisecond());
+        assert!(last_moment.since(root_ends) > twelve_hours());
+        assert!(last_moment.since(root_ends) < days(1));
+        assert!(verify_key_certificate(&envelope, &roots, class, last_moment).is_ok());
+        assert_eq!(
+            verify_key_certificate(&envelope, &roots, class, closes).unwrap_err(),
+            CertificateError::Expired
+        );
     }
 
     #[test]
