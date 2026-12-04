@@ -11,7 +11,7 @@ class RulesetRecommendation(unittest.TestCase):
     def test_targets_main_and_the_item_e_check(self):
         text = (ROOT / "docs" / "governance" / "branch-protection.md").read_text()
         self.assertIn("does not perform them", text)
-        self.assertIn("does not add `.github/workflows/verified-ci.yml`", text)
+        self.assertIn("the job of that name in `.github/workflows/verified-ci.yml`", text)
         ruleset = json.loads(
             (ROOT / "docs" / "governance" / "recommended-ruleset.json").read_text()
         )
@@ -25,7 +25,7 @@ class RulesetRecommendation(unittest.TestCase):
             if rule["type"] == "required_status_checks"
             for check in rule["parameters"]["required_status_checks"]
         ]
-        self.assertEqual(contexts, ["Verified CI"])
+        self.assertEqual(contexts, ["verified"])
 
 
 if __name__ == "__main__":
