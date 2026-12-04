@@ -4,7 +4,6 @@ import http.client
 import secrets
 import ssl
 import time
-from http.server import BaseHTTPRequestHandler
 
 import jwt
 import rfc8785
@@ -14,6 +13,7 @@ from cryptography.hazmat.primitives import serialization
 from .identity import EGRESS, LEAF_AUDIENCE, LEAF_ISSUER, authenticate, thumbprint
 from .protocol import CATALOG, MAX_BODY, TOOL, VERSION, Refusal, descriptor_pin, parse, rpc
 from .transport import TLSServer
+from .oauth import CATALOG_SCOPE, ProtectedResourceHandler
 
 
 class Egress:
@@ -31,10 +31,10 @@ class Egress:
         now = int(time.time())
         if parent["exp"] <= now:
             raise Refusal(401, "expired")
-        if "catalog:read" not in parent["scope"].split():
+        if CATALOG_SCOPE not in parent["scope"].split():
             raise Refusal(403, "insufficient_scope")
         claims = {"iss": LEAF_ISSUER, "aud": LEAF_AUDIENCE, "sub": parent["sub"], "txn": parent["txn"],
-                  "scope": "catalog:read", "iat": now, "exp": min(now + 60, parent["exp"]),
+                  "scope": CATALOG_SCOPE, "iat": now, "exp": min(now + 60, parent["exp"]),
                   "jti": secrets.token_hex(16), "pod_uid": "reference-gateway-1", "client_id": "gateway",
                   "hops_left": 0, "act": {"sub": EGRESS, "act": parent["act"]},
                   "cnf": {"x5t#S256": self.binding}}
@@ -86,7 +86,10 @@ class Egress:
         return result
 
 
-class CatalogHandler(BaseHTTPRequestHandler):
+class CatalogHandler(ProtectedResourceHandler):
+    resource = LEAF_AUDIENCE
+    authorization_server = LEAF_ISSUER
+
     def log_message(self, *args):
         pass
 
@@ -96,8 +99,10 @@ class CatalogHandler(BaseHTTPRequestHandler):
                 raise Refusal(404, "unknown_route")
             claims = authenticate(self.headers.get("Authorization", ""),
                                   self.connection.getpeercert(binary_form=True), self.server.issuer, leaf=True)
-            if claims["scope"] != "catalog:read":
+            if CATALOG_SCOPE not in claims["scope"].split():
                 raise Refusal(403, "insufficient_scope")
+            if claims["scope"] != CATALOG_SCOPE:
+                raise Refusal(403, "leaf_scope_mismatch")
             length = self.headers.get("Content-Length", "")
             if (not length.isascii() or not length.isdecimal() or len(length) > 10
                     or int(length) > MAX_BODY or "Transfer-Encoding" in self.headers):
@@ -113,6 +118,7 @@ class CatalogHandler(BaseHTTPRequestHandler):
             status, response = denied.status, {"error": denied.reason}
         data = rfc8785.dumps(response)
         self.send_response(status)
+        self.send_bearer_challenge(status, response.get("error"))
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
