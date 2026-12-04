@@ -7,7 +7,7 @@ import os
 import sqlite3
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 import rfc8785
@@ -189,7 +189,12 @@ def main():
             if root is None:
                 root = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "rig"
             result = run(root, policy)
-        print(json.dumps(result, sort_keys=True), flush=True)
+        # Close the CLI's own buffer inside this handler. A pending write on
+        # sys.stdout would be retried at shutdown, replacing exit 2 with 120.
+        report = (open(sys.stdout.fileno(), "w", encoding="utf-8", closefd=False)
+                  if sys.stdout is sys.__stdout__ else nullcontext(sys.stdout))
+        with report as stream:
+            print(json.dumps(result, sort_keys=True), file=stream, flush=True)
         return 1 if policy is not None and result["outcome"] == "rolled_back" else 0
     except Exception as error:
         detail = failure_reason(error)

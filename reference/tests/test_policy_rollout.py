@@ -3,7 +3,9 @@
 import contextlib
 import io
 import json
+import os
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -325,6 +327,23 @@ class PolicyQualification(unittest.TestCase):
         self.assertIn("fixture export unavailable", output)
         self.assertEqual(self.route(self.stable)["generation"], 3)
         self.assertFalse((self.stable / "receipts.jsonl").exists())
+
+    def test_closed_output_pipe_reports_the_installed_rollback_and_exits_two(self):
+        source = self.parent / "policy.cedar"
+        source.write_text(DENY, encoding="utf-8")
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        with os.fdopen(write_fd, "wb") as closed_pipe:
+            result = subprocess.run(
+                [sys.executable, "-m", "tests.policy_rollout", "--team-policy", str(source), str(self.stable)],
+                cwd=Path(__file__).resolve().parents[1],
+                stdout=closed_pipe, stderr=subprocess.PIPE, text=True, timeout=60,
+            )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("stable restart envelope for generation 3 was installed", result.stderr)
+        self.assertIn("Could not complete reporting", result.stderr)
+        self.assertNotIn("Exception ignored", result.stderr)
+        self.assertEqual(self.route(self.stable)["generation"], 3)
 
     def test_wrong_fence_decision_blocks_publication(self):
         probe = policy_rollout.ProbeNode.probe
