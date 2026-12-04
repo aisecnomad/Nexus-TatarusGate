@@ -63,7 +63,8 @@ Nothing in this repository is signed, and nothing carries SLSA provenance, becau
 
 - Python dependencies of the reference gateway are pinned by hash in `reference/requirements.txt`
 - Third-party GitHub Actions are pinned by commit SHA
-- The always-on **Verified CI** workflow grants `contents: read` only. Jobs that need a token for code scanning, scorecard, or provenance set that permission on that job alone
+- The always-on **Verified CI** workflow grants `contents: read` only. Jobs that need a token for Scorecard or provenance set that permission on that job alone
+- CodeQL runs through GitHub's default setup, which is already enabled. A second, advanced CodeQL workflow cannot upload results while that setup is on, so this repository does not add one
 - Dependabot is configured with a three-day cooldown, which is the 72-hour wait before a new third-party version is adopted. Two maintainers can waive it for a security fix; that waiver is an owner action, not something this file performs
 
 ## Repository settings this policy does not change

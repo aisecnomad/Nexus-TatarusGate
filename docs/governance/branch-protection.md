@@ -29,5 +29,6 @@ These are separate owner actions. This repository does not perform them.
 
 - Turn on secret scanning and push protection for this repository. Verified CI also runs gitleaks, which scans the tree it checks out. Push protection stops a secret before it is pushed, which a CI scan cannot do.
 - Keep private vulnerability reporting enabled. The ledger records it as enabled. Confirm that in the Security settings.
+- CodeQL default setup is already enabled. Pull request #16's first run uploaded an advanced-setup analysis and GitHub rejected it: advanced setup cannot be processed while default setup is on. This repository therefore does not add `.github/workflows/codeql.yml`. Turning default setup off, in order to use an advanced workflow, is an owner action. The default setup's `Analyze (python)` check is the SAST that runs today.
 - Choose one merge method. Until the ledger's two statements are reconciled, do not describe either as the rule.
 - When the first release exists, protect the `v*` tag pattern the same way: no force-push, and the SLSA provenance workflow must have run for the tag.
