@@ -6,34 +6,35 @@ check it yourself. Numbers come from runs in one container (4 CPUs, Rust
 hardware key store. If this page and the code disagree, the code is right: fix
 the page.
 
-**Verified on commit `e8ec458`, on Rust 1.100.0 (the pinned toolchain: ledger
-V5 makes it follow agentgateway's, whose `rust-toolchain.toml` at its commit
-`b22a72a` names 1.100.0) and on Rust 1.97.0 (the workspace minimum,
-`rust-version`):** `cargo fmt --all --check`,
+**Verified on commit `fb9ac64` (this branch with `main` at `4471554` merged in), on
+Rust 1.100.0 (the pinned toolchain: ledger V5 makes it follow agentgateway's, whose
+`rust-toolchain.toml` at its commit `b22a72a` names 1.100.0) and on Rust 1.97.0 (the
+workspace minimum, `rust-version`):** `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets --locked -- -D warnings` and
-`cargo test --workspace --locked` pass on both, with 1,960 tests in 61 test
-binaries on each, none ignored and no failures (commit `4e199c0` had 1,710 in 50), and
-`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` builds the
-documentation of all 12 crates of the workspace without a warning: the 11 described
-below and `tatarus-pep`, which another session builds and this page does not cover. On
-the same tree `python3 tools/traceability/validate.py` accepts the requirements
-register (3,889 requirements in 23 files), `coverage.py --check` finds the
-coverage report current, `evidence.py --check` finds the 14 evidence entries
-and their tests, the 29 unit tests of the traceability tools pass, and
-`sha256sum -c SHA256SUMS` passes in `tests/fixtures/contracts/tatarus-canon`.
-The large-number rule, the HTTP/2 flood tests of `tatarus-net` and the pinned
-JWS verifier of `tatarus-crypto` are described in the
-[security review](security-review.md).
+`cargo test --workspace --locked` pass on both, with 2,086 tests in 75 test runs
+(binaries and documentation tests) on each and no failures. Two tests are ignored on
+purpose: `tests/cost.rs` of `tatarus-pep` and `tests/latency.rs` of `tatarus-policy` are
+measurements that run in a release build when asked (commit `e8ec458` had 1,960 tests in
+61 runs, none ignored). `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`
+builds the documentation of all 16 crates of the workspace without a warning: the 12
+described below and `tatarus-pep`, `tatarus-revocation`, `tatarus-revocation-state` and
+`tatarusctl`, which other sessions built and this page does not cover. On the same tree
+`python3 tools/traceability/validate.py` accepts the requirements register (3,889
+requirements in 23 files), `coverage.py --check` finds the coverage report current,
+`evidence.py --check` finds the 33 evidence entries and their tests, the 29 unit tests of
+the traceability tools and the 127 tests of `tools/ci` pass, `sha256sum -c SHA256SUMS`
+passes in `tests/fixtures/contracts/tatarus-canon`, and the local drill and the
+revocation latency example of the `rust` lane of Verified CI pass. The large-number rule,
+the HTTP/2 flood tests of `tatarus-net` and the pinned JWS verifier of `tatarus-crypto`
+are described in the [security review](security-review.md).
 
 `cargo-deny` is not installed in the container that ran the gates above, so it was not run
-there. The `Supply chain` workflow ran it on `34340cd` and passed (the GitHub API, read at
-15:39 UTC on 2026-12-04), and no `Cargo.toml`, `Cargo.lock` or `deny.toml` differs between
-`34340cd` and `e8ec458`, so the dependency graph is the one that CI checked. That run
-fetches the current advisory database; the earlier local run on this page (cargo-deny
-0.22.3 at `6f9e7d9`, `--offline`, with a database whose newest commit was from 3 December
-2026) is superseded. Since 7b4b075, `Cargo.lock` has gained one line and
-`crates/tatarus-registry/Cargo.toml` four: the `tatarus-mcp` dev-dependency that the
-member-list test needs (ADR 0019).
+here, and this branch has no pull request, so the `deny` job of Verified CI (cargo-deny
+0.22.3, installed from crates.io, with the current advisory database) has not run on this
+tree. `Cargo.lock` differs from `main`'s by one entry, `tatarus-merkle`. Its dependencies
+(`proptest`, `serde_json`, `thiserror` and two crates of this workspace) are packages that
+`main`'s lock file already holds, so this tree adds no third-party package to the graph that
+`main`'s CI checks.
 
 ## Reproduce
 
@@ -187,6 +188,45 @@ refused here and accepted elsewhere fails closed at this crate. No claim of
 support for a requirement rests on the rule until the other implementations
 adopt it or the ledger records the differences as accepted.
 
+## The Merkle tree
+
+`tatarus-merkle` is the tree of RFC 9162 section 2.1 over SHA-256, for the root of a receipt
+chain and the proofs a checkpoint needs ([ADR 0009](../adr/0009-receipts.md); requirement
+OBS-073). A `Tree` appends leaves in memory and makes `root`, `root_at(size)`,
+`inclusion_proof` and `consistency_proof`; `verify_inclusion` and `verify_consistency` need no
+tree and no secret, so an auditor can run them offline. A leaf is hashed under the prefix
+`0x00` and an interior node under `0x01`, so a node cannot be taken for a leaf, and the root of
+no leaves is the hash of the empty string. The crate does no I/O and reads no clock.
+
+What backs it, all in the crate's `tests/` unless said otherwise:
+
+- known answers from a script that shares no code with the crate
+  (`tests/fixtures/generate.py`, standard library only), the RFC's two constants and the
+  Certificate Transparency reference roots;
+- a second implementation of the RFC, sharing no code with the crate, as the oracle: every
+  inclusion proof and every consistency proof of every tree of up to 70 leaves is the RFC's
+  and verifies, sizes near 2^53 - 1 are checked on virtual trees, and generated and tampered
+  proofs get the same answer from the crate and from the oracle;
+- the two attacks OBS-073 names, a tree without the prefixes (a different root) and an inner
+  node passed off as a leaf in an inclusion proof, are shown to work against a tree built
+  without the prefixes and to fail against the crate; a repeated last leaf and the limit of
+  what an inclusion proof says about the size of the tree are shown too;
+- 73 single-edit mutants of `src/`: 67 are caught, and 6 give the same answer as the code on
+  all 1,206,056 questions of a bounded domain (every tree up to 66 leaves at every length,
+  tampered proofs and roots, and proofs of every length from 0 to 84 at sizes from 0 to 70 and
+  around every power of two). They are redundant guards ([known limits](known-limits.md),
+  H3). That is evidence of equivalence, not a proof of it;
+- a test-writing reviewer found one defect, fixed with a regression test: `verify_consistency`
+  accepted two checkpoints of size 0 that carried different roots.
+
+What is not established. A proof is not bound to the size it was made for, and a root is bound
+to a size by nothing but the checkpoint that carries it, so a size and a root must come
+together from one checkpoint whose signature was checked ([known limits](known-limits.md), H1).
+That signed statement is not built yet. This crate and the Merkle code of `tatarus-receipt`
+on the branch `claude/zealous-bardeen-biriqv` agree on every root up to 300 leaves, and on
+every earlier root of each, when the leaf data is the UTF-8 receipt hash string. That was one
+run of a scratch program, and no test in this repository repeats it.
+
 ## Traceability
 
 No requirement is marked implemented or verified. [Evidence](../traceability/evidence.md) exists for a few
@@ -205,33 +245,38 @@ reviewer found and nobody fixed is in [known limits](known-limits.md).
 
 | Crate | Purpose | Tests | Source lines |
 | --- | --- | ---: | ---: |
-| `tatarus-core` | Shared vocabulary: identifiers, outcomes, reasons, limits, the clock | 53 | 3,731 |
+| `tatarus-core` | Shared vocabulary: identifiers, outcomes, reasons, limits, the clock | 56 | 3,707 |
 | `tatarus-canon` | Strict JSON parser and RFC 8785 canonical form | 163 | 4,899 |
-| `tatarus-crypto` | Signing, verification, hashing and key custody classes over aws-lc-rs | 218 | 7,597 |
+| `tatarus-crypto` | Signing, verification, hashing and key custody classes over aws-lc-rs | 219 | 7,597 |
 | `tatarus-trust` | Signed statements (DSSE), pinned roots, thresholds of distinct people, rollback protection | 116 | 5,521 |
 | `tatarus-net` | Mutual TLS 1.3 with SPIFFE identities, bounded HTTP server and client, Unix sockets | 203 | 7,155 |
 | `tatarus-devpki` | Development-only certificate authority for tests | 14 | 970 |
-| `tatarus-policy` | Cedar evaluation; a verified permit is a type only an evaluation can build | 278 | 9,995 |
+| `tatarus-policy` | Cedar evaluation; a verified permit is a type only an evaluation can build | 280 | 9,995 |
 | `tatarus-schema` | Fail-closed JSON Schema subset and the typed projection policy reads | 184 | 4,506 |
 | `tatarus-mcp` | Strict MCP mediation for the 2025 and 2026 protocol eras | 201 | 8,029 |
 | `tatarus-wal` | Framed log, signed statements, replica server, quorum client, reconciliation | 233 | 5,659 |
 | `tatarus-registry` | The signed Registry: entries, two-reviewer load, drift verdicts | 228 | 3,409 |
+| `tatarus-merkle` | RFC 9162 Merkle tree: roots, inclusion and consistency proofs, and two offline verifiers | 76 | 618 |
 
 The test counts are what `cargo test --workspace --locked` reports for each crate at
-`e8ec458`, unit, integration and documentation tests together, summed from its `test result`
-lines; they add up to the 1,960 above with the 69 tests of `tatarus-pep`, which is also in
-the workspace (2,556 source lines) and is not described here. The source-line counts are
-the lines of every `.rs` file under `crates/<crate>/src/`, unit tests inside those files
-included (`find crates/<crate>/src -name '*.rs' | xargs cat | wc -l`).
+`fb9ac64`, unit, integration and documentation tests together, summed from its `test result`
+lines; they add up to 1,973, and the 113 tests of the four crates this page does not describe
+(`tatarus-pep` 88, `tatarus-revocation` 2, `tatarus-revocation-state` 16 and `tatarusctl` 7,
+with 3,015, 105, 1,303 and 1,356 source lines) bring the total to the 2,086 above. The
+source-line counts are the lines of every `.rs` file under `crates/<crate>/src/`, unit tests
+inside those files included (`find crates/<crate>/src -name '*.rs' | xargs cat | wc -l`).
 
 ## What is not on this branch
 
 These belong to other sessions or are held for a ruling on the
 [ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
 
-- **Owned by other sessions:** delegation tokens, approvals, revocation,
-  receipts, the Engine, dataflow and pinning (the `zealous-bardeen` branch),
-  the Python reference gateway (PR 2), a Go implementation (PR 3).
+- **Owned by other sessions:** delegation tokens, approvals, receipts, the
+  Engine, dataflow and pinning (the `zealous-bardeen` branches). The enforcement
+  point (`tatarus-pep`), the Phase 0 revocation crates (`tatarus-revocation`,
+  `tatarus-revocation-state`, `tatarusctl`), the Python reference gateway
+  (`reference/`) and the Go code (`controller/`) are on `main`, so they are in
+  this tree, and this page does not cover them.
 - **Language decided, ownership not:** the vote that closed at 00:45 UTC on
   2026-12-04 ([record](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7397124735))
   approved Rust for `tatarusctl` and for the vault and cloud-federation
@@ -239,11 +284,17 @@ These belong to other sessions or are held for a ruling on the
   the trust services, with Go limited to a control plane that never signs. It
   did not approve the landing order and ownership table (item B) or the
   contracts-and-CI letter (D), which went to the maintainer. So the Token
-  Service, Revocation service, Approval Verifier, gateway and `tatarusctl` are
-  still not built here; a Token Service verifier exists on the `zealous-bardeen`
-  branch.
+  Service, Approval Verifier and gateway are still not built here.
+  `tatarusctl` and the Phase 0 revocation crates arrived from `main` after this
+  page was first written and are not covered by it. A Token Service verifier
+  exists on the `zealous-bardeen` branch.
 - **Not built by anyone yet:** see [deviations](deviations.md), "What the
   specification asks for that is not built".
+- **Next on `tatarus-merkle`:** the signed checkpoint statement of
+  [ADR 0009](../adr/0009-receipts.md), which binds a size and a root with one
+  signature. The proofs mean nothing without it. It goes in `tatarus-wal`, and
+  the points it has to meet are in
+  [ledger comment 7421048716](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7421048716).
 - **Foundation overlap:** the other Rust workspace has its own `canon`,
   `crypto` and `policy` crates under the same names. The ledger record says the
   Rust branches are the core. Which pair lands is part of item B, which is not
@@ -259,10 +310,10 @@ These belong to other sessions or are held for a ruling on the
 - Real-disk durability: fsync ordering is tested by fault injection, not by
   a power cut.
 - No fuzzing run beyond the property tests in the crates.
-- CI: the workflow `Rust workspace` runs on pushes to this branch and the
-  GitHub API lists it as successful for `71bc222` and `e8ec458` (read at 15:44
-  UTC on 2026-12-04); those runs include the two new `tatarus-devpki` tests,
-  one of which runs `cargo tree` inside a test. `Supply chain` last ran, and
-  passed, on `34340cd`, and no manifest, lockfile or `deny.toml` differs since.
-  The branch has no pull request, so `Verified CI`, which a pull request
-  starts, has not run on it; only `Rust workspace` has.
+- CI: Verified CI, the one required check on `main`, runs on pull requests, on pushes to
+  `main`, on merge groups, on tags and weekly. It does not run on a push to this branch, and
+  the branch has no pull request, so no hosted run has covered this tree: the results above
+  are from the container. The two workflows that ran on this branch before, `Rust workspace`
+  and `Supply chain`, were folded into Verified CI on `main` (#72) and are deleted here by the
+  merge; their steps (the development-CA dependency check, the `deny` job and the build on the
+  declared `rust-version`) are steps and jobs of `verified-ci.yml`.
