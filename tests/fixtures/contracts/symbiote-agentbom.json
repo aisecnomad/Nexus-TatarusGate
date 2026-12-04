@@ -1,0 +1,228 @@
+{
+  "metadata": {
+    "spec_version": "1.1.0",
+    "serial_number": "urn:uuid:cc3c6dd7-36bb-5eb5-8270-47cff0b8f29b",
+    "version": 1,
+    "tool_name": "nexus-symbiote",
+    "tool_version": "0.2.0",
+    "tool_vendor": "aisecnomad",
+    "authors": [],
+    "completeness": {
+      "scope": "repository",
+      "surfaces_scanned": [
+        ".mcp.json",
+        "a2a (no A2A configurations found)",
+        "a2a: Python SDK references (heuristic)",
+        "ide-agents (no IDE agent configs found)",
+        "model-weights (no model files found)",
+        "prompts (no instruction files found)",
+        "rag (no RAG configuration found)",
+        "rag: Python vector-store imports (heuristic)",
+        "registry (no AI-related dependencies found)",
+        "shadowscan-report (no report found)",
+        "skills (no skill or command files found)"
+      ],
+      "surfaces_excluded": [],
+      "scan_failures": [],
+      "assurance_level": "observed",
+      "collectors_requested": [
+        "mcp",
+        "model",
+        "prompt",
+        "rag",
+        "registry",
+        "shadowscan",
+        "a2a",
+        "ide_agents"
+      ],
+      "collectors_completed": [
+        "mcp",
+        "model",
+        "prompt",
+        "rag",
+        "registry",
+        "shadowscan",
+        "a2a",
+        "ide_agents"
+      ],
+      "unobserved_surfaces": [
+        "runtime",
+        "effective-identity",
+        "effective-authorization",
+        "live-tools",
+        "network"
+      ],
+      "exclusions": [
+        "**/.git",
+        "**/.venv",
+        "**/__pycache__",
+        "**/node_modules",
+        "**/venv",
+        ".git",
+        ".venv",
+        "__pycache__",
+        "node_modules"
+      ],
+      "source_unmapped_count": 0,
+      "source_unmapped_indexes": [],
+      "discovery_verification": {
+        "status": "not-applicable",
+        "method": "none",
+        "repository": "unknown",
+        "commit": "unknown",
+        "report_time": "unknown"
+      },
+      "scanner_status": {
+        "shadowscan": "complete",
+        "mcp": "complete",
+        "model": "complete",
+        "prompt": "complete",
+        "rag": "complete",
+        "registry": "complete",
+        "a2a": "complete",
+        "ide_agents": "complete"
+      }
+    },
+    "policy_source": "built-in",
+    "policy_weakened": []
+  },
+  "components": [
+    {
+      "bom_ref": "agent:repository:cdb4ee2aea69cc6a83331bbe",
+      "component_type": "agent",
+      "name": "repository",
+      "description": "Repository agent definition inferred from configuration",
+      "hashes": {},
+      "trust_tier": "unknown",
+      "assurance_level": "observed",
+      "properties": {
+        "identity_source": "repository-path",
+        "runtime_use": "unknown"
+      },
+      "claims": {
+        "repository_presence": {
+          "assurance": "observed",
+          "method": "filesystem-inventory",
+          "scope": "repository",
+          "collector": "repository-assembler",
+          "locator": ".",
+          "evidence_refs": []
+        },
+        "deployment": {
+          "assurance": "declared",
+          "method": "not-collected",
+          "scope": "runtime",
+          "evidence_refs": [],
+          "unknown_reason": "Repository scan cannot identify a running workload"
+        }
+      },
+      "deployment_status": "unknown",
+      "data_refs": [],
+      "skill_refs": [],
+      "model_refs": [],
+      "tool_refs": [
+        "mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562"
+      ],
+      "memory_refs": [],
+      "prompt_refs": [],
+      "guardrail_refs": [],
+      "sub_agent_refs": [],
+      "authorizations": [],
+      "risks": [],
+      "autonomy_level": null
+    },
+    {
+      "bom_ref": "mcp-client:claude-code",
+      "component_type": "mcp-client",
+      "name": "claude-code MCP client",
+      "hashes": {},
+      "trust_tier": "internal-unverified",
+      "assurance_level": "declared",
+      "source_path": ".mcp.json",
+      "properties": {
+        "collection_mode": "static-config",
+        "config_paths": [
+          ".mcp.json"
+        ]
+      },
+      "claims": {
+        "repository_presence": {
+          "assurance": "observed",
+          "method": "filesystem-inventory",
+          "scope": "repository",
+          "collector": "mcp",
+          "locator": ".mcp.json",
+          "evidence_refs": []
+        }
+      },
+      "host_application": "claude-code",
+      "server_refs": [
+        "mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562"
+      ],
+      "config_path": ".mcp.json",
+      "risks": []
+    },
+    {
+      "bom_ref": "mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562",
+      "component_type": "mcp-server",
+      "name": "test-fixture",
+      "hashes": {},
+      "trust_tier": "third-party-unsigned",
+      "assurance_level": "declared",
+      "source_path": ".mcp.json",
+      "properties": {
+        "collection_mode": "static-config",
+        "launch_arguments_redacted": false,
+        "endpoint_credentials_omitted": true,
+        "declared_fields": [
+          "type",
+          "url"
+        ],
+        "source_values_bound": false,
+        "static_config_hash": "sha256:847c5cb11bda27bd1ff851e1ed74353480fefd19859163b33c3342b8f10b6752",
+        "static_config_hash_profile": "nexus-symbiote/mcp-static-config/v4"
+      },
+      "claims": {
+        "repository_presence": {
+          "assurance": "observed",
+          "method": "filesystem-inventory",
+          "scope": "repository",
+          "collector": "mcp",
+          "locator": ".mcp.json",
+          "evidence_refs": []
+        }
+      },
+      "transport": "streamable-http",
+      "args": [],
+      "env": {},
+      "endpoint_url": "https://tools.example.invalid",
+      "tool_count": 0,
+      "tool_refs": [],
+      "risks": [
+        {
+          "severity": "low",
+          "category": "completeness",
+          "detail": "MCP server 'test-fixture' values not bound in this inventory: endpoint path and query.",
+          "recommendation": "Set NEXUS_SYMBIOTE_SOURCE_BINDING_KEY during collection to detect changes to these values.",
+          "references": []
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "source_ref": "agent:repository:cdb4ee2aea69cc6a83331bbe",
+      "target_ref": "mcp-client:claude-code",
+      "relationship": "configured-with",
+      "assurance_level": "declared",
+      "conditions": "repository association; runtime use and authority unobserved"
+    },
+    {
+      "source_ref": "agent:repository:cdb4ee2aea69cc6a83331bbe",
+      "target_ref": "mcp-server:d27c62b0bb9863f21acfb18dd271a9892c83cd72cc76a2ebef1e4573ff75d562",
+      "relationship": "configured-with",
+      "assurance_level": "declared",
+      "conditions": "repository association; runtime use and authority unobserved"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+schema_version: 2
+metadata:
+  agent_id: mcp-json
+  version: 0.1.0
+  owner_team: UNKNOWN
+  classification: Internal
+  discovered_by: shadowscan
+  discovered_as: /tmp/tatarus-shadowscan/fixtures/mcp/.mcp.json
+autonomy_profile:
+  level: 1
+  memory_persistence: false
+  max_loop_iterations: null
+  velocity_limit: null
+governance:
+  eu_ai_act_risk_class: unknown
+identity_and_delegation:
+  spiffe_id: null
+  auth_mechanism: null
+  privileged_account: false
+capability_surface (Tools):
+  authorized_tools:
+  - name: tool-use
+security_controls:
+  egress_proxy_required: true
+  sandbox_type: null
+  kill_switch_enabled: false
+risk_scoring:
+  AARS_initial_score: 59
+  blast_radius: high
+discovery:
+  resources:
+  - /tmp/tatarus-shadowscan/fixtures/mcp/.mcp.json
+  names: []
+  frameworks:
+  - protocol.mcp
+  surfaces:
+  - code
+  providers:
+  - filesystem
+  accounts: []
+  regions: []
+  discriminators:
+  - mcp-config

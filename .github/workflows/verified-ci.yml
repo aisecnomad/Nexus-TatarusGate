@@ -220,7 +220,13 @@ jobs:
           command: check advisories licenses bans sources
       - name: Local drill
         if: hashFiles('examples/local_drill.py') != ''
-        run: python3 examples/local_drill.py
+        run: python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
+      - name: Durable commit to first denial drill
+        if: hashFiles('examples/revocation_latency.py') != ''
+        run: |
+          test -f tests/test_revocation_latency.py
+          python3 -B -m unittest discover -s tests -p test_revocation_latency.py
+          python3 -B examples/revocation_latency.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl" --rounds 3 --interval 0
 
   controller:
     name: Go differential verifiers (vet, race tests, package boundary)

@@ -1,0 +1,458 @@
+//! Single-host reference transport. Socket directory access is the local trust boundary.
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use rustix::{io::Errno, process::geteuid};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tatarus_canon::{Limits, ParseAsError, parse_as};
+use tatarus_revocation_state::revocation::{
+    Authority, Head, Heartbeat, Kill, KillAcknowledgment, KillRequest, PullChallenge, Record,
+    unix_ms,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Semaphore, watch};
+use tokio::time::{interval, sleep, timeout};
+
+const LIMIT: usize = 8 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
+pub(crate) const PULL_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const PULL_PAGE_ENTRIES: usize = 64;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Subscribe {
+    after: u64,
+    after_hash: Option<String>,
+}
+
+impl From<&Head> for Subscribe {
+    fn from(head: &Head) -> Self {
+        Self {
+            after: head.sequence,
+            after_hash: head.hash.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PullRequest {
+    pub(crate) head: Head,
+    pub(crate) challenge: PullChallenge,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub(crate) enum Frame {
+    Entry(Record<Kill>),
+    Heartbeat(Heartbeat),
+    More,
+    Committed(KillAcknowledgment),
+    Rejected,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Endpoint {
+    Push,
+    Pull,
+    Operator,
+}
+
+impl Endpoint {
+    fn path(self, dir: &Path) -> PathBuf {
+        dir.join(match self {
+            Self::Push => "subscribe.sock",
+            Self::Pull => "pull.sock",
+            Self::Operator => "operator.sock",
+        })
+    }
+}
+
+pub(crate) async fn connect(dir: &Path, endpoint: Endpoint) -> Result<UnixStream> {
+    timeout(IO_TIMEOUT, UnixStream::connect(endpoint.path(dir)))
+        .await
+        .context("socket connection timed out")?
+        .context("cannot connect to revocation authority")
+}
+
+pub(crate) async fn subscribe(dir: &Path, head: &Head) -> Result<BufReader<UnixStream>> {
+    let mut io = BufReader::new(connect(dir, Endpoint::Push).await?);
+    write(io.get_mut(), &Subscribe::from(head)).await?;
+    Ok(io)
+}
+
+struct Listener {
+    socket: UnixListener,
+    path: PathBuf,
+}
+
+impl Listener {
+    fn bind(dir: &Path, endpoint: Endpoint) -> Result<Self> {
+        let path = endpoint.path(dir);
+        let socket =
+            UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
+        Ok(Self { socket, path })
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_file(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("revocation socket cleanup failed: {error}");
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FrameReadError {
+    #[error("socket read timed out")]
+    TimedOut,
+    #[error("socket read failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("socket closed before a complete frame")]
+    Closed,
+    #[error("socket frame is oversized")]
+    Oversized,
+    #[error("invalid socket frame: {0}")]
+    Invalid(#[from] ParseAsError),
+}
+
+impl FrameReadError {
+    pub(crate) fn invalidates_proof(&self) -> bool {
+        matches!(self, Self::Oversized | Self::Invalid(_))
+    }
+}
+
+pub(crate) async fn read<T: DeserializeOwned>(
+    reader: &mut BufReader<UnixStream>,
+) -> Result<T, FrameReadError> {
+    let mut line = Vec::new();
+    let size = timeout(
+        IO_TIMEOUT,
+        reader.take(LIMIT as u64).read_until(b'\n', &mut line),
+    )
+    .await
+    .map_err(|_| FrameReadError::TimedOut)??;
+    if line.pop() != Some(b'\n') {
+        return Err(if size == LIMIT {
+            FrameReadError::Oversized
+        } else {
+            FrameReadError::Closed
+        });
+    }
+    let limits = Limits {
+        max_bytes: LIMIT,
+        ..Limits::DEFAULT
+    };
+    Ok(parse_as(&line, &limits)?)
+}
+
+pub(crate) async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    ensure!(line.len() <= LIMIT, "socket frame too large");
+    timeout(IO_TIMEOUT, stream.write_all(&line))
+        .await
+        .context("socket write timed out")??;
+    Ok(())
+}
+
+pub(crate) async fn serve(dir: &Path, authority: Authority, drill_timing: bool) -> Result<()> {
+    let metadata = fs::symlink_metadata(dir)?;
+    ensure!(
+        metadata.is_dir()
+            && metadata.uid() == geteuid().as_raw()
+            && metadata.permissions().mode() & 0o077 == 0,
+        "socket directory must be owned by the current account and private (chmod 700)"
+    );
+    let subscriber = Listener::bind(dir, Endpoint::Push)?;
+    let puller = Listener::bind(dir, Endpoint::Pull)?;
+    let operator = Listener::bind(dir, Endpoint::Operator)?;
+    let state = Arc::new(Mutex::new(authority));
+    let updates = watch::Sender::new(());
+    let subscribers = Arc::new(Semaphore::new(64));
+    let pollers = Arc::new(Semaphore::new(64));
+    let writers = Arc::new(Semaphore::new(8));
+    loop {
+        let (connection, endpoint, slots) = tokio::select! {
+            connection = subscriber.socket.accept() => (connection, Endpoint::Push, &subscribers),
+            connection = puller.socket.accept() => (connection, Endpoint::Pull, &pollers),
+            connection = operator.socket.accept() => (connection, Endpoint::Operator, &writers),
+        };
+        let (stream, _) = match connection {
+            Ok(accepted) => accepted,
+            Err(error) if retryable_accept_error(&error) => {
+                eprintln!("revocation socket accept will retry: {error}");
+                sleep(ACCEPT_RETRY_DELAY).await;
+                continue;
+            }
+            Err(error) => return Err(error).context("accept a revocation connection"),
+        };
+        if let Ok(permit) = slots.clone().try_acquire_owned() {
+            let state = state.clone();
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let result = match endpoint {
+                    Endpoint::Push => stream_entries(stream, state, updates.subscribe()).await,
+                    Endpoint::Pull => serve_pull(stream, state).await,
+                    Endpoint::Operator => submit(stream, state, updates, drill_timing).await,
+                };
+                if let Err(error) = result {
+                    eprintln!("revocation connection ended: {error}");
+                }
+            });
+        }
+    }
+}
+
+fn retryable_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        Errno::from_io_error(error),
+        Some(
+            Errno::MFILE
+                | Errno::NFILE
+                | Errno::NOBUFS
+                | Errno::NOMEM
+                | Errno::CONNABORTED
+                | Errno::INTR
+        )
+    )
+}
+
+async fn submit(
+    stream: UnixStream,
+    state: Arc<Mutex<Authority>>,
+    updates: watch::Sender<()>,
+    drill_timing: bool,
+) -> Result<()> {
+    let mut io = BufReader::new(stream);
+    let request: KillRequest = read(&mut io).await?;
+    let result = tokio::task::spawn_blocking(move || {
+        let committed = state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authority state unavailable"))?
+            .commit_with_timing(request, drill_timing)?;
+        updates.send_replace(());
+        Ok::<_, anyhow::Error>(committed)
+    })
+    .await?;
+    let (frame, timing) = match result {
+        Ok((record, timing)) => (Frame::Committed(record), timing),
+        Err(error) => {
+            eprintln!("revocation commit rejected: {error}");
+            (Frame::Rejected, None)
+        }
+    };
+    let response = write(io.get_mut(), &frame).await;
+    if let Some(timing) = timing {
+        println!("{}", serde_json::to_string(&timing)?);
+    }
+    response
+}
+
+async fn stream_entries(
+    stream: UnixStream,
+    state: Arc<Mutex<Authority>>,
+    mut updates: watch::Receiver<()>,
+) -> Result<()> {
+    let mut io = BufReader::new(stream);
+    let Subscribe {
+        after: mut cursor,
+        after_hash,
+    } = read(&mut io).await?;
+    let can_resume = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let state = state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("authority state unavailable"))?;
+            Ok::<_, anyhow::Error>(state.can_resume(&Head {
+                sequence: cursor,
+                hash: after_hash,
+            }))
+        })
+        .await??
+    };
+    if !can_resume {
+        return write(io.get_mut(), &Frame::Rejected).await;
+    }
+    let mut timer = interval(Duration::from_secs(1));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    timer.tick().await;
+    let mut last_signed_time = 0;
+    loop {
+        loop {
+            let state = state.clone();
+            let frame = tokio::task::spawn_blocking(move || {
+                let state = state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("authority state unavailable"))?;
+                if let Some(record) = state.entry_after(cursor)? {
+                    return Ok::<_, anyhow::Error>((
+                        Some(Frame::Entry(record.clone())),
+                        last_signed_time,
+                    ));
+                }
+                let now = unix_ms()?;
+                if now <= last_signed_time {
+                    return Ok((None, last_signed_time));
+                }
+                Ok((Some(Frame::Heartbeat(state.heartbeat(now)?)), now))
+            })
+            .await??;
+            let (frame, issued_at) = frame;
+            if let Some(frame) = frame {
+                write(io.get_mut(), &frame).await?;
+                if let Frame::Entry(entry) = frame {
+                    cursor = entry.body.sequence;
+                    continue;
+                }
+            }
+            last_signed_time = issued_at;
+            break;
+        }
+        tokio::select! {
+            _ = timer.tick() => {}
+            changed = updates.changed() => { changed?; }
+        }
+    }
+}
+
+struct PullPage {
+    entries: Vec<Record<Kill>>,
+    end: Frame,
+}
+
+impl PullPage {
+    fn snapshot(state: &Authority, request: &PullRequest) -> Result<Self> {
+        let mut entries = Vec::new();
+        if !state.can_resume(&request.head) {
+            return Ok(Self {
+                entries,
+                end: Frame::Rejected,
+            });
+        }
+
+        let mut cursor = request.head.sequence;
+        while entries.len() < PULL_PAGE_ENTRIES {
+            let Some(entry) = state.entry_after(cursor)? else {
+                break;
+            };
+            entries.push(entry.clone());
+            cursor = entry.body.sequence;
+        }
+        let end = if state.entry_after(cursor)?.is_some() {
+            Frame::More
+        } else {
+            Frame::Heartbeat(state.pull_heartbeat(unix_ms()?, request.challenge)?)
+        };
+        Ok(Self { entries, end })
+    }
+}
+
+async fn serve_pull(stream: UnixStream, state: Arc<Mutex<Authority>>) -> Result<()> {
+    let mut io = BufReader::new(stream);
+    let request = read(&mut io).await?;
+    let page = tokio::task::spawn_blocking(move || {
+        let state = state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authority state unavailable"))?;
+        PullPage::snapshot(&state, &request)
+    })
+    .await??;
+
+    // The snapshot is bounded and no journal lock is held during socket writes.
+    timeout(PULL_TIMEOUT, async {
+        for entry in page.entries {
+            write(io.get_mut(), &Frame::Entry(entry)).await?;
+        }
+        write(io.get_mut(), &page.end).await
+    })
+    .await
+    .context("pull response write timed out")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tatarus_revocation_state::revocation::{Kind, Selector};
+    use tatarus_revocation_state::signing_key_from_seed;
+
+    #[test]
+    fn accept_retries_transient_resource_errors() {
+        for errno in [
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOBUFS,
+            Errno::NOMEM,
+            Errno::CONNABORTED,
+            Errno::INTR,
+        ] {
+            assert!(retryable_accept_error(&errno.into()));
+        }
+        assert!(!retryable_accept_error(&Errno::BADF.into()));
+    }
+
+    #[test]
+    fn pull_uses_bounded_pages_and_rejects_a_wrong_cursor_hash() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("revocations");
+        Authority::initialize(&path)?;
+        let key = signing_key_from_seed(&[93; 32])?;
+        let mut authority = Authority::open(&path, "local", key)?;
+        for number in 0..=PULL_PAGE_ENTRIES {
+            authority.kill(Kill {
+                selector: Selector {
+                    tenant: "drill".into(),
+                    kind: Kind::Transaction,
+                    value: format!("txn-{number}"),
+                },
+                owner: "test-operator".into(),
+                reason_code: "drill".into(),
+            })?;
+        }
+
+        let first = PullPage::snapshot(
+            &authority,
+            &PullRequest {
+                head: Head::default(),
+                challenge: [1; 32],
+            },
+        )?;
+        assert_eq!(first.entries.len(), PULL_PAGE_ENTRIES);
+        assert!(matches!(first.end, Frame::More));
+        let last = first.entries.last().unwrap();
+        let mut request = PullRequest {
+            head: Head {
+                sequence: last.body.sequence,
+                hash: Some(last.hash.clone()),
+            },
+            challenge: [2; 32],
+        };
+        let second = PullPage::snapshot(&authority, &request)?;
+        assert_eq!(second.entries.len(), 1);
+        assert_eq!(second.entries[0].body.sequence, last.body.sequence + 1);
+        assert!(matches!(second.end, Frame::Heartbeat(_)));
+
+        request.head.hash = Some("0".repeat(64));
+        let wrong = PullPage::snapshot(&authority, &request)?;
+        assert!(wrong.entries.is_empty());
+        assert!(matches!(wrong.end, Frame::Rejected));
+        Ok(())
+    }
+}
