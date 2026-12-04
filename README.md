@@ -217,7 +217,7 @@ See the [Getting Started](docs/getting-started.md) guide for deployment instruct
 | Human approval | &#x2713; | &#x2713; |
 | Evidence export (`tatarusctl evidence export`) | &#x2713; | &#x2713; |
 | Multi-cluster revocation (global tier) | — | &#x2713; |
-| Deep-path auditor | Open-weight | Customer-supplied |
+| Deep-path auditor | Open-weight auditor | Customer-supplied auditor model |
 | MNPI barriers and processing domains | — | &#x2713; |
 | Native Token Vault | — | &#x2713; |
 | Admin console | — | &#x2713; |
