@@ -328,7 +328,8 @@ PINS_STEP = [
     '        id: pins',
     '        run: |',
     '          set -euo pipefail',
-    '          source tools/ci/release.lock',
+    '          source tools/ci/read_lock.sh',
+    '          read_lock tools/ci/release.lock RELEASE_',
     '          {',
     '            echo "repository=$RELEASE_SOURCE_REPOSITORY"',
     '            echo "builder=$RELEASE_BUILDER_ID"',
@@ -716,8 +717,10 @@ class NothingBeforeTheConditionCanChangeWhatItRuns(unittest.TestCase):
         WORKFLOW,
         SCRIPT,
         SCRIPT.parent / "fetch_slsa_verifier.sh",
+        SCRIPT.parent / "read_lock.sh",
         SCRIPT.parent / "release_gate.py",
-        # Both locks are `source`d by the release path, so they run as shell.
+        # Both locks are read by read_lock.sh and never sourced; they are held
+        # to the same rules, so that a reader of the diff reads them as it does.
         SCRIPT.parent / "release.lock",
         SCRIPT.parent / "slsa-verifier.lock",
     )
@@ -730,10 +733,10 @@ class NothingBeforeTheConditionCanChangeWhatItRuns(unittest.TestCase):
                     self.assertNotIn(name, text)
 
     def test_the_sourced_locks_are_assignments_only(self):
-        # Both locks are `source`d. Each line is a comment, a blank line, or a
-        # pinned name set to a value bash cannot expand or split, so the files
-        # run no command and set nothing else (release_gate.read_lock refuses
-        # the same lines in release.lock).
+        # Neither lock is sourced: read_lock.sh reads both. Each line is still a
+        # comment, a blank line, or a pinned name set to a value bash cannot
+        # expand or split, so a reader of the diff, read_lock.sh and
+        # release_gate.read_lock all read the files the same way.
         line_re = re.compile(r"([A-Z][A-Z0-9_]*)=([A-Za-z0-9._/:@+=-]+)")
         names = {
             "release.lock": {

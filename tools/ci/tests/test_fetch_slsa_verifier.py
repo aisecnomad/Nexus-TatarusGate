@@ -54,6 +54,8 @@ class FetchSlsaVerifier(unittest.TestCase):
         self.tool = root / "tool"
         self.tool.mkdir()
         shutil.copy(SCRIPT, self.tool / SCRIPT.name)
+        # The script reads its lock through read_lock.sh, beside it.
+        shutil.copy(SCRIPT.parent / "read_lock.sh", self.tool / "read_lock.sh")
         self.script = self.tool / SCRIPT.name
         bin_dir = root / "stub-bin"
         bin_dir.mkdir()

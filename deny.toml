@@ -1,6 +1,6 @@
 # cargo-deny policy. Every dependency is supply-chain surface: this file
 # fixes which licences, sources and duplicate versions are acceptable.
-# Run: cargo deny check   (CI job "supply-chain")
+# Run: cargo deny check   (Verified CI job "deny")
 
 [graph]
 all-features = true

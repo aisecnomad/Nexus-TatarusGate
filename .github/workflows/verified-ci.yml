@@ -20,6 +20,10 @@ on:
     branches: [main]
     tags: ['v*']
   merge_group:
+  schedule:
+    # Weekly, so cargo-deny sees new advisories and the pinned tools are
+    # fetched and checked without waiting for a push.
+    - cron: '23 5 * * 1'
 
 permissions:
   contents: read
@@ -48,6 +52,7 @@ jobs:
       has_reference: ${{ steps.lanes.outputs.has_reference }}
       has_contracts: ${{ steps.lanes.outputs.has_contracts }}
       has_conformance: ${{ steps.lanes.outputs.has_conformance }}
+      has_traceability: ${{ steps.lanes.outputs.has_traceability }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,8 +96,10 @@ jobs:
           python -m pip install --require-hashes --only-binary=:all: -r tools/ci/requirements.txt
       - name: Static audit of every workflow
         # Offline: no GitHub API calls, so the audit needs no token and cannot be
-        # steered by anything outside this checkout.
-        run: zizmor --offline --no-progress --persona regular --min-severity low --min-confidence medium --format plain .github/workflows
+        # steered by anything outside this checkout. --strict-collection: without
+        # it, a workflow zizmor cannot parse is skipped with a warning and the
+        # audit passes, so an invalid file would never be audited at all.
+        run: zizmor --offline --no-progress --strict-collection --persona regular --min-severity low --min-confidence medium --format plain .github/workflows
 
   secrets:
     name: Secret scan (full history)
@@ -206,6 +213,31 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
+      # tatarus-devpki mints certificates that nothing may trust outside a
+      # test. A normal or build dependency on it would put a test CA into a
+      # shipped binary, so only [dev-dependencies] may name it. `cargo tree -i`
+      # prints the crate and then its dependents; with dev edges left out,
+      # anything after the first line is a violation.
+      - name: The development CA is a dev-dependency only
+        if: hashFiles('crates/tatarus-devpki/Cargo.toml') != ''
+        run: |
+          dependents="$(cargo tree --locked --workspace -e normal,build -i tatarus-devpki --prefix none --format '{p}' | tail -n +2)"
+          if [ -n "$dependents" ]; then
+            printf 'tatarus-devpki may be a dev-dependency only. These depend on it:\n%s\n' "$dependents" >&2
+            exit 1
+          fi
+      # evidence.py asks cargo to list each test that evidence.yaml names, so it
+      # runs here, after the test build, and not in the traceability lane.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: hashFiles('tools/traceability/evidence.py') != ''
+        with:
+          python-version: "3.12"
+      - name: Every test named as evidence exists and the evidence page is current
+        if: hashFiles('tools/traceability/evidence.py') != ''
+        run: |
+          python -m venv "$RUNNER_TEMP/traceability"
+          "$RUNNER_TEMP/traceability/bin/python" -m pip install --require-hashes --only-binary=':all:' -r tools/ci/requirements-traceability.txt
+          "$RUNNER_TEMP/traceability/bin/python" tools/traceability/evidence.py --check
       - name: Documentation builds with warnings denied
         env:
           RUSTDOCFLAGS: -D warnings
@@ -213,11 +245,6 @@ jobs:
       - name: Dependency licence declarations are reviewed
         if: hashFiles('tests/check_licenses.py') != ''
         run: cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu | python3 tests/check_licenses.py
-      - name: cargo-deny (advisories, licences, bans, sources)
-        if: hashFiles('deny.toml') != ''
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check advisories licenses bans sources
       - name: Local drill
         if: hashFiles('examples/local_drill.py') != ''
         run: python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"
@@ -333,10 +360,88 @@ jobs:
           if [ -f package-lock.json ]; then npm ci --ignore-scripts; else test ! -s package.json || ! grep -q '"dependencies"' package.json; fi
       - run: npm test --ignore-scripts
 
+  traceability:
+    name: Traceability (register, component map, tools)
+    needs: inventory
+    if: needs.inventory.outputs.has_traceability == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML from hash-locked requirements
+        run: python -m pip install --require-hashes --only-binary=':all:' -r tools/ci/requirements-traceability.txt
+      - name: Requirements register is well formed
+        run: python tools/traceability/validate.py
+      - name: Coverage page is current and the component map names real crates
+        run: python tools/traceability/coverage.py --check
+      - name: The tools' own tests
+        run: python -m unittest discover -s tools/traceability
+
+  deny:
+    name: Dependency policy (cargo-deny from crates.io, locked)
+    needs: inventory
+    if: needs.inventory.outputs.has_cargo == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Not -D warnings: it would apply to cargo-deny's own dependencies.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The tool is built from crates.io at an exact version with its own
+      # lockfile (--locked): every crate is checked against the index's
+      # checksum, and no third-party action or unverified download stands
+      # between this job and the policy in deny.toml.
+      # The policy is required: without deny.toml, cargo-deny would check
+      # against its defaults and pass, so deleting the file would switch the
+      # policy off without failing anything.
+      - name: deny.toml is present
+        run: test -f deny.toml || { echo "::error::deny.toml is missing; the Rust workspace needs its dependency policy"; exit 1; }
+      - name: Install cargo-deny 0.22.3
+        run: cargo install --locked --version 0.22.3 cargo-deny
+      # --locked: the check fails if Cargo.lock would change.
+      - name: Advisories, bans, licences and sources against deny.toml
+        run: cargo deny --locked --all-features check advisories bans licenses sources
+
+  msrv:
+    name: Builds on the declared rust-version
+    needs: inventory
+    if: needs.inventory.outputs.has_cargo == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # An older compiler may warn about code the pinned one does not. The
+      # question here is whether the workspace builds; the rust lane already
+      # denies warnings.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rust-version in Cargo.toml is the oldest compiler the workspace claims
+      # to build on, and rust-toolchain.toml pins a newer one. The version is
+      # read from Cargo.toml so the two cannot disagree. The claim is required:
+      # deleting it would otherwise switch this job off without failing it.
+      - name: Check on the declared rust-version
+        run: |
+          set -euo pipefail
+          msrv="$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"$/\1/p' Cargo.toml)"
+          if [ -z "$msrv" ]; then echo "::error::no rust-version in the root Cargo.toml"; exit 1; fi
+          case "$msrv" in *.*.*) ;; *) msrv="$msrv.0" ;; esac
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          cargo "+$msrv" check --workspace --all-targets --locked
+
   verified-ci:
     name: Verified CI
     if: always()
-    needs: [inventory, workflows, secrets, reference, rust, controller, contracts, conformance]
+    needs: [inventory, workflows, secrets, reference, rust, deny, msrv, controller, contracts, conformance, traceability]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
