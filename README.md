@@ -4,7 +4,7 @@
   <img src="docs/images/hero-gate.jpg" alt="Nexus TatarusGate — Open-Source Security Gateway for AI Agents" width="100%"/>
 </p>
 
-> **Status: Phase 0 — Foundations.** The Rust kernel workspace ships 11 foundation crates with 1,710+ tests, a reference Python gateway with signed receipt chains, and an agentgateway thin fork with five security patches. Cedar policy evaluation, SPIFFE identity scaffolding, cryptographic receipt signing, revocation state, and supply-chain controls (SLSA provenance, exact dependency pins, `forbid(unsafe_code)`) are implemented and tested. No container image, Helm chart, or release binary has been published yet. Work is coordinated in the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
+> **Status: Phase 0 — Foundations.** The Rust kernel workspace ships 19 crates with 1,940+ tests, a reference Python gateway with signed receipt chains, canary policy qualification, and token profile conformance vectors, plus an agentgateway thin fork with five security patches. Cedar policy evaluation, SPIFFE identity scaffolding, cryptographic receipt signing, revocation state, PEP enforcement pipeline, and supply-chain controls (SLSA provenance, exact dependency pins, `forbid(unsafe_code)`) are implemented and tested. No container image, Helm chart, or release binary has been published yet. Work is coordinated in the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
 
 **A security gateway for AI agents.** TatarusGate sits between your agents and everything they reach — models, tools, other agents, memory, and the outside world — and enforces deterministic security controls that no prompt can override.
 
