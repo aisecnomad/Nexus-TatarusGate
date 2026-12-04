@@ -35,7 +35,7 @@
 //!
 //! Not here: the taint watermark, which decides `approval_required`
 //! upstream ([`crate::ExchangeContext`]); signing the token
-//! ([`crate::exchange`] and [`crate::mint`]); and where a call's amount comes
+//! ([`crate::exchange()`] and [`crate::mint()`]); and where a call's amount comes
 //! from, which the specification leaves open.
 
 use std::collections::BTreeMap;
