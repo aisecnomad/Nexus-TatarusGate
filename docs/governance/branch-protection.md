@@ -15,9 +15,9 @@ Two statements in the coordination ledger disagree on merge method. One says to 
 - Targets `refs/heads/main` and no other branch
 - Blocks deletion and force-pushes
 - Requires a pull request and resolved review threads
-- Requires the status check `verified` to be green on a branch that is up to date with `main`
+- Requires the status check `Verified CI` to be green on a branch that is up to date with `main`
 
-The check `verified` is the job of that name in `.github/workflows/verified-ci.yml`. That workflow is not path-filtered. A path-filtered workflow cannot be a required check, because a pull request that does not touch its paths never runs it, and GitHub then waits forever.
+`Verified CI` is the aggregate job in pull request #11, which is the item E workflow. This pull request does not add `.github/workflows/verified-ci.yml`. A path-filtered workflow cannot be a required check, because a pull request that does not touch its paths never runs it, and GitHub then waits forever. GitHub only offers a check in the ruleset picker after it has run once on `main`.
 
 Required approving reviews stay at zero until there is a second maintainer who can review. Requiring a signature on every commit is not in this ruleset. The history is not signed, and turning that rule on now would reject the current contributors. Signed commits and tags belong in the ruleset after the maintainers have published the keys they will sign with.
 
@@ -27,7 +27,7 @@ Code-owner review is not required yet. `CODEOWNERS` names the paths that should 
 
 These are separate owner actions. This repository does not perform them.
 
-- Turn on secret scanning and push protection for this repository. Verified CI also runs gitleaks, which scans the tree it checks out. Push protection stops a secret before it is pushed, which a CI scan cannot do.
+- Turn on secret scanning and push protection for this repository. Pull request #11's secret scan covers history reachable from the pull request. Push protection stops a secret before it is pushed, which a CI scan cannot do.
 - Keep private vulnerability reporting enabled. The ledger records it as enabled. Confirm that in the Security settings.
 - CodeQL default setup is already enabled. Pull request #16's first run uploaded an advanced-setup analysis and GitHub rejected it: advanced setup cannot be processed while default setup is on. This repository therefore does not add `.github/workflows/codeql.yml`. Turning default setup off, in order to use an advanced workflow, is an owner action. The default setup's `Analyze (python)` check is the SAST that runs today.
 - Choose one merge method. Until the ledger's two statements are reconciled, do not describe either as the rule.

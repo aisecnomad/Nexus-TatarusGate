@@ -1,0 +1,28 @@
+# CycloneDX SBOM for the reference gateway. Separate from Verified CI so it
+# does not edit the item E workflow in pull request #11.
+name: SBOM
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  sbom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anchore/sbom-action@e11c554f704a0b820cbf8c51673f6945e0731532 # v0.20.0
+        with:
+          path: reference
+          format: cyclonedx-json
+          artifact-name: reference.cdx.json
+          upload-release-assets: false
+          dependency-snapshot: false
+          syft-version: v1.57.2

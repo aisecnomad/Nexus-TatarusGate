@@ -1,0 +1,1 @@
+{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["tatarusgate_engine","tatarusgate_policy","tatarusgate_token","tatarusgate_types"]}
