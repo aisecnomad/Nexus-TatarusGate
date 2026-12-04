@@ -246,8 +246,8 @@ TatarusGate's own code is released under the [MIT License](LICENSE). Dependencie
 <!-- Badge references -->
 [codeql-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/codeql.yml/badge.svg
 [codeql-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/codeql.yml
-[supply-chain-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/supply-chain.yml/badge.svg
-[supply-chain-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/supply-chain.yml
+[supply-chain-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/verified-ci.yml/badge.svg
+[supply-chain-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/verified-ci.yml
 [slsa-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/slsa-provenance.yml/badge.svg
 [slsa-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/slsa-provenance.yml
 [scorecard-badge]: https://api.securityscorecards.dev/projects/github.com/aisecnomad/Nexus-TatarusGate/badge
