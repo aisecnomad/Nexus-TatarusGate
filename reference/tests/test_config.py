@@ -50,6 +50,15 @@ class SignedConfiguration(unittest.TestCase):
         with self.assertRaises(ValueError):
             Snapshot(self.state)
 
+    def test_route_envelope_requires_exactly_two_signatures(self):
+        first, second = [sign(self.payload, key) for key in self.keys]
+        for name, signatures in (("none", []), ("first only", [first]), ("second only", [second]),
+                                 ("extra", [first, second, first])):
+            with self.subTest(name=name):
+                self.save(self.payload, signatures)
+                with self.assertRaisesRegex(ValueError, "two independent signatures required"):
+                    Snapshot(self.state)
+
     def test_expiry_and_wrong_floor(self):
         for change in ({"expires": 0}, {"floor": "different"}):
             self.save({**self.payload, **change})

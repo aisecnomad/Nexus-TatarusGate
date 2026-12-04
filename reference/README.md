@@ -115,22 +115,27 @@ For gateway decisions and mints, the exported receipt identifies the local route
 
 ## Rehearse a signed policy rollback
 
-From `reference/`, run the drill on a disposable rig. With no argument it uses temporary storage. To retain the signed receipts and the final route envelopes, give it a new directory.
+From `reference/`, run the built-in denial drill or supply the UTF-8 Cedar team policy you want to qualify. Each invocation provisions a fresh local rig. Pass a new directory to retain its route envelopes, audit public keys and signed receipts.
 
 ```sh
 rig_parent=$(mktemp -d)
-.venv/bin/python -m tests.policy_rollout "$rig_parent/rollout"
+.venv/bin/python -m tests.policy_rollout "$rig_parent/rollback"
+
+printf '%s\n' 'permit(principal, action == Action::"read", resource == Tool::"catalog_lookup");' > "$rig_parent/team.cedar"
+.venv/bin/python -m tests.policy_rollout --team-policy "$rig_parent/team.cedar" "$rig_parent/candidate"
 ```
 
-The drill launches the gateway CLI as separate stable and canary processes. They share the fixture gateway identity and catalog backend. Each has its own audit key, receipt database and active generation. Two in-memory fixture reviewers sign the snapshots. Their private keys stay with the drill process.
+The stable and canary listeners share a fixture gateway identity and a backend. Each listener group has its own audit key, evidence database and active generation. Two in-memory fixture reviewer keys sign each envelope. The qualifier pins the audit keys before starting the listeners. With generation 1 active, it establishes that the canary can read both public catalog entries, `MCP` and `A2A`, over mTLS. It then sends the same two reads through generation 2 with fresh transaction IDs. For each decision it checks the HTTP response against the signed receipt chain, the caller, the policy digest and the two reviewers. An allowed read must return the expected catalog value and have both token-mint receipts.
 
-| Generation | Canary | Stable |
-| --- | --- | --- |
-| 1 | A governed catalog call succeeds. | The same call succeeds. |
-| 2 | A signed team policy denies that call. Replaying the signed generation 1 is refused. | Generation 1 keeps serving and its restart configuration stays intact. |
-| 3 | Both reviewers sign the original policy at the higher generation. The call succeeds. | The same signed bytes reach stable after the canary succeeds. The superseded listeners return HTTP 503. |
+| Candidate observation | What reaches stable |
+| --- | --- |
+| Both reads succeed | The exact signed generation 2 envelope that passed on the canary. |
+| A read has a verified denial or error | Both reviewers sign the entire generation 1 payload again at generation 3. Both recovery reads must succeed before that envelope reaches stable. Cedar evaluation failures and HTTP 5xx count as errors. |
+| Baseline or recovery fails, or canary evidence is missing or unverifiable | Qualification stops with stable still serving its original generation. |
 
-The JSON summary gives the restored digest and the terminal receipt hash for each chain. A passing drill produces ten stable receipts and eight canary receipts. Verified CI runs it for pull requests, pushes to main and `v*` release tags. The pinned Nexus-Symbiote verifier checks both exported chains against their respective public keys and expected counts. This exercises local policy recovery. Cluster-wide rollout timing and signer custody in separate administrative domains require deployment evidence. [Rollback rules in the specification](../docs/spec/architecture.md#enforcement-modes)
+On a completed run, the JSON result gives the outcome, counts of allows, denials and errors, the published generation and digest, and each chain's count and final local receipt hash. With `--team-policy`, exit status 0 means promotion and 1 means the supplied policy was rejected and recovery succeeded. The built-in denial drill exits 0 after proving recovery. An invalid input or failed qualification exits 2.
+
+Verified CI runs both paths and independently authenticates the exports with the pinned Nexus-Symbiote verifier. Each path produces 10 stable receipts. The built-in denial and healthy promotion produce 15 and 13 canary receipts respectively. These two known-good reads exercise local release logic. Fleet traffic sampling, availability budgets, rollout timing and independent signer custody require deployment evidence. [Policy rollout in the specification](../docs/spec/architecture.md#authorization-and-policy)
 
 ## Acceptance evidence and deployment limits
 
