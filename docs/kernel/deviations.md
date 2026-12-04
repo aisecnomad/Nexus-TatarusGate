@@ -20,7 +20,7 @@ decides" unless the row is in the next list.
   high-impact calls is not built here, see the row), D13 (`tatarus-policy` refuses a
   floor that contains a `permit`), D14 (`JSONRPC_REFUSAL` in `tatarus-core`,
   used by `tatarus-mcp`) and D15 (the licence file).
-- Decided but not built here: D1 to D4, D6 to D8 and D10 to D12. Their rows
+- Decided but not built here: D1 to D4, D6 to D8, D10 to D12 and D16. Their rows
   state the design that a later change has to build or revise. No test on this
   branch shows any of them.
 
@@ -43,6 +43,7 @@ decides" unless the row is in the next list.
 | D13 | Publish-time proofs by a solver. | Not built. Cedar's `forbid`-overrides-`permit` semantics carry the floor property, and a bundle with a `permit` in the floor is refused on load. | No solver available. | [0008](../adr/0008-policy-evaluation.md) |
 | D14 | JSON-RPC error `-32080` for refusals. | Emitted, from one constant. MCP 2026-07-28 reserves that range. | The product specification is the contract. | [0013](../adr/0013-mcp-mediation.md) |
 | D15 | The Core licence is MIT (capability table) and Apache-2.0 (licences section). | MIT. | The repository's licence. Pending the maintainer. | [0016](../adr/0016-licence.md) |
+| D16 | Legacy session identifiers are sealed: the gateway puts the backend endpoint, the upstream session, the tenant, the user, the client, the Registry entry version and an expiry into the identifier it gives the client, so any replica can open it (line 926). Continuation state is sealed the same way (line 927). | The gateway mints its own identifiers, bound to the caller's identity, and maps them to the tool server's. `tatarus-mcp` validates an identifier and neither seals nor opens one. No continuation state exists, because the gateway refuses every request for input that a tool server makes. | The record decides the mapping and does not say why the sealed form was not chosen. A table has to be shared by every replica of the gateway, or the client has to be routed back to the same one. | [0013](../adr/0013-mcp-mediation.md) |
 
 ## What the specification asks for that is not built
 
