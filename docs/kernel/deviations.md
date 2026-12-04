@@ -69,6 +69,13 @@ Each item below has requirements in the register under
 - The Kubernetes controller, admission webhooks and the Helm and image
   packaging.
 - Multi-cluster revocation and the global tier.
+- The Registry's lifecycle (specification lines 915 to 920 and 943).
+  `tatarus-registry` loads a signed file, checks it, and pins and checks a
+  tool's definition. It has no entry states (draft, staged, approved,
+  quarantined, deprecated), no review date and no gradual expiry of one, no
+  seven-day window in which a planned upgrade carries the old and the new
+  digest, and no second approver for a re-pin. When they are built, an
+  expired review and a quarantine fail closed and are checked at call time.
 - The OPA advisor and the relationship store.
 - Valkey-backed counters (rate limits and bulkheads are in-process).
 - AgentBOM compilation and the discovery scanner.
