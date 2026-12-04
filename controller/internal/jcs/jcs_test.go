@@ -99,6 +99,50 @@ func TestStrictParsingSecurityInvariants(t *testing.T) {
 	}
 }
 
+func TestToolPinRejectsInvalidDescriptorFieldTypes(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		value any
+	}{
+		{"title", 1},
+		{"annotations", false},
+		{"inputSchema", []any{}},
+		{"outputSchema", []any{}},
+		{"_meta", ""},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			descriptor := map[string]any{"name": "lookup", tc.field: tc.value}
+			canonical, pin, err := jcs.HashToolDefinition(descriptor)
+			if !errors.Is(err, jcs.ErrMalformedJSON) || canonical != nil || pin != "" {
+				t.Fatalf("expected refusal without a preimage or pin, got %q, %q, %v", canonical, pin, err)
+			}
+		})
+	}
+}
+
+func TestToolPinOptionalNullsAndEmptyObjects(t *testing.T) {
+	_, minimal, err := jcs.HashToolDefinition(map[string]any{"name": "lookup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"title", "annotations", "inputSchema", "outputSchema", "_meta"} {
+		_, pin, err := jcs.HashToolDefinition(map[string]any{"name": "lookup", field: nil})
+		if err != nil || pin != minimal {
+			t.Errorf("null %s: got %q, %v, want minimal pin %q", field, pin, err, minimal)
+		}
+	}
+	for _, field := range []string{"annotations", "inputSchema", "outputSchema", "_meta"} {
+		_, pin, err := jcs.HashToolDefinition(map[string]any{"name": "lookup", field: map[string]any{}})
+		if err != nil {
+			t.Fatalf("empty %s: %v", field, err)
+		}
+		equivalentToAbsent := field == "annotations"
+		if (pin == minimal) != equivalentToAbsent {
+			t.Errorf("empty %s: expected equivalence to the minimal pin to be %t", field, equivalentToAbsent)
+		}
+	}
+}
+
 func canon(t *testing.T, in string) (string, error) {
 	t.Helper()
 	out, err := jcs.CanonicalizeJSON([]byte(in), jcs.ParseOptions{MaxBytes: 1 << 16})
