@@ -6,6 +6,24 @@ specification asks for that this release does not build. Each deviation
 links to the decision record that argues for it. If something here is wrong,
 the code is what runs. Read the code and fix this page.
 
+**What exists on this branch.** Only the eleven foundation crates under
+`crates/` are built here: no gateway, no Engine process, no Token Service, no
+Revocation service, and no `tatarusctl` or any other binary
+(`docs/kernel/status.md` has the list and the test counts). The table records
+the decisions of the architecture decision records for the whole product, so
+in the "This release does" column read the rows below as "the decision record
+decides" unless the row is in the next list.
+
+- In code on this branch: D5 (`tatarus-schema` refuses `pattern` and the other
+  keywords outside the subset), D9 in part (the software key store in
+  `tatarus-crypto` reports `Evaluation` custody only; the refusal of
+  high-impact calls is not built here, see the row), D13 (`tatarus-policy` refuses a
+  floor that contains a `permit`), D14 (`JSONRPC_REFUSAL` in `tatarus-core`,
+  used by `tatarus-mcp`) and D15 (the licence file).
+- Decided but not built here: D1 to D4, D6 to D8 and D10 to D12. Their rows
+  state the design that a later change has to build or revise. No test on this
+  branch shows any of them.
+
 ## Where the implementation differs
 
 | # | Specification says | This release does | Why | Record |
@@ -18,7 +36,7 @@ the code is what runs. Read the code and fix this page.
 | D6 | The receipt envelope is compatible with `nexus-symbiote/runtime-receipt/v1` and carries the specification's fields. | A receipt is a v1 record whose `request_digest` commits to a TatarusGate detail record that holds the other fields. | The Nexus-Symbiote verifier accepts exactly the 28 v1 members. | [0009](../adr/0009-receipts.md) |
 | D7 | Receipts and kill entries are verified by the Audit Ledger service. | Offline verification and reconciliation in `tatarusctl`. | The service is not built. | [0002](../adr/0002-scope-of-the-first-release.md) |
 | D8 | Node audit keys are enrolled through the SPIRE-attested path. | The Revocation service issues node certificates to the identity on the mutual-TLS connection. | SPIRE was not available. Enrolment authority sits with a service that is already protected. | [0004](../adr/0004-cryptography-and-key-custody.md) |
-| D9 | Keys live in an HSM or a managed key service. | Only a software key store, which always reports `Evaluation` custody. Binaries built from this repository refuse every high-impact call. | No HSM or KMS to build against. A deployment adds a `KeyManager` adapter. | [0004](../adr/0004-cryptography-and-key-custody.md) |
+| D9 | Keys live in an HSM or a managed key service. | Only a software key store, which always reports `Evaluation` custody. The decision is that a gateway built from this repository refuses every high-impact call under that custody. On this branch the key store reports the custody and `tatarus-policy` hands it to rules as `context.key_custody`; the only rule that forbids a high-impact call under `evaluation` custody is a fixture in the policy tests, because no platform floor ships and no gateway is built. | No HSM or KMS to build against. A deployment adds a `KeyManager` adapter. | [0004](../adr/0004-cryptography-and-key-custody.md) |
 | D10 | The identity provider's keys are fetched and refreshed. | A static, pinned JWK set from configuration. | Fetching is a network trust decision that is not built. | [0006](../adr/0006-delegation-tokens-at-a-gateway.md) |
 | D11 | The Approval Verifier signs users in through the identity provider. | The approval link is a bearer capability to view and to start signing. Approving needs the registered authenticator with user verification. | Not built. | [0012](../adr/0012-human-approval.md) |
 | D12 | Delegation of kill authority per namespace. | Kill authority is global, by role. | Not built. | [0011](../adr/0011-revocation-and-freshness.md) |
