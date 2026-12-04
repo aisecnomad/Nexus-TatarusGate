@@ -1,18 +1,61 @@
+<div align="center">
+
 # Nexus TatarusGate
 
-<p align="center">
-  <img src="docs/images/hero-gate.jpg" alt="Nexus TatarusGate — Open-Source Security Gateway for AI Agents" width="100%"/>
-</p>
+<img src="docs/images/hero-gate.jpg" alt="Nexus TatarusGate — Open-Source Security Gateway for AI Agents" width="100%"/>
 
-> **Status: Phase 0 — Foundations.** The Rust kernel workspace ships 19 crates with 1,940+ tests, a reference Python gateway with signed receipt chains, canary policy qualification, and token profile conformance vectors, plus an agentgateway thin fork with five security patches. Cedar policy evaluation, SPIFFE identity scaffolding, cryptographic receipt signing, revocation state, PEP enforcement pipeline, and supply-chain controls (SLSA provenance, exact dependency pins, `forbid(unsafe_code)`) are implemented and tested. No container image, Helm chart, or release binary has been published yet. Work is coordinated in the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
+**Open-source security gateway for AI agents.**
 
-**A security gateway for AI agents.** TatarusGate sits between your agents and everything they reach — models, tools, other agents, memory, and the outside world — and enforces deterministic security controls that no prompt can override.
+Every tool call carries a scoped, short-lived token. Every high-impact action waits for a human signature.<br/>
+Every decision leaves a signed, chained receipt. The controls sit outside the model, where injection cannot reach.
 
-Agents get hijacked. Models get talked into things. TatarusGate ensures that when they do, the blast radius is bounded: every tool call carries a scoped, short-lived token; every high-impact action waits for a human signature; every decision leaves a signed, chained receipt. The controls that matter live outside the model, where an injection cannot reach them.
+<br/>
 
-<p align="center">
-  <img src="docs/images/hero-dashboard.jpg" alt="TatarusGate Dashboard — CLI, Monitoring, and Threat Detection" width="100%"/>
-</p>
+[![CI][ci-badge]][ci-url]
+[![CodeQL][codeql-badge]][codeql-url]
+[![Supply Chain][supply-chain-badge]][supply-chain-url]
+[![SLSA Provenance][slsa-badge]][slsa-url]
+[![OpenSSF Scorecard][scorecard-badge]][scorecard-url]
+[![Dependency Review][dep-review-badge]][dep-review-url]
+
+[![License: MIT][license-badge]][license-url]
+[![Rust 1.97+][rust-badge]][rust-url]
+[![Crates: 19][crates-badge]](#architecture-at-a-glance)
+[![Tests: 1,940+][tests-badge]](#architecture-at-a-glance)
+[![unsafe: forbidden][unsafe-badge]](#supply-chain-controls)
+[![Status: Phase 0][status-badge]](#status)
+
+<br/>
+
+[Architecture](docs/architecture.md) · [Security Model](docs/security-model.md) · [Getting Started](docs/getting-started.md) · [Policy Guide](docs/policy-guide.md) · [Roadmap](docs/roadmap.md)
+
+</div>
+
+<br/>
+
+## Status
+
+> **Phase 0 — Foundations.** The Rust kernel workspace ships **19 crates** with **1,940+ tests** covering the enforcement pipeline, revocation state, cryptographic receipts, and policy evaluation. A reference Python gateway produces signed receipt chains, runs canary policy qualification, and verifies token profile conformance. Go differential verifiers replay conformance vectors. An agentgateway thin fork carries five security patches. Supply-chain controls are enforced in CI: SLSA provenance verification, exact dependency pins with `=` prefix, `forbid(unsafe_code)`, and a `deny.toml` that bans `ring`, `openssl`, `native-tls`, `reqwest`, and ambient trust. No container image, Helm chart, or release binary has been published yet. Work is coordinated in the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
+
+---
+
+## Table of Contents
+
+- [Why This Exists](#why-this-exists)
+- [Architecture at a Glance](#architecture-at-a-glance)
+- [Core Capabilities](#core-capabilities)
+- [The Eight-Gate Request Lifecycle](#the-eight-gate-request-lifecycle)
+- [Delegation Model](#delegation-model)
+- [Data Zones](#data-zones)
+- [Enforcement Modes](#enforcement-modes)
+- [Supply-Chain Controls](#supply-chain-controls)
+- [Quick Start](#quick-start)
+- [Editions](#editions)
+- [Documentation](#documentation)
+- [Companion Projects](#companion-projects)
+- [Contributing](#contributing)
+- [Security](#security)
+- [License](#license)
 
 ---
 
@@ -31,6 +74,18 @@ What holds: deterministic policy evaluation, cryptographic delegation, hardware-
     <img src="docs/images/architecture-overview.svg" alt="TatarusGate Architecture Overview" width="100%"/>
   </picture>
 </p>
+
+The workspace contains **19 Rust crates**:
+
+| Layer | Crates |
+|-------|--------|
+| **Core** | `tatarus-core` · `tatarus-canon` · `tatarus-crypto` · `tatarus-trust` · `tatarus-schema` |
+| **Identity & Network** | `tatarus-net` · `tatarus-devpki` |
+| **Policy & Enforcement** | `tatarus-policy` · `tatarus-pep` · `tatarus-registry` |
+| **Revocation** | `tatarus-revocation` · `tatarus-revocation-state` |
+| **Protocol** | `tatarus-mcp` · `tatarus-wal` |
+| **Gateway** | `tatarusgate-engine` · `tatarusgate-policy` · `tatarusgate-token` · `tatarusgate-types` |
+| **CLI** | `tatarusctl` |
 
 Every request passes through an **eight-gate lifecycle**: authenticate, verify tokens, admit, validate, authorize, inspect, preview/approve/dispatch, inspect/record response. Each gate is a deterministic check. A failure at any gate is a deny.
 
@@ -51,19 +106,6 @@ Every request passes through an **eight-gate lifecycle**: authenticate, verify t
 | 11 | **Policy Engine** | Cedar policy with formal verification via SMT solver. Platform floor (forbid-only, two signers) + team policy. OPA/Rego as external advisor (restrict-only). Errors always deny. |
 | 12 | **Observability** | Signed, hash-chained receipts per decision. Receipt WAL for high-impact actions. OpenTelemetry traces across LLM/MCP/A2A hops. Behaviour detection. No personal data in telemetry by default. |
 | 13 | **Multi-Tenancy** | Namespace-scoped policies, budgets, caches, taint state, keys, vault entries, and audit partitions. Separate enforcement pools per trust tier. |
-
-## Enforcement Modes
-
-TatarusGate runs the same Engine across four deployment modes. Choose the one that fits your infrastructure:
-
-| Mode | Where It Runs | Assurance | Use Case |
-|------|--------------|-----------|----------|
-| **Gateway** | Standalone proxy or agentgateway fork | Highest — agent cannot bypass | Production Kubernetes, explicit gateway |
-| **Boundary Sidecar** | Pod-level sidecar with network policy | High — agent sees the proxy but egress is locked | Kubernetes workloads needing per-pod enforcement |
-| **Middleware** | In-process with the agent framework | Medium — advisory without a gateway | LangGraph, OpenAI Agents SDK integration |
-| **Tool Hook** | Pre/post hooks on tool invocations | Medium — advisory without a gateway | Claude Code, Codex CLI, Cursor, IDE agents |
-
-High-impact actions always require confirmation from a gateway or boundary sidecar, regardless of which mode originated the request.
 
 ## The Eight-Gate Request Lifecycle
 
@@ -107,36 +149,79 @@ Every input is classified by where it came from, not what it says:
 
 Zone 3 content is spotlighted with per-tree markers, scanned, and tracked through the delegation tree. A tree that touches Zone 3 is tainted, and taint never clears.
 
-## Editions
+## Enforcement Modes
 
-| Feature | Core (MIT) | Enterprise |
-|---------|------------|------------|
-| Engine, Cedar policy, eight-gate lifecycle | Yes | Yes |
-| Signed receipts, receipt chain, reconciliation | Yes | Yes |
-| Kill switch (single cluster) | Yes | Yes |
-| Token Service, delegation, SPIFFE identity | Yes | Yes |
-| Fast-path inspection | Yes | Yes |
-| Human approval | Yes | Yes |
-| Evidence export (`tatarusctl evidence export`) | Yes | Yes |
-| Multi-cluster revocation (global tier) | — | Yes |
-| Deep-path auditor | Open-weight auditor | Customer-supplied auditor model |
-| MNPI barriers and processing domains | — | Yes |
-| Native Token Vault | — | Yes |
-| Admin console | — | Yes |
-| Countersigned Audit Ledger in object-lock storage | — | Yes |
+TatarusGate runs the same Engine across four deployment modes. Choose the one that fits your infrastructure:
+
+| Mode | Where It Runs | Assurance | Use Case |
+|------|--------------|-----------|----------|
+| **Gateway** | Standalone proxy or agentgateway fork | Highest — agent cannot bypass | Production Kubernetes, explicit gateway |
+| **Boundary Sidecar** | Pod-level sidecar with network policy | High — agent sees the proxy but egress is locked | Kubernetes workloads needing per-pod enforcement |
+| **Middleware** | In-process with the agent framework | Medium — advisory without a gateway | LangGraph, OpenAI Agents SDK integration |
+| **Tool Hook** | Pre/post hooks on tool invocations | Medium — advisory without a gateway | Claude Code, Codex CLI, Cursor, IDE agents |
+
+High-impact actions always require confirmation from a gateway or boundary sidecar, regardless of which mode originated the request.
+
+## Supply-Chain Controls
+
+Every dependency is a supply-chain decision. TatarusGate enforces this in CI:
+
+| Control | Enforcement |
+|---------|-------------|
+| **Exact version pins** | Every dependency uses `=` prefix — no semver ranges |
+| **`forbid(unsafe_code)`** | Workspace-wide, no exceptions |
+| **Crypto provider** | Single provider (`aws-lc-rs`); `ring`, `openssl`, `native-tls` banned |
+| **Network** | `reqwest` and ambient trust banned; all HTTP goes through `tatarus-net` |
+| **`deny.toml`** | Advisory audits, license allowlist, source restrictions |
+| **SLSA provenance** | Source attestations verified in CI |
+| **Dependency review** | New dependencies reviewed on every pull request |
+| **OpenSSF Scorecard** | Automated security health checks |
+| **SBOM** | Software bill of materials generated per build |
 
 ## Quick Start
 
 > TatarusGate is in active development. See the [Roadmap](docs/roadmap.md) for release timelines.
 
 ```bash
-# Clone the repository
 git clone https://github.com/aisecnomad/Nexus-TatarusGate.git
 cd Nexus-TatarusGate
-
-# See the getting started guide for deployment
-cat docs/getting-started.md
 ```
+
+**Build and test the Rust workspace:**
+
+```bash
+cargo build --workspace
+```
+
+```bash
+cargo test --workspace
+```
+
+**Run the CLI:**
+
+```bash
+cargo run -p tatarusctl -- --help
+```
+
+See the [Getting Started](docs/getting-started.md) guide for deployment instructions.
+
+## Editions
+
+| Feature | Core (MIT) | Enterprise |
+|---------|:----------:|:----------:|
+| Engine, Cedar policy, eight-gate lifecycle | &#x2713; | &#x2713; |
+| Signed receipts, receipt chain, reconciliation | &#x2713; | &#x2713; |
+| Kill switch (single cluster) | &#x2713; | &#x2713; |
+| Token Service, delegation, SPIFFE identity | &#x2713; | &#x2713; |
+| Fast-path inspection | &#x2713; | &#x2713; |
+| Human approval | &#x2713; | &#x2713; |
+| Evidence export (`tatarusctl evidence export`) | &#x2713; | &#x2713; |
+| Multi-cluster revocation (global tier) | — | &#x2713; |
+| Deep-path auditor | Open-weight | Customer-supplied |
+| MNPI barriers and processing domains | — | &#x2713; |
+| Native Token Vault | — | &#x2713; |
+| Admin console | — | &#x2713; |
+| Countersigned Audit Ledger (object-lock storage) | — | &#x2713; |
 
 ## Documentation
 
@@ -150,6 +235,8 @@ cat docs/getting-started.md
 | [Deployment Guide](docs/deployment.md) | Topologies, operations, availability, disaster recovery |
 | [Roadmap](docs/roadmap.md) | Phased delivery plan, release gates, timelines |
 | [Compliance](docs/compliance.md) | Framework mappings, evidence, shared responsibility |
+
+<img src="docs/images/hero-dashboard.jpg" alt="TatarusGate Dashboard — CLI, Monitoring, and Threat Detection" width="100%"/>
 
 ## Companion Projects
 
@@ -169,3 +256,33 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md). Do not open a public 
 ## License
 
 TatarusGate's own code is released under the [MIT License](LICENSE). Dependencies are constrained to a permissive allowlist enforced in CI — nothing under AGPL, SSPL, RSAL, or BUSL ships. See [Editions](#editions) for the Core/Enterprise split.
+
+---
+
+<div align="center">
+
+**[Architecture](docs/architecture.md)** · **[Security Model](docs/security-model.md)** · **[Getting Started](docs/getting-started.md)** · **[Roadmap](docs/roadmap.md)** · **[Contributing](CONTRIBUTING.md)**
+
+</div>
+
+<!-- Badge references -->
+[ci-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/rust-workspace.yml/badge.svg
+[ci-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/rust-workspace.yml
+[codeql-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/codeql.yml/badge.svg
+[codeql-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/codeql.yml
+[supply-chain-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/supply-chain.yml/badge.svg
+[supply-chain-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/supply-chain.yml
+[slsa-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/slsa-provenance.yml/badge.svg
+[slsa-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/slsa-provenance.yml
+[scorecard-badge]: https://api.securityscorecards.dev/projects/github.com/aisecnomad/Nexus-TatarusGate/badge
+[scorecard-url]: https://securityscorecards.dev/viewer/?uri=github.com/aisecnomad/Nexus-TatarusGate
+[dep-review-badge]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/dependency-review.yml/badge.svg
+[dep-review-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/dependency-review.yml
+[license-badge]: https://img.shields.io/badge/License-MIT-blue.svg
+[license-url]: LICENSE
+[rust-badge]: https://img.shields.io/badge/rust-1.97%2B-93450a?logo=rust&logoColor=white
+[rust-url]: https://www.rust-lang.org
+[crates-badge]: https://img.shields.io/badge/crates-19-informational
+[tests-badge]: https://img.shields.io/badge/tests-1%2C940%2B-brightgreen
+[unsafe-badge]: https://img.shields.io/badge/unsafe-forbidden-e72a2a
+[status-badge]: https://img.shields.io/badge/status-Phase%200-yellow
