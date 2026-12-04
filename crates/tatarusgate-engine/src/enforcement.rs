@@ -26,6 +26,37 @@ impl ToolDefinitionRegistry for NoToolPins {
     }
 }
 
+/// An in-memory tool definition registry for testing and local use.
+#[derive(Debug, Default)]
+pub struct InMemoryToolRegistry {
+    pins: Vec<(String, String)>,
+}
+
+impl InMemoryToolRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pin(&mut self, tool_id: &str, digest: &str) {
+        self.pins.retain(|(id, _)| id != tool_id);
+        self.pins.push((tool_id.to_string(), digest.to_string()));
+    }
+
+    pub fn unpin(&mut self, tool_id: &str) {
+        self.pins.retain(|(id, _)| id != tool_id);
+    }
+}
+
+impl ToolDefinitionRegistry for InMemoryToolRegistry {
+    fn pinned_digest(&self, tool_id: &str) -> Option<String> {
+        self.pins
+            .iter()
+            .find(|(id, _)| id == tool_id)
+            .map(|(_, digest)| digest.clone())
+    }
+}
+
 pub struct EnforcementPoint<E: PolicyEvaluator, R: RevocationChecker, T: ToolDefinitionRegistry> {
     policy_engine: TwoLayerEngine<E>,
     token_validator: TokenValidator<R>,

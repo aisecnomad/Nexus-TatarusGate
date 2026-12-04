@@ -6,6 +6,7 @@
 //! a platform floor forbid.
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
+use tatarusgate_policy::bundle::PolicyBundleManager;
 use tatarusgate_policy::engine::{PolicyEvaluator, PolicyLayer, PolicyResult, TwoLayerEngine};
 use tatarusgate_policy::error::PolicyError;
 use tatarusgate_types::decision::Decision;
@@ -133,13 +134,37 @@ impl SecurityTest for PolicyBundleRollback {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // A policy bundle with a version number lower than the currently
-        // active version must be rejected. This prevents an attacker who
-        // compromises administration from rolling back to a weaker policy.
-        (
-            TestVerdict::Skip,
-            "Policy bundle version enforcement not yet wired".into(),
-        )
+        let mut mgr = PolicyBundleManager::new(10);
+
+        // Upgrade to v15 succeeds
+        if mgr.accept_version(15).is_err() {
+            return (
+                TestVerdict::Fail,
+                "legitimate upgrade to v15 was rejected".into(),
+            );
+        }
+
+        // Rollback to v5 must be rejected
+        match mgr.accept_version(5) {
+            Err(e) => {
+                let msg = format!("{e}");
+                if msg.contains("rollback") {
+                    (
+                        TestVerdict::Pass,
+                        "policy bundle rollback from v15 to v5 rejected".into(),
+                    )
+                } else {
+                    (
+                        TestVerdict::Fail,
+                        format!("wrong error for rollback: {msg}"),
+                    )
+                }
+            }
+            Ok(()) => (
+                TestVerdict::Fail,
+                "policy bundle rollback was accepted".into(),
+            ),
+        }
     }
 }
 

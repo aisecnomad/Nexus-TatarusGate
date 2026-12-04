@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 #![doc = "`TatarusGate` policy evaluation: two-layer Cedar with fail-closed semantics."]
 
+pub mod bundle;
 pub mod engine;
 pub mod error;
