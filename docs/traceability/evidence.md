@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 14 of 3,889 requirements have an entry (13 of 2,757 security-critical): 1 full and 13 partial, over 56 named tests.
+Branch `claude/confident-mayer-zdjd86`. 14 of 3,889 requirements have an entry (13 of 2,757 security-critical): 1 full and 13 partial, over 57 named tests.
 
 ## By section
 
@@ -142,7 +142,7 @@ Tests:
 
 Partial; security-critical; components at level library, none, primitives.
 
-**Shows.** `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one of those seven members changes the pin, and the order the members were inserted in does not. A definition with any other top-level member (`icons`, `execution`, an unknown one, a near miss of a covered name) has no pin: it is refused at registration, it is hidden when a server shows it (the other tools of the list are served), and the gateway's `tools/list` filter refuses a visible tool that carries one (ledger V11). A description that is present and not a string, `null` included, is refused at the same three places (ledger V10). The 27 descriptors of the shared contract of PR 12 at `388e0c8` replay through the Registry: 17 digests and 9 refusals agree with the reference release's recorded outcome, and the one difference is `description-null`, which V10 keeps on purpose.
+**Shows.** `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one of those seven members changes the pin, and the order the members were inserted in does not. A definition with any other top-level member (`icons`, `execution`, an unknown one, a near miss of a covered name) has no pin: it is refused at registration, it is hidden when a server shows it (the other tools of the list are served), and the gateway's `tools/list` filter refuses a visible tool that carries one (ledger V11). A description that is present and not a string, `null` included, is refused at the same three places (ledger V10). The 27 descriptors of the shared contract of PR 12 at `388e0c8` replay through the Registry: 17 digests and 9 refusals agree with the reference release's recorded outcome, and the one difference is `description-null`, which V10 keeps on purpose. The gateway's list of members it serves and the pin's list of covered members are the same set; a test that links both crates compares them.
 
 **Does not show.** That the Engine computes the pin over the descriptor a model can actually see: the Engine and the AgentBOM compiler are not built. That the Registry and the gateway never disagree: the pin reads `null` as absent for five optional members and the filter refuses it, which can only deny, and a test records it (`a_null_for_an_optional_member_is_where_the_two_differ`). The fourteen vectors are the reference tool's file as this repository holds it. The file is byte-identical (SHA-256 `f736e12f…474c`, compared) to the copy under `tests/fixtures/contracts/symbiote/` on `origin/feat/tatarusgate-architecture-v1`, whose PROVENANCE.md says it came from Nexus-Symbiote at `76c28be`. The 27 descriptors are byte-identical (SHA-256 `791cbabc…3580`, checked by a test) to PR 12's file; their outcomes are recorded there and were not re-derived from the reference release here. No test runs the reference tool.
 
@@ -159,6 +159,7 @@ Tests:
 - `tatarus-registry::suite::validation::a_present_description_that_is_not_a_string_is_refused_at_registration`
 - `tatarus-registry::suite::drift::a_member_the_pin_does_not_cover_hides_that_tool_and_only_that_tool`
 - `tatarus-registry::suite::drift::a_present_description_that_is_not_a_string_hides_the_tool_at_live_observation`
+- `tatarus-registry::suite::gateway_agreement::the_two_lists_name_the_same_members`
 - `tatarus-registry::suite::gateway_agreement::a_member_outside_the_covered_set_is_refused_by_both`
 - `tatarus-mcp::lib::toollist::tests::a_visible_tool_with_a_member_the_pin_does_not_cover_is_refused`
 - `tatarus-mcp::lib::toollist::tests::a_present_description_that_is_not_a_string_is_refused`

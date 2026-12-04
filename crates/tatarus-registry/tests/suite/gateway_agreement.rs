@@ -4,12 +4,16 @@
 //! Each keeps its own list of the members a tool may carry, because the
 //! gateway does not depend on the Registry. This is the one place where both
 //! are linked, so it is where a change to one list and not the other fails.
+//!
+//! The first test compares the two lists. The others try definitions: they
+//! catch a difference that shows on the members they name, which a list
+//! comparison does not need to be told.
 
 use std::collections::BTreeSet;
 
 use tatarus_canon::{Object, Value};
 use tatarus_core::ToolName;
-use tatarus_mcp::{Era, ToolsListError, filter_tools_list};
+use tatarus_mcp::{Era, SERVED_TOOL_MEMBERS, ToolsListError, filter_tools_list};
 use tatarus_registry::pin::{COVERED_MEMBERS, PinError, pin_tool_definition};
 
 fn visible() -> BTreeSet<ToolName> {
@@ -47,6 +51,26 @@ fn tool_with(member: &str, value: Value) -> Object {
 
 fn served(tool: &Object) -> Result<Value, ToolsListError> {
     filter_tools_list(&page(tool), &visible(), Era::Legacy).map(|list| list.result().clone())
+}
+
+#[test]
+fn the_two_lists_name_the_same_members() {
+    // Compared as sets, because the order is each crate's own. The tests below
+    // can only try the names someone thought of; a member that one list gained
+    // and the other did not is found here, whatever it is called.
+    let gateway: BTreeSet<&str> = SERVED_TOOL_MEMBERS.into_iter().collect();
+    let pin: BTreeSet<&str> = COVERED_MEMBERS.into_iter().collect();
+    assert_eq!(
+        gateway.len(),
+        SERVED_TOOL_MEMBERS.len(),
+        "the gateway's list repeats a name"
+    );
+    assert_eq!(
+        pin.len(),
+        COVERED_MEMBERS.len(),
+        "the pin's list repeats a name"
+    );
+    assert_eq!(gateway, pin);
 }
 
 #[test]

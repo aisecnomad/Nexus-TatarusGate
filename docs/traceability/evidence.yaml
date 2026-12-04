@@ -164,6 +164,7 @@ evidence:
       - tatarus-registry::suite::validation::a_present_description_that_is_not_a_string_is_refused_at_registration
       - tatarus-registry::suite::drift::a_member_the_pin_does_not_cover_hides_that_tool_and_only_that_tool
       - tatarus-registry::suite::drift::a_present_description_that_is_not_a_string_hides_the_tool_at_live_observation
+      - tatarus-registry::suite::gateway_agreement::the_two_lists_name_the_same_members
       - tatarus-registry::suite::gateway_agreement::a_member_outside_the_covered_set_is_refused_by_both
       - tatarus-mcp::lib::toollist::tests::a_visible_tool_with_a_member_the_pin_does_not_cover_is_refused
       - tatarus-mcp::lib::toollist::tests::a_present_description_that_is_not_a_string_is_refused
@@ -179,7 +180,8 @@ evidence:
       included, is refused at the same three places (ledger V10). The 27 descriptors of the shared
       contract of PR 12 at `388e0c8` replay through the Registry: 17 digests and 9 refusals agree with
       the reference release's recorded outcome, and the one difference is `description-null`, which
-      V10 keeps on purpose.
+      V10 keeps on purpose. The gateway's list of members it serves and the pin's list of covered
+      members are the same set; a test that links both crates compares them.
     not_shown: >
       That the Engine computes the pin over the descriptor a model can actually see: the Engine and the
       AgentBOM compiler are not built. That the Registry and the gateway never disagree: the pin reads

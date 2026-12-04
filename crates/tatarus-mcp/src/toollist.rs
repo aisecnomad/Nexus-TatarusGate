@@ -27,10 +27,12 @@ use crate::reply::{HttpReply, private, result_reply};
 use crate::revision::Era;
 use crate::wire::{object, put, text, uint};
 
-/// The members a served tool may carry, in the order they are checked. They
-/// are the members the Registry's pin covers (`COVERED_MEMBERS` in
-/// `tatarus-registry`); a test in that crate checks that the two agree.
-const KEPT_MEMBERS: [&str; 7] = [
+/// The top-level members a served tool may carry, in the order they are
+/// checked. A visible tool with any other member is refused. They are the
+/// members the Registry's pin covers (`COVERED_MEMBERS` in
+/// `tatarus-registry`). The list is public so that a test which links both
+/// crates can compare the two; the gateway does not depend on the Registry.
+pub const SERVED_TOOL_MEMBERS: [&str; 7] = [
     "name",
     "title",
     "description",
@@ -226,10 +228,10 @@ fn ttl_ms(served: &Object) -> Result<u32, ToolsListError> {
 }
 
 /// Copies the members of one visible tool, and refuses a tool that has a member
-/// outside [`KEPT_MEMBERS`] or a kept member of the wrong type.
+/// outside [`SERVED_TOOL_MEMBERS`] or a kept member of the wrong type.
 fn rebuild_tool(tool: &Object) -> Result<Object, ToolsListError> {
     let mut rebuilt = Object::new();
-    for member in KEPT_MEMBERS {
+    for member in SERVED_TOOL_MEMBERS {
         let Some(value) = tool.get(member) else {
             continue;
         };

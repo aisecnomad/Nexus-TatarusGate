@@ -150,4 +150,6 @@ pub use response::{
 pub use revision::{Era, Revision};
 pub use session::{SESSION_HEADER, SessionId, SessionIdError, validate_session_id};
 pub use sse::{SseError, SseEvent, SseParser};
-pub use toollist::{FilteredToolsList, ToolsListError, empty_tools_result, filter_tools_list};
+pub use toollist::{
+    FilteredToolsList, SERVED_TOOL_MEMBERS, ToolsListError, empty_tools_result, filter_tools_list,
+};

@@ -77,9 +77,10 @@ the definition first.
   purpose.
 - **Two lists of seven.** The Registry and the gateway keep their own lists of
   the covered members, because the gateway does not depend on the Registry. A
-  test that links both crates serves each of the seven through the filter and
-  checks that both refuse `icons`, `execution` and four other names. It catches
-  a drift on those names, not on every name that could be added.
+  test that links both crates compares the two as sets, so a member that one
+  gained and the other did not fails it, whatever the member is called. The same
+  test file also serves each of the seven through the filter and checks that
+  both refuse `icons`, `execution` and four other names.
 - **One difference left, on the safe side.** The pin reads `null` as absent for
   `inputSchema`, `annotations`, `title`, `outputSchema` and `_meta`, as the
   reference tool's gateway path does. The `tools/list` filter refuses such a
