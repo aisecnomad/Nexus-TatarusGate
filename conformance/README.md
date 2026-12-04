@@ -15,7 +15,8 @@ The rules are the ones the architecture pins down outside the model.
 - A hold is not opened when the call would still be denied.
 - Zone 3 is spotlighted. Forged markers are stripped. They do not instruct.
 - Approval is a digest `H` over the exact request. A different body, a reused
-  assertion, a stale challenge or a wrong entry-mode code voids it.
+  assertion, a stale challenge or a wrong entry-mode code voids it. A hold
+  publishes H once its approval subject exists.
 - A missing taint record counts as tainted. `pass_tainted` may continue a
   low-impact call when the fast path is down, and that decision is tainted.
   It is not a clean allow.
@@ -25,17 +26,22 @@ The rules are the ones the architecture pins down outside the model.
   stops high-impact work with 503, not with a pretend allow.
 - A call that was sent and not answered is `outcome_unknown` (HTTP 504), with no
   `Retry-After`.
+- The dispatch WAL must be available for a high-impact or approved call.
+  The reference permits an ordinary, unheld read when that WAL is unavailable.
 - Every decision seals a hash-chained receipt. Rewriting the decision breaks the chain.
 
 `npm test` in this directory runs the vectors. `conformance/vectors/decisions.json`
 holds each scenario's full call and its verdict. A Rust or Go implementation
 parses `input`, runs its own decision function, and compares `result`. The
-parser refuses unknown keys. Numbers stay inside the safe-integer range until
-ballot V9 is approved.
+parser refuses unknown keys. This decision fixture accepts safe integers. The shared wire-number contract
+is covered by the V9 vectors in `tests/fixtures/contracts/jcs/`.
 
-The repository `LICENSE` is MIT. The architecture document also says the
-product's own code is Apache-2.0. This package follows the licence file already
-on `main` until the maintainer resolves that.
+[`vectors/policy-rule-rejections.json`](vectors/policy-rule-rejections.json) contains
+rules that the policy fixture decoder and the published policy rule schema must
+reject before evaluation. Each entry includes an `id` and the unmodified `rule`
+to pass to the decoder.
+
+The conformance package follows the repository's MIT licence.
 
 The architecture's Control matrix and Configuration reference were not in the
 document package this work was built from. The scenario ids here belong to this

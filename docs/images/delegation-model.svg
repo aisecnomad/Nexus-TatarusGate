@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" font-family="'Segoe UI', system-ui, -apple-system, sans-serif">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#161b22"/>
+    </linearGradient>
+    <linearGradient id="token" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1f2937"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <filter id="sh2" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#000" flood-opacity="0.3"/>
+    </filter>
+    <marker id="ar" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6" fill="#58a6ff"/>
+    </marker>
+    <marker id="ar-red" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6" fill="#f85149"/>
+    </marker>
+    <marker id="ar-green" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6" fill="#3fb950"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="440" fill="url(#bg2)"/>
+  <text x="480" y="32" text-anchor="middle" fill="#e6edf3" font-size="16" font-weight="600">Delegation Model — RFC 8693 Token Exchange</text>
+  <text x="480" y="52" text-anchor="middle" fill="#8b949e" font-size="11">Every hop narrows authority. Tokens are single-audience, key-bound, and expire in 60 seconds.</text>
+
+  <!-- User -->
+  <g transform="translate(40, 90)">
+    <rect width="120" height="80" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="2" filter="url(#sh2)"/>
+    <text x="60" y="35" text-anchor="middle" fill="#58a6ff" font-size="24">&#x1F464;</text>
+    <text x="60" y="58" text-anchor="middle" fill="#e6edf3" font-size="12" font-weight="600">Human User</text>
+    <text x="60" y="72" text-anchor="middle" fill="#8b949e" font-size="9">sub: usr_7c1f...</text>
+  </g>
+
+  <!-- Arrow: User -> Agent A -->
+  <line x1="162" y1="130" x2="218" y2="130" stroke="#58a6ff" stroke-width="2" marker-end="url(#ar)"/>
+  <text x="190" y="122" text-anchor="middle" fill="#58a6ff" font-size="9">delegates</text>
+
+  <!-- Agent A -->
+  <g transform="translate(220, 80)">
+    <rect width="160" height="100" rx="10" fill="#161b22" stroke="#a371f7" stroke-width="2" filter="url(#sh2)"/>
+    <text x="80" y="24" text-anchor="middle" fill="#a371f7" font-size="12" font-weight="600">FinOps Coordinator</text>
+    <text x="80" y="42" text-anchor="middle" fill="#8b949e" font-size="9">SPIFFE identity</text>
+    <text x="80" y="56" text-anchor="middle" fill="#8b949e" font-size="9">scope: delegate</text>
+    <text x="80" y="70" text-anchor="middle" fill="#8b949e" font-size="9">hops_left: 2</text>
+    <rect x="10" y="78" width="140" height="16" rx="3" fill="#a371f7" opacity="0.12"/>
+    <text x="80" y="90" text-anchor="middle" fill="#a371f7" font-size="9">aud: agents.corp/a2a/recon</text>
+  </g>
+
+  <!-- Arrow: Agent A -> TatarusGate -->
+  <line x1="382" y1="130" x2="438" y2="130" stroke="#58a6ff" stroke-width="2" marker-end="url(#ar)"/>
+  <text x="410" y="122" text-anchor="middle" fill="#d29922" font-size="9">exchange</text>
+
+  <!-- TatarusGate Token Service -->
+  <g transform="translate(440, 70)">
+    <rect width="170" height="120" rx="10" fill="#161b22" stroke="#e94560" stroke-width="2" filter="url(#sh2)"/>
+    <text x="85" y="22" text-anchor="middle" fill="#e94560" font-size="11" font-weight="700">TATARUSGATE</text>
+    <text x="85" y="38" text-anchor="middle" fill="#e94560" font-size="11" font-weight="600">Token Service</text>
+    <line x1="10" y1="46" x2="160" y2="46" stroke="#30363d" stroke-width="1"/>
+    <text x="85" y="62" text-anchor="middle" fill="#8b949e" font-size="9">Verify parent token</text>
+    <text x="85" y="76" text-anchor="middle" fill="#8b949e" font-size="9">Check tree not revoked</text>
+    <text x="85" y="90" text-anchor="middle" fill="#8b949e" font-size="9">Narrow scope to request</text>
+    <text x="85" y="104" text-anchor="middle" fill="#8b949e" font-size="9">Mint child (60s, 1 aud)</text>
+  </g>
+
+  <!-- Arrow: TatarusGate -> Agent B -->
+  <line x1="612" y1="130" x2="668" y2="130" stroke="#3fb950" stroke-width="2" marker-end="url(#ar-green)"/>
+  <text x="640" y="122" text-anchor="middle" fill="#3fb950" font-size="9">child token</text>
+
+  <!-- Agent B -->
+  <g transform="translate(670, 80)">
+    <rect width="160" height="100" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="2" filter="url(#sh2)"/>
+    <text x="80" y="24" text-anchor="middle" fill="#3fb950" font-size="12" font-weight="600">Reconciliation Agent</text>
+    <text x="80" y="42" text-anchor="middle" fill="#8b949e" font-size="9">SPIFFE identity</text>
+    <text x="80" y="56" text-anchor="middle" fill="#8b949e" font-size="9">scope: ledger:read</text>
+    <text x="80" y="70" text-anchor="middle" fill="#8b949e" font-size="9">hops_left: 1</text>
+    <rect x="10" y="78" width="140" height="16" rx="3" fill="#3fb950" opacity="0.12"/>
+    <text x="80" y="90" text-anchor="middle" fill="#3fb950" font-size="9">aud: erp-billing.tools/mcp</text>
+  </g>
+
+  <!-- Arrow: Agent B -> Tool -->
+  <line x1="832" y1="130" x2="878" y2="130" stroke="#3fb950" stroke-width="2" marker-end="url(#ar-green)"/>
+
+  <!-- Tool -->
+  <g transform="translate(880, 100)">
+    <rect width="60" height="60" rx="8" fill="#161b22" stroke="#79c0ff" stroke-width="1.5" filter="url(#sh2)"/>
+    <text x="30" y="28" text-anchor="middle" fill="#79c0ff" font-size="20">&#x1F527;</text>
+    <text x="30" y="48" text-anchor="middle" fill="#8b949e" font-size="9">MCP Tool</text>
+  </g>
+
+  <!-- Token detail box -->
+  <g transform="translate(40, 220)">
+    <rect width="260" height="190" rx="8" fill="url(#token)" stroke="#30363d" stroke-width="1" filter="url(#sh2)"/>
+    <text x="130" y="22" text-anchor="middle" fill="#d29922" font-size="12" font-weight="600">Child Token Claims</text>
+    <line x1="10" y1="30" x2="250" y2="30" stroke="#30363d" stroke-width="1"/>
+    <text x="16" y="50" fill="#79c0ff" font-size="10" font-family="monospace">iss</text>
+    <text x="60" y="50" fill="#8b949e" font-size="10">tokens.tatarusgate.example</text>
+    <text x="16" y="68" fill="#79c0ff" font-size="10" font-family="monospace">sub</text>
+    <text x="60" y="68" fill="#8b949e" font-size="10">usr_7c1f... (human stays)</text>
+    <text x="16" y="86" fill="#79c0ff" font-size="10" font-family="monospace">aud</text>
+    <text x="60" y="86" fill="#8b949e" font-size="10">erp-billing.tools/mcp</text>
+    <text x="16" y="104" fill="#79c0ff" font-size="10" font-family="monospace">act</text>
+    <text x="60" y="104" fill="#8b949e" font-size="10">{sub: recon-agent, act: finops}</text>
+    <text x="16" y="122" fill="#79c0ff" font-size="10" font-family="monospace">cnf</text>
+    <text x="60" y="122" fill="#8b949e" font-size="10">x5t#S256: recon-thumbprint</text>
+    <text x="16" y="140" fill="#79c0ff" font-size="10" font-family="monospace">exp</text>
+    <text x="60" y="140" fill="#8b949e" font-size="10">iat + 60s (max)</text>
+    <text x="16" y="158" fill="#79c0ff" font-size="10" font-family="monospace">hops</text>
+    <text x="60" y="158" fill="#8b949e" font-size="10">1 (parent had 2, tool=free)</text>
+    <text x="16" y="176" fill="#79c0ff" font-size="10" font-family="monospace">scope</text>
+    <text x="60" y="176" fill="#8b949e" font-size="10">ledger:read (narrowed)</text>
+  </g>
+
+  <!-- Invariants box -->
+  <g transform="translate(340, 220)">
+    <rect width="280" height="190" rx="8" fill="url(#token)" stroke="#e94560" stroke-width="1" filter="url(#sh2)"/>
+    <text x="140" y="22" text-anchor="middle" fill="#e94560" font-size="12" font-weight="600">Security Invariants</text>
+    <line x1="10" y1="30" x2="270" y2="30" stroke="#30363d" stroke-width="1"/>
+    <circle cx="22" cy="49" r="5" fill="#3fb950" opacity="0.5"/>
+    <text x="34" y="53" fill="#8b949e" font-size="10">Scope can only narrow, never widen</text>
+    <circle cx="22" cy="69" r="5" fill="#3fb950" opacity="0.5"/>
+    <text x="34" y="73" fill="#8b949e" font-size="10">Single audience per token</text>
+    <circle cx="22" cy="89" r="5" fill="#3fb950" opacity="0.5"/>
+    <text x="34" y="93" fill="#8b949e" font-size="10">60-second max lifetime</text>
+    <circle cx="22" cy="109" r="5" fill="#3fb950" opacity="0.5"/>
+    <text x="34" y="113" fill="#8b949e" font-size="10">Key-bound (cnf claim, mTLS proof)</text>
+    <circle cx="22" cy="129" r="5" fill="#3fb950" opacity="0.5"/>
+    <text x="34" y="133" fill="#8b949e" font-size="10">Hop budget enforces delegation depth</text>
+    <circle cx="22" cy="149" r="5" fill="#3fb950" opacity="0.5"/>
+    <text x="34" y="153" fill="#8b949e" font-size="10">Taint propagates; never clears</text>
+    <circle cx="22" cy="169" r="5" fill="#f85149" opacity="0.5"/>
+    <text x="34" y="173" fill="#8b949e" font-size="10">Revoked tree kills all descendants &lt;1s</text>
+  </g>
+
+  <!-- Kill switch detail -->
+  <g transform="translate(660, 220)">
+    <rect width="260" height="190" rx="8" fill="url(#token)" stroke="#f85149" stroke-width="1" filter="url(#sh2)"/>
+    <text x="130" y="22" text-anchor="middle" fill="#f85149" font-size="12" font-weight="600">Revocation (Kill Switch)</text>
+    <line x1="10" y1="30" x2="250" y2="30" stroke="#30363d" stroke-width="1"/>
+    <text x="130" y="52" text-anchor="middle" fill="#8b949e" font-size="10">Push path: authenticated gRPC stream</text>
+    <text x="130" y="70" text-anchor="middle" fill="#8b949e" font-size="10">Mint-time check: every exchange verifies</text>
+    <line x1="30" y1="82" x2="230" y2="82" stroke="#30363d" stroke-width="0.5"/>
+    <text x="130" y="100" text-anchor="middle" fill="#f85149" font-size="11" font-weight="600">&lt;1s p99 in-cluster</text>
+    <text x="130" y="118" text-anchor="middle" fill="#f85149" font-size="11">5s cross-cluster</text>
+    <line x1="30" y1="128" x2="230" y2="128" stroke="#30363d" stroke-width="0.5"/>
+    <text x="20" y="146" fill="#8b949e" font-size="10">Revoke by:</text>
+    <text x="20" y="164" fill="#79c0ff" font-size="10">  tree | workload | user | tool | tenant</text>
+    <text x="130" y="184" text-anchor="middle" fill="#8b949e" font-size="9">Even without revocation, tokens die in 60s</text>
+  </g>
+
+  <text x="480" y="432" text-anchor="middle" fill="#484f58" font-size="10">github.com/aisecnomad/Nexus-TatarusGate</text>
+</svg>

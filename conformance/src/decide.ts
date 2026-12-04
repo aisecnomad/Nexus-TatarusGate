@@ -1,9 +1,7 @@
 import { checkApproval, approvalDigest, type ApprovalSubject } from "./approval.ts";
-import { canonicalize } from "./canonical.ts";
 import { exchange, verifyTokenHeader, type ExchangeInput, type Token, type TokenHeader } from "./delegation.ts";
 import { evaluatePolicy, type Advisor, type PolicyInput, type Rule } from "./policy.ts";
 import { GENESIS, reserve, sealReceipt, type SealedReceipt, type Velocity } from "./receipt.ts";
-import { sha256Hex } from "./sha256.ts";
 
 export type Mode = "gateway" | "sidecar" | "middleware";
 export type FastPath = "ok" | "block" | "unsure" | "down";
@@ -347,7 +345,7 @@ export function decide(call: Call): Decision {
   if (holds.length > 0) {
     const subject = approvalSubjectFor(call, holds);
     if (!call.approval || call.approval.presentedDigest === undefined || !subject) {
-      digest = subject ? approvalDigest(subject) : sha256Hex(canonicalize({ holds, tool: call.tool, txn: call.txn }));
+      digest = subject ? approvalDigest(subject) : undefined;
       notes.push("The ticket pauses the call. The approver signs H, not a paraphrase.");
       steps.push({ gate: 7, name: GATE_NAMES[6], status: "hold", reason: "approval_pending", detail: `Waiting on ${holds.join(", ")}.` });
       steps.push({ gate: 8, name: GATE_NAMES[7], status: "skip", reason: "not_reached", detail: "Nothing is dispatched until the approval is checked." });
@@ -357,7 +355,7 @@ export function decide(call: Call): Decision {
         http: 403,
         reason: "approval_pending",
         rule: holds[0],
-        digest,
+        ...(digest === undefined ? {} : { digest }),
         receipt: receiptFor("require_approval", 403, "approval_pending"),
         notes,
         tainted,

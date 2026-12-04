@@ -1,0 +1,9 @@
+{
+  "source": "aisecnomad/Nexus-Symbiote",
+  "commit": "76c28bebd417f8ea55000740bf7dd1e762b40a1a",
+  "public_key": "21951e56af488f6dbf092b439c2e0d8a2b37e81ad0311cd523466597f7168490",
+  "key_id": "17a9912e1065e3bc53ec70cbd48ac0d61850090f712def185d6c3bbec721dc4d",
+  "count": 3,
+  "last_hash": "sha256:565e52927c3344c7282a60295586f654d01502b1c4be9a030537c3b6695f7f1d",
+  "merkle_root": "sha256:a6d92c5a477595feae0dfbaf12da73478709e9a9e87de14d351238d1aff2c002"
+}

@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" font-family="'Segoe UI', system-ui, -apple-system, sans-serif">
+  <defs>
+    <linearGradient id="gw" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1a1a2e"/>
+      <stop offset="100%" stop-color="#16213e"/>
+    </linearGradient>
+    <linearGradient id="comp" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f3460"/>
+      <stop offset="100%" stop-color="#1a1a4e"/>
+    </linearGradient>
+    <filter id="shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#000" flood-opacity="0.25"/>
+    </filter>
+    <marker id="arrow" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6" fill="#e94560"/>
+    </marker>
+    <marker id="arrow-out" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6" fill="#0ea5e9"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="960" height="540" rx="8" fill="#0d1117"/>
+
+  <!-- Title -->
+  <text x="480" y="36" text-anchor="middle" fill="#e6edf3" font-size="18" font-weight="600">TatarusGate — Architecture Overview</text>
+
+  <!-- Left: Callers -->
+  <g transform="translate(30, 70)">
+    <rect width="120" height="40" rx="6" fill="#1f6feb" filter="url(#shadow)"/>
+    <text x="60" y="25" text-anchor="middle" fill="#fff" font-size="13" font-weight="500">Agents</text>
+  </g>
+  <g transform="translate(30, 130)">
+    <rect width="120" height="40" rx="6" fill="#1f6feb" filter="url(#shadow)"/>
+    <text x="60" y="25" text-anchor="middle" fill="#fff" font-size="13" font-weight="500">Users</text>
+  </g>
+  <g transform="translate(30, 190)">
+    <rect width="120" height="40" rx="6" fill="#1f6feb" filter="url(#shadow)"/>
+    <text x="60" y="25" text-anchor="middle" fill="#fff" font-size="13" font-weight="500">Partners</text>
+  </g>
+
+  <!-- Arrows from callers -->
+  <line x1="150" y1="90" x2="210" y2="150" stroke="#e94560" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="150" y1="150" x2="210" y2="150" stroke="#e94560" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="150" y1="210" x2="210" y2="150" stroke="#e94560" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Gateway box -->
+  <rect x="210" y="60" rx="10" width="530" height="420" fill="url(#gw)" stroke="#30363d" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="475" y="85" text-anchor="middle" fill="#e94560" font-size="15" font-weight="700" letter-spacing="2">TATARUSGATE</text>
+
+  <!-- Eight-gate bar -->
+  <rect x="230" y="96" rx="6" width="490" height="28" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="475" y="115" text-anchor="middle" fill="#8b949e" font-size="11">Eight-Gate Request Lifecycle → Authenticate → Verify → Admit → Validate → Authorize → Inspect → Approve → Record</text>
+
+  <!-- Row 1 components -->
+  <g transform="translate(240, 140)">
+    <rect width="140" height="70" rx="8" fill="url(#comp)" stroke="#58a6ff" stroke-width="1" filter="url(#shadow)"/>
+    <text x="70" y="28" text-anchor="middle" fill="#58a6ff" font-size="12" font-weight="600">Engine</text>
+    <text x="70" y="46" text-anchor="middle" fill="#8b949e" font-size="10">Cedar Policy</text>
+    <text x="70" y="60" text-anchor="middle" fill="#8b949e" font-size="10">Floor + Team + Advisor</text>
+  </g>
+
+  <g transform="translate(400, 140)">
+    <rect width="140" height="70" rx="8" fill="url(#comp)" stroke="#58a6ff" stroke-width="1" filter="url(#shadow)"/>
+    <text x="70" y="28" text-anchor="middle" fill="#58a6ff" font-size="12" font-weight="600">Token Service</text>
+    <text x="70" y="46" text-anchor="middle" fill="#8b949e" font-size="10">RFC 8693 Exchange</text>
+    <text x="70" y="60" text-anchor="middle" fill="#8b949e" font-size="10">60s, Single Audience</text>
+  </g>
+
+  <g transform="translate(560, 140)">
+    <rect width="160" height="70" rx="8" fill="url(#comp)" stroke="#e94560" stroke-width="1" filter="url(#shadow)"/>
+    <text x="80" y="28" text-anchor="middle" fill="#e94560" font-size="12" font-weight="600">Revocation</text>
+    <text x="80" y="46" text-anchor="middle" fill="#8b949e" font-size="10">&lt;1s p99 Kill Switch</text>
+    <text x="80" y="60" text-anchor="middle" fill="#8b949e" font-size="10">Push + Mint-time Check</text>
+  </g>
+
+  <!-- Row 2 components -->
+  <g transform="translate(240, 230)">
+    <rect width="140" height="70" rx="8" fill="url(#comp)" stroke="#3fb950" stroke-width="1" filter="url(#shadow)"/>
+    <text x="70" y="28" text-anchor="middle" fill="#3fb950" font-size="12" font-weight="600">Inspection</text>
+    <text x="70" y="46" text-anchor="middle" fill="#8b949e" font-size="10">Fast Path (&lt;100ms)</text>
+    <text x="70" y="60" text-anchor="middle" fill="#8b949e" font-size="10">Deep Path (Auditor)</text>
+  </g>
+
+  <g transform="translate(400, 230)">
+    <rect width="140" height="70" rx="8" fill="url(#comp)" stroke="#d29922" stroke-width="1" filter="url(#shadow)"/>
+    <text x="70" y="28" text-anchor="middle" fill="#d29922" font-size="12" font-weight="600">Human Approval</text>
+    <text x="70" y="46" text-anchor="middle" fill="#8b949e" font-size="10">WebAuthn Signatures</text>
+    <text x="70" y="60" text-anchor="middle" fill="#8b949e" font-size="10">Over Exact Digest H</text>
+  </g>
+
+  <g transform="translate(560, 230)">
+    <rect width="160" height="70" rx="8" fill="url(#comp)" stroke="#a371f7" stroke-width="1" filter="url(#shadow)"/>
+    <text x="80" y="28" text-anchor="middle" fill="#a371f7" font-size="12" font-weight="600">Registry &amp; Supply Chain</text>
+    <text x="80" y="46" text-anchor="middle" fill="#8b949e" font-size="10">Tool Pins, AgentBOMs</text>
+    <text x="80" y="60" text-anchor="middle" fill="#8b949e" font-size="10">Signed Provenance</text>
+  </g>
+
+  <!-- Row 3 components -->
+  <g transform="translate(240, 320)">
+    <rect width="140" height="70" rx="8" fill="url(#comp)" stroke="#79c0ff" stroke-width="1" filter="url(#shadow)"/>
+    <text x="70" y="28" text-anchor="middle" fill="#79c0ff" font-size="12" font-weight="600">Data Zones</text>
+    <text x="70" y="46" text-anchor="middle" fill="#8b949e" font-size="10">Z1 System · Z2 User</text>
+    <text x="70" y="60" text-anchor="middle" fill="#8b949e" font-size="10">Z3 Untrusted (Taint)</text>
+  </g>
+
+  <g transform="translate(400, 320)">
+    <rect width="140" height="70" rx="8" fill="url(#comp)" stroke="#79c0ff" stroke-width="1" filter="url(#shadow)"/>
+    <text x="70" y="28" text-anchor="middle" fill="#79c0ff" font-size="12" font-weight="600">Receipt Chain</text>
+    <text x="70" y="46" text-anchor="middle" fill="#8b949e" font-size="10">Signed, Hash-linked</text>
+    <text x="70" y="60" text-anchor="middle" fill="#8b949e" font-size="10">WAL for High-Impact</text>
+  </g>
+
+  <g transform="translate(560, 320)">
+    <rect width="160" height="70" rx="8" fill="url(#comp)" stroke="#79c0ff" stroke-width="1" filter="url(#shadow)"/>
+    <text x="80" y="28" text-anchor="middle" fill="#79c0ff" font-size="12" font-weight="600">Identity (SPIFFE)</text>
+    <text x="80" y="46" text-anchor="middle" fill="#8b949e" font-size="10">mTLS Workload Identity</text>
+    <text x="80" y="60" text-anchor="middle" fill="#8b949e" font-size="10">Key-bound Delegation</text>
+  </g>
+
+  <!-- Row 4: observability bar -->
+  <rect x="240" y="406" rx="6" width="480" height="28" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="480" y="424" text-anchor="middle" fill="#8b949e" font-size="11">Observability — OpenTelemetry Traces · OCSF Export · Behaviour Detection · Evidence Packs</text>
+
+  <!-- Row 5: multi-tenancy bar -->
+  <rect x="240" y="442" rx="6" width="480" height="24" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="480" y="458" text-anchor="middle" fill="#8b949e" font-size="10">Multi-Tenancy — Namespace-scoped policies, budgets, keys, taint state, and audit partitions</text>
+
+  <!-- Right: Destinations -->
+  <g transform="translate(810, 70)">
+    <rect width="120" height="34" rx="6" fill="#238636" filter="url(#shadow)"/>
+    <text x="60" y="22" text-anchor="middle" fill="#fff" font-size="12" font-weight="500">Models</text>
+  </g>
+  <g transform="translate(810, 116)">
+    <rect width="120" height="34" rx="6" fill="#238636" filter="url(#shadow)"/>
+    <text x="60" y="22" text-anchor="middle" fill="#fff" font-size="12" font-weight="500">Tools (MCP)</text>
+  </g>
+  <g transform="translate(810, 162)">
+    <rect width="120" height="34" rx="6" fill="#238636" filter="url(#shadow)"/>
+    <text x="60" y="22" text-anchor="middle" fill="#fff" font-size="12" font-weight="500">Agents (A2A)</text>
+  </g>
+  <g transform="translate(810, 208)">
+    <rect width="120" height="34" rx="6" fill="#238636" filter="url(#shadow)"/>
+    <text x="60" y="22" text-anchor="middle" fill="#fff" font-size="12" font-weight="500">Memory</text>
+  </g>
+  <g transform="translate(810, 254)">
+    <rect width="120" height="34" rx="6" fill="#238636" filter="url(#shadow)"/>
+    <text x="60" y="22" text-anchor="middle" fill="#fff" font-size="12" font-weight="500">External APIs</text>
+  </g>
+
+  <!-- Arrows to destinations -->
+  <line x1="740" y1="150" x2="808" y2="87" stroke="#0ea5e9" stroke-width="2" marker-end="url(#arrow-out)"/>
+  <line x1="740" y1="150" x2="808" y2="133" stroke="#0ea5e9" stroke-width="2" marker-end="url(#arrow-out)"/>
+  <line x1="740" y1="175" x2="808" y2="179" stroke="#0ea5e9" stroke-width="2" marker-end="url(#arrow-out)"/>
+  <line x1="740" y1="265" x2="808" y2="225" stroke="#0ea5e9" stroke-width="2" marker-end="url(#arrow-out)"/>
+  <line x1="740" y1="310" x2="808" y2="271" stroke="#0ea5e9" stroke-width="2" marker-end="url(#arrow-out)"/>
+
+  <!-- Legend -->
+  <g transform="translate(810, 320)">
+    <text x="0" y="12" fill="#8b949e" font-size="10" font-weight="600">LEGEND</text>
+    <line x1="0" y1="28" x2="20" y2="28" stroke="#e94560" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="26" y="32" fill="#8b949e" font-size="10">Inbound</text>
+    <line x1="0" y1="48" x2="20" y2="48" stroke="#0ea5e9" stroke-width="2" marker-end="url(#arrow-out)"/>
+    <text x="26" y="52" fill="#8b949e" font-size="10">Outbound</text>
+    <rect x="0" y="62" width="12" height="12" rx="2" fill="url(#comp)" stroke="#58a6ff" stroke-width="1"/>
+    <text x="18" y="72" fill="#8b949e" font-size="10">Core Service</text>
+    <rect x="0" y="80" width="12" height="12" rx="2" fill="url(#comp)" stroke="#e94560" stroke-width="1"/>
+    <text x="18" y="90" fill="#8b949e" font-size="10">Safety-Critical</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="480" y="530" text-anchor="middle" fill="#484f58" font-size="10">github.com/aisecnomad/Nexus-TatarusGate</text>
+</svg>

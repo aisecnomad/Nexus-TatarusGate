@@ -50,11 +50,15 @@ function plain(value: unknown, where: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function isPrototypeKey(key: string): boolean {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+
 function take(value: unknown, where: string, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
   const record = plain(value, where);
   const allowed = new Set([...required, ...optional]);
   for (const key of Object.keys(record)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") fail(`${where} contains ${key}`);
+    if (isPrototypeKey(key)) fail(`${where} contains ${key}`);
     if (!allowed.has(key)) fail(`${where} has unknown key ${key}`);
   }
   for (const key of required) {
@@ -110,7 +114,7 @@ function decodeScopeMap(value: unknown, where: string): Record<string, string[]>
   if (keys.length > 32) fail(where);
   const out: Record<string, string[]> = Object.create(null);
   for (const key of keys) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype" || key.length > 512) fail(where);
+    if (isPrototypeKey(key) || key.length > 512) fail(where);
     out[key] = decodeStringList(record[key], `${where}.${key}`);
   }
   return out;
@@ -201,8 +205,9 @@ function decodeRule(value: unknown, index: number): Rule {
   if (has(record, "tool")) rule.tool = text(record.tool, `${where}.tool`);
   if (has(record, "when")) {
     const when = plain(record.when, `${where}.when`);
-    const decoded: NonNullable<Rule["when"]> = {};
+    const decoded: NonNullable<Rule["when"]> = Object.create(null);
     for (const key of Object.keys(when)) {
+      if (isPrototypeKey(key)) fail(`${where}.when contains ${key}`);
       const clause = take(when[key], `${where}.when.${key}`, [], ["gt", "lt", "eq"]);
       if (!has(clause, "gt") && !has(clause, "lt") && !has(clause, "eq")) fail(`${where}.when.${key} is empty`);
       decoded[key] = {};
@@ -219,7 +224,7 @@ function decodeArguments(value: unknown): Record<string, string | number | boole
   const record = plain(value, "arguments");
   const out: Record<string, string | number | boolean | null> = Object.create(null);
   for (const key of Object.keys(record)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype" || key.length > 256) fail("arguments");
+    if (isPrototypeKey(key) || key.length > 256) fail("arguments");
     const item = record[key];
     if (typeof item === "string") {
       if (item.length > 4096) fail("arguments");

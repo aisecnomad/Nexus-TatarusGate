@@ -6,18 +6,18 @@ import json
 import os
 import sqlite3
 import time
-from http.server import BaseHTTPRequestHandler
 
 import rfc8785
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
 from . import evidence
-from .identity import authenticate
+from .identity import AUDIENCE, ISSUER, authenticate
+from .oauth import ProtectedResourceHandler
 from .backend import Egress
 from .transport import TLSServer
 from .config import Snapshot
-from .protocol import MAX_BODY, TOOL, VERSION, Refusal, descriptor_pin, rpc
+from .protocol import TOOL, Refusal, admission_pin, check_request_headers, read_rpc
 
 
 class Node:
@@ -47,41 +47,21 @@ class Node:
         try:
             if path != "/mcp/catalog":
                 raise Refusal(404, "unknown_route")
-            for name in ("Authorization", "Content-Length", "Content-Type", "Mcp-Method",
-                         "Mcp-Name", "MCP-Protocol-Version"):
-                if len(headers.get_all(name, [])) > 1:
-                    raise Refusal(400, "ambiguous_header")
+            check_request_headers(headers)
             claims = authenticate(headers.get("Authorization", ""), peer, self.issuer)
             event.update(actor=claims["act"]["sub"], sub=claims["sub"], txn=claims["txn"])
             with evidence.transaction(self.db) as conn:
                 if conn.execute("SELECT 1 FROM revoked WHERE txn=?", (claims["txn"],)).fetchone():
                     raise Refusal(401, "revoked_or_expired")
                 self.snapshot.current(conn)
-            if "Origin" in headers:
-                raise Refusal(403, "origin_refused")
-            if headers.get("MCP-Protocol-Version") != VERSION:
-                raise Refusal(400, "protocol_version")
-            if headers.get_content_type() != "application/json" or "Transfer-Encoding" in headers:
-                raise Refusal(400, "invalid_framing")
-            length = headers.get("Content-Length", "")
-            if not length.isascii() or not length.isdecimal() or len(length) > 10:
-                raise Refusal(400, "invalid_length")
-            if int(length) > MAX_BODY:
-                raise Refusal(413, "size_limit")
-            try:
-                raw = read_request(int(length))
-            except OSError as err:
-                raise Refusal(400, "invalid_length") from err
-            if len(raw) != int(length):
-                raise Refusal(400, "invalid_length")
-            request = rpc(raw, headers)
+            request = read_rpc(read_request, headers)
             method = request["method"]
             event["method"] = method
             if method == "tools/call":
                 args = request["params"]["arguments"]
                 day_key = hmac.digest(self.mac_key, str(int(time.time()) // 86400).encode(), "sha256")
                 event["arguments_mac"] = hmac.new(day_key, rfc8785.dumps(args), hashlib.sha256).hexdigest()
-            if descriptor_pin(TOOL) != self.pin:
+            if admission_pin(TOOL) != self.pin:
                 raise Refusal(403, "tool_pin_mismatch")
             self.policy.check(claims)
 
@@ -117,7 +97,10 @@ class Node:
         return status, response, receipt
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(ProtectedResourceHandler):
+    resource = AUDIENCE
+    authorization_server = ISSUER
+
     def log_message(self, *args):
         pass  # Evidence records contain the allowlisted fields.
 
@@ -136,8 +119,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Tatarus-Receipt", receipt)
         if status == 503:
             self.send_header("Retry-After", "1")
-        if status == 401:
-            self.send_header("WWW-Authenticate", 'Bearer realm="reference"')
+        self.send_bearer_challenge(status, response.get("error"))
         self.end_headers()
         self.wfile.write(data)
 
