@@ -113,6 +113,31 @@ jobs:
       - run: |
           python -m pip install --only-binary=:all: --require-hashes -r requirements.txt
       - run: python -m unittest discover -s tests -v
+      - name: Local drill, exporting a receipt chain
+        if: hashFiles('reference/tests/drill.py') != ''
+        run: python tests/drill.py "$RUNNER_TEMP/tatarus-reference"
+      # The receipts are checked by a verifier this repository does not write:
+      # Nexus-Symbiote at a pinned commit, installed from its hash-locked
+      # requirements with no index access. Active once reference/tests ships
+      # verify_symbiote.py (PR 9).
+      - name: Check out the independent receipt verifier
+        if: hashFiles('reference/tests/verify_symbiote.py') != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: aisecnomad/Nexus-Symbiote
+          ref: 76c28bebd417f8ea55000740bf7dd1e762b40a1a
+          path: .ci/symbiote
+          persist-credentials: false
+      - name: Authenticate the exported receipts with the pinned verifier
+        if: hashFiles('reference/tests/verify_symbiote.py') != ''
+        run: |
+          verifier="$RUNNER_TEMP/symbiote-venv"
+          source_tree="$GITHUB_WORKSPACE/.ci/symbiote"
+          rig="$RUNNER_TEMP/tatarus-reference"
+          python -I -m venv "$verifier"
+          "$verifier/bin/python" -I -m pip install --isolated --only-binary=:all: --require-hashes -r "$source_tree/requirements-action.lock"
+          "$verifier/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"
+          "$verifier/bin/python" -I tests/verify_symbiote.py "$rig/receipts.jsonl" "$rig/audit.pub"
 
   rust:
     name: Rust (fmt, clippy, test, build, licences)

@@ -11,7 +11,7 @@
 | `inventory` | always | which lanes have code in this tree (`tools/ci/lanes.py`) |
 | `workflows` | always | every action pinned by commit SHA, read-only token, `persist-credentials: false` (`check_action_pins.py`); zizmor audit of every workflow |
 | `secrets` | always | gitleaks over every commit reachable from the checked-out ref (the PR merge commit, or `main`), binary fetched at a pinned version and SHA-256 |
-| `reference` | when `reference/tests` exists | the Python reference gateway tests |
+| `reference` | when `reference/tests` exists | the Python reference gateway tests; the local drill, and its exported receipt chain authenticated by Nexus-Symbiote at a pinned commit, when those scripts exist |
 | `rust` | when a root `Cargo.toml` exists | fmt, clippy `-D warnings`, tests, build, licence review, cargo-deny when `deny.toml` exists |
 | `controller` | when `controller/go.mod` exists | gofmt, vet, race tests, no external dependencies |
 | `contracts` | when `tests/fixtures/contracts` exists | fixture digests against `SHA256SUMS` when present; `tests/check_contracts.py` when present |
