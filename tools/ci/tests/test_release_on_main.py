@@ -115,6 +115,61 @@ class ReleaseOnMain(unittest.TestCase):
                 self.assertEqual(code, 2, out)
                 self.assertIn("not a 40-hex commit SHA", out)
 
+    def run_script_in(self, environment, *args):
+        result = subprocess.run(
+            [str(SCRIPT), *args], cwd=self.repo, capture_output=True, text=True, env=environment,
+        )
+        return result.returncode, result.stdout + result.stderr
+
+    def test_a_real_run_gets_the_same_answer_as_this_test(self):
+        # The cases above run without the runner's variables. A script that
+        # passes them and behaves otherwise on the real GITHUB_SHA, the
+        # workflow's name or a tag ref would pass here and fail open in a
+        # release, so each case runs again with the variables a real run of
+        # the release workflow sets for that commit, and must end the same.
+        bare = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/nonexistent")}
+        for sha in (self.head, self.side):
+            for is_tag in ("true", "false"):
+                runner = dict(
+                    bare,
+                    CI="true",
+                    GITHUB_ACTIONS="true",
+                    GITHUB_WORKFLOW="SLSA provenance",
+                    GITHUB_JOB="gate",
+                    GITHUB_REPOSITORY="aisecnomad/Nexus-TatarusGate",
+                    GITHUB_SHA=sha,
+                    GITHUB_EVENT_NAME="push" if is_tag == "true" else "workflow_dispatch",
+                    GITHUB_REF="refs/tags/v1.0.0" if is_tag == "true" else "refs/heads/main",
+                    GITHUB_REF_NAME="v1.0.0" if is_tag == "true" else "main",
+                    GITHUB_REF_TYPE="tag" if is_tag == "true" else "branch",
+                    IS_TAG=is_tag,
+                    RUNNER_OS="Linux",
+                )
+                with self.subTest(sha=sha[:7], is_tag=is_tag):
+                    self.assertEqual(
+                        self.run_script_in(runner, sha, is_tag, "main"),
+                        self.run_script_in(bare, sha, is_tag, "main"),
+                    )
+        code, out = self.run_script_in(runner, self.side, "true", "main")
+        self.assertEqual(code, 1, out)
+
+    def test_the_script_reads_its_arguments_and_nothing_else(self):
+        # The test above sets the variables a real run has; this one keeps the
+        # script from reading any. It may expand only its own variables and
+        # its arguments, and may not reach the environment another way.
+        code = "\n".join(
+            line for line in SCRIPT.read_text(encoding="utf-8").split("\n")
+            if not line.lstrip(" \t").startswith("#")
+        )
+        names = set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9#*@?!$-])", code))
+        self.assertEqual(names - {"sha", "is_tag", "main_ref", "status", "0", "1", "2", "3", "#", "*", "?"}, set())
+        self.assertNotIn("${!", code)
+        self.assertNotIn("/proc", code)
+        self.assertEqual(
+            re.findall(r"\b(eval|env|printenv|compgen|declare|typeset|local|export|source|exec|bash|sh|python3?|perl)\b", code),
+            [],
+        )
+
 
 def workflow_step(name):
     """The text of one step of the release workflow, from its `- name:` line
