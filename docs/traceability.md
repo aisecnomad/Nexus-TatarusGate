@@ -40,6 +40,7 @@ Last reviewed against the code: 2026-12-03.
 | Token profile (claims, ES256, lifetime ≤ 60 s, 8 KiB cap) | Done (library) | `tatarus-token/src/claims.rs`, `jws.rs` | `profile.rs` | RS256 deliberately not implemented |
 | Key binding (`cnf`: `jkt`, `x5t#S256`) | Done (library) | `tatarus-token/src/binding.rs` | `profile.rs` | — |
 | RFC 8693 exchange rules, hops (default 2, ceiling 3), `callsPerTxn` | Done (library); per-path narrowing across audiences is open (Medium finding in `threat-model.md`) | `tatarus-token/src/exchange.rs`, `txn.rs` | `profile.rs` | Token Service process, HA and storage (WP-TS1) |
+| Cumulative limits per user, agent and window; shares divided by `activeClusterCount`; rebuild from receipts before serving | Done (library, reference model of the PostgreSQL records) | `tatarus-token/src/limits.rs` | `limits.rs` | Reserved inside the mint transaction with PostgreSQL storage (WP-TS1); amount read from the approved arguments; bundle check that each per-call threshold has a velocity limit; running total on the approver page (WP-AP1) |
 | SPIFFE / SPIRE workload identity | Not started | — | — | WP-ID1 |
 | IdP adapters (Keycloak, Entra, Okta, cloud STS) | Not started | — | — | WP-ID2 |
 

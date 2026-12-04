@@ -29,6 +29,7 @@ pub mod claims;
 mod error;
 pub mod exchange;
 pub mod jws;
+pub mod limits;
 pub mod revocation_keys;
 pub mod scope;
 pub mod txn;
@@ -38,6 +39,10 @@ pub use claims::{Actor, DelegationClaims, MAX_ACT_DEPTH, MAX_TOKEN_LIFETIME_SECS
 pub use error::{BindingError, ExchangeError, MintError, OAuthErrorCode, VerifyError};
 pub use exchange::{ActorProof, CalleeKind, ExchangeContext, ExchangeRequest, exchange};
 pub use jws::{Alg, IssuerKeys, PinnedKey, VerifiedToken, VerifyPolicy, mint, verify};
+pub use limits::{
+    Ceiling, ClusterRole, Counter, LimitError, LimitRule, RebuiltEntry, Reservation, Reserved,
+    RunningTotals, Settlement,
+};
 pub use revocation_keys::{RevocationKeys, RevocationSubject};
 pub use scope::{Scope, ScopeError};
 pub use txn::{RootParams, StateIsolation, TxnError, TxnId, TxnRecord, effective_taint_window};
