@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -48,6 +49,11 @@ type pair struct {
 func Canonicalize(raw []byte) ([]byte, error) {
 	if len(raw) > maxInputBytes {
 		return nil, refuse("input exceeds the size limit")
+	}
+	// encoding/json replaces invalid UTF-8 with U+FFFD and still succeeds.
+	// Two different invalid inputs would then share one canonical document.
+	if !utf8.Valid(raw) {
+		return nil, refuse("input is not valid UTF-8")
 	}
 	if err := rejectLoneSurrogates(raw); err != nil {
 		return nil, err

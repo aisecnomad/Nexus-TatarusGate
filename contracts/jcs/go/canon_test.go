@@ -52,6 +52,20 @@ func TestVectors(t *testing.T) {
 	}
 }
 
+func TestInvalidUTF8IsRefused(t *testing.T) {
+	// These bytes cannot live in vectors.json: that file is JSON, so every
+	// input string is valid UTF-8. encoding/json would otherwise replace
+	// them and accept the document.
+	for _, raw := range [][]byte{
+		[]byte("[\"" + string([]byte{0xff}) + "\"]"),
+		[]byte("[\"" + string([]byte{0xc0, 0xaf}) + "\"]"),
+	} {
+		if _, err := Canonicalize(raw); err == nil {
+			t.Fatalf("accepted invalid UTF-8 %q", raw)
+		}
+	}
+}
+
 func TestNegativeZero(t *testing.T) {
 	for _, input := range []string{"[-0]", "[-0.0]"} {
 		got, err := Canonicalize([]byte(input))

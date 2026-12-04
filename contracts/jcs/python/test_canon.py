@@ -36,6 +36,12 @@ class RuleR(unittest.TestCase):
                 with self.assertRaises(CanonError, msg=vector["input"]):
                     canonicalize(raw)
 
+    def test_invalid_utf8_is_refused(self):
+        # The shared JSON file cannot carry these inputs. They are raw bytes.
+        for raw in (b'["\xff"]', b'["\xc0\xaf"]'):
+            with self.assertRaises(CanonError):
+                canonicalize(raw)
+
     def test_negative_zero_is_unsigned_zero(self):
         self.assertEqual(canonicalize("[-0]"), b"[0]")
         self.assertEqual(canonicalize("[-0.0]"), b"[0]")

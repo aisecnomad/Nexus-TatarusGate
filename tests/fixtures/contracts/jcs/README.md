@@ -17,7 +17,7 @@ Numbers below 2^53 in magnitude are the nearest IEEE-754 double, written with EC
 
 Accepted input is a fixed point. `1e17` is accepted and written `100000000000000000`, and that text is accepted again. `9007199254740993`, `1152921504606846976` and `1e400` are refused. `1E30` and `1e+21`, which RFC 8785 and the pinned Symbiote vector use, are accepted.
 
-Duplicate object keys and a lone `\u` surrogate are refused. Object keys sort by UTF-16 code unit.
+Duplicate object keys, a lone `\u` surrogate, and any byte sequence that is not UTF-8 are refused. `encoding/json` in Go would otherwise replace those bytes and accept the document, so two invalid inputs could share one digest. The vector file is itself JSON and cannot hold an invalid UTF-8 input; both oracles test those bytes directly. Object keys sort by UTF-16 code unit.
 
 ## What is not decided
 
