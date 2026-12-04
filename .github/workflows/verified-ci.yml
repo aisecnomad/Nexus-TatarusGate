@@ -19,6 +19,17 @@ jobs:
           persist-credentials: false
       - name: Check dependency license declarations
         run: cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu | python3 tests/check_licenses.py
+      - name: Audit locked dependencies
+        run: |
+          audit_dir="$(mktemp -d "${RUNNER_TEMP}/tatarus-audit.XXXXXX")"
+          audit_package="cargo-audit-x86_64-unknown-linux-gnu-v0.23.0"
+          archive="$audit_dir/$audit_package.tgz"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$audit_package.tgz" \
+            --output "$archive"
+          printf '%s  %s\n' b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59 "$archive" | sha256sum --check
+          tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$audit_dir"
+          "$audit_dir/$audit_package/cargo-audit" audit --db "$audit_dir/advisory-db" --file Cargo.lock
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets

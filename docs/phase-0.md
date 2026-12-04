@@ -2,7 +2,20 @@
 
 This implementation is based on the supplied *TatarusGate — AI Agent Gateway Architecture Specification*. Its SHA-256 is `d1846721f95535d073fc665f77f13238836d857f804728e8c15fb5a8859bcb86`. The specification describes three qualified releases over seven phases. This checkout provides evidence for part of Phase 0.
 
-The document's capabilities table labels Core MIT, while its Licences section specifies Apache-2.0 for the project. The repository's existing MIT license controls this checkout. Confirm the intended licensing before the first release. The supplied DOCX references separate Control matrix, Configuration reference, and Fork decision record tabs. The attachment contains the architecture narrative and six diagrams. Release acceptance criteria that depend on those tabs need the companion material.
+The maintainer selected MIT for TatarusGate. The supplied DOCX references separate Control matrix, Configuration reference, and Fork decision record tabs. The attachment contains the architecture narrative and six diagrams. Release acceptance criteria that depend on those tabs need the companion material. [License decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7383240070)
+
+## Run the local drill
+
+Install Rust with rustup and Python 3.11 or newer. The checkout pins Rust 1.100.0, matching agentgateway v1.8.1.
+
+```bash
+cargo build --locked
+python3 examples/local_drill.py
+cargo test --locked --all-targets
+python3 tests/check_contracts.py
+```
+
+The drill generates disposable keys and launches a private Unix-socket authority. It verifies that independent subscribers see a kill and that a live subscriber rejects rollback during reconnect. The contract replay uses OpenSSL 3 for the published test fixtures.
 
 ## Implemented controls and evidence
 
@@ -13,7 +26,7 @@ The document's capabilities table labels Core MIT, while its Licences section sp
 | Degradation ladder | Unverified state blocks requests. From 5 seconds, only read-only calls and additive internal writes on already live trees can pass. From 15 minutes, only read-only calls on live trees can pass. Known kills take precedence throughout. | Time-controlled tests at 2.5 seconds, 5 seconds, 30 seconds, and 15 minutes |
 | Local receipt spool | Per-node Ed25519 signatures and SHA-256 chain over canonical JSON, synchronized local appends, optional argument HMAC, and verification against an externally retained head. | Bad signature, suffix loss, torn tail, and wrong node checks |
 | Reference evidence | Checksum-pinned agentgateway loopback rig, signed SymBiote inventories, and actual ShadowScan output samples. | Upstream baseline and CI fixture replay |
-| Build checks | Pinned Rust toolchain, lockfile, read-only GitHub workflow, dependency license declarations, format, strict Clippy, tests, and local smoke drill. | Verified CI workflow |
+| Build checks | Pinned Rust toolchain, lockfile, read-only GitHub workflow, dependency license declarations, RustSec audit, format, strict Clippy, tests, and local smoke drill. | Phase 0 workflow |
 
 ### Local trust boundary
 
