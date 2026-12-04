@@ -113,6 +113,25 @@ The reference CI also follows the challenge on an unmodified Rust agentgateway v
 
 For gateway decisions and mints, the exported receipt identifies the local route through its generation, the SHA-256 digest of its RFC 8785 payload, and the SHA-256 fingerprints of both verified reviewers' DER SubjectPublicKeyInfo keys. These fields describe the reference route envelope in `node/route.json`. A local revocation has no route. `action: token_mint` records a successful issue even if a later decision denies the call. The Symbiote `request_digest` field is empty for this MCP route. Argument correlation uses the keyed digest in the local record, which avoids publishing a guessable hash of catalog arguments.
 
+## Rehearse a signed policy rollback
+
+From `reference/`, run the drill on a disposable rig. With no argument it uses temporary storage. To retain the signed receipts and the final route envelopes, give it a new directory.
+
+```sh
+rig_parent=$(mktemp -d)
+.venv/bin/python -m tests.policy_rollout "$rig_parent/rollout"
+```
+
+The drill launches the gateway CLI as separate stable and canary processes. They share the fixture gateway identity and catalog backend. Each has its own audit key, receipt database and active generation. Two in-memory fixture reviewers sign the snapshots. Their private keys stay with the drill process.
+
+| Generation | Canary | Stable |
+| --- | --- | --- |
+| 1 | A governed catalog call succeeds. | The same call succeeds. |
+| 2 | A signed team policy denies that call. Replaying the signed generation 1 is refused. | Generation 1 keeps serving and its restart configuration stays intact. |
+| 3 | Both reviewers sign the original policy at the higher generation. The call succeeds. | The same signed bytes reach stable after the canary succeeds. The superseded listeners return HTTP 503. |
+
+The JSON summary gives the restored digest and the terminal receipt hash for each chain. A passing drill produces ten stable receipts and eight canary receipts. Verified CI runs it for pull requests, pushes to main and `v*` release tags. The pinned Nexus-Symbiote verifier checks both exported chains against their respective public keys and expected counts. This exercises local policy recovery. Cluster-wide rollout timing and signer custody in separate administrative domains require deployment evidence. [Rollback rules in the specification](../docs/spec/architecture.md#enforcement-modes)
+
 ## Acceptance evidence and deployment limits
 
 ```sh

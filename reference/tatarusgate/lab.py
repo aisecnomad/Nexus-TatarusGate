@@ -61,8 +61,14 @@ def certificate(name, key, authority, ca_key, ca=False, sans=(), usage=None):
     return builder.sign(ca_key, hashes.SHA256())
 
 
-def init(root):
+def init(root, *, reviewers=None):
+    """Create a new rig. A rollout drill can supply two in-memory fixture reviewers."""
     pin = admission_pin(TOOL)
+    if reviewers is None:
+        reviewers = (ed25519.Ed25519PrivateKey.generate(), ed25519.Ed25519PrivateKey.generate())
+    if (len(reviewers) != 2 or not all(isinstance(key, ed25519.Ed25519PrivateKey) for key in reviewers)
+            or reviewers[0].public_key().public_bytes_raw() == reviewers[1].public_key().public_bytes_raw()):
+        raise ValueError("two distinct Ed25519 fixture reviewers required")
     root.mkdir(mode=0o700)  # Exclusive creation protects an existing rig.
     node, client = root / "node", root / "client"
     node.mkdir(mode=0o700)
@@ -98,8 +104,7 @@ def init(root):
     payload = {"route": "/mcp/catalog", "generation": 1, "expires": int(time.time()) + 86400,
                "floor": digest(FLOOR), "team": TEAM, "pin": pin, "backend": backend_pin}
     signatures = []
-    for i in (1, 2):
-        reviewer = ed25519.Ed25519PrivateKey.generate()
+    for i, reviewer in enumerate(reviewers, 1):
         (node / f"reviewer-{i}.pub").write_bytes(pub(reviewer))
         signatures.append(sign(payload, reviewer))
     (node / "route.json").write_bytes(rfc8785.dumps({"payload": payload, "signatures": signatures}))
