@@ -226,6 +226,24 @@ jobs:
       - name: Replay the captured contracts
         if: hashFiles('tests/check_contracts.py') != ''
         run: python3 tests/check_contracts.py
+      # The canonical-JSON oracles (PR 15) replay tests/fixtures/contracts/jcs
+      # in two languages; a disagreement between them fails this lane.
+      - name: Canonical-JSON oracle (Python, standard library)
+        if: hashFiles('contracts/jcs/python/test_canon.py') != ''
+        working-directory: contracts/jcs/python
+        run: python3 test_canon.py
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: hashFiles('contracts/jcs/go/go.mod') != ''
+        with:
+          go-version-file: contracts/jcs/go/go.mod
+          cache: false
+      - name: Canonical-JSON oracle (Go, standard library)
+        if: hashFiles('contracts/jcs/go/go.mod') != ''
+        working-directory: contracts/jcs/go
+        run: |
+          test ! -e go.sum
+          go vet ./...
+          go test -count=1 ./...
 
   conformance:
     name: Conformance vectors (TypeScript)
