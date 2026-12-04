@@ -178,7 +178,8 @@ function criticalInspection(call: Call): boolean {
 export function decide(call: Call): Decision {
   const steps: GateStep[] = [];
   const notes: string[] = [];
-  const tainted = !call.taintRecordPresent || call.tainted;
+  const taintedFlag = !call.taintRecordPresent || call.tainted;
+  let tainted = taintedFlag;
   if (!call.taintRecordPresent) notes.push("No taint record. A missing record counts as tainted.");
   const spotlighted: string[] = [];
   let holds: string[] = [];
@@ -281,7 +282,10 @@ export function decide(call: Call): Decision {
   }
   pass(4, "Canonical request, schema and pin agree.");
 
-  const attributes: Record<string, unknown> = { ...call.arguments, tainted: tainted ? 1 : 0, sensitive: call.sensitive ? 1 : 0 };
+  const attributes: Record<string, unknown> = Object.create(null);
+  for (const key of Object.keys(call.arguments)) attributes[key] = call.arguments[key];
+  attributes.tainted = tainted ? 1 : 0;
+  attributes.sensitive = call.sensitive ? 1 : 0;
   const policyInput: PolicyInput = { tool: call.tool, action_class: call.actionClass, attributes };
   const policy = evaluatePolicy(policyInput, call.rules, call.advisor);
   if (policy.kind === "deny") {
@@ -309,7 +313,8 @@ export function decide(call: Call): Decision {
     if (!call.passTainted) {
       return finish(6, "stop", "fast_path_unavailable", "The route did not set pass_tainted.", "unavailable", 503);
     }
-    notes.push("Fast path missed. The route set pass_tainted, so the tree is tainted and the call continues.");
+    notes.push("Fast path missed. The route set pass_tainted, so this decision is tainted and the call continues.");
+    tainted = true;
   }
   if (call.fastPath === "unsure") holds = [...holds, "fast_path_unsure"];
   if (call.deepPath === "not_aligned") {

@@ -1,0 +1,334 @@
+{
+  "profile": "safe-integer",
+  "note": "Values stay below 2^53. The rule at and above 2^53 is ledger ballot V9 and is not decided by this file.",
+  "vectors": [
+    {
+      "id": "ledger-read",
+      "group": "Delegation",
+      "expect": {
+        "decision": "allow",
+        "reason": "forwarded"
+      },
+      "result": {
+        "decision": "allow",
+        "http": 200,
+        "reason": "forwarded",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "scope-widen",
+      "group": "Delegation",
+      "expect": {
+        "decision": "deny",
+        "reason": "widened"
+      },
+      "result": {
+        "decision": "deny",
+        "http": 403,
+        "reason": "widened",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "sibling-replay",
+      "group": "Delegation",
+      "expect": {
+        "decision": "deny",
+        "reason": "not_audience"
+      },
+      "result": {
+        "decision": "deny",
+        "http": 403,
+        "reason": "not_audience",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "hop-exhausted",
+      "group": "Delegation",
+      "expect": {
+        "decision": "deny",
+        "reason": "hop_exhausted"
+      },
+      "result": {
+        "decision": "deny",
+        "http": 403,
+        "reason": "hop_exhausted",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "alg-none",
+      "group": "Delegation",
+      "expect": {
+        "decision": "deny",
+        "reason": "alg"
+      },
+      "result": {
+        "decision": "deny",
+        "http": 401,
+        "reason": "alg",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "floor-wins",
+      "group": "Policy",
+      "expect": {
+        "decision": "deny",
+        "reason": "floor"
+      },
+      "result": {
+        "decision": "deny",
+        "http": 403,
+        "reason": "floor",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "policy-error",
+      "group": "Policy",
+      "expect": {
+        "decision": "deny",
+        "reason": "policy_error"
+      },
+      "result": {
+        "decision": "deny",
+        "http": 403,
+        "reason": "policy_error",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "nobody-asked",
+      "group": "Policy",
+      "expect": {
+        "decision": "deny",
+        "reason": "no_permit"
+      },
+      "result": {
+        "decision": "deny",
+        "http": 403,
+        "reason": "no_permit",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "advisor-down",
+      "group": "Policy",
+      "expect": {
+        "decision": "unavailable",
+        "reason": "advisor_timeout"
+      },
+      "result": {
+        "decision": "unavailable",
+        "http": 503,
+        "reason": "advisor_timeout",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "inspector-down",
+      "group": "Inspection",
+      "expect": {
+        "decision": "unavailable",
+        "reason": "fast_path_unavailable"
+      },
+      "result": {
+        "decision": "unavailable",
+        "http": 503,
+        "reason": "fast_path_unavailable",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "pass-tainted",
+      "group": "Inspection",
+      "expect": {
+        "decision": "allow",
+        "reason": "forwarded",
+        "tainted": true
+      },
+      "result": {
+        "decision": "allow",
+        "http": 200,
+        "reason": "forwarded",
+        "tainted": true,
+        "holds": []
+      }
+    },
+    {
+      "id": "zone3-exec",
+      "group": "Inspection",
+      "expect": {
+        "decision": "require_approval",
+        "reason": "approval_pending"
+      },
+      "result": {
+        "decision": "require_approval",
+        "http": 403,
+        "reason": "approval_pending",
+        "tainted": true,
+        "holds": [
+          "floor.tainted-exec"
+        ]
+      }
+    },
+    {
+      "id": "refund-hold",
+      "group": "Approval",
+      "expect": {
+        "decision": "require_approval",
+        "reason": "approval_pending"
+      },
+      "result": {
+        "decision": "require_approval",
+        "http": 403,
+        "reason": "approval_pending",
+        "tainted": false,
+        "holds": [
+          "refunds-over-500-need-approval"
+        ]
+      }
+    },
+    {
+      "id": "approval-void",
+      "group": "Approval",
+      "expect": {
+        "decision": "deny",
+        "reason": "approval_mismatch"
+      },
+      "result": {
+        "decision": "deny",
+        "http": 403,
+        "reason": "approval_mismatch",
+        "tainted": false,
+        "holds": [
+          "refunds-over-500-need-approval"
+        ]
+      }
+    },
+    {
+      "id": "code-mismatch",
+      "group": "Approval",
+      "expect": {
+        "decision": "deny",
+        "reason": "code_mismatch"
+      },
+      "result": {
+        "decision": "deny",
+        "http": 403,
+        "reason": "code_mismatch",
+        "tainted": false,
+        "holds": [
+          "refunds-over-500-need-approval"
+        ]
+      }
+    },
+    {
+      "id": "refund-paid",
+      "group": "Approval",
+      "expect": {
+        "decision": "allow",
+        "reason": "committed"
+      },
+      "result": {
+        "decision": "allow",
+        "http": 200,
+        "reason": "committed",
+        "tainted": false,
+        "holds": [
+          "refunds-over-500-need-approval"
+        ]
+      }
+    },
+    {
+      "id": "split-transfer",
+      "group": "Approval",
+      "expect": {
+        "decision": "deny",
+        "reason": "cumulative_ceiling"
+      },
+      "result": {
+        "decision": "deny",
+        "http": 403,
+        "reason": "cumulative_ceiling",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "missing-taint",
+      "group": "Stop",
+      "expect": {
+        "decision": "require_approval",
+        "reason": "approval_pending"
+      },
+      "result": {
+        "decision": "require_approval",
+        "http": 403,
+        "reason": "approval_pending",
+        "tainted": true,
+        "holds": [
+          "floor.tainted-sink"
+        ]
+      }
+    },
+    {
+      "id": "kill",
+      "group": "Stop",
+      "expect": {
+        "decision": "deny",
+        "reason": "revoked"
+      },
+      "result": {
+        "decision": "deny",
+        "http": 401,
+        "reason": "revoked",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "stale-heartbeat",
+      "group": "Stop",
+      "expect": {
+        "decision": "unavailable",
+        "reason": "stale_freshness"
+      },
+      "result": {
+        "decision": "unavailable",
+        "http": 503,
+        "reason": "stale_freshness",
+        "tainted": false,
+        "holds": []
+      }
+    },
+    {
+      "id": "unknown-outcome",
+      "group": "Stop",
+      "expect": {
+        "decision": "unknown",
+        "reason": "outcome_unknown"
+      },
+      "result": {
+        "decision": "unknown",
+        "http": 504,
+        "reason": "outcome_unknown",
+        "tainted": false,
+        "holds": []
+      }
+    }
+  ]
+}

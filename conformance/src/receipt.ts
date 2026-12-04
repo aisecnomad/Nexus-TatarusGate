@@ -70,7 +70,13 @@ export function reserve(window: Velocity, amountMinor: number): { ok: true; next
   if (!Number.isSafeInteger(amountMinor) || amountMinor < 0) {
     return { ok: false, reason: "cumulative_ceiling" };
   }
-  if (window.spentMinor + amountMinor > window.ceilingMinor) {
+  if (!Number.isSafeInteger(window.spentMinor) || window.spentMinor < 0) {
+    return { ok: false, reason: "cumulative_ceiling" };
+  }
+  if (!Number.isSafeInteger(window.ceilingMinor) || window.ceilingMinor < 0) {
+    return { ok: false, reason: "cumulative_ceiling" };
+  }
+  if (amountMinor > window.ceilingMinor - window.spentMinor) {
     return { ok: false, reason: "cumulative_ceiling" };
   }
   return { ok: true, next: { spentMinor: window.spentMinor + amountMinor, ceilingMinor: window.ceilingMinor } };

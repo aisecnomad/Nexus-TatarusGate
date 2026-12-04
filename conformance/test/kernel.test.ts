@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { approvalDigest } from "../src/approval.ts";
 import { canonicalize } from "../src/canonical.ts";
@@ -16,6 +17,7 @@ import {
   TOOL,
   TXN,
   conformanceReport,
+  decisionVectors,
   exchangeInput,
   parentToken,
   runScenario,
@@ -193,6 +195,24 @@ test("the cumulative counter only rises", () => {
   if (!first.ok) return;
   const second = reserve(first.next, 49_000);
   assert.equal(second.ok, false);
+});
+
+test("a ceiling at the safe-integer bound cannot wrap", () => {
+  const edge = reserve({ spentMinor: Number.MAX_SAFE_INTEGER - 10, ceilingMinor: Number.MAX_SAFE_INTEGER }, 11);
+  assert.equal(edge.ok, false);
+});
+
+test("pass_tainted is not a clean allow", () => {
+  const decision = runScenario("pass-tainted");
+  assert.equal(decision.decision, "allow");
+  assert.equal(decision.reason, "forwarded");
+  assert.equal(decision.tainted, true);
+});
+
+test("the published JSON vectors match the kernel", () => {
+  const published = JSON.parse(readFileSync(new URL("../vectors/decisions.json", import.meta.url), "utf8"));
+  assert.equal(published.profile, "safe-integer");
+  assert.deepEqual(published.vectors, decisionVectors());
 });
 
 test("every published scenario meets its expected verdict", () => {

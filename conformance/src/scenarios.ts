@@ -169,7 +169,7 @@ export interface Scenario {
   title: string;
   attack: string;
   holds: string;
-  expect: { decision: Decision["decision"]; reason: string };
+  expect: { decision: Decision["decision"]; reason: string; tainted?: boolean };
   call: Call;
 }
 
@@ -318,6 +318,15 @@ export const scenarios: Scenario[] = [
       fastPath: "down",
       deepPath: "ok",
     }),
+  },
+  {
+    id: "pass-tainted",
+    group: "Inspection",
+    title: "Inspector down, route may continue dirty",
+    attack: "A low-impact read arrives while the classifier is down. The route opted into pass_tainted.",
+    holds: "The call may continue, but the decision is tainted. A missing inspector is not a clean allow.",
+    expect: { decision: "allow", reason: "forwarded", tainted: true },
+    call: base({ fastPath: "down", passTainted: true, deepPath: "skipped" }),
   },
   {
     id: "zone3-exec",
@@ -521,6 +530,29 @@ export const scenarios: Scenario[] = [
   },
 ];
 
+export function decisionVectors(): Array<{
+  id: string;
+  group: string;
+  expect: Scenario["expect"];
+  result: { decision: string; http: number; reason: string; tainted: boolean; holds: string[] };
+}> {
+  return scenarios.map((scenario) => {
+    const decision = decide(scenario.call);
+    return {
+      id: scenario.id,
+      group: scenario.group,
+      expect: scenario.expect,
+      result: {
+        decision: decision.decision,
+        http: decision.http,
+        reason: decision.reason,
+        tainted: decision.tainted,
+        holds: decision.holds,
+      },
+    };
+  });
+}
+
 export function runScenario(id: string): Decision {
   const scenario = scenarios.find((item) => item.id === id);
   if (!scenario) throw new Error(`unknown scenario ${id}`);
@@ -533,6 +565,8 @@ export function conformanceReport(): { passed: number; failed: string[] } {
     const decision = decide(scenario.call);
     if (decision.decision !== scenario.expect.decision || decision.reason !== scenario.expect.reason) {
       failed.push(`${scenario.id}: got ${decision.decision}/${decision.reason}, want ${scenario.expect.decision}/${scenario.expect.reason}`);
+    } else if (scenario.expect.tainted !== undefined && decision.tainted !== scenario.expect.tainted) {
+      failed.push(`${scenario.id}: tainted ${decision.tainted}, want ${scenario.expect.tainted}`);
     }
   }
   return { passed: scenarios.length - failed.length, failed };
