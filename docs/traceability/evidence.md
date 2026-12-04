@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 12 of 3,889 requirements have an entry (12 of 2,757 security-critical): 1 full and 11 partial, over 32 named tests.
+Branch `claude/confident-mayer-zdjd86`. 14 of 3,889 requirements have an entry (13 of 2,757 security-critical): 1 full and 13 partial, over 41 named tests.
 
 ## By section
 
@@ -19,10 +19,10 @@ Branch `claude/confident-mayer-zdjd86`. 12 of 3,889 requirements have an entry (
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 0 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 0 |
 | Enforcement modes | MODE | 182 | 0 | 0 |
-| Request lifecycle | LIFE | 236 | 0 | 1 |
+| Request lifecycle | LIFE | 236 | 0 | 2 |
 | Identity and trust | IDN | 152 | 0 | 0 |
 | Delegation | DEL | 124 | 0 | 2 |
-| Authorization and policy | POL | 142 | 0 | 0 |
+| Authorization and policy | POL | 142 | 0 | 1 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
 | Inspection | INS | 248 | 0 | 0 |
@@ -53,6 +53,21 @@ Partial; security-critical; components at level primitives.
 Tests:
 - `tatarus-mcp::lib::jsonrpc::tests::duplicate_members_are_refused_at_every_depth`
 
+### LIFE-038: Gate 4 rebuilds the canonical request under RFC 8785
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** `tatarus-canon` writes the RFC 8785 canonical form: it reproduces the reference implementation's six input/output pairs byte for byte, the reference's 10,000 IEEE-754-to-ECMAScript number vectors, the RFC's appendix B number samples, the UTF-16 code-unit order of member names (an emoji sorts before U+FB33 though its UTF-8 bytes sort after) and the string escapes of section 3.2.2.2. The fixtures are the reference implementation's files (the README in the fixture directory gives the source commit and licence).
+
+**Does not show.** Gate 4. The Engine does not exist as a gate sequence, so no request is rebuilt in canonical form by it; this is the function it would call. The differential run of 645,388 inputs against the Go package is a script run by hand (`tools/differential`), not a named test, so it is not listed. The fixtures were not re-fetched from the source in this session.
+
+Tests:
+- `tatarus-canon::rfc8785::every_reference_input_canonicalises_to_exactly_the_reference_output`
+- `tatarus-canon::rfc8785::the_ten_thousand_number_vectors_of_the_reference_canonicalise_exactly`
+- `tatarus-canon::rfc8785::number_serialisation_samples_from_the_rfc_and_the_reference`
+- `tatarus-canon::rfc8785::members_sort_by_utf16_code_units_as_in_rfc_8785_section_3_2_3`
+- `tatarus-canon::rfc8785::strings_are_escaped_as_in_section_3_2_2_2`
+
 ### DEL-012: Issuer algorithm and keys are pinned; other, symmetric or none algorithms are refused
 
 Partial; security-critical; components at level primitives.
@@ -77,6 +92,20 @@ Tests:
 - `tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads`
 - `tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
+
+### POL-075: A trust tier runs from 0 to 3
+
+Partial; not security-critical; components at level library.
+
+**Shows.** The trust tier is a type that holds 0 to 3 and refuses 4 and above, a string, a negative number, a fraction and null, in the number form and in the serde form a Registry file uses. Tiers 0 and 1 are internal and 2 and 3 are not. Backend and agent entries of the Registry carry it as an optional attribute, and an entry that records none is tier 3, untrusted. The unlabelled-source lint warns for a tier 2 backend and not for a tier 1 one.
+
+**Does not show.** That tier 2 means a partner: nothing in the code distinguishes tier 2 from tier 3 beyond the lint, which (read, not tested here) treats them alike; the names are in a doc comment. What a policy does with a tier is not shown here (the policy crate's use of it was not read for this entry).
+
+Tests:
+- `tatarus-core::lib::action::tests::a_trust_tier_is_0_to_3_and_only_0_and_1_are_internal`
+- `tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three`
+- `tatarus-registry::suite::validation::an_agent_that_records_nothing_is_tier_three_level_one_and_shared_mutable`
+- `tatarus-registry::suite::lint::tier_two_is_warned_about_too_and_tier_one_is_not`
 
 ### APR-079: A preview-class tool's Registry entry names previewTool, x-tatarus-preview or previewSupported: false
 

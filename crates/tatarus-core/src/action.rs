@@ -354,4 +354,39 @@ mod tests {
             assert_eq!(got, expected, "{level:?}");
         }
     }
+
+    #[test]
+    fn a_trust_tier_is_0_to_3_and_only_0_and_1_are_internal() {
+        for number in 0..=3_u8 {
+            let tier = TrustTier::new(number).unwrap();
+            assert_eq!(tier.get(), number);
+            assert_eq!(tier.is_internal(), number <= 1, "{number}");
+            // The same through the serde form, which is what a Registry file uses.
+            assert_eq!(
+                serde_json::from_str::<TrustTier>(&number.to_string()).unwrap(),
+                tier
+            );
+            assert_eq!(serde_json::to_string(&tier).unwrap(), number.to_string());
+        }
+        for number in [4_u8, 5, 127, 255] {
+            assert!(TrustTier::new(number).is_err(), "{number}");
+            assert!(TrustTier::try_from(number).is_err(), "{number}");
+            assert!(
+                serde_json::from_str::<TrustTier>(&number.to_string()).is_err(),
+                "{number}"
+            );
+        }
+        // Not a number, a negative number or a fraction is not a tier either.
+        for text in ["\"3\"", "-1", "2.5", "null", "true"] {
+            assert!(serde_json::from_str::<TrustTier>(text).is_err(), "{text}");
+        }
+        // A component with no tier recorded is untrusted, the highest number.
+        assert_eq!(TrustTier::from_recorded(None), TrustTier::UNTRUSTED);
+        assert_eq!(TrustTier::UNTRUSTED.get(), 3);
+        assert!(!TrustTier::UNTRUSTED.is_internal());
+        assert_eq!(
+            TrustTier::from_recorded(Some(TrustTier::new(1).unwrap())).get(),
+            1
+        );
+    }
 }
