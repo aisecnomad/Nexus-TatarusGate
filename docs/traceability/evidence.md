@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 75 of 3,889 requirements have an entry (63 of 2,757 security-critical): 5 full and 70 partial, over 160 named tests.
+Branch `claude/confident-mayer-zdjd86`. 75 of 3,889 requirements have an entry (63 of 2,757 security-critical): 5 full and 70 partial, over 166 named tests.
 
 ## By section
 
@@ -362,7 +362,7 @@ Tests:
 
 Partial; not security-critical; components at level library.
 
-**Shows.** `sign` writes a compact JWS whose header is exactly `{"alg":"ES256","kid":…,"typ":"at+jwt"}`, with the signing key's id, and whose payload is the claims' one encoding. `verify` with the issuer's pinned key returns the same claims and names that key. The specification's example token is written member by member as the test spells it out, with the immediate caller in `act.sub` and the earlier actor in `act.act.sub`. Over 256 random claim sets (a user or a service subject, from no actor to the deepest chain the platform allows, either kind of `cnf`, with and without `approval`), the payload decodes to the same claims, and the signed token verifies to them at a random second of its life and is refused as expired at or after its `exp`.
+**Shows.** `sign` writes a compact JWS whose header is exactly `{"alg":"ES256","kid":…,"typ":"at+jwt"}`, with the signing key's id, and whose payload is the claims' one encoding. `verify` with the issuer's pinned key returns the same claims and names that key. The specification's example token is written member by member as the test spells it out, with the immediate caller in `act.sub` and the earlier actor in `act.act.sub`. Over 256 random claim sets (a user or a service subject, from no actor to the deepest chain the platform allows, either kind of `cnf`, with and without `approval`), the payload decodes to the same claims, and the signed token verifies to them at a random second of its life and is refused as expired at or after its `exp`. `sign` refuses claims whose token would be longer than the 8,192 bytes `verify` reads (`OutOfBounds`): eight 588-byte actors with a 2,000-byte audience are refused, a token grown to exactly 8,192 bytes is signed and verifies, and one byte more is refused. Over 256 random sets of actor identities (none to eight, 43 to 2,048 bytes each) and audiences (40 to 2,040 bytes), every token `sign` returns is at most 8,192 bytes and verifies to its claims, and every refusal is of claims whose token would be longer. `exchange` refuses a child whose token would be too long (`TokenTooLong`); it returns the tree's charged record only with a mint, so the refusal charges nothing. The same chain toward a short URI is minted, signed and verified.
 
 **Does not show.** That the Token Service signs what it mints: no endpoint calls `exchange` and then `sign`. The tests check the members and the header this profile defines, not every sentence of RFC 9068. RS256, for a backend that can verify nothing else (DEL-011), is not built.
 
@@ -370,12 +370,15 @@ Tests:
 - `tatarus-token::token_profile::a_signed_token_verifies_to_the_same_claims`
 - `tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling`
 - `tatarus-token::token_profile::every_mintable_token_round_trips`
+- `tatarus-token::token_profile::every_signed_token_fits_and_verifies`
+- `tatarus-token::token_profile::a_token_longer_than_any_reader_accepts_is_never_signed`
+- `tatarus-token::exchange_rules::a_token_too_long_for_any_reader_is_never_minted`
 
 ### DEL-012: Issuer algorithm and keys are pinned; other, symmetric or none algorithms are refused
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** A token whose header says `alg: none` has no signature segment and is refused when it is split (`EmptySegment`, or `SegmentCount` with two segments). A token that claims HS256 and carries an HMAC computed with the public key (raw bytes or SPKI) as the MAC key is refused under both the ES256 and the Ed25519 key (`InvalidLength`): verification uses the algorithm of the key the caller chose, never the header's, and the module has no MAC verification to be confused into. `verify_compact_pinned` then requires the authenticated header to name the key's algorithm. A token that is genuinely signed and whose header says `none`, `HS256`, `RS256`, `ES384`, the other key's algorithm, another spelling (`es256`, `ES256 `), no `alg`, an empty `alg` or an `alg` that is not a string is refused (`AlgMismatch`). A repeated `alg`, in either order or written with an escape, is refused (`Header`). A forged header fails on the signature before the header is read. The RFC 7515 and RFC 8037 examples and both JOSE spellings of Ed25519 are accepted. The same test file shows that the unpinned `verify_compact` accepts the header that lies. `tatarus-token`'s `verify` is the caller that pins. It takes the key that `kid` names from the keys pinned for the issuer (`IssuerKeys`: ES256 keys only, each `kid` once, at most 64) and calls `verify_compact_pinned`. Through it, `alg: none` with an empty signature is refused as malformed, an HS256 tag keyed with the issuer's public key fails on the signature, and a genuine ES256 signature under a header naming `none`, `HS256`, `RS256`, `ES384`, `EdDSA` or `es256` is refused on the header. A token signed by a key that is not pinned, under a pinned `kid`, fails on the signature, as does one signed by one pinned key under another pinned key's `kid`. A `kid` nobody pinned is refused (`UnknownKey`), and so is the old key once a rotation unpins it. The Phase 0 corpus's `unpinned-signing-key` and `rs256-with-es256-issuer-pin` cases fail on the signature.
+**Shows.** A token whose header says `alg: none` has no signature segment and is refused when it is split (`EmptySegment`, or `SegmentCount` with two segments). A token that claims HS256 and carries an HMAC computed with the public key (raw bytes or SPKI) as the MAC key is refused under both the ES256 and the Ed25519 key (`InvalidLength`): verification uses the algorithm of the key the caller chose, never the header's, and the module has no MAC verification to be confused into. `verify_compact_pinned` then requires the authenticated header to name the key's algorithm. A token that is genuinely signed and whose header says `none`, `HS256`, `RS256`, `ES384`, the other key's algorithm, another spelling (`es256`, `ES256 `), no `alg`, an empty `alg` or an `alg` that is not a string is refused (`AlgMismatch`). A repeated `alg`, in either order or written with an escape, is refused (`Header`). A forged header fails on the signature before the header is read. The RFC 7515 and RFC 8037 examples and both JOSE spellings of Ed25519 are accepted. The same test file shows that the unpinned `verify_compact` accepts the header that lies. `tatarus-token`'s `verify` is the caller that pins. It takes the key that `kid` names from the keys pinned for the issuer (`IssuerKeys`: ES256 keys only, each key once under one `kid`, at most 64) and calls `verify_compact_pinned`. Through it, `alg: none` with an empty signature is refused as malformed, an HS256 tag keyed with the issuer's public key fails on the signature, and a genuine ES256 signature under a header naming `none`, `HS256`, `RS256`, `ES384`, `EdDSA` or `es256` is refused on the header. A token signed by a key that is not pinned, under a pinned `kid`, fails on the signature, as does one signed by one pinned key under another pinned key's `kid`. A `kid` nobody pinned is refused (`UnknownKey`), and so is the old key once a rotation unpins it. The Phase 0 corpus's `unpinned-signing-key` and `rs256-with-es256-issuer-pin` cases fail on the signature. A key pinned a second time under another `kid` is refused (`DuplicateKey`), so no key has an alias. A verified token names its key by the key's RFC 7638 thumbprint, whatever `kid` the key was pinned under and the token's header named. `sign` refuses a signer whose `kid` is not the thumbprint of its own public key (`SigningError::KeyId`).
 
 **Does not show.** That an enforcement point calls `verify`: gate 2 is not wired to it yet. `verify_compact` stays public and does not read the header, so a caller that picks it gets the gap back. No crate outside `tatarus-crypto` calls it, so making it crate-private is now possible; that is the structural fix.
 
@@ -389,7 +392,9 @@ Tests:
 - `tatarus-crypto::lib::jws::tests::the_pinned_verifier_checks_the_signature_before_it_reads_the_header`
 - `tatarus-token::token_profile::the_algorithm_comes_from_the_pin_and_never_from_the_header`
 - `tatarus-token::token_profile::the_kid_chooses_a_pinned_key_and_the_signature_must_be_that_keys`
-- `tatarus-token::token_profile::only_es256_keys_are_pinned_and_each_kid_once`
+- `tatarus-token::token_profile::only_es256_keys_are_pinned_each_key_once_under_one_kid`
+- `tatarus-token::token_profile::a_verified_token_names_its_key_by_the_thumbprint`
+- `tatarus-token::token_profile::a_signer_whose_kid_is_not_its_keys_thumbprint_signs_nothing`
 - `tatarus-token::token_profile::rotation_keeps_the_old_key_until_it_is_unpinned`
 - `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check`
 
@@ -602,12 +607,13 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A child lives 60 seconds when no lifetime is asked for and when an hour is asked for, 30 seconds when 30 are asked for, and 1 second when 1 is asked for. A request for less than one second is refused. Along random chains, `exp - iat` is between 1 and 60 for every minted token. `sign` refuses claims whose `exp` is 61 seconds after `iat`, equal to it or before it (`SigningError::OutOfBounds`), and `verify` refuses a validly signed token that carries such claims (`TokenError::OutOfBounds`), so no such token can become a parent; `exchange` checks the parent's lifetime again with the same function. `verify` refuses a token from its `exp` on (`Expired`), and accepts it from one second before its `iat`.
+**Shows.** A child lives 60 seconds when no lifetime is asked for and when an hour is asked for, 30 seconds when 30 are asked for, and 2 seconds when 2 are asked for. A request for less than two seconds (none, 999 ms, 1 s, 1,999 ms) is refused (`MalformedLifetime`): `exp` is rounded down to a whole second, so a shorter request could leave less than a second to live. No token is minted with less than a second to live from the moment of the mint, and a 2-second request leaves at least that at any millisecond. Along random chains, `exp - iat` is between 1 and 60 for every minted token. `sign` refuses claims whose `exp` is 61 seconds after `iat`, equal to it or before it (`SigningError::OutOfBounds`), and `verify` refuses a validly signed token that carries such claims (`TokenError::OutOfBounds`), so no such token can become a parent; `exchange` checks the parent's lifetime again with the same function. `verify` refuses a token from its `exp` on (`Expired`), and accepts it from one second before its `iat`.
 
 **Does not show.** That an enforcement point or a backend refuses an expired token: `verify` does, and gate 2 is not wired to it yet.
 
 Tests:
 - `tatarus-token::exchange_rules::a_token_lives_sixty_seconds_at_most`
+- `tatarus-token::exchange_rules::no_token_is_minted_with_less_than_a_second_to_live`
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
 - `tatarus-token::exchange_rules::a_parent_these_rules_could_not_have_minted_is_refused`
 - `tatarus-token::lib::exchange::tests::a_parent_outside_the_bounds_is_refused_however_it_arrived`
@@ -632,7 +638,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Opening a user's tree requires the end of the user's session, which must still be in the future. The tree ends at its expiry or the session's end, whichever comes first. `end_session` only ever moves that end earlier. At mint, a child's `exp` is capped at the session's end. With half a second of session left, or none, the exchange is refused (`TreeEnded`).
+**Shows.** Opening a user's tree requires the end of the user's session, which must still be in the future. The tree ends at its expiry or the session's end, whichever comes first. `end_session` only ever moves that end earlier. At mint, a child's `exp` is capped at the session's end. With half a second of session left, or none, the exchange is refused (`TreeEnded`). So is a mint 1, 900 or 999 ms into the session's last second, or 59,999 ms into a 60-second session, because the token would have less than a second to live; a mint at the start of that second gets an `exp` at the session's end.
 
 **Does not show.** How the identity provider's logout or session end reaches the Token Service. A token minted before the session ended stays valid until its own `exp`, at most 60 seconds later.
 
@@ -640,6 +646,7 @@ Tests:
 - `tatarus-token::lib::tree::tests::a_users_tree_needs_a_live_session_and_never_outlives_it`
 - `tatarus-token::lib::tree::tests::the_session_end_only_moves_earlier`
 - `tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree`
+- `tatarus-token::exchange_rules::no_token_is_minted_with_less_than_a_second_to_live`
 
 ### DEL-049: Rule 6: hops_left drops by one when the callee is registered as an agent, whatever the protocol
 

@@ -30,8 +30,8 @@ use tatarus_crypto::jws::sign_compact;
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_token::{
     ActorChain, ActorProof, CalleeKind, Caller, Confirmation, DelegationClaims, ExchangeContext,
-    ExchangeError, ExchangeRequest, IssuerKeys, MAX_ACTOR_DEPTH, Minted, Scope, SigningError,
-    Target, TokenError, TreeRecord, TreeSpec, VerifiedToken, exchange, sign, verify,
+    ExchangeError, ExchangeRequest, IssuerKeys, MAX_ACTOR_DEPTH, MAX_TOKEN_LEN, Minted, Scope,
+    SigningError, Target, TokenError, TreeRecord, TreeSpec, VerifiedToken, exchange, sign, verify,
 };
 
 /// The example token's `iat`.
@@ -656,7 +656,7 @@ fn a_token_lives_sixty_seconds_at_most() {
         (None, 60),
         (Some(secs(30)), 30),
         (Some(secs(3600)), 60),
-        (Some(secs(1)), 1),
+        (Some(secs(2)), 2),
     ] {
         request.lifetime = asked;
         let claims = world
@@ -665,13 +665,142 @@ fn a_token_lives_sixty_seconds_at_most() {
             .claims;
         assert_eq!(claims.exp - claims.iat, expected, "{asked:?}");
     }
-    for asked in [Duration::ZERO, Duration::from_millis(999)] {
+    // `exp` is rounded down to a whole second, so a request for less than two
+    // seconds could leave a token less than one second to live.
+    for asked in [
+        Duration::ZERO,
+        Duration::from_millis(999),
+        secs(1),
+        Duration::from_millis(1999),
+    ] {
         request.lifetime = Some(asked);
         assert_eq!(
             refused(world.run(&coordinator, &world.root(), &request, NOW)),
             ExchangeError::MalformedLifetime
         );
     }
+}
+
+/// Finding 5 of the read in ledger comment 7420242981: `exp` is rounded down
+/// to a whole second, so a mint late in the tree's last second was given a
+/// token with milliseconds to live, and the tree was charged for it.
+#[test]
+fn no_token_is_minted_with_less_than_a_second_to_live() {
+    let ms = Duration::from_millis;
+    let mut world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let request = ask(RECONCILER, "agent:invoke");
+
+    world.tree.end_session(NOW.plus(secs(1)));
+    for late in [ms(1), ms(900), ms(999)] {
+        assert_eq!(
+            refused(world.run(&coordinator, &world.root(), &request, NOW.plus(late))),
+            ExchangeError::TreeEnded,
+            "{late:?} into the tree's last second"
+        );
+    }
+    let minted = world
+        .run(&coordinator, &world.root(), &request, NOW)
+        .unwrap();
+    assert_eq!(
+        minted.claims.exp,
+        NOW.as_secs() + 1,
+        "exactly a second left"
+    );
+
+    // A session's end is only ever brought forward, so a new tree.
+    let mut world = World::new();
+    world.tree.end_session(NOW.plus(secs(60)));
+    assert_eq!(
+        refused(world.run(&coordinator, &world.root(), &request, NOW.plus(ms(59_999)))),
+        ExchangeError::TreeEnded
+    );
+    let minted = world
+        .run(&coordinator, &world.root(), &request, NOW.plus(ms(59_000)))
+        .unwrap();
+    assert_eq!(minted.claims.exp, NOW.as_secs() + 60);
+
+    // Away from the tree's end, the shortest lifetime a request may ask for
+    // leaves at least a second at any millisecond of the mint.
+    let world = World::new();
+    let mut short = ask(RECONCILER, "agent:invoke");
+    short.lifetime = Some(secs(2));
+    for late in [ms(0), ms(1), ms(500), ms(999)] {
+        let now = NOW.plus(late);
+        let claims = world
+            .run(&coordinator, &world.root(), &short, now)
+            .unwrap()
+            .claims;
+        assert!(
+            UnixMillis::from_secs(claims.exp).since(now) >= secs(1),
+            "{late:?}"
+        );
+    }
+}
+
+/// Finding 1 of the same read: the mint could produce claims whose token is
+/// longer than any reader accepts, and charge the tree for them. A parent
+/// carried by seven agents with long identities, exchanged by an eighth
+/// toward a resource with a long URI, is refused before the charge.
+#[test]
+fn a_token_too_long_for_any_reader_is_never_minted() {
+    let long = |i: usize| {
+        let head = format!("spiffe://prod.corp.example/ns/agents/sa/a{i}-");
+        SpiffeId::parse(&format!("{head}{}", "x".repeat(588 - head.len()))).unwrap()
+    };
+    let far = uri(&format!(
+        "https://erp-billing.tools.corp.example/{}",
+        "p".repeat(1961)
+    ));
+    let world = World::with_spec(|spec| {
+        spec.targets.insert(far.clone(), scope("ledger:read"));
+    });
+    let mut parent = world.root();
+    parent.aud = uri(RECONCILER);
+    parent.act = ActorChain::from_actors((1..MAX_ACTOR_DEPTH).map(long).collect());
+    parent.hops_left = 1;
+    let parent = verified(&parent);
+    let mut caller = world.caller(RECONCILER, ActorProof::AgentProven);
+    caller.spiffe_id = long(0);
+    let target = Target {
+        resource: far.clone(),
+        kind: CalleeKind::ToolServer,
+        policy_max: scope("ledger:read"),
+        destructive: BTreeSet::new(),
+        high_assurance: false,
+        external_sink: false,
+    };
+    let ctx = ExchangeContext {
+        issuer: &world.issuer,
+        jti: &world.jti,
+        caller: &caller,
+        audience_identity: Some(&caller.spiffe_id),
+        target: Some(&target),
+        tree: &world.tree,
+        taint: world.taint,
+        revoked: false,
+    };
+    assert_eq!(
+        exchange(&parent, &ask(far.as_str(), "ledger:read"), &ctx, NOW),
+        Err(ExchangeError::TokenTooLong)
+    );
+
+    // The same chain toward a resource with a short URI is minted, and its
+    // token is signed and verifies.
+    let near = world.target(ERP).clone();
+    let ctx = ExchangeContext {
+        target: Some(&near),
+        ..ctx
+    };
+    let minted = exchange(&parent, &ask(ERP, "ledger:read"), &ctx, NOW).unwrap();
+    let token = sign(&minted.claims, &world.issuer, signing_key()).unwrap();
+    assert!(token.len() <= MAX_TOKEN_LEN);
+    assert_eq!(
+        verify(&token, &pinned_for(&world.issuer), NOW)
+            .unwrap()
+            .into_claims(),
+        minted.claims
+    );
 }
 
 #[test]
@@ -1103,7 +1232,7 @@ fn the_call_budget_is_spent_one_mint_at_a_time() {
 // ---------------------------------------------------------------------------
 // What a caller is told.
 
-const ALL_ERRORS: [ExchangeError; 19] = [
+const ALL_ERRORS: [ExchangeError; 20] = [
     ExchangeError::Revoked,
     ExchangeError::WrongTree,
     ExchangeError::TreeEnded,
@@ -1122,6 +1251,7 @@ const ALL_ERRORS: [ExchangeError; 19] = [
     ExchangeError::ApprovalRequired,
     ExchangeError::HopBudgetExhausted,
     ExchangeError::ChainTooDeep,
+    ExchangeError::TokenTooLong,
     ExchangeError::MalformedLifetime,
 ];
 
@@ -1148,6 +1278,7 @@ fn every_refusal_maps_to_one_reason_and_one_oauth_code() {
             E::ApprovalRequired => (Reason::ApprovalRequired, "invalid_scope"),
             E::HopBudgetExhausted => (Reason::HopBudgetExhausted, "invalid_target"),
             E::ChainTooDeep => (Reason::PolicyDenied, "invalid_request"),
+            E::TokenTooLong => (Reason::PolicyDenied, "invalid_request"),
             E::MalformedLifetime => (Reason::MalformedRequest, "invalid_request"),
         }
     };

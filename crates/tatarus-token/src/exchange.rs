@@ -8,14 +8,22 @@ use tatarus_core::{
     BackendName, Jti, PodUid, ResourceUri, ScopeName, SpiffeId, TaintView, UnixMillis,
 };
 
-use crate::signed::within_bounds;
+use crate::signed::{fits, within_bounds};
 use crate::{
     ActorChain, Confirmation, DelegationClaims, ExchangeError, Scope, TreeRecord, VerifiedToken,
 };
 
-/// The shortest lifetime a token may be asked for. A token's `exp` is in whole
-/// seconds, so anything shorter could expire at the second it was issued.
+/// The least time a token is minted to live, counted from the moment of the
+/// mint. A token that would expire sooner is useless to its holder and would
+/// still be charged to the tree.
 const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
+
+/// The shortest lifetime a request may ask for. A token's `exp` is in whole
+/// seconds and is rounded down, which can take up to a second off; two
+/// seconds is the shortest request that always leaves
+/// [`MIN_TOKEN_LIFETIME`]. Only the tree's end can then cut a token shorter,
+/// and that is [`ExchangeError::TreeEnded`].
+const MIN_REQUESTED_LIFETIME: Duration = Duration::from_secs(2);
 
 /// What a callee is, as the Registry records it. Whether a delegation spends
 /// a hop depends on this and never on the wire protocol.
@@ -178,6 +186,16 @@ pub struct Minted {
 /// Nothing is clamped except the token's lifetime, which is capped at sixty
 /// seconds and at the tree's end. Every other bound is refused when exceeded.
 ///
+/// A workload that exchanges a token for its own audience is nested in `act`
+/// again, as rule 1 says of every exchange, so `act` records each exchange
+/// that happened. Such a lineage stays bounded: by [`MAX_ACTOR_DEPTH`], by
+/// the hop budget when the workload is an agent, and by the call budget,
+/// since every mint is charged. Rule 5's renewal, a fresh token for a
+/// workload that proves its identity again without a parent token, is the
+/// path for work that outlives its tokens; it is not built yet.
+///
+/// [`MAX_ACTOR_DEPTH`]: crate::MAX_ACTOR_DEPTH
+///
 /// # Errors
 /// The first rule the exchange breaks, as an [`ExchangeError`]. Only its
 /// [`ExchangeError::reason`] or [`ExchangeError::oauth_error`] may reach the
@@ -284,7 +302,7 @@ pub fn exchange(
 
     // Rule 5, short tokens in a bounded tree.
     let lifetime = request.lifetime.unwrap_or(TOKEN_MAX_TTL);
-    if lifetime < MIN_TOKEN_LIFETIME {
+    if lifetime < MIN_REQUESTED_LIFETIME {
         return Err(ExchangeError::MalformedLifetime);
     }
     let iat = now.as_secs();
@@ -292,30 +310,37 @@ pub fn exchange(
         .plus(lifetime.min(TOKEN_MAX_TTL))
         .min(tree.ends_at())
         .as_secs();
-    if exp <= iat {
+    if UnixMillis::from_secs(exp).since(now) < MIN_TOKEN_LIFETIME {
         return Err(ExchangeError::TreeEnded);
+    }
+
+    let claims = DelegationClaims {
+        iss: ctx.issuer.clone(),
+        sub: parent.sub.clone(),
+        client_id: client_id.clone(),
+        aud: target.resource.clone(),
+        iat,
+        exp,
+        jti: ctx.jti.clone(),
+        txn: parent.txn.clone(),
+        scope,
+        hops_left,
+        pod_uid: caller.pod_uid.clone(),
+        cnf,
+        act: Some(act),
+        approval: None,
+    };
+    // Checked before the call is charged: a token that no reader would
+    // accept is never minted, so the tree never pays for one.
+    if !fits(&claims) {
+        return Err(ExchangeError::TokenTooLong);
     }
 
     let mut charged = tree.clone();
     charged.record_exchange(now, caller.proof == ActorProof::AgentProven);
 
     Ok(Minted {
-        claims: DelegationClaims {
-            iss: ctx.issuer.clone(),
-            sub: parent.sub.clone(),
-            client_id: client_id.clone(),
-            aud: target.resource.clone(),
-            iat,
-            exp,
-            jti: ctx.jti.clone(),
-            txn: parent.txn.clone(),
-            scope,
-            hops_left,
-            pod_uid: caller.pod_uid.clone(),
-            cnf,
-            act: Some(act),
-            approval: None,
-        },
+        claims,
         tree: charged,
     })
 }

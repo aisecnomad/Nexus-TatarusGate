@@ -104,6 +104,28 @@ fn refusal_of(token: &str) -> TokenError {
     verify(token, &pinned(&[issuer_key()]), NOW).unwrap_err()
 }
 
+/// A SPIFFE ID of exactly `len` bytes (at least 43), distinct for each `i`
+/// below ten.
+fn long_spiffe(i: usize, len: usize) -> SpiffeId {
+    let head = format!("spiffe://prod.corp.example/ns/agents/sa/a{i}-");
+    SpiffeId::parse(&format!("{head}{}", "x".repeat(len - head.len()))).unwrap()
+}
+
+/// A resource URI of exactly `len` bytes (at least 40).
+fn long_uri(len: usize) -> ResourceUri {
+    let head = "https://erp-billing.tools.corp.example/";
+    uri(&format!("{head}{}", "p".repeat(len - head.len())))
+}
+
+/// The length of the token the issuer key signs for `claims`, counted here
+/// from the encodings rather than taken from the crate.
+fn token_len(claims: &DelegationClaims) -> usize {
+    let header = b64url_encode(header_for(issuer_key()).as_bytes()).len();
+    let payload = b64url_encode(&claims.to_json().unwrap()).len();
+    let signature = b64url_encode(&[0u8; 64]).len();
+    header + 1 + payload + 1 + signature
+}
+
 // ---------------------------------------------------------------------------
 // The encoding
 // ---------------------------------------------------------------------------
@@ -638,10 +660,98 @@ fn the_service_signs_only_what_every_reader_accepts() {
     for error in [
         SigningError::WrongAlgorithm,
         SigningError::OutOfBounds,
+        SigningError::KeyId,
         SigningError::Encoding,
     ] {
         assert!(!error.is_dependency_failure(), "{error:?}");
     }
+}
+
+/// Finding 1 of the read in ledger comment 7420242981: `sign` wrote tokens
+/// longer than `verify` reads. Eight actors with identities of 588 bytes, the
+/// longest Kubernetes-shaped SPIFFE ID, and a 2,000-byte audience make a
+/// token of almost ten kilobytes.
+#[test]
+fn a_token_longer_than_any_reader_accepts_is_never_signed() {
+    let key = issuer_key();
+    let mut claims = example();
+    claims.act =
+        ActorChain::from_actors((0..MAX_ACTOR_DEPTH).map(|i| long_spiffe(i, 588)).collect());
+    claims.aud = long_uri(2000);
+    assert!(token_len(&claims) > MAX_TOKEN_LEN);
+    assert_eq!(
+        sign(&claims, &uri(ISSUER), key),
+        Err(SigningError::OutOfBounds)
+    );
+
+    // The limit is exact. Lengthen the audience until the token is exactly
+    // MAX_TOKEN_LEN bytes: it is signed and verifies. One byte more is
+    // refused.
+    let mut aud_len = 100;
+    claims.aud = long_uri(aud_len);
+    while token_len(&claims) < MAX_TOKEN_LEN {
+        aud_len += 1;
+        claims.aud = long_uri(aud_len);
+    }
+    assert_eq!(token_len(&claims), MAX_TOKEN_LEN);
+    let token = sign(&claims, &uri(ISSUER), key).unwrap();
+    assert_eq!(token.len(), MAX_TOKEN_LEN);
+    assert_eq!(
+        verify(&token, &pinned(&[key]), NOW).unwrap().into_claims(),
+        claims
+    );
+    claims.aud = long_uri(aud_len + 1);
+    assert!(token_len(&claims) > MAX_TOKEN_LEN);
+    assert_eq!(
+        sign(&claims, &uri(ISSUER), key),
+        Err(SigningError::OutOfBounds)
+    );
+}
+
+/// A signer that names its key by another `kid` than the key's thumbprint.
+struct AliasSigner;
+
+impl Signer for AliasSigner {
+    fn algorithm(&self) -> SignatureAlgorithm {
+        SignatureAlgorithm::Es256
+    }
+
+    fn key_id(&self) -> KeyId {
+        KeyId::parse("alias").unwrap()
+    }
+
+    fn public_key(&self) -> PublicKey {
+        issuer_key().public_key()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
+        issuer_key().sign(message)
+    }
+}
+
+/// Finding 2 of the same read: the service wrote whatever `kid` its signer
+/// reported, so a key could be named by an alias.
+#[test]
+fn a_signer_whose_kid_is_not_its_keys_thumbprint_signs_nothing() {
+    assert_eq!(
+        sign(&example(), &uri(ISSUER), &AliasSigner),
+        Err(SigningError::KeyId)
+    );
+}
+
+/// Finding 2 again: a revocation names a key by its thumbprint, so the key a
+/// token verified under is reported by its thumbprint, whatever `kid` the key
+/// was pinned under and the token named.
+#[test]
+fn a_verified_token_names_its_key_by_the_thumbprint() {
+    let key = issuer_key();
+    let alias = KeyId::parse("not-the-thumbprint").unwrap();
+    let keys = IssuerKeys::new(uri(ISSUER), [(alias.clone(), key.public_key())]).unwrap();
+    let header = r#"{"alg":"ES256","kid":"not-the-thumbprint","typ":"at+jwt"}"#;
+    let token = forge(header, &payload_text(&example()), key);
+    let verified = verify(&token, &keys, NOW).unwrap();
+    assert_eq!(verified.key_id(), &key.key_id());
+    assert_ne!(verified.key_id(), &alias);
 }
 
 /// A signer whose key manager fails in one of the ways it can.
@@ -675,7 +785,7 @@ fn a_signer_that_fails_is_an_outage_and_never_a_token() {
 }
 
 #[test]
-fn only_es256_keys_are_pinned_and_each_kid_once() {
+fn only_es256_keys_are_pinned_each_key_once_under_one_kid() {
     let key = issuer_key();
     let ed25519 = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let none: Vec<(KeyId, PublicKey)> = Vec::new();
@@ -699,15 +809,31 @@ fn only_es256_keys_are_pinned_and_each_kid_once() {
         .unwrap_err(),
         PinError::DuplicateKeyId
     );
+    // One key under a second name would be reachable under an alias.
+    assert_eq!(
+        IssuerKeys::new(
+            uri(ISSUER),
+            [
+                (key.key_id(), key.public_key()),
+                (KeyId::parse("alias").unwrap(), key.public_key())
+            ]
+        )
+        .unwrap_err(),
+        PinError::DuplicateKey
+    );
     let many: Vec<(KeyId, PublicKey)> = (0..=MAX_PINNED_KEYS)
-        .map(|i| (KeyId::parse(&format!("key-{i}")).unwrap(), key.public_key()))
+        .map(|_| {
+            let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+            (key.key_id(), key.public_key())
+        })
         .collect();
     assert_eq!(
         IssuerKeys::new(uri(ISSUER), many.clone()).unwrap_err(),
         PinError::TooMany
     );
     let most = IssuerKeys::new(uri(ISSUER), many[..MAX_PINNED_KEYS].to_vec()).unwrap();
-    assert!(most.contains(&KeyId::parse("key-0").unwrap()));
+    assert!(most.contains(&many[0].0));
+    assert!(!most.contains(&many[MAX_PINNED_KEYS].0));
     assert_eq!(most.issuer(), &uri(ISSUER));
 }
 
@@ -1021,6 +1147,32 @@ proptest! {
             prop_assert_eq!(verified.unwrap().into_claims(), claims);
         } else {
             prop_assert_eq!(verified, Err(TokenError::Expired));
+        }
+    }
+
+    /// Whatever the length of the identities and the audience, a token the
+    /// service signs is one every reader accepts, and the service refuses
+    /// only a token that would be too long to read.
+    #[test]
+    fn every_signed_token_fits_and_verifies(
+        actors in proptest::collection::vec(43usize..=2048, 0..=MAX_ACTOR_DEPTH),
+        aud_len in 40usize..=2040,
+    ) {
+        let mut claims = example();
+        claims.act = ActorChain::from_actors(
+            actors.iter().enumerate().map(|(i, len)| long_spiffe(i, *len)).collect(),
+        );
+        claims.aud = long_uri(aud_len);
+        match sign(&claims, &uri(ISSUER), issuer_key()) {
+            Ok(token) => {
+                prop_assert!(token.len() <= MAX_TOKEN_LEN);
+                let verified = verify(&token, &pinned(&[issuer_key()]), NOW).unwrap();
+                prop_assert_eq!(verified.into_claims(), claims);
+            }
+            Err(error) => {
+                prop_assert_eq!(error, SigningError::OutOfBounds);
+                prop_assert!(token_len(&claims) > MAX_TOKEN_LEN);
+            }
         }
     }
 

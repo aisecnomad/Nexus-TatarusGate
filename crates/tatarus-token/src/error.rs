@@ -81,7 +81,13 @@ pub enum ExchangeError {
     /// The child's actor chain would be longer than any token may carry.
     #[error("the actor chain is too deep")]
     ChainTooDeep,
-    /// The lifetime asked for is under one second.
+    /// The child's token would be longer than any reader accepts
+    /// ([`MAX_TOKEN_LEN`](crate::MAX_TOKEN_LEN)): long identities in a deep
+    /// chain, with a long audience or scope. Refused before the call is
+    /// charged.
+    #[error("the token would be too long")]
+    TokenTooLong,
+    /// The lifetime asked for is under two seconds.
     #[error("malformed lifetime")]
     MalformedLifetime,
 }
@@ -107,7 +113,7 @@ impl ExchangeError {
             Self::ScopeTooWide => Reason::InsufficientScope,
             Self::ApprovalRequired => Reason::ApprovalRequired,
             Self::HopBudgetExhausted => Reason::HopBudgetExhausted,
-            Self::ChainTooDeep => Reason::PolicyDenied,
+            Self::ChainTooDeep | Self::TokenTooLong => Reason::PolicyDenied,
         }
     }
 
@@ -136,6 +142,7 @@ impl ExchangeError {
             | Self::AgentProofRequired
             | Self::NoKeyToBind
             | Self::ChainTooDeep
+            | Self::TokenTooLong
             | Self::MalformedLifetime => "invalid_request",
         }
     }

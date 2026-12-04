@@ -33,25 +33,33 @@
 //!
 //! # Not in this crate yet
 //!
-//! Each of these fails closed until it is built.
+//! These fail closed until they are built:
 //!
 //! - **RS256.** The specification lets the Token Service also sign with RS256
 //!   for a backend that can verify nothing else. Only ES256 is built: [`sign`]
 //!   refuses any other key and [`IssuerKeys`] pins no other.
-//! - **The issuer's certificate for a signing key.** The key manager certifies
-//!   each replica's short-lived key. [`IssuerKeys`] takes the keys as already
-//!   trusted; checking that certificate is the caller's.
 //! - **Approvals at the mint.** No approval verifier exists yet, so a scope the
 //!   Registry marks destructive is refused, and so is a mint toward an external
 //!   sink for a tree that holds both untrusted content and sensitive data.
 //!   Both refusals carry [`Reason::ApprovalRequired`](tatarus_core::Reason).
 //!   The `approval` claim is never set.
+//! - **Linked roots** (exchange rule 10), renewal without a live parent token,
+//!   the root token the edge asks for, and the namespaces an enforcement point
+//!   may exchange for. Nothing here mints any of them.
+//!
+//! These are left to another control until they are built here:
+//!
+//! - **The issuer's certificate for a signing key.** The key manager certifies
+//!   each replica's short-lived key. [`IssuerKeys`] takes the keys as already
+//!   trusted; checking that certificate is the caller's.
 //! - **Calls made with a token.** The call budget is charged once per mint. A
 //!   token can serve more than one call in its sixty seconds; charging those
 //!   is outside this crate.
-//! - **Linked roots** (exchange rule 10), renewal without a live parent token,
-//!   the root token the edge asks for, and the namespaces an enforcement point
-//!   may exchange for.
+//! - **The caller's own kind.** A tool server that is not registered as
+//!   agentic reaches no agent and no model: the egress enforcement point
+//!   refuses the route (specification, *What spends a hop*). [`Caller`] does
+//!   not carry the caller's kind, so the mint does not refuse such an exchange
+//!   as well. It will once the Registry adapter supplies the caller's entry.
 
 mod binding;
 mod claims;
