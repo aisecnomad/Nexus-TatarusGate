@@ -279,6 +279,21 @@ impl InFlight {
 ///     seen.payload()
 /// }
 /// ```
+///
+/// Nor can it copy one, or make one from nothing. A forward is one call,
+/// and it is sent once:
+///
+/// ```compile_fail
+/// fn twice(seen: &tatarus_pep::Forward<()>) -> tatarus_pep::Forward<()> {
+///     Clone::clone(seen)
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn from_nothing() -> tatarus_pep::Forward<()> {
+///     Default::default()
+/// }
+/// ```
 #[must_use = "a forward must be dispatched and then ended"]
 pub struct Forward<P> {
     payload: P,
