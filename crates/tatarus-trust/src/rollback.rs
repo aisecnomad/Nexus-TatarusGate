@@ -25,10 +25,13 @@
 //! nothing else: it has no signature, because a key that could sign it would
 //! have to live where the attacker who can write the file could reach it.
 //! Whoever can replace the file can reset the guard. It must live on storage
-//! that only the node's own user can write, and which survives a restart.
+//! that only the node's own user can write, and which survives a restart. A
+//! file that group or others can write is refused when the guard opens it.
 //! A *missing* file is a node's first start and starts with nothing
-//! accepted; an unreadable or corrupt file stops the node from accepting
-//! anything and is never read as "nothing accepted".
+//! accepted, so removing the file reopens the rollback of every document it
+//! guarded, and the guard cannot tell that from a first start. An unreadable
+//! or corrupt file stops the node from accepting anything and is never read
+//! as "nothing accepted".
 //!
 //! One guard owns a state file at a time. [`VersionGuard::open`] takes an
 //! advisory lock on a second file beside it and refuses to open a file that
@@ -39,7 +42,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -60,6 +63,12 @@ pub const MAX_ENTRIES: usize = 4096;
 
 /// The longest `kind` or `scope`.
 pub const MAX_NAME_LEN: usize = 128;
+
+/// The permission bits of a file mode, without the file type.
+const PERMISSION_BITS: u32 = 0o7777;
+
+/// The bits that let group or others write a file.
+const WRITABLE_BY_OTHERS: u32 = 0o022;
 
 /// The most bytes a state file may have. An entry is at most about 400 bytes
 /// (two names of [`MAX_NAME_LEN`], a digest and a version), and the file holds
@@ -117,6 +126,14 @@ pub enum RollbackError {
     StateCorrupt {
         /// What is wrong, as fixed text.
         reason: &'static str,
+    },
+    /// Group or others can write the state file. Whoever can write it can
+    /// reset the guard, so the guard does not start on it. The guard itself
+    /// writes the file with mode `0600`.
+    #[error("the version state file can be written by group or others (mode {mode:04o})")]
+    StateWritableByOthers {
+        /// The permission bits of the file.
+        mode: u32,
     },
     /// The state file or the directory could not be read or written.
     #[error("the version state could not be accessed ({what}): {source}")]
@@ -245,6 +262,14 @@ fn load(path: &Path) -> Result<Entries, RollbackError> {
         return Err(corrupt("the path is not a regular file"));
     }
     let file = File::open(path).map_err(io_error("state file"))?;
+    // The file decides which versions the node refuses, so whoever can write
+    // it can reset the guard. A mode that lets group or others write it is
+    // somebody's decision to allow that, and the guard does not start on it.
+    // It is read from the open file, which is the one that is read.
+    let mode = file.metadata().map_err(io_error("state file"))?.mode() & PERMISSION_BITS;
+    if mode & WRITABLE_BY_OTHERS != 0 {
+        return Err(RollbackError::StateWritableByOthers { mode });
+    }
     let mut bytes = Vec::new();
     let read_limit = u64::try_from(MAX_STATE_BYTES)
         .unwrap_or(u64::MAX)
@@ -960,6 +985,39 @@ mod tests {
         assert!(VersionGuard::open(&dir.path().join("other.json")).is_ok());
         drop(first);
         assert!(VersionGuard::open(&state_path(&dir)).is_ok());
+    }
+
+    #[test]
+    fn a_state_file_that_group_or_others_can_write_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let path = state_path(&dir);
+        {
+            let guard = open(&dir);
+            guard.accept("registry", "a", 4, &digest("a")).unwrap();
+        }
+        // The file decides which versions the node refuses, so whoever can
+        // write it can reset the guard.
+        for writable in [0o620, 0o602, 0o660, 0o606, 0o666, 0o777] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(writable)).unwrap();
+            assert!(
+                matches!(
+                    VersionGuard::open(&path),
+                    Err(RollbackError::StateWritableByOthers { mode }) if mode == writable
+                ),
+                "{writable:o}"
+            );
+        }
+        // A file that others can read and not write is not a way to reset
+        // the guard, and a restored backup is often one.
+        for readable in [0o600, 0o400, 0o640, 0o644, 0o444] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(readable)).unwrap();
+            let guard = VersionGuard::open(&path).unwrap();
+            assert_eq!(
+                guard.highest("registry", "a").unwrap(),
+                Some((4, digest("a"))),
+                "{readable:o}"
+            );
+        }
     }
 
     #[test]
