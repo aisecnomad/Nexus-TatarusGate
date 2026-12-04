@@ -41,6 +41,13 @@ permit (principal, action == Action::"call_tool", resource);
 @approvers("subject")
 forbid (principal, action, resource == Tool::"wire")
 unless { context.approved_rules.contains("payments::wires-need-approval") };
+
+@id("payments::flagged-balance-needs-approval")
+@effect("require_approval")
+@approvers("subject")
+forbid (principal, action, resource == Tool::"balance")
+when { context.input has flagged }
+unless { context.approved_rules.contains("payments::flagged-balance-needs-approval") };
 "#;
 
 // ---------------------------------------------------------------- fakes
@@ -587,6 +594,65 @@ fn approval_covers_exactly_the_request_that_is_sent() {
         w.tokens.approved.last().unwrap(),
         &vec!["payments::wires-need-approval".to_owned()]
     );
+}
+
+#[test]
+fn an_approval_is_redeemed_once() {
+    // Invariant 4 and exchange rule 11: an approval authorizes one dispatch.
+    let mut w = world(false);
+    let wire = body(
+        "wire",
+        r#"{"amount":"250.00","payee":"GB82WEST12345698765432"}"#,
+    );
+    let evidence = approve(&w.call(&wire, None), [9; 32], T0 + 900_000);
+    let first = w.call(&wire, Some(evidence.clone()));
+    assert!(
+        matches!(first.answer, Answer::Forward { .. }),
+        "{:?}",
+        first.answer
+    );
+
+    let again = w.call(&wire, Some(evidence));
+    assert_eq!(fail(&again).reason, Reason::ApprovalVoid);
+    assert_eq!((w.backend.sent.len(), w.tokens.minted.len()), (1, 1));
+}
+
+#[test]
+fn an_approval_is_not_spent_when_no_token_was_minted() {
+    let mut w = world(false);
+    let wire = body("wire", r#"{"amount":"250.00"}"#);
+    let evidence = approve(&w.call(&wire, None), [4; 32], T0 + 900_000);
+    w.tokens.answer = Some(MintAnswer::Unavailable);
+    assert_eq!(
+        fail(&w.call(&wire, Some(evidence.clone()))).http_status(),
+        503
+    );
+    w.tokens.answer = None;
+    let h = w.call(&wire, Some(evidence));
+    assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+    assert_eq!(w.backend.sent.len(), 1);
+}
+
+#[test]
+fn an_approved_action_is_not_sent_without_a_durable_intent() {
+    // "No record, no action" covers approved actions, not only tools the
+    // Registry marks high-impact. `balance` is read-only with no class.
+    let mut w = world(false);
+    let flagged = body("balance", r#"{"flagged":true}"#);
+    let evidence = approve(&w.call(&flagged, None), [5; 32], T0 + 900_000);
+
+    w.wal.set_available(false);
+    let e = fail(&w.call(&flagged, Some(evidence.clone()))).clone();
+    assert_eq!((e.reason, e.http_status()), (Reason::AuditUnavailable, 503));
+    assert!(w.backend.sent.is_empty() && w.tokens.minted.is_empty());
+
+    w.wal.set_available(true);
+    let h = w.call(&flagged, Some(evidence));
+    assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+    let jsonl = w.wal.jsonl();
+    assert!(jsonl.contains("\"event\":\"dispatch_intent\""));
+    assert!(jsonl.contains("\"event\":\"dispatch_outcome\""));
+    w.chain_verifies();
 }
 
 #[test]

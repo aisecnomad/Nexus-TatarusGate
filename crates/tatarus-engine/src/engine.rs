@@ -259,6 +259,17 @@ pub struct Engine {
     arguments_key_epoch: u64,
     index_key: [u8; 32],
     trees: BTreeMap<String, TreeState>,
+    /// Ticket nonces whose approval has been spent on a mint, each kept
+    /// until its ticket expires. An approval authorizes one dispatch
+    /// (exchange rule 11); this stops a replay on this node. Across nodes
+    /// only the Token Service marking the ticket used closes it (WP-TS1).
+    redeemed: BTreeMap<[u8; 32], u64>,
+}
+
+fn caller_error(call: &ToolCall<'_>, reason: Reason, stage: Stage) -> CallerError {
+    let mut e = CallerError::new(reason, stage);
+    e.trace_id.clone_from(&call.caller.trace_id);
+    e
 }
 
 impl std::fmt::Debug for Engine {
@@ -292,6 +303,7 @@ impl Engine {
             arguments_key_epoch,
             index_key,
             trees: BTreeMap::new(),
+            redeemed: BTreeMap::new(),
         }
     }
 
@@ -401,9 +413,7 @@ impl Engine {
     }
 
     fn err(&self, call: &ToolCall<'_>, reason: Reason, stage: Stage) -> CallerError {
-        let mut e = CallerError::new(reason, stage);
-        e.trace_id.clone_from(&call.caller.trace_id);
-        e
+        caller_error(call, reason, stage)
     }
 
     fn gates(
@@ -672,7 +682,7 @@ impl Engine {
             txn: call.caller.txn.clone(),
             bundle_version: run.trail.bundle_version.unwrap_or(0),
         };
-        let e = |r: Reason| self.err(call, r, Stage::Dispatch);
+        let e = |r: Reason| caller_error(call, r, Stage::Dispatch);
         let Some(evidence) = &call.approval else {
             let group = request
                 .holds
@@ -705,6 +715,12 @@ impl Engine {
             .iter()
             .all(|hold| evidence.rules.contains(&hold.rule_id));
         if !constant_time_eq(&h.0, &evidence.approved_h.0) || !covers_all {
+            return Err(Answer::Fail(e(Reason::ApprovalVoid)));
+        }
+        // Single use: an approval already spent on a mint is void. Expired
+        // entries go first; the expiry check above already refuses those.
+        self.redeemed.retain(|_, expires| *expires > now_ms);
+        if self.redeemed.contains_key(&evidence.ticket_nonce) {
             return Err(Answer::Fail(e(Reason::ApprovalVoid)));
         }
         // Re-run policy with the approvals: it must now allow outright.
@@ -759,7 +775,7 @@ impl Engine {
         now_ms: u64,
         run: &mut Run,
     ) -> Result<(Vec<u8>, Outcome), Answer> {
-        let e = |r: Reason| self.err(call, r, Stage::Dispatch);
+        let e = |r: Reason| caller_error(call, r, Stage::Dispatch);
         let op_bytes: [u8; 16] =
             random_array().map_err(|_| Answer::Fail(e(Reason::DependencyUnavailable)))?;
         let op_id = format!("op_{}", hex(&op_bytes));
@@ -784,10 +800,13 @@ impl Engine {
             revocation_list_seq: 0,
             deadline_ms: call.deadline_ms,
         };
-        let high_impact = v.entry.high_impact();
+        // No record, no action covers "a high-impact call, an approved action
+        // and a token mint" (specification, No record, no action), so an
+        // approved call is recorded whatever the Registry says of the tool.
+        let recorded = v.entry.high_impact() || !approved_rules.is_empty();
         let time = rfc3339_millis(now_ms);
-        if high_impact {
-            // No record, no action: the intent is durable before anything leaves.
+        if recorded {
+            // The intent is durable before anything leaves.
             let fields =
                 intent.receipt_fields(time.clone(), self.config.node_id.clone(), self.config.mode);
             match ports.wal.append(&fields) {
@@ -797,7 +816,7 @@ impl Engine {
         }
         let close = |ports: &mut Ports<'_>, run: &mut Run, outcome: Outcome| {
             run.trail.outcome = Some(outcome);
-            if high_impact {
+            if recorded {
                 let mut f = intent.receipt_fields(
                     time.clone(),
                     self.config.node_id.clone(),
@@ -814,7 +833,15 @@ impl Engine {
             }
         };
         let handle = match ports.tokens.mint(&intent, approved_rules) {
-            MintAnswer::Minted(h) => h,
+            MintAnswer::Minted(h) => {
+                // Spent at the mint, so an outage before it does not burn
+                // the approval.
+                if let (false, Some(evidence)) = (approved_rules.is_empty(), &call.approval) {
+                    self.redeemed
+                        .insert(evidence.ticket_nonce, evidence.ticket_expires_at_ms);
+                }
+                h
+            }
             MintAnswer::Held(
                 MintHold::PossibleDuplicate { op_id: open }
                 | MintHold::UnresolvedUnknown { op_id: open },

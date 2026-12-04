@@ -53,7 +53,7 @@ Severity is the impact in a deployment that uses this core, with the ease of the
 |---|---|---|---|---|---|
 | T1 | Hijacked agent steered to move money or data (injection via Z3 content) | Critical | Taint rules: exfiltration (Z3 intake + sensitive data → external sink) and mutation (Z3 intake → any state change) hold the call for a person. `tatarus-dataflow/src/taint.rs`, applied in `engine.rs` `authorize`. | `engine.rs::exfiltration_rule_after_reading_untrusted_mail` | Launder the value through a Z2 channel. Argument provenance keeps the most trusted zone a value was seen in, so a Z3 value that the user retypes gains Z2. **Residual**, accepted by the spec; the tenant Z3 list covers values written to records. |
 | T2 | Policy fails open on an evaluation error | Critical | Cedar silently skips an erroring policy (a `forbid` fails open). `compose.rs` checks the diagnostics before reading any decision and denies with `policy_error`. | `engine.rs::policy_errors_deny_and_advisor_outages_are_503_not_deny` | A type confusion in context. Covered by the same check. |
-| T3 | Approval substitution: approve request A, send request B | Critical | `H` is recomputed over the request about to be sent, with the ticket's nonce and expiry, and compared in constant time. It covers arguments, target, tool pin, holding rules and bundle version. | `engine.rs::approval_covers_exactly_the_request_that_is_sent` | Change the request after gate 7. The Engine forwards only the canonical bytes it authorized. Present the same approval again: **open, High** (see below). |
+| T3 | Approval substitution: approve request A, send request B | Critical | `H` is recomputed over the request about to be sent, with the ticket's nonce and expiry, and compared in constant time. It covers arguments, target, tool pin, holding rules and bundle version. | `engine.rs::approval_covers_exactly_the_request_that_is_sent` | Change the request after gate 7. The Engine forwards only the canonical bytes it authorized. Present the same approval again: refused on one node; open across nodes until WP-TS1 (see below). |
 | T4 | Tool rug pull or poisoned description | High | Pins (`rfc8785-jcs-v2`). A drifted item is hidden and uncallable. The model sees the approved descriptor, never the live text. A listing older than `pinMaxAge` stops calls. | `pinning.rs`, `engine.rs::drifted_tool…` | A server that serves different listings to the gateway and to other clients. Out of scope: the gateway is the only path. |
 | T5 | Parser differential: the gateway authorizes one meaning and the backend reads another | High | Strict parser: duplicate keys, lone surrogates, unsafe integers and trailing bytes are refused. The canonical bytes are what get forwarded. | `canon.rs`, `engine.rs::allowed_call_forwards_canonical_bytes…`, differential CI job | A backend that re-parses with different number semantics. Mitigated because integers beyond 2^53 are refused. |
 | T6 | Duplicate execution of a high-impact call after a timeout | High | `outcome_unknown` (504) with the op id; never retried. The Token Service holds re-mints toward that target. | `engine.rs::no_answer_is_outcome_unknown…`, `held_mint…` | A client that retries with a new idempotency key. Caught as `PossibleDuplicate` by shape digest. |
@@ -67,9 +67,9 @@ Severity is the impact in a deployment that uses this core, with the ease of the
 
 ## Findings in this code
 
-These are open; each names its work package in [`work-packages.md`](work-packages.md).
+These are open unless marked fixed; each names its work package in [`work-packages.md`](work-packages.md).
 
-**[High | High] One approval can be redeemed any number of times on the Engine path.**
+**[High | High] One approval can be redeemed any number of times on the Engine path. Fixed for one node; replay across nodes stays open until WP-TS1.**
 - Where: `crates/tatarus-engine/src/engine.rs`, `check_approval` and `dispatch`; the `TokenService::mint` port in `crates/tatarus-engine/src/ports.rs`.
 - Attack: the agent, or anything that can resend its call, presents the same `ApprovalEvidence` again before the ticket expires (15 minutes in the tests). `H` still matches, so each retry is minted and sent. One approved 250.00 transfer becomes three.
 - Root cause:
@@ -78,26 +78,33 @@ These are open; each names its work package in [`work-packages.md`](work-package
   - `ApprovalEvidence` is plain data with public fields. Its doc comment says to build it only from a redeemed ticket, but no type enforces that.
   - The Token Service's duplicate hold (`DispatchLog::check_mint`) looks only at operations that are still open, so it does not catch a replay after the first call has closed.
 - Evidence: reported by 01JYWyP1 in [#1](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7395985809). I reproduced it at `7789bd5` (the `crates/**` tree is unchanged since then) with a scratch test that I then deleted. The same evidence was presented three times, and the result was 3 sends and 3 mints.
-- Fix now (Engine, one node):
-  - After the re-run of policy allows the call, check the ticket nonce against a set of redeemed nonces. Each entry is kept until the ticket expires.
-  - Insert the nonce only when the mint succeeds. A Token Service outage before the mint then does not burn the approval.
+- Fixed on this branch (Engine, one node):
+  - `check_approval` refuses a ticket nonce that is already in the Engine's redeemed set, after `H` matches. Each entry is kept until its ticket expires, and expired entries are pruned on each check.
+  - `dispatch` adds the nonce only when the mint succeeds. A Token Service outage before the mint therefore does not use up the approval. A mint followed by a failed send does use it up, as it would at the Token Service.
   - A second presentation is refused as `approval_void`, so the caller sees no new reason.
 - Structural fix (exchange rule 11):
   - The mint port carries `H`, the ticket nonce and the signed assertions.
   - The Token Service verifies the assertions, marks the ticket used and writes `H` into the token, all in the mint transaction (WP-TS1, WP-AP1).
-  - The Engine set is defence in depth for one node. The cheapest bypass of the fix-now change is a second node that does not share the set. Only Token Service redemption closes that.
-- Verify: a regression test presents one approval twice and expects one send, one mint and `approval_void` on the second. It fails today and must pass after the fix.
+  - The Engine set is defence in depth for one node.
+- Residual risk:
+  - The cheapest bypass is to present the approval to a second node, which does not share the set. Only Token Service redemption closes that.
+  - It is not reachable today: there is one in-process Engine and no Token Service process. It is High as soon as two nodes serve one tree.
+  - The redeemed set lives in memory, so a restart within the ticket's lifetime forgets it. This is the same exposure as "Engine state is in memory" below.
+- Verify:
+  - `engine.rs::an_approval_is_redeemed_once` presents one approval twice. It expects one send, one mint and `approval_void` on the second. ✔ It failed before the fix (the second call was forwarded) and passes after it.
+  - `engine.rs::an_approval_is_not_spent_when_no_token_was_minted` checks that a Token Service outage does not use up the approval.
 - Maps to: CWE-294 (authentication bypass by capture-replay); OWASP Agentic: identity and privilege abuse.
 
-**[High | High] "No record, no action" covers only Registry high-impact tools, not every approved action or mint.**
+**[High | High] "No record, no action" covered only Registry high-impact tools, not every approved action. Fixed.**
 - Where: `engine.rs`, `dispatch`. The intent is written only `if high_impact`, and `high_impact()` in `registry.rs` means a declared action class or a destructive effect.
 - Attack: policy holds a call on a tool with no action class and no destructive effect, and a person approves it. If the WAL is down, or is made unavailable, the approved action is minted and sent and leaves no record. The specification requires a durable record before the action "for a high-impact call, an approved action and a token mint", with 503 if the write fails ("Nothing runs unrecorded", section *No record, no action*).
 - Evidence: reported by 01JYWyP1 (same comment). I reproduced it at `7789bd5` with a scratch test that I then deleted. I added a temporary team rule that holds `balance` (read-only, no class) for approval, approved the call, then turned the WAL off and presented the approval. The call was forwarded with 1 send and 1 mint, and the WAL had no new line.
-- Fix now: in `dispatch`, write the intent when `high_impact || !approved_rules.is_empty()`. Answer `audit_unavailable` (503) if that write fails, as for high-impact calls. Write the outcome under the same condition.
-- Structural fix: make the WAL write a precondition of every mint, enforced where the mint happens. The Token Service refuses a mint whose `op_id` has no durable intent (WP-TS1, WP-AU1). Reconciliation against the mint log (WP-AU2) then catches any path that skips it.
-- Verify:
-  - With the WAL down, an approved call to a tool that is not high-impact gets 503, with nothing minted or sent.
-  - With the WAL up, it writes the intent and the outcome.
+- Fixed on this branch:
+  - `dispatch` now writes the intent when the tool is high-impact or the call carries approved rules, and answers `audit_unavailable` (503) if that write fails.
+  - It writes the outcome under the same condition.
+- Scope: a mint for a call that is neither high-impact nor approved is recorded by the Token Service's own mint log, not by an Engine intent. Reading the specification's "everything else" row, those calls go to the local spool and do not wait on the WAL.
+- Structural fix (not done): make the intent a precondition of every mint, enforced where the mint happens. The Token Service would refuse a mint whose `op_id` has no durable intent (WP-TS1, WP-AU1), and reconciliation against the mint log (WP-AU2) would catch any path that skips it.
+- Verify: `engine.rs::an_approved_action_is_not_sent_without_a_durable_intent`. With the WAL down, an approved call to the read-only `balance` gets 503, with nothing minted or sent. With the WAL up, it writes the intent and the outcome, and the chain verifies. ✔ It failed before the fix (the call was forwarded) and passes after it.
 - Maps to: CWE-778 (insufficient logging); OWASP Agentic: repudiation and untraceability.
 
 **[Medium | Medium] Token exchange checks child scope against the parent's only when the audience is the same.**
