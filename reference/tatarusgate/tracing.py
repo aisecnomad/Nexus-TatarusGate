@@ -27,7 +27,7 @@ class SecureIds(IdGenerator):
 
 
 def remote_parent(headers):
-    values = headers.get_all("traceparent", [])
+    values = headers.get_all("traceparent", []) if headers is not None else []
     # The reference and the Rust MCP kernel accept version 00. Pass only
     # this single fixed-width field to the standard W3C validator.
     if len(values) == 1 and len(values[0]) == 55 and values[0].startswith("00-"):
@@ -56,8 +56,10 @@ class Tracing:
         self.tracer = self.provider.get_tracer("tatarusgate.reference")
 
     @contextmanager
-    def http_span(self, kind, headers=None):
-        context = remote_parent(headers) if headers is not None else None
+    def http_span(self, kind, headers=None, *, start_time=None):
+        # A server without an authenticated parent starts at a fresh root,
+        # even when its caller already has an active in-process span.
+        context = remote_parent(headers) if kind == trace.SpanKind.SERVER else None
         if isinstance(self.tracer, trace.NoOpTracer):
             # OTEL_SDK_DISABLED disables recording. Receipts and outgoing
             # requests still need valid IDs and a distinct parent per hop.
@@ -68,7 +70,7 @@ class Tracing:
                 trace_flags=trace.TraceFlags(0),
             ))
         else:
-            span = self.tracer.start_span("POST", context=context, kind=kind,
+            span = self.tracer.start_span("POST", context=context, kind=kind, start_time=start_time,
                                           attributes={"http.request.method": "POST"})
         with trace.use_span(span, end_on_exit=True, record_exception=False, set_status_on_exception=False):
             try:

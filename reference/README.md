@@ -38,7 +38,7 @@ The inventory fingerprint reproduces the pinned Nexus-Symbiote result for both a
 
 ## Follow a call through the gateway and catalog
 
-The gateway accepts one valid W3C version `00` HTTP `traceparent`. An absent, malformed or repeated header starts a fresh trace. Each downstream request gets its own span ID. The gateway sends only `traceparent` as trace metadata, and each listener chooses sampling locally. Authentication and transaction lineage come from the certificate-bound tokens. [W3C Trace Context](https://www.w3.org/TR/trace-context/)
+Both listeners accept one valid W3C version `00` HTTP `traceparent` after verifying the certificate-bound token. A refusal before authentication starts a fresh local trace. An absent, malformed or repeated header also starts a fresh trace. Each downstream request gets its own span ID. The gateway sends only `traceparent` as trace metadata, and each listener chooses sampling locally. Authenticated callers can reuse a trace ID across requests. Use the signed receipt digest to identify a decision and its verified `sub`, `actor` and `txn` fields to establish lineage. [W3C Trace Context](https://www.w3.org/TR/trace-context/)
 
 The trace ID is always in the signed local mint and decision records. To inspect spans, start each listener with `--trace-json` in its own terminal. These commands use the private state directory created by `init`.
 

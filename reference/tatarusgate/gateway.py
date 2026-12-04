@@ -9,16 +9,16 @@ import time
 import rfc8785
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
-from opentelemetry.trace import SpanKind, format_trace_id, get_current_span
+from opentelemetry.trace import format_trace_id, get_current_span
 
 from . import evidence
-from .identity import AUDIENCE, ISSUER, authenticate
+from .identity import AUDIENCE, ISSUER
 from .oauth import ProtectedResourceHandler
 from .backend import Egress
-from .transport import TLSServer
+from .transport import TLSServer, traced_request
 from .tracing import Tracing, http_status
 from .config import Snapshot
-from .protocol import TOOL, Refusal, admission_pin, check_request_headers, read_rpc
+from .protocol import TOOL, Refusal, admission_pin, read_rpc
 
 
 class Node:
@@ -42,11 +42,11 @@ class Node:
         self.egress = Egress(state, backend_port, self.snapshot.backend, tracing=self.tracing)
 
     def decide(self, read_request, headers, peer, path):
-        with self.tracing.http_span(SpanKind.SERVER, headers) as span:
+        with traced_request(self.tracing, path, headers, peer, self.issuer) as (span, identity):
             span.set_attribute("tatarus.enforcement_mode", "reference")
             span.set_attribute("tatarus.policy_bundle_version", self.bundle)
             try:
-                status, response, receipt = self._decide(read_request, headers, peer, path, span)
+                status, response, receipt = self._decide(read_request, headers, identity, span)
             except (sqlite3.Error, OSError):
                 http_status(span, 503)
                 raise
@@ -54,17 +54,15 @@ class Node:
             span.set_attribute("tatarus.receipt_hash", receipt)
             return status, response, receipt
 
-    def _decide(self, read_request, headers, peer, path, span):
+    def _decide(self, read_request, headers, identity, span):
         event = {"policy": self.bundle, "route_generation": self.snapshot.generation,
                  "route_reviewers": self.snapshot.reviewers, "pin": self.pin,
                  "mode": "reference", "trace": format_trace_id(span.get_span_context().trace_id)}
         claims = None
         try:
-            if path != "/mcp/catalog":
-                raise Refusal(404, "unknown_route")
-            check_request_headers(headers)
-            claims = authenticate(headers.get("Authorization", ""), peer, self.issuer)
-            span.set_attribute("user.id", claims["sub"])
+            if isinstance(identity, Refusal):
+                raise identity
+            claims = identity
             event.update(actor=claims["act"]["sub"], sub=claims["sub"], txn=claims["txn"])
             with evidence.transaction(self.db) as conn:
                 if conn.execute("SELECT 1 FROM revoked WHERE txn=?", (claims["txn"],)).fetchone():

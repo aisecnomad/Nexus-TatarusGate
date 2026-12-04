@@ -12,10 +12,10 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from opentelemetry.trace import SpanKind
 
-from .identity import EGRESS, LEAF_AUDIENCE, LEAF_ISSUER, authenticate, thumbprint
+from .identity import EGRESS, LEAF_AUDIENCE, LEAF_ISSUER, thumbprint
 from .protocol import (CATALOG, MAX_BODY, TOOL, VERSION, Refusal, admission_pin,
-                       check_request_headers, parse, read_rpc)
-from .transport import TLSServer
+                       parse, read_rpc)
+from .transport import TLSServer, traced_request
 from .tracing import Tracing, http_status, traceparent
 from .oauth import CATALOG_SCOPE, ProtectedResourceHandler
 
@@ -110,20 +110,18 @@ class CatalogHandler(ProtectedResourceHandler):
         pass
 
     def do_POST(self):
-        with self.server.tracing.http_span(SpanKind.SERVER, self.headers) as span:
-            self._respond(span)
+        peer = self.connection.getpeercert(binary_form=True)
+        with traced_request(self.server.tracing, self.path, self.headers, peer,
+                            self.server.issuer, leaf=True) as (span, identity):
+            self._respond(span, identity)
 
-    def _respond(self, span):
+    def _respond(self, span, identity):
         try:
-            if self.path != "/mcp/catalog":
-                raise Refusal(404, "unknown_route")
-            check_request_headers(self.headers)
-            claims = authenticate(self.headers.get("Authorization", ""),
-                                  self.connection.getpeercert(binary_form=True), self.server.issuer, leaf=True)
-            span.set_attribute("user.id", claims["sub"])
-            if CATALOG_SCOPE not in claims["scope"].split():
+            if isinstance(identity, Refusal):
+                raise identity
+            if CATALOG_SCOPE not in identity["scope"].split():
                 raise Refusal(403, "insufficient_scope")
-            if claims["scope"] != CATALOG_SCOPE:
+            if identity["scope"] != CATALOG_SCOPE:
                 raise Refusal(403, "leaf_scope_mismatch")
             request = read_rpc(self.rfile.read, self.headers)
             span.set_attribute("mcp.method.name", request["method"])

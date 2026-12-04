@@ -15,10 +15,11 @@ from opentelemetry import trace
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from tatarusgate import evidence, lab
-from tatarusgate.backend import CatalogServer
+from tatarusgate.backend import CatalogHandler, CatalogServer
 from tatarusgate.gateway import Server
-from tatarusgate.protocol import TOOL, check_request_headers, digest, parse
+from tatarusgate.protocol import TOOL, digest, parse
 from tatarusgate.tracing import Tracing, traceparent
+from tests.test_discovery import tls_request
 
 TRACE_ID = "0af7651916cd43dd8448eb211c80319c"
 PARENT_ID = "b7ad6b7169203331"
@@ -44,6 +45,7 @@ class TraceRoute(unittest.TestCase):
         cls.addClassCleanup(cls.catalog_trace.provider.shutdown)
         catalog = CatalogServer(root / "backend", 0, tracing=cls.catalog_trace)
         cls.addClassCleanup(catalog.server_close)
+        cls.catalog_port = catalog.server_port
         cls.gateway = Server(root / "node", 0, catalog.server_port, tracing=cls.gateway_trace)
         cls.addClassCleanup(cls.gateway.server_close)
         for listener in (catalog, cls.gateway):
@@ -61,9 +63,8 @@ class TraceRoute(unittest.TestCase):
         self.assertTrue(self.catalog_trace.provider.force_flush())
         return self.gateway_export.get_finished_spans(), self.catalog_export.get_finished_spans()
 
-    def post(self, headers, txn="signed-txn", authenticated=True):
-        token = lab.issue(self.client, txn) if authenticated else ""
-        return lab.post(self.client, self.gateway.server_port, token, CALL, headers)
+    def post(self, headers, txn="signed-txn"):
+        return lab.post(self.client, self.gateway.server_port, lab.issue(self.client, txn), CALL, headers)
 
     def records(self):
         db = self.gateway.node.db
@@ -74,7 +75,7 @@ class TraceRoute(unittest.TestCase):
     def test_wire_parentage_and_signed_receipts(self):
         incoming = {"TraceParent": PARENT, "baggage": "txn=private-baggage",
                     "tracestate": "vendor=private-state", "X-User": "private-header"}
-        with patch("tatarusgate.backend.check_request_headers", wraps=check_request_headers) as received:
+        with patch.object(CatalogHandler, "do_POST", autospec=True, side_effect=CatalogHandler.do_POST) as received:
             status, _, receipt = self.post(incoming)
         self.assertEqual(status, 200)
         gateway, catalog = self.spans()
@@ -94,7 +95,7 @@ class TraceRoute(unittest.TestCase):
         self.assertEqual(digest(records[-1]), receipt)
 
         for call, event in zip(received.call_args_list, records[:2], strict=True):
-            headers = call.args[0]
+            headers = call.args[0].headers
             method = headers["Mcp-Method"]
             client, backend = clients[method], downstream[method]
             self.assertEqual(client.parent.span_id, server.context.span_id)
@@ -129,24 +130,49 @@ class TraceRoute(unittest.TestCase):
                  {"traceparent": PARENT.replace(PARENT_ID, "0" * 16)},
                  {"traceparent": "01" + PARENT[2:]}, {"traceparent": PARENT[:-2] + "zz"})
         receipts = set()
+        token = lab.issue(self.client, "invalid-context", scope="other")
         for headers in cases:
-            status, body, receipt = self.post(headers, authenticated=False)
-            self.assertEqual((status, body), (401, {"error": "invalid_token"}))
+            status, body, receipt = lab.post(self.client, self.gateway.server_port, token, CALL, headers)
+            self.assertEqual((status, body), (403, {"error": "insufficient_scope"}))
             receipts.add(receipt)
         gateway, catalog = self.spans()
         self.assertFalse(catalog)
         self.assertEqual(len(gateway), len(cases))
         self.assertEqual(len({s.context.trace_id for s in gateway}), len(cases))
-        signed = {digest(e): e for e in self.records() if e["reason"] == "invalid_token"}
+        signed = {digest(e): e for e in self.records() if e.get("txn") == "invalid-context"}
         self.assertEqual({s.attributes["tatarus.receipt_hash"] for s in gateway}, receipts)
         for span in gateway:
             record = signed[span.attributes["tatarus.receipt_hash"]]
             self.assertEqual(record["trace"], trace.format_trace_id(span.context.trace_id))
             self.assertNotIn(record["trace"], ("0" * 32, TRACE_ID))
             self.assertIsNone(span.parent)
-            self.assertEqual(span.attributes["http.response.status_code"], 401)
+            self.assertEqual(span.attributes["http.response.status_code"], 403)
+            self.assertEqual(span.attributes["user.id"], record["sub"])
+
+    def test_pre_authentication_refusals_use_local_roots_at_both_listeners(self):
+        receipts = {}
+        for port in (self.gateway.server_port, self.catalog_port):
+            for path, extra, expected in (("/unknown", {}, 404), ("/mcp/catalog", {}, 401),
+                                         ("/mcp/catalog", {"Mcp-Method": "tools/list", "mcp-method": "tools/list"}, 400)):
+                status, headers, _ = tls_request("https://127.0.0.1" + path, port, self.client / "ca.pem",
+                                                 self.client / "client", "POST", headers={"traceparent": PARENT, **extra})
+                self.assertEqual(status, expected)
+                if port == self.gateway.server_port:
+                    receipts[headers["Tatarus-Receipt"]] = expected
+        gateway, catalog = self.spans()
+        self.assertEqual((len(gateway), len(catalog)), (3, 3))
+        self.assertEqual(len({s.context.trace_id for s in (*gateway, *catalog)}), 6)
+        for span in (*gateway, *catalog):
+            self.assertIsNone(span.parent)
+            self.assertNotEqual(trace.format_trace_id(span.context.trace_id), TRACE_ID)
             self.assertNotIn("user.id", span.attributes)
-            self.assertNotIn("txn", record)
+        signed = {digest(e): e for e in self.records() if digest(e) in receipts}
+        for span in gateway:
+            receipt = span.attributes["tatarus.receipt_hash"]
+            record = signed[receipt]
+            self.assertEqual(record["trace"], trace.format_trace_id(span.context.trace_id))
+            self.assertEqual(record["status"], receipts[receipt])
+            self.assertFalse({"txn", "sub", "actor"} & record.keys())
 
     def test_authenticated_denial_preserves_parent_and_signed_identity(self):
         token = lab.issue(self.client, "restricted", scope="other")
@@ -200,6 +226,9 @@ class RecordingControls(unittest.TestCase):
                         if supplied:
                             self.assertEqual(root.trace_id, int(TRACE_ID, 16))
                             self.assertNotEqual(root.span_id, int(PARENT_ID, 16))
+                        with telemetry.http_span(trace.SpanKind.SERVER) as local:
+                            self.assertTrue(local.get_span_context().is_valid)
+                            self.assertNotEqual(local.get_span_context().trace_id, root.trace_id)
                         with telemetry.http_span(trace.SpanKind.CLIENT) as client:
                             child = client.get_span_context()
                             self.assertTrue(child.is_valid)
