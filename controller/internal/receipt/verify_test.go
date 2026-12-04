@@ -3,12 +3,19 @@ package receipt
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/iotest"
+
+	"github.com/aisecnomad/Nexus-TatarusGate/controller/internal/receipts"
 )
 
 var referenceHead = Head{
@@ -50,6 +57,36 @@ func TestVerifiesReferenceGatewayExport(t *testing.T) {
 	}
 }
 
+func TestStreamingAndKeyRingAgreeOnGatewayExport(t *testing.T) {
+	raw, key := referenceExport(t)
+	der, err := x509.MarshalPKIXPublicKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := sha256.Sum256(der)
+	ring := map[string]ed25519.PublicKey{hex.EncodeToString(id[:]): key}
+	result, err := receipts.Verify(raw, ring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := VerifyChain(iotest.OneByteReader(bytes.NewReader(raw)), key, &referenceHead)
+	if err != nil || result.Count != head.Count || result.LastHash != head.Hash {
+		t.Fatalf("key ring %+v, streaming head %+v, error %v", result, head, err)
+	}
+	unavailable := errors.New("export interrupted")
+	stream := io.MultiReader(bytes.NewReader(raw), iotest.ErrReader(unavailable))
+	if head, err := VerifyChain(stream, key, nil); head != (Head{}) || !errors.Is(err, unavailable) {
+		t.Fatalf("incomplete stream returned %+v, %v", head, err)
+	}
+	encodedSpace := append([]byte("\u00a0\n"), raw...)
+	if _, err := receipts.Verify(encodedSpace, ring); err == nil {
+		t.Fatal("key-ring verifier accepted a non-JSON Unicode separator")
+	}
+	if _, err := VerifyChain(bytes.NewReader(encodedSpace), key, nil); err == nil {
+		t.Fatal("streaming verifier accepted a non-JSON Unicode separator")
+	}
+}
+
 func TestRefusesInvalidReceiptEvidence(t *testing.T) {
 	raw, key := referenceExport(t)
 	end := bytes.LastIndexByte(raw[:len(raw)-1], '\n') + 1
@@ -66,7 +103,7 @@ func TestRefusesInvalidReceiptEvidence(t *testing.T) {
 			delete(fields, "tenant")
 			fields["unknown"] = nil
 		}),
-		"oversized line": bytes.Repeat([]byte(" "), maxLineBytes+1),
+		"oversized line": bytes.Repeat([]byte(" "), receipts.MaxLineBytes+1),
 	}
 	for name, input := range cases {
 		t.Run(name, func(t *testing.T) {

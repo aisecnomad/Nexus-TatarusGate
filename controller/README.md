@@ -18,7 +18,8 @@ shared contracts. The controller and Registry arrive in Phase 2.
 | --- | --- |
 | `internal/jcs` | Strict RFC 8785 canonicalization with bounded, duplicate-key-rejecting parsing, `rfc8785-jcs-v2` tool pinning (byte-for-byte against the pinned Nexus-Symbiote vectors), and refusal of unsafe integers and lone surrogates. |
 | `internal/dsse` | Verify-only DSSE v1 for Ed25519: distinct-signer counting, bounded envelopes, no zero-signer acceptance. |
-| `internal/receipt` | Offline verification of signed Nexus-Symbiote runtime receipt projections, including signature, chain continuity, and an optional trusted final head. |
+| `internal/receipts` | Shared runtime receipt schema, signature and chain verification, with key-ring and Merkle-root replay. |
+| `internal/receipt` | Single-key streaming interface for the shared verifier, with an optional trusted final head to detect suffix truncation. |
 
 For differential replay, `InventoryFingerprint` preserves the upstream digest of an explicit null description. Existing registration and drift checks call `HashToolDefinition`, which requires a string when a description is present. Both functions refuse unknown top-level fields. Raw JSON and typed numbers enforce the approved range before emitting canonical bytes. [Numeric decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7403249407) · [Descriptor decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
 
