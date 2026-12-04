@@ -17,7 +17,7 @@ from .oauth import ProtectedResourceHandler
 from .backend import Egress
 from .transport import TLSServer
 from .config import Snapshot
-from .protocol import MAX_BODY, TOOL, VERSION, Refusal, admission_pin, rpc
+from .protocol import TOOL, Refusal, admission_pin, check_request_headers, read_rpc
 
 
 class Node:
@@ -47,34 +47,14 @@ class Node:
         try:
             if path != "/mcp/catalog":
                 raise Refusal(404, "unknown_route")
-            for name in ("Authorization", "Content-Length", "Content-Type", "Mcp-Method",
-                         "Mcp-Name", "MCP-Protocol-Version"):
-                if len(headers.get_all(name, [])) > 1:
-                    raise Refusal(400, "ambiguous_header")
+            check_request_headers(headers)
             claims = authenticate(headers.get("Authorization", ""), peer, self.issuer)
             event.update(actor=claims["act"]["sub"], sub=claims["sub"], txn=claims["txn"])
             with evidence.transaction(self.db) as conn:
                 if conn.execute("SELECT 1 FROM revoked WHERE txn=?", (claims["txn"],)).fetchone():
                     raise Refusal(401, "revoked_or_expired")
                 self.snapshot.current(conn)
-            if "Origin" in headers:
-                raise Refusal(403, "origin_refused")
-            if headers.get("MCP-Protocol-Version") != VERSION:
-                raise Refusal(400, "protocol_version")
-            if headers.get_content_type() != "application/json" or "Transfer-Encoding" in headers:
-                raise Refusal(400, "invalid_framing")
-            length = headers.get("Content-Length", "")
-            if not length.isascii() or not length.isdecimal() or len(length) > 10:
-                raise Refusal(400, "invalid_length")
-            if int(length) > MAX_BODY:
-                raise Refusal(413, "size_limit")
-            try:
-                raw = read_request(int(length))
-            except OSError as err:
-                raise Refusal(400, "invalid_length") from err
-            if len(raw) != int(length):
-                raise Refusal(400, "invalid_length")
-            request = rpc(raw, headers)
+            request = read_rpc(read_request, headers)
             method = request["method"]
             event["method"] = method
             if method == "tools/call":

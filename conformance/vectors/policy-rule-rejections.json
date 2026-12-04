@@ -1,0 +1,29 @@
+[
+  {
+    "id": "condition-rejects-prototype-setter",
+    "rule": {
+      "id": "floor.condition",
+      "layer": "floor",
+      "effect": "forbid",
+      "when": { "__proto__": { "eq": 1 } }
+    }
+  },
+  {
+    "id": "condition-rejects-constructor",
+    "rule": {
+      "id": "floor.condition",
+      "layer": "floor",
+      "effect": "forbid",
+      "when": { "constructor": { "eq": 1 } }
+    }
+  },
+  {
+    "id": "condition-rejects-prototype",
+    "rule": {
+      "id": "floor.condition",
+      "layer": "floor",
+      "effect": "forbid",
+      "when": { "prototype": { "eq": 1 } }
+    }
+  }
+]
