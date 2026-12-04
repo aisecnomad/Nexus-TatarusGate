@@ -13,6 +13,6 @@ __pycache__/
 *.wal
 *.spool
 
-# Rust build output. Never commit it.
+# Cargo output, at the root and in any nested workspace (tools/ci/check_tracked_output.py guards the index).
 /target/
 **/target/
