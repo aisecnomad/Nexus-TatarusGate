@@ -50,9 +50,10 @@ Every decision leaves a signed, chained receipt. The controls sit outside the mo
 
 ## Why This Exists
 
-AI gateways hold provider keys, cloud credentials, and a view of every prompt — and in 2026, they were [compromised twice](docs/security-model.md#real-world-context) through their own supply chains. An AI gateway is a prime target. TatarusGate is built from that premise: **assume the model is compromised, assume any single component can be compromised**, then ask what still holds.
+AI gateways hold inference providers, cloud credentials, etc., and a view of every prompt; in 2026, they were [compromised twice](docs/security-model.md#real-world-context) through their own supply chains. 
+An AI gateway is a prime target as the primary policy enforcement point (PEP). TatarusGate is built from that premise: **assume the model is compromised; assume any single component can be compromised**.
 
-What holds: deterministic policy evaluation, cryptographic delegation, hardware-rooted key management, human approval of exact actions, signed audit trails, and a kill switch that works in under a second.
+Principles: deterministic policy evaluation, cryptographic delegation, hardware-rooted key management, human approval of high-impact actions, signed audit trails, and a kill switch.
 
 ## Architecture at a Glance
 
