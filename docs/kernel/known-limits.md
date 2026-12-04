@@ -52,9 +52,8 @@ development CA signs any pod UID, so the cap is not a security control there.
 | # | Severity | Limit | Do now | Structural fix |
 | --- | --- | --- | --- | --- |
 | M1 | Low | The client's JSON-RPC id is forwarded to the tool server unchanged. Safe only if every client session has its own upstream session; with a shared upstream session one client can cancel another's request by id. | One upstream session per client session. | Assign gateway-side ids and map them back. |
-| M2 | Low | `inputResponses` and `requestState` are forwarded as the client sent them. Replay or substitution protection rests on the tool server's own MAC. | None. | Bind them to the session in the gateway. |
 | M3 | Info | Every response-gate failure maps to `ResponseWithheld`, including cases where the call already ran. | After a forwarded call, answer with `outcome_unknown` or write the receipt first. | Distinguish the two outcomes. |
-| M4 | Info | `HeaderBindings::none()` is fail-open if a caller passes it for a tool whose schema has annotated parameters. `parse_response` checks length only after the body is in memory. | Build bindings from the pinned schema; bound the body first. | Make `none()` unavailable to tools with annotated parameters. |
+| M4 | Info | `parse_response` checks length only after the body is in memory. | Bound the body before it reaches `parse_response`. | Read the body in a bounded loop and stop at the limit. |
 | M5 | Info | Debug redaction is a convention. `Cursor`, `TraceContext` and `ModernMeta` still derive `Debug`. Implementation names reject control characters only. | Do not log these types raw. | Hand-written `Debug`; stricter name check. |
 | M6 | Info | The refusal code `-32080` lies inside MCP's reserved `-32020..-32099` range (spec issue S4). | None. | Pick a code outside the reserved range. |
 

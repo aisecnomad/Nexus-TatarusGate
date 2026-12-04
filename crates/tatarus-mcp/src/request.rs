@@ -30,9 +30,9 @@ use crate::header::{
     PROTOCOL_VERSION_HEADER, agrees, decode_mirrored, header_text, mirror, single_header,
 };
 use crate::jsonrpc::{Envelope, RequestId, parse_envelope};
-use crate::limits::{MAX_HEADER_VALUE_BYTES, MAX_PASSTHROUGH_PARAM_HEADERS};
 use crate::meta::{Cursor, ModernMeta, is_progress_token};
 use crate::method::Method;
+use crate::reply::APPROVAL_INPUT_KEY;
 use crate::revision::{Era, Revision};
 use crate::session::SessionId;
 
@@ -222,34 +222,32 @@ impl ToolsListRequest {
     }
 }
 
-/// What a modern client sends back after an "input required" result.
+/// What a modern client sends back after the gateway's "input required"
+/// result: its answer to the gateway's own approval prompt, and nothing else.
+///
+/// The gateway never relays a tool server's request for input, so no
+/// continuation that a tool server issued can come back through it. A client
+/// that sends `requestState`, or an answer to any prompt but the gateway's,
+/// is refused. The answer is for the gateway and is never forwarded.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Continuation {
-    input_responses: Option<Object>,
-    request_state: Option<String>,
+    approval_response: Object,
 }
 
 impl Continuation {
-    /// The `inputResponses` map, as sent.
+    /// The client's answer to the gateway's approval prompt, as sent. It says
+    /// what the client chose; whether the call is approved is decided from the
+    /// approval ticket and the call's digest, never from this.
     #[must_use]
-    pub const fn input_responses(&self) -> Option<&Object> {
-        self.input_responses.as_ref()
-    }
-
-    /// The `requestState`, as sent. A tool server may protect it with a MAC,
-    /// so it is carried through unchanged.
-    #[must_use]
-    pub fn request_state(&self) -> Option<&str> {
-        self.request_state.as_deref()
+    pub const fn approval_response(&self) -> &Object {
+        &self.approval_response
     }
 }
 
 impl std::fmt::Debug for Continuation {
+    // The answer is the client's text, so only its presence is shown.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Continuation")
-            .field("input_responses", &self.input_responses.is_some())
-            .field("request_state", &self.request_state.is_some())
-            .finish()
+        f.debug_struct("Continuation").finish_non_exhaustive()
     }
 }
 
@@ -409,7 +407,6 @@ impl ToolsCall {
         };
         self.approval_ticket(headers)?;
         let mut mirrored = Vec::new();
-        let mut passthrough = Vec::new();
         if self.era() == Era::Modern {
             for binding in bindings.entries() {
                 let header = single_header(headers, binding.header()).map_err(fail)?;
@@ -427,21 +424,20 @@ impl ToolsCall {
                     }
                 }
             }
-            for (name, value) in headers {
+            // A parameter header that the pinned schema does not declare
+            // mirrors nothing in the body, so nothing can be checked against
+            // it, and the tool server must not receive what policy and
+            // inspection never saw. It is refused, not dropped: a client that
+            // sends one is not following the schema it was shown.
+            for name in headers.keys() {
                 if name.as_str().starts_with(PARAM_PREFIX) && !bindings.declares(name) {
-                    if passthrough.len() >= MAX_PASSTHROUGH_PARAM_HEADERS
-                        || value.len() > MAX_HEADER_VALUE_BYTES
-                    {
-                        return Err(fail(HeaderFault::TooLong));
-                    }
-                    passthrough.push((name.clone(), value.clone()));
+                    return Err(fail(HeaderFault::Unexpected));
                 }
             }
         }
         Ok(VerifiedToolsCall {
             call: self,
             mirrored,
-            passthrough,
         })
     }
 }
@@ -454,17 +450,14 @@ impl ToolsCall {
 pub struct VerifiedToolsCall {
     call: ToolsCall,
     pub(crate) mirrored: Vec<(HeaderName, HeaderValue)>,
-    pub(crate) passthrough: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl std::fmt::Debug for VerifiedToolsCall {
-    // The mirrored headers hold argument values, and the headers passed on
-    // hold whatever the client sent, so only their counts are shown.
+    // The mirrored headers hold argument values, so only their count is shown.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VerifiedToolsCall")
             .field("call", &self.call)
             .field("mirrored", &self.mirrored.len())
-            .field("passthrough", &self.passthrough.len())
             .finish()
     }
 }
@@ -847,6 +840,38 @@ fn parse_approval_ticket(meta: &Object) -> Result<Option<TicketId>, RequestError
     Ok(ticket)
 }
 
+/// The client's answer to the gateway's approval prompt, if it sent one.
+///
+/// `requestState` is refused: the gateway keeps the state of an approval
+/// itself and gives the client none to send back. `inputResponses` may answer
+/// the gateway's own prompt and no other, because the gateway refuses every
+/// request for input that a tool server makes, so a response to any other key
+/// answers a prompt that nobody asked. A tool server that treats such a
+/// response as a person's confirmation would act as if one had been given.
+fn parse_continuation(params: &mut Object) -> Result<Option<Continuation>, RequestError> {
+    if params.remove("requestState").is_some() {
+        return Err(RequestError::BadParams);
+    }
+    let mut responses = match params.remove("inputResponses") {
+        None => return Ok(None),
+        Some(Value::Object(responses)) => responses,
+        Some(
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_),
+        ) => return Err(RequestError::BadParams),
+    };
+    let approval = responses.remove(APPROVAL_INPUT_KEY);
+    if !responses.is_empty() {
+        return Err(RequestError::BadParams);
+    }
+    match approval {
+        None => Ok(None),
+        Some(Value::Object(approval_response)) => Ok(Some(Continuation { approval_response })),
+        Some(
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_),
+        ) => Err(RequestError::BadParams),
+    }
+}
+
 fn parse_tools_call(
     id: RequestId,
     revision: Option<Revision>,
@@ -873,36 +898,7 @@ fn parse_tools_call(
         }
     };
     let continuation = if revision.era() == Era::Modern {
-        let input_responses = match params.remove("inputResponses") {
-            None => None,
-            Some(Value::Object(responses)) => Some(responses),
-            Some(
-                Value::Null
-                | Value::Bool(_)
-                | Value::Number(_)
-                | Value::String(_)
-                | Value::Array(_),
-            ) => {
-                return Err(RequestError::BadParams);
-            }
-        };
-        let request_state = match params.remove("requestState") {
-            None => None,
-            Some(Value::String(state)) => Some(state),
-            Some(
-                Value::Null
-                | Value::Bool(_)
-                | Value::Number(_)
-                | Value::Array(_)
-                | Value::Object(_),
-            ) => {
-                return Err(RequestError::BadParams);
-            }
-        };
-        (input_responses.is_some() || request_state.is_some()).then_some(Continuation {
-            input_responses,
-            request_state,
-        })
+        parse_continuation(&mut params)?
     } else {
         None
     };
