@@ -7,11 +7,33 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import jwt
+
 from tatarusgate import identity
 from tatarusgate.protocol import Refusal
 
 
 FIXTURE = Path(__file__).resolve().parents[2] / "conformance" / "vectors" / "token-profile.json"
+VALID_CASE = "valid-es256-opaque-subject"
+OMITTED = object()
+# Changes to the signed header and payload relative to the accepted case.
+CASE_CHANGES = {
+    VALID_CASE: ({}, {}),
+    "missing-client-id": ({}, {"client_id": OMITTED}),
+    "empty-client-id": ({}, {"client_id": ""}),
+    "unregistered-client-id": ({}, {"client_id": "another-client"}),
+    "email-subject": ({}, {"sub": "someone@example.test"}),
+    "named-subject": ({}, {"sub": "Example Person"}),
+    "wrong-token-type": ({"typ": "JWT"}, {}),
+    "unknown-key-id": ({"kid": "unknown-issuer-key"}, {}),
+    "unpinned-signing-key": ({}, {}),
+    "rs256-with-es256-issuer-pin": ({"alg": "RS256"}, {}),
+}
+
+
+def compact_jws(vector):
+    jws = vector["jws"]
+    return ".".join(jws[part] for part in ("protected", "payload", "signature"))
 
 
 class SignedTokenProfile(unittest.TestCase):
@@ -31,24 +53,43 @@ class SignedTokenProfile(unittest.TestCase):
         vectors = profile["vectors"]
         expectations = {vector["id"]: vector["expected_http"] for vector in vectors}
         self.assertEqual(len(expectations), len(vectors))
-        for case, status in {
-            "valid-es256-opaque-subject": 200,
-            "missing-client-id": 401,
-            "email-subject": 401,
-            "rs256-with-es256-issuer-pin": 401,
-        }.items():
-            self.assertEqual(expectations[case], status)
+        self.assertEqual(expectations,
+                         {case: 200 if case == VALID_CASE else 401 for case in CASE_CHANGES})
+        baseline_token = next(compact_jws(vector) for vector in vectors if vector["id"] == VALID_CASE)
+        baseline_header = {"alg": pin["algorithm"], "kid": pin["key_id"], "typ": "at+jwt"}
+        binding = {"issuer": registration["issuer"], "audience": registration["audience"]}
 
         # Hold the JWT clock at the corpus's verification time. Signature,
         # audience, lifetime and identity binding still use the real verifier.
         with patch("jwt.api_jwt.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime.fromtimestamp(profile["verify_at"], timezone.utc)
+            baseline_claims = jwt.decode(baseline_token, pin["public_key_pem"],
+                                         algorithms=[pin["algorithm"]], **binding)
             for vector in vectors:
                 with self.subTest(case=vector["id"]):
-                    jws = vector["jws"]
-                    token = ".".join(jws[part] for part in ("protected", "payload", "signature"))
+                    case = vector["id"]
+                    token = compact_jws(vector)
+                    header_changes, claim_changes = CASE_CHANGES[case]
+                    header = baseline_header | header_changes
+                    expected_claims = {
+                        name: value for name, value in (baseline_claims | claim_changes).items()
+                        if value is not OMITTED
+                    }
+                    self.assertEqual(jwt.get_unverified_header(token), header)
+                    key = pin["public_key_pem"]
+                    if case == "rs256-with-es256-issuer-pin":
+                        key = vector["verification_key_pem"]
+                    # Verify the fixture before testing the ingress refusal. Each
+                    # named mismatch needs a valid signature over its exact claims.
+                    signer = key
+                    if case == "unpinned-signing-key":
+                        signer = vector["fixture_signer_public_key_pem"]
+                        self.assertNotEqual(signer, key)
+                        with self.assertRaises(jwt.InvalidSignatureError):
+                            jwt.decode(token, key, algorithms=[header["alg"]], **binding)
+                    claims = jwt.decode(token, signer, algorithms=[header["alg"]], **binding)
+                    self.assertEqual(claims, expected_claims)
                     authorization = "Bearer " + token
-                    key = vector.get("verification_key_pem", pin["public_key_pem"])
                     if vector["expected_http"] == 200:
                         claims = identity.authenticate(authorization, certificate, key)
                         self.assertEqual(claims["client_id"], registration["client_id"])

@@ -94,8 +94,9 @@
       "jws": {
         "protected": "eyJhbGciOiJFUzI1NiIsImtpZCI6InJlZmVyZW5jZS1pc3N1ZXIiLCJ0eXAiOiJhdCtqd3QifQ",
         "payload": "eyJpc3MiOiJodHRwczovL2lzc3Vlci50YXRhcnVzZ2F0ZS50ZXN0IiwiYXVkIjoiaHR0cHM6Ly9nYXRld2F5LnRhdGFydXNnYXRlLnRlc3QvbWNwL2NhdGFsb2ciLCJzdWIiOiJ1c3JfN2MxZjNhOWU1YjJkNGYwOCIsImNsaWVudF9pZCI6ImNhdGFsb2ctcmVhZGVyIiwiaWF0IjoxNzk1NDc4NDAwLCJleHAiOjE3OTU0Nzg0NjAsImp0aSI6InByb2ZpbGUtZXhhbXBsZSIsInR4biI6InByb2ZpbGUtdHJlZSIsInNjb3BlIjoibWNwOmNhdGFsb2ciLCJob3BzX2xlZnQiOjAsInBvZF91aWQiOiJyZWZlcmVuY2UtcmVhZGVyLTEiLCJhY3QiOnsic3ViIjoic3BpZmZlOi8vdGF0YXJ1c2dhdGUudGVzdC9ucy9yZWZlcmVuY2Uvc2EvcmVhZGVyIn0sImNuZiI6eyJ4NXQjUzI1NiI6IllZM3pmc0M5ZTFDc1VfalIzUWttT1ZJM0xDZnBha2c5cGw0cHhnOUJxMXMifX0",
-        "signature": "oYM2a54omg9p9HcKT3s941TMK0J7e9KH4DtsQ1qztquBtRfY5RlTlJHJbPg2gg2RsM4u_454nrUUvrDSowiMPw"
-      }
+        "signature": "GlXmcIwen2deyb51uYROE7kzAIHxaeB1lLmpewA4kiSUwSVvDtl5aKB19WONRHl0EFPZLRU9XcOJNLcvi25IUg"
+      },
+      "fixture_signer_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbmH48MB5W7PhvYsz5u3H/xW79sr+\nJMbaj2J2cBjBOJN14iN2qkOhUhr/LoV98UPWJYwVmKcSegFLZ96gKE1G7Q==\n-----END PUBLIC KEY-----\n"
     },
     {
       "id": "rs256-with-es256-issuer-pin",

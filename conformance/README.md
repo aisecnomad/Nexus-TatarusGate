@@ -49,7 +49,10 @@ as the test clock and join the flattened JWS `protected`, `payload` and
 pins its algorithm and key ID. The RS256 refusal supplies the matching RSA
 verification key and keeps the issuer's ES256 algorithm pin to exercise the
 algorithm check independently. All signing keys were disposable. The reference
-gateway CI lane replays every case through its ingress verifier.
+gateway CI lane checks each case's signature and intended change before replay
+through the ingress verifier. The untrusted signer case supplies
+`fixture_signer_public_key_pem` for fixture signature verification. The ingress
+verifier uses the issuer pin.
 
 The conformance package follows the repository's MIT licence.
 
