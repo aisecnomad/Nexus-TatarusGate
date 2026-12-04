@@ -87,11 +87,25 @@ pub struct StatementSigner {
 /// one cannot have skipped the check. It says who signed and in what
 /// capacity; whether the document is acceptable (its version, its scope, its
 /// content) is for the caller to decide.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints the size of the payload and not the payload, because a
+/// payload can be a receipt or a dispatch intent and a `Debug` line ends up in
+/// logs.
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedStatement {
     payload_type: String,
     payload: Vec<u8>,
     signers: Vec<StatementSigner>,
+}
+
+impl std::fmt::Debug for VerifiedStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedStatement")
+            .field("payload_type", &self.payload_type)
+            .field("payload", &format_args!("<{} bytes>", self.payload.len()))
+            .field("signers", &self.signers)
+            .finish()
+    }
 }
 
 impl VerifiedStatement {
@@ -335,6 +349,29 @@ mod tests {
             min,
             at,
         )
+    }
+
+    #[test]
+    fn debug_output_gives_the_size_of_a_payload_and_never_the_payload() {
+        // A signed statement can be a receipt or a dispatch intent, and a
+        // `Debug` line ends up in logs.
+        let w = world();
+        let payload = [0xAB; 40];
+        let envelope = sign_with(payload_type::POLICY_BUNDLE, &payload, &[&w.alice, &w.bob]);
+        let statement = verify(&w, &envelope, Role::PolicySigner, 2, T0).unwrap();
+        for text in [format!("{statement:?}"), format!("{statement:#?}")] {
+            let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(
+                !compact
+                    .as_bytes()
+                    .windows(3)
+                    .any(|w| w[0].is_ascii_digit() && w[1] == b',' && w[2].is_ascii_digit()),
+                "{text}"
+            );
+            assert!(text.contains("<40 bytes>"), "{text}");
+            assert!(text.contains(payload_type::POLICY_BUNDLE), "{text}");
+            assert!(text.contains(w.alice.id.as_str()), "{text}");
+        }
     }
 
     #[test]

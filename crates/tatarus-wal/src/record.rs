@@ -7,6 +7,7 @@
 //! [`NodeSigner`] is the writer's side: it signs only what a replica would
 //! accept, and says why not before anything is sent.
 
+use std::fmt;
 use std::sync::Arc;
 
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
@@ -112,13 +113,29 @@ impl RecordError {
 /// A record may carry the certificate chain of the key that signed it. The
 /// chain is not part of the record's identity; it travels with the record
 /// so that a replica can attribute it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WalRecord {
     envelope: Envelope,
     kind: StatementKind,
     bytes: Vec<u8>,
     digest: Sha256Digest,
     chain: Option<Arc<NodeChain>>,
+}
+
+impl fmt::Debug for WalRecord {
+    /// Gives the size of the record's bytes and never the bytes: they are the
+    /// whole signed envelope, payload and signature included, and a `{:?}` in
+    /// a log line or a failed assertion would otherwise write them out. The
+    /// digest identifies the record without them.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalRecord")
+            .field("envelope", &self.envelope)
+            .field("kind", &self.kind)
+            .field("bytes", &format_args!("<{} bytes>", self.bytes.len()))
+            .field("digest", &self.digest)
+            .field("chain", &self.chain)
+            .finish()
+    }
 }
 
 impl PartialEq for WalRecord {

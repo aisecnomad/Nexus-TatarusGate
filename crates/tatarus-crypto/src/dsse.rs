@@ -70,7 +70,11 @@ pub const MAX_PAYLOAD_TYPE_LEN: usize = 256;
 ///
 /// Reading accepts a JSON object and nothing else. Unknown and repeated
 /// members are refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+///
+/// `Debug` prints the size of the payload and not the payload, because a
+/// payload can be a receipt or a dispatch intent and a `Debug` line ends up in
+/// logs.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Envelope {
     /// What kind of document the payload is, for example
     /// `application/vnd.in-toto+json`. It is covered by every signature.
@@ -83,8 +87,8 @@ pub struct Envelope {
     pub signatures: Vec<EnvelopeSignature>,
 }
 
-/// One signature in an [`Envelope`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One signature in an [`Envelope`]. `Debug` prints its size and not its bytes.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct EnvelopeSignature {
     /// The identifier of the key that is claimed to have signed. It is a
     /// hint for finding the key and is not itself signed: it proves nothing
@@ -93,6 +97,25 @@ pub struct EnvelopeSignature {
     /// The signature over [`pae`] of the envelope's type and payload.
     #[serde(with = "base64_standard")]
     pub sig: Vec<u8>,
+}
+
+impl std::fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Envelope")
+            .field("payload_type", &self.payload_type)
+            .field("payload", &format_args!("<{} bytes>", self.payload.len()))
+            .field("signatures", &self.signatures)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for EnvelopeSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvelopeSignature")
+            .field("keyid", &self.keyid)
+            .field("sig", &format_args!("<{} bytes>", self.sig.len()))
+            .finish()
+    }
 }
 
 /// The members of an [`Envelope`] as they are read from JSON.
@@ -337,14 +360,27 @@ pub fn sign(
 /// A value of this type exists only as the result of [`verify`]: at least one
 /// key the caller's resolver knows has signed this payload type and payload.
 /// It says who signed. Whether those signers are enough is for the caller to
-/// decide from [`VerifiedEnvelope::signers`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// decide from [`VerifiedEnvelope::signers`]. `Debug` prints the size of the
+/// payload and not the payload.
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedEnvelope {
     payload_type: String,
     payload: Vec<u8>,
     signers: BTreeSet<KeyId>,
     invalid_signatures: usize,
     unknown_keys: usize,
+}
+
+impl std::fmt::Debug for VerifiedEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedEnvelope")
+            .field("payload_type", &self.payload_type)
+            .field("payload", &format_args!("<{} bytes>", self.payload.len()))
+            .field("signers", &self.signers)
+            .field("invalid_signatures", &self.invalid_signatures)
+            .field("unknown_keys", &self.unknown_keys)
+            .finish()
+    }
 }
 
 impl VerifiedEnvelope {
@@ -531,6 +567,54 @@ mod tests {
                 payload.to_vec(),
             )
         })
+    }
+
+    /// Whether the text writes two numbers separated by a comma, which is how
+    /// a derived `Debug` writes the bytes of a `Vec<u8>`, in either layout.
+    fn prints_a_byte_list(text: &str) -> bool {
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        compact
+            .as_bytes()
+            .windows(3)
+            .any(|w| w[0].is_ascii_digit() && w[1] == b',' && w[2].is_ascii_digit())
+    }
+
+    #[test]
+    fn debug_output_gives_sizes_and_never_a_payload_or_a_signature() {
+        // The payload of a statement can be a receipt or a dispatch intent,
+        // and a `Debug` line ends up in logs.
+        let key = es256();
+        let envelope = sign(TYPE, &[0xAB; 40], &[&key]).unwrap();
+        let verified = verify(&envelope, &resolver(&[&key]), LIMIT).unwrap();
+        let sig_bytes = format!("<{} bytes>", envelope.signatures[0].sig.len());
+        let signature = &envelope.signatures[0];
+        for text in [
+            format!("{envelope:?}"),
+            format!("{envelope:#?}"),
+            format!("{verified:?}"),
+            format!("{verified:#?}"),
+            format!("{signature:?}"),
+        ] {
+            assert!(!prints_a_byte_list(&text), "{text}");
+        }
+        for text in [format!("{envelope:?}"), format!("{verified:?}")] {
+            assert!(text.contains("<40 bytes>"), "{text}");
+        }
+        assert!(format!("{signature:?}").contains(&sig_bytes));
+        // What identifies the document is still there to read.
+        assert!(format!("{envelope:?}").contains(TYPE));
+        assert!(format!("{envelope:?}").contains(key.key_id().as_str()));
+        let verified_text = format!("{verified:?}");
+        assert!(verified_text.contains(TYPE), "{verified_text}");
+        assert!(
+            verified_text.contains(key.key_id().as_str()),
+            "{verified_text}"
+        );
+        assert!(
+            verified_text.contains("invalid_signatures: 0"),
+            "{verified_text}"
+        );
+        assert!(verified_text.contains("unknown_keys: 0"), "{verified_text}");
     }
 
     #[test]

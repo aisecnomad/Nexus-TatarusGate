@@ -388,6 +388,55 @@ fn an_envelope_with_a_payload_too_large_for_a_statement_is_refused() {
     assert_eq!(error.reason(), Reason::TooLarge);
 }
 
+/// Whether `{:?}` or `{:#?}` of a value holds a list of byte values, which is
+/// how a derived `Debug` writes a `Vec<u8>`.
+fn prints_a_byte_list(value: &dyn std::fmt::Debug) -> bool {
+    [format!("{value:?}"), format!("{value:#?}")]
+        .iter()
+        .any(|text| {
+            let squeezed: String = text.split_whitespace().collect();
+            squeezed
+                .as_bytes()
+                .windows(3)
+                .any(|w| w[0].is_ascii_digit() && w[1] == b',' && w[2].is_ascii_digit())
+        })
+}
+
+#[test]
+fn debug_output_gives_the_size_of_a_record_and_never_its_bytes() {
+    let pki = hardware();
+    let node = pki.node(&engine());
+    // `Pki::sign` attaches the chain, so the certificates are in the output too.
+    let record = pki.sign(&node, &Statement::Intent(intent(&engine(), 1, NOW)));
+    assert!(record.chain().is_some());
+    let size = record.canonical_bytes().len();
+    assert!(size > 100, "a derived Debug would print {size} numbers");
+
+    for text in [format!("{record:?}"), format!("{record:#?}")] {
+        assert!(text.contains(&format!("<{size} bytes>")), "{text}");
+        // What identifies the record is still shown.
+        assert!(text.contains(&record.digest().to_hex()), "{text}");
+        assert!(text.contains(payload_type::DISPATCH_INTENT), "{text}");
+        assert!(text.contains("kind: DispatchIntent"), "{text}");
+        assert!(text.contains("chain: Some("), "{text}");
+    }
+    assert!(!prints_a_byte_list(&record));
+
+    // A record that has been verified holds the same bytes, and so does a log entry.
+    let key = certified(&pki, &node);
+    let verified = record.verify(&key).unwrap();
+    assert!(!prints_a_byte_list(&verified));
+    let entry = tatarus_wal::framed::LogEntry {
+        seq: 7,
+        bytes: record.canonical_bytes().to_vec(),
+    };
+    assert!(!prints_a_byte_list(&entry));
+    assert_eq!(
+        format!("{entry:?}"),
+        format!("LogEntry {{ seq: 7, bytes: <{size} bytes> }}")
+    );
+}
+
 // ---- Verification ---------------------------------------------------------
 
 fn certified(pki: &Pki, node: &crate::common::Node) -> tatarus_trust::CertifiedKey {

@@ -314,12 +314,23 @@ pub struct OpenReport {
 }
 
 /// One record read from the log.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LogEntry {
     /// The sequence number of the record, counted from 1.
     pub seq: u64,
     /// The record.
     pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for LogEntry {
+    /// Gives the size of the record and never its bytes, which are a whole
+    /// signed envelope.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogEntry")
+            .field("seq", &self.seq)
+            .field("bytes", &format_args!("<{} bytes>", self.bytes.len()))
+            .finish()
+    }
 }
 
 /// What is known about one segment file.
