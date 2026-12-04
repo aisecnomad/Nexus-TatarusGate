@@ -23,7 +23,7 @@ from .config import sign
 from .identity import ACTOR, AUDIENCE, CLIENT, EGRESS, ISSUER, LEAF_AUDIENCE, POD, thumbprint
 from .oauth import CATALOG_SCOPE
 from .policy import FLOOR, TEAM
-from .protocol import TOOL, VERSION, descriptor_pin, digest
+from .protocol import TOOL, VERSION, admission_pin, digest
 
 PEM = serialization.Encoding.PEM
 
@@ -62,6 +62,7 @@ def certificate(name, key, authority, ca_key, ca=False, sans=(), usage=None):
 
 
 def init(root):
+    pin = admission_pin(TOOL)
     root.mkdir(mode=0o700)  # Exclusive creation protects an existing rig.
     node, client = root / "node", root / "client"
     node.mkdir(mode=0o700)
@@ -95,7 +96,7 @@ def init(root):
     (root / "audit.pub").write_bytes(pub(signer))
     write_secret(node / "arguments.key", os.urandom(32))
     payload = {"route": "/mcp/catalog", "generation": 1, "expires": int(time.time()) + 86400,
-               "floor": digest(FLOOR), "team": TEAM, "pin": descriptor_pin(TOOL), "backend": backend_pin}
+               "floor": digest(FLOOR), "team": TEAM, "pin": pin, "backend": backend_pin}
     signatures = []
     for i in (1, 2):
         reviewer = ed25519.Ed25519PrivateKey.generate()

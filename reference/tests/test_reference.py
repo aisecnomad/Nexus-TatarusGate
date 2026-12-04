@@ -24,7 +24,7 @@ from tatarusgate.gateway import Node, Server
 from tatarusgate.backend import CatalogServer
 from tatarusgate.identity import AUDIENCE
 from tatarusgate.policy import Policy
-from tatarusgate.protocol import MAX_BODY, TOOL, Refusal, descriptor_pin, digest, parse
+from tatarusgate.protocol import MAX_BODY, TOOL, Refusal, admission_pin, descriptor_pin, digest, parse
 
 CALL = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": TOOL["name"], "arguments": {"protocol": "MCP"}}}
@@ -33,8 +33,44 @@ CALL = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 class Contracts(unittest.TestCase):
     def test_upstream_pins(self):
         fixture = Path(__file__).resolve().parents[1] / "fixtures/symbiote-pins.json"
-        for vector in json.loads(fixture.read_bytes())["vectors"]:
-            self.assertEqual(descriptor_pin(vector["descriptor"]), vector["pin"])
+        sample = json.loads(fixture.read_bytes())
+        path = fixture.parent / sample["shared_fixture"]
+        contents = path.read_bytes()
+        self.assertEqual((path.parent / "SHA256SUMS").read_text(),
+                         hashlib.sha256(contents).hexdigest() + "  vectors.json\n")
+        contract = json.loads(contents)
+        for field in ("repository", "commit", "profile"):
+            self.assertEqual(sample[field], contract[field])
+        accepted = []
+        for vector in contract["vectors"]:
+            with self.subTest(case=vector["id"]):
+                if "pin" in vector:
+                    self.assertEqual(descriptor_pin(vector["descriptor"]), vector["pin"])
+                    accepted.append({"descriptor": vector["descriptor"], "pin": vector["pin"]})
+                else:
+                    self.assertIn("upstream_error", vector)
+                    with self.assertRaises(Refusal) as exc:
+                        descriptor_pin(vector["descriptor"])
+                    self.assertEqual((exc.exception.status, exc.exception.reason), (403, "invalid_descriptor"))
+                if "pin" in vector and vector["descriptor"].get("description", "") is not None:
+                    self.assertEqual(admission_pin(vector["descriptor"]), vector["pin"])
+                else:
+                    with self.assertRaises(Refusal) as exc:
+                        admission_pin(vector["descriptor"])
+                    self.assertEqual((exc.exception.status, exc.exception.reason), (403, "invalid_descriptor"))
+        for vector in sample["vectors"]:
+            self.assertIn(vector, accepted)
+
+    def test_registration_rejects_invalid_descriptors_before_writing_trust_material(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for index, change in enumerate(({"description": None}, {"uncovered": True})):
+                root = Path(directory) / f"rig-{index}"
+                with self.subTest(change=change), patch("tatarusgate.lab.TOOL", {**TOOL, **change}):
+                    with self.assertRaises(Refusal) as refusal:
+                        lab.init(root)
+                    self.assertEqual((refusal.exception.status, refusal.exception.reason),
+                                     (403, "invalid_descriptor"))
+                    self.assertFalse(root.exists())
 
     def test_descriptor_extensions(self):
         for change in ({"undocumented": "new"}, {"title": 1}, {"_meta": []}, {"annotations": False}):
@@ -262,6 +298,35 @@ class Gateway(unittest.TestCase):
         self.addCleanup(setattr, egress, "expected", egress.expected)
         egress.expected = "unrecognized"
         self.assertEqual(self.post()[1], {"error": "backend_pin_mismatch"})
+
+    def test_inventory_fingerprint_alone_cannot_authorize_a_live_call(self):
+        observed = {**TOOL, "description": None}
+        node = self.server.node
+        with (
+            patch("tatarusgate.gateway.TOOL", observed),
+            patch.object(node, "pin", descriptor_pin(observed)),
+            patch.object(node.egress, "forward") as forward,
+        ):
+            status, reply, receipt = self.post()
+            self.assertEqual((status, reply), (403, {"error": "invalid_descriptor"}))
+            self.assertFalse(self.last_receipt(receipt)[1]["admitted"])
+            forward.assert_not_called()
+
+    def test_live_descriptor_refusal_is_signed_before_tool_dispatch(self):
+        listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        egress = self.server.node.egress
+        for change in ({"description": None}, {"uncovered": True}):
+            for request in (listing, CALL):
+                with (
+                    self.subTest(change=change, method=request["method"]),
+                    patch("tatarusgate.backend.TOOL", {**TOOL, **change}),
+                    patch.object(egress, "send", wraps=egress.send) as sends,
+                ):
+                    status, reply, receipt = self.post(body=json.dumps(request).encode())
+                    self.assertEqual((status, reply), (403, {"error": "invalid_descriptor"}))
+                    event, wire = self.last_receipt(receipt)
+                    self.assertEqual((event["method"], wire["admitted"]), (request["method"], False))
+                    self.assertEqual([call.args[0]["method"] for call in sends.call_args_list], ["tools/list"])
 
     def test_upstream_refusal_and_outage(self):
         wrong_issuer = ec.generate_private_key(ec.SECP256R1()).public_key()

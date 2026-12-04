@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from .identity import EGRESS, LEAF_AUDIENCE, LEAF_ISSUER, authenticate, thumbprint
-from .protocol import CATALOG, MAX_BODY, TOOL, VERSION, Refusal, descriptor_pin, parse, rpc
+from .protocol import CATALOG, MAX_BODY, TOOL, VERSION, Refusal, admission_pin, parse, rpc
 from .transport import TLSServer
 from .oauth import CATALOG_SCOPE, ProtectedResourceHandler
 
@@ -78,7 +78,7 @@ class Egress:
     def forward(self, request, pin, mint):
         listing = self.send({"jsonrpc": "2.0", "id": request["id"], "method": "tools/list"}, mint)
         tools = listing.get("tools")
-        if not isinstance(tools, list) or len(tools) != 1 or descriptor_pin(tools[0]) != pin:
+        if not isinstance(tools, list) or len(tools) != 1 or admission_pin(tools[0]) != pin:
             raise Refusal(403, "tool_pin_mismatch")
         if request["method"] == "tools/list":
             return {"tools": [TOOL]}
