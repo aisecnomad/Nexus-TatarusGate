@@ -1,10 +1,18 @@
 # Nexus TatarusGate
 
+<p align="center">
+  <img src="docs/images/hero-gate.jpg" alt="Nexus TatarusGate — Open-Source Security Gateway for AI Agents" width="100%"/>
+</p>
+
 > **Status: design stage.** This repository currently describes the specified target architecture. Nothing has been released: there is no container image, Helm chart, package or `tatarusctl` binary yet, and no control described here counts as implemented until its acceptance evidence is linked. Work in progress is coordinated in the [Coordination Merge Ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
 
 **A security gateway for AI agents.** TatarusGate sits between your agents and everything they reach — models, tools, other agents, memory, and the outside world — and enforces deterministic security controls that no prompt can override.
 
 Agents get hijacked. Models get talked into things. TatarusGate ensures that when they do, the blast radius is bounded: every tool call carries a scoped, short-lived token; every high-impact action waits for a human signature; every decision leaves a signed, chained receipt. The controls that matter live outside the model, where an injection cannot reach them.
+
+<p align="center">
+  <img src="docs/images/hero-dashboard.jpg" alt="TatarusGate Dashboard — CLI, Monitoring, and Threat Detection" width="100%"/>
+</p>
 
 ---
 
@@ -16,22 +24,13 @@ What holds: deterministic policy evaluation, cryptographic delegation, hardware-
 
 ## Architecture at a Glance
 
-```
-                    ┌─────────────────────────────────────────────┐
-                    │              TatarusGate                     │
-  Agents ──────►   │                                              │
-                    │  ┌──────────┐  ┌────────┐  ┌────────────┐  │   ──────► Models
-  Users  ──────►   │  │  Engine   │  │ Token  │  │ Revocation │  │   ──────► Tools
-                    │  │ (Cedar   │  │Service │  │  Service   │  │   ──────► Other Agents
-  Partners ────►   │  │  Policy)  │  │        │  │            │  │   ──────► Memory
-                    │  └──────────┘  └────────┘  └────────────┘  │   ──────► External APIs
-                    │  ┌──────────┐  ┌────────┐  ┌────────────┐  │
-                    │  │Inspection│  │ Human  │  │  Registry  │  │
-                    │  │ Pipeline │  │Approval│  │ & Supply   │  │
-                    │  │(Fast+Deep)  │        │  │  Chain     │  │
-                    │  └──────────┘  └────────┘  └────────────┘  │
-                    └─────────────────────────────────────────────┘
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-overview.svg"/>
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/architecture-overview.svg"/>
+    <img src="docs/images/architecture-overview.svg" alt="TatarusGate Architecture Overview" width="100%"/>
+  </picture>
+</p>
 
 Every request passes through an **eight-gate lifecycle**: authenticate, verify tokens, admit, validate, authorize, inspect, preview/approve/dispatch, inspect/record response. Each gate is a deterministic check. A failure at any gate is a deny.
 
@@ -68,20 +67,25 @@ High-impact actions always require confirmation from a gateway or boundary sidec
 
 ## The Eight-Gate Request Lifecycle
 
-```
-Request ──► Gate 1: Authenticate (mTLS / OAuth)
-         ──► Gate 2: Verify delegation token (revocation check)
-         ──► Gate 3: Admit (rate limits, budgets, identity-keyed caps)
-         ──► Gate 4: Validate (schema, size, pin check)
-         ──► Gate 5: Authorize (Cedar policy evaluation)
-         ──► Gate 6: Inspect request (fast path → deep path → risk router)
-         ──► Gate 7: Preview / Approve / Dispatch (human approval if required)
-         ──► Gate 8: Inspect response + Record receipt
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/eight-gate-lifecycle.svg"/>
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/eight-gate-lifecycle.svg"/>
+    <img src="docs/images/eight-gate-lifecycle.svg" alt="The Eight-Gate Request Lifecycle" width="100%"/>
+  </picture>
+</p>
 
 A failure at any gate returns a deny. An error in policy evaluation is a deny. There is no fallback to permissive.
 
 ## Delegation Model
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/delegation-model.svg"/>
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/delegation-model.svg"/>
+    <img src="docs/images/delegation-model.svg" alt="Delegation Model — RFC 8693 Token Exchange" width="100%"/>
+  </picture>
+</p>
 
 Every agent-to-agent or agent-to-tool call uses [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange. Each hop narrows authority — never widens it.
 
