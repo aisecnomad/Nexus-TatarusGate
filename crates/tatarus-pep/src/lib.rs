@@ -68,17 +68,18 @@
 //!    can still send or return either without this crate. What the types
 //!    make hard is doing so by mistake.
 //! 6. **Nothing reserved is forgotten silently.** Once gate 3 has reserved
-//!    budget, every result says what to do with it: see [`Budget`] and
-//!    [`Paused::release`]. Once the Engine has opened an operation, every
-//!    ending that the Engine did not decide names it and how it ended: see
-//!    [`Refused::operation`]. A step or a forward that is dropped before the
-//!    call ended, as a cancelled future drops it, hands what it owed to the
-//!    [`OrphanSink`] the adapter named: see [`Reserved::watched`] and
-//!    [`Orphan`]. A step given up on purpose returns the same debt: see
-//!    [`Admitted::abandon`]. One dropped with no sink, or with a sink that
-//!    could not take the debt, is counted by [`abandoned`], and so is a
-//!    refusal or a pause whose reservation nobody read. A value passed to
-//!    [`std::mem::forget`] escapes both.
+//!    budget, every result says what to do with it: see [`Budget`]. Once
+//!    the Engine has opened an operation, every ending that the Engine did
+//!    not decide names it and how it ended: see [`Refused::operation`]. The
+//!    adapter takes that debt from a result once, with
+//!    [`Refused::take_debt`] or [`Paused::take_debt`], and a step given up
+//!    on purpose returns it: see [`Admitted::abandon`]. A step, a forward,
+//!    or a result whose debt was not taken, that is dropped as a cancelled
+//!    future drops it, hands what it owed to the [`OrphanSink`] the adapter
+//!    named: see [`Reserved::watched`] and [`Orphan`]. One dropped with no
+//!    sink, or with a sink that could not take the debt, is counted by
+//!    [`abandoned`]. A value passed to [`std::mem::forget`] escapes both,
+//!    and so does a debt the adapter took and then lost.
 //!
 //! # Where the specification leaves a choice
 //!

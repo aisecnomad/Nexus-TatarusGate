@@ -23,7 +23,7 @@ use tatarus_core::{Outcome, Reason, Refusal, Stage};
 use tatarus_pep::{
     AdmissionAnswer, Admitted, Answered, Budget, Call, CallTag, Completion, Dispatched,
     EngineAnswer, EngineReply, Forward, Freshness, Orphan, OrphanSink, Pending, PortFailure,
-    Reserved, ResponseAnswer, ResponseReply, RouteRules, TokenAnswer, Verdict, abandoned,
+    Refused, Reserved, ResponseAnswer, ResponseReply, RouteRules, TokenAnswer, Verdict, abandoned,
     authenticate,
 };
 
@@ -242,65 +242,185 @@ fn a_dropped_call_tells_its_sink_once_and_a_finished_call_tells_it_nothing() {
     let given_up = cleared(step, harmless_tool()).abandon();
     assert_owes(&given_up, "cleared", tag, release, not_sent, true);
 
-    let failed_rules = reserved(&call, &sink)
-        .route_rules(Ok(RouteRules::Fail))
-        .unwrap_err();
-    assert_eq!(failed_rules.budget(), release);
-
-    let engine_answers: [(&str, Result<EngineAnswer<&'static str>, PortFailure>); 4] = [
-        ("Engine down", Err(PortFailure::Unavailable)),
-        ("Engine unreadable", Err(PortFailure::Malformed)),
-        (
-            "Engine refusal",
-            Ok(EngineAnswer::Refuse(Refusal::new(
-                Reason::PolicyDenied,
-                Stage::Authorize,
-            ))),
-        ),
-        (
-            "Engine pause",
-            Ok(EngineAnswer::Pause(Pending {
-                refusal: Refusal::new(Reason::ApprovalRequired, Stage::Dispatch),
-                ticket: ticket(),
-            })),
-        ),
-    ];
-    for (name, answer) in engine_answers {
+    // A watched call that ends in a refusal. The debt is in the refusal.
+    // Taken, it is the adapter's: it is handed over once, and the sink
+    // hears nothing. Left, the sink is told the same when the refusal is
+    // dropped, as a cancelled wait drops it.
+    let not_sent = Some(Outcome::NotSent);
+    let unknown = Some(Outcome::Unknown);
+    let after_engine = |answer: Result<EngineAnswer<&'static str>, PortFailure>,
+                        crossed: bool,
+                        now: Result<_, PortFailure>| {
         let step = admitted(&call, &sink);
+        let tag = step.tag();
         let reply = answer.map(|answer| EngineReply {
-            tag: echo(step.tag()),
+            tag: if crossed { not_echo(tag) } else { echo(tag) },
             answer,
         });
+        match engine_then(step, reply, now) {
+            Verdict::Refuse(refused) => (Some(tag), refused),
+            other @ (Verdict::Forward(_) | Verdict::Pause(_)) => panic!("not refused: {other:?}"),
+        }
+    };
+    type Refusing<'a> = Box<dyn Fn() -> (Option<CallTag>, Refused) + 'a>;
+    let fresh = || copy_in(Freshness::Fresh);
+    let refusals: [(&str, Refusing<'_>, Budget, Option<Outcome>, bool); 9] = [
+        (
+            "route rules",
+            // The step that gives out the tag does not exist yet.
+            Box::new(|| {
+                let refused = reserved(&call, &sink).route_rules(Ok(RouteRules::Fail));
+                (None, refused.unwrap_err())
+            }),
+            release,
+            None,
+            false,
+        ),
+        (
+            "Engine down",
+            Box::new(|| after_engine(Err(PortFailure::Unavailable), false, fresh())),
+            release,
+            not_sent,
+            false,
+        ),
+        (
+            "Engine unreadable",
+            Box::new(|| after_engine(Err(PortFailure::Malformed), false, fresh())),
+            release,
+            not_sent,
+            false,
+        ),
+        (
+            // The Engine decided, so it already knows how the call ended.
+            "Engine refusal",
+            Box::new(|| {
+                let refusal = Refusal::new(Reason::PolicyDenied, Stage::Authorize);
+                after_engine(Ok(EngineAnswer::Refuse(refusal)), false, fresh())
+            }),
+            release,
+            None,
+            false,
+        ),
+        (
+            "a reply about another call",
+            Box::new(|| after_engine(Ok(allow(harmless_tool())), true, fresh())),
+            release,
+            not_sent,
+            false,
+        ),
+        (
+            // The Engine opened an operation, and the node may no longer act.
+            "an allow the node may not act on",
+            Box::new(|| {
+                let down = Err(PortFailure::Unavailable);
+                after_engine(Ok(allow(dangerous_tool())), false, down)
+            }),
+            release,
+            not_sent,
+            true,
+        ),
+        (
+            "not sent",
+            Box::new(|| {
+                let (tag, step) = dispatched(&call, &sink);
+                (Some(tag), step.not_sent())
+            }),
+            release,
+            not_sent,
+            true,
+        ),
+        (
+            "no answer",
+            Box::new(|| {
+                let (tag, step) = dispatched(&call, &sink);
+                (Some(tag), step.no_answer())
+            }),
+            hold,
+            unknown,
+            true,
+        ),
+        (
+            "no reply at gate 8",
+            Box::new(|| {
+                let (tag, step) = answered(&call, &sink);
+                match step.record::<&str>(Err(PortFailure::DeadlineExceeded)) {
+                    Completion::Withhold(refused) => (Some(tag), refused),
+                    Completion::Deliver(delivery) => panic!("delivered: {delivery:?}"),
+                }
+            }),
+            hold,
+            unknown,
+            true,
+        ),
+    ];
+    for (name, refusing, budget, outcome, named) in &refusals {
+        let (budget, outcome, named) = (*budget, *outcome, *named);
+
+        let (tag, mut refused) = refusing();
+        let debt = refused.take_debt().unwrap();
+        assert_owes(
+            &debt,
+            name,
+            tag.unwrap_or(debt.tag()),
+            budget,
+            outcome,
+            named,
+        );
+        // The refusal says the same as its debt, before and after.
+        assert_eq!(refused.budget(), budget, "{name}");
+        assert_eq!(refused.outcome(), outcome, "{name}");
+        assert_eq!(refused.operation(), debt.operation(), "{name}");
+        assert_eq!(refused.take_debt(), None, "{name}: a debt is taken once");
+        drop(refused);
+        assert_eq!(take(&told), [], "{name}: a debt that was taken was told");
+
+        let (tag, refused) = refusing();
+        // Reading a refusal does not take its debt.
+        let _ = (refused.refusal(), refused.decider(), refused.budget());
+        drop(refused);
+        let orphans = take(&told);
+        assert_eq!(orphans.len(), 1, "{name}: {orphans:?}");
+        let tag = tag.unwrap_or(orphans[0].tag());
+        assert_owes(&orphans[0], name, tag, budget, outcome, named);
+        // The sink is told exactly what the adapter would have taken.
+        assert_eq!(
+            (
+                orphans[0].budget(),
+                orphans[0].outcome(),
+                orphans[0].operation()
+            ),
+            (debt.budget(), debt.outcome(), debt.operation()),
+            "{name}"
+        );
+    }
+
+    // The same for a call the Engine holds for approval.
+    let pause = || {
+        let step = admitted(&call, &sink);
+        let tag = step.tag();
+        let pending = Pending {
+            refusal: Refusal::new(Reason::ApprovalRequired, Stage::Dispatch),
+            ticket: ticket(),
+        };
+        let reply = reply(&step, EngineAnswer::Pause(pending));
         match engine_then(step, reply, copy_in(Freshness::Fresh)) {
-            Verdict::Refuse(refused) => assert_eq!(refused.budget(), release, "{name}"),
-            Verdict::Pause(paused) => assert_eq!(paused.release(), RESERVATION, "{name}"),
-            Verdict::Forward(forward) => panic!("{name}: forwarded {forward:?}"),
+            Verdict::Pause(paused) => (tag, paused),
+            other @ (Verdict::Forward(_) | Verdict::Refuse(_)) => panic!("not paused: {other:?}"),
         }
-    }
+    };
+    let (tag, mut paused) = pause();
+    assert_eq!(paused.release(), RESERVATION);
+    let debt = paused.take_debt().unwrap();
+    assert_owes(&debt, "pause", tag, release, None, false);
+    assert_eq!(paused.take_debt(), None, "a debt is taken once");
+    drop(paused);
+    assert_eq!(take(&told), []);
+    let (tag, paused) = pause();
+    drop(paused);
+    assert_told(&told, "pause", tag, release, None, false);
 
-    // A reply about another call, and an allow the node may no longer act on.
-    let step = admitted(&call, &sink);
-    let crossed = Ok(EngineReply {
-        tag: not_echo(step.tag()),
-        answer: allow(harmless_tool()),
-    });
-    match engine_then(step, crossed, copy_in(Freshness::Fresh)) {
-        Verdict::Refuse(refused) => assert_eq!(refused.budget(), release),
-        other @ (Verdict::Forward(_) | Verdict::Pause(_)) => panic!("crossed: {other:?}"),
-    }
-    let step = admitted(&call, &sink);
-    let allowed = reply(&step, allow(dangerous_tool()));
-    match engine_then(step, allowed, Err(PortFailure::Unavailable)) {
-        Verdict::Refuse(refused) => {
-            assert_eq!(refused.refusal().reason, Reason::StaleFreshness);
-            assert_eq!(refused.budget(), release);
-        }
-        other @ (Verdict::Forward(_) | Verdict::Pause(_)) => panic!("stale: {other:?}"),
-    }
-
-    assert_eq!(dispatched(&call, &sink).1.not_sent().budget(), release);
-    assert_eq!(dispatched(&call, &sink).1.no_answer().budget(), hold);
-
+    // A released response, and a response the Engine withheld and settled,
+    // owe nothing.
     let (_, step) = answered(&call, &sink);
     let released = Ok(ResponseReply {
         tag: echo(step.tag()),
@@ -312,8 +432,16 @@ fn a_dropped_call_tells_its_sink_once_and_a_finished_call_tells_it_nothing() {
         Completion::Withhold(refused) => panic!("withheld: {refused:?}"),
     }
     let (_, step) = answered(&call, &sink);
-    match step.record::<&str>(Err(PortFailure::DeadlineExceeded)) {
-        Completion::Withhold(refused) => assert_eq!(refused.budget(), hold),
+    let withheld = Ok(ResponseReply::<&str> {
+        tag: echo(step.tag()),
+        operation: step.operation().clone(),
+        answer: ResponseAnswer::Withhold,
+    });
+    match step.record(withheld) {
+        Completion::Withhold(mut refused) => {
+            assert_eq!(refused.budget(), Budget::Settled(RESERVATION));
+            assert_eq!(refused.take_debt(), None);
+        }
         Completion::Deliver(delivery) => panic!("delivered: {delivery:?}"),
     }
 
@@ -337,11 +465,19 @@ fn a_dropped_call_tells_its_sink_once_and_a_finished_call_tells_it_nothing() {
     assert_eq!(take(&told).len(), 1, "one call is reported once");
     assert_eq!(abandoned(), 0);
 
-    // ---- What is still counted.
+    // ---- What escapes, and what is still counted.
 
-    // A result has no sink. A refusal of a watched call whose reservation
-    // nobody read is counted, and the sink hears nothing.
-    drop(dispatched(&call, &sink).1.no_answer());
+    // A debt the adapter took is the adapter's. If it loses it, no sink is
+    // told and nothing is counted: this crate no longer holds it.
+    let mut refused = dispatched(&call, &sink).1.no_answer();
+    drop(refused.take_debt());
+    drop(refused);
+    assert_eq!(take(&told), []);
+    assert_eq!(abandoned(), 0);
+
+    // A refusal of a call that nobody watches has no sink. Dropped with its
+    // debt untaken, it is counted.
+    drop(forward_to(harmless_tool()).dispatch().1.no_answer());
     assert_eq!(take(&told), []);
     assert_eq!(abandoned(), 1);
 
@@ -392,4 +528,9 @@ fn a_dropped_call_tells_its_sink_once_and_a_finished_call_tells_it_nothing() {
     });
     assert!(worker.join().is_err());
     assert_eq!(abandoned(), 6);
+
+    // A refusal whose sink cannot take the debt is counted like a step.
+    drop(dispatched(&call, &closed).1.no_answer());
+    assert_eq!(take_tags(&returned).len(), 1);
+    assert_eq!(abandoned(), 7);
 }

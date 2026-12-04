@@ -374,12 +374,14 @@ fn the_public_functions_are_exactly_these() {
         "verdict::Forward::watched",
         "verdict::Paused::refusal",
         "verdict::Paused::release",
+        "verdict::Paused::take_debt",
         "verdict::Paused::ticket",
         "verdict::Refused::budget",
         "verdict::Refused::decider",
         "verdict::Refused::operation",
         "verdict::Refused::outcome",
         "verdict::Refused::refusal",
+        "verdict::Refused::take_debt",
     ];
     assert_eq!(public_functions(), expected);
 }
@@ -392,7 +394,8 @@ fn the_trait_implementations_are_exactly_these() {
     // every type, so that a new one is a decision.
     let expected = [
         "call: fmt::Debug for PresentedToken",
-        "obligation: Drop for Obligation",
+        "obligation: fmt::Debug for Debt",
+        "obligation: Drop for Debt",
         "obligation: fmt::Debug for Duty",
         "obligation: Drop for Duty",
         "pipeline: fmt::Debug for Ruling",
@@ -507,13 +510,14 @@ fn nothing_outside_the_crate_can_build_or_open_a_value_that_carries_a_guarantee(
         ("Cleared", 8),
         ("Forward", 3),
         ("InFlight", 6),
-        ("Ended", 5),
+        ("Ended", 6),
         ("Dispatched", 1),
         ("Answered", 1),
         ("Delivery", 3),
         ("Refused", 6),
         ("Paused", 4),
-        ("Obligation", 1),
+        ("Debtor", 3),
+        ("Owed", 2),
         ("Duty", 2),
         ("Orphan", 5),
         ("Watch", 2),
@@ -553,7 +557,7 @@ fn the_types_that_carry_a_guarantee_derive_exactly_this() {
     // A step, a forward, a result or a debt that could be cloned would let
     // one call be continued, ended or paid twice, and one with a default
     // could be made from nothing. A tag is a number and may be copied.
-    let expected: [(&str, &[&str]); 21] = [
+    let expected: [(&str, &[&str]); 23] = [
         (
             "CallTag",
             &["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"],
@@ -573,7 +577,9 @@ fn the_types_that_carry_a_guarantee_derive_exactly_this() {
         ("Delivery", &[]),
         ("Refused", &["Debug"]),
         ("Paused", &["Debug"]),
-        ("Obligation", &["Debug"]),
+        ("Debtor", &[]),
+        ("Owed", &[]),
+        ("Debt", &[]),
         ("Duty", &[]),
         ("Handoff", &[]),
         ("Orphan", &["Debug", "PartialEq", "Eq"]),

@@ -1,5 +1,5 @@
-//! A value that is dropped while it holds a reservation nobody has read is
-//! counted.
+//! A value that is dropped while it holds a reservation nobody has taken on
+//! is counted.
 //!
 //! The counter is process-wide, so this file holds one test and nothing
 //! else: no other test runs in this process to move the count.
@@ -203,7 +203,7 @@ fn refusals_that_owe(call: &Call<'_>) -> Vec<(&'static str, Refused, Budget)> {
 }
 
 #[test]
-fn only_a_value_dropped_with_an_unread_reservation_is_counted() {
+fn only_a_value_dropped_with_a_debt_nobody_took_is_counted() {
     let call = ordinary_call();
     assert_eq!(abandoned(), 0);
 
@@ -216,6 +216,9 @@ fn only_a_value_dropped_with_an_unread_reservation_is_counted() {
             .token(Some(Ok(TokenAnswer::Valid(facts()))))
             .unwrap(),
     );
+    let mut early = authenticate(&call).unwrap().token(None).unwrap_err();
+    assert_eq!(early.budget(), Budget::Untouched);
+    assert_eq!(early.take_debt(), None);
     drop(authenticate(&call).unwrap().token(None).unwrap_err());
     assert_eq!(abandoned(), 0);
 
@@ -227,12 +230,22 @@ fn only_a_value_dropped_with_an_unread_reservation_is_counted() {
     let given_up = cleared(admitted(&call), harmless_tool()).abandon();
     assert_eq!(given_up.budget(), release);
     assert_eq!(given_up.operation(), Some(&operation()));
-    for (name, refused, budget) in refusals_that_owe(&call) {
+    for (name, mut refused, budget) in refusals_that_owe(&call) {
+        // The debt says what the refusal says and is handed over once. A
+        // refusal whose debt was taken owes nothing when it is dropped.
+        let debt = refused.take_debt().unwrap();
+        assert_eq!(debt.budget(), budget, "{name}");
+        assert_eq!(debt.outcome(), refused.outcome(), "{name}");
+        assert_eq!(debt.operation(), refused.operation(), "{name}");
         assert_eq!(refused.budget(), budget, "{name}");
+        assert_eq!(refused.take_debt(), None, "{name}");
         drop(refused);
     }
-    let pause = paused(&call);
-    assert_eq!(pause.release(), RESERVATION);
+    let mut pause = paused(&call);
+    let debt = pause.take_debt().unwrap();
+    assert_eq!(debt.budget(), Budget::Release(pause.release()));
+    assert_eq!((debt.outcome(), debt.operation()), (None, None));
+    assert_eq!(pause.take_debt(), None);
     drop(pause);
     let delivered = {
         let answered = answered();
@@ -254,7 +267,7 @@ fn only_a_value_dropped_with_an_unread_reservation_is_counted() {
         });
         answered.record(reply)
     };
-    // The Engine settled this one: nothing is owed, read or not.
+    // The Engine settled this one: nothing is owed, taken or not.
     assert!(matches!(settled, Completion::Withhold(_)));
     drop(settled);
     assert_eq!(abandoned(), 0, "a finished call was counted");
@@ -279,12 +292,13 @@ fn only_a_value_dropped_with_an_unread_reservation_is_counted() {
     drop(answered());
     dropped("an answered call");
     drop(paused(&call));
-    dropped("a pause whose reservation was not read");
+    dropped("a pause whose debt was not taken");
     for (name, refused, _) in refusals_that_owe(&call) {
-        // Reading everything but the budget does not take the duty on.
+        // Reading a refusal does not take its debt on.
         let _ = (
             refused.refusal(),
             refused.decider(),
+            refused.budget(),
             refused.outcome(),
             refused.operation(),
         );

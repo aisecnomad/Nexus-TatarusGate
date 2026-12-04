@@ -11,7 +11,7 @@ use tatarus_core::{OperationId, Outcome, Reason, ReasonKind, Refusal, Stage, Tra
 
 use crate::call::{Call, CallTag, Caller, Target};
 use crate::freshness::Freshness;
-use crate::obligation::{Duty, Orphan, OrphanSink};
+use crate::obligation::{Debtor, Duty, Handoff, Orphan, OrphanSink};
 use crate::ports::{
     AdmissionAnswer, Allowed, EngineAnswer, EngineReply, Port, PortFailure, Ports, Reservation,
     RevocationView, RouteRules, TokenAnswer, TokenFacts,
@@ -247,15 +247,18 @@ impl<'c> Reserved<'c> {
     /// Names who is told if this call is dropped before it has ended.
     ///
     /// The sink stays with the call through every later step, up to the end
-    /// of gate 8. If any of those values is dropped first, the sink receives
-    /// an [`Orphan`] that says what to do with the
+    /// of gate 8, and with the refusal or the pause the call ends in, until
+    /// the adapter takes its debt. If any of those values is dropped first,
+    /// the sink receives an [`Orphan`] that says what to do with the
     /// reservation and which operation to close, and the drop is not counted
     /// by [`abandoned`](crate::abandoned). An adapter that waits on its
     /// dependencies asynchronously should call this before the first wait:
     /// a caller that hangs up cancels the wait and drops the step.
     ///
-    /// A refusal or a pause is handed over whole and carries no sink. Read
-    /// its reservation before the next wait.
+    /// A refusal is held across waits too: the one that answers the caller,
+    /// and the one that reports the outcome to the Engine. Either take its
+    /// debt where it cannot be lost, or leave it and let the sink have it:
+    /// see [`Refused::take_debt`].
     #[must_use = "this call holds a reservation: continue it or abandon it"]
     pub fn watched(self, sink: OrphanSink) -> Self {
         let Self {
@@ -316,8 +319,12 @@ impl<'c> Reserved<'c> {
                 Reason::DependencyUnavailable
             }
         };
-        drop(obligation.discharge());
-        Err(Refused::local(reason, Stage::Admit, &call.trace_id).releasing(reservation))
+        let debtor = Debtor {
+            tag,
+            trace_id: &call.trace_id,
+            watch: obligation.discharge(),
+        };
+        Err(Refused::local(reason, Stage::Admit, &call.trace_id).releasing(reservation, debtor))
     }
 
     /// Gives the call up: the caller went away, or the adapter is shutting
@@ -431,22 +438,27 @@ impl<'c> Admitted<'c> {
         } = self;
         let watch = obligation.discharge();
         let trace_id = &call.trace_id;
-        let not_sent = |reason: Reason| {
+        let debtor = |watch: Option<Handoff>| Debtor {
+            tag,
+            trace_id,
+            watch,
+        };
+        let not_sent = |reason: Reason, watch: Option<Handoff>| {
             Refused::local(reason, Stage::Authorize, trace_id)
-                .releasing(reservation)
+                .releasing(reservation, debtor(watch))
                 .closing(Outcome::NotSent)
         };
         let reply = match reply {
             Ok(reply) => reply,
             Err(PortFailure::Unavailable | PortFailure::DeadlineExceeded) => {
-                return Ruling::Refuse(not_sent(Reason::DependencyUnavailable));
+                return Ruling::Refuse(not_sent(Reason::DependencyUnavailable, watch));
             }
             Err(PortFailure::Malformed) => {
-                return Ruling::Refuse(not_sent(Reason::PolicyError));
+                return Ruling::Refuse(not_sent(Reason::PolicyError, watch));
             }
         };
         if !tag.is_echoed_by(reply.tag) {
-            return Ruling::Refuse(not_sent(Reason::PolicyError));
+            return Ruling::Refuse(not_sent(Reason::PolicyError, watch));
         }
         match reply.answer {
             EngineAnswer::Allow(allowed) => {
@@ -463,14 +475,19 @@ impl<'c> Admitted<'c> {
                 })
             }
             EngineAnswer::Refuse(refusal) => match engine_refusal(refusal, trace_id) {
-                Some(refusal) => {
-                    Ruling::Refuse(Refused::from_engine(refusal).releasing(reservation))
-                }
-                None => Ruling::Refuse(not_sent(Reason::PolicyError)),
+                Some(refusal) => Ruling::Refuse(
+                    Refused::from_engine(refusal).releasing(reservation, debtor(watch)),
+                ),
+                None => Ruling::Refuse(not_sent(Reason::PolicyError, watch)),
             },
             EngineAnswer::Pause(pending) => match engine_pause(&pending.refusal, trace_id) {
-                Some(refusal) => Ruling::Pause(Paused::new(refusal, pending.ticket, reservation)),
-                None => Ruling::Refuse(not_sent(Reason::PolicyError)),
+                Some(refusal) => Ruling::Pause(Paused::new(
+                    refusal,
+                    pending.ticket,
+                    reservation,
+                    debtor(watch),
+                )),
+                None => Ruling::Refuse(not_sent(Reason::PolicyError, watch)),
             },
         }
     }
@@ -613,8 +630,13 @@ impl<P> Cleared<'_, P> {
             }
             Ok(_) | Err(_) => Reason::StaleFreshness,
         };
+        let debtor = Debtor {
+            tag,
+            trace_id,
+            watch,
+        };
         Err(Refused::local(reason, Stage::Dispatch, trace_id)
-            .releasing(reservation)
+            .releasing(reservation, debtor)
             .closing(Outcome::NotSent)
             .for_operation(allowed.operation))
     }
