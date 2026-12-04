@@ -1913,6 +1913,7 @@ dependencies = [
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
+ "tatarus-mcp",
  "tatarus-trust",
  "tempfile",
  "thiserror",

@@ -1,6 +1,8 @@
 # 0013. MCP is mediated in two eras that are never translated, tools only
 
-Status: Accepted
+Status: Accepted. Item 7 is superseded in part by
+[0019](0019-unsupported-tool-members.md): a member the pin does not cover is
+refused, not dropped.
 
 ## Context
 

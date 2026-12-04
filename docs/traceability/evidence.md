@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 14 of 3,889 requirements have an entry (13 of 2,757 security-critical): 1 full and 13 partial, over 46 named tests.
+Branch `claude/confident-mayer-zdjd86`. 14 of 3,889 requirements have an entry (13 of 2,757 security-critical): 1 full and 13 partial, over 56 named tests.
 
 ## By section
 
@@ -142,16 +142,26 @@ Tests:
 
 Partial; security-critical; components at level library, none, primitives.
 
-**Shows.** `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one of those seven members changes the pin; changing a member the scheme does not cover does not; the order the members were inserted in does not.
+**Shows.** `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one of those seven members changes the pin, and the order the members were inserted in does not. A definition with any other top-level member (`icons`, `execution`, an unknown one, a near miss of a covered name) has no pin: it is refused at registration, it is hidden when a server shows it (the other tools of the list are served), and the gateway's `tools/list` filter refuses a visible tool that carries one (ledger V11). A description that is present and not a string, `null` included, is refused at the same three places (ledger V10). The 27 descriptors of the shared contract of PR 12 at `388e0c8` replay through the Registry: 17 digests and 9 refusals agree with the reference release's recorded outcome, and the one difference is `description-null`, which V10 keeps on purpose.
 
-**Does not show.** That the Engine computes the pin over the descriptor a model can actually see: the Engine and the AgentBOM compiler are not built. The fourteen vectors are the reference tool's file as this repository holds it. The file is byte-identical (SHA-256 `f736e12f…474c`, compared) to the copy under `tests/fixtures/contracts/symbiote/` on `origin/feat/tatarusgate-architecture-v1`, whose PROVENANCE.md says it came from Nexus-Symbiote at `76c28be`; that source was not re-fetched, and no test runs the reference tool.
+**Does not show.** That the Engine computes the pin over the descriptor a model can actually see: the Engine and the AgentBOM compiler are not built. That the Registry and the gateway never disagree: the pin reads `null` as absent for five optional members and the filter refuses it, which can only deny, and a test records it (`a_null_for_an_optional_member_is_where_the_two_differ`). The fourteen vectors are the reference tool's file as this repository holds it. The file is byte-identical (SHA-256 `f736e12f…474c`, compared) to the copy under `tests/fixtures/contracts/symbiote/` on `origin/feat/tatarusgate-architecture-v1`, whose PROVENANCE.md says it came from Nexus-Symbiote at `76c28be`. The 27 descriptors are byte-identical (SHA-256 `791cbabc…3580`, checked by a test) to PR 12's file; their outcomes are recorded there and were not re-derived from the reference release here. No test runs the reference tool.
 
 Tests:
 - `tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_canonical_string`
 - `tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest`
 - `tatarus-registry::suite::pin_vectors::changing_any_covered_member_changes_the_pin`
-- `tatarus-registry::suite::pin_vectors::changing_a_member_the_scheme_does_not_cover_does_not_change_the_pin`
+- `tatarus-registry::suite::pin_vectors::a_member_the_scheme_does_not_cover_is_refused_whatever_its_value`
+- `tatarus-registry::suite::pin_vectors::a_member_outside_the_covered_set_has_no_pin_and_no_reduced_form`
 - `tatarus-registry::suite::pin_vectors::the_pin_does_not_depend_on_the_order_the_members_were_inserted_in`
+- `tatarus-registry::suite::contract_replay::the_registry_agrees_with_the_contract_on_all_but_the_one_case_v10_splits`
+- `tatarus-registry::suite::contract_replay::a_descriptor_with_an_unknown_member_is_refused_as_the_contract_requires`
+- `tatarus-registry::suite::validation::a_definition_with_a_member_the_pin_does_not_cover_is_refused_at_registration`
+- `tatarus-registry::suite::validation::a_present_description_that_is_not_a_string_is_refused_at_registration`
+- `tatarus-registry::suite::drift::a_member_the_pin_does_not_cover_hides_that_tool_and_only_that_tool`
+- `tatarus-registry::suite::drift::a_present_description_that_is_not_a_string_hides_the_tool_at_live_observation`
+- `tatarus-registry::suite::gateway_agreement::a_member_outside_the_covered_set_is_refused_by_both`
+- `tatarus-mcp::lib::toollist::tests::a_visible_tool_with_a_member_the_pin_does_not_cover_is_refused`
+- `tatarus-mcp::lib::toollist::tests::a_present_description_that_is_not_a_string_is_refused`
 
 ### MED-070: The hashing scheme is named rfc8785-jcs-v2 and matches the reference AgentBOM tool
 
