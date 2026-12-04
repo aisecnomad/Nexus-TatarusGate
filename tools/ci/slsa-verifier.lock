@@ -1,0 +1,7 @@
+# slsa-verifier release used by the release gate. The binary must hash to this
+# value or the job fails before it runs. The hash is the one the slsa-verifier
+# project publishes in SHA256SUM.md at its repository root; update version and
+# hash together from that file.
+SLSA_VERIFIER_VERSION=2.7.0
+SLSA_VERIFIER_ASSET=slsa-verifier-linux-amd64
+SLSA_VERIFIER_SHA256=499befb675efcca9001afe6e5156891b91e71f9c07ab120a8943979f85cc82e6
