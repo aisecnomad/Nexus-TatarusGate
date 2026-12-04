@@ -1,7 +1,8 @@
-"""RFC 8785 canonical JSON, with the large-number rule called rule R.
+"""RFC 8785 canonical JSON under the V9 Range profile.
 
 Below 2^53 in magnitude a number is the nearest IEEE-754 double, written in
-the ECMAScript form RFC 8785 requires. At or above 2^53 a number is accepted
+the ECMAScript form RFC 8785 requires. Magnitudes from 2^53 inclusive to
+1e21 exclusive are refused. At or above 1e21 a number is accepted
 only when the canonical spelling of that double means exactly the decimal that
 was written, and a number written as plain digits must be that spelling. A
 large-number literal longer than 64 characters is refused. Every accepted
@@ -318,8 +319,11 @@ def canonical_number(token: str) -> str:
         raise CanonError("invalid number") from err
     if not math.isfinite(value):
         raise CanonError("number is not a finite double")
-    if abs(value) < TWO_POW_53:
+    magnitude = abs(value)
+    if magnitude < TWO_POW_53:
         return _es_number(value)
+    if magnitude < 1e21:
+        raise CanonError("number in the refused magnitude range")
     if len(token) > MAX_LARGE_SPELLING:
         raise CanonError("large number literal exceeds 64 characters")
     spelled = _es_number(value)
