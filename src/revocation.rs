@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::signed::{Head, Record};
 use crate::signed::{Journal, MAX_SAFE_INTEGER, canonical, sha256, validate_id, verify_signature};
+pub use tatarus_revocation::{Freshness, Operation, RevocationView};
 
 const RECORD_DOMAIN: &str = "nexus-tatarusgate/revocation-entry/v1";
 const HEARTBEAT_DOMAIN: &str = "nexus-tatarusgate/revocation-heartbeat/v1";
@@ -337,24 +338,6 @@ impl Authority {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Freshness {
-    Unverified,
-    Fresh,
-    Warning,
-    Restricted,
-    SustainedPartition,
-    Contained,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Operation {
-    ReadOnly,
-    AdditiveInternalWrite,
-    HighImpact,
-    NewDelegation,
-}
-
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Block {
     #[error("revoked")]
@@ -366,6 +349,7 @@ pub enum Block {
 struct AcceptedHeartbeat {
     observed_at: Instant,
     initial_age: Duration,
+    signed_unix_ms: u64,
 }
 
 /// Holds the verified list independently of the writer. Callers supply selectors
@@ -515,25 +499,61 @@ impl Replica {
         self.accepted = Some(AcceptedHeartbeat {
             observed_at,
             initial_age: Duration::from_millis(local_unix_ms.saturating_sub(body.issued_unix_ms)),
+            signed_unix_ms: body.issued_unix_ms,
         });
         Ok(())
     }
 
     pub fn freshness(&self, now: Instant) -> Freshness {
-        let Some(heartbeat) = &self.accepted else {
-            return Freshness::Unverified;
-        };
-        let Some(elapsed) = now.checked_duration_since(heartbeat.observed_at) else {
-            return Freshness::Unverified;
-        };
-        let age = heartbeat.initial_age.saturating_add(elapsed).as_millis();
-        match age {
-            0..=2_499 => Freshness::Fresh,
-            2_500..=4_999 => Freshness::Warning,
-            5_000..=29_999 => Freshness::Restricted,
-            30_000..=899_999 => Freshness::SustainedPartition,
-            _ => Freshness::Contained,
+        let age = self.accepted.as_ref().and_then(|heartbeat| {
+            now.checked_duration_since(heartbeat.observed_at)
+                .map(|elapsed| heartbeat.initial_age.saturating_add(elapsed))
+        });
+        Freshness::at_gateway(age)
+    }
+
+    /// Build a gate view using selectors and tree start time from authenticated context.
+    /// Supply `None` when the tree start time is unavailable or unverified.
+    pub fn view(
+        &self,
+        selectors: &[Selector],
+        tree_started_unix_ms: Option<u64>,
+        now: Instant,
+    ) -> Result<RevocationView, Block> {
+        let listed = self.listed(selectors)?;
+        let freshness = self.freshness(now);
+        let tree_predates_heartbeat = freshness != Freshness::Unverified
+            && self
+                .accepted
+                .as_ref()
+                .zip(tree_started_unix_ms)
+                .is_some_and(|(heartbeat, start)| (1..heartbeat.signed_unix_ms).contains(&start));
+        Ok(RevocationView {
+            listed,
+            freshness,
+            tree_predates_heartbeat,
+        })
+    }
+
+    fn listed(&self, selectors: &[Selector]) -> Result<bool, Block> {
+        if selectors.iter().any(|selector| {
+            self.revoked.contains(selector)
+                || self.revoked.contains(&Selector {
+                    tenant: selector.tenant.clone(),
+                    kind: Kind::Tenant,
+                    value: selector.tenant.clone(),
+                })
+        }) {
+            return Ok(true);
         }
+        if selectors.is_empty()
+            || selectors
+                .iter()
+                .any(|selector| selector.validate().is_err())
+        {
+            return Err(Block::Unavailable);
+        }
+        Ok(false)
     }
 
     /// Success only passes this revocation gate. It grants no application permission.
@@ -544,36 +564,10 @@ impl Replica {
         live_tree: bool,
         now: Instant,
     ) -> Result<(), Block> {
-        if selectors.iter().any(|selector| {
-            self.revoked.contains(selector)
-                || self.revoked.contains(&Selector {
-                    tenant: selector.tenant.clone(),
-                    kind: Kind::Tenant,
-                    value: selector.tenant.clone(),
-                })
-        }) {
+        if self.listed(selectors)? {
             return Err(Block::Revoked);
         }
-        if selectors.is_empty()
-            || selectors
-                .iter()
-                .any(|selector| selector.validate().is_err())
-        {
-            return Err(Block::Unavailable);
-        }
-        let permitted = match self.freshness(now) {
-            Freshness::Unverified => false,
-            Freshness::Fresh | Freshness::Warning => true,
-            Freshness::Restricted | Freshness::SustainedPartition => {
-                live_tree
-                    && matches!(
-                        operation,
-                        Operation::ReadOnly | Operation::AdditiveInternalWrite
-                    )
-            }
-            Freshness::Contained => live_tree && operation == Operation::ReadOnly,
-        };
-        if permitted {
+        if self.freshness(now).permits(operation, live_tree) {
             Ok(())
         } else {
             Err(Block::Unavailable)

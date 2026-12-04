@@ -297,6 +297,67 @@ fn gap_tampering_and_wrong_scope_cannot_establish_freshness() -> Result<()> {
 }
 
 #[test]
+fn freshness_view_uses_the_verified_heartbeat_for_tree_liveness() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let journal = dir.path().join("kills");
+    let key = SigningKey::from_bytes(&[41; 32]);
+    Authority::initialize(&journal)?;
+    let mut authority = Authority::open(&journal, "cluster-a", key.clone())?;
+    let mut replica = Replica::new("cluster-a", key.verifying_key())?;
+    let target = [selector("finance", Kind::Transaction, "txn-1")];
+    let observed = Instant::now();
+    let tree_start = Some(TIME - 1);
+
+    let initial = replica.view(&target, tree_start, observed)?;
+    assert_eq!(initial.freshness, Freshness::Unverified);
+    assert!(!initial.tree_predates_heartbeat);
+    replica.apply_heartbeat(&authority.heartbeat(TIME)?, TIME + 125, observed)?;
+    let restricted_at = observed + Duration::from_millis(4_875);
+    let established = replica.view(&target, tree_start, restricted_at)?;
+    assert_eq!(established.freshness, Freshness::Restricted);
+    assert!(established.tree_predates_heartbeat);
+    assert!(!established.listed);
+    assert!(established.freshness.permits(Operation::ReadOnly, true));
+    assert!(
+        !established
+            .freshness
+            .permits(Operation::DestructiveWrite, true)
+    );
+
+    for start in [None, Some(0), Some(TIME), Some(TIME + 1)] {
+        let view = replica.view(&target, start, restricted_at)?;
+        assert!(!view.tree_predates_heartbeat);
+        assert!(
+            !view
+                .freshness
+                .permits(Operation::ReadOnly, view.tree_predates_heartbeat)
+        );
+    }
+    let impossible_observation = observed - Duration::from_millis(1);
+    let early = replica.view(&target, tree_start, impossible_observation)?;
+    assert_eq!(early.freshness, Freshness::Unverified);
+    assert!(!early.tree_predates_heartbeat);
+    assert_eq!(
+        replica.view(&[], tree_start, observed),
+        Err(Block::Unavailable)
+    );
+
+    let kill = authority.kill(kill(selector("finance", Kind::Tenant, "finance")))?;
+    replica.apply_entry(&kill)?;
+    let newer_head = replica.view(&target, tree_start, restricted_at)?;
+    assert!(newer_head.listed);
+    assert_eq!(newer_head.freshness, Freshness::Unverified);
+    assert!(!newer_head.tree_predates_heartbeat);
+    replica.apply_heartbeat(&authority.heartbeat(TIME + 1)?, TIME + 1, observed)?;
+    replica.require_fresh_heartbeat();
+    let disconnected = replica.view(&target, tree_start, observed)?;
+    assert!(disconnected.listed);
+    assert_eq!(disconnected.freshness, Freshness::Unverified);
+    assert!(!disconnected.tree_predates_heartbeat);
+    Ok(())
+}
+
+#[test]
 fn freshness_ladder_restricts_at_each_boundary() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let key = SigningKey::from_bytes(&[20; 32]);

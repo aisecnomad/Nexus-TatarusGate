@@ -1,11 +1,25 @@
-[package]
-name = "nexus-tatarusgate"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
-description = "Local revocation and signed evidence foundations for Nexus TatarusGate"
 repository = "https://github.com/aisecnomad/Nexus-TatarusGate"
+
+[workspace.dependencies]
+tatarus-revocation = { path = "crates/tatarus-revocation", version = "0.1.0" }
+
+[package]
+name = "nexus-tatarusgate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local revocation and signed evidence foundations for Nexus TatarusGate"
 
 [dependencies]
 anyhow = "1.0"
@@ -19,6 +33,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_json_canonicalizer = "0.3"
 sha2 = "0.10"
+tatarus-revocation.workspace = true
 thiserror = "2.0"
 tokio = { version = "1.49", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 zeroize = "1.8"
