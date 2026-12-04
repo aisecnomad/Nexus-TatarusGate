@@ -9,7 +9,7 @@
 //! It opens no socket, verifies no signature and reads no clock. A data-plane
 //! adapter does the I/O and reports each result; this crate decides what the
 //! result means. It depends only on `tatarus-core`, and the only state it
-//! keeps is process-wide: a random number chosen at first use and a counter,
+//! keeps is process-wide: a random key chosen at first use and a counter,
 //! which together make each [`CallTag`], and the number of calls
 //! [`abandoned`].
 //!
@@ -65,10 +65,12 @@
 //!    budget, every result says what to do with it: see [`Budget`] and
 //!    [`Paused::release`]. Once the Engine has opened an operation, every
 //!    ending that the Engine did not decide names it and how it ended: see
-//!    [`Refused::operation`]. A step, a forward, a refusal or a pause that
-//!    is dropped while it still holds a reservation nobody has read is
-//!    counted by [`abandoned`]. A value passed to [`std::mem::forget`]
-//!    escapes the count.
+//!    [`Refused::operation`]. A step or a forward that is dropped before the
+//!    call ended, as a cancelled future drops it, hands what it owed to the
+//!    [`OrphanSink`] the adapter named: see [`Reserved::watched`] and
+//!    [`Orphan`]. One dropped with no sink is counted by [`abandoned`], and
+//!    so is a refusal or a pause whose reservation nobody read. A value
+//!    passed to [`std::mem::forget`] escapes both.
 //!
 //! # Where the specification leaves a choice
 //!
@@ -77,9 +79,12 @@
 //!
 //! - **A model route on the ladder.** The ladder lists model routes among
 //!   what still runs in every state, and the action-class table puts
-//!   external models in a high-impact class. Model routes run on a live
-//!   tree; this is the wider reading, taken because the ladder row is the
-//!   specific one. See [`Target::is_high_impact`].
+//!   external models in a high-impact class. A model route on a live tree
+//!   runs whatever its class; this is the wider reading, taken because the
+//!   ladder row is the specific one, and ledger round 6 left it to the
+//!   maintainer. Its effect is honoured like a tool's: no destructive
+//!   effect past the budget, and no write once contained. See
+//!   [`Target::is_high_impact`] and [`Freshness::permits`].
 //! - **The ladder's "on live trees".** It limits every entry of the
 //!   restricted row as well as the contained row, so a node past its budget
 //!   starts no new tree. The other reading, in which only additive writes
@@ -132,7 +137,7 @@ mod verdict;
 
 pub use call::{Call, CallTag, Caller, EchoedTag, PresentedToken, Target, TargetKind};
 pub use freshness::Freshness;
-pub use obligation::abandoned;
+pub use obligation::{Orphan, OrphanSink, abandoned};
 pub use pipeline::{
     Admitted, Authenticated, Reserved, TokenChecked, Verified, authenticate, decide,
 };

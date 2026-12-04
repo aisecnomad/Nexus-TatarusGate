@@ -24,6 +24,7 @@ use crate::pipeline::Admitted;
 /// | Admission | outage, `dependency_unavailable` | outage, `dependency_unavailable` |
 /// | Route rules | outage, `dependency_unavailable` | deny, `route_forbidden` |
 /// | Engine, on the request | outage, `dependency_unavailable` | deny, `policy_error` |
+/// | Revocation copy, read again after an allow | outage, `stale_freshness` | outage, `stale_freshness` |
 /// | Engine, on the response to a call whose outcome must be resolved | `outcome_unknown` | `outcome_unknown` |
 /// | Engine, on the response to any other call | outage, `dependency_unavailable` | deny, `response_withheld` |
 ///
@@ -33,7 +34,7 @@ use crate::pipeline::Admitted;
 /// is not a decision, so it stays an outage. Once a call that can change
 /// state, or a high-impact call, has been sent, neither a retry nor a denial
 /// is honest, and the caller is told the outcome is unknown. None of the
-/// fourteen cells forwards the call or delivers the response.
+/// sixteen cells forwards the call or delivers the response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PortFailure {
     /// The dependency could not be reached.
@@ -288,7 +289,14 @@ pub trait Ports<P> {
     /// gate 2 saw and whether the tree counts as live.
     fn engine(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> Port<EngineReply<P>>;
 
-    /// The state of the node's revocation copy now that the Engine has
-    /// replied. Report [`Freshness::Unverified`] if it cannot be read.
-    fn freshness_now(&mut self, call: &Call<'_>) -> Freshness;
+    /// Check the verified caller and the operation's resolved dispatch
+    /// target against the current revocation copy. An unavailable or
+    /// unverifiable lookup stops dispatch.
+    fn revocation_at_dispatch(
+        &mut self,
+        call: &Call<'_>,
+        token: Option<&TokenFacts>,
+        operation: &OperationId,
+        target: &Target,
+    ) -> Port<RevocationView>;
 }

@@ -113,6 +113,11 @@ fn the_public_functions_are_exactly_these() {
         "call::Target::unknown",
         "freshness::Freshness::at_gateway",
         "freshness::Freshness::permits",
+        "obligation::Orphan::budget",
+        "obligation::Orphan::operation",
+        "obligation::Orphan::outcome",
+        "obligation::Orphan::tag",
+        "obligation::Orphan::trace_id",
         "obligation::abandoned",
         "pipeline::Admitted::abandon",
         "pipeline::Admitted::engine",
@@ -124,6 +129,7 @@ fn the_public_functions_are_exactly_these() {
         "pipeline::Authenticated::token",
         "pipeline::Reserved::abandon",
         "pipeline::Reserved::route_rules",
+        "pipeline::Reserved::watched",
         "pipeline::TokenChecked::revocation",
         "pipeline::TokenChecked::token",
         "pipeline::Verified::admit",
@@ -144,6 +150,7 @@ fn the_public_functions_are_exactly_these() {
         "verdict::Forward::dispatch",
         "verdict::Forward::operation",
         "verdict::Forward::target",
+        "verdict::Forward::watched",
         "verdict::Paused::refusal",
         "verdict::Paused::release",
         "verdict::Paused::ticket",
@@ -175,6 +182,9 @@ fn nothing_outside_the_crate_can_build_or_open_a_value_that_carries_a_guarantee(
         ("Refused", 6),
         ("Paused", 4),
         ("Obligation", 1),
+        ("Duty", 2),
+        ("Orphan", 5),
+        ("Watch", 2),
     ];
     for (name, count) in sealed {
         let fields = fields(name);
@@ -221,6 +231,7 @@ fn no_guarantee_carrying_type_can_be_copied_or_made_from_nothing() {
             "Refused",
             "Paused",
             "Obligation",
+            "Duty",
         ] {
             let Some(at) = source.find(&format!("struct {name}")) else {
                 continue;

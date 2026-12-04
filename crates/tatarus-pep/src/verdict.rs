@@ -6,7 +6,7 @@ use std::fmt;
 use tatarus_core::{OperationId, Outcome, Reason, Refusal, Stage, TicketId, TraceId};
 
 use crate::call::{CallTag, Target};
-use crate::obligation::Obligation;
+use crate::obligation::{Duty, Handoff, Obligation, OrphanSink};
 use crate::ports::{Allowed, Port, PortFailure, Reservation, ResponseAnswer, ResponseReply};
 
 /// Who made a decision, and so who must record it.
@@ -212,7 +212,7 @@ struct InFlight {
     must_resolve: bool,
     reservation: Reservation,
     trace_id: TraceId,
-    obligation: Obligation,
+    obligation: Duty,
 }
 
 /// What is left of a forwarded call once it has ended.
@@ -235,7 +235,7 @@ impl InFlight {
             trace_id,
             obligation,
         } = self;
-        obligation.discharge();
+        drop(obligation.discharge());
         Ended {
             tag,
             operation,
@@ -301,12 +301,14 @@ impl<P> Forward<P> {
         tag: CallTag,
         reservation: Reservation,
         trace_id: &TraceId,
+        watch: Option<Handoff>,
     ) -> Self {
         let Allowed {
             operation,
             target,
             payload,
         } = allowed;
+        let obligation = Duty::resumed(watch).allowed_as(&operation);
         Self {
             payload,
             flight: InFlight {
@@ -315,9 +317,50 @@ impl<P> Forward<P> {
                 must_resolve: target.outcome_must_be_resolved(),
                 reservation,
                 trace_id: trace_id.clone(),
-                obligation: Obligation::open(),
+                obligation,
             },
             target,
+        }
+    }
+
+    /// Names who is told if this call is dropped before it has ended. It
+    /// replaces a sink given at [`Reserved::watched`](crate::Reserved::watched).
+    ///
+    /// Dropped before [`Forward::dispatch`], the call was not sent: the sink
+    /// is told to release the reservation and to close the operation as not
+    /// sent. Dropped after it, nothing here knows what reached the backend:
+    /// the sink is told to hold the reservation and to close the operation
+    /// as unknown, as [`Dispatched::no_answer`] would have. See
+    /// [`Orphan`](crate::Orphan).
+    #[must_use = "a forward must be dispatched and then ended"]
+    pub fn watched(self, sink: OrphanSink) -> Self {
+        let Self {
+            payload,
+            target,
+            flight,
+        } = self;
+        let InFlight {
+            tag,
+            operation,
+            must_resolve,
+            reservation,
+            trace_id,
+            obligation,
+        } = flight;
+        drop(obligation.discharge());
+        let obligation =
+            Duty::watched(sink, tag, &trace_id, reservation, true).allowed_as(&operation);
+        Self {
+            payload,
+            target,
+            flight: InFlight {
+                tag,
+                operation,
+                must_resolve,
+                reservation,
+                trace_id,
+                obligation,
+            },
         }
     }
 
@@ -338,12 +381,13 @@ impl<P> Forward<P> {
     /// [`Dispatched::no_answer`] and [`Dispatched::answered`].
     #[must_use = "the dispatched call must be ended"]
     pub fn dispatch(self) -> (P, Dispatched) {
-        (
-            self.payload,
-            Dispatched {
-                flight: self.flight,
-            },
-        )
+        let Self {
+            payload,
+            target: _,
+            mut flight,
+        } = self;
+        flight.obligation.payload_taken();
+        (payload, Dispatched { flight })
     }
 }
 

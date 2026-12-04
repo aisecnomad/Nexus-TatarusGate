@@ -441,7 +441,7 @@ fn a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_re
             for resolved in every_target() {
                 let script = Script {
                     revocation: copy_in(at_gate_2),
-                    now,
+                    at_dispatch: copy_in(now),
                     engine: Ok(allow(resolved.clone())),
                     ..Script::allowing()
                 };
@@ -471,7 +471,7 @@ fn a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_re
     // The case the gate-2 snapshot alone would miss.
     let script = Script {
         revocation: copy_in(Freshness::Warning),
-        now: Freshness::Restricted,
+        at_dispatch: copy_in(Freshness::Restricted),
         engine: Ok(allow(dangerous_tool())),
         ..Script::allowing()
     };
@@ -479,6 +479,43 @@ fn a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_re
         refused(&ordinary_call(), script).reason,
         Reason::StaleFreshness
     );
+}
+
+#[test]
+fn a_newly_revoked_or_unverified_dispatch_closes_the_intent() {
+    let cases = [
+        (
+            Ok(RevocationView {
+                listed: true,
+                freshness: Freshness::Fresh,
+                tree_predates_heartbeat: true,
+            }),
+            Reason::Revoked,
+        ),
+        (Err(PortFailure::Unavailable), Reason::StaleFreshness),
+        (Err(PortFailure::Malformed), Reason::StaleFreshness),
+        (
+            Ok(RevocationView {
+                listed: false,
+                freshness: Freshness::Restricted,
+                tree_predates_heartbeat: false,
+            }),
+            Reason::StaleFreshness,
+        ),
+    ];
+    for (at_dispatch, reason) in cases {
+        let script = Script {
+            at_dispatch,
+            ..Script::allowing()
+        };
+        assert_eq!(
+            refused(&ordinary_call(), script),
+            Seen {
+                operation: Some(operation()),
+                ..after_engine(reason, Stage::Dispatch)
+            }
+        );
+    }
 }
 
 #[test]
@@ -939,7 +976,7 @@ fn the_response_side_carries_the_tag_the_request_side_minted() {
     let step = common::admitted(&call);
     let tag = step.tag();
     let reply = tatarus_pep::Ports::engine(&mut script, &call, &step);
-    let Verdict::Forward(forward) = step.engine(reply, Freshness::Fresh) else {
+    let Verdict::Forward(forward) = step.engine(reply, |_, _, _| copy_in(Freshness::Fresh)) else {
         panic!("not forwarded");
     };
     assert_eq!(forward.dispatch().1.answered().tag(), tag);
@@ -1093,7 +1130,11 @@ fn the_payload_and_the_response_are_never_printed() {
 /// The specification's table, written out a second time and independently of
 /// `Freshness::permits`: for each state, the list of what still runs.
 fn the_table_says_it_runs(state: Freshness, target: &Target, tree_live: bool) -> bool {
+    // A model route runs whatever its class, and keeps to the effect limits
+    // of the row: "every write" is refused once contained.
     let model = target.kind == TargetKind::Model;
+    let model_reads = model && target.effect == Effect::ReadOnly;
+    let model_adds = model && target.effect == Effect::Additive;
     let plain_tool = target.kind == TargetKind::Tool
         && target
             .classes
@@ -1107,10 +1148,10 @@ fn the_table_says_it_runs(state: Freshness, target: &Target, tree_live: bool) ->
         // trees that are already live", with the live tree required of all
         // three.
         Freshness::Restricted | Freshness::SustainedPartition => {
-            tree_live && (model || read_only_tool || additive_internal_write)
+            tree_live && (model_reads || model_adds || read_only_tool || additive_internal_write)
         }
         // "Model routes and read-only tools on live trees."
-        Freshness::Contained => tree_live && (model || read_only_tool),
+        Freshness::Contained => tree_live && (model_reads || read_only_tool),
         // No row: a node that has no list it can trust runs nothing.
         Freshness::Unverified => false,
     }
@@ -1180,6 +1221,22 @@ fn the_ladder_rows_read_as_the_specification_words_them() {
     assert!(Freshness::Contained.permits(&lookup, true));
     assert!(Freshness::Contained.permits(&model(), true));
     assert!(!Freshness::Contained.permits(&model(), false));
+    // A model route keeps to the same effect limits: a destructive one is
+    // refused past the budget, and "every write" once contained.
+    let model_that = |effect: Effect| Target { effect, ..model() };
+    for state in [Freshness::Restricted, Freshness::SustainedPartition] {
+        assert!(
+            state.permits(&model_that(Effect::Additive), true),
+            "{state:?}"
+        );
+        assert!(
+            !state.permits(&model_that(Effect::Destructive), true),
+            "{state:?}"
+        );
+    }
+    assert!(!Freshness::Contained.permits(&model_that(Effect::Additive), true));
+    assert!(!Freshness::Contained.permits(&model_that(Effect::Destructive), true));
+    assert!(Freshness::Warning.permits(&model_that(Effect::Destructive), false));
     // Never verified: nothing, on any tree.
     assert!(!Freshness::Unverified.permits(&lookup, true));
     assert!(!Freshness::Unverified.permits(&model(), true));
@@ -1296,16 +1353,8 @@ fn any_engine_answer(claimed: Target) -> impl Strategy<Value = Port<EngineAnswer
     ]
 }
 
-fn any_script(claimed: Target) -> impl Strategy<Value = Script> {
-    let token = port(vec![
-        TokenAnswer::Valid(facts()),
-        TokenAnswer::Valid(facts()),
-        TokenAnswer::Valid(facts()),
-        TokenAnswer::Invalid,
-        TokenAnswer::ProofRequired,
-        TokenAnswer::TreeExpired,
-    ]);
-    let revocation = port(
+fn any_revocation() -> impl Strategy<Value = Port<RevocationView>> {
+    port(
         ALL_STATES
             .iter()
             .flat_map(|freshness| {
@@ -1323,7 +1372,18 @@ fn any_script(claimed: Target) -> impl Strategy<Value = Script> {
                 })
             })
             .collect(),
-    );
+    )
+}
+
+fn any_script(claimed: Target) -> impl Strategy<Value = Script> {
+    let token = port(vec![
+        TokenAnswer::Valid(facts()),
+        TokenAnswer::Valid(facts()),
+        TokenAnswer::Valid(facts()),
+        TokenAnswer::Invalid,
+        TokenAnswer::ProofRequired,
+        TokenAnswer::TreeExpired,
+    ]);
     let admission = port(vec![
         AdmissionAnswer::Admitted(RESERVATION),
         AdmissionAnswer::Admitted(RESERVATION),
@@ -1336,25 +1396,22 @@ fn any_script(claimed: Target) -> impl Strategy<Value = Script> {
     let rules = port(vec![RouteRules::Pass, RouteRules::Pass, RouteRules::Fail]);
     (
         token,
-        revocation,
+        any_revocation(),
         admission,
         rules,
         any_engine_answer(claimed),
         prop::bool::weighted(0.9),
-        prop_oneof![
-            3 => Just(Freshness::Fresh),
-            2 => prop::sample::select(ALL_STATES.to_vec()),
-        ],
+        any_revocation(),
     )
         .prop_map(
-            |(token, revocation, admission, rules, engine, echo, now)| Script {
+            |(token, revocation, admission, rules, engine, echo, at_dispatch)| Script {
                 token,
                 revocation,
                 admission,
                 rules,
                 engine,
                 echo,
-                now,
+                at_dispatch,
                 asked: Vec::new(),
             },
         )
@@ -1397,9 +1454,14 @@ fn every_step_allows(call: &Call<'_>, script: &Script) -> bool {
         // the target the Engine resolved run, both in the state gate 2 saw
         // and in the state when the reply arrived.
         Ok(EngineAnswer::Allow(allowed)) => {
+            let Ok(current) = script.at_dispatch else {
+                return false;
+            };
+            let dispatch_tree_live = tree_live && current.tree_predates_heartbeat;
             script.echo
-                && the_table_says_it_runs(view.freshness, &allowed.target, tree_live)
-                && the_table_says_it_runs(script.now, &allowed.target, tree_live)
+                && !current.listed
+                && the_table_says_it_runs(view.freshness, &allowed.target, dispatch_tree_live)
+                && the_table_says_it_runs(current.freshness, &allowed.target, dispatch_tree_live)
         }
         Ok(EngineAnswer::Refuse(_) | EngineAnswer::Pause(_)) | Err(_) => false,
     };
