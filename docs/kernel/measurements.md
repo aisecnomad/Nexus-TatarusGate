@@ -77,3 +77,17 @@ These are readings of the table, not profiles. Nothing inside `evaluate` was ins
 - **An allow costs about 15 µs more than a deny,** for the digest that binds the permit to the request.
 
 The bundle sizes are this page's choice. If a production floor and team bundle are smaller than "typical" here, the per-rule share shrinks; the fixed cost does not.
+
+### What the code says about them
+
+The owner of `tatarus-policy` read `evaluate.rs`, `input.rs` and the authorizer of Cedar 4.15.0 to explain the readings above ([ledger record](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7409807400)). This is a reading of the code. Nothing was profiled, so the split of the fixed cost is still unknown.
+
+- **Built once per decision:** the two entities, checked against the schema.
+- **Built once per pass:** the Cedar request and its context, checked against the schema. A hold has two passes.
+- **Run once per stage of a pass:** Cedar's authorizer, for the floor and then for the forbids and the permits of each team that applies. That is 3 runs for a call inside one namespace and 5 across two.
+- **The cost per rule is inside Cedar.** Its authorizer evaluates every policy of a stage, with no early exit, and records each result with the policy's ID and annotations. The crate uses that record to name the rule that erred, and has no loop over rules of its own.
+- **The second pass of a hold is by design.** It is how the crate knows that an approval would be enough before anyone is asked for one. A cheaper form would run the second pass only over the stages that hold a satisfied approval rule. The owner would not change it before the measurement is repeated on the reference rig.
+
+### What the gate should say
+
+The owner of `tatarus-policy` and the author of this page agree on a wording: the 99th percentile for the `typical` bundle, with its rule counts stated, and the `large` bundle kept as a growth figure. The specification names neither, and restating its figure is the maintainer's decision. No specification text is changed here.
