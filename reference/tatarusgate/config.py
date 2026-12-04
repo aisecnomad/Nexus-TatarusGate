@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from . import evidence
 from .policy import FLOOR, Policy
 from .protocol import Refusal, digest, parse
+from .symbiote import signer_key_id
 
 DOMAIN = b"nexus-tatarusgate/reference-route/v1\x00"
 
@@ -51,7 +52,7 @@ def verify(envelope, roots, now):
 
 
 class Snapshot:
-    def __init__(self, state, db):
+    def __init__(self, state):
         roots = [serialization.load_pem_public_key((state / f"reviewer-{i}.pub").read_bytes())
                  for i in (1, 2)]
         envelope = parse((state / "route.json").read_bytes())
@@ -62,7 +63,12 @@ class Snapshot:
         self.pin = payload["pin"]
         self.backend = payload["backend"]
         self.generation = payload["generation"]
+        self.reviewers = sorted(signer_key_id(key) for key in roots)
+
+    def activate(self, db):
         with evidence.transaction(db, write=True) as conn:
+            if self.expires <= time.time():
+                raise ValueError("expired route at activation")
             old = conn.execute("SELECT generation,id FROM active WHERE singleton=1").fetchone()
             if old and (old[0] > self.generation or old[0] == self.generation and old[1] != self.id):
                 raise ValueError("route rollback or equivocation")

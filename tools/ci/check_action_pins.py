@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Fail unless every GitHub Actions workflow in this repository is pinned and least-privilege.
+
+Rules (each failure names the file and line):
+
+1. Every ``uses:`` of a remote action is pinned to a full 40-hex commit SHA.
+   A tag or branch can be moved; a commit cannot. ``docker://`` images must
+   carry a ``@sha256:`` digest. Local actions (``./``) are exempt.
+2. Every workflow declares a top-level ``permissions:`` block, so the default
+   token is never the permissive repository default.
+3. Every ``actions/checkout`` step sets ``persist-credentials: false``, so the
+   token is not written into ``.git/config`` where later steps can read it.
+
+A ``# vX.Y.Z`` comment after a pinned SHA is recommended so a reader can see
+which release the SHA came from; its absence is reported as a warning only,
+because the comment is documentation and the SHA is the control.
+
+Standard library only: this script must run before anything is installed.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+USES_RE = re.compile(r"""^(?P<indent>\s*)(?P<dash>-\s+)?uses:\s*["']?(?P<ref>[^\s"'#]+)["']?\s*(?P<comment>#.*)?$""")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+TAG_COMMENT_RE = re.compile(r"#\s*v?\d+(\.\d+)*")
+PERMISSIONS_RE = re.compile(r"^permissions:\s*(\S.*)?$")
+STEP_START_RE = re.compile(r"^(\s*)-\s")
+
+
+def workflow_files(root: Path) -> list[Path]:
+    directory = root / ".github" / "workflows"
+    if not directory.is_dir():
+        return []
+    return sorted(p for p in directory.iterdir() if p.suffix in {".yml", ".yaml"} and p.is_file())
+
+
+def step_block(lines: list[str], start: int, step_indent: int) -> list[str]:
+    """Lines belonging to the step that starts at ``start`` (exclusive of it)."""
+    block: list[str] = []
+    for line in lines[start + 1 :]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            block.append(line)
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= step_indent:
+            break
+        block.append(line)
+    return block
+
+
+def check_file(path: Path) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+
+    if not any(PERMISSIONS_RE.match(line) for line in lines):
+        errors.append(f"{path}:1: no top-level `permissions:` block; declare the least the workflow needs")
+
+    for number, line in enumerate(lines, start=1):
+        match = USES_RE.match(line)
+        if not match:
+            continue
+        ref = match.group("ref")
+        comment = match.group("comment") or ""
+        where = f"{path}:{number}"
+
+        if ref.startswith("./"):
+            continue
+        if ref.startswith("docker://"):
+            if "@sha256:" not in ref:
+                errors.append(f"{where}: docker image `{ref}` is not pinned by @sha256 digest")
+            continue
+        if "@" not in ref:
+            errors.append(f"{where}: `{ref}` has no version; pin it to a full commit SHA")
+            continue
+        action, _, version = ref.rpartition("@")
+        if not SHA_RE.match(version):
+            errors.append(f"{where}: `{action}` is pinned to `{version}`, not a 40-hex commit SHA")
+        elif not TAG_COMMENT_RE.search(comment):
+            warnings.append(f"{where}: `{action}` has no `# vX.Y.Z` comment naming the release the SHA came from")
+
+        if action.split("/")[:2] == ["actions", "checkout"]:
+            if match.group("dash"):
+                step_indent = len(match.group("indent"))
+            else:
+                step_indent = len(match.group("indent")) - 2
+            block = step_block(lines, number - 1, step_indent)
+            # The key may also appear on the lines before `uses:` inside the same step.
+            preceding: list[str] = []
+            for previous in reversed(lines[: number - 1]):
+                if STEP_START_RE.match(previous) and (len(previous) - len(previous.lstrip(" "))) <= step_indent:
+                    if previous.strip().startswith("-"):
+                        preceding.append(previous)
+                    break
+                preceding.append(previous)
+            if not any(re.search(r"persist-credentials:\s*false\b", l) for l in block + preceding):
+                errors.append(f"{where}: actions/checkout without `persist-credentials: false`")
+    return errors, warnings
+
+
+def main(argv: list[str]) -> int:
+    root = Path(argv[1]) if len(argv) > 1 else Path.cwd()
+    files = workflow_files(root)
+    if not files:
+        print(f"no workflows under {root / '.github' / 'workflows'}")
+        return 0
+    all_errors: list[str] = []
+    all_warnings: list[str] = []
+    for path in files:
+        errors, warnings = check_file(path)
+        all_errors.extend(errors)
+        all_warnings.extend(warnings)
+    for warning in all_warnings:
+        print(f"warning: {warning}")
+    for error in all_errors:
+        print(f"error: {error}")
+    print(f"checked {len(files)} workflow file(s): {len(all_errors)} error(s), {len(all_warnings)} warning(s)")
+    return 1 if all_errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
