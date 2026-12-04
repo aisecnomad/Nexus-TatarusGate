@@ -20,13 +20,26 @@
 //! the platform's fixed list, through a [`Refusal`](tatarus_core::Refusal), or
 //! the OAuth error code: nothing about the rules or the tree.
 //!
+//! # The token on the wire
+//!
+//! A delegation token is a JWT access token (RFC 9068, `typ` `at+jwt`) signed
+//! with ES256. [`sign`] writes one and [`verify`] reads one, against keys
+//! pinned for the issuer ([`IssuerKeys`]); both use the one JSON encoding of
+//! the claims in [`DelegationClaims::to_json`] and
+//! [`DelegationClaims::from_json`]. Keeping the writer and the readers in one
+//! crate is what stops them drifting apart. A token that passed [`verify`] is
+//! a [`VerifiedToken`], which nothing else can construct.
+//!
 //! # Not in this crate yet
 //!
 //! Each of these fails closed until it is built.
 //!
-//! - **Signatures.** [`exchange`] takes the parent's claims and relies on the
-//!   service to have verified the token they came from: its signature, `typ`
-//!   `at+jwt`, the pinned algorithm and key. Nothing here signs a child.
+//! - **RS256.** The specification lets the Token Service also sign with RS256
+//!   for a backend that can verify nothing else. Only ES256 is built: [`sign`]
+//!   refuses any other key and [`IssuerKeys`] pins no other.
+//! - **The issuer's certificate for a signing key.** The key manager certifies
+//!   each replica's short-lived key. [`IssuerKeys`] takes the keys as already
+//!   trusted; checking that certificate is the caller's.
 //! - **Approvals at the mint.** No approval verifier exists yet, so a scope the
 //!   Registry marks destructive is refused, and so is a mint toward an external
 //!   sink for a tree that holds both untrusted content and sensitive data.
@@ -44,7 +57,9 @@ mod claims;
 mod error;
 mod exchange;
 mod scope;
+mod signed;
 mod tree;
+mod wire;
 
 pub use binding::Confirmation;
 pub use claims::{ActorChain, DelegationClaims, MAX_ACTOR_DEPTH};
@@ -53,4 +68,9 @@ pub use exchange::{
     ActorProof, CalleeKind, Caller, ExchangeContext, ExchangeRequest, Minted, Target, exchange,
 };
 pub use scope::{MAX_SCOPE_NAMES, Scope, ScopeError};
+pub use signed::{
+    IssuerKeys, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TOKEN_LEN, PinError, SigningError, TOKEN_TYPE,
+    TokenError, VerifiedToken, sign, verify,
+};
 pub use tree::{MAX_TARGETS, TreeError, TreeRecord, TreeSpec};
+pub use wire::ClaimsError;

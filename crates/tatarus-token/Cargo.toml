@@ -1,6 +1,6 @@
 [package]
 name = "tatarus-token"
-description = "The Token Service's exchange rules for Nexus TatarusGate: delegation trees, scope that only narrows, the hop and call budgets, and the refusals a caller may see."
+description = "The Token Service's exchange rules and the delegation token for Nexus TatarusGate: delegation trees, scope that only narrows, the hop and call budgets, the refusals a caller may see, and the signed at+jwt token every reader verifies."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,9 @@ categories.workspace = true
 
 [dependencies]
 tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

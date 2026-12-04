@@ -1,0 +1,1018 @@
+//! The delegation token on the wire: the JSON encoding of its claims, ES256
+//! signing, and the checks every reader runs, replayed against the Phase 0
+//! token corpus (`conformance/vectors/token-profile.json`) and against tokens
+//! built to break one check at a time.
+
+// Integration tests assert with `unwrap` and indexing, which the workspace
+// allows in test code (clippy.toml) but cannot see as test code here, because
+// each file in tests/ is compiled as its own crate.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::sync::OnceLock;
+
+use proptest::prelude::*;
+use serde_json::Value;
+use tatarus_core::{
+    BackendName, Jti, KeyId, PodUid, Reason, Refusal, ResourceUri, Sha256Digest, SpiffeId, Stage,
+    Subject, Txn, UnixMillis, UserHandle,
+};
+use tatarus_crypto::jws::sign_compact;
+use tatarus_crypto::{
+    PublicKey, SignError, SignatureAlgorithm, Signer, SigningKey, b64_decode_strict,
+    b64url_decode_strict, b64url_encode, sha256,
+};
+use tatarus_token::{
+    ActorChain, ClaimsError, Confirmation, DelegationClaims, IssuerKeys, MAX_ACTOR_DEPTH,
+    MAX_PINNED_KEYS, MAX_TOKEN_LEN, PinError, Scope, SigningError, TokenError, sign, verify,
+};
+
+const ISSUER: &str = "https://tokens.tatarusgate.example";
+/// The `iat` of the specification's example token, in seconds.
+const IAT: i64 = 1_795_478_400;
+const NOW: UnixMillis = UnixMillis(IAT * 1000);
+
+fn uri(s: &str) -> ResourceUri {
+    ResourceUri::parse(s).unwrap()
+}
+
+fn spiffe(sa: &str) -> SpiffeId {
+    SpiffeId::parse(&format!("spiffe://prod.corp.example/ns/agents/sa/{sa}")).unwrap()
+}
+
+/// The Token Service's signing key for these tests, made once.
+fn issuer_key() -> &'static SigningKey {
+    static KEY: OnceLock<SigningKey> = OnceLock::new();
+    KEY.get_or_init(|| SigningKey::generate(SignatureAlgorithm::Es256).unwrap())
+}
+
+fn pinned(keys: &[&SigningKey]) -> IssuerKeys {
+    IssuerKeys::new(
+        uri(ISSUER),
+        keys.iter().map(|key| (key.key_id(), key.public_key())),
+    )
+    .unwrap()
+}
+
+/// The specification's example token: the third of the chain, to the ERP
+/// billing tool, with its two actors.
+fn example() -> DelegationClaims {
+    DelegationClaims {
+        iss: uri(ISSUER),
+        sub: Subject::User(UserHandle::parse("usr_7c1f3a9e5b2d4f08").unwrap()),
+        client_id: BackendName::parse("reconciliation-agent").unwrap(),
+        aud: uri("https://erp-billing.tools.corp.example/mcp"),
+        iat: IAT,
+        exp: IAT + 60,
+        jti: Jti::parse("7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6").unwrap(),
+        txn: Txn::parse("del-99481a0c-3e12-4b77-88c1-0029a8f71c44").unwrap(),
+        scope: Scope::parse("ledger:read").unwrap(),
+        hops_left: 1,
+        pod_uid: PodUid::parse("8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33").unwrap(),
+        cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([7; 32])),
+        act: ActorChain::from_actors(vec![
+            spiffe("reconciliation-agent"),
+            spiffe("finops-coordinator"),
+        ]),
+        approval: None,
+    }
+}
+
+fn payload_text(claims: &DelegationClaims) -> String {
+    String::from_utf8(claims.to_json().unwrap()).unwrap()
+}
+
+/// The header the Token Service writes for `key`.
+fn header_for(key: &SigningKey) -> String {
+    format!(
+        r#"{{"alg":"ES256","kid":"{}","typ":"at+jwt"}}"#,
+        key.key_id().as_str()
+    )
+}
+
+/// Signs exactly these header and payload bytes, however wrong they are.
+fn forge(header: &str, payload: &str, key: &SigningKey) -> String {
+    sign_compact(header.as_bytes(), payload.as_bytes(), key).unwrap()
+}
+
+fn refusal_of(token: &str) -> TokenError {
+    verify(token, &pinned(&[issuer_key()]), NOW).unwrap_err()
+}
+
+// ---------------------------------------------------------------------------
+// The encoding
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_example_token_is_encoded_in_one_spelling() {
+    let text = payload_text(&example());
+    let thumbprint = b64url_encode(&[7; 32]);
+    assert_eq!(
+        text,
+        format!(
+            concat!(
+                r#"{{"iss":"https://tokens.tatarusgate.example","#,
+                r#""aud":"https://erp-billing.tools.corp.example/mcp","#,
+                r#""sub":"usr_7c1f3a9e5b2d4f08","client_id":"reconciliation-agent","#,
+                r#""iat":1795478400,"exp":1795478460,"#,
+                r#""jti":"7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6","#,
+                r#""txn":"del-99481a0c-3e12-4b77-88c1-0029a8f71c44","#,
+                r#""scope":"ledger:read","hops_left":1,"#,
+                r#""pod_uid":"8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33","#,
+                r#""act":{{"sub":"spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent","#,
+                r#""act":{{"sub":"spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"}}}},"#,
+                r#""cnf":{{"x5t#S256":"{}"}}}}"#
+            ),
+            thumbprint
+        )
+    );
+    assert_eq!(
+        DelegationClaims::from_json(text.as_bytes()).unwrap(),
+        example()
+    );
+}
+
+#[test]
+fn absent_claims_are_left_out_and_the_rest_round_trip() {
+    let mut claims = example();
+    claims.act = None;
+    claims.cnf = Confirmation::DpopThumbprint(Sha256Digest::from_bytes([9; 32]));
+    claims.approval = Some(Sha256Digest::from_bytes([0xab; 32]));
+    let text = payload_text(&claims);
+    assert!(!text.contains("\"act\""), "{text}");
+    assert!(!text.contains("null"), "{text}");
+    assert!(text.contains(&format!(r#""cnf":{{"jkt":"{}"}}"#, b64url_encode(&[9; 32]))));
+    assert!(text.ends_with(&format!(r#""approval":"{}"}}"#, "ab".repeat(32))));
+    assert_eq!(
+        DelegationClaims::from_json(text.as_bytes()).unwrap(),
+        claims
+    );
+}
+
+/// Replaces `from` with `to` in a payload, exactly once.
+fn replace_once(text: &str, from: &str, to: &str) -> String {
+    assert_eq!(text.matches(from).count(), 1, "{from} in {text}");
+    text.replacen(from, to, 1)
+}
+
+#[test]
+fn the_decoder_refuses_every_other_shape() {
+    let good = payload_text(&example());
+    let thumbprint = b64url_encode(&[7; 32]);
+    let cases: Vec<(&str, String, ClaimsError)> = vec![
+        ("not JSON", "{".to_owned(), ClaimsError::Shape),
+        ("trailing bytes", format!("{good}x"), ClaimsError::Shape),
+        ("an array", format!("[{good}]"), ClaimsError::Shape),
+        (
+            "a tenant claim",
+            replace_once(&good, r#""iss":"#, r#""tenant":"acme","iss":"#),
+            ClaimsError::Shape,
+        ),
+        (
+            "sub twice, once escaped",
+            replace_once(
+                &good,
+                r#""client_id":"#,
+                r#""sub":"usr_0000000000000000","client_id":"#,
+            ),
+            ClaimsError::Shape,
+        ),
+        (
+            "a null act",
+            replace_once(
+                &good,
+                r#""act":{"sub":"spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent","act":{"sub":"spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"}},"#,
+                r#""act":null,"#,
+            ),
+            ClaimsError::Shape,
+        ),
+        (
+            "iat as a fraction",
+            replace_once(&good, r#""iat":1795478400"#, r#""iat":1795478400.0"#),
+            ClaimsError::Shape,
+        ),
+        (
+            "aud as an array",
+            replace_once(
+                &good,
+                r#""aud":"https://erp-billing.tools.corp.example/mcp""#,
+                r#""aud":["https://erp-billing.tools.corp.example/mcp"]"#,
+            ),
+            ClaimsError::Shape,
+        ),
+        (
+            "hops_left past a byte",
+            replace_once(&good, r#""hops_left":1"#, r#""hops_left":256"#),
+            ClaimsError::Shape,
+        ),
+        (
+            "hops_left negative",
+            replace_once(&good, r#""hops_left":1"#, r#""hops_left":-1"#),
+            ClaimsError::Shape,
+        ),
+        (
+            "an extra member in act",
+            replace_once(
+                &good,
+                r#""act":{"sub":"spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent""#,
+                r#""act":{"client_id":"x","sub":"spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent""#,
+            ),
+            ClaimsError::Shape,
+        ),
+        (
+            "no sub",
+            replace_once(&good, r#""sub":"usr_7c1f3a9e5b2d4f08","#, ""),
+            ClaimsError::Missing("sub"),
+        ),
+        (
+            "no cnf",
+            replace_once(
+                &good,
+                &format!(r#","cnf":{{"x5t#S256":"{thumbprint}"}}"#),
+                "",
+            ),
+            ClaimsError::Missing("cnf"),
+        ),
+        (
+            "an e-mail address as sub",
+            replace_once(&good, "usr_7c1f3a9e5b2d4f08", "alice@corp.example"),
+            ClaimsError::Malformed("sub"),
+        ),
+        (
+            "iat zero",
+            replace_once(&good, r#""iat":1795478400"#, r#""iat":0"#),
+            ClaimsError::Malformed("iat"),
+        ),
+        (
+            "a jti that is not a UUID",
+            replace_once(
+                &good,
+                "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6",
+                "profile-example",
+            ),
+            ClaimsError::Malformed("jti"),
+        ),
+        (
+            "a txn without its prefix",
+            replace_once(
+                &good,
+                "del-99481a0c-3e12-4b77-88c1-0029a8f71c44",
+                "99481a0c-3e12-4b77-88c1-0029a8f71c44",
+            ),
+            ClaimsError::Malformed("txn"),
+        ),
+        (
+            "an empty scope",
+            replace_once(&good, r#""scope":"ledger:read""#, r#""scope":"""#),
+            ClaimsError::Malformed("scope"),
+        ),
+        (
+            "a scope with two spaces",
+            replace_once(
+                &good,
+                r#""scope":"ledger:read""#,
+                r#""scope":"ledger:read  ledger:write""#,
+            ),
+            ClaimsError::Malformed("scope"),
+        ),
+        (
+            "an actor that is not a SPIFFE ID",
+            replace_once(
+                &good,
+                "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+                "finops-coordinator",
+            ),
+            ClaimsError::Malformed("act"),
+        ),
+        (
+            "an act level with no sub",
+            replace_once(
+                &good,
+                r#"{"sub":"spiffe://prod.corp.example/ns/agents/sa/finops-coordinator"}"#,
+                "{}",
+            ),
+            ClaimsError::Malformed("act"),
+        ),
+        (
+            "two confirmation methods",
+            replace_once(
+                &good,
+                &format!(r#""cnf":{{"x5t#S256":"{thumbprint}"}}"#),
+                &format!(r#""cnf":{{"x5t#S256":"{thumbprint}","jkt":"{thumbprint}"}}"#),
+            ),
+            ClaimsError::Malformed("cnf"),
+        ),
+        (
+            "no confirmation method",
+            replace_once(&good, &format!(r#"{{"x5t#S256":"{thumbprint}"}}"#), "{}"),
+            ClaimsError::Malformed("cnf"),
+        ),
+        (
+            "a padded thumbprint",
+            replace_once(&good, &thumbprint, &format!("{thumbprint}=")),
+            ClaimsError::Malformed("cnf"),
+        ),
+        (
+            "a thumbprint of 31 bytes",
+            replace_once(&good, &thumbprint, &b64url_encode(&[7; 31])),
+            ClaimsError::Malformed("cnf"),
+        ),
+        (
+            "an approval digest with a prefix",
+            replace_once(
+                &good,
+                r#""hops_left":1,"#,
+                &format!(r#""approval":"sha256:{}","hops_left":1,"#, "ab".repeat(32)),
+            ),
+            ClaimsError::Malformed("approval"),
+        ),
+    ];
+    for (name, payload, expected) in cases {
+        assert_eq!(
+            DelegationClaims::from_json(payload.as_bytes()),
+            Err(expected),
+            "{name}: {payload}"
+        );
+    }
+}
+
+#[test]
+fn an_actor_chain_deeper_than_the_platform_allows_is_refused() {
+    fn nested(depth: usize) -> String {
+        let mut act = String::new();
+        for level in (0..depth).rev() {
+            let inner = if act.is_empty() {
+                String::new()
+            } else {
+                format!(r#","act":{act}"#)
+            };
+            act = format!(
+                r#"{{"sub":"spiffe://prod.corp.example/ns/agents/sa/agent-{level}"{inner}}}"#
+            );
+        }
+        act
+    }
+    let mut claims = example();
+    claims.act = None;
+    let base = payload_text(&claims);
+    let with = |depth: usize| {
+        replace_once(
+            &base,
+            r#","cnf":"#,
+            &format!(r#","act":{},"cnf":"#, nested(depth)),
+        )
+    };
+    let deepest = DelegationClaims::from_json(with(MAX_ACTOR_DEPTH).as_bytes()).unwrap();
+    assert_eq!(deepest.act.unwrap().depth(), MAX_ACTOR_DEPTH);
+    assert_eq!(
+        DelegationClaims::from_json(with(MAX_ACTOR_DEPTH + 1).as_bytes()),
+        Err(ClaimsError::Malformed("act"))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Signing and verification
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_signed_token_verifies_to_the_same_claims() {
+    let key = issuer_key();
+    let token = sign(&example(), &uri(ISSUER), key).unwrap();
+    let parts: Vec<&str> = token.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(
+        b64url_decode_strict(parts[0]).unwrap(),
+        header_for(key).into_bytes()
+    );
+    assert_eq!(
+        b64url_decode_strict(parts[1]).unwrap(),
+        example().to_json().unwrap()
+    );
+    let verified = verify(&token, &pinned(&[key]), NOW).unwrap();
+    assert_eq!(verified.claims(), &example());
+    assert_eq!(verified.key_id(), &key.key_id());
+    assert_eq!(verified.into_claims(), example());
+}
+
+#[test]
+fn rotation_keeps_the_old_key_until_it_is_unpinned() {
+    let old = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let new = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let token = sign(&example(), &uri(ISSUER), &old).unwrap();
+    let both = pinned(&[&old, &new]);
+    assert_eq!(verify(&token, &both, NOW).unwrap().key_id(), &old.key_id());
+    assert_eq!(
+        verify(&token, &pinned(&[&new]), NOW),
+        Err(TokenError::UnknownKey)
+    );
+}
+
+#[test]
+fn a_token_is_current_from_one_second_before_its_iat_until_its_exp() {
+    let keys = pinned(&[issuer_key()]);
+    let token = sign(&example(), &uri(ISSUER), issuer_key()).unwrap();
+    let exp_ms = (IAT + 60) * 1000;
+    assert!(verify(&token, &keys, UnixMillis(IAT * 1000 - 1000)).is_ok());
+    assert_eq!(
+        verify(&token, &keys, UnixMillis(IAT * 1000 - 1001)),
+        Err(TokenError::NotYetValid)
+    );
+    assert!(verify(&token, &keys, UnixMillis(exp_ms - 1)).is_ok());
+    assert_eq!(
+        verify(&token, &keys, UnixMillis(exp_ms)),
+        Err(TokenError::Expired)
+    );
+}
+
+#[test]
+fn the_algorithm_comes_from_the_pin_and_never_from_the_header() {
+    let key = issuer_key();
+    let payload = payload_text(&example());
+    let kid = key.key_id();
+    let header = |alg: &str| {
+        format!(
+            r#"{{"alg":"{alg}","kid":"{}","typ":"at+jwt"}}"#,
+            kid.as_str()
+        )
+    };
+
+    // An unsigned token has an empty third segment, which is not a token.
+    let unsigned = format!(
+        "{}.{}.",
+        b64url_encode(header("none").as_bytes()),
+        b64url_encode(payload.as_bytes())
+    );
+    assert_eq!(refusal_of(&unsigned), TokenError::Malformed);
+
+    // HS256 keyed with the public key, the classic confusion: a 32-byte tag
+    // is not an ES256 signature, whatever the header says.
+    let input = format!(
+        "{}.{}",
+        b64url_encode(header("HS256").as_bytes()),
+        b64url_encode(payload.as_bytes())
+    );
+    let mut keyed = key.public_key().to_spki_der();
+    keyed.extend_from_slice(input.as_bytes());
+    let tag = sha256(&keyed);
+    let confused = format!("{input}.{}", b64url_encode(tag.as_bytes()));
+    assert_eq!(refusal_of(&confused), TokenError::Signature);
+
+    // A real ES256 signature under a header that names another algorithm.
+    for alg in ["none", "HS256", "RS256", "ES384", "EdDSA", "es256"] {
+        assert_eq!(
+            refusal_of(&forge(&header(alg), &payload, key)),
+            TokenError::Header,
+            "{alg}"
+        );
+    }
+}
+
+#[test]
+fn the_header_is_exactly_alg_kid_and_typ() {
+    let key = issuer_key();
+    let kid = key.key_id();
+    let kid = kid.as_str();
+    let payload = payload_text(&example());
+    let headers = [
+        format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"JWT"}}"#),
+        format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"application/at+jwt"}}"#),
+        format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"AT+JWT"}}"#),
+        format!(r#"{{"alg":"ES256","kid":"{kid}"}}"#),
+        r#"{"alg":"ES256","typ":"at+jwt"}"#.to_owned(),
+        format!(r#"{{"kid":"{kid}","typ":"at+jwt"}}"#),
+        format!(
+            r#"{{"alg":"ES256","kid":"{kid}","typ":"at+jwt","jku":"https://keys.attacker.example/"}}"#
+        ),
+        format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"at+jwt","crit":["exp"]}}"#),
+        format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"at+jwt","typ":"at+jwt"}}"#),
+        format!(r#"{{"alg":"ES256","kid":"{kid}","kid":"{kid}","typ":"at+jwt"}}"#),
+        format!(r#"{{"alg":"ES256","kid":"{kid}","typ":null}}"#),
+        format!(r#"{{"alg":"ES256","kid":"{kid}/../x","typ":"at+jwt"}}"#),
+        r#"{"alg":"ES256","kid":"","typ":"at+jwt"}"#.to_owned(),
+        "[]".to_owned(),
+    ];
+    for header in headers {
+        assert_eq!(
+            refusal_of(&forge(&header, &payload, key)),
+            TokenError::Header,
+            "{header}"
+        );
+    }
+}
+
+#[test]
+fn the_kid_chooses_a_pinned_key_and_the_signature_must_be_that_keys() {
+    let pinned_key = issuer_key();
+    let other = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let payload = payload_text(&example());
+    // Signed by a key that is not pinned, under a kid that is.
+    let impostor = forge(&header_for(pinned_key), &payload, &other);
+    assert_eq!(refusal_of(&impostor), TokenError::Signature);
+    // Signed by a pinned key, under the kid of another pinned key.
+    let both = pinned(&[pinned_key, &other]);
+    let crossed = forge(&header_for(&other), &payload, pinned_key);
+    assert_eq!(verify(&crossed, &both, NOW), Err(TokenError::Signature));
+    // A kid nobody pinned.
+    let unknown = forge(
+        r#"{"alg":"ES256","kid":"unknown-issuer-key","typ":"at+jwt"}"#,
+        &payload,
+        pinned_key,
+    );
+    assert_eq!(refusal_of(&unknown), TokenError::UnknownKey);
+}
+
+#[test]
+fn claims_outside_the_platforms_bounds_are_refused_even_when_signed() {
+    let key = issuer_key();
+    let signed = |claims: &DelegationClaims| forge(&header_for(key), &payload_text(claims), key);
+    let mut other_issuer = example();
+    other_issuer.iss = uri("https://tokens.elsewhere.example");
+    assert_eq!(refusal_of(&signed(&other_issuer)), TokenError::WrongIssuer);
+    let mut cases = Vec::new();
+    let mut long = example();
+    long.exp = IAT + 61;
+    cases.push(long);
+    let mut instant = example();
+    instant.exp = IAT;
+    cases.push(instant);
+    let mut backwards = example();
+    backwards.exp = IAT - 1;
+    cases.push(backwards);
+    let mut hops = example();
+    hops.hops_left = 4;
+    cases.push(hops);
+    for claims in &cases {
+        assert_eq!(
+            refusal_of(&signed(claims)),
+            TokenError::OutOfBounds,
+            "{claims:?}"
+        );
+    }
+    let mut early = example();
+    early.iat = IAT + 2;
+    early.exp = IAT + 60;
+    assert_eq!(refusal_of(&signed(&early)), TokenError::NotYetValid);
+    let mut tenant = payload_text(&example());
+    tenant = replace_once(&tenant, r#""iss":"#, r#""tenant":"acme","iss":"#);
+    assert_eq!(
+        refusal_of(&forge(&header_for(key), &tenant, key)),
+        TokenError::Claims(ClaimsError::Shape)
+    );
+}
+
+#[test]
+fn an_oversized_or_misencoded_token_is_refused_before_any_key_is_used() {
+    let token = sign(&example(), &uri(ISSUER), issuer_key()).unwrap();
+    let padded = format!("{token}{}", "A".repeat(MAX_TOKEN_LEN));
+    assert_eq!(refusal_of(&padded), TokenError::Malformed);
+    for broken in [
+        format!("{token}\n"),
+        format!(" {token}"),
+        format!("{token}.x"),
+        token.replacen('.', "..", 1),
+        format!("{token}="),
+    ] {
+        assert_eq!(refusal_of(&broken), TokenError::Malformed, "{broken:?}");
+    }
+}
+
+#[test]
+fn the_service_signs_only_what_every_reader_accepts() {
+    let key = issuer_key();
+    let ed25519 = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    assert_eq!(
+        sign(&example(), &uri(ISSUER), &ed25519),
+        Err(SigningError::WrongAlgorithm)
+    );
+    assert_eq!(
+        sign(&example(), &uri("https://tokens.elsewhere.example"), key),
+        Err(SigningError::OutOfBounds)
+    );
+    for change in [
+        (|c: &mut DelegationClaims| c.exp = c.iat + 61) as fn(&mut DelegationClaims),
+        |c| c.exp = c.iat,
+        |c| c.hops_left = 4,
+        |c| {
+            c.iat = 0;
+            c.exp = 60;
+        },
+    ] {
+        let mut claims = example();
+        change(&mut claims);
+        assert_eq!(
+            sign(&claims, &uri(ISSUER), key),
+            Err(SigningError::OutOfBounds)
+        );
+    }
+    assert!(SigningError::Signer.is_dependency_failure());
+    for error in [
+        SigningError::WrongAlgorithm,
+        SigningError::OutOfBounds,
+        SigningError::Encoding,
+    ] {
+        assert!(!error.is_dependency_failure(), "{error:?}");
+    }
+}
+
+/// A signer whose key manager fails in one of the ways it can.
+struct FailingSigner(SignError);
+
+impl Signer for FailingSigner {
+    fn algorithm(&self) -> SignatureAlgorithm {
+        SignatureAlgorithm::Es256
+    }
+
+    fn key_id(&self) -> KeyId {
+        issuer_key().key_id()
+    }
+
+    fn public_key(&self) -> PublicKey {
+        issuer_key().public_key()
+    }
+
+    fn sign(&self, _message: &[u8]) -> Result<Vec<u8>, SignError> {
+        Err(self.0)
+    }
+}
+
+#[test]
+fn a_signer_that_fails_is_an_outage_and_never_a_token() {
+    for failure in [SignError::Failed, SignError::Denied, SignError::Unavailable] {
+        let refused = sign(&example(), &uri(ISSUER), &FailingSigner(failure)).unwrap_err();
+        assert_eq!(refused, SigningError::Signer, "{failure:?}");
+        assert!(refused.is_dependency_failure());
+    }
+}
+
+#[test]
+fn only_es256_keys_are_pinned_and_each_kid_once() {
+    let key = issuer_key();
+    let ed25519 = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let none: Vec<(KeyId, PublicKey)> = Vec::new();
+    assert_eq!(
+        IssuerKeys::new(uri(ISSUER), none).unwrap_err(),
+        PinError::Empty
+    );
+    assert_eq!(
+        IssuerKeys::new(uri(ISSUER), [(ed25519.key_id(), ed25519.public_key())]).unwrap_err(),
+        PinError::WrongAlgorithm
+    );
+    let other = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    assert_eq!(
+        IssuerKeys::new(
+            uri(ISSUER),
+            [
+                (key.key_id(), key.public_key()),
+                (key.key_id(), other.public_key())
+            ]
+        )
+        .unwrap_err(),
+        PinError::DuplicateKeyId
+    );
+    let many: Vec<(KeyId, PublicKey)> = (0..=MAX_PINNED_KEYS)
+        .map(|i| (KeyId::parse(&format!("key-{i}")).unwrap(), key.public_key()))
+        .collect();
+    assert_eq!(
+        IssuerKeys::new(uri(ISSUER), many.clone()).unwrap_err(),
+        PinError::TooMany
+    );
+    let most = IssuerKeys::new(uri(ISSUER), many[..MAX_PINNED_KEYS].to_vec()).unwrap();
+    assert!(most.contains(&KeyId::parse("key-0").unwrap()));
+    assert_eq!(most.issuer(), &uri(ISSUER));
+}
+
+#[test]
+fn every_refusal_tells_the_caller_only_that_the_token_is_invalid() {
+    let all = [
+        TokenError::Malformed,
+        TokenError::Header,
+        TokenError::UnknownKey,
+        TokenError::Signature,
+        TokenError::Claims(ClaimsError::Shape),
+        TokenError::Claims(ClaimsError::Missing("sub")),
+        TokenError::Claims(ClaimsError::Malformed("jti")),
+        TokenError::WrongIssuer,
+        TokenError::OutOfBounds,
+        TokenError::NotYetValid,
+        TokenError::Expired,
+    ];
+    for error in all {
+        assert_eq!(error.reason(), Reason::InvalidToken, "{error:?}");
+        assert_eq!(
+            error.refusal(Stage::VerifyTokens),
+            Refusal::new(Reason::InvalidToken, Stage::VerifyTokens)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Phase 0 token corpus
+// ---------------------------------------------------------------------------
+
+fn corpus() -> Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../conformance/vectors/token-profile.json"
+    );
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn pem_to_der(pem: &str) -> Vec<u8> {
+    let body: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    b64_decode_strict(&body).unwrap()
+}
+
+fn corpus_keys(corpus: &Value) -> IssuerKeys {
+    let pin = &corpus["issuer_pin"];
+    assert_eq!(pin["algorithm"], "ES256");
+    let key =
+        PublicKey::from_spki_der(&pem_to_der(pin["public_key_pem"].as_str().unwrap())).unwrap();
+    IssuerKeys::new(
+        uri(corpus["registration"]["issuer"].as_str().unwrap()),
+        [(KeyId::parse(pin["key_id"].as_str().unwrap()).unwrap(), key)],
+    )
+    .unwrap()
+}
+
+fn compact(vector: &Value) -> String {
+    let jws = &vector["jws"];
+    ["protected", "payload", "signature"]
+        .map(|part| jws[part].as_str().unwrap().to_owned())
+        .join(".")
+}
+
+/// What the corpus expects of each case, and what this verifier does with it
+/// today.
+///
+/// The corpus writes `jti` as `profile-example` and `txn` as `profile-tree`.
+/// The kernel's `Jti` is a UUID and its `Txn` is `del-` and a UUID, the shapes
+/// of the specification's example token, so every case whose signature and
+/// header pass is refused at its first malformed claim. The cases that change
+/// a claim before `jti` are refused for that claim; the accepted case and the
+/// unregistered client reach `jti`. Ledger #1 has the finding (7419328664).
+/// When the corpus is re-signed with the kernel's shapes, this table fails and
+/// the two `jti` rows become an acceptance and a registration refusal.
+const CORPUS: [(&str, u16, Result<(), TokenError>); 10] = [
+    (
+        "valid-es256-opaque-subject",
+        200,
+        Err(TokenError::Claims(ClaimsError::Malformed("jti"))),
+    ),
+    (
+        "missing-client-id",
+        401,
+        Err(TokenError::Claims(ClaimsError::Missing("client_id"))),
+    ),
+    (
+        "empty-client-id",
+        401,
+        Err(TokenError::Claims(ClaimsError::Malformed("client_id"))),
+    ),
+    (
+        "unregistered-client-id",
+        401,
+        Err(TokenError::Claims(ClaimsError::Malformed("jti"))),
+    ),
+    (
+        "email-subject",
+        401,
+        Err(TokenError::Claims(ClaimsError::Malformed("sub"))),
+    ),
+    (
+        "named-subject",
+        401,
+        Err(TokenError::Claims(ClaimsError::Malformed("sub"))),
+    ),
+    ("wrong-token-type", 401, Err(TokenError::Header)),
+    ("unknown-key-id", 401, Err(TokenError::UnknownKey)),
+    ("unpinned-signing-key", 401, Err(TokenError::Signature)),
+    (
+        "rs256-with-es256-issuer-pin",
+        401,
+        Err(TokenError::Signature),
+    ),
+];
+
+#[test]
+fn the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check() {
+    let corpus = corpus();
+    assert_eq!(corpus["profile"], "tatarusgate-reference-ingress-token-v1");
+    let keys = corpus_keys(&corpus);
+    let now = UnixMillis::from_secs(corpus["verify_at"].as_i64().unwrap());
+    let vectors = corpus["vectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), CORPUS.len());
+    for (vector, (id, http, expected)) in vectors.iter().zip(CORPUS) {
+        assert_eq!(vector["id"], id);
+        assert_eq!(vector["expected_http"], http, "{id}");
+        let got = verify(&compact(vector), &keys, now).map(|_| ());
+        assert_eq!(got, expected, "{id}");
+    }
+}
+
+/// The corpus's payloads with the kernel's shapes of `jti` and `txn`.
+fn with_kernel_ids(payload: &str) -> String {
+    let payload = replace_once(
+        payload,
+        r#""jti":"profile-example""#,
+        r#""jti":"0c7a9e31-5b2d-4f08-9a1e-6d3c2b7f4e10""#,
+    );
+    replace_once(
+        &payload,
+        r#""txn":"profile-tree""#,
+        r#""txn":"del-4b9f2c61-7e3a-4d58-8c0b-1a2e3f4d5c6b""#,
+    )
+}
+
+#[test]
+fn the_corpus_claims_decode_once_their_ids_have_the_kernels_shape() {
+    let corpus = corpus();
+    let registration = &corpus["registration"];
+    let registered_client = registration["client_id"].as_str().unwrap();
+    let vectors = corpus["vectors"].as_array().unwrap();
+    let decoded = |id: &str| {
+        let vector = vectors.iter().find(|v| v["id"] == id).unwrap();
+        let payload = b64url_decode_strict(vector["jws"]["payload"].as_str().unwrap()).unwrap();
+        let payload = with_kernel_ids(std::str::from_utf8(&payload).unwrap());
+        (
+            payload.clone(),
+            DelegationClaims::from_json(payload.as_bytes()),
+        )
+    };
+
+    let (text, valid) = decoded("valid-es256-opaque-subject");
+    let valid = valid.unwrap();
+    assert_eq!(valid.iss, uri(registration["issuer"].as_str().unwrap()));
+    assert_eq!(valid.aud, uri(registration["audience"].as_str().unwrap()));
+    assert_eq!(valid.sub.as_str(), registration["subject"]);
+    assert_eq!(valid.client_id.as_str(), registered_client);
+    assert_eq!(valid.pod_uid.as_str(), registration["pod_uid"]);
+    let act = valid.act.as_ref().unwrap();
+    assert_eq!(act.current().as_str(), registration["actor"]);
+    assert_eq!(act.depth(), 1);
+    assert_eq!(valid.exp - valid.iat, 60);
+    assert_eq!(valid.hops_left, 0);
+    // The certificate thumbprint in cnf is the SHA-256 of the peer's DER.
+    let peer = b64_decode_strict(
+        registration["peer_certificate_der_base64"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(valid.cnf, Confirmation::SvidThumbprint(sha256(&peer)));
+    // The encoder writes the corpus's payload byte for byte.
+    assert_eq!(valid.to_json().unwrap(), text.into_bytes());
+
+    for id in [
+        "wrong-token-type",
+        "unknown-key-id",
+        "unpinned-signing-key",
+        "rs256-with-es256-issuer-pin",
+    ] {
+        assert_eq!(decoded(id).1.unwrap(), valid, "{id}");
+    }
+    let unregistered = decoded("unregistered-client-id").1.unwrap();
+    assert_ne!(unregistered.client_id.as_str(), registered_client);
+    assert_eq!(
+        decoded("missing-client-id").1,
+        Err(ClaimsError::Missing("client_id"))
+    );
+    assert_eq!(
+        decoded("empty-client-id").1,
+        Err(ClaimsError::Malformed("client_id"))
+    );
+    assert_eq!(
+        decoded("email-subject").1,
+        Err(ClaimsError::Malformed("sub"))
+    );
+    assert_eq!(
+        decoded("named-subject").1,
+        Err(ClaimsError::Malformed("sub"))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+fn uuid(bytes: [u8; 16]) -> String {
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+const SCOPES: [&str; 6] = [
+    "ledger:read",
+    "ledger:write",
+    "ledger:delete",
+    "mcp:catalog",
+    "files.read",
+    "x_y-z",
+];
+
+prop_compose! {
+    fn arbitrary_claims()(
+        user in any::<Option<[u8; 8]>>(),
+        client in 0usize..3,
+        aud in 0usize..3,
+        iat_offset in 0i64..100_000,
+        lifetime in 1i64..=60,
+        jti in any::<[u8; 16]>(),
+        txn in any::<[u8; 16]>(),
+        scope_mask in 1u8..64,
+        hops_left in 0u8..=3,
+        actors in proptest::collection::vec(0usize..12, 0..=MAX_ACTOR_DEPTH),
+        dpop in any::<bool>(),
+        thumbprint in any::<[u8; 32]>(),
+        approval in any::<Option<[u8; 32]>>(),
+    ) -> DelegationClaims {
+        let names: Vec<&str> = SCOPES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| scope_mask & (1 << i) != 0)
+            .map(|(_, name)| *name)
+            .collect();
+        DelegationClaims {
+            iss: uri(ISSUER),
+            sub: match user {
+                Some(bytes) => Subject::User(UserHandle::from_bytes(bytes)),
+                None => Subject::Service(spiffe("nightly-batch")),
+            },
+            client_id: BackendName::parse(["coordinator", "reconciler", "a1"][client]).unwrap(),
+            aud: uri([
+                "https://erp-billing.tools.corp.example/mcp",
+                "https://models.corp.example/v1",
+                "https://agent.corp.example:8443/a2a/v2",
+            ][aud]),
+            iat: IAT + iat_offset,
+            exp: IAT + iat_offset + lifetime,
+            jti: Jti::parse(&uuid(jti)).unwrap(),
+            txn: Txn::parse(&format!("del-{}", uuid(txn))).unwrap(),
+            scope: Scope::parse(&names.join(" ")).unwrap(),
+            hops_left,
+            pod_uid: PodUid::parse(&uuid(jti)).unwrap(),
+            cnf: if dpop {
+                Confirmation::DpopThumbprint(Sha256Digest::from_bytes(thumbprint))
+            } else {
+                Confirmation::SvidThumbprint(Sha256Digest::from_bytes(thumbprint))
+            },
+            act: ActorChain::from_actors(
+                actors.iter().map(|n| spiffe(&format!("agent-{n}"))).collect(),
+            ),
+            approval: approval.map(Sha256Digest::from_bytes),
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Every claim set the platform can mint encodes to one payload that
+    /// decodes to it again, and signs to a token that verifies to it at any
+    /// moment of its life and at no moment after.
+    #[test]
+    fn every_mintable_token_round_trips(claims in arbitrary_claims(), at in 0i64..=60) {
+        let text = claims.to_json().unwrap();
+        prop_assert_eq!(DelegationClaims::from_json(&text).unwrap(), claims.clone());
+        let key = issuer_key();
+        let token = sign(&claims, &uri(ISSUER), key).unwrap();
+        let keys = pinned(&[key]);
+        let moment = UnixMillis((claims.iat + at) * 1000);
+        let verified = verify(&token, &keys, moment);
+        if claims.iat + at < claims.exp {
+            prop_assert_eq!(verified.unwrap().into_claims(), claims);
+        } else {
+            prop_assert_eq!(verified, Err(TokenError::Expired));
+        }
+    }
+
+    /// Flipping any one byte of a signed token never yields a token that
+    /// verifies to different claims.
+    #[test]
+    fn a_changed_byte_never_verifies_to_other_claims(claims in arbitrary_claims(), index in any::<usize>(), flip in 1u8..=255) {
+        let key = issuer_key();
+        let token = sign(&claims, &uri(ISSUER), key).unwrap();
+        let mut bytes = token.into_bytes();
+        let index = index % bytes.len();
+        bytes[index] ^= flip;
+        if let Ok(changed) = String::from_utf8(bytes) {
+            let moment = UnixMillis(claims.iat * 1000);
+            if let Ok(verified) = verify(&changed, &pinned(&[key]), moment) {
+                prop_assert_eq!(verified.into_claims(), claims);
+            }
+        }
+    }
+}
