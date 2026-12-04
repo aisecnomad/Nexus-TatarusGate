@@ -1,0 +1,33 @@
+# Go control plane
+
+The Go side of [ADR-0001](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7395445044):
+the Kubernetes-facing control plane. Everything on the decision path (data
+plane, Engine, trust services) is Rust and lives under `crates/`.
+
+## Rules for code in this module
+
+1. **Never signs.** Signing keys live in the Rust trust services. This module only verifies.
+2. **Never defines canonical bytes.** `internal/jcs` is a second implementation checked against the shared vectors in `tests/fixtures/contracts/`. It refuses inputs whose canonical form is ambiguous instead of normalising them.
+3. **Off the request path.** No enforcement decision is made here.
+4. **No dependencies outside the standard library** until the controller integration decision (thin fork or pinned import) is made. CI enforces it.
+5. **No second copy of a Rust component.** There is no Go policy engine, identity service, or inspection pipeline here, and none may be added.
+
+## Contents
+
+| Package | Purpose |
+| --- | --- |
+| `internal/jcs` | Strict RFC 8785 canonicalization with bounded, duplicate-key-rejecting parsing, `rfc8785-jcs-v2` tool pinning (byte-for-byte against the pinned Nexus-Symbiote vectors), and refusal of unsafe integers and lone surrogates. |
+| `internal/dsse` | Verify-only DSSE v1 for Ed25519: distinct-signer counting, bounded envelopes, no zero-signer acceptance. |
+| `internal/registry` | Registry admission (workload and `remote_saas_mcp` tracks), two-reviewer grants with rollback protection, tool pin drift quarantine, review expiry, ShadowScan capability card export, DSSE findings ingestion, and a default-deny SSRF-guarded fetch client. |
+
+## Run
+
+```sh
+cd controller
+go vet ./...
+go test -race -count=1 ./...
+go test -run '^$' -fuzz '^FuzzCanonicalizeIsStableAndNeverPanics$' -fuzztime 30s ./internal/jcs
+```
+
+The previous Go reference implementation of the whole specification is kept at
+commit `32a9aa5` on this PR's history.

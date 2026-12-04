@@ -27,9 +27,11 @@ class Policy:
         for layer, policies in (("floor", self.floor), ("team", self.team)):
             try:
                 result = is_authorized(request, policies, [])
-                if result.diagnostics.errors:
-                    raise Refusal(403, "policy_error")
-            except (ValueError, RuntimeError) as err:
+                errors, allowed = result.diagnostics.errors, result.allowed
+            except Exception as err:
+                # The extension and its result accessors may raise different exception types.
                 raise Refusal(403, "policy_error") from err
-            if not result.allowed:
+            if errors:
+                raise Refusal(403, "policy_error")
+            if not allowed:
                 raise Refusal(403, layer + "_deny")

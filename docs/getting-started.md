@@ -38,34 +38,34 @@ TatarusGate uses [Cedar](https://www.cedarpolicy.com/). A deployment has a **pla
 The example below is illustrative: attribute names are placeholders until the policy schema is fixed. The two patterns in it are not optional. A `forbid` guards every optional attribute it reads, so a missing value holds the call instead of slipping past it, and a rule that needs approval is a `forbid` annotated `@effect("require_approval")`. The [Policy Guide](policy-guide.md) explains both.
 
 ```cedar
-// Allow the assistant agent to call read-only tools
-@id("getting-started/assistant-read-only")
-permit (
-    principal == Agent::"assistant-v1",
-    action == Action::"tool_call",
-    resource
+// tg:scenario read-only-permit
+// Allow the assistant agent to call read-only tools.
+// The action class is the Registry grant in context, not the tool's own metadata.
+permit(
+  principal == Agent::"assistant-v1",
+  action == Action::"tool_call",
+  resource
 )
 when {
-    resource has effect && resource.effect == "read_only"
+  context has action_class &&
+  context.action_class == "read_only"
 };
 
-// Hold every financial transaction for approval.
-// A call with no action class in context is held too.
-@id("getting-started/financial-needs-approval")
-@effect("require_approval")
-forbid (
-    principal,
-    action == Action::"tool_call",
-    resource
+// tg:scenario financial-requires-approval
+// Require approval for any financial action.
+// Stock Cedar skips a forbid whose condition errors, so a missing approval
+// record must make this condition true. It must not be an attribute error.
+forbid(
+  principal,
+  action == Action::"tool_call",
+  resource
 )
 when {
-    if context has action_class
-    then context.action_class == "financial_transaction"
-    else true
-}
-unless {
-    context has approved_rules &&
-    context.approved_rules.contains("getting-started/financial-needs-approval")
+  context has action_class &&
+  context.action_class == "financial" &&
+  (if context has approval && context.approval has status
+   then context.approval.status != "approved"
+   else true)
 };
 ```
 
@@ -104,6 +104,24 @@ spec:
       backendRefs:
         - name: model-provider
           port: 443
+---
+# The API group is not decided. This placeholder does not claim a project domain.
+apiVersion: tatarus.example/v1alpha1
+kind: RoutePolicy
+metadata:
+  name: assistant-to-model-policy
+  namespace: my-team
+spec:
+  targetRef:
+    name: assistant-to-model
+  inspection:
+    fastPath: required
+    deepPath: on_escalation
+  dataZones:
+    defaultInputZone: zone2
+  delegation:
+    maxHops: 2
+    stateIsolation: per_txn_pod
 ```
 
 Per-route settings such as the inspection mode, the hop budget and state isolation will be set through TatarusGate custom resources. Their API group, kinds and fields are not defined yet. State isolation takes one of `per_txn_pod`, `single_user`, `per_request` or `shared_mutable`, and a missing value is treated as `shared_mutable`.
@@ -138,6 +156,21 @@ Deploy progressively. Each step waits for the one before it.
 | **4. Partner routes and modes** | Partner routes, hosted tools, memory, cooperative modes | Each qualified individually; security owner accepts residual risk in writing |
 
 A deployment that handles regulated data does not pass Step 1 before Release 2 (MNPI barriers and processing-domain matrix).
+
+## Key Configuration Reference
+
+| Field | Location | Description |
+|-------|----------|-------------|
+| `enforcement.mode` | `values.yaml` | `gateway`, `sidecar`, or `standalone` |
+| `engine.policy.bundlePath` | `values.yaml` | Path to the signed Cedar policy bundle |
+| `keyManager.provider` | `values.yaml` | `aws-kms`, `azure-keyvault`, `gcp-kms`, `pkcs11` |
+| `auth.issuer` | `values.yaml` | OIDC issuer URL for user authentication |
+| `spec.inspection.fastPath` | `RoutePolicy` CRD | `required`, `optional`, or `skip` |
+| `spec.inspection.deepPath` | `RoutePolicy` CRD | `inline`, `hold`, `on_escalation`, or `skip` |
+| `spec.delegation.maxHops` | `RoutePolicy` CRD | Maximum delegation depth (platform ceiling: 3) |
+| `spec.delegation.stateIsolation` | `RoutePolicy` CRD | `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable` |
+| `spec.dataZones.defaultInputZone` | `RoutePolicy` CRD | Default zone for inputs: `zone1`, `zone2`, `zone3` |
+
 
 ---
 

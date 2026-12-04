@@ -91,7 +91,7 @@ Every agent-to-agent or agent-to-tool call uses [RFC 8693](https://www.rfc-edito
 - **60-second max lifetime** — a missed revocation is bounded by token expiry
 - **Single audience** — a token works at exactly one destination
 - **Key-bound** (`cnf` claim) — stolen tokens cannot be replayed from another workload
-- **Hop budget** — platform ceiling of 3 hops; a hop is spent only when the callee is an agent or a tool server registered as agentic. A plain tool server or a model spends none
+- **Hop budget** — platform ceiling of 3 hops; a hop is spent only when the callee is an agent or a tool server the Registry marks `agentic: true`. A plain tool server or a model spends none
 - **Taint propagation** — `untrusted_content` and `sensitive_data` flags travel with the delegation tree
 
 ## Data Zones
@@ -120,7 +120,7 @@ Zone 3 content is spotlighted with per-tree markers, scanned, and tracked throug
 | Human approval | Yes | Yes |
 | Evidence export (`tatarusctl evidence export`) | Yes | Yes |
 | Multi-cluster revocation (global tier) | — | Yes |
-| Customer-supplied auditor model | — | Yes |
+| Deep-path auditor | Open-weight auditor | Customer-supplied auditor model |
 | MNPI barriers and processing domains | — | Yes |
 | HSM-backed multi-tenant vault federation | — | Yes |
 | Admin console | — | Yes |
@@ -144,6 +144,7 @@ cat docs/getting-started.md
 | Document | Description |
 |----------|-------------|
 | [Architecture](docs/architecture.md) | System design, components, data flows |
+| [Specification](docs/spec/architecture.md) | The architecture specification, with open questions left open |
 | [Security Model](docs/security-model.md) | Threat model, trust boundaries, attack analysis |
 | [Getting Started](docs/getting-started.md) | Installation, first deployment, adoption steps |
 | [Policy Guide](docs/policy-guide.md) | Writing Cedar policies, action classes, the platform floor |

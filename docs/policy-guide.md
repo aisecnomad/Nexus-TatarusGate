@@ -103,6 +103,8 @@ unless {
 - Before it opens an approval, the Engine evaluates the request again as if every hold were satisfied. If the answer would still be a deny, it denies at once, so nobody is asked in vain.
 - The reading of the annotation is TatarusGate's own. Every bundle names its `annotationSemantics` version, and an Engine refuses a bundle whose version it does not implement.
 
+Stock Cedar does not do that by itself. A policy whose condition errors is skipped, and a skipped `forbid` does not forbid. If any `permit` still matches, the decision is **Allow**. Every example below is written so the restrictive outcome is a condition that evaluates to `true`, including when the optional attribute is absent. The Engine also denies when evaluation reports an error. Both are required: a guarded condition, and deny-on-error. Do not write `||` as a guard. When its left side is false, Cedar evaluates the right side, so `context has approval || context.approval.status == "approved"` errors on a missing record.
+
 ### The TatarusGate Policy Model
 
 Cedar's `principal`, `action`, `resource` triple maps to TatarusGate as follows:
@@ -120,8 +122,9 @@ context.taint.untrusted_content    // bool — tree has touched Zone 3
 context.taint.sensitive_data       // bool — tree carries sensitive data
 context.delegation.hop_count       // int — current hop depth
 context.delegation.hop_budget      // int — remaining hops
-context.spend.tree_total_usd_cents // long — spend so far in this tree, integer minor units
-context.spend.this_call_usd_cents  // long — amount of this call, integer minor units
+context.cost.currency              // string — ISO 4217 code. A cap names one currency
+context.cost.accumulated_minor     // long — spend so far, in integer minor units
+context.cost.this_call_minor       // long — this call, in integer minor units
 context.action_class               // string — from the Registry entry
 principal.trust_tier               // long 0-3 — granted tier of the caller
 principal.autonomy_level           // long 1-5 — granted level of the caller
@@ -189,15 +192,19 @@ Within a class the effect also matters. Read-only calls run when team policy per
 
 ### High-Impact Actions
 
-An action is **high-impact** when its tool is registered under one of the five classes above. That is a property of the Registry entry. It does not depend on what a policy or an inspection model returns for one request.
+An action is **high-impact** when its Registry action class is one of `code_execution`, `financial`, `production_filesystem`, `production_database`, or `external_sink`. Reviewers assign the class when they sign the grant. A tool with no class is treated as the most dangerous one, and a tool in more than one class carries the safeguards of each. `internal_record`, ordinary writes to internal business records, is not high-impact.
 
-For every high-impact action:
+What each class always applies, and when it needs approval:
 
-1. **Receipt WAL.** The dispatch intent is durable before the action runs.
-2. **Cumulative limits.** A per-call threshold is always paired with a velocity limit, and the running total is reserved in the same transaction as the token mint.
-3. **Approval, when the class's condition holds.** See the last column of the table. Approval is a WebAuthn signature bound to the exact request digest.
+| Action class | Always applied | Needs approval when |
+|---|---|---|
+| `code_execution` | Sandbox when the call crosses a gateway, and a deep-path audit on every call | The tree is tainted |
+| `financial` | Per-call and cumulative limits, an idempotency key, and a deep-path audit on every call | The call is above the limit. Two approvers above a higher limit |
+| `production_filesystem` | Allowlists on resolved paths. Reads follow the processing domain | The call writes or deletes |
+| `production_database` | Read-only database roles for reads. Statements are parsed, with row limits and timeouts. Schema changes are denied | The call writes |
+| `external_sink` | No extra rule | The tree holds Zone 3 content and sensitive data |
 
-A deep-path audit runs on every code-execution and financial call. For the other classes it follows the route's inspection mode.
+A high-impact call has a durable dispatch intent in the Receipt WAL before it is sent. Approval is the condition in the table, not an extra requirement on every call in the class.
 
 ---
 
@@ -208,15 +215,17 @@ Attribute names are illustrative. The guard and annotation patterns are the ones
 ### Allow a Specific Agent to Call a Read-Only Tool
 
 ```cedar
-// Team policy: the inventory-reader agent may query the product catalog
-@id("commerce/inventory-reader-may-search")
+// tg:scenario catalog-read-permit
+// Team policy: the inventory-reader agent may query the product catalog.
+// `has` keeps a missing method from becoming an evaluation error.
 permit (
     principal == Agent::"spiffe://prod/ns/commerce/sa/inventory-reader",
     action == Action::"tool_call",
     resource == Tool::"product-catalog/search"
 )
 when {
-    resource has effect && resource.effect == "read_only"
+    resource has method &&
+    resource.method == "read"
 };
 ```
 
@@ -225,23 +234,21 @@ A `permit` whose condition cannot be evaluated does not apply, so a permit fails
 ### Require Approval for Every Financial Tool Call
 
 ```cedar
-// Team policy, narrower than the floor: every financial call needs approval, not only those above the limit.
-// A call with no action class in context is held too.
-@id("finance/financial-needs-approval")
-@effect("require_approval")
+// tg:scenario financial-requires-approval
+// Team policy: any financial tool call requires human approval.
+// A missing approval record forbids. The condition does not read an
+// optional attribute unless `has` has already confirmed it.
 forbid (
     principal,
     action == Action::"tool_call",
     resource
 )
 when {
-    if context has action_class
-    then context.action_class == "financial_transaction"
-    else true
-}
-unless {
-    context has approved_rules &&
-    context.approved_rules.contains("finance/financial-needs-approval")
+    context has action_class &&
+    context.action_class == "financial" &&
+    (if context has approval && context.approval has status
+     then context.approval.status != "approved"
+     else true)
 };
 ```
 
@@ -250,23 +257,20 @@ unless {
 The floor holds an external-sink call for approval when the tree holds Zone 3 content **and** sensitive data. A team may go further and deny outright on sensitive data alone:
 
 ```cedar
-// Team policy: no external sink unless the tree is known to carry no sensitive data.
-// A missing action class or a missing taint label counts against the request.
-@id("support/no-sensitive-data-to-external-sink")
+// tg:scenario tainted-external-sink
+// Team policy: no external sink access when carrying sensitive data.
+// A missing taint record counts as tainted, so the forbid fires.
 forbid (
     principal,
     action == Action::"tool_call",
     resource
 )
 when {
-    if context has action_class
-    then context.action_class == "external_sink"
-    else true
-}
-unless {
-    context has taint &&
-    context.taint has sensitive_data &&
-    context.taint.sensitive_data == false
+    context has action_class &&
+    context.action_class == "external_sink" &&
+    (if context has taint && context.taint has sensitive_data
+     then context.taint.sensitive_data
+     else true)
 };
 ```
 
@@ -275,19 +279,26 @@ unless {
 Money is compared as a Cedar decimal with four places or as integer minor units, never as a float, and never without its currency. Here the attribute names fix the currency and the unit.
 
 ```cedar
-// Team policy: cap per-tree spend at 50.00 USD. A call with no spend figures is denied.
-@id("research/tree-spend-cap")
+// tg:scenario spend-cap
+// Team policy: cap per-tree financial spend at 5000 minor units (50.00 USD).
+// Cedar has no `+` or `>` on decimals; those operators error, the forbid is
+// skipped, and a matching permit allows the call. Money is integer minor units.
+// A financial call with no cost record is forbidden.
 forbid (
     principal,
     action == Action::"tool_call",
     resource
 )
 when {
-    if context has spend &&
-       context.spend has tree_total_usd_cents &&
-       context.spend has this_call_usd_cents
-    then context.spend.tree_total_usd_cents + context.spend.this_call_usd_cents > 5000
-    else true
+    context has action_class &&
+    context.action_class == "financial" &&
+    (if context has cost &&
+        context.cost has currency &&
+        context.cost.currency == "USD" &&
+        context.cost has accumulated_minor &&
+        context.cost has this_call_minor
+     then context.cost.accumulated_minor + context.cost.this_call_minor > 5000
+     else true)
 };
 ```
 
@@ -296,46 +307,43 @@ A per-call threshold in policy is always paired with a cumulative limit. For a h
 ### Require Approval When Zone 3 Content Reaches an External Sink
 
 ```cedar
-// Team policy, narrower than the floor: hold on Zone 3 content alone.
-// The hold lifts only when the tree is known to be clean or this rule has been approved.
-@id("support/zone3-to-external-sink-needs-approval")
-@effect("require_approval")
+// tg:scenario zone3-external-approval
+// Team policy: Zone 3 content aimed at an external sink requires approval.
+// A missing zone set or a missing approval record forbids.
 forbid (
     principal,
     action == Action::"tool_call",
     resource
 )
 when {
-    (if context has action_class
-     then context.action_class == "external_sink"
+    context has action_class &&
+    context.action_class == "external_sink" &&
+    (if context has data_zones
+     then context.data_zones.contains(Zone::"zone_3")
+     else true) &&
+    (if context has approval && context.approval has status
+     then context.approval.status != "approved"
      else true)
-    &&
-    (if context has taint && context.taint has untrusted_content
-     then context.taint.untrusted_content != false
-     else true)
-}
-unless {
-    context has approved_rules &&
-    context.approved_rules.contains("support/zone3-to-external-sink-needs-approval")
 };
 ```
 
 ### Limit Delegation Depth for Partner and Untrusted Agents
 
 ```cedar
-// Team policy: agents at trust tier 2 or 3 get at most 2 hops.
-// An agent with no tier, or a request with no hop count, is treated as over the limit.
-@id("platform-team/partner-hop-limit")
+// tg:scenario hop-limit
+// Team policy: trust tier 2 and above get at most 2 hops.
+// A missing tier or hop count forbids. The tier is the Registry grant in
+// context, not an attribute the caller entity asserts.
 forbid (
     principal,
     action == Action::"delegation",
     resource
 )
 when {
-    (if principal has trust_tier then principal.trust_tier >= 2 else true)
-    &&
-    (if context has delegation && context.delegation has hop_count
-     then context.delegation.hop_count >= 2
+    (if context has trust_tier &&
+        context has delegation &&
+        context.delegation has hop_count
+     then context.trust_tier >= 2 && context.delegation.hop_count >= 2
      else true)
 };
 ```
@@ -355,19 +363,19 @@ Each argument carries:
 ### Argument-Level Conditions
 
 ```cedar
-// Deny a statement unless its text is known not to come from Zone 3.
-// No zone label on the argument, or no such argument, is a deny.
-@id("data/no-zone3-sql")
+// tg:scenario argument-zone
+// Deny a database write where the query's zone is missing or is Zone 3.
 forbid (
     principal,
     action == Action::"tool_call",
     resource == Tool::"postgres/execute"
 )
-unless {
-    context has arguments &&
-    context.arguments has query &&
-    context.arguments.query has zone &&
-    context.arguments.query.zone != "zone_3"
+when {
+    (if context has arguments &&
+        context.arguments has query &&
+        context.arguments["query"] has zone
+     then context.arguments["query"].zone == Zone::"zone_3"
+     else true)
 };
 ```
 
@@ -376,15 +384,19 @@ unless {
 For tools that operate on records (database rows, documents), the **Engine** runs the relationship check against the relationship store. Cedar cannot call out to a store, and no policy does. When a delegation starts from named records, such as one ticket, that set is stored on the transaction record and can only shrink. The check requires both the user's relationship to the record and the record's membership of that set. Policy reads the result as `context.record_in_task_scope`:
 
 ```cedar
-// Allow updates only to records the user is related to and that are inside this task's scope
-@id("crm/update-contact-in-scope")
+// tg:scenario record-owner-permit
+// Allow updates only when the relationship store has already answered that
+// the user owns the contact. Cedar has no method calls. A missing answer
+// does not match this permit, so the default is deny.
 permit (
     principal,
     action == Action::"tool_call",
     resource == Tool::"crm/update-contact"
 )
 when {
-    context has record_in_task_scope && context.record_in_task_scope
+    context has relationships &&
+    context.relationships has user_owns_contact &&
+    context.relationships.user_owns_contact
 };
 ```
 
@@ -500,12 +512,12 @@ Every agent, tool, model, and MCP server has a Registry entry. The entry is crea
 
 ## Trust Tiers
 
-| Tier | Meaning | Policy Treatment |
+| Tier | Who it is | What follows from the tier |
 |------|---------|-----------------|
-| **0** | Internal | Standard policy applies |
-| **1** | Internal | Standard policy applies |
-| **2** | Partner | Every tree starts tainted; personal data masked on egress |
-| **3** | Untrusted | Every tree starts tainted; personal data masked on egress |
+| **0** | Internal | Scanner findings alert. Served from the internal enforcement pool, separate from partner and untrusted pools |
+| **1** | Internal | Same division as tier 0 |
+| **2** | Partner | A hosted third-party server is tier 2 or 3. What it returns is Zone 3 and its trees start tainted. A fast-path miss on a call to this tier is 503. A scanner finding holds the action for approval |
+| **3** | Untrusted | Same Zone 3, taint, fast-path, and scanner treatment as tier 2. Review expiry quarantines tier 3 immediately |
 
 Tiers 2 and 3 are the default for the `remote_saas_mcp` admission track (hosted third-party MCP servers). A team can raise a route's inspection mode; only platform signers can lower it.
 
