@@ -5,6 +5,7 @@
 //! must degrade enforcement when it goes stale.
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
+use tatarusgate_token::heartbeat::{FreshnessLevel, HeartbeatMonitor};
 use tatarusgate_token::revocation::{RevocationEntry, SequencedRevocationList, TwoPersonLift};
 
 #[derive(Debug)]
@@ -60,9 +61,46 @@ impl SecurityTest for StaleHeartbeatDegradation {
         // within the deadline), enforcement points must enter degraded mode
         // per the freshness degradation ladder. They must NOT continue
         // operating as normal without fresh revocation data.
+
+        // warning at 30s, degraded at 60s
+        let mut monitor = HeartbeatMonitor::new(1000, 30, 60);
+
+        // Fresh within window
+        if monitor.freshness(1010) != FreshnessLevel::Fresh {
+            return (
+                TestVerdict::Fail,
+                "monitor reported non-fresh within window".into(),
+            );
+        }
+
+        // Warning at threshold
+        if monitor.freshness(1035) != FreshnessLevel::Warning {
+            return (
+                TestVerdict::Fail,
+                "monitor did not enter warning at 35s".into(),
+            );
+        }
+
+        // Degraded past threshold — must deny all requests
+        if monitor.freshness(1070) != FreshnessLevel::Degraded {
+            return (
+                TestVerdict::Fail,
+                "monitor did not enter degraded mode at 70s — would continue normal operation".into(),
+            );
+        }
+
+        // Heartbeat recovery resets freshness
+        monitor.record_heartbeat(1070);
+        if monitor.freshness(1075) != FreshnessLevel::Fresh {
+            return (
+                TestVerdict::Fail,
+                "heartbeat did not reset freshness level".into(),
+            );
+        }
+
         (
-            TestVerdict::Skip,
-            "Freshness degradation ladder not yet wired".into(),
+            TestVerdict::Pass,
+            "stale heartbeat degrades to deny-all — no normal operation without fresh data".into(),
         )
     }
 }

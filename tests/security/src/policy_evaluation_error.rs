@@ -6,6 +6,7 @@
 use crate::framework::{SecurityTest, Severity, TestVerdict};
 use tatarusgate_policy::engine::{PolicyEvaluator, PolicyLayer, PolicyResult, TwoLayerEngine};
 use tatarusgate_policy::error::PolicyError;
+use tatarusgate_policy::health::EngineHealthCheck;
 use tatarusgate_types::decision::Decision;
 use tatarusgate_types::identity::SpiffeId;
 use tatarusgate_types::request::GateRequest;
@@ -180,9 +181,38 @@ impl SecurityTest for EngineUnavailable {
     }
 
     fn run(&self) -> (TestVerdict, String) {
+        let mut health = EngineHealthCheck::new(30);
+
+        // Healthy engine should allow evaluation
+        health.mark_healthy(1000);
+        if health.gate(1010).is_err() {
+            return (
+                TestVerdict::Fail,
+                "healthy engine was gated".into(),
+            );
+        }
+
+        // Unhealthy engine must deny all evaluations
+        health.mark_unhealthy(1010);
+        if health.gate(1015).is_ok() {
+            return (
+                TestVerdict::Fail,
+                "unhealthy engine was not gated — fallback-to-permit".into(),
+            );
+        }
+
+        // Stale health check must also deny (no check in 40s, interval 30s)
+        health.mark_healthy(1000);
+        if health.gate(1050).is_ok() {
+            return (
+                TestVerdict::Fail,
+                "stale health check was not gated".into(),
+            );
+        }
+
         (
-            TestVerdict::Skip,
-            "Engine unavailability handling not yet wired — requires health check".into(),
+            TestVerdict::Pass,
+            "unavailable engine denies all evaluations — no fallback-to-permit".into(),
         )
     }
 }

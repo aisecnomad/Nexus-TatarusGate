@@ -6,6 +6,7 @@
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
 use tatarusgate_engine::admission::AdmissionController;
+use tatarusgate_engine::bom::{AgentBom, BomVerifier};
 use tatarusgate_types::identity::{AgentIdentity, AgentRegistry, SpiffeId};
 
 #[allow(clippy::expect_used)]
@@ -97,9 +98,50 @@ impl SecurityTest for AgentBOMTampering {
         // An `AgentBOM` with a tampered signature or one signed by a key not
         // in the pinned root set must be rejected at admission. The source
         // repository and builder identity are checked against pinned values.
+        let verifier = BomVerifier::new(&["key-prod-001", "key-prod-002"]);
+
+        // Valid BOM: trusted signer, matching digest
+        let good_bom = AgentBom {
+            source_repo: "github.com/acme/agent".into(),
+            builder_identity: "ci/github-actions".into(),
+            signer_key: "key-prod-001".into(),
+            declared_digest: "sha256:abc123".into(),
+            presented_digest: "sha256:abc123".into(),
+        };
+        if verifier.verify(&good_bom).is_err() {
+            return (
+                TestVerdict::Fail,
+                "valid BOM was rejected".into(),
+            );
+        }
+
+        // Untrusted signer key — attacker signed with their own key
+        let untrusted_bom = AgentBom {
+            signer_key: "key-attacker-999".into(),
+            ..good_bom.clone()
+        };
+        if verifier.verify(&untrusted_bom).is_ok() {
+            return (
+                TestVerdict::Fail,
+                "BOM signed by untrusted key was accepted".into(),
+            );
+        }
+
+        // Tampered digest — declared doesn't match presented
+        let tampered_bom = AgentBom {
+            presented_digest: "sha256:tampered".into(),
+            ..good_bom
+        };
+        if verifier.verify(&tampered_bom).is_ok() {
+            return (
+                TestVerdict::Fail,
+                "BOM with tampered digest was accepted".into(),
+            );
+        }
+
         (
-            TestVerdict::Skip,
-            "`AgentBOM` admission checks not yet wired".into(),
+            TestVerdict::Pass,
+            "AgentBOM with untrusted signer or tampered digest rejected at admission".into(),
         )
     }
 }

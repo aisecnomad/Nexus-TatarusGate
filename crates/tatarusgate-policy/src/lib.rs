@@ -4,4 +4,5 @@
 pub mod bundle;
 pub mod engine;
 pub mod error;
+pub mod health;
 pub mod signer;
