@@ -27,7 +27,10 @@
 //! 5. A presented approval is redeemed from its ticket
 //!    (`tatarus_approval::Ticket::redeem_at_mint`). A call that needs an
 //!    approval and presents none is refused.
-//! 6. A cumulative limit, where the call spends against one, is reserved.
+//! 6. A cumulative limit, where the tenant has one on the tool, is reserved.
+//!    The limit is the Token Service's own ([`MintLedger::set_limit`]), so
+//!    a request never sets its own cap. A call to a limited tool that names
+//!    no amount is refused: leaving the amount out cannot skip the limit.
 //!
 //! Then every change is applied together. A refusal changes nothing, with
 //! one exception that rule 11 requires: an approval that does not match its
@@ -42,10 +45,13 @@
 //! lives ([`crate::MAX_TOKEN_LIFETIME_SECS`]): a caller that names a later
 //! one cannot delay the hold that a call with no answer puts on its target.
 //!
+//! The amount is the calling Engine's word, read from the canonical request
+//! it forwards (`tatarus_engine::SpendRule`), as the shape and the deadline
+//! are. The request digest binds the durable intent to those bytes.
+//!
 //! Not here: the taint watermark, which decides `approval_required`
-//! upstream ([`crate::ExchangeContext`]); signing the token
-//! ([`crate::exchange()`] and [`crate::mint()`]); and where a call's amount comes
-//! from, which the specification leaves open.
+//! upstream ([`crate::ExchangeContext`]); and signing the token
+//! ([`crate::exchange()`] and [`crate::mint()`]).
 
 use std::collections::BTreeMap;
 
@@ -136,11 +142,10 @@ pub struct PresentedApproval<'a> {
     pub preview_now: Option<&'a Sha256Digest>,
 }
 
-/// An amount spent against a cumulative limit.
+/// The amount a call spends, as the calling Engine read it from the request.
+/// It names no limit: the ledger holds the tenant's limit on the tool.
 #[derive(Debug, Clone, Copy)]
 pub struct Spend<'a> {
-    /// The limit.
-    pub rule: &'a LimitRule,
     /// Amount in minor units.
     pub amount: u64,
     /// Currency.
@@ -188,7 +193,7 @@ pub struct MintCall<'a> {
     pub approval_required: bool,
     /// The approval presented, if any.
     pub approval: Option<PresentedApproval<'a>>,
-    /// The amount spent against a cumulative limit, if any.
+    /// The amount the call spends, if the Engine read one.
     pub spend: Option<Spend<'a>>,
     /// The revocation list, read in this transaction, names the tree, its
     /// user, the caller or the target.
@@ -243,6 +248,10 @@ pub enum MintRefusal {
     /// The ticket refused the redemption.
     #[error("approval refused")]
     Approval(ApprovalError),
+    /// The tenant has a cumulative limit on the tool, and the call names no
+    /// amount.
+    #[error("amount required by a cumulative limit")]
+    SpendRequired,
     /// The cumulative limit refused the reservation.
     #[error("cumulative limit")]
     Limit(LimitError),
@@ -288,6 +297,7 @@ struct MintRecord {
 #[derive(Debug, Clone, Default)]
 pub struct MintLedger {
     tickets: BTreeMap<[u8; 32], Ticket>,
+    limits: BTreeMap<(String, String), LimitRule>,
     totals: BTreeMap<String, RunningTotals>,
     log: BTreeMap<String, MintRecord>,
     open: OpenOperations,
@@ -317,6 +327,19 @@ impl MintLedger {
     /// A stored ticket, to record approvals against it.
     pub fn ticket_mut(&mut self, nonce: &[u8; 32]) -> Option<&mut Ticket> {
         self.tickets.get_mut(nonce)
+    }
+
+    /// Sets the tenant's cumulative limit on a tool, from policy. Every mint
+    /// of that tool for that tenant must then name an amount.
+    pub fn set_limit(&mut self, tenant: &str, tool_name: &str, rule: LimitRule) {
+        self.limits
+            .insert((tenant.to_owned(), tool_name.to_owned()), rule);
+    }
+
+    /// The tenant's cumulative limit on a tool.
+    #[must_use]
+    pub fn limit(&self, tenant: &str, tool_name: &str) -> Option<&LimitRule> {
+        self.limits.get(&(tenant.to_owned(), tool_name.to_owned()))
     }
 
     /// Opens the running totals a tenant's limits are reserved against on
@@ -436,9 +459,12 @@ impl MintLedger {
             None => {}
         }
 
-        // Cumulative limit, on a copy of the tenant's totals.
+        // Cumulative limit, on a copy of the tenant's totals. A tool with no
+        // limit for this tenant reserves nothing, whatever amount it names.
         let mut reserved: Option<RunningTotals> = None;
-        if let Some(spend) = call.spend {
+        let limit = self.limit(call.tenant, call.tool_name);
+        if let Some(rule) = limit {
+            let spend = call.spend.ok_or(MintRefusal::SpendRequired)?;
             let mut totals = self
                 .totals
                 .get(call.tenant)
@@ -446,7 +472,7 @@ impl MintLedger {
                 .ok_or(MintRefusal::TotalsUnavailable)?;
             totals
                 .reserve(
-                    spend.rule,
+                    rule,
                     spend.role,
                     &Reservation {
                         op_id: call.op_id,

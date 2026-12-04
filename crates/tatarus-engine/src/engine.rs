@@ -12,6 +12,9 @@
 //! * An approval counts only if the digest `H` recomputed over the request
 //!   about to be sent equals the approved one.
 //! * A tree the Engine has no record of is treated as fully tainted.
+//! * A tool with a spend rule has its amount read from the canonical bytes
+//!   that will be forwarded, before any intent is written. An amount that
+//!   cannot be read denies with `policy_error`, and the call is recorded.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,6 +42,7 @@ use crate::ports::{
     TokenService, str_member,
 };
 use crate::registry::{Registry, ToolEntry, class_name};
+use crate::spend::{self, SpendRule, Spending};
 
 /// Rule id of the exfiltration taint hold.
 pub const RULE_TAINT_EXFILTRATION: &str = "taint::exfiltration";
@@ -273,8 +277,11 @@ struct TreeState {
 struct Validated {
     id: Option<Value>,
     entry: ToolEntry,
+    /// The arguments as `canonical` spells them, not as the caller did.
     arguments: Value,
     canonical: Vec<u8>,
+    /// The amount the call spends, where the tool has a spend rule.
+    spending: Option<Spending>,
 }
 
 /// Facts recorded on the decision receipt as the call moves through gates.
@@ -309,6 +316,43 @@ pub struct Engine {
     /// (exchange rule 11); this stops a replay on this node. Across nodes
     /// only the Token Service marking the ticket used closes it (WP-TS1).
     redeemed: BTreeMap<[u8; 32], u64>,
+    /// How to read the amount each spending tool's request moves, by
+    /// (server, tool). Set by the operator with the Registry entry, never
+    /// taken from a request.
+    spend_rules: BTreeMap<(String, String), SpendRule>,
+}
+
+/// The call's arguments as the bytes that will be forwarded spell them.
+/// Gates 5 to 7 decide on these, and the amount a call spends is read from
+/// them, so what is authorized and reserved is what is sent: the canonical
+/// form respells numbers, and one with more digits than a double holds is
+/// forwarded rounded (`9007199254740995` is sent as `9007199254740996`).
+///
+/// The bytes can fail to parse where the caller's did not. The canonical
+/// spelling can be longer (`1e20` is 21 digits), so it may be over the
+/// request limit. And it can be an integer literal beyond 2^53 − 1, which
+/// the parser refuses: `1e17` is spelled `100000000000000000`, and
+/// `9007199254740993.0` becomes `9007199254740992`, a different value.
+/// Such a request is refused as malformed, as the same value written as
+/// plain digits is, rather than forwarded as bytes no reader accepts.
+fn forwarded_arguments(canonical: &[u8]) -> Result<Value, Reason> {
+    let forwarded = parse(canonical, &Limits::MCP_REQUEST).map_err(|p| {
+        if p.is_size_limit() {
+            Reason::OverLimit
+        } else {
+            Reason::MalformedRequest
+        }
+    })?;
+    match forwarded
+        .as_object()
+        .and_then(|o| o.get("params"))
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("arguments"))
+    {
+        None => Ok(Value::Object(Object::new())),
+        Some(a @ Value::Object(_)) => Ok(a.clone()),
+        Some(_) => Err(Reason::MalformedRequest),
+    }
 }
 
 fn caller_error(call: &ToolCall<'_>, reason: Reason, stage: Stage) -> CallerError {
@@ -349,7 +393,23 @@ impl Engine {
             index_key,
             trees: BTreeMap::new(),
             redeemed: BTreeMap::new(),
+            spend_rules: BTreeMap::new(),
         }
+    }
+
+    /// Sets how to read the amount a tool's request spends, so that the
+    /// Token Service can reserve it against the tenant's cumulative limit
+    /// (specification, "Limits are cumulative"). From then on every call to
+    /// the tool must carry a readable, positive amount in the rule's
+    /// currency, or it is denied at gate 4; and every call is recorded, so
+    /// its intent is durable before the mint.
+    ///
+    /// The Token Service, not this rule, holds the limit. A tool it limits
+    /// and the Engine has no rule for is refused at the mint, because the
+    /// call names no amount.
+    pub fn set_spend_rule(&mut self, server: &str, tool: &str, rule: SpendRule) {
+        self.spend_rules
+            .insert((server.to_owned(), tool.to_owned()), rule);
     }
 
     /// Registers an approved tool: the Registry entry and the approved
@@ -601,11 +661,12 @@ impl Engine {
             .get("params")
             .ok_or_else(|| e(Reason::MalformedRequest))?;
         let name = str_member(params, "name").ok_or_else(|| e(Reason::MalformedRequest))?;
-        let arguments = match params.as_object().and_then(|p| p.get("arguments")) {
-            None => Value::Object(Object::new()),
-            Some(a @ Value::Object(_)) => a.clone(),
-            Some(_) => return Err(e(Reason::MalformedRequest)),
-        };
+        if !matches!(
+            params.as_object().and_then(|p| p.get("arguments")),
+            None | Some(Value::Object(_))
+        ) {
+            return Err(e(Reason::MalformedRequest));
+        }
         if call.header_method.is_some_and(|h| h != method)
             || call.header_name.is_some_and(|h| h != name)
         {
@@ -627,11 +688,22 @@ impl Engine {
             }
         }
         let canonical = canonical_bytes(&value).map_err(|_| e(Reason::OverLimit))?;
+        let arguments = forwarded_arguments(&canonical).map_err(e)?;
+        let spending = match self
+            .spend_rules
+            .get(&(call.server.to_owned(), name.to_owned()))
+        {
+            None => None,
+            // An amount that is missing, does not convert exactly, or is
+            // zero or less is an error, and an error denies.
+            Some(rule) => Some(spend::read(rule, &arguments).map_err(|_| e(Reason::PolicyError))?),
+        };
         Ok(Validated {
             id,
             entry,
             arguments,
             canonical,
+            spending,
         })
     }
 
@@ -901,7 +973,9 @@ impl Engine {
         // No record, no action covers "a high-impact call, an approved action
         // and a token mint" (specification, No record, no action), so an
         // approved call is recorded whatever the Registry says of the tool.
-        let recorded = v.entry.high_impact() || accepted.is_some();
+        // So is a call that spends: its reservation is kept or released by
+        // the outcome recorded against its intent.
+        let recorded = v.entry.high_impact() || accepted.is_some() || v.spending.is_some();
         let time = rfc3339_millis(now_ms);
         if recorded {
             // The intent is durable before anything leaves.
@@ -935,33 +1009,37 @@ impl Engine {
             h: &a.h,
             rules: &a.rules,
         });
-        let handle = match ports.tokens.mint(&intent, approval.as_ref()) {
-            MintAnswer::Minted(h) => {
-                // Spent at the mint, so an outage before it does not burn
-                // the approval. The Token Service's ticket store is the
-                // authority across nodes; this set only stops a replay on
-                // this node before it reaches the Token Service.
-                if let Some(a) = accepted {
-                    self.redeemed.insert(a.nonce, a.expires_at_ms);
+        let handle =
+            match ports
+                .tokens
+                .mint_spending(&intent, approval.as_ref(), v.spending.as_ref())
+            {
+                MintAnswer::Minted(h) => {
+                    // Spent at the mint, so an outage before it does not burn
+                    // the approval. The Token Service's ticket store is the
+                    // authority across nodes; this set only stops a replay on
+                    // this node before it reaches the Token Service.
+                    if let Some(a) = accepted {
+                        self.redeemed.insert(a.nonce, a.expires_at_ms);
+                    }
+                    h
                 }
-                h
-            }
-            MintAnswer::Held(
-                MintHold::PossibleDuplicate { op_id: open }
-                | MintHold::UnresolvedUnknown { op_id: open },
-            ) => {
-                close(ports, run, Outcome::NotSent);
-                return Err(Answer::Fail(e(Reason::OutcomeUnknown).with_op(open)));
-            }
-            MintAnswer::Refused => {
-                close(ports, run, Outcome::NotSent);
-                return Err(Answer::Fail(e(Reason::TokenRefused)));
-            }
-            MintAnswer::Unavailable => {
-                close(ports, run, Outcome::NotSent);
-                return Err(Answer::Fail(e(Reason::DependencyUnavailable)));
-            }
-        };
+                MintAnswer::Held(
+                    MintHold::PossibleDuplicate { op_id: open }
+                    | MintHold::UnresolvedUnknown { op_id: open },
+                ) => {
+                    close(ports, run, Outcome::NotSent);
+                    return Err(Answer::Fail(e(Reason::OutcomeUnknown).with_op(open)));
+                }
+                MintAnswer::Refused => {
+                    close(ports, run, Outcome::NotSent);
+                    return Err(Answer::Fail(e(Reason::TokenRefused)));
+                }
+                MintAnswer::Unavailable => {
+                    close(ports, run, Outcome::NotSent);
+                    return Err(Answer::Fail(e(Reason::DependencyUnavailable)));
+                }
+            };
         let answer = ports.backend.send(&v.entry.target, &v.canonical, &handle);
         let (outcome, result) = match answer {
             BackendAnswer::Response(b) => (Outcome::Committed, Ok(b)),

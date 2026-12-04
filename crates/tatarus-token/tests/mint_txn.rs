@@ -193,10 +193,22 @@ struct World {
     chain: Vec<String>,
 }
 
-fn ledger() -> MintLedger {
+/// The tool every call in this file names.
+const TOOL: &str = "payments.transfer";
+
+/// A ledger with `approved_ticket()` registered and acme's totals open, and
+/// no cumulative limit on any tool.
+fn ledger_without_limits() -> MintLedger {
     let mut ledger = MintLedger::new();
     ledger.register_ticket(approved_ticket()).unwrap();
     ledger.open_totals("acme", RunningTotals::new());
+    ledger
+}
+
+/// [`ledger_without_limits`] with acme's daily limit on [`TOOL`].
+fn ledger() -> MintLedger {
+    let mut ledger = ledger_without_limits();
+    ledger.set_limit("acme", TOOL, daily());
     ledger
 }
 
@@ -298,7 +310,6 @@ impl World {
                 preview_now: None,
             }),
             spend: Some(Spend {
-                rule: &self.rule,
                 amount: 60_000,
                 currency: "EUR",
                 role: ClusterRole::Home,
@@ -316,7 +327,9 @@ impl World {
         }
     }
 
-    /// A recorded high-impact call with no approval and no spend.
+    /// A recorded high-impact call with no approval and no amount. A ledger
+    /// with a limit on the tool refuses it ([`MintRefusal::SpendRequired`]),
+    /// so the tests of holds run on [`ledger_without_limits`].
     fn plain<'a>(&'a self, op_id: &'a str) -> MintCall<'a> {
         MintCall {
             approval_required: false,
@@ -431,10 +444,11 @@ fn a_recorded_call_needs_a_durable_intent_for_the_same_request() {
     let h = w.h;
     assert_eq!(mint(&mut l, &w, &w.call("op-1")), Ok(Some(h)));
 
-    // An unrecorded call (not high-impact, no approval, no spend) mints
-    // without an intent; the mint log still records it.
+    // An unrecorded call (not high-impact, no approval, no amount, to a tool
+    // with no limit) mints without an intent; the mint log still records it.
     let low = MintCall {
         high_impact: false,
+        tool_name: "payments.balance",
         ..w.plain("op-low")
     };
     assert_eq!(mint(&mut l, &w, &low), Ok(None));
@@ -444,7 +458,7 @@ fn a_recorded_call_needs_a_durable_intent_for_the_same_request() {
 #[test]
 fn an_open_operation_past_its_deadline_holds_recorded_calls_to_its_target() {
     let mut w = World::new();
-    let mut l = ledger();
+    let mut l = ledger_without_limits();
     // op-1 was due a minute ago.
     let due = MintCall {
         deadline_ms: NOW - MIN,
@@ -490,7 +504,7 @@ fn an_open_operation_past_its_deadline_holds_recorded_calls_to_its_target() {
 #[test]
 fn an_operation_that_never_answered_holds_once_its_deadline_passes() {
     let mut w = World::new();
-    let mut l = ledger();
+    let mut l = ledger_without_limits();
     let due = MintCall {
         deadline_ms: NOW - 1,
         ..w.plain("op-1")
@@ -518,7 +532,6 @@ fn a_refused_mint_changes_nothing_except_voiding_a_mismatched_approval() {
     let big = MintCall {
         spend: Some(Spend {
             amount: 100_001,
-            rule: &w.rule,
             currency: "EUR",
             role: ClusterRole::Home,
         }),
@@ -622,6 +635,8 @@ fn outcomes_release_or_keep_the_reservation() {
 fn missing_or_unrebuilt_totals_are_an_outage() {
     let w = World::new();
     let mut l = ledger();
+    // globex has a limit on the tool, and no totals open on this cluster.
+    l.set_limit("globex", TOOL, daily());
     let spend_only = MintCall {
         approval_required: false,
         approval: None,
@@ -659,7 +674,7 @@ fn the_open_operation_keeps_the_shape_and_deadline_the_wal_does_not_hold() {
     // intent and took the deadline from it, but an intent receipt carries
     // neither, so every recorded mint against a real WAL was refused.
     let mut w = World::new();
-    let mut l = ledger();
+    let mut l = ledger_without_limits();
     let r = &w.wal.receipts["op-1"];
     assert_eq!(r.event, Event::DispatchIntent);
     let h = w.h;
@@ -698,7 +713,7 @@ fn a_far_deadline_holds_no_later_than_the_token_could_live() {
     // token's lifetime, the hold that a call with no answer puts on its
     // target.
     let mut w = World::new();
-    let mut l = ledger();
+    let mut l = ledger_without_limits();
     let far = MintCall {
         deadline_ms: NOW + 60 * MIN,
         ..w.plain("op-1")
@@ -735,4 +750,83 @@ fn only_a_complete_intent_receipt_is_a_durable_intent() {
     let mut no_entry = full;
     no_entry.registry_entry_version = None;
     assert_eq!(DurableIntent::from_receipt(&no_entry), None);
+}
+
+#[test]
+fn a_limited_tool_must_name_its_amount() {
+    // The split attack's cheapest form is to leave the amount out. The
+    // ledger, not the call, says the tool is limited, so a call that names
+    // no amount is refused, and the refusal changes nothing.
+    let w = World::new();
+    let mut l = ledger();
+    let e = mint(&mut l, &w, &w.plain("op-1")).unwrap_err();
+    assert_eq!(e, MintRefusal::SpendRequired);
+    // A refusal (403), not an outage (503).
+    assert!(!e.is_dependency());
+    // Calling the tool low-impact does not skip its limit.
+    let low = MintCall {
+        high_impact: false,
+        ..w.plain("op-low")
+    };
+    assert_eq!(mint(&mut l, &w, &low), Err(MintRefusal::SpendRequired));
+    // An approved call that names no amount is refused before the approval
+    // is spent.
+    let approved = MintCall {
+        spend: None,
+        ..w.call("op-2")
+    };
+    assert_eq!(mint(&mut l, &w, &approved), Err(MintRefusal::SpendRequired));
+    assert_eq!(ticket_state(&mut l), TicketState::Approved);
+    assert_eq!(spent(&l, &w), 0);
+    // Nothing was logged: the same operation mints once it names its amount.
+    assert_eq!(mint(&mut l, &w, &w.spend_only("op-1")), Ok(None));
+    assert_eq!(spent(&l, &w), 60_000);
+    l.settle("op-1", Outcome::Committed).unwrap();
+    // A limit is the tenant's: another tenant with no limit on the tool, and
+    // no totals on this cluster, is not refused for naming no amount.
+    let globex = MintCall {
+        tenant: "globex",
+        ..w.plain("op-3")
+    };
+    assert_eq!(mint(&mut l, &w, &globex), Ok(None));
+}
+
+#[test]
+fn an_amount_reserves_only_against_a_limit_the_ledger_holds() {
+    let mut w = World::new();
+    let mut l = ledger();
+    // A refund names an amount, and acme has no limit on refunds: nothing is
+    // reserved, and the totals of the limited tool are untouched.
+    let mut refund = w.intent_for("op-7");
+    refund.tool_name = "payments.refund".into();
+    w.put(&refund);
+    let refund = MintCall {
+        tool_name: "payments.refund",
+        ..w.spend_only("op-7")
+    };
+    assert_eq!(mint(&mut l, &w, &refund), Ok(None));
+    assert_eq!(spent(&l, &w), 0);
+    l.settle("op-7", Outcome::Committed).unwrap();
+    assert_eq!(spent(&l, &w), 0);
+    // Naming an amount makes the call recorded: it needs a durable intent.
+    let unrecorded = MintCall {
+        high_impact: false,
+        tool_name: "payments.refund",
+        ..w.spend_only("op-8")
+    };
+    assert_eq!(mint(&mut l, &w, &unrecorded), Err(MintRefusal::NoIntent));
+    // An amount in another currency is not added to the limit's total.
+    let dollars = MintCall {
+        spend: Some(Spend {
+            amount: 60_000,
+            currency: "USD",
+            role: ClusterRole::Home,
+        }),
+        ..w.spend_only("op-1")
+    };
+    assert_eq!(
+        mint(&mut l, &w, &dollars),
+        Err(MintRefusal::Limit(LimitError::CurrencyMismatch))
+    );
+    assert_eq!(spent(&l, &w), 0);
 }

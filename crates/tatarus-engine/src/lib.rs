@@ -12,6 +12,7 @@ mod engine;
 mod error;
 mod ports;
 mod registry;
+mod spend;
 mod wal;
 
 pub use engine::{
@@ -29,6 +30,7 @@ pub use ports::{
     MintApproval, TokenService, WalUnavailable,
 };
 pub use registry::{Registry, ToolEntry, class_name};
+pub use spend::{MAX_MINOR_DIGITS, SpendError, SpendRule, SpendRuleError, Spending};
 pub use tatarus_dataflow::Autonomy;
 pub use tatarus_revocation::FreshnessLevel;
 pub use wal::ChainWal;

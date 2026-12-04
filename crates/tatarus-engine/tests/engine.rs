@@ -99,6 +99,8 @@ struct Tokens {
     minted: Vec<DispatchIntent>,
     approved: Vec<Vec<String>>,
     reported: Vec<(String, Outcome)>,
+    /// The amount each mint was asked to reserve.
+    spending: Vec<Option<Spending>>,
     /// Approval tickets, by nonce.
     tickets: HashMap<[u8; 32], Ticket>,
 }
@@ -153,6 +155,15 @@ impl TokenService for Tokens {
         self.answer
             .clone()
             .unwrap_or(MintAnswer::Minted(CallHandle("h".into())))
+    }
+    fn mint_spending(
+        &mut self,
+        intent: &DispatchIntent,
+        approval: Option<&MintApproval<'_>>,
+        spending: Option<&Spending>,
+    ) -> MintAnswer {
+        self.spending.push(spending.cloned());
+        self.mint(intent, approval)
     }
     fn report(&mut self, op_id: &str, outcome: Outcome) {
         self.reported.push((op_id.to_owned(), outcome));
@@ -231,6 +242,18 @@ fn entry(
 }
 
 fn world(pass_tainted: bool) -> World {
+    let mut w = world_reading_no_amounts(pass_tainted);
+    // A wire spends its `amount`, in euros and cents.
+    w.engine.set_spend_rule(
+        SERVER,
+        "wire",
+        SpendRule::fixed("amount", "EUR", 2).unwrap(),
+    );
+    w
+}
+
+/// [`world`] before the operator set the wire's spend rule.
+fn world_reading_no_amounts(pass_tainted: bool) -> World {
     let source = BundleSource {
         version: 3,
         annotation_semantics: ANNOTATION_SEMANTICS_V1.into(),
@@ -1374,12 +1397,9 @@ impl IntentLog for Durable {
 struct LedgerTokens {
     ledger: MintLedger,
     intents: IntentIndex,
-    /// The daily limit on wires.
+    /// The one daily limit the ledger holds. The amount reserved against it
+    /// is the one the Engine read from the request it forwards.
     rule: LimitRule,
-    /// The amount the next wire spends, in cents. Where the amount comes
-    /// from is left open by the specification; the tests keep it equal to
-    /// the amount in the request.
-    amount: u64,
     /// The Token Service's clock.
     now_ms: u64,
     refusals: Vec<MintRefusal>,
@@ -1387,18 +1407,26 @@ struct LedgerTokens {
 }
 
 impl LedgerTokens {
+    /// Wires are limited to 1,000.00 EUR a day, per user and per agent.
     fn new() -> Self {
+        Self::limiting("wire", "EUR")
+    }
+
+    /// acme's only limit: 1,000.00 a day in `currency` on `tool`, per user
+    /// and per agent.
+    fn limiting(tool: &str, currency: &str) -> Self {
         let mut ledger = MintLedger::new();
         ledger.open_totals("acme", RunningTotals::new());
         let day = Ceiling {
             amount: 100_000,
             window_ms: 86_400_000,
         };
+        let rule = LimitRule::new(&format!("payments::daily-{tool}"), currency, day, day).unwrap();
+        ledger.set_limit("acme", tool, rule.clone());
         Self {
             ledger,
             intents: IntentIndex::default(),
-            rule: LimitRule::new("payments::daily-wires", "EUR", day, day).unwrap(),
-            amount: 25_000,
+            rule,
             now_ms: T0,
             refusals: Vec::new(),
             settled: Vec::new(),
@@ -1422,6 +1450,15 @@ impl LedgerTokens {
 
 impl TokenService for LedgerTokens {
     fn mint(&mut self, intent: &DispatchIntent, approval: Option<&MintApproval<'_>>) -> MintAnswer {
+        self.mint_spending(intent, approval, None)
+    }
+
+    fn mint_spending(
+        &mut self,
+        intent: &DispatchIntent,
+        approval: Option<&MintApproval<'_>>,
+        spending: Option<&Spending>,
+    ) -> MintAnswer {
         let digest = |s: &str| Sha256Digest::parse_prefixed(s).ok();
         let (Some(pin), Some(shape), Some(request)) = (
             digest(&intent.tool_pin),
@@ -1433,9 +1470,11 @@ impl TokenService for LedgerTokens {
         // From the verified parent token in a real exchange.
         let parent = caller();
         let bundle = intent.bundle_version.to_string();
-        // The Token Service's own Registry copy and policy: a wire is
-        // high-impact, always needs an approval and spends against the limit.
+        // The Token Service's own Registry copy and policy: wires and refunds
+        // are high-impact, and a wire always needs an approval. Whether a
+        // call spends against a limit is the ledger's to say.
         let wire = intent.tool_name == "wire";
+        let high_impact = wire || intent.tool_name == "issue_refund";
         let call = MintCall {
             op_id: &intent.op_id,
             tenant: &parent.tenant,
@@ -1452,17 +1491,16 @@ impl TokenService for LedgerTokens {
             registry_entry_version: intent.registry_entry_version,
             policy_bundle_version: &bundle,
             deadline_ms: intent.deadline_ms,
-            high_impact: wire,
+            high_impact,
             approval_required: wire,
             approval: approval.map(|a| PresentedApproval {
                 ticket_nonce: a.ticket_nonce,
                 h: a.h,
                 preview_now: None,
             }),
-            spend: wire.then_some(Spend {
-                rule: &self.rule,
-                amount: self.amount,
-                currency: "EUR",
+            spend: spending.map(|s| Spend {
+                amount: s.amount_minor,
+                currency: &s.currency,
                 role: ClusterRole::Home,
             }),
             revoked: false,
@@ -1494,6 +1532,19 @@ impl World {
         body: &[u8],
         approval: Option<ApprovalEvidence>,
     ) -> Handled {
+        let intents = Rc::clone(&tokens.intents);
+        self.call_through(tokens, intents, body, approval)
+    }
+
+    /// A call whose mint goes to `tokens`. The WAL indexes the intents it
+    /// makes durable into `intents`.
+    fn call_through(
+        &mut self,
+        tokens: &mut dyn TokenService,
+        intents: IntentIndex,
+        body: &[u8],
+        approval: Option<ApprovalEvidence>,
+    ) -> Handled {
         let call = ToolCall {
             server: SERVER,
             body,
@@ -1509,7 +1560,7 @@ impl World {
         };
         let mut wal = IndexedWal {
             chain: &mut self.wal,
-            intents: Rc::clone(&tokens.intents),
+            intents,
         };
         let mut ports = Ports {
             fast_path: &mut self.fast,
@@ -1648,7 +1699,6 @@ fn a_wire_with_no_answer_holds_its_target_on_every_node_until_resolved() {
 fn a_wire_over_the_daily_limit_is_refused_and_keeps_its_approval() {
     let mut tokens = LedgerTokens::new();
     let mut w = world(false);
-    tokens.amount = 60_000;
     let first = wire_to("600.00", "GB82WEST12345698765432", "k-1");
     let evidence = w.approved(&mut tokens, &first, [1; 32]);
     let h = w.call_minting(&mut tokens, &first, Some(evidence));
@@ -1680,12 +1730,9 @@ fn a_wire_over_the_daily_limit_is_refused_and_keeps_its_approval() {
 
 // ------------------------------------------------- compiled JSON rules
 
-#[test]
-fn a_compiled_rule_on_an_action_class_holds_only_the_calls_it_names() {
-    // The specification's own JSON rule example, run through the Engine's
-    // real policy context. The compiler used to read `context.action_class`,
-    // which the Engine never sends (it sends the set `action_classes`), so
-    // every call to the tool was denied as `policy_error`.
+/// The specification's own JSON rule example: refunds over 500 need an
+/// approval. A refund spends its `amount_usd`, in dollars and cents.
+fn refund_world() -> World {
     let rules = tatarus_policy::compile_rules(
         "payments",
         br#"[
@@ -1723,7 +1770,21 @@ fn a_compiled_rule_on_an_action_class_holds_only_the_calls_it_names() {
         ),
     ];
     let mut w = world_with(false, &source, tools);
+    w.engine.set_spend_rule(
+        SERVER,
+        "issue_refund",
+        SpendRule::fixed("amount_usd", "USD", 2).unwrap(),
+    );
+    w
+}
 
+#[test]
+fn a_compiled_rule_on_an_action_class_holds_only_the_calls_it_names() {
+    // The specification's own JSON rule example, run through the Engine's
+    // real policy context. The compiler used to read `context.action_class`,
+    // which the Engine never sends (it sends the set `action_classes`), so
+    // every call to the tool was denied as `policy_error`.
+    let mut w = refund_world();
     let small = w.call(&body("issue_refund", r#"{"amount_usd":10}"#), None);
     assert!(
         matches!(small.answer, Answer::Forward { .. }),
@@ -1952,4 +2013,308 @@ fn only_a_tainted_write_that_may_have_landed_lists_its_values() {
         let h = write_after_email(&mut refused, "txn-1", "add_note", NOTE);
         assert!(h.tenant_z3_additions.is_empty(), "{:?}", h.answer);
     }
+}
+
+// ------------------------------------------------------- cumulative limits
+
+/// A refund of `amount`, spelled as JSON, under idempotency key `key`.
+fn refund(amount: &str, key: &str) -> Vec<u8> {
+    body(
+        "issue_refund",
+        &format!(r#"{{"amount_usd":{amount},"idempotencyKey":"{key}"}}"#),
+    )
+}
+
+#[test]
+fn refunds_split_under_the_approval_threshold_stop_at_the_daily_limit() {
+    // The attack "Limits are cumulative" names: many calls just under the
+    // per-call threshold. Each 400.00 refund passes the rule that holds
+    // refunds over 500, and the third takes the day's total over 1,000.00.
+    // The mint refuses it on any node, since the nodes share the ledger.
+    let mut tokens = LedgerTokens::limiting("issue_refund", "USD");
+    let mut a = refund_world();
+    let mut b = refund_world();
+    for (node, key) in [(&mut a, "r-1"), (&mut b, "r-2")] {
+        let h = node.call_minting(&mut tokens, &refund("400", key), None);
+        assert!(
+            matches!(
+                h.answer,
+                Answer::Forward {
+                    outcome: Outcome::Committed,
+                    ..
+                }
+            ),
+            "{:?}",
+            h.answer
+        );
+    }
+    assert_eq!(tokens.spent(), 80_000);
+    for node in [&mut a, &mut b] {
+        let e = fail(&node.call_minting(&mut tokens, &refund("400", "r-3"), None)).clone();
+        assert_eq!((e.reason, e.http_status()), (Reason::TokenRefused, 403));
+        assert_eq!(
+            tokens.refusals.pop(),
+            Some(MintRefusal::Limit(LimitError::CeilingExceeded))
+        );
+        assert!(node.wal.jsonl().contains("\"outcome\":\"not_sent\""));
+        node.chain_verifies();
+    }
+    assert_eq!((a.backend.sent.len(), b.backend.sent.len()), (1, 1));
+    assert_eq!(tokens.spent(), 80_000);
+    // What is left of the day still goes out.
+    let h = a.call_minting(&mut tokens, &refund("200", "r-4"), None);
+    assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+    assert_eq!(tokens.spent(), 100_000);
+}
+
+#[test]
+fn the_amount_reserved_is_the_amount_in_the_forwarded_bytes() {
+    // The canonical form respells numbers, so the Engine reads the amount
+    // from the bytes it forwards, not from the caller's spelling. 2.5e2 is
+    // forwarded as 250. A number with more digits than a double holds is
+    // forwarded rounded, and the rounded amount is the one reserved.
+    let mut tokens = LedgerTokens::limiting("issue_refund", "USD");
+    let mut w = refund_world();
+    for (spelled, forwarded, total) in [
+        ("2.5e2", "250", 25_000),
+        ("99.999999999999999999", "100", 35_000),
+        ("0.5E1", "5", 35_500),
+    ] {
+        let key = format!("k-{total}");
+        let h = w.call_minting(&mut tokens, &refund(spelled, &key), None);
+        assert!(
+            matches!(h.answer, Answer::Forward { .. }),
+            "{spelled}: {:?}",
+            h.answer
+        );
+        let sent = String::from_utf8(w.backend.sent.last().unwrap().clone()).unwrap();
+        assert!(
+            sent.contains(&format!("\"amount_usd\":{forwarded},")),
+            "{sent}"
+        );
+        assert_eq!(tokens.spent(), total, "{spelled}");
+    }
+}
+
+#[test]
+fn an_amount_the_engine_cannot_read_is_denied_before_any_intent() {
+    // Gate 4 reads the amount before policy runs and before any intent is
+    // written. An amount it cannot read exactly is an error, and an error
+    // denies: nothing is minted, sent or made durable as an intent.
+    let cases = [
+        ("missing", r#"{"payee":"GB82WEST12345698765432"}"#),
+        ("null", r#"{"amount":null}"#),
+        ("bool", r#"{"amount":true}"#),
+        ("object", r#"{"amount":{"value":"1.00"}}"#),
+        ("array", r#"{"amount":["1.00"]}"#),
+        ("zero", r#"{"amount":"0.00"}"#),
+        ("number zero", r#"{"amount":0}"#),
+        ("negative zero", r#"{"amount":-0}"#),
+        ("negative", r#"{"amount":"-1.00"}"#),
+        ("finer than a cent", r#"{"amount":"1.001"}"#),
+        ("number finer than a cent", r#"{"amount":0.001}"#),
+        ("exponent in a string", r#"{"amount":"1e3"}"#),
+        ("space", r#"{"amount":" 1.00"}"#),
+        ("plus sign", r#"{"amount":"+1.00"}"#),
+        ("leading zero", r#"{"amount":"01.00"}"#),
+        ("no digits after the point", r#"{"amount":"1."}"#),
+        ("over 64 bits", r#"{"amount":"1000000000000000000000.00"}"#),
+        ("huge number", r#"{"amount":1e300}"#),
+    ];
+    for (what, args) in cases {
+        let mut w = world(false);
+        let e = fail(&w.call(&body("wire", args), None)).clone();
+        assert_eq!(
+            (e.reason, e.stage, e.http_status()),
+            (Reason::PolicyError, Stage::Validate, 403),
+            "{what}"
+        );
+        assert!(
+            w.tokens.minted.is_empty() && w.backend.sent.is_empty(),
+            "{what}"
+        );
+        assert!(
+            !w.wal.jsonl().contains("\"event\":\"dispatch_intent\""),
+            "{what}"
+        );
+        w.chain_verifies();
+    }
+    // The same wire with a readable amount reaches the approval gate.
+    let mut w = world(false);
+    let h = w.call(&body("wire", r#"{"amount":"1.00"}"#), None);
+    assert!(matches!(h.answer, Answer::Hold { .. }), "{:?}", h.answer);
+}
+
+/// A Token Service written before spending: it implements only `mint`.
+#[derive(Default)]
+struct MintOnly {
+    minted: usize,
+}
+
+impl TokenService for MintOnly {
+    fn mint(&mut self, _: &DispatchIntent, _: Option<&MintApproval<'_>>) -> MintAnswer {
+        self.minted += 1;
+        MintAnswer::Minted(CallHandle("h".into()))
+    }
+    fn report(&mut self, _: &str, _: Outcome) {}
+}
+
+#[test]
+fn a_token_service_that_cannot_reserve_refuses_every_call_that_spends() {
+    // The port's default refuses a call that names an amount, so an adapter
+    // that predates limits cannot drop the amount and mint.
+    let mut tokens = MintOnly::default();
+    let mut w = refund_world();
+    let h = w.call_through(
+        &mut tokens,
+        IntentIndex::default(),
+        &refund("10", "r-1"),
+        None,
+    );
+    let e = fail(&h).clone();
+    assert_eq!((e.reason, e.http_status()), (Reason::TokenRefused, 403));
+    assert_eq!(tokens.minted, 0);
+    assert!(w.backend.sent.is_empty());
+    assert!(w.wal.jsonl().contains("\"outcome\":\"not_sent\""));
+    w.chain_verifies();
+    // A call that spends nothing still mints through `mint`.
+    let mut w = world(false);
+    let balance = body("balance", r#"{"account":"ACC-00012345"}"#);
+    let h = w.call_through(&mut tokens, IntentIndex::default(), &balance, None);
+    assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+    assert_eq!(tokens.minted, 1);
+}
+
+#[test]
+fn a_tool_the_ledger_limits_is_refused_when_the_engine_reads_no_amount() {
+    // A configuration gap fails closed: the Token Service limits wires, and
+    // an Engine with no spend rule for them sends no amount.
+    let mut tokens = LedgerTokens::new();
+    let mut w = world_reading_no_amounts(false);
+    let wire = body(
+        "wire",
+        r#"{"amount":"250.00","payee":"GB82WEST12345698765432"}"#,
+    );
+    let evidence = w.approved(&mut tokens, &wire, [1; 32]);
+    let e = fail(&w.call_minting(&mut tokens, &wire, Some(evidence))).clone();
+    assert_eq!((e.reason, e.http_status()), (Reason::TokenRefused, 403));
+    assert_eq!(tokens.refusals, vec![MintRefusal::SpendRequired]);
+    assert!(w.backend.sent.is_empty());
+    assert_eq!(tokens.spent(), 0);
+}
+
+#[test]
+fn policy_decides_on_the_value_that_is_forwarded() {
+    // Regression: gate 5 read the caller's spelling while the canonical
+    // bytes went out. A double cannot hold 12345678901234.5678, so the
+    // canonical form forwards 12345678901234.568, which is over this rule's
+    // threshold although the caller's spelling is not. The rule passed the
+    // call and the backend got a value it should have held. Policy now reads
+    // the forwarded bytes, so the rule holds the call.
+    let rules = tatarus_policy::compile_rules(
+        "payments",
+        br#"[
+          {"id":"quotas","match":{"tool":"set_quota"},"effect":"permit"},
+          {"id":"big-quotas-need-approval","match":{"tool":"set_quota"},
+           "when":{"arguments.quota":{"gt":12345678901234.5679}},
+           "effect":"require_approval","approvers":{"group":"admins"}}
+        ]"#,
+    )
+    .unwrap();
+    let source = BundleSource {
+        version: 3,
+        annotation_semantics: ANNOTATION_SEMANTICS_V1.into(),
+        team_namespace: "payments".into(),
+        floor: String::new(),
+        team: rules.cedar_text(),
+        decimal_paths: rules.decimal_paths.iter().cloned().collect(),
+    };
+    let tools = vec![entry("set_quota", Effect::Additive, &[], Zone::Z2, false)];
+    let mut w = world_with(false, &source, tools);
+    let h = w.call(&body("set_quota", r#"{"quota":12345678901234.5678}"#), None);
+    let Answer::Hold { error, .. } = &h.answer else {
+        panic!("{:?}", h.answer)
+    };
+    assert_eq!(error.reason, Reason::ApprovalPendingGroup);
+    assert!(w.backend.sent.is_empty());
+    // Under the threshold as forwarded: not held.
+    let h = w.call(&body("set_quota", r#"{"quota":12345678901234.5}"#), None);
+    assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+    assert_eq!(w.backend.sent.len(), 1);
+}
+
+#[test]
+fn a_call_that_spends_is_recorded_even_when_its_tool_is_not_high_impact() {
+    // The Registry gives a tip no action class, so only its spend rule makes
+    // the call recorded. Without a durable intent the ledger cannot keep or
+    // release the reservation by the outcome, so it refuses to mint.
+    let source = BundleSource {
+        version: 3,
+        annotation_semantics: ANNOTATION_SEMANTICS_V1.into(),
+        team_namespace: "payments".into(),
+        floor: String::new(),
+        team: r#"@id("payments::tips")
+permit (principal, action == Action::"call_tool", resource == Tool::"tip");"#
+            .into(),
+        decimal_paths: Vec::new(),
+    };
+    let tools = vec![entry("tip", Effect::Additive, &[], Zone::Z2, false)];
+    let mut w = world_with(false, &source, tools);
+    w.engine
+        .set_spend_rule(SERVER, "tip", SpendRule::fixed("eur", "EUR", 2).unwrap());
+    let mut tokens = LedgerTokens::limiting("tip", "EUR");
+    let h = w.call_minting(&mut tokens, &body("tip", r#"{"eur":"2.50"}"#), None);
+    assert!(
+        matches!(
+            h.answer,
+            Answer::Forward {
+                outcome: Outcome::Committed,
+                ..
+            }
+        ),
+        "{:?}",
+        h.answer
+    );
+    assert!(w.wal.jsonl().contains("\"event\":\"dispatch_intent\""));
+    assert_eq!(tokens.spent(), 250);
+    assert_eq!(tokens.settled.len(), 1);
+    w.chain_verifies();
+}
+
+#[test]
+fn a_number_whose_canonical_form_cannot_be_read_back_is_refused_before_anything_is_sent() {
+    // The canonical form of 1e17 is the integer literal 100000000000000000,
+    // which the parser refuses as beyond 2^53 - 1, and 9007199254740993.0
+    // becomes 9007199254740992, a different value. Gates 5 to 7 read the
+    // forwarded bytes, so the Engine refuses what it cannot read back, with
+    // the answer it gives the same value written as plain digits. Before,
+    // nothing was sent either, but only because policy's number conversion
+    // refused the value, as `policy_error`: the answer depended on the
+    // spelling, and the refusal on the converter seeing every number.
+    for args in [
+        r#"{"account":"ACC-00012345","page":1e17}"#,
+        r#"{"account":"ACC-00012345","page":100000000000000000}"#,
+        r#"{"account":"ACC-00012345","page":9007199254740993.0}"#,
+    ] {
+        let mut w = world(false);
+        let e = fail(&w.call(&body("balance", args), None)).clone();
+        assert_eq!(
+            (e.reason, e.http_status()),
+            (Reason::MalformedRequest, 400),
+            "{args}"
+        );
+        assert!(
+            w.backend.sent.is_empty() && w.tokens.minted.is_empty(),
+            "{args}"
+        );
+    }
+    // Below 2^53 a respelled number goes out in its canonical form.
+    let mut w = world(false);
+    let h = w.call(
+        &body("balance", r#"{"account":"ACC-00012345","page":1e2}"#),
+        None,
+    );
+    assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+    let sent = String::from_utf8(w.backend.sent[0].clone()).unwrap();
+    assert!(sent.contains(r#""page":100}"#), "{sent}");
 }

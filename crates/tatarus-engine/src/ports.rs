@@ -7,6 +7,8 @@ use tatarus_canon::Value;
 use tatarus_crypto::Sha256Digest;
 use tatarus_receipt::{DispatchIntent, MintHold, Outcome, ReceiptFields};
 
+use crate::spend::Spending;
+
 /// Fast-path inspection verdict (spec: *Inspection*, fast path).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FastVerdict {
@@ -106,6 +108,26 @@ pub trait TokenService {
     /// Token Service that cannot redeem it must answer
     /// [`MintAnswer::Refused`].
     fn mint(&mut self, intent: &DispatchIntent, approval: Option<&MintApproval<'_>>) -> MintAnswer;
+    /// [`TokenService::mint`] for a call that may spend against a cumulative
+    /// limit. `spending` is the amount the Engine read from the canonical
+    /// request it will forward ([`crate::SpendRule`]). The Token Service
+    /// holds the limit itself and reserves the amount in the mint's
+    /// transaction; a request never names its own cap.
+    ///
+    /// The default refuses every call that names an amount, so a Token
+    /// Service that cannot reserve never mints one. With no amount it is
+    /// [`TokenService::mint`].
+    fn mint_spending(
+        &mut self,
+        intent: &DispatchIntent,
+        approval: Option<&MintApproval<'_>>,
+        spending: Option<&Spending>,
+    ) -> MintAnswer {
+        match spending {
+            None => self.mint(intent, approval),
+            Some(_) => MintAnswer::Refused,
+        }
+    }
     /// Reports the outcome of a minted operation (closes it in the txn record).
     fn report(&mut self, op_id: &str, outcome: Outcome);
 }
