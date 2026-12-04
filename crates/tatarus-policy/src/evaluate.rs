@@ -286,6 +286,13 @@ fn deny(detail: DenialDetail, rule: Option<RuleId>, trace: Trace) -> Decision {
 }
 
 fn allow(input: &DecisionInput, rules: Vec<RuleId>, trace: Trace) -> Decision {
+    // `judge` gives a clean verdict only when every applicable team has a
+    // permit that matched, so `rules` is never empty here. It is checked all the
+    // same: an allow that no permit stands behind would be a default allow, and
+    // default deny should not rest on one check in another function.
+    if rules.is_empty() {
+        return deny(DenialDetail::UnexpectedEngineResponse, None, trace);
+    }
     // The digest is what ties the permit to these arguments. Without one
     // there is no permit.
     let Ok(input_digest) = input.digest() else {
@@ -659,6 +666,37 @@ mod tests {
                 approved_rules: VerifiedApprovals::none(),
             },
         }
+    }
+
+    fn trace_of(store: &PolicyStore) -> Trace {
+        Trace {
+            floor_version: store.floor.version(),
+            team_versions: Vec::new(),
+            passes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_allow_with_no_permit_behind_it_is_a_deny() {
+        // `judge` cannot give this verdict for a store the loader built. The
+        // allow checks anyway, so that default deny does not rest on one check.
+        let store = store(&[], &[("allow-all", RuleKind::Permit, PERMIT)]);
+        let decision = allow(&input(), Vec::new(), trace_of(&store));
+        assert!(
+            matches!(
+                denial(&decision).detail(),
+                DenialDetail::UnexpectedEngineResponse
+            ),
+            "{decision:?}"
+        );
+    }
+
+    #[test]
+    fn an_allow_with_a_permit_behind_it_is_an_allow() {
+        let store = store(&[], &[("allow-all", RuleKind::Permit, PERMIT)]);
+        let rules = vec![RuleId::parse("finance::allow-all").unwrap()];
+        let decision = allow(&input(), rules, trace_of(&store));
+        assert!(matches!(decision, Decision::Allow(_)), "{decision:?}");
     }
 
     fn hold() -> RuleKind {

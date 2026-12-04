@@ -26,11 +26,11 @@ pub(crate) fn schema() -> PolicySchema {
         &BASE_SCHEMA
             .replace(
                 "input: {},",
-                "input: { amount_usd?: decimal, note?: String, dry_run?: Bool },",
+                "input: { amount_usd?: decimal, note?: String, dry_run?: Bool, count?: Long },",
             )
             .replace(
                 "arg_zones: {},",
-                "arg_zones: { amount_usd?: Long, note?: Long, dry_run?: Long },",
+                "arg_zones: { amount_usd?: Long, note?: Long, dry_run?: Long, count?: Long },",
             ),
     )
     .unwrap()

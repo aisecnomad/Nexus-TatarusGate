@@ -277,14 +277,98 @@ fn arguments_that_are_not_an_object_or_exceed_the_limits_are_a_deny() {
 }
 
 #[test]
-fn a_zone_of_the_wrong_type_is_a_deny() {
+fn a_zone_that_is_not_1_2_or_3_is_a_deny() {
+    // The schema types a zone as a Long, so Cedar alone would take all of
+    // these: a rule `arg_zones.amount_usd >= 3` reads 0 and -7 as less than
+    // Zone 1, and the others are not zones at all.
+    for zone in [
+        json!("2"),
+        json!(0),
+        json!(-7),
+        json!(4),
+        json!(256),
+        json!(true),
+        json!(null),
+        json!([2]),
+        json!({ "zone": 2 }),
+    ] {
+        let mut call = refund("10.0000");
+        call.context.arg_zones = json!({ "amount_usd": zone });
+        let denial = expect_deny(evaluate(&permissive_store(), &call));
+        assert_eq!(
+            denial.detail(),
+            &DenialDetail::RequestInvalid(RequestFault::Zones),
+            "{zone}"
+        );
+    }
+}
+
+#[test]
+fn a_zone_for_an_argument_the_request_does_not_carry_is_a_deny() {
+    // Cedar alone would take it, and a rule about `note` would then decide a
+    // call that has no note.
     let mut call = refund("10.0000");
-    call.context.arg_zones = json!({ "amount_usd": "2" });
+    call.context.arg_zones = json!({ "amount_usd": 2, "note": 3 });
     let denial = expect_deny(evaluate(&permissive_store(), &call));
     assert_eq!(
         denial.detail(),
-        &DenialDetail::RequestInvalid(RequestFault::Schema)
+        &DenialDetail::RequestInvalid(RequestFault::Zones)
     );
+}
+
+#[test]
+fn zones_1_2_and_3_and_an_argument_with_no_zone_are_accepted() {
+    // The controls: nothing but the zone caused the denials above.
+    for zones in [
+        json!({ "amount_usd": 1 }),
+        json!({ "amount_usd": 2 }),
+        json!({ "amount_usd": 3 }),
+        // An argument without an entry is read as Zone 3, so it is accepted.
+        json!({}),
+    ] {
+        let mut call = refund("10.0000");
+        call.context.arg_zones = zones.clone();
+        expect_allow(evaluate(&permissive_store(), &call));
+    }
+}
+
+#[test]
+fn an_argument_with_no_zone_entry_reaches_policy_as_zone_3() {
+    // A rule that forbids what is trusted (Zone 1 or 2) and what it cannot
+    // find. For an argument with no entry, the answer shows which of the two
+    // the policy saw: "not found" forbids the call, and Zone 3, the zone of
+    // content whose origin is not known, does not.
+    const FORBID_TRUSTED_OR_UNKNOWN: &str = r#"
+        @id("trusted-amounts")
+        forbid (principal, action, resource)
+        when {
+            if context.arg_zones has amount_usd
+            then context.arg_zones.amount_usd <= 2
+            else true
+        };
+    "#;
+    let store = store(
+        "",
+        &[(
+            "finance",
+            &format!("{PERMIT_REFUNDS}{FORBID_TRUSTED_OR_UNKNOWN}"),
+        )],
+    );
+    let with_zones = |zones: Value| {
+        let mut call = refund("10.0000");
+        call.context.arg_zones = zones;
+        call
+    };
+    expect_allow(evaluate(&store, &with_zones(json!({}))));
+    expect_allow(evaluate(&store, &with_zones(json!({ "amount_usd": 3 }))));
+    // The controls: the rule does forbid a call whose argument is trusted.
+    for zone in [1, 2] {
+        let denial = expect_deny(evaluate(&store, &with_zones(json!({ "amount_usd": zone }))));
+        assert_eq!(
+            denial.deciding_rule(),
+            Some(&rule("finance::trusted-amounts"))
+        );
+    }
 }
 
 #[test]
