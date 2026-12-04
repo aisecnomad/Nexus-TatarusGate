@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use nexus_tatarusgate::revocation::{
-    Authority, Head, Heartbeat, Kill, KillAcknowledgment, KillRequest, Record, unix_ms,
+    Authority, Head, Heartbeat, Kill, KillAcknowledgment, KillRequest, PullChallenge, Record,
+    unix_ms,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -18,6 +19,8 @@ use tokio::time::{interval, timeout};
 
 const LIMIT: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+pub const PULL_TIMEOUT: Duration = Duration::from_secs(1);
+pub const PULL_PAGE_ENTRIES: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +39,13 @@ impl From<&Head> for Subscribe {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullRequest {
+    pub head: Head,
+    pub challenge: PullChallenge,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(
     tag = "type",
     content = "data",
@@ -45,23 +55,39 @@ impl From<&Head> for Subscribe {
 pub enum Frame {
     Entry(Record<Kill>),
     Heartbeat(Heartbeat),
+    More,
     Committed(KillAcknowledgment),
     Rejected,
 }
 
-pub fn socket_path(dir: &Path, operator: bool) -> PathBuf {
-    dir.join(if operator {
-        "operator.sock"
-    } else {
-        "subscribe.sock"
-    })
+#[derive(Clone, Copy)]
+pub enum Endpoint {
+    Push,
+    Pull,
+    Operator,
 }
 
-pub async fn connect(dir: &Path, operator: bool) -> Result<UnixStream> {
-    timeout(IO_TIMEOUT, UnixStream::connect(socket_path(dir, operator)))
+impl Endpoint {
+    fn path(self, dir: &Path) -> PathBuf {
+        dir.join(match self {
+            Self::Push => "subscribe.sock",
+            Self::Pull => "pull.sock",
+            Self::Operator => "operator.sock",
+        })
+    }
+}
+
+pub async fn connect(dir: &Path, endpoint: Endpoint) -> Result<UnixStream> {
+    timeout(IO_TIMEOUT, UnixStream::connect(endpoint.path(dir)))
         .await
         .context("socket connection timed out")?
         .context("cannot connect to revocation authority")
+}
+
+pub async fn subscribe(dir: &Path, head: &Head) -> Result<BufReader<UnixStream>> {
+    let mut io = BufReader::new(connect(dir, Endpoint::Push).await?);
+    write(io.get_mut(), &Subscribe::from(head)).await?;
+    Ok(io)
 }
 
 struct Listener {
@@ -70,8 +96,8 @@ struct Listener {
 }
 
 impl Listener {
-    fn bind(dir: &Path, operator: bool) -> Result<Self> {
-        let path = socket_path(dir, operator);
+    fn bind(dir: &Path, endpoint: Endpoint) -> Result<Self> {
+        let path = endpoint.path(dir);
         let socket =
             UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
         Ok(Self { socket, path })
@@ -115,36 +141,32 @@ pub async fn serve(dir: &Path, authority: Authority) -> Result<()> {
         metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
         "socket directory must be a private directory (chmod 700)"
     );
-    let subscriber = Listener::bind(dir, false)?;
-    let operator = Listener::bind(dir, true)?;
+    let subscriber = Listener::bind(dir, Endpoint::Push)?;
+    let puller = Listener::bind(dir, Endpoint::Pull)?;
+    let operator = Listener::bind(dir, Endpoint::Operator)?;
     let state = Arc::new(Mutex::new(authority));
     let updates = watch::Sender::new(());
-    let readers = Arc::new(Semaphore::new(64));
+    let subscribers = Arc::new(Semaphore::new(64));
+    let pollers = Arc::new(Semaphore::new(64));
     let writers = Arc::new(Semaphore::new(8));
     loop {
-        tokio::select! {
-            connection = subscriber.socket.accept() => {
-                let (stream, _) = connection?;
-                if let Ok(permit) = readers.clone().try_acquire_owned() {
-                    let state = state.clone();
-                    let updates = updates.subscribe();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _ = subscribe(stream, state, updates).await;
-                    });
-                }
-            }
-            connection = operator.socket.accept() => {
-                let (stream, _) = connection?;
-                if let Ok(permit) = writers.clone().try_acquire_owned() {
-                    let state = state.clone();
-                    let updates = updates.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _ = submit(stream, state, updates).await;
-                    });
-                }
-            }
+        let (connection, endpoint, slots) = tokio::select! {
+            connection = subscriber.socket.accept() => (connection, Endpoint::Push, &subscribers),
+            connection = puller.socket.accept() => (connection, Endpoint::Pull, &pollers),
+            connection = operator.socket.accept() => (connection, Endpoint::Operator, &writers),
+        };
+        let (stream, _) = connection?;
+        if let Ok(permit) = slots.clone().try_acquire_owned() {
+            let state = state.clone();
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = match endpoint {
+                    Endpoint::Push => stream_entries(stream, state, updates.subscribe()).await,
+                    Endpoint::Pull => serve_pull(stream, state).await,
+                    Endpoint::Operator => submit(stream, state, updates).await,
+                };
+            });
         }
     }
 }
@@ -175,7 +197,7 @@ async fn submit(
     write(io.get_mut(), &frame).await
 }
 
-async fn subscribe(
+async fn stream_entries(
     stream: UnixStream,
     state: Arc<Mutex<Authority>>,
     mut updates: watch::Receiver<()>,
@@ -240,5 +262,114 @@ async fn subscribe(
             _ = timer.tick() => {}
             changed = updates.changed() => { changed?; }
         }
+    }
+}
+
+struct PullPage {
+    entries: Vec<Record<Kill>>,
+    end: Frame,
+}
+
+impl PullPage {
+    fn snapshot(state: &Authority, request: &PullRequest) -> Result<Self> {
+        let mut entries = Vec::new();
+        if !state.can_resume(&request.head) {
+            return Ok(Self {
+                entries,
+                end: Frame::Rejected,
+            });
+        }
+
+        let mut cursor = request.head.sequence;
+        while entries.len() < PULL_PAGE_ENTRIES {
+            let Some(entry) = state.entry_after(cursor)? else {
+                break;
+            };
+            entries.push(entry.clone());
+            cursor += 1;
+        }
+        let end = if state.entry_after(cursor)?.is_some() {
+            Frame::More
+        } else {
+            Frame::Heartbeat(state.pull_heartbeat(unix_ms()?, request.challenge)?)
+        };
+        Ok(Self { entries, end })
+    }
+}
+
+async fn serve_pull(stream: UnixStream, state: Arc<Mutex<Authority>>) -> Result<()> {
+    let mut io = BufReader::new(stream);
+    let request = read(&mut io).await?;
+    let page = tokio::task::spawn_blocking(move || {
+        let state = state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authority state unavailable"))?;
+        PullPage::snapshot(&state, &request)
+    })
+    .await??;
+
+    // The snapshot is bounded and no journal lock is held during socket writes.
+    timeout(PULL_TIMEOUT, async {
+        for entry in page.entries {
+            write(io.get_mut(), &Frame::Entry(entry)).await?;
+        }
+        write(io.get_mut(), &page.end).await
+    })
+    .await
+    .context("pull response write timed out")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use nexus_tatarusgate::revocation::{Kind, Selector};
+
+    #[test]
+    fn pull_uses_bounded_pages_and_rejects_a_wrong_cursor_hash() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("revocations");
+        Authority::initialize(&path)?;
+        let key = SigningKey::from_bytes(&[93; 32]);
+        let mut authority = Authority::open(&path, "local", key)?;
+        for number in 0..=PULL_PAGE_ENTRIES {
+            authority.kill(Kill {
+                selector: Selector {
+                    tenant: "drill".into(),
+                    kind: Kind::Transaction,
+                    value: format!("txn-{number}"),
+                },
+                owner: "test-operator".into(),
+                reason_code: "drill".into(),
+            })?;
+        }
+
+        let first = PullPage::snapshot(
+            &authority,
+            &PullRequest {
+                head: Head::default(),
+                challenge: [1; 32],
+            },
+        )?;
+        assert_eq!(first.entries.len(), PULL_PAGE_ENTRIES);
+        assert!(matches!(first.end, Frame::More));
+        let last = first.entries.last().unwrap();
+        let mut request = PullRequest {
+            head: Head {
+                sequence: last.body.sequence,
+                hash: Some(last.hash.clone()),
+            },
+            challenge: [2; 32],
+        };
+        let second = PullPage::snapshot(&authority, &request)?;
+        assert_eq!(second.entries.len(), 1);
+        assert_eq!(second.entries[0].body.sequence, last.body.sequence + 1);
+        assert!(matches!(second.end, Frame::Heartbeat(_)));
+
+        request.head.hash = Some("0".repeat(64));
+        let wrong = PullPage::snapshot(&authority, &request)?;
+        assert!(wrong.entries.is_empty());
+        assert!(matches!(wrong.end, Frame::Rejected));
+        Ok(())
     }
 }

@@ -133,6 +133,8 @@ pub struct Heartbeat {
     signature: String,
 }
 
+pub type PullChallenge = [u8; 32];
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct HeartbeatBody {
@@ -140,6 +142,8 @@ struct HeartbeatBody {
     cluster: String,
     head: Head,
     issued_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pull_challenge: Option<PullChallenge>,
 }
 
 pub fn unix_ms() -> Result<u64> {
@@ -299,6 +303,19 @@ impl Authority {
     }
 
     pub fn heartbeat(&self, now_unix_ms: u64) -> Result<Heartbeat> {
+        self.sign_heartbeat(now_unix_ms, None)
+    }
+
+    /// Bind the signed head to a single pull request.
+    pub fn pull_heartbeat(&self, now_unix_ms: u64, challenge: PullChallenge) -> Result<Heartbeat> {
+        self.sign_heartbeat(now_unix_ms, Some(challenge))
+    }
+
+    fn sign_heartbeat(
+        &self,
+        now_unix_ms: u64,
+        pull_challenge: Option<PullChallenge>,
+    ) -> Result<Heartbeat> {
         ensure!(
             (1..=MAX_SAFE_INTEGER).contains(&now_unix_ms),
             "invalid clock"
@@ -308,6 +325,7 @@ impl Authority {
             cluster: self.cluster.clone(),
             head: self.journal.head().clone(),
             issued_unix_ms: now_unix_ms,
+            pull_challenge,
         };
         let signature = hex::encode(
             self.journal
@@ -356,6 +374,7 @@ pub struct Replica {
     cluster: String,
     key: VerifyingKey,
     head: Head,
+    history: Vec<String>,
     revoked: HashSet<Selector>,
     last_signed_time: u64,
     accepted: Option<AcceptedHeartbeat>,
@@ -385,6 +404,7 @@ impl Replica {
             cluster: cluster.into(),
             key,
             head: Head::default(),
+            history: Vec::new(),
             revoked: HashSet::new(),
             last_signed_time: 0,
             accepted: None,
@@ -394,6 +414,17 @@ impl Replica {
 
     pub fn head(&self) -> &Head {
         &self.head
+    }
+
+    /// Check whether another verified cursor belongs to this replica's history.
+    pub fn contains_head(&self, head: &Head) -> bool {
+        if head.sequence == 0 {
+            return head.hash.is_none();
+        }
+        usize::try_from(head.sequence - 1)
+            .ok()
+            .and_then(|index| self.history.get(index))
+            .is_some_and(|hash| head.hash.as_ref() == Some(hash))
     }
 
     /// Suspend freshness on transport loss without discarding verified kills or replay state.
@@ -422,6 +453,7 @@ impl Replica {
             self.pending_checkpoint = None;
         }
         self.head = next;
+        self.history.push(record.hash.clone());
         self.revoked.insert(selector.clone());
         Ok(())
     }
@@ -431,6 +463,26 @@ impl Replica {
         heartbeat: &Heartbeat,
         local_unix_ms: u64,
         observed_at: Instant,
+    ) -> Result<()> {
+        self.accept_heartbeat(heartbeat, local_unix_ms, observed_at, None)
+    }
+
+    pub fn apply_pull_heartbeat(
+        &mut self,
+        heartbeat: &Heartbeat,
+        local_unix_ms: u64,
+        observed_at: Instant,
+        challenge: PullChallenge,
+    ) -> Result<()> {
+        self.accept_heartbeat(heartbeat, local_unix_ms, observed_at, Some(challenge))
+    }
+
+    fn accept_heartbeat(
+        &mut self,
+        heartbeat: &Heartbeat,
+        local_unix_ms: u64,
+        observed_at: Instant,
+        pull_challenge: Option<PullChallenge>,
     ) -> Result<()> {
         self.accepted = None;
         ensure!(
@@ -445,6 +497,10 @@ impl Replica {
         ensure!(
             body.head == self.head,
             "heartbeat head does not match verified replay"
+        );
+        ensure!(
+            body.pull_challenge == pull_challenge,
+            "heartbeat does not match the transport or pull challenge"
         );
         ensure!(
             body.issued_unix_ms <= MAX_SAFE_INTEGER && body.issued_unix_ms > self.last_signed_time,

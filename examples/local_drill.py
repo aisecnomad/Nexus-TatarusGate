@@ -45,15 +45,17 @@ def run_drill(binary, directory):
                     child.wait(timeout=3)
 
     @contextlib.contextmanager
-    def authority(*options, journal_path=journal):
+    def authority(*options, journal_path=journal, unavailable=None):
         with process("serve", *socket_dir, "--journal", journal_path, "--key", secret,
                      "--cluster", "local", *options) as child:
             deadline = time.monotonic() + 5
-            sockets = [directory / name for name in ("subscribe.sock", "operator.sock")]
+            sockets = [directory / name for name in ("subscribe.sock", "pull.sock", "operator.sock")]
             while not all(path.is_socket() for path in sockets):
                 if child.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("revocation authority did not start")
                 time.sleep(0.02)
+            if unavailable is not None:
+                (directory / unavailable).unlink()
             yield
         for path in sockets:
             path.unlink(missing_ok=True)
@@ -81,6 +83,14 @@ def run_drill(binary, directory):
         if event is None or event["status"] != status:
             raise AssertionError(f"expected {status}, received {event}")
         return observed, event["head"]
+
+    def first_frame(endpoint, request):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(3)
+            client.connect(str(directory / endpoint))
+            client.sendall((json.dumps(request) + "\n").encode())
+            with client.makefile() as frames:
+                return json.loads(frames.readline())
 
     run("init-key", "--secret", secret, "--public", public)
     run("init-journal", "--journal", journal)
@@ -126,9 +136,9 @@ def run_drill(binary, directory):
     assert failed.returncode != 0 and "retained revocation checkpoint" in failed.stderr
     assert not (directory / "subscribe.sock").exists()
 
-    # Keep one subscriber alive across transport loss, rollback, and recovery.
+    # Keep the same watcher through push-only service, rollback, and pull-only recovery.
     with contextlib.ExitStack() as subscribers:
-        with authority("--checkpoint", checkpoint):
+        with authority("--checkpoint", checkpoint, unavailable="pull.sock"):
             observer = subscribers.enter_context(watch(watched=next_target))
             expect(observer, "unavailable")
             _, head = expect(observer, "clear")
@@ -137,29 +147,29 @@ def run_drill(binary, directory):
         assert head == expected
 
         with authority(journal_path=rolled_back):
-            with socket.socket(socket.AF_UNIX) as client:
-                client.settimeout(3)
-                client.connect(str(directory / "subscribe.sock"))
-                resume = {"after": expected["sequence"], "after_hash": expected["hash"]}
-                client.sendall((json.dumps(resume) + "\n").encode())
-                with client.makefile() as frames:
-                    assert json.loads(frames.readline())["type"] == "rejected"
+            resume = {"after": expected["sequence"], "after_hash": expected["hash"]}
+            assert first_frame("subscribe.sock", resume)["type"] == "rejected"
+            assert first_frame("pull.sock", {
+                "head": expected, "challenge": list(range(32)),
+            })["type"] == "rejected"
             try:
-                _, event = observer.get(timeout=1.5)
+                _, event = observer.get(timeout=2.25)
             except queue.Empty:
                 pass
             else:
                 raise AssertionError(f"subscriber changed status after rollback: {event}")
 
-        with authority("--checkpoint", checkpoint):
+        with authority("--checkpoint", checkpoint, unavailable="subscribe.sock"):
             _, head = expect(observer, "clear")
             assert head == expected
+            started = time.monotonic()
             second_kill = json.loads(run(
                 "kill", *socket_dir, *authority_pin, *next_target,
                 "--owner", "local-drill", "--reason-code", "drill"
             ))
-            _, head = expect(observer, "revoked")
+            denied, head = expect(observer, "revoked")
             assert head == {"sequence": expected["sequence"] + 1, "hash": second_kill["hash"]}
+            print(f"Pull-only recovery and kill passed in {(denied - started) * 1_000:.1f} ms from submission.")
 
     audit_secret = directory / "audit.key"
     audit_public = directory / "audit.pub"
@@ -220,7 +230,7 @@ def run_drill(binary, directory):
     assert refusal.returncode != 0 and "one filesystem link" in refusal.stderr
     after = run("receipt-verify", "--spool", spool, "--node", "node-1", "--key", audit_public)
     assert json.loads(after) == extended
-    print("Restart replay, rollback refusal, subscriber recovery, and receipt verification passed.")
+    print("Push-only service, rollback refusal, restart replay, and receipt verification passed.")
 
 
 if __name__ == "__main__":

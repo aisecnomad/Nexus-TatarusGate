@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
 mod transport;
+mod watch;
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -14,11 +15,10 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use nexus_tatarusgate::local_file;
 use nexus_tatarusgate::receipt::{self, DecisionReceipt, Spool};
 use nexus_tatarusgate::revocation::{
-    Authority, Block, Head, Kill, KillRequest, Kind, Operation, Replica, Selector, unix_ms,
+    Authority, Head, Kill, KillRequest, Kind, Replica, Selector, unix_ms,
 };
 use tokio::io::BufReader;
-use tokio::net::UnixStream;
-use transport::{Frame, Subscribe};
+use transport::{Endpoint, Frame};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -72,7 +72,7 @@ enum Command {
         #[arg(long)]
         reason_code: String,
     },
-    /// Subscribe and evaluate the revocation gate for a synthetic transaction.
+    /// Watch push and pull feeds for a synthetic transaction's revocation state.
     Watch {
         #[arg(long)]
         dir: PathBuf,
@@ -209,14 +209,8 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-async fn subscribe(dir: &Path, head: &Head) -> Result<BufReader<UnixStream>> {
-    let mut io = BufReader::new(transport::connect(dir, false).await?);
-    transport::write(io.get_mut(), &Subscribe::from(head)).await?;
-    Ok(io)
-}
-
 async fn capture_checkpoint(dir: &Path, mut replica: Replica) -> Result<Head> {
-    let mut io = subscribe(dir, replica.head()).await?;
+    let mut io = transport::subscribe(dir, replica.head()).await?;
     loop {
         match transport::read(&mut io).await? {
             Frame::Entry(entry) => replica.apply_entry(&entry)?,
@@ -230,66 +224,6 @@ async fn capture_checkpoint(dir: &Path, mut replica: Replica) -> Result<Head> {
             }
             _ => bail!("unexpected message on subscription"),
         }
-    }
-}
-
-async fn watch(
-    dir: &Path,
-    cluster: &str,
-    key: VerifyingKey,
-    selector: Selector,
-    checkpoint: Option<Head>,
-) -> Result<()> {
-    let mut replica = Replica::with_checkpoint(cluster, key, checkpoint)?;
-    let mut previous = None;
-    loop {
-        let error = watch_stream(dir, &mut replica, &selector, &mut previous).await;
-        replica.require_fresh_heartbeat();
-        report_status(&replica, &selector, &mut previous);
-        if let Err(error) = error {
-            eprintln!("revocation stream disconnected: {error}");
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
-async fn watch_stream(
-    dir: &Path,
-    replica: &mut Replica,
-    selector: &Selector,
-    previous: &mut Option<&'static str>,
-) -> Result<()> {
-    let mut io = subscribe(dir, replica.head()).await?;
-    loop {
-        match transport::read(&mut io).await? {
-            Frame::Entry(entry) => replica.apply_entry(&entry)?,
-            Frame::Heartbeat(heartbeat) => {
-                replica.apply_heartbeat(&heartbeat, unix_ms()?, Instant::now())?;
-            }
-            Frame::Rejected => bail!("authority rejected the verified resume head"),
-            _ => bail!("unexpected message on subscription"),
-        }
-        report_status(replica, selector, previous);
-    }
-}
-
-fn report_status(replica: &Replica, selector: &Selector, previous: &mut Option<&'static str>) {
-    let status = match replica.check(
-        std::slice::from_ref(selector),
-        Operation::HighImpact,
-        true,
-        Instant::now(),
-    ) {
-        Ok(()) => "clear",
-        Err(Block::Revoked) => "revoked",
-        Err(Block::Unavailable) => "unavailable",
-    };
-    if *previous != Some(status) {
-        println!(
-            "{}",
-            serde_json::json!({ "status": status, "head": replica.head() })
-        );
-        *previous = Some(status);
     }
 }
 
@@ -348,7 +282,7 @@ async fn main() -> Result<()> {
                 },
                 challenge,
             };
-            let mut io = BufReader::new(transport::connect(&dir, true).await?);
+            let mut io = BufReader::new(transport::connect(&dir, Endpoint::Operator).await?);
             transport::write(io.get_mut(), &request).await?;
             let Frame::Committed(acknowledgment) = transport::read(&mut io).await? else {
                 bail!("authority did not acknowledge a commit");
@@ -364,7 +298,7 @@ async fn main() -> Result<()> {
             checkpoint,
         } => {
             let checkpoint = checkpoint.as_deref().map(read_json).transpose()?;
-            watch(
+            watch::run(
                 &dir,
                 &cluster,
                 verifying_key(&key)?,
