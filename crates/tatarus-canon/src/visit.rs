@@ -21,7 +21,7 @@ use crate::value::Value;
 const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
 
 /// The longest spelling, in characters, that a number of 2^53 or more in
-/// magnitude may have. The canonical spelling of such a double has at most 25
+/// magnitude may have. The canonical spelling of such a double has at most 24
 /// characters, so a longer literal that still means the same is padded (a
 /// mantissa with dozens of zeros, say), which no sender needs. Refusing it
 /// bounds the work done per number, and it is what the Go implementation of
