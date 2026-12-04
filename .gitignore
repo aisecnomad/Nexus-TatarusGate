@@ -12,3 +12,6 @@ __pycache__/
 *.sock
 *.wal
 *.spool
+
+# Cargo builds and incremental compiler state.
+/target/

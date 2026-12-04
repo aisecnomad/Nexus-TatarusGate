@@ -49,6 +49,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the source tree for tracked Cargo output
+        run: |
+          tracked=$(git ls-files -- target/)
+          if [[ -n "$tracked" ]]; then
+            echo "Cargo build output under target/ is tracked. Remove it from the Git index."
+            exit 1
+          fi
       - id: lanes
         run: python3 tools/ci/lanes.py | tee -a "$GITHUB_OUTPUT"
 
