@@ -2122,12 +2122,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rustix",
  "serde",
  "serde_json",
  "tatarus-canon",
  "tatarus-crypto",
  "tatarus-revocation-state",
  "tempfile",
+ "thiserror",
  "tokio",
  "zeroize",
 ]

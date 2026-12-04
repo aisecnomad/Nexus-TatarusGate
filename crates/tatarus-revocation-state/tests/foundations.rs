@@ -2,14 +2,14 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tatarus_revocation_state::receipt::{self, Decision, DecisionReceipt, Spool};
 use tatarus_revocation_state::revocation::{
     Authority, Block, Freshness, Head, Kill, KillAcknowledgment, KillRequest, Kind, Operation,
-    Replica, Selector, monotonic_ns,
+    Record, Replica, Selector, monotonic_ns,
 };
 use tatarus_revocation_state::signing_key_from_seed;
 
@@ -369,10 +369,10 @@ fn freshness_view_uses_the_verified_heartbeat_for_tree_liveness() -> Result<()> 
     assert!(!newer_head.tree_predates_heartbeat);
     replica.apply_heartbeat(&authority.heartbeat(TIME + 1)?, TIME + 1, observed)?;
     replica.require_fresh_heartbeat();
-    let disconnected = replica.view(&target, tree_start, observed)?;
-    assert!(disconnected.listed);
-    assert_eq!(disconnected.freshness, Freshness::Unverified);
-    assert!(!disconnected.tree_predates_heartbeat);
+    let invalidated = replica.view(&target, tree_start, observed)?;
+    assert!(invalidated.listed);
+    assert_eq!(invalidated.freshness, Freshness::Unverified);
+    assert!(!invalidated.tree_predates_heartbeat);
     Ok(())
 }
 
@@ -396,7 +396,9 @@ fn freshness_ladder_restricts_at_each_boundary() -> Result<()> {
         (2500, Freshness::Warning),
         (4999, Freshness::Warning),
         (5000, Freshness::Restricted),
+        (29999, Freshness::Restricted),
         (30000, Freshness::SustainedPartition),
+        (899999, Freshness::SustainedPartition),
         (900000, Freshness::Contained),
     ] {
         assert_eq!(replica.freshness(now + Duration::from_millis(ms)), expected);
@@ -448,6 +450,119 @@ fn freshness_ladder_restricts_at_each_boundary() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn repairs_only_a_torn_tail_and_preserves_complete_records_after_the_checkpoint() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("kills");
+    let seed = [33; 32];
+    let public = signing_key_from_seed(&seed)?.public_key();
+    Authority::initialize(&path)?;
+    let mut authority = Authority::open(&path, "cluster-a", signing_key_from_seed(&seed)?)?;
+    let first = authority.kill(kill(selector("finance", Kind::Transaction, "txn-1")))?;
+    let second = authority.kill(kill(selector("finance", Kind::Transaction, "txn-2")))?;
+    let retained = Head {
+        sequence: first.body.sequence,
+        hash: Some(first.hash),
+    };
+    let latest = Head {
+        sequence: second.body.sequence,
+        hash: Some(second.hash),
+    };
+    drop(authority);
+    let complete = fs::read(&path)?;
+    let torn = b"{\"body\":";
+    OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(torn)?;
+    assert!(Authority::open(&path, "cluster-a", signing_key_from_seed(&seed)?).is_err());
+
+    let repaired = Authority::repair_torn_tail(&path, "cluster-a", &public, &retained)?;
+    assert_eq!(repaired.head, latest);
+    assert_eq!(repaired.removed_bytes, torn.len() as u64);
+    assert_eq!(fs::read(&path)?, complete);
+    let retried = Authority::repair_torn_tail(&path, "cluster-a", &public, &retained)?;
+    assert_eq!(retried.head, latest);
+    assert_eq!(retried.removed_bytes, 0);
+
+    let mut resumed = Authority::open_with_checkpoint(
+        &path,
+        "cluster-a",
+        signing_key_from_seed(&seed)?,
+        Some(&latest),
+    )?;
+    let next = resumed.kill(kill(selector("finance", Kind::Transaction, "txn-3")))?;
+    assert_eq!(next.body.sequence, 3);
+    assert_eq!(next.body.previous_hash, latest.hash);
+    Ok(())
+}
+
+#[test]
+fn repair_refuses_corrupted_records_unknown_history_and_a_locked_writer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("kills");
+    let seed = [34; 32];
+    let public = signing_key_from_seed(&seed)?.public_key();
+    Authority::initialize(&path)?;
+    let mut authority = Authority::open(&path, "cluster-a", signing_key_from_seed(&seed)?)?;
+    let first = authority.kill(kill(selector("finance", Kind::Transaction, "txn-1")))?;
+    let prefix = fs::read(&path)?;
+    let retained = Head {
+        sequence: first.body.sequence,
+        hash: Some(first.hash),
+    };
+    assert!(Authority::repair_torn_tail(&path, "cluster-a", &public, &retained).is_err());
+    assert_eq!(fs::read(&path)?, prefix);
+
+    authority.kill(kill(selector("finance", Kind::Transaction, "txn-2")))?;
+    drop(authority);
+    let complete = fs::read(&path)?;
+    let suffix = complete.strip_prefix(prefix.as_slice()).unwrap();
+    for remainder in [
+        b"{}\n".to_vec(),
+        [b"{}\n".as_slice(), suffix].concat(),
+        vec![b'x'; 8192],
+    ] {
+        let damaged = [&prefix[..], &remainder].concat();
+        fs::write(&path, &damaged)?;
+        assert!(Authority::repair_torn_tail(&path, "cluster-a", &public, &retained).is_err());
+        assert_eq!(fs::read(&path)?, damaged);
+    }
+    let interrupted = [&prefix[..], b"{\"body\":"].concat();
+    fs::write(&path, &interrupted)?;
+    for wrong in [
+        Head::default(),
+        Head {
+            sequence: 1,
+            hash: Some("a".repeat(64)),
+        },
+        Head {
+            sequence: 2,
+            hash: retained.hash.clone(),
+        },
+    ] {
+        assert!(Authority::repair_torn_tail(&path, "cluster-a", &public, &wrong).is_err());
+        assert_eq!(fs::read(&path)?, interrupted);
+    }
+    Ok(())
+}
+
+#[test]
+fn repairs_the_first_append_with_an_independently_recorded_empty_head() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("kills");
+    let key = signing_key_from_seed(&[35; 32])?;
+    let retained = Head::default();
+    Authority::initialize(&path)?;
+    fs::write(&path, b"{\"body\":")?;
+    let repaired = Authority::repair_torn_tail(&path, "cluster-a", &key.public_key(), &retained)?;
+    assert_eq!(repaired.head, retained);
+    assert_eq!(repaired.removed_bytes, 8);
+    assert!(fs::read(&path)?.is_empty());
+    Authority::open(&path, "cluster-a", key)?;
+    Ok(())
+}
+
 fn decision() -> DecisionReceipt {
     DecisionReceipt {
         time_unix_ms: TIME,
@@ -458,6 +573,33 @@ fn decision() -> DecisionReceipt {
         reason_code: "revoked".into(),
         arguments_hmac: Some(receipt::arguments_hmac(&[2; 32], br#"{"value":7}"#)),
     }
+}
+
+#[test]
+fn journals_and_retained_inputs_require_operator_write_control() -> Result<()> {
+    use tatarus_revocation_state::local_file::open_trusted_read;
+
+    let dir = tempfile::tempdir()?;
+    let journal = dir.path().join("kills");
+    let pin = dir.path().join("checkpoint.json");
+    let spool = dir.path().join("receipts");
+    let seed = [36; 32];
+    let public = signing_key_from_seed(&seed)?.public_key();
+    Authority::initialize(&journal)?;
+    fs::write(&pin, b"{\"sequence\":0,\"hash\":null}")?;
+    let mut writer = Spool::open(&spool, "node-a", signing_key_from_seed(&seed)?)?;
+    writer.append(decision())?;
+    drop(writer);
+
+    for path in [&journal, &spool, &pin] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o662))?;
+        assert!(open_trusted_read(path).is_err());
+    }
+    assert!(Authority::open(&journal, "cluster-a", signing_key_from_seed(&seed)?).is_err());
+    assert!(Authority::repair_torn_tail(&journal, "cluster-a", &public, &Head::default()).is_err());
+    assert!(Spool::open(&spool, "node-a", signing_key_from_seed(&seed)?).is_err());
+    assert!(receipt::verify(&spool, "node-a", &public, None).is_err());
+    Ok(())
 }
 
 #[test]
@@ -632,6 +774,52 @@ fn accepts_a_receipt_from_the_previous_provider() -> Result<()> {
         receipt::verify(&log, "node-legacy", &key, Some(&expected))?,
         expected
     );
+    Ok(())
+}
+
+#[test]
+fn replays_and_extends_the_previous_clis_revocation_journal() -> Result<()> {
+    // The PR #8 binary at cd46ccb recorded these with a test-only seed.
+    let dir = tempfile::tempdir()?;
+    let log = dir.path().join("legacy-revocations.jsonl");
+    let raw = include_str!("fixtures/legacy-revocations.jsonl");
+    fs::write(&log, raw)?;
+    let retained: Head =
+        serde_json::from_str(include_str!("fixtures/legacy-revocations.checkpoint.json"))?;
+    let key = signing_key_from_seed(&[0x5a; 32])?;
+    let mut replica = Replica::with_checkpoint("legacy", key.public_key(), Some(retained.clone()))?;
+    let records: Vec<Record<Kill>> = raw
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(records.len(), 3);
+    for record in &records {
+        replica.apply_entry(record)?;
+        assert_eq!(
+            replica.check(
+                std::slice::from_ref(&record.body.payload.selector),
+                Operation::ReadOnly,
+                true,
+                Instant::now(),
+            ),
+            Err(Block::Revoked)
+        );
+    }
+    assert_eq!(replica.head(), &retained);
+
+    let mut authority = Authority::open_with_checkpoint(&log, "legacy", key, Some(&retained))?;
+    let original = records.first().unwrap();
+    let retried = authority.kill(kill(original.body.payload.selector.clone()))?;
+    assert_eq!(retried.hash, original.hash);
+    assert_eq!(fs::read_to_string(&log)?, raw);
+    let new_record = authority.kill(kill(selector("legacy-tenant", Kind::Tool, "tool-1")))?;
+    assert_eq!(new_record.body.sequence, 4);
+    assert_eq!(new_record.body.previous_hash, retained.hash);
+    replica.apply_entry(&new_record)?;
+    let now = Instant::now();
+    replica.apply_heartbeat(&authority.heartbeat(TIME)?, TIME, now)?;
+    assert_eq!(replica.head().hash.as_ref(), Some(&new_record.hash));
+    assert_eq!(replica.freshness(now), Freshness::Fresh);
     Ok(())
 }
 

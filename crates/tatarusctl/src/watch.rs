@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use tatarus_crypto::PublicKey;
 use tatarus_revocation_state::revocation::{
     Block, Head, Operation, Replica, Selector, monotonic_ns, unix_ms,
@@ -10,7 +10,9 @@ use tatarus_revocation_state::revocation::{
 use tokio::io::BufReader;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
-use crate::transport::{self, Endpoint, Frame, PULL_PAGE_ENTRIES, PULL_TIMEOUT, PullRequest};
+use crate::transport::{
+    self, Endpoint, Frame, FrameReadError, PULL_PAGE_ENTRIES, PULL_TIMEOUT, PullRequest,
+};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -111,9 +113,7 @@ pub(crate) async fn run(
 async fn follow_push(dir: &Path, state: &RefCell<Watch>) {
     loop {
         if let Err(error) = read_stream(dir, state).await {
-            let mut watch = state.borrow_mut();
-            watch.push.require_fresh_heartbeat();
-            watch.report();
+            state.borrow_mut().report();
             eprintln!("revocation stream disconnected: {error}");
         }
         sleep(REFRESH_INTERVAL).await;
@@ -124,17 +124,23 @@ async fn read_stream(dir: &Path, state: &RefCell<Watch>) -> Result<()> {
     let head = state.borrow().push.head().clone();
     let mut io = transport::subscribe(dir, &head).await?;
     loop {
-        let frame: Frame = transport::read(&mut io).await?;
+        let received = transport::read(&mut io).await;
         let mut watch = state.borrow_mut();
-        match frame {
+        match check_frame(received, &mut watch.push)? {
             Frame::Entry(entry) => watch.push.apply_entry(&entry)?,
             Frame::Heartbeat(heartbeat) => {
                 watch
                     .push
                     .apply_heartbeat(&heartbeat, unix_ms()?, Instant::now())?;
             }
-            Frame::Rejected => bail!("authority rejected the verified resume head"),
-            Frame::More | Frame::Committed(_) => bail!("unexpected message on subscription"),
+            Frame::Rejected => {
+                watch.push.require_fresh_heartbeat();
+                bail!("authority rejected the verified resume head");
+            }
+            Frame::More | Frame::Committed(_) => {
+                watch.push.require_fresh_heartbeat();
+                bail!("unexpected message on subscription");
+            }
         }
         watch.report();
     }
@@ -155,9 +161,7 @@ async fn poll_pull(dir: &Path, state: &RefCell<Watch>) {
                 Ok(Page::More) => continue,
                 Ok(Page::Complete) => break,
                 Err(error) => {
-                    let mut watch = state.borrow_mut();
-                    watch.pull.require_fresh_heartbeat();
-                    watch.report();
+                    state.borrow_mut().report();
                     eprintln!("revocation pull failed: {error}");
                     break;
                 }
@@ -181,11 +185,14 @@ async fn read_page(dir: &Path, state: &RefCell<Watch>) -> Result<Page> {
     transport::write(io.get_mut(), &request).await?;
     let mut count = 0usize;
     loop {
-        let frame: Frame = transport::read(&mut io).await?;
+        let received = transport::read(&mut io).await;
         let mut watch = state.borrow_mut();
-        match frame {
+        match check_frame(received, &mut watch.pull)? {
             Frame::Entry(entry) => {
-                ensure!(count < PULL_PAGE_ENTRIES, "oversized revocation pull page");
+                if count == PULL_PAGE_ENTRIES {
+                    watch.pull.require_fresh_heartbeat();
+                    bail!("oversized revocation pull page");
+                }
                 watch.pull.apply_entry(&entry)?;
                 watch.report();
                 count = count
@@ -203,19 +210,34 @@ async fn read_page(dir: &Path, state: &RefCell<Watch>) -> Result<Page> {
                 return Ok(Page::Complete);
             }
             Frame::More if count == PULL_PAGE_ENTRIES => return Ok(Page::More),
-            Frame::Rejected => bail!("authority rejected the verified pull head"),
+            Frame::Rejected => {
+                watch.pull.require_fresh_heartbeat();
+                bail!("authority rejected the verified pull head");
+            }
             Frame::More | Frame::Committed(_) => {
-                bail!("unexpected message in revocation pull response")
+                watch.pull.require_fresh_heartbeat();
+                bail!("unexpected message in revocation pull response");
             }
         }
     }
 }
 
+fn check_frame(received: Result<Frame, FrameReadError>, replica: &mut Replica) -> Result<Frame> {
+    if let Err(error) = &received
+        && error.invalidates_proof()
+    {
+        replica.require_fresh_heartbeat();
+    }
+    Ok(received?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tatarus_revocation_state::revocation::{Authority, Kill, Kind};
+    use tatarus_revocation_state::revocation::{Authority, Freshness, Kill, Kind};
     use tatarus_revocation_state::signing_key_from_seed;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixStream;
 
     const CLUSTER: &str = "local";
     const TIME: u64 = 1_796_309_511_000;
@@ -234,6 +256,67 @@ mod tests {
             owner: "test-operator".into(),
             reason_code: "drill".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn transport_loss_ages_the_proof_and_invalid_frames_clear_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = dir.path().join("kills");
+        Authority::initialize(&journal)?;
+        let key = signing_key_from_seed(&[92; 32])?;
+        let public = key.public_key();
+        let mut authority = Authority::open(&journal, CLUSTER, key)?;
+        let revoked = authority.kill(kill("revoked"))?;
+        let target = [selector("protected")];
+        let killed = [revoked.body.payload.selector.clone()];
+        let now = Instant::now();
+        let mut replica = Replica::new(CLUSTER, public)?;
+        replica.apply_entry(&revoked)?;
+        replica.apply_heartbeat(&authority.heartbeat(TIME)?, TIME, now)?;
+
+        let (mut input, output) = UnixStream::pair()?;
+        input.write_all(b"{").await?;
+        input.shutdown().await?;
+        let closed = transport::read(&mut BufReader::new(output)).await;
+        assert!(matches!(closed, Err(FrameReadError::Closed)));
+        assert!(check_frame(closed, &mut replica).is_err());
+        let warning = now + Duration::from_millis(4999);
+        assert_eq!(replica.freshness(warning), Freshness::Warning);
+        assert_eq!(
+            replica.check(&target, Operation::HighImpact, true, warning),
+            Ok(())
+        );
+        let restricted = now + Duration::from_secs(5);
+        assert_eq!(
+            replica.check(&target, Operation::HighImpact, true, restricted),
+            Err(Block::Unavailable)
+        );
+        let contained = now + Duration::from_secs(900);
+        assert_eq!(replica.freshness(contained), Freshness::Contained);
+        let view = replica.view(&target, Some(TIME - 1), contained)?;
+        assert!(view.tree_predates_heartbeat);
+        assert!(
+            view.freshness
+                .permits(Operation::ReadOnly, view.tree_predates_heartbeat)
+        );
+        assert_eq!(
+            replica.check(&killed, Operation::ReadOnly, true, contained),
+            Err(Block::Revoked)
+        );
+
+        let (mut input, output) = UnixStream::pair()?;
+        input.write_all(b"{}\n").await?;
+        let invalid = transport::read(&mut BufReader::new(output)).await;
+        assert!(matches!(invalid, Err(FrameReadError::Invalid(_))));
+        assert!(check_frame(invalid, &mut replica).is_err());
+        let view = replica.view(&target, Some(TIME - 1), contained)?;
+        assert_eq!(view.freshness, Freshness::Unverified);
+        assert!(!view.tree_predates_heartbeat);
+        assert_eq!(
+            replica.check(&killed, Operation::ReadOnly, true, contained),
+            Err(Block::Revoked)
+        );
+        Ok(())
     }
 
     #[test]

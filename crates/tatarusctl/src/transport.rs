@@ -1,14 +1,15 @@
 //! Single-host reference transport. Socket directory access is the local trust boundary.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use rustix::{io::Errno, process::geteuid};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tatarus_canon::{Limits, parse_as};
+use tatarus_canon::{Limits, ParseAsError, parse_as};
 use tatarus_revocation_state::revocation::{
     Authority, Head, Heartbeat, Kill, KillAcknowledgment, KillRequest, PullChallenge, Record,
     unix_ms,
@@ -16,10 +17,11 @@ use tatarus_revocation_state::revocation::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, watch};
-use tokio::time::{interval, timeout};
+use tokio::time::{interval, sleep, timeout};
 
 const LIMIT: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 pub(crate) const PULL_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const PULL_PAGE_ENTRIES: usize = 64;
 
@@ -115,18 +117,43 @@ impl Drop for Listener {
     }
 }
 
-pub(crate) async fn read<T: DeserializeOwned>(reader: &mut BufReader<UnixStream>) -> Result<T> {
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FrameReadError {
+    #[error("socket read timed out")]
+    TimedOut,
+    #[error("socket read failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("socket closed before a complete frame")]
+    Closed,
+    #[error("socket frame is oversized")]
+    Oversized,
+    #[error("invalid socket frame: {0}")]
+    Invalid(#[from] ParseAsError),
+}
+
+impl FrameReadError {
+    pub(crate) fn invalidates_proof(&self) -> bool {
+        matches!(self, Self::Oversized | Self::Invalid(_))
+    }
+}
+
+pub(crate) async fn read<T: DeserializeOwned>(
+    reader: &mut BufReader<UnixStream>,
+) -> Result<T, FrameReadError> {
     let mut line = Vec::new();
-    timeout(
+    let size = timeout(
         IO_TIMEOUT,
         reader.take(LIMIT as u64).read_until(b'\n', &mut line),
     )
     .await
-    .context("socket read timed out")??;
-    ensure!(
-        line.pop() == Some(b'\n'),
-        "socket frame missing, incomplete or oversized"
-    );
+    .map_err(|_| FrameReadError::TimedOut)??;
+    if line.pop() != Some(b'\n') {
+        return Err(if size == LIMIT {
+            FrameReadError::Oversized
+        } else {
+            FrameReadError::Closed
+        });
+    }
     let limits = Limits {
         max_bytes: LIMIT,
         ..Limits::DEFAULT
@@ -147,8 +174,10 @@ pub(crate) async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> R
 pub(crate) async fn serve(dir: &Path, authority: Authority, drill_timing: bool) -> Result<()> {
     let metadata = fs::symlink_metadata(dir)?;
     ensure!(
-        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
-        "socket directory must be a private directory (chmod 700)"
+        metadata.is_dir()
+            && metadata.uid() == geteuid().as_raw()
+            && metadata.permissions().mode() & 0o077 == 0,
+        "socket directory must be owned by the current account and private (chmod 700)"
     );
     let subscriber = Listener::bind(dir, Endpoint::Push)?;
     let puller = Listener::bind(dir, Endpoint::Pull)?;
@@ -164,7 +193,15 @@ pub(crate) async fn serve(dir: &Path, authority: Authority, drill_timing: bool) 
             connection = puller.socket.accept() => (connection, Endpoint::Pull, &pollers),
             connection = operator.socket.accept() => (connection, Endpoint::Operator, &writers),
         };
-        let (stream, _) = connection?;
+        let (stream, _) = match connection {
+            Ok(accepted) => accepted,
+            Err(error) if retryable_accept_error(&error) => {
+                eprintln!("revocation socket accept will retry: {error}");
+                sleep(ACCEPT_RETRY_DELAY).await;
+                continue;
+            }
+            Err(error) => return Err(error).context("accept a revocation connection"),
+        };
         if let Ok(permit) = slots.clone().try_acquire_owned() {
             let state = state.clone();
             let updates = updates.clone();
@@ -181,6 +218,20 @@ pub(crate) async fn serve(dir: &Path, authority: Authority, drill_timing: bool) 
             });
         }
     }
+}
+
+fn retryable_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        Errno::from_io_error(error),
+        Some(
+            Errno::MFILE
+                | Errno::NFILE
+                | Errno::NOBUFS
+                | Errno::NOMEM
+                | Errno::CONNABORTED
+                | Errno::INTR
+        )
+    )
 }
 
 async fn submit(
@@ -341,6 +392,21 @@ mod tests {
     use super::*;
     use tatarus_revocation_state::revocation::{Kind, Selector};
     use tatarus_revocation_state::signing_key_from_seed;
+
+    #[test]
+    fn accept_retries_transient_resource_errors() {
+        for errno in [
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOBUFS,
+            Errno::NOMEM,
+            Errno::CONNABORTED,
+            Errno::INTR,
+        ] {
+            assert!(retryable_accept_error(&errno.into()));
+        }
+        assert!(!retryable_accept_error(&Errno::BADF.into()));
+    }
 
     #[test]
     fn pull_uses_bounded_pages_and_rejects_a_wrong_cursor_hash() -> Result<()> {

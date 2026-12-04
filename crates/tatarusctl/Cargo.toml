@@ -10,11 +10,13 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tatarus-canon.workspace = true
 tatarus-crypto.workspace = true
 tatarus-revocation-state.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 

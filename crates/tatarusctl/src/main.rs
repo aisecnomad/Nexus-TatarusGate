@@ -9,7 +9,7 @@
 mod transport;
 mod watch;
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -49,6 +49,19 @@ enum Command {
     InitJournal {
         #[arg(long)]
         journal: PathBuf,
+    },
+    /// Verify the local revocation journal and remove an incomplete final line.
+    RepairJournal {
+        #[arg(long)]
+        journal: PathBuf,
+        #[arg(long)]
+        cluster: String,
+        /// Pinned public key of the revocation authority.
+        #[arg(long)]
+        key: PathBuf,
+        /// Independently retained JSON head of this journal.
+        #[arg(long)]
+        checkpoint: PathBuf,
     },
     /// Start the single-host revocation authority on private Unix sockets.
     Serve {
@@ -193,7 +206,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn signing_key(path: &Path) -> Result<SigningKey> {
-    let mut file = local_file::open_read(path)?;
+    let mut file = local_file::open_trusted_read(path)?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.permissions().mode() & 0o077 == 0 && metadata.nlink() == 1 && metadata.len() == 32,
@@ -205,24 +218,26 @@ fn signing_key(path: &Path) -> Result<SigningKey> {
 }
 
 fn verifying_key(path: &Path) -> Result<PublicKey> {
-    let file = local_file::open_read(path)?;
+    let file = local_file::open_trusted_read(path)?;
     let mut bytes = Vec::new();
     file.take(33).read_to_end(&mut bytes)?;
     ensure!(bytes.len() == 32, "public key must be 32 bytes");
     Ok(PublicKey::from_bytes(SignatureAlgorithm::Ed25519, &bytes)?)
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+fn read_json<T: serde::de::DeserializeOwned>(file: File) -> Result<T> {
     let mut bytes = Vec::new();
-    local_file::open_read(path)?
-        .take(8193)
-        .read_to_end(&mut bytes)?;
+    file.take(8193).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 8192, "JSON input exceeds 8 KiB");
     let limits = Limits {
         max_bytes: 8192,
         ..Limits::DEFAULT
     };
     Ok(parse_as(&bytes, &limits)?)
+}
+
+fn read_checkpoint<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    read_json(local_file::open_trusted_read(path)?)
 }
 
 async fn capture_checkpoint(dir: &Path, mut replica: Replica) -> Result<Head> {
@@ -260,6 +275,21 @@ async fn main() -> Result<()> {
             write_new(&public, key.public_key().as_bytes()).context("write verification key")?;
         }
         Command::InitJournal { journal } => Authority::initialize(&journal)?,
+        Command::RepairJournal {
+            journal,
+            cluster,
+            key,
+            checkpoint,
+        } => {
+            let checkpoint = read_checkpoint(&checkpoint)?;
+            let repair = Authority::repair_torn_tail(
+                &journal,
+                &cluster,
+                &verifying_key(&key)?,
+                &checkpoint,
+            )?;
+            println!("{}", serde_json::to_string(&repair)?);
+        }
         Command::Serve {
             dir,
             journal,
@@ -268,7 +298,8 @@ async fn main() -> Result<()> {
             checkpoint,
             drill_timing,
         } => {
-            let checkpoint: Option<Head> = checkpoint.as_deref().map(read_json).transpose()?;
+            let checkpoint: Option<Head> =
+                checkpoint.as_deref().map(read_checkpoint).transpose()?;
             let authority = Authority::open_with_checkpoint(
                 &journal,
                 &cluster,
@@ -316,7 +347,7 @@ async fn main() -> Result<()> {
             checkpoint,
             drill_timing,
         } => {
-            let checkpoint = checkpoint.as_deref().map(read_json).transpose()?;
+            let checkpoint = checkpoint.as_deref().map(read_checkpoint).transpose()?;
             watch::run(
                 &dir,
                 &cluster,
@@ -333,7 +364,7 @@ async fn main() -> Result<()> {
             key,
             checkpoint,
         } => {
-            let checkpoint = checkpoint.as_deref().map(read_json).transpose()?;
+            let checkpoint = checkpoint.as_deref().map(read_checkpoint).transpose()?;
             let replica = Replica::with_checkpoint(&cluster, verifying_key(&key)?, checkpoint)?;
             let head = capture_checkpoint(&dir, replica).await?;
             println!("{}", serde_json::to_string(&head)?);
@@ -345,9 +376,9 @@ async fn main() -> Result<()> {
             input,
             checkpoint,
         } => {
-            let entry: DecisionReceipt = read_json(&input)?;
+            let entry: DecisionReceipt = read_json(local_file::open_read(&input)?)?;
             let checkpoint: Option<receipt::Head> =
-                checkpoint.as_deref().map(read_json).transpose()?;
+                checkpoint.as_deref().map(read_checkpoint).transpose()?;
             let record = Spool::open_with_checkpoint(
                 &spool,
                 &node,
@@ -368,7 +399,7 @@ async fn main() -> Result<()> {
             expected_head,
         } => {
             let expected: Option<receipt::Head> =
-                expected_head.as_deref().map(read_json).transpose()?;
+                expected_head.as_deref().map(read_checkpoint).transpose()?;
             let head = receipt::verify(&spool, &node, &verifying_key(&key)?, expected.as_ref())?;
             println!("{}", serde_json::to_string(&head)?);
         }

@@ -1,7 +1,7 @@
 //! Signed local revocation statements and the gateway freshness ladder.
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,9 +10,11 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tatarus_crypto::{PublicKey, SigningKey};
 
+use crate::local_file;
 pub use crate::signed::{Head, Record, monotonic_ns};
 use crate::signed::{
-    Journal, MAX_SAFE_INTEGER, canonical, require_ed25519, sha256, validate_id, verify_signature,
+    Journal, MAX_SAFE_INTEGER, canonical, repair_torn_tail, require_ed25519, sha256, validate_id,
+    verify_signature,
 };
 pub use tatarus_revocation::{Freshness, Operation, RevocationView};
 
@@ -198,6 +200,24 @@ pub struct Authority {
     revoked: HashSet<Selector>,
 }
 
+/// Result of a verified repair of the local revocation journal.
+#[derive(Debug, Serialize)]
+pub struct RepairReport {
+    /// Tip of the complete signed history after repair.
+    pub head: Head,
+    /// Number of bytes removed from the incomplete final line.
+    pub removed_bytes: u64,
+}
+
+fn verify_distinct_kill(record: &Record<Kill>, revoked: &mut HashSet<Selector>) -> Result<()> {
+    record.body.payload.validate()?;
+    ensure!(
+        revoked.insert(record.body.payload.selector.clone()),
+        "duplicate kill in journal"
+    );
+    Ok(())
+}
+
 fn contains_head(entries: &[Record<Kill>], head: &Head) -> bool {
     if head.sequence == 0 {
         return head.hash.is_none();
@@ -218,12 +238,34 @@ impl Authority {
             .mode(0o600)
             .open(path)?
             .sync_all()?;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(parent)?.sync_all()?;
-        Ok(())
+        local_file::sync_parent(path)
+    }
+
+    /// Verify the complete journal and truncate only an unterminated final line.
+    ///
+    /// The caller supplies the independently retained checkpoint, including a
+    /// recorded empty head when recovering the first append. The existing file
+    /// stays exclusively locked until the repair is durable.
+    pub fn repair_torn_tail(
+        path: &Path,
+        cluster: &str,
+        key: &PublicKey,
+        checkpoint: &Head,
+    ) -> Result<RepairReport> {
+        let mut revoked = HashSet::new();
+        let (head, removed_bytes) = repair_torn_tail(
+            path,
+            RECORD_DOMAIN,
+            cluster,
+            key,
+            MAX_ENTRIES,
+            checkpoint,
+            |record| verify_distinct_kill(&record, &mut revoked),
+        )?;
+        Ok(RepairReport {
+            head,
+            removed_bytes,
+        })
     }
 
     /// Open an initialized journal and authenticate its existing history.
@@ -246,6 +288,7 @@ impl Authority {
             );
         }
         let mut entries = Vec::new();
+        let mut revoked = HashSet::new();
         let journal = Journal::open(
             path,
             RECORD_DOMAIN,
@@ -254,7 +297,7 @@ impl Authority {
             MAX_ENTRIES,
             false,
             |record: Record<Kill>| {
-                record.body.payload.validate()?;
+                verify_distinct_kill(&record, &mut revoked)?;
                 entries.push(record);
                 Ok(())
             },
@@ -265,11 +308,6 @@ impl Authority {
                 "journal does not include the retained revocation checkpoint"
             );
         }
-        let revoked: HashSet<_> = entries
-            .iter()
-            .map(|record| record.body.payload.selector.clone())
-            .collect();
-        ensure!(revoked.len() == entries.len(), "duplicate kill in journal");
         Ok(Self {
             cluster: cluster.into(),
             journal,
@@ -470,7 +508,9 @@ impl Replica {
             .is_some_and(|hash| head.hash.as_ref() == Some(hash))
     }
 
-    /// Suspend freshness on transport loss without discarding verified kills or replay state.
+    /// Invalidate freshness after a failed proof without discarding verified kills or replay state.
+    ///
+    /// During ordinary transport loss, let the last verified proof age instead.
     pub fn require_fresh_heartbeat(&mut self) {
         self.accepted = None;
     }

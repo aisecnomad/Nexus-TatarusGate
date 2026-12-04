@@ -6,10 +6,18 @@ use std::path::Path;
 
 use anyhow::{Result, ensure};
 use rustix::fs::{Mode, OFlags, open};
+use rustix::process::geteuid;
 
 /// Open a regular file for reading. Parent directories must be operator-controlled.
 pub fn open_read(path: &Path) -> Result<File> {
     let (file, _) = open_regular(path, OFlags::RDONLY, Mode::empty())?;
+    Ok(file)
+}
+
+/// Open a regular file owned by the current account and protected from other writers.
+pub fn open_trusted_read(path: &Path) -> Result<File> {
+    let (file, metadata) = open_regular(path, OFlags::RDONLY, Mode::empty())?;
+    require_operator_control(&metadata)?;
     Ok(file)
 }
 
@@ -19,11 +27,29 @@ pub(crate) fn open_journal(path: &Path, create: bool) -> Result<File> {
         flags |= OFlags::CREATE;
     }
     let (file, metadata) = open_regular(path, flags, Mode::RUSR | Mode::WUSR)?;
+    require_operator_control(&metadata)?;
     ensure!(
         metadata.nlink() == 1,
         "journal must have exactly one filesystem link"
     );
     Ok(file)
+}
+
+fn require_operator_control(metadata: &Metadata) -> Result<()> {
+    ensure!(
+        metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o022 == 0,
+        "file must be owned by the current account and protected from group and other writes"
+    );
+    Ok(())
+}
+
+pub(crate) fn sync_parent(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 fn open_regular(path: &Path, flags: OFlags, mode: Mode) -> Result<(File, Metadata)> {

@@ -1,7 +1,7 @@
 //! Canonical payload signing and verified, append-only local journals.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -175,12 +175,7 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
         file.try_lock().context("journal already in use")?;
         // A durable record also needs a durable directory entry for a new file.
         file.sync_all()?;
-        File::open(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?
-        .sync_all()?;
+        local_file::sync_parent(path)?;
         let head = replay(&mut file, domain, stream, &key.public_key(), limit, visit)?;
         Ok(Self {
             file,
@@ -269,32 +264,99 @@ pub(crate) fn replay<T: Serialize + DeserializeOwned>(
     stream: &str,
     key: &PublicKey,
     limit: usize,
-    mut visit: impl FnMut(Record<T>) -> Result<()>,
+    visit: impl FnMut(Record<T>) -> Result<()>,
 ) -> Result<Head> {
+    let verified = scan(file, domain, stream, key, limit, visit)?;
+    ensure!(verified.torn_bytes == 0, "incomplete journal record");
+    Ok(verified.head)
+}
+
+pub(crate) fn repair_torn_tail<T: Serialize + DeserializeOwned>(
+    path: &Path,
+    domain: &str,
+    stream: &str,
+    key: &PublicKey,
+    limit: usize,
+    checkpoint: &Head,
+    mut visit: impl FnMut(Record<T>) -> Result<()>,
+) -> Result<(Head, u64)> {
+    require_ed25519(key)?;
+    validate_id(stream)?;
+    let empty_checkpoint = *checkpoint == Head::default();
+    ensure!(
+        empty_checkpoint || checkpoint.is_checkpoint(limit),
+        "invalid retained journal checkpoint"
+    );
+
+    let mut file = local_file::open_journal(path, false)?;
+    file.try_lock().context("journal already in use")?;
+    let mut checkpoint_found = false;
+    let verified = scan(&mut file, domain, stream, key, limit, |record| {
+        checkpoint_found |= record.body.sequence == checkpoint.sequence
+            && checkpoint.hash.as_ref() == Some(&record.hash);
+        visit(record)
+    })?;
+    ensure!(
+        checkpoint_found || (empty_checkpoint && verified.head == *checkpoint),
+        "journal does not include the retained revocation checkpoint"
+    );
+
+    if verified.torn_bytes != 0 {
+        file.set_len(verified.complete_bytes)
+            .context("truncate the verified journal's incomplete final line")?;
+    }
+    // Sync even on a clean retry after a previous truncation failed to sync.
+    file.sync_all()?;
+    local_file::sync_parent(path)?;
+    Ok((verified.head, verified.torn_bytes))
+}
+
+#[derive(Default)]
+struct Scan {
+    head: Head,
+    complete_bytes: u64,
+    torn_bytes: u64,
+}
+
+fn scan<T: Serialize + DeserializeOwned>(
+    file: &mut File,
+    domain: &str,
+    stream: &str,
+    key: &PublicKey,
+    limit: usize,
+    mut visit: impl FnMut(Record<T>) -> Result<()>,
+) -> Result<Scan> {
     let mut reader = BufReader::new(file);
-    let mut head = Head::default();
+    let mut verified = Scan::default();
     let mut line = Vec::new();
     loop {
         line.clear();
-        use std::io::Read;
         let size = (&mut reader)
             .take(MAX_RECORD_BYTES as u64)
             .read_until(b'\n', &mut line)?;
         if size == 0 {
-            return Ok(head);
+            return Ok(verified);
+        }
+        if line.pop() != Some(b'\n') {
+            ensure!(size < MAX_RECORD_BYTES, "oversized journal record");
+            verified.torn_bytes = size as u64;
+            return Ok(verified);
         }
         ensure!(
-            line.pop() == Some(b'\n'),
-            "incomplete or oversized journal record"
+            verified.head.sequence < limit as u64,
+            "journal record limit reached"
         );
-        ensure!(head.sequence < limit as u64, "journal record limit reached");
         let limits = Limits {
             max_bytes: MAX_RECORD_BYTES,
             ..Limits::DEFAULT
         };
         let record: Record<T> = parse_as(&line, &limits)?;
         ensure!(canonical(&record)? == line, "noncanonical journal record");
-        head.advance(&record, domain, stream, key)?;
+        verified.head.advance(&record, domain, stream, key)?;
         visit(record)?;
+        verified.complete_bytes = verified
+            .complete_bytes
+            .checked_add(size as u64)
+            .context("journal byte position overflow")?;
     }
 }

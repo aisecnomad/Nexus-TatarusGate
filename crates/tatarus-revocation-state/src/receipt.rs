@@ -149,7 +149,7 @@ impl Spool {
 pub fn verify(path: &Path, node: &str, key: &PublicKey, expected: Option<&Head>) -> Result<Head> {
     validate_id(node)?;
     require_ed25519(key)?;
-    let mut file = local_file::open_read(path)?;
+    let mut file = local_file::open_trusted_read(path)?;
     file.try_lock_shared().context("receipt spool is in use")?;
     let head = replay(
         &mut file,

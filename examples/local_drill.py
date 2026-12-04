@@ -92,9 +92,9 @@ def run_drill(binary, directory):
                            *watched, *options) as child:
             yield json_events(child)
 
-    def expect(events, status):
+    def expect(events, status, timeout=5):
         try:
-            observed, event = events.get(timeout=5)
+            observed, event = events.get(timeout=timeout)
         except queue.Empty as error:
             raise RuntimeError(f"subscriber did not report {status}") from error
         if not isinstance(event, dict) or event["status"] != status:
@@ -136,6 +136,17 @@ def run_drill(binary, directory):
         assert json.loads(verified_head) == expected
         checkpoint.write_text(verified_head)
 
+    # Recover an incomplete final append while keeping the independently verified head.
+    complete = journal.read_bytes()
+    torn = b'{"body":'
+    with journal.open("ab") as output:
+        output.write(torn)
+    repaired = json.loads(run(
+        "repair-journal", "--journal", journal, *authority_pin, "--checkpoint", checkpoint,
+    ))
+    assert repaired == {"head": expected, "removed_bytes": len(torn)}
+    assert journal.read_bytes() == complete
+
     with authority("--checkpoint", checkpoint), watch("--checkpoint", checkpoint) as restarted:
         _, head = expect(restarted, "revoked")
         assert head == expected
@@ -160,7 +171,7 @@ def run_drill(binary, directory):
             expect(observer, "unavailable")
             _, head = expect(observer, "clear")
             assert head == expected
-        _, head = expect(observer, "unavailable")
+        _, head = expect(observer, "unavailable", timeout=8)
         assert head == expected
 
         with authority(journal_path=rolled_back):
