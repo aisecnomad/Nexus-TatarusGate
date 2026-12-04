@@ -31,7 +31,7 @@ cargo test --release -p tatarus-policy --test latency -- --ignored --nocapture
 | | |
 |---|---|
 | Date | 2026-12-04 |
-| Commit | the commit that added this page |
+| Commit | `9d9ae6f` on `claude/sharp-carson-v78c1e`, which added the test and this page. The timing test has not changed since; only a guard test beside it was tightened. A squash merge gives the page a new hash |
 | Machine | cloud container, 4 virtual CPUs, Intel Xeon at 2.30 GHz, Linux 6.18 |
 | Toolchain | rustc 1.100.0, release profile of the workspace (thin LTO, overflow checks on) |
 | Cedar | `cedar-policy` 4.15.0 |
@@ -86,7 +86,7 @@ The owner of `tatarus-policy` read `evaluate.rs`, `input.rs` and the authorizer 
 - **Built once per pass:** the Cedar request and its context, checked against the schema. A hold has two passes.
 - **Run once per stage of a pass:** Cedar's authorizer, for the floor and then for the forbids and the permits of each team that applies. That is 3 runs for a call inside one namespace and 5 across two.
 - **The cost per rule is inside Cedar.** Its authorizer evaluates every policy of a stage, with no early exit, and records each result with the policy's ID and annotations. The crate uses that record to name the rule that erred, and has no loop over rules of its own.
-- **The second pass of a hold is by design.** It is how the crate knows that an approval would be enough before anyone is asked for one. A cheaper form would run the second pass only over the stages that hold a satisfied approval rule. The owner would not change it before the measurement is repeated on the reference rig.
+- **The second pass of a hold is by design.** It is how the crate knows that an approval would be enough before anyone is asked for one. A cheaper form would run the second pass only over the stages that hold a satisfied approval rule. For the stages it skips, that form relies on the loader's rule that only an approval rule's own clause reads the approvals. Today's second pass does not rely on it. If the loader had a defect there, the cost would be an approval that cannot lift the hold, so a person is asked in vain. It would not allow a call without approval, because a call that carries the approval is evaluated again in full. The owner would not change it before the measurement is repeated on the reference rig.
 
 ### What the gate should say
 
