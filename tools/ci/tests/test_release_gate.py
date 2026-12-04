@@ -160,6 +160,16 @@ class RefusedSource(GateHarness):
     def test_other_tag_than_expected_is_refused(self) -> None:
         self.assert_refused(envelope(good_statement()), "source is", tag="v1.2.4")
 
+    def test_a_trailing_line_feed_is_not_well_formed(self) -> None:
+        # `$` matches before a final line feed; the gate uses fullmatch.
+        self.assert_refused(envelope(good_statement()), "not of the form", tag=TAG + "\n")
+        statement = good_statement()
+        statement["subject"][0]["digest"]["sha256"] = ARTIFACT_SHA256 + "\n"
+        self.assert_refused(envelope(statement), "no well-formed sha256 digest")
+        statement = good_statement()
+        statement["predicate"]["invocation"]["configSource"]["digest"]["sha1"] = COMMIT + "\n"
+        self.assert_refused(envelope(statement), "missing or malformed")
+
     def test_malformed_expected_tag_is_refused(self) -> None:
         for tag in ("1.2.3", "v1.2", "v01.2.3", "v1.2.3-rc.1", "refs/tags/v1.2.3"):
             with self.subTest(tag=tag):
@@ -244,6 +254,19 @@ class RefusedEnvelope(GateHarness):
                 self.assertTrue(refusals)
                 self.assertEqual(facts, [])
 
+    def test_deep_nesting_is_refused_not_crashed(self) -> None:
+        # json.loads raises RecursionError, not ValueError, on deep nesting.
+        deep = b"[" * 100_000 + b"]" * 100_000
+        refusals, facts = self.run_gate(deep)
+        self.assertTrue(any("envelope is not UTF-8 JSON" in r for r in refusals), refusals)
+        self.assertEqual(facts, [])
+        inner = base64.b64encode(deep).decode().encode()
+        raw = b'{"payloadType":"application/vnd.in-toto+json","payload":"' + inner + b'","signatures":[{"sig":"x"}]}'
+        self.assertLess(len(raw), release_gate.MAX_ENVELOPE_BYTES)
+        refusals, facts = self.run_gate(raw)
+        self.assertTrue(any("payload is not UTF-8 JSON" in r for r in refusals), refusals)
+        self.assertEqual(facts, [])
+
     def test_oversized_envelope_is_refused(self) -> None:
         raw = envelope(good_statement())
         padded = raw[:-1] + b', "pad": "' + b"a" * release_gate.MAX_ENVELOPE_BYTES + b'"}'
@@ -274,6 +297,61 @@ class LockFile(GateHarness):
         not_owner_name = self.write_lock({**LOCK, "RELEASE_SOURCE_REPOSITORY": "Nexus-TatarusGate"}, "e.lock")
         with self.assertRaises(release_gate.LockError):
             release_gate.read_lock(not_owner_name)
+
+    def test_a_line_that_bash_would_run_is_not_a_comment(self) -> None:
+        # The workflow sources the lock. U+00A0 looks like a space in a diff and
+        # str.strip() removes it, but bash does not: the line is a command.
+        body = "".join(f"{k}={v}\n" for k, v in LOCK.items())
+        for blank in ("\u00a0", "\u2003", "\u3000"):
+            with self.subTest(blank=hex(ord(blank))):
+                sneaky = self.root / "g.lock"
+                sneaky.write_text(body + f'{blank}# || echo x >> "$GITHUB_ENV"\n', encoding="utf-8")
+                with self.assertRaises(release_gate.LockError):
+                    release_gate.read_lock(sneaky)
+        plain = self.root / "h.lock"
+        plain.write_text(body + "  # a comment is still a comment\n\t# so is this\n", encoding="utf-8")
+        self.assertEqual(release_gate.read_lock(plain), LOCK)
+
+    def test_a_line_that_bash_reads_differently_is_refused(self) -> None:
+        # Each line is data here. Sourced by bash, each runs a command, expands
+        # something, or sets a variable that a later command reads.
+        body = "".join(f"{k}={v}\n" for k, v in LOCK.items())
+        for line in (
+            "RELEASE_SUBJECT_NAME =x",  # bash runs RELEASE_SUBJECT_NAME
+            "RELEASE_SUBJECT_NAME= x",  # bash runs x
+            "RELEASE_SUBJECT_NAME=a b",  # bash runs b
+            "RELEASE_SUBJECT_NAME=$(id)",
+            "RELEASE_SUBJECT_NAME=`id`",
+            "RELEASE_SUBJECT_NAME=a;id",
+            "RELEASE_SUBJECT_NAME=a&&id",
+            "RELEASE_SUBJECT_NAME=a|id",
+            'RELEASE_SUBJECT_NAME="a"',
+            "RELEASE_SUBJECT_NAME=~/a",
+            "RELEASE_SUBJECT_NAME=a\\",
+            "RELEASE_SUBJECT_NAME=a\r",
+            "RELEASE_SUBJECT_NAME=a\u00a0",
+            "export RELEASE_SUBJECT_NAME=a",
+        ):
+            with self.subTest(line=line):
+                lock = self.root / "i.lock"
+                lock.write_text(body.replace("RELEASE_SUBJECT_NAME=source.tar.gz\n", line + "\n"), encoding="utf-8")
+                with self.assertRaises(release_gate.LockError):
+                    release_gate.read_lock(lock)
+        for name in ("PATH", "BASH_ENV", "GIT_DIR", "RELEASE_EXTRA"):
+            with self.subTest(name=name):
+                lock = self.root / "j.lock"
+                lock.write_text(body + f"{name}=/tmp/x\n", encoding="utf-8")
+                with self.assertRaisesRegex(release_gate.LockError, "not a pinned name"):
+                    release_gate.read_lock(lock)
+
+    def test_ids_are_ascii_digits(self) -> None:
+        # str.isdigit() is true of "\u0661" (ARABIC-INDIC DIGIT ONE) and "\u00b2".
+        for value in ("\u0661\u0662", "1\u00b2"):
+            with self.subTest(value=ascii(value)):
+                lock = self.root / "k.lock"
+                lock.write_text("".join(f"{k}={v}\n" for k, v in {**LOCK, "RELEASE_SOURCE_OWNER_ID": value}.items()), encoding="utf-8")
+                with self.assertRaises(release_gate.LockError):
+                    release_gate.read_lock(lock)
 
     def test_the_repository_lock_parses(self) -> None:
         lock = release_gate.read_lock(Path(__file__).resolve().parents[1] / "release.lock")

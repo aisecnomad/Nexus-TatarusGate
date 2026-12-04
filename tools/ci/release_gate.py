@@ -45,9 +45,14 @@ from typing import Any
 PAYLOAD_TYPE = "application/vnd.in-toto+json"
 STATEMENT_TYPE = "https://in-toto.io/Statement/v0.1"
 PREDICATE_TYPE = "https://slsa.dev/provenance/v0.2"
-TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
-SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# Used with fullmatch only: `$` also matches before a trailing line feed.
+TAG_RE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+SHA1_RE = re.compile(r"[0-9a-f]{40}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+# A lock line, exactly as bash reads an assignment that expands nothing: no blank
+# around `=`, and no quote, `$`, backtick, `;`, `~`, blank or other character
+# that makes bash run, expand or split anything.
+LOCK_LINE_RE = re.compile(r"([A-Z][A-Z0-9_]*)=([A-Za-z0-9._/:@+=-]+)")
 REQUIRED_LOCK_KEYS = (
     "RELEASE_SOURCE_REPOSITORY",
     "RELEASE_SOURCE_REPOSITORY_ID",
@@ -65,16 +70,33 @@ class LockError(ValueError):
 
 
 def read_lock(path: Path) -> dict[str, str]:
-    """Parse ``KEY=VALUE`` lines; comments and blank lines are ignored."""
+    """Parse ``KEY=VALUE`` lines; comments and blank lines are ignored.
+
+    The workflow also ``source``s this file, so bash reads it as code while this
+    reads it as data. A blank is therefore a space or a tab and a line break is
+    a line feed, as for bash: str.strip() and str.splitlines() also count
+    U+00A0, U+2028 and other Unicode characters, so a line that starts with one
+    and then ``#`` would be a comment here and a command there. For the same
+    reason every other line must be an assignment that bash cannot read
+    differently (``LOCK_LINE_RE``), and only the pinned names may be set, so
+    the file cannot set PATH, BASH_ENV or any other variable a later command
+    reads.
+    """
     values: dict[str, str] = {}
-    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        line = raw.strip()
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise LockError(f"{path}: not UTF-8: {exc}") from exc
+    for number, raw in enumerate(text.split("\n"), start=1):
+        line = raw.strip(" \t")
         if not line or line.startswith("#"):
             continue
-        key, sep, value = line.partition("=")
-        key, value = key.strip(), value.strip()
-        if not sep or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) or not value:
+        match = LOCK_LINE_RE.fullmatch(line)
+        if not match:
             raise LockError(f"{path}:{number}: expected KEY=VALUE, got {raw!r}")
+        key, value = match.groups()
+        if key not in REQUIRED_LOCK_KEYS:
+            raise LockError(f"{path}:{number}: {key} is not a pinned name")
         if key in values:
             raise LockError(f"{path}:{number}: {key} is set twice")
         values[key] = value
@@ -84,7 +106,7 @@ def read_lock(path: Path) -> dict[str, str]:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", values["RELEASE_SOURCE_REPOSITORY"]):
         raise LockError(f"{path}: RELEASE_SOURCE_REPOSITORY must be owner/name")
     for key in ("RELEASE_SOURCE_REPOSITORY_ID", "RELEASE_SOURCE_OWNER_ID"):
-        if not values[key].isdigit():
+        if not re.fullmatch(r"[0-9]+", values[key]):
             raise LockError(f"{path}: {key} must be a decimal integer")
     return values
 
@@ -113,7 +135,7 @@ def decode_envelope(raw: bytes, refusals: list[str]) -> dict[str, Any] | None:
         return None
     try:
         envelope = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         refusals.append(f"envelope is not UTF-8 JSON: {exc}")
         return None
     if not isinstance(envelope, dict):
@@ -137,7 +159,7 @@ def decode_envelope(raw: bytes, refusals: list[str]) -> dict[str, Any] | None:
         return None
     try:
         statement = json.loads(decoded.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         refusals.append(f"payload is not UTF-8 JSON: {exc}")
         return None
     if not isinstance(statement, dict):
@@ -156,7 +178,7 @@ def check_statement(
     refusals: list[str] = []
     facts: list[str] = []
 
-    if not TAG_RE.match(tag):
+    if not TAG_RE.fullmatch(tag):
         refusals.append(f"expected tag {tag!r} is not of the form vMAJOR.MINOR.PATCH")
 
     if statement.get("_type") != STATEMENT_TYPE:
@@ -177,7 +199,7 @@ def check_statement(
         digest = _get(subject, "digest", "sha256")
         if name != lock["RELEASE_SUBJECT_NAME"]:
             refusals.append(f"subject name is {name!r}, not {lock['RELEASE_SUBJECT_NAME']!r}")
-        if not isinstance(digest, str) or not SHA256_RE.match(digest):
+        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
             refusals.append("subject has no well-formed sha256 digest")
         elif digest != artifact_sha256:
             refusals.append(f"subject sha256 {digest} is not the artifact's {artifact_sha256}")
@@ -208,7 +230,7 @@ def check_statement(
         refusals.append(f"source is {uri!r}, not {expected_uri!r}")
     else:
         facts.append(f"source {uri}")
-    if not isinstance(commit, str) or not SHA1_RE.match(commit):
+    if not isinstance(commit, str) or not SHA1_RE.fullmatch(commit):
         refusals.append("source commit (configSource.digest.sha1) is missing or malformed")
         commit = None
     if entry_point != lock["RELEASE_ENTRY_POINT"]:
