@@ -15,13 +15,16 @@
 mod common;
 
 use common::{
-    PAYLOAD, RESERVATION, admitted, admitted_in, allow, call, copy_in, echo, edge_user, facts,
-    harmless_tool, operation, ordinary_call, trace, workload,
+    ALL_STATES, FAILURES, PAYLOAD, RESERVATION, admitted, admitted_in, allow, call, cleared,
+    copy_in, dangerous_tool, echo, edge_user, engine_then, facts, harmless_tool, operation,
+    ordinary_call, trace, workload,
 };
-use tatarus_core::{Outcome, Reason, Refusal, Stage};
+use tatarus_core::{ActionClass, ActionClasses, Effect, Outcome, Reason, Refusal, Stage};
 use tatarus_pep::{
-    AdmissionAnswer, Admitted, Budget, Decider, EchoedTag, EngineReply, Freshness, PortFailure,
-    Refused, RouteRules, TokenAnswer, Verdict, authenticate,
+    AdmissionAnswer, Admitted, Answered, Authenticated, Budget, Cleared, Completion, Decider,
+    Delivery, Dispatched, EchoedTag, EngineReply, Forward, Freshness, Orphan, Paused, PortFailure,
+    Refused, Reserved, RevocationView, RouteRules, Ruling, Target, TargetKind, TokenAnswer,
+    TokenChecked, Verdict, Verified, authenticate,
 };
 
 fn invalid_token(refused: &Refused) {
@@ -97,7 +100,7 @@ fn the_steps_carry_the_token_facts_and_the_freshness_to_the_engine_request() {
     assert_eq!(step.token(), Some(&facts()));
     assert_eq!(step.freshness(), Freshness::Warning);
     assert!(step.tree_is_live());
-    assert_eq!(step.abandon(), RESERVATION);
+    assert_eq!(step.abandon().budget(), Budget::Release(RESERVATION));
 }
 
 #[test]
@@ -113,8 +116,10 @@ fn every_call_gets_its_own_tag_and_no_tag_is_zero() {
         assert_eq!(tag.wire() >> 127, 1);
     }
     assert_eq!(first.tag().wire() >> 64, second.tag().wire() >> 64);
-    assert_eq!(first.abandon(), RESERVATION);
-    assert_eq!(second.abandon(), RESERVATION);
+    let (first_tag, second_tag) = (first.tag(), second.tag());
+    // A call given up names itself by the tag the Engine was sent.
+    assert_eq!(first.abandon().tag(), first_tag);
+    assert_eq!(second.abandon().tag(), second_tag);
 }
 
 fn policy_error(refused: &Refused) {
@@ -149,10 +154,9 @@ fn an_allow_for_one_call_does_not_forward_another() {
     let (reply_a, reply_b) = (reply_for(&step_a), reply_for(&step_b));
 
     for (step, crossed) in [(step_a, reply_b), (step_b, reply_a)] {
-        let Verdict::Refuse(refused) = step.engine(crossed, |_, _, _| {
-            panic!("unmatched allow must not reach the dispatch lookup")
-        }) else {
-            panic!("forwarded one call on the allow for another");
+        // No `Cleared` comes out, so there is nothing to give a lookup to.
+        let Ruling::Refuse(refused) = step.engine(crossed) else {
+            panic!("went on with one call on the allow for another");
         };
         policy_error(&refused);
     }
@@ -181,8 +185,7 @@ fn a_reply_whose_tag_is_off_by_anything_is_not_about_this_call() {
             tag: EchoedTag::from_wire(stranger),
             answer: allow(harmless_tool()),
         });
-        let Verdict::Refuse(refused) = step.engine(reply, |_, _, _| copy_in(Freshness::Fresh))
-        else {
+        let Verdict::Refuse(refused) = engine_then(step, reply, copy_in(Freshness::Fresh)) else {
             panic!("forwarded on a reply tagged {stranger}");
         };
         policy_error(&refused);
@@ -197,7 +200,7 @@ fn an_allow_with_the_calls_own_tag_is_forwarded() {
         tag: echo(step.tag()),
         answer: allow(harmless_tool()),
     });
-    let Verdict::Forward(forward) = step.engine(reply, |_, _, _| copy_in(Freshness::Fresh)) else {
+    let Verdict::Forward(forward) = engine_then(step, reply, copy_in(Freshness::Fresh)) else {
         panic!("not forwarded");
     };
     let (payload, dispatched) = forward.dispatch();
@@ -220,7 +223,7 @@ fn the_state_when_the_reply_arrives_is_judged_as_well_as_the_state_at_gate_2() {
             tag: echo(step.tag()),
             answer: allow(harmless_tool()),
         });
-        match step.engine(reply, |_, _, _| copy_in(now)) {
+        match engine_then(step, reply, copy_in(now)) {
             Verdict::Forward(forward) => {
                 assert!(forwarded, "{at_gate_2:?} then {now:?}");
                 let _closed = forward.dispatch().1.not_sent();
@@ -236,6 +239,190 @@ fn the_state_when_the_reply_arrives_is_judged_as_well_as_the_state_at_gate_2() {
     }
 }
 
+/// A refusal gate 7 makes before anything was sent.
+fn stopped_at_dispatch(refused: &Refused, reason: Reason) {
+    assert_eq!(
+        refused.refusal(),
+        &Refusal::new(reason, Stage::Dispatch).with_trace(trace())
+    );
+    assert_eq!(refused.decider(), Decider::EnforcementPoint);
+    assert_eq!(refused.budget(), Budget::Release(RESERVATION));
+    assert_eq!(refused.outcome(), Some(Outcome::NotSent));
+    assert_eq!(refused.operation(), Some(&operation()));
+}
+
+#[test]
+fn an_allowed_call_names_what_the_node_must_look_up_again() {
+    // The adapter read a harmless tool from the request. The Engine resolved
+    // something else, and the lookup is about what the Engine resolved.
+    let call = ordinary_call();
+    let step = cleared(admitted(&call), dangerous_tool());
+    assert_eq!(step.operation(), &operation());
+    assert_eq!(step.target(), &dangerous_tool());
+    assert_eq!(step.token(), Some(&facts()));
+    assert!(!format!("{step:?}").contains(PAYLOAD));
+    let given_up = step.abandon();
+    assert_eq!(given_up.budget(), Budget::Release(RESERVATION));
+    assert_eq!(given_up.outcome(), Some(Outcome::NotSent));
+    assert_eq!(given_up.operation(), Some(&operation()));
+}
+
+#[test]
+fn a_kill_that_arrived_while_the_engine_worked_stops_the_call() {
+    let call = ordinary_call();
+    for freshness in ALL_STATES {
+        for tree_predates_heartbeat in [true, false] {
+            let step = cleared(admitted(&call), harmless_tool());
+            let refused = step
+                .revocation(Ok(RevocationView {
+                    listed: true,
+                    freshness,
+                    tree_predates_heartbeat,
+                }))
+                .unwrap_err();
+            stopped_at_dispatch(&refused, Reason::Revoked);
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_cannot_be_read_again_stops_the_call() {
+    let call = ordinary_call();
+    for failure in FAILURES {
+        let step = cleared(admitted(&call), harmless_tool());
+        let refused = step.revocation(Err(failure)).unwrap_err();
+        stopped_at_dispatch(&refused, Reason::StaleFreshness);
+    }
+}
+
+#[test]
+fn the_second_look_judges_the_engines_target_and_the_tree_as_it_is_now() {
+    let call = ordinary_call();
+    let now = |freshness, tree_predates_heartbeat| {
+        Ok(RevocationView {
+            listed: false,
+            freshness,
+            tree_predates_heartbeat,
+        })
+    };
+
+    // A node past its budget still runs a harmless read on a live tree, and
+    // not what the Engine resolved to a destructive tool.
+    let step = cleared(admitted(&call), harmless_tool());
+    let forward = step.revocation(now(Freshness::Restricted, true)).unwrap();
+    assert_eq!(forward.operation(), &operation());
+    let _closed = forward.dispatch().1.not_sent();
+    let step = cleared(admitted(&call), dangerous_tool());
+    let refused = step
+        .revocation(now(Freshness::Restricted, true))
+        .unwrap_err();
+    stopped_at_dispatch(&refused, Reason::StaleFreshness);
+
+    // The copy now says the tree began after its last heartbeat. Past the
+    // budget that tree does not count as live, whatever gate 2 saw.
+    let step = cleared(admitted(&call), harmless_tool());
+    let refused = step
+        .revocation(now(Freshness::Restricted, false))
+        .unwrap_err();
+    stopped_at_dispatch(&refused, Reason::StaleFreshness);
+
+    // A copy that is fresh now does not undo a stale state at gate 2.
+    let step = cleared(admitted_in(&call, Freshness::Restricted), dangerous_tool());
+    let refused = step.revocation(now(Freshness::Fresh, true)).unwrap_err();
+    stopped_at_dispatch(&refused, Reason::StaleFreshness);
+}
+
+#[test]
+fn a_model_request_that_enables_a_hosted_tool_is_judged_as_the_tool() {
+    // The adapter saw a model route. The Engine found that the request
+    // enables a registered hosted tool that fetches from the internet, and
+    // resolved the call as `Allowed::target` says it must: a tool, in the
+    // classes of the route and of the hosted tool together.
+    let model_route = Target {
+        kind: TargetKind::Model,
+        classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
+        effect: Effect::ReadOnly,
+    };
+    let with_hosted_fetch = Target {
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[
+            ActionClass::InternalRecord,
+            ActionClass::ExternalSink,
+        ])),
+        effect: Effect::ReadOnly,
+    };
+    let call = call(Some(workload()), true, model_route.clone());
+
+    for stale in [
+        Freshness::Restricted,
+        Freshness::SustainedPartition,
+        Freshness::Contained,
+    ] {
+        // The model alone still answers a live tree on a node past its
+        // budget.
+        let step = cleared(admitted_in(&call, stale), model_route.clone());
+        let forward = step.revocation(copy_in(stale)).unwrap();
+        let _closed = forward.dispatch().1.not_sent();
+
+        // With the hosted tool it does not: the provider would run a
+        // high-impact tool for a node that cannot hear a kill.
+        let step = cleared(admitted_in(&call, stale), with_hosted_fetch.clone());
+        let refused = step.revocation(copy_in(stale)).unwrap_err();
+        stopped_at_dispatch(&refused, Reason::StaleFreshness);
+
+        // Why the Engine must not resolve it as a model route: the same
+        // classes under that kind pass the ladder. This crate cannot tell
+        // the two apart, and the rule on `Allowed::target` is what does.
+        let mislabelled = Target {
+            kind: TargetKind::Model,
+            ..with_hosted_fetch.clone()
+        };
+        assert!(stale.permits(&mislabelled, true), "{stale:?}");
+        assert!(!stale.permits(&with_hosted_fetch, true), "{stale:?}");
+    }
+}
+
+#[test]
+fn only_an_allow_goes_on_to_the_second_look() {
+    let call = ordinary_call();
+    for failure in FAILURES {
+        let step = admitted(&call);
+        match step.engine::<&str>(Err(failure)) {
+            Ruling::Refuse(refused) => {
+                assert_eq!(refused.budget(), Budget::Release(RESERVATION));
+                assert_eq!(refused.outcome(), Some(Outcome::NotSent));
+                assert_eq!(refused.operation(), None);
+            }
+            other @ (Ruling::Allow(_) | Ruling::Pause(_)) => panic!("{failure:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn every_step_and_result_can_be_held_across_a_wait_on_any_thread() {
+    // An asynchronous adapter holds a step, or a reference to one, while it
+    // waits for a dependency, and its runtime may move the wait to another
+    // thread. A step that could not go would force such an adapter to keep
+    // the call's state outside these types.
+    fn crosses<T: Send + Sync>() {}
+    crosses::<Authenticated<'static>>();
+    crosses::<TokenChecked<'static>>();
+    crosses::<Verified<'static>>();
+    crosses::<Reserved<'static>>();
+    crosses::<Admitted<'static>>();
+    crosses::<Ruling<'static, String>>();
+    crosses::<Cleared<'static, String>>();
+    crosses::<Verdict<String>>();
+    crosses::<Forward<String>>();
+    crosses::<Dispatched>();
+    crosses::<Answered>();
+    crosses::<Completion<String>>();
+    crosses::<Delivery<String>>();
+    crosses::<Refused>();
+    crosses::<Paused>();
+    crosses::<Orphan>();
+}
+
 #[test]
 fn giving_a_call_up_returns_the_reservation_to_release() {
     let call = ordinary_call();
@@ -247,6 +434,9 @@ fn giving_a_call_up_returns_the_reservation_to_release() {
         .unwrap()
         .admit(Ok(AdmissionAnswer::Admitted(RESERVATION)))
         .unwrap();
-    assert_eq!(reserved.abandon(), RESERVATION);
-    assert_eq!(admitted(&call).abandon(), RESERVATION);
+    assert_eq!(reserved.abandon().budget(), Budget::Release(RESERVATION));
+    assert_eq!(
+        admitted(&call).abandon().budget(),
+        Budget::Release(RESERVATION)
+    );
 }

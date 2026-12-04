@@ -6,7 +6,7 @@ use std::fmt;
 use tatarus_core::{OperationId, Outcome, Reason, Refusal, Stage, TicketId, TraceId};
 
 use crate::call::{CallTag, Target};
-use crate::obligation::{Duty, Handoff, Obligation, OrphanSink};
+use crate::obligation::{Debt, Debtor, Duty, Handoff, Orphan, OrphanSink};
 use crate::ports::{Allowed, Port, PortFailure, Reservation, ResponseAnswer, ResponseReply};
 
 /// Who made a decision, and so who must record it.
@@ -40,18 +40,22 @@ pub enum Budget {
 
 /// A call that is not served.
 ///
-/// A refusal that still holds a reservation counts as
-/// [`abandoned`](crate::abandoned) if it is dropped before
-/// [`Refused::budget`] was read.
+/// A refusal has two halves. [`Refused::refusal`] is what the caller is
+/// told. [`Refused::take_debt`] is what the call still owes: a reservation
+/// to release or hold, and an outcome to report to the Engine. The debt
+/// stays with the refusal until the adapter takes it. A refusal dropped
+/// before that, as a cancelled wait drops it, tells the call's
+/// [`OrphanSink`] if the call was watched, and otherwise counts as
+/// [`abandoned`](crate::abandoned).
 #[derive(Debug)]
-#[must_use = "a refusal must be sent to the caller, and its budget dealt with"]
+#[must_use = "a refusal must be sent to the caller, and its debt taken"]
 pub struct Refused {
     refusal: Refusal,
     decider: Decider,
     budget: Budget,
     outcome: Option<Outcome>,
     operation: Option<OperationId>,
-    obligation: Obligation,
+    debt: Debt,
 }
 
 impl Refused {
@@ -63,7 +67,7 @@ impl Refused {
             budget: Budget::Untouched,
             outcome: None,
             operation: None,
-            obligation: Obligation::none(),
+            debt: Debt::none(),
         }
     }
 
@@ -75,19 +79,33 @@ impl Refused {
             budget: Budget::Untouched,
             outcome: None,
             operation: None,
-            obligation: Obligation::none(),
+            debt: Debt::none(),
         }
     }
 
-    pub(crate) fn releasing(mut self, reservation: Reservation) -> Self {
+    /// The call of `debtor` was not sent, and its reservation goes back.
+    pub(crate) fn releasing(mut self, reservation: Reservation, debtor: Debtor<'_>) -> Self {
         self.budget = Budget::Release(reservation);
-        self.obligation = Obligation::open();
-        self
+        self.owing(debtor)
     }
 
-    pub(crate) fn holding(mut self, reservation: Reservation) -> Self {
+    /// The call of `debtor` may have been sent, and its reservation stays
+    /// counted.
+    pub(crate) fn holding(mut self, reservation: Reservation, debtor: Debtor<'_>) -> Self {
         self.budget = Budget::Hold(reservation);
-        self.obligation = Obligation::open();
+        self.owing(debtor)
+    }
+
+    /// The debt for `self.budget`, with the outcome and the operation known
+    /// so far, so that the order of the builder calls does not matter.
+    fn owing(mut self, debtor: Debtor<'_>) -> Self {
+        self.debt = Debt::owing(debtor, self.budget);
+        if let Some(outcome) = self.outcome {
+            self.debt.closing(outcome);
+        }
+        if let Some(operation) = &self.operation {
+            self.debt.for_operation(operation);
+        }
         self
     }
 
@@ -96,8 +114,9 @@ impl Refused {
         self
     }
 
-    pub(crate) const fn closing(mut self, outcome: Outcome) -> Self {
+    pub(crate) fn closing(mut self, outcome: Outcome) -> Self {
         self.outcome = Some(outcome);
+        self.debt.closing(outcome);
         self
     }
 
@@ -108,6 +127,7 @@ impl Refused {
 
     /// Records the operation the Engine opened for the call.
     pub(crate) fn for_operation(mut self, operation: OperationId) -> Self {
+        self.debt.for_operation(&operation);
         self.operation = Some(operation);
         self
     }
@@ -132,12 +152,32 @@ impl Refused {
         self.decider
     }
 
-    /// What to do with the budget reserved at gate 3. Reading it is how the
-    /// adapter takes that duty on.
+    /// What became of the budget reserved at gate 3.
+    ///
+    /// This is a look, for a log line or a metric. It does not take the
+    /// duty on, and it may be read any number of times. Act on the
+    /// reservation through [`Refused::take_debt`], which hands it over
+    /// once.
     #[must_use]
-    pub fn budget(&self) -> Budget {
-        self.obligation.acknowledge();
+    pub const fn budget(&self) -> Budget {
         self.budget
+    }
+
+    /// Takes on what the call still owes: the reservation to release or
+    /// hold, and the outcome to report to the Engine. Returns `None` when
+    /// the call owes nothing, which is when gate 3 reserved nothing or the
+    /// Engine settled the reservation at gate 8.
+    ///
+    /// The debt is handed over once: a second call returns `None`. From
+    /// here on it is the adapter's, and no sink is told and nothing is
+    /// counted if the adapter loses it. So take it where it cannot be lost:
+    /// hand the [`Orphan`] to the queue that settles debts in the same
+    /// breath, with no wait between. An adapter whose calls are watched can
+    /// also leave it: a refusal dropped with its debt untaken tells the
+    /// call's sink.
+    #[must_use = "the debt is handed over once: deal with it"]
+    pub fn take_debt(&mut self) -> Option<Orphan> {
+        self.debt.take()
     }
 
     /// What the enforcement point knows about how the call ended, for the
@@ -162,24 +202,31 @@ impl Refused {
 
 /// A call held for approval.
 ///
-/// A pause counts as [`abandoned`](crate::abandoned) if it is dropped before
-/// [`Paused::release`] was read.
+/// A pause holds a reservation to release, as a debt: see
+/// [`Paused::take_debt`]. A pause dropped before its debt was taken tells
+/// the call's [`OrphanSink`] if the call was watched, and otherwise counts
+/// as [`abandoned`](crate::abandoned).
 #[derive(Debug)]
-#[must_use = "a pause must be sent to the caller, and its reservation released"]
+#[must_use = "a pause must be sent to the caller, and its debt taken"]
 pub struct Paused {
     refusal: Refusal,
     ticket: TicketId,
     release: Reservation,
-    obligation: Obligation,
+    debt: Debt,
 }
 
 impl Paused {
-    pub(crate) const fn new(refusal: Refusal, ticket: TicketId, release: Reservation) -> Self {
+    pub(crate) fn new(
+        refusal: Refusal,
+        ticket: TicketId,
+        release: Reservation,
+        debtor: Debtor<'_>,
+    ) -> Self {
         Self {
             refusal,
             ticket,
             release,
-            obligation: Obligation::open(),
+            debt: Debt::owing(debtor, Budget::Release(release)),
         }
     }
 
@@ -195,12 +242,24 @@ impl Paused {
         &self.ticket
     }
 
-    /// The reservation to release. A held call is not sent, and its retry
-    /// reserves again. Reading it is how the adapter takes that duty on.
+    /// The reservation the pause gives back. A held call is not sent, and
+    /// its retry reserves again.
+    ///
+    /// This is a look. Act on the reservation through
+    /// [`Paused::take_debt`], which hands it over once.
     #[must_use]
-    pub fn release(&self) -> Reservation {
-        self.obligation.acknowledge();
+    pub const fn release(&self) -> Reservation {
         self.release
+    }
+
+    /// Takes on what the call owes: the reservation to release. The Engine
+    /// decided the pause, so there is no outcome to report.
+    ///
+    /// The debt is handed over once: a second call returns `None`. See
+    /// [`Refused::take_debt`] for where to take it.
+    #[must_use = "the debt is handed over once: deal with it"]
+    pub fn take_debt(&mut self) -> Option<Orphan> {
+        self.debt.take()
     }
 }
 
@@ -222,6 +281,18 @@ struct Ended {
     must_resolve: bool,
     reservation: Reservation,
     trace_id: TraceId,
+    watch: Option<Handoff>,
+}
+
+impl Ended {
+    /// Whose debt a refusal of this call carries. The watch goes with it.
+    fn debtor(&mut self) -> Debtor<'_> {
+        Debtor {
+            tag: self.tag,
+            trace_id: &self.trace_id,
+            watch: self.watch.take(),
+        }
+    }
 }
 
 impl InFlight {
@@ -235,13 +306,13 @@ impl InFlight {
             trace_id,
             obligation,
         } = self;
-        drop(obligation.discharge());
         Ended {
             tag,
             operation,
             must_resolve,
             reservation,
             trace_id,
+            watch: obligation.discharge(),
         }
     }
 }
@@ -250,8 +321,9 @@ impl InFlight {
 /// adapter send anything to a model, a tool or an agent.
 ///
 /// It has no public constructor. The one place that builds it is
-/// [`Admitted::engine`](crate::Admitted::engine), on an explicit allow from
-/// the Engine. The payload cannot be read while it is inside: the one way to
+/// [`Cleared::revocation`](crate::Cleared::revocation): after an explicit
+/// allow from the Engine, and after the node's revocation copy was read
+/// again. The payload cannot be read while it is inside: the one way to
 /// it is [`Forward::dispatch`], which hands it over together with the
 /// [`Dispatched`] value that must then say how the send went.
 ///
@@ -276,6 +348,21 @@ impl InFlight {
 /// ```compile_fail
 /// fn peek(seen: &tatarus_pep::Forward<String>) -> &String {
 ///     seen.payload()
+/// }
+/// ```
+///
+/// Nor can it copy one, or make one from nothing. A forward is one call,
+/// and it is sent once:
+///
+/// ```compile_fail
+/// fn twice(seen: &tatarus_pep::Forward<()>) -> tatarus_pep::Forward<()> {
+///     Clone::clone(seen)
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn from_nothing() -> tatarus_pep::Forward<()> {
+///     Default::default()
 /// }
 /// ```
 #[must_use = "a forward must be dispatched and then ended"]
@@ -330,8 +417,9 @@ impl<P> Forward<P> {
     /// is told to release the reservation and to close the operation as not
     /// sent. Dropped after it, nothing here knows what reached the backend:
     /// the sink is told to hold the reservation and to close the operation
-    /// as unknown, as [`Dispatched::no_answer`] would have. See
-    /// [`Orphan`](crate::Orphan).
+    /// as unknown, as [`Dispatched::no_answer`] would have. The sink stays
+    /// with the refusal the call ends in, until its debt is taken. See
+    /// [`Orphan`].
     #[must_use = "a forward must be dispatched and then ended"]
     pub fn watched(self, sink: OrphanSink) -> Self {
         let Self {
@@ -409,9 +497,9 @@ impl Dispatched {
     /// or the caller went away first. The caller may retry. The refusal
     /// names the operation to close as not sent.
     pub fn not_sent(self) -> Refused {
-        let ended = self.flight.end();
+        let mut ended = self.flight.end();
         Refused::local(Reason::BackendUnavailable, Stage::Dispatch, &ended.trace_id)
-            .releasing(ended.reservation)
+            .releasing(ended.reservation, ended.debtor())
             .closing(Outcome::NotSent)
             .for_operation(ended.operation)
     }
@@ -425,14 +513,14 @@ impl Dispatched {
     /// stays held, because the backend may have done the work, and the
     /// refusal names the operation to close as unknown.
     pub fn no_answer(self) -> Refused {
-        let ended = self.flight.end();
+        let mut ended = self.flight.end();
         let reason = if ended.must_resolve {
             Reason::OutcomeUnknown
         } else {
             Reason::BackendUnavailable
         };
         let refused = Refused::local(reason, Stage::Dispatch, &ended.trace_id)
-            .holding(ended.reservation)
+            .holding(ended.reservation, ended.debtor())
             .closing(Outcome::Unknown)
             .for_operation(ended.operation);
         if ended.must_resolve {
@@ -493,7 +581,7 @@ impl Answered {
     ///   held in each of these cases, and the refusal names the operation to
     ///   close as unknown.
     pub fn record<R>(self, reply: Port<ResponseReply<R>>) -> Completion<R> {
-        let ended = self.flight.end();
+        let mut ended = self.flight.end();
         let local =
             |reason: Reason| Refused::local(reason, Stage::InspectAndRecord, &ended.trace_id);
         let unusable = match reply {
@@ -529,7 +617,7 @@ impl Answered {
             unusable
         };
         let refused = local(reason)
-            .holding(ended.reservation)
+            .holding(ended.reservation, ended.debtor())
             .closing(Outcome::Unknown)
             .for_operation(ended.operation);
         Completion::Withhold(if ended.must_resolve {
@@ -623,5 +711,45 @@ impl<P> fmt::Debug for Verdict<P> {
             Self::Refuse(refused) => f.debug_tuple("Refuse").field(refused).finish(),
             Self::Pause(paused) => f.debug_tuple("Pause").field(paused).finish(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trace() -> TraceId {
+        TraceId::parse("0af7651916cd43dd8448eb211c80319c").unwrap()
+    }
+
+    fn operation() -> OperationId {
+        OperationId::parse("op-123e4567-e89b-42d3-a456-426614174001").unwrap()
+    }
+
+    /// A refusal owes the same debt whatever order its builder calls come in.
+    #[test]
+    fn a_refusal_owes_the_same_debt_in_any_builder_order() {
+        let trace = trace();
+        let debtor = || Debtor {
+            tag: CallTag::mint(),
+            trace_id: &trace,
+            watch: None,
+        };
+        let refused = || Refused::local(Reason::DependencyUnavailable, Stage::Dispatch, &trace);
+        let mut first = refused()
+            .releasing(Reservation(41), debtor())
+            .closing(Outcome::NotSent)
+            .for_operation(operation());
+        let mut last = refused()
+            .closing(Outcome::NotSent)
+            .for_operation(operation())
+            .releasing(Reservation(41), debtor());
+        let first = first.take_debt().unwrap();
+        let last = last.take_debt().unwrap();
+        assert_eq!(first.outcome(), Some(Outcome::NotSent));
+        assert_eq!(first.operation(), Some(&operation()));
+        assert_eq!(last.outcome(), first.outcome(), "outcome");
+        assert_eq!(last.operation(), first.operation(), "operation");
+        assert_eq!(last.budget(), first.budget(), "budget");
     }
 }
