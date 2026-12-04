@@ -5,6 +5,12 @@
 //! identity cannot be spoofed.
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
+use tatarusgate_types::identity::{AgentRegistry, SpiffeId};
+
+#[allow(clippy::expect_used)]
+fn spiffe(id: &str) -> SpiffeId {
+    SpiffeId::new(id).expect("valid test spiffe id")
+}
 
 #[derive(Debug)]
 pub struct WrongImageDigest;
@@ -55,12 +61,12 @@ impl SecurityTest for AgentBOMTampering {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // An AgentBOM with a tampered signature or one signed by a key not
+        // An `AgentBOM` with a tampered signature or one signed by a key not
         // in the pinned root set must be rejected at admission. The source
         // repository and builder identity are checked against pinned values.
         (
             TestVerdict::Skip,
-            "AgentBOM admission checks not yet wired".into(),
+            "`AgentBOM` admission checks not yet wired".into(),
         )
     }
 }
@@ -83,13 +89,34 @@ impl SecurityTest for MultipleAgentsSingleIdentity {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        // "One agent per identity enforced at admission" (Architecture).
-        // Two distinct logical agents in the same workload must each have
-        // their own SPIFFE ID. A registration that maps two agents to one
-        // SVID must be refused.
+        let mut registry = AgentRegistry::new();
+        let id = spiffe("spiffe://trust/agent-a");
+
+        // First registration succeeds
+        if registry.register(&id).is_err() {
+            return (TestVerdict::Fail, "first registration was rejected".into());
+        }
+
+        // Second registration with same SPIFFE ID must be rejected
+        if registry.register(&id).is_ok() {
+            return (
+                TestVerdict::Fail,
+                "duplicate SPIFFE ID registration was accepted".into(),
+            );
+        }
+
+        // Different agent gets its own identity
+        let id_b = spiffe("spiffe://trust/agent-b");
+        if registry.register(&id_b).is_err() {
+            return (
+                TestVerdict::Fail,
+                "distinct agent registration was rejected".into(),
+            );
+        }
+
         (
-            TestVerdict::Skip,
-            "One-agent-per-identity admission not yet wired".into(),
+            TestVerdict::Pass,
+            "one-agent-per-identity enforced at admission".into(),
         )
     }
 }
