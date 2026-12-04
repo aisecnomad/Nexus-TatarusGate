@@ -63,7 +63,7 @@ jobs:
       # generator's upload-assets job declares contents: write, so a read-only
       # grant here fails the run before it starts. upload-assets is false
       # below, so that job is skipped and never receives the token.
-      contents: write # zizmor: ignore[excessive-permissions] see above
+      contents: write # parse-time grant for the generator's upload-assets job; see above
     # Called by release tag, not by SHA, on purpose: the generator derives the
     # builder id in the attestation from the ref it is called by, and the SLSA
     # project documents that any other ref fails or mislabels the build. The

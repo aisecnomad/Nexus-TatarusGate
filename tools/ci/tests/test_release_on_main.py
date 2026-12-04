@@ -168,10 +168,12 @@ class ReleaseOnMain(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("REFUSED", out)
 
-    def test_the_script_reads_its_arguments_and_nothing_else(self):
-        # The test above sets the variables a real run has; this one keeps the
-        # script from reading any. It may expand only its own variables and
-        # its arguments, and may not reach the environment another way.
+    def test_the_script_uses_none_of_the_listed_ways_to_read_the_environment(self):
+        # The test above sets the variables a real run has. This one refuses
+        # a `$` name other than the script's arguments and its own variables,
+        # and the commands and paths listed below. A list cannot close the
+        # class (`set | grep NAME=` reads a variable no test sets), so review
+        # is the control for the rest.
         code = "\n".join(
             line for line in SCRIPT.read_text(encoding="utf-8").split("\n")
             if not line.lstrip(" \t").startswith("#")
@@ -244,15 +246,15 @@ def code_lines(text):
     `# ${{ fromJSON('"\\nexit 0"') }}` is a comment in the file and two lines,
     the second `exit 0`, in the script that runs.
 
-    A `#` line right after a line that ends in a backslash is kept too: bash
-    joins the two, so the `#` ends the command and the lines after it become
-    commands of their own."""
+    A `#` line or a blank line right after a line that ends in a backslash
+    is kept too: bash joins the two, so the command ends there and the lines
+    after it become commands of their own."""
     lines = []
     previous = ""
     for line in text.split("\n"):
         comment = line.lstrip(" \t").startswith("#")
         continued = previous.rstrip(" \t").endswith("\\")
-        if line.strip(" \t") and (not comment or "${{" in line or continued):
+        if (line.strip(" \t") or continued) and (not comment or "${{" in line or continued):
             lines.append(line)
         previous = line
     return lines
@@ -444,7 +446,7 @@ BUILD_AND_PROVENANCE_JOBS = [
     '    permissions:',
     "      actions: read # the generator reads the build job's artifact",
     '      id-token: write # Sigstore keyless signing of the attestation',
-    '      contents: write # zizmor: ignore[excessive-permissions] see above',
+    "      contents: write # parse-time grant for the generator's upload-assets job; see above",
     '    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0 # zizmor: ignore[unpinned-uses]',
     '    with:',
     '      base64-subjects: ${{ needs.build.outputs.hashes }}',
@@ -602,6 +604,10 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         self.assertEqual(code_lines(install), INSTALL_VERIFIER_STEP)
         pins = workflow_step("Read the pins")
         self.assertEqual(code_lines(pins), PINS_STEP)
+
+    def test_a_blank_line_after_a_continued_line_is_code(self):
+        step = "          cmd \\\n\n            --flag"
+        self.assertEqual(code_lines(step), ["          cmd \\", "", "            --flag"])
 
     def test_a_comment_after_a_continued_line_is_code(self):
         step = "          cmd \\\n          # a note\n            --flag"
