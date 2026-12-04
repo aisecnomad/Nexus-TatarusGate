@@ -43,11 +43,14 @@ components:
       signing with a replica's working key bound to its certificate, and verification against the
       issuer's keys pinned by the certificates the issuer root gave them (checked with tatarus-trust),
       which every reader runs; a token must lie inside its key's certificate. `exchange` takes only a
-      parent that verification accepted. It refuses every mint that needs an approval, because
-      approvals at the mint are not built. Nor are typed grants (rule 12), RS256, linked roots (rule
-      10), renewal without a live parent, the root token, fetching and refreshing the certificates, the
-      mint log that stores the records, or the service. The earlier tatarus-token on the other branch
-      also has the mint transaction and the approval binding, which are not ported.
+      parent that verification accepted. `mint` is the transaction around it: the tree's record is
+      charged only if no other exchange changed it since the read, the child's lineage record is kept
+      under a `jti` no record holds, the mint log records the mint, and only then does the token leave.
+      It reaches the stores through ports; the database and the Receipt WAL adapter are not built. It
+      refuses every mint that needs an approval, because approvals at the mint are not built. Nor are
+      typed grants (rule 12), RS256, linked roots (rule 10), renewal without a live parent, the root
+      token, fetching and refreshing the certificates, or the service. The earlier tatarus-token on the
+      other branch also has the approval binding, which is not ported.
   approval-verifier:
     level: primitives
     crates: [tatarus-trust, tatarus-crypto]

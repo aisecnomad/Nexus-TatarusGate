@@ -1,4 +1,4 @@
-//! The Token Service's exchange rules.
+//! The Token Service's exchange rules and its mint transaction.
 //!
 //! Every delegation token after the first is minted by the Token Service, and
 //! the Token Service mints one only if the exchange keeps every rule in the
@@ -13,9 +13,13 @@
 //!
 //! [`exchange`] gives back the child's claims together with the tree's record
 //! with the call charged and the child's lineage record, never one without
-//! the others. The service writes both records in the same transaction as its
-//! mint log and signs the token only after that commits, so a token never
-//! exists for a call the tree's budget does not show.
+//! the others. [`mint`] is the Token Service's transaction around it, through
+//! the service's stores ([`MintPorts`]): it stores both records only if the
+//! tree's record has not changed since the read and no record is kept under
+//! the child's `jti`, records the mint in the mint log, and only then
+//! releases the token. So a token never exists for a call the tree's budget
+//! does not show, two exchanges never spend one call, and every token that
+//! leaves is in the mint log.
 //!
 //! # Scope along a lineage
 //!
@@ -77,6 +81,13 @@
 //!
 //! These are left to another control until they are built here:
 //!
+//! - **The stores.** [`mint`] reaches the tree's record, the lineage records
+//!   and the mint log through [`MintPorts`]. The database that holds the
+//!   records and the adapter that writes the mint log to the Receipt WAL are
+//!   the Token Service's. The revocation list and the tree's taint are read
+//!   by the service before [`mint`], not in the same transaction as the
+//!   tree's record, so a revocation that lands between that read and the
+//!   commit takes effect at the next mint.
 //! - **Fetching and checking the certificates.** [`IssuerKeys::certified`]
 //!   takes certificates the verifier has already checked against its pinned
 //!   roots with [`tatarus_trust::verify_key_certificate`]. Fetching them from
@@ -108,6 +119,7 @@ mod claims;
 mod error;
 mod exchange;
 mod lineage;
+mod mint;
 mod scope;
 mod signed;
 mod tree;
@@ -120,6 +132,10 @@ pub use exchange::{
     ActorProof, CalleeKind, Caller, ExchangeContext, ExchangeRequest, Minted, Target, exchange,
 };
 pub use lineage::{Lineage, LineageError, MAX_LINEAGE_AUDIENCES};
+pub use mint::{
+    Commit, Committed, Issued, MAX_ATTEMPTS, MintEntry, MintError, MintInputs, MintPorts, Snapshot,
+    Step, Stored, Unavailable, Version, mint,
+};
 pub use scope::{MAX_SCOPE_NAMES, Scope, ScopeError};
 pub use signed::{
     IssuerKeys, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TOKEN_LEN, PinError, SigningError, TOKEN_TYPE,

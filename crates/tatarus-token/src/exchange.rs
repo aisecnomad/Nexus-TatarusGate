@@ -171,12 +171,12 @@ pub struct Minted {
     pub claims: DelegationClaims,
     /// The tree's record with this exchange charged to it.
     ///
-    /// The Token Service stores it in place of the record it read, in the
-    /// same transaction as its mint log and on the condition that the stored
-    /// record has not changed since the read. It signs `claims` only after
-    /// that commits. A failed condition means another exchange won the race,
-    /// and this one starts again from the read; signing first would let two
-    /// concurrent exchanges spend one call.
+    /// The Token Service stores it in place of the record it read, on the
+    /// condition that the stored record has not changed since the read, and
+    /// releases the token only after that commits and the mint log holds the
+    /// mint ([`crate::mint`]). A failed condition means another exchange won
+    /// the race, and this one starts again from the read; releasing a token
+    /// before the commit would let two concurrent exchanges spend one call.
     pub tree: TreeRecord,
     /// The child's lineage record: the parent's, with the child's own scope
     /// at its audience. The Token Service stores it under the child's `jti`
@@ -224,20 +224,9 @@ pub fn exchange(
     let tree = ctx.tree;
 
     // Who is asking, and is the parent a token they may exchange?
-    let Some(client_id) = caller.entry.as_ref() else {
-        return Err(ExchangeError::CallerNotRegistered);
-    };
-    if now.as_secs() >= parent.exp {
-        return Err(ExchangeError::ParentExpired);
-    }
+    let client_id = admit(parent, caller, ctx.audience_identity, now)?;
     if !parent_within_bounds(parent, ctx.issuer, tree.hop_budget()) {
         return Err(ExchangeError::ParentOutOfBounds);
-    }
-    // Rule 2, only the audience exchanges. The identity compared is the
-    // caller's verified SPIFFE ID, which carries its namespace, so the same
-    // service account name in another namespace is a different caller.
-    if ctx.audience_identity != Some(&caller.spiffe_id) {
-        return Err(ExchangeError::NotAudience);
     }
     if parent.txn != *tree.txn() || parent.sub != *tree.sub() {
         return Err(ExchangeError::WrongTree);
@@ -385,6 +374,38 @@ pub fn exchange(
         tree: charged,
         lineage,
     })
+}
+
+/// The first checks of [`exchange`], the ones that need nothing the Token
+/// Service stores: the caller is registered, the parent has not expired, and
+/// the caller is the parent's audience. Returns the caller's Registry entry.
+///
+/// [`crate::mint`] makes them before it reads the store, so a caller that
+/// may not exchange the parent causes no read and learns nothing of what the
+/// store holds for the parent's tree.
+///
+/// # Errors
+/// [`ExchangeError::CallerNotRegistered`], [`ExchangeError::ParentExpired`]
+/// or [`ExchangeError::NotAudience`], the first that applies.
+pub(crate) fn admit<'a>(
+    parent: &DelegationClaims,
+    caller: &'a Caller,
+    audience_identity: Option<&SpiffeId>,
+    now: UnixMillis,
+) -> Result<&'a BackendName, ExchangeError> {
+    let Some(client_id) = caller.entry.as_ref() else {
+        return Err(ExchangeError::CallerNotRegistered);
+    };
+    if now.as_secs() >= parent.exp {
+        return Err(ExchangeError::ParentExpired);
+    }
+    // Rule 2, only the audience exchanges. The identity compared is the
+    // caller's verified SPIFFE ID, which carries its namespace, so the same
+    // service account name in another namespace is a different caller.
+    if audience_identity != Some(&caller.spiffe_id) {
+        return Err(ExchangeError::NotAudience);
+    }
+    Ok(client_id)
 }
 
 /// Whether `parent` is a token these rules could have minted for this tree:

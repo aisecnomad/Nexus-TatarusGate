@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 79 of 3,889 requirements have an entry (67 of 2,757 security-critical): 5 full and 74 partial, over 189 named tests.
+Branch `claude/confident-mayer-zdjd86`. 79 of 3,889 requirements have an entry (67 of 2,757 security-critical): 5 full and 74 partial, over 197 named tests.
 
 ## By section
 
@@ -738,9 +738,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Along random chains (hop budget 2 or 3, agents with two scope names), compared with its parent, a child never has more hops, never a scope outside the tree's ceiling, and never an `exp` past the tree's end, and its `sub`, `txn` and earlier actors are unchanged. At its own audience, every child's scope is within the scope of every earlier token of its lineage at that audience, and the lineage record it is minted with equals, for each audience, the nearest token's scope as the test works it out from the tokens. A round trip through another audience gains nothing: the reconciler's token holds `agent:invoke`, the summariser delegates back, and `agent:invoke agent:admin` or `agent:admin` at the reconciler is refused (`ScopeTooWide`) although the ceiling and the policy maximum there allow both. Two children of one token do not narrow each other, and the tree's ceiling is unchanged. A lineage record kept for another `jti`, naming another scope or none at the parent's audience, or naming more audiences than the parent's actor chain allows, is refused (`LineageMismatch`); a caller that is not the audience is refused for that first. A scope the parent holds at one audience gains nothing at another. `Lineage::root` makes a record only for a token with no actor chain, and every token `exchange` mints has one, so a child is never given a new lineage in place of its record. Eight tool servers, each a new audience, reach the deepest chain with nine audiences in its record; each record the last seven mints return is read back unchanged through `Lineage::new`, and from the end of the chain a wider scope at the first audience is `ScopeTooWide` and the same scope is `ChainTooDeep`. A child is refused its parent's `jti` (`JtiReused`, told `policy_error`), under which its record would replace the parent's. Removing any one of these checks, or the child's own entry in its record, makes at least one of these tests fail.
+**Shows.** Along random chains (hop budget 2 or 3, agents with two scope names), compared with its parent, a child never has more hops, never a scope outside the tree's ceiling, and never an `exp` past the tree's end, and its `sub`, `txn` and earlier actors are unchanged. At its own audience, every child's scope is within the scope of every earlier token of its lineage at that audience, and the lineage record it is minted with equals, for each audience, the nearest token's scope as the test works it out from the tokens. A round trip through another audience gains nothing: the reconciler's token holds `agent:invoke`, the summariser delegates back, and `agent:invoke agent:admin` or `agent:admin` at the reconciler is refused (`ScopeTooWide`) although the ceiling and the policy maximum there allow both. Two children of one token do not narrow each other, and the tree's ceiling is unchanged. A lineage record kept for another `jti`, naming another scope or none at the parent's audience, or naming more audiences than the parent's actor chain allows, is refused (`LineageMismatch`); a caller that is not the audience is refused for that first. A scope the parent holds at one audience gains nothing at another. `Lineage::root` makes a record only for a token with no actor chain, and every token `exchange` mints has one, so a child is never given a new lineage in place of its record. Eight tool servers, each a new audience, reach the deepest chain with nine audiences in its record; each record the last seven mints return is read back unchanged through `Lineage::new`, and from the end of the chain a wider scope at the first audience is `ScopeTooWide` and the same scope is `ChainTooDeep`. A child is refused its parent's `jti` (`JtiReused`, told `policy_error`), under which its record would replace the parent's. Through `mint`, the child's record is stored under its own `jti` in the commit that charges the tree, and it is the record the child's own exchange reads: the reconciler's mint toward the ERP tool reads it and returns a record of three audiences. A `jti` the store already keeps is refused with nothing written and the earlier token's record unchanged (`JtiTaken`, told `record_unavailable`, a 503). A parent whose record is missing is answered 503 (`LineageMissing`, told `dependency_unavailable`) and is never given a new lineage. Removing any one of these checks, or the child's own entry in its record, makes at least one of these tests fail.
 
-**Does not show.** That the Token Service stores each child's lineage record under its `jti` in the mint transaction, refuses a `jti` it already holds, and answers 503 when it cannot read the parent's: the store is not built. The record is the only memory of what earlier tokens held. A record that leaves out an audience passes every check `exchange` can make, since a self-exchange adds an actor and no audience, and the round-trip test shows that a record which forgot the reconciler allows the widening again: the record's integrity is the mint log's. Lifetime is not compared with the parent's (DEL-074 records why that cap was rejected). Typed grants (DEL-071) are not built.
+**Does not show.** The Token Service's database: the tests keep the records in an in-memory store, behind a lock, that `mint` reaches through `MintPorts`. The record is the only memory of what earlier tokens held. A record that leaves out an audience passes every check `exchange` can make, since a self-exchange adds an actor and no audience, and the round-trip test shows that a record which forgot the reconciler allows the widening again: the record's integrity is the mint log's. Lifetime is not compared with the parent's (DEL-074 records why that cap was rejected). Typed grants (DEL-071) are not built.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
@@ -752,6 +752,9 @@ Tests:
 - `tatarus-token::exchange_rules::only_a_root_token_starts_a_lineage`
 - `tatarus-token::exchange_rules::the_deepest_lineage_is_stored_and_read_back_whole`
 - `tatarus-token::exchange_rules::a_child_never_takes_its_parents_jti`
+- `tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves`
+- `tatarus-token::mint_transaction::a_jti_already_kept_is_never_given_to_another_token`
+- `tatarus-token::mint_transaction::a_lost_record_is_an_outage_and_never_a_new_lineage`
 - `tatarus-token::lib::lineage::tests::a_child_replaces_the_scope_at_its_audience_and_keeps_the_rest`
 - `tatarus-token::lib::lineage::tests::a_stored_record_is_one_scope_for_each_audience_and_never_too_many`
 
@@ -795,14 +798,17 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A tree opened without a call budget may make 200 calls. A budget of 200 is accepted, and 0 or 201 is refused. Each mint charges one call, and in a tree with a budget of 2 the third mint is refused (`CallBudgetExhausted`).
+**Shows.** A tree opened without a call budget may make 200 calls. A budget of 200 is accepted, and 0 or 201 is refused. Each mint charges one call, and in a tree with a budget of 2 the third mint is refused (`CallBudgetExhausted`). Through `mint`, the charged record is stored only if the stored record is still at the version read. With one call left and another exchange committing between the read and the commit, the second attempt decides on what that exchange left and is refused (`CallBudgetExhausted`), so one token exists; with two left, the second attempt takes the other. Eight threads minting from one tree with a budget of 24 get exactly 24 tokens: each charged once, in the mint log once, with distinct `jti`s, and each verifies. A mint that loses three races is answered 503 (`record_unavailable`) and is neither charged nor in the mint log.
 
-**Does not show.** Calls made with a token after it is minted: only mints are charged, and a token can serve several calls in its 60 seconds. Concurrent exchanges against one stored record are not built: `Minted` documents a compare-and-swap, but there is no store.
+**Does not show.** Calls made with a token after it is minted: only mints are charged, and a token can serve several calls in its 60 seconds. The store is an in-memory reference behind a lock; the database and the isolation its conditional write needs are not built.
 
 Tests:
 - `tatarus-token::lib::tree::tests::defaults_are_the_specifications`
 - `tatarus-token::lib::tree::tests::bounds_are_refused_not_clamped`
 - `tatarus-token::exchange_rules::the_call_budget_is_spent_one_mint_at_a_time`
+- `tatarus-token::mint_transaction::a_mint_that_loses_the_race_decides_again_on_what_the_winner_left`
+- `tatarus-token::mint_transaction::a_mint_that_loses_every_race_is_an_outage_and_charges_nothing`
+- `tatarus-token::mint_transaction::concurrent_mints_never_spend_one_call_twice`
 
 ### DEL-074: Rejected alternative: child tokens are not capped at the parent's remaining lifetime
 
@@ -1115,14 +1121,16 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** `sign` with a replica's certified key refuses a token the certificate does not cover: one ending a second after the certificate, one issued at its end, and one issued a second before it starts (`SigningError::KeyNotInForce`). The refusal is classed as a dependency failure (`is_dependency_failure`), the class answered with 503. A request that no key could sign, a 61-second lifetime, is refused as out of bounds and is not a dependency failure. After the current key's certificate ends it signs nothing, and the next key, already certified, does.
+**Shows.** `sign` with a replica's certified key refuses a token the certificate does not cover: one ending a second after the certificate, one issued at its end, and one issued a second before it starts (`SigningError::KeyNotInForce`). The refusal is classed as a dependency failure (`is_dependency_failure`), the class answered with 503. A request that no key could sign, a 61-second lifetime, is refused as out of bounds and is not a dependency failure. After the current key's certificate ends it signs nothing, and the next key, already certified, does. Through `mint`, a replica whose certificate ends 30 seconds after the mint is refused its 60-second token before the commit: the caller is told `dependency_unavailable`, a 503, and the tree's record, the lineage records and the mint log are unchanged. A signer that does not answer is answered the same way.
 
-**Does not show.** The 503 itself, the mint log and the outage: there is no service, `is_dependency_failure` is only the classification, and the key manager is not made unreachable (the key's end is simply passed). Where the refusal falls relative to the mint log's commit is the service's, which is not built. "No token is minted under an uncertified key" is not shown: `WorkingKey::uncertified` signs with no certificate, for the Phase 0 corpus and tests.
+**Does not show.** The HTTP response: there is no service, and the 503 is the class of the reason `mint` gives. The key manager is not made unreachable: the certificate's end is simply passed, and the signer that does not answer is a test double. "No token is minted under an uncertified key" is not shown: `WorkingKey::uncertified` signs with no certificate, for the Phase 0 corpus and tests.
 
 Tests:
 - `tatarus-token::certified_keys::the_service_never_signs_a_token_its_keys_certificate_does_not_cover`
 - `tatarus-token::certified_keys::the_next_key_can_be_pinned_before_it_starts`
 - `tatarus-token::certified_keys::the_issuer_signs_exactly_what_its_readers_accept`
+- `tatarus-token::mint_transaction::certified::a_key_whose_certificate_ends_before_the_token_charges_nothing`
+- `tatarus-token::mint_transaction::a_key_that_cannot_sign_charges_nothing`
 
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 
