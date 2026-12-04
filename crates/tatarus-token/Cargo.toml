@@ -1,0 +1,21 @@
+[package]
+name = "tatarus-token"
+description = "The Token Service's exchange rules for Nexus TatarusGate: delegation trees, scope that only narrows, the hop and call budgets, and the refusals a caller may see."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

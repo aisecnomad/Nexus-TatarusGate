@@ -31,13 +31,17 @@ components:
     note: >-
       No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries.
   token-service:
-    level: primitives
-    crates: [tatarus-trust, tatarus-crypto, tatarus-net]
+    level: library
+    crates: [tatarus-token, tatarus-trust, tatarus-crypto, tatarus-net]
     elsewhere:
       - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-token] }
     note: >-
-      Held for the ruling on the trust-service language. Signed statements, JWS and mutual TLS exist;
-      delegation tokens and exchange do not on this branch.
+      ADR-M001 made the Token Service Rust. tatarus-token is its exchange rules as a library: the tree
+      record, scope that only narrows, the hop and call budgets, key binding, and the default and
+      high-assurance modes. It refuses every mint that needs an approval, because approvals at the mint
+      are not built. Nor are signing, linked roots (rule 10), renewal without a live parent, the root
+      token or the service. The earlier tatarus-token on the other branch also has the mint transaction
+      and the approval binding, which are not ported.
   approval-verifier:
     level: primitives
     crates: [tatarus-trust, tatarus-crypto]

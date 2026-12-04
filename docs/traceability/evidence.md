@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 14 of 3,889 requirements have an entry (13 of 2,757 security-critical): 1 full and 13 partial, over 57 named tests.
+Branch `claude/confident-mayer-zdjd86`. 49 of 3,889 requirements have an entry (44 of 2,757 security-critical): 3 full and 46 partial, over 95 named tests.
 
 ## By section
 
@@ -21,7 +21,7 @@ Branch `claude/confident-mayer-zdjd86`. 14 of 3,889 requirements have an entry (
 | Enforcement modes | MODE | 182 | 0 | 0 |
 | Request lifecycle | LIFE | 236 | 0 | 2 |
 | Identity and trust | IDN | 152 | 0 | 0 |
-| Delegation | DEL | 124 | 0 | 2 |
+| Delegation | DEL | 124 | 2 | 35 |
 | Authorization and policy | POL | 142 | 0 | 1 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
@@ -68,9 +68,23 @@ Tests:
 - `tatarus-canon::rfc8785::members_sort_by_utf16_code_units_as_in_rfc_8785_section_3_2_3`
 - `tatarus-canon::rfc8785::strings_are_escaped_as_in_section_3_2_2_2`
 
+### DEL-001: Authority only narrows at every hop
+
+Partial; security-critical; components at level library.
+
+**Shows.** `tatarus_token::exchange` mints a child for exactly one resource, named once in its canonical spelling. Along random chains of up to eleven exchanges over seven Registry targets, with scope requests that are sometimes wider than the tree allows and random lifetimes, proofs and taint, every child it mints has a scope within the tree's ceiling and the policy maximum at its audience (and within the parent's scope when the audience is the parent's), no more hops than its parent, and an `exp` between 1 and 60 seconds after its `iat` and never past the tree's end. A second property samples 512 combinations of ceiling, policy maximum, parent scope and request over six scope names: a mint succeeds exactly when the scope asked for is within every bound that applies.
+
+**Does not show.** "Never carries more scope than the token it replaces" across two audiences. Rule 12 forbids comparing scope strings across audiences, so a child for another audience is checked against the tree's ceiling for that target, fixed at the root, and not against the parent's string. The properties sample; they do not prove. Signing, the token endpoint and the stored txn record are not built, and the caller is trusted to have verified the parent's signature.
+
+Tests:
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token::exchange_rules::a_mint_succeeds_exactly_when_the_scope_is_within_every_bound`
+- `tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach`
+- `tatarus-token::exchange_rules::a_token_lives_sixty_seconds_at_most`
+
 ### DEL-012: Issuer algorithm and keys are pinned; other, symmetric or none algorithms are refused
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A token whose header says `alg: none` has no signature segment and is refused when it is split (`EmptySegment`, or `SegmentCount` with two segments). A token that claims HS256 and carries an HMAC computed with the public key (raw bytes or SPKI) as the MAC key is refused under both the ES256 and the Ed25519 key (`InvalidLength`): verification uses the algorithm of the key the caller chose, never the header's, and the module has no MAC verification to be confused into. `verify_compact_pinned` then requires the authenticated header to name the key's algorithm. A token that is genuinely signed and whose header says `none`, `HS256`, `RS256`, `ES384`, the other key's algorithm, another spelling (`es256`, `ES256 `), no `alg`, an empty `alg` or an `alg` that is not a string is refused (`AlgMismatch`). A repeated `alg`, in either order or written with an escape, is refused (`Header`). A forged header fails on the signature before the header is read. The RFC 7515 and RFC 8037 examples and both JOSE spellings of Ed25519 are accepted. The same test file shows that the unpinned `verify_compact` accepts the header that lies.
 
@@ -85,6 +99,376 @@ Tests:
 - `tatarus-crypto::lib::jws::tests::a_repeated_alg_is_refused_whichever_comes_first_and_however_it_is_spelled`
 - `tatarus-crypto::lib::jws::tests::the_pinned_verifier_checks_the_signature_before_it_reads_the_header`
 
+### DEL-015: sub is the originating principal and never changes down the tree
+
+Partial; security-critical; components at level library.
+
+**Shows.** Every child that `exchange` mints carries the parent's `sub`. Along random chains, every token minted has the root's `sub`, and the specification's example chain ends with `usr_7c1f3a9e5b2d4f08`. A parent whose `sub` differs from the tree record's is refused (`WrongTree`).
+
+**Does not show.** The root token, where `sub` is first written, is not minted by this crate. The map from the identity provider's issuer and subject to the opaque handle is not built.
+
+Tests:
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token::exchange_rules::the_specifications_example_chain_is_minted`
+- `tatarus-token::exchange_rules::a_parent_of_another_tree_or_subject_is_refused`
+
+### DEL-018: client_id is the Registry entry of the current actor
+
+Partial; not security-critical; components at level library.
+
+**Shows.** The child's `client_id` is the Registry entry of the caller that asked for it: `reconciliation-agent` on the example's third token, while its `act` names the same workload by SPIFFE ID. A caller with no Registry entry is refused (`CallerNotRegistered`, OAuth `invalid_client`).
+
+**Does not show.** The lookup from the caller's verified SPIFFE ID to its entry is an input (`Caller::entry`), not a call into `tatarus-registry`. The JWT encoding that would carry the claim is not built.
+
+Tests:
+- `tatarus-token::exchange_rules::the_specifications_example_chain_is_minted`
+- `tatarus-token::exchange_rules::an_unregistered_caller_is_refused_first`
+
+### DEL-020: aud is exactly one backend as its canonical HTTPS resource URI
+
+Partial; security-critical; components at level library.
+
+**Shows.** The child's `aud` is the one resource of the request, parsed as a `ResourceUri`, which accepts only the canonical spelling: a trailing slash, an upper-case host and an explicit `:443` are each refused with `InvalidTarget`. The Registry record passed in must be for that same resource.
+
+**Does not show.** That the audience is never a virtual endpoint fronting several backends: that is a property of the Registry's entries, which this crate takes as given.
+
+Tests:
+- `tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach`
+- `tatarus-token::exchange_rules::the_registry_record_must_be_for_the_resource_asked_for`
+
+### DEL-038: The Token Service refuses any exchange that breaks an exchange rule
+
+Partial; security-critical; components at level library.
+
+**Shows.** `exchange` either keeps a rule by construction or refuses with its own `ExchangeError`. Rule 1 is kept by construction: the actor is always the verified caller, nested in front of the parent's chain, and a chain that would pass eight actors is refused. Rules 2 to 9 and 12 each have a refusal and tests, listed under their own requirements. Rule 11 refuses a destructive scope, and a mint toward an external sink for a tree with untrusted content and sensitive data. Every refusal maps to one reason from the platform's list and one OAuth code, none of them an outage, and the refusal a caller sees carries only the reason and the stage.
+
+**Does not show.** Rule 10, linked roots, is not built. Rule 11 is only its refusal: no approval can be attached, so a mint that needs one is always refused. Rule 12's typed grants are not built. Nor is the service that would call `exchange`.
+
+Tests:
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token::exchange_rules::every_refusal_maps_to_one_reason_and_one_oauth_code`
+- `tatarus-token::exchange_rules::a_refusal_is_never_an_outage_and_carries_only_its_reason`
+
+### DEL-039: Rule 1 Actor pinning: act.sub is the caller's verified SPIFFE ID
+
+Partial; security-critical; components at level library.
+
+**Shows.** The current actor of every minted child is `Caller::spiffe_id`, the caller's verified SPIFFE ID, and nothing in the request names it. On the example's third token it is `spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent`; the registered client name is in `client_id`, a separate claim.
+
+**Does not show.** The verification itself: mutual TLS, or the agent's own proof, happens before `exchange` and is not built here. `exchange` trusts its caller to fill `Caller::spiffe_id` from that verification.
+
+Tests:
+- `tatarus-token::exchange_rules::the_specifications_example_chain_is_minted`
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+
+### DEL-040: Rule 1: the earlier chain is nested unchanged and sub is preserved
+
+Partial; security-critical; components at level library.
+
+**Shows.** `ActorChain::nest_under` puts the new actor in front and keeps the earlier actors in their order. Along random chains, each child's earlier actors are exactly its parent's actors and its `sub` is the root's. The example ends with the reconciliation agent in front of the FinOps coordinator. A parent already carrying eight actors is refused (`ChainTooDeep`) rather than cut short.
+
+**Does not show.** The nested JSON form of `act` on the wire: there is no JWT encoding yet.
+
+Tests:
+- `tatarus-token::lib::claims::tests::nesting_puts_the_new_actor_in_front_and_keeps_the_rest_unchanged`
+- `tatarus-token::exchange_rules::the_specifications_example_chain_is_minted`
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token::exchange_rules::the_actor_chain_is_bounded`
+
+### DEL-041: Rule 2 Only the audience exchanges
+
+Partial; security-critical; components at level library.
+
+**Shows.** An exchange is refused with `NotAudience` unless the caller's verified SPIFFE ID is the identity the Registry holds for the parent's `aud`. Three cases are refused: a sibling workload holding a copy of the token; the same service account name in another namespace; and an `aud` with no Registry entry. A non-audience caller gets `NotAudience` even when the tree is revoked and suspended, so it learns nothing about the tree.
+
+**Does not show.** That the presenter proved the parent's `cnf` key. Possession is checked when the token is presented, before `exchange`, and is not built here. The Registry lookup of the audience's identity is an input (`ExchangeContext::audience_identity`).
+
+Tests:
+- `tatarus-token::exchange_rules::only_the_audience_exchanges`
+- `tatarus-token::exchange_rules::a_caller_that_is_not_the_audience_learns_nothing_about_the_tree`
+
+### DEL-042: Rule 3 Single target: exactly one resource or invalid_target
+
+Partial; security-critical; components at level library.
+
+**Shows.** A request with no resource, the same resource twice, or two different resources is refused with `InvalidTarget`, whose OAuth code is `invalid_target`. So is a resource that is not in canonical spelling, one the tree may not reach, and one for which the Registry record passed in is for another resource or missing.
+
+**Does not show.** The token endpoint that parses repeated `resource` parameters from the form body, and its handling of the RFC 8693 `audience` parameter, are not built: `ExchangeRequest::resources` is already a list.
+
+Tests:
+- `tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach`
+- `tatarus-token::exchange_rules::the_registry_record_must_be_for_the_resource_asked_for`
+
+### DEL-043: Rule 4 Scope narrows to a subset of the parent and the policy maximum
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The child's scope must be within the policy maximum for the caller at the target and within the tree's ceiling there; at the parent's own audience it must also be within the parent's scope. Otherwise the mint is refused with `ScopeTooWide`, OAuth `invalid_scope`. The oracle property checks both directions over sampled combinations: no wider scope is minted, and no scope within every bound is refused.
+
+**Does not show.** The policy maximum is an input (`Target::policy_max`). `tatarus-registry` computes the maximum grants of an agent, but this crate does not call it. Across audiences the parent's scope string is not compared (rule 12, DEL-072). The typed grants of rule 12 are not built.
+
+Tests:
+- `tatarus-token::exchange_rules::a_mint_succeeds_exactly_when_the_scope_is_within_every_bound`
+- `tatarus-token::exchange_rules::scope_never_passes_the_trees_ceiling_or_the_policy_maximum`
+- `tatarus-token::exchange_rules::at_the_same_audience_the_child_never_holds_more_than_its_parent`
+
+### DEL-044: Rule 4: a tree's reachable target set is fixed at the root and can only shrink
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A `TreeRecord`'s targets are set when it is opened. `narrow_target` can lower a target's ceiling or remove the target, and refuses a wider ceiling or an unknown target (`WouldWiden`); the type has no method that adds one. A target outside the tree is refused at exchange (`InvalidTarget`). After a target is removed, a token already minted for it cannot be exchanged onward (`ParentAudienceRemoved`).
+
+**Does not show.** Storage: the record is kept in memory by the caller. The PostgreSQL txn record, and a check that no write path can widen it, are not built.
+
+Tests:
+- `tatarus-token::lib::tree::tests::targets_only_shrink`
+- `tatarus-token::exchange_rules::a_removed_audience_cannot_delegate_onward`
+- `tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach`
+
+### DEL-045: Rule 5: a token lives 60 seconds at most
+
+Partial; security-critical; components at level library.
+
+**Shows.** A child lives 60 seconds when no lifetime is asked for and when an hour is asked for, 30 seconds when 30 are asked for, and 1 second when 1 is asked for. A request for less than one second is refused. Along random chains, `exp - iat` is between 1 and 60 for every minted token. A parent whose `exp` is more than 60 seconds after its `iat` is refused (`ParentOutOfBounds`).
+
+**Does not show.** That an enforcement point or backend refuses an expired token. That check belongs to token verification, which is not in this crate.
+
+Tests:
+- `tatarus-token::exchange_rules::a_token_lives_sixty_seconds_at_most`
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token::exchange_rules::a_parent_these_rules_could_not_have_minted_is_refused`
+
+### DEL-046: Rule 5: tree lifetime follows its txn record, 15 minutes by default and 8 hours at most
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A tree opened without a lifetime expires 15 minutes after it opens. Eight hours is accepted. Eight hours and a millisecond, and zero, are refused rather than clamped. The numbers are written out in the test, not read from `tatarus-core`. At the tree's expiry `exchange` refuses with `TreeEnded`, even for a fresh parent.
+
+**Does not show.** That the lifetime lives in the txn record in PostgreSQL. The record here is a value the caller keeps.
+
+Tests:
+- `tatarus-token::lib::tree::tests::defaults_are_the_specifications`
+- `tatarus-token::lib::tree::tests::bounds_are_refused_not_clamped`
+- `tatarus-token::exchange_rules::nothing_is_minted_for_a_revoked_suspended_or_ended_tree`
+
+### DEL-047: Rule 5: a tree a user started never outlives that user's session
+
+Partial; security-critical; components at level library.
+
+**Shows.** Opening a user's tree requires the end of the user's session, which must still be in the future. The tree ends at its expiry or the session's end, whichever comes first. `end_session` only ever moves that end earlier. At mint, a child's `exp` is capped at the session's end. With half a second of session left, or none, the exchange is refused (`TreeEnded`).
+
+**Does not show.** How the identity provider's logout or session end reaches the Token Service. A token minted before the session ended stays valid until its own `exp`, at most 60 seconds later.
+
+Tests:
+- `tatarus-token::lib::tree::tests::a_users_tree_needs_a_live_session_and_never_outlives_it`
+- `tatarus-token::lib::tree::tests::the_session_end_only_moves_earlier`
+- `tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree`
+
+### DEL-049: Rule 6: hops_left drops by one when the callee is registered as an agent, whatever the protocol
+
+Partial; security-critical; components at level library.
+
+**Shows.** A child's `hops_left` is its parent's minus one exactly when the target's `CalleeKind` spends a hop, and equal to the parent's otherwise, along random chains. The request carries no protocol, so only the kind decides. The coordinator-to-reconciler-to-coordinator chain spends both hops of the default budget, and the third delegation to an agent is refused.
+
+**Does not show.** The Registry's classification is an input (`Target::kind`). `tatarus-registry` has `Registry::spends_a_hop`, which makes the same decision, but this crate does not call it.
+
+Tests:
+- `tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does`
+- `tatarus-token::exchange_rules::the_hop_budget_ends_a_chain_of_agents`
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+
+### DEL-050: Rule 6: at zero hops the caller can use tools and models but cannot delegate
+
+Partial; security-critical; components at level library.
+
+**Shows.** With a parent at zero hops, an exchange toward an agent, and toward an agentic tool server, is refused with `HopBudgetExhausted`. An exchange toward a plain tool server, and toward a model, is minted, and the child also has zero hops.
+
+**Does not show.** The calls themselves at an enforcement point, which is not built here.
+
+Tests:
+- `tatarus-token::exchange_rules::at_zero_hops_tools_and_models_remain_and_agents_do_not`
+
+### DEL-051: Rule 6: the default hop budget is 2 and the ceiling is 3
+
+Full; security-critical; components at level library.
+
+**Shows.** A tree opened without a hop budget has 2. A budget of 3 is accepted and 4 is refused (`HopBudgetTooHigh`); the numbers are written out in the test. A parent claiming more hops than its tree started with (3 in a tree of 2) is refused (`ParentOutOfBounds`), so no token can raise the budget a tree began with.
+
+Tests:
+- `tatarus-token::lib::tree::tests::defaults_are_the_specifications`
+- `tatarus-token::lib::tree::tests::bounds_are_refused_not_clamped`
+- `tatarus-token::exchange_rules::a_parent_these_rules_could_not_have_minted_is_refused`
+
+### DEL-052: Rule 7: txn is copied unchanged
+
+Partial; security-critical; components at level library.
+
+**Shows.** Every child carries its parent's `txn`, and along random chains every token has the root's. A parent whose `txn` is not the tree record's is refused (`WrongTree`).
+
+**Does not show.** The root token, which first carries `txn`, is not minted here. Trace baggage is not built.
+
+Tests:
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token::exchange_rules::the_specifications_example_chain_is_minted`
+- `tatarus-token::exchange_rules::a_parent_of_another_tree_or_subject_is_refused`
+
+### DEL-053: Rule 7: nothing is minted for a revoked or expired txn
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Nothing is minted when the revocation list names the tree, its user, the caller or the target (`Revoked`). Nothing is minted for a suspended tree (`TreeSuspended`), or after the tree's expiry or the end of its session (`TreeEnded`), even with a fresh parent.
+
+**Does not show.** Reading the revocation list. It is an input (`ExchangeContext::revoked`), and `tatarus-revocation` is not wired to this crate. The context's documentation requires that a failed read be answered as an outage (503) rather than as `revoked: false`, but no test can show that here.
+
+Tests:
+- `tatarus-token::exchange_rules::nothing_is_minted_for_a_revoked_suspended_or_ended_tree`
+- `tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree`
+
+### DEL-054: Rule 8: every delegation token carries cnf; unbound tokens are never issued
+
+Partial; security-critical; components at level library.
+
+**Shows.** `DelegationClaims::cnf` is not optional, so no claims value can lack one. A caller that proved no key is refused (`NoKeyToBind`). A child is bound to the caller's key, either an SVID thumbprint or a DPoP key, and never to its parent's key.
+
+**Does not show.** That the caller proved the key. Mutual TLS and DPoP verification happen before `exchange`, which takes `Caller::key` as given. The root token and the JWT encoding of `cnf` are not built.
+
+Tests:
+- `tatarus-token::exchange_rules::an_unbound_token_is_never_issued`
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+
+### DEL-056: Rule 9: a child never holds more than its parent
+
+Partial; security-critical; components at level library.
+
+**Shows.** Along random chains, compared with its parent, a child never has more hops, never a scope outside the tree's ceiling, and never an `exp` past the tree's end, and its `sub`, `txn` and earlier actors are unchanged. At the parent's own audience the child's scope is within the parent's. A scope the parent holds at one audience gains nothing at another.
+
+**Does not show.** Across audiences, "more" is judged against the tree's ceiling for the target, not the parent's scope string, because rule 12 forbids comparing strings across audiences. So the statement holds only as far as the ceiling captures what the root granted. Typed grants (DEL-071) are not built.
+
+Tests:
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token::exchange_rules::at_the_same_audience_the_child_never_holds_more_than_its_parent`
+- `tatarus-token::exchange_rules::a_scope_string_grants_nothing_at_another_audience`
+
+### DEL-068: Rule 11: no mint toward an external sink for a tainted tree holding sensitive data without approval
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the tree's taint holds both untrusted content and sensitive data, and also when the taint is `Unknown` (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or has only one of the two flags. An internal target is reached even with `Unknown` taint.
+
+**Does not show.** An attached approval: none can be attached yet, so in that state the mint is always refused. Reading the authoritative taint record is an input (`ExchangeContext::taint`).
+
+Tests:
+- `tatarus-token::exchange_rules::an_external_sink_needs_an_approval_once_the_tree_holds_untrusted_content_and_sensitive_data`
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+
+### DEL-069: Rule 11: a destructive tool has its own scope that only an approved token receives
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A request whose scope names any of the scopes the Registry marks destructive at the target is refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target's other scopes are minted.
+
+**Does not show.** A token that carries an approval and so receives the destructive scope: the `approval` claim is never set. The backend or enforcement point that refuses the tool without the scope. Which scopes are destructive is an input (`Target::destructive`).
+
+Tests:
+- `tatarus-token::exchange_rules::a_destructive_scope_needs_an_approval`
+
+### DEL-072: Rule 12: scope strings are never compared or copied across audiences
+
+Partial; security-critical; components at level library.
+
+**Shows.** When the requested audience is not the parent's, the parent's scope plays no part: the oracle property mints exactly when the request is within the ceiling and the policy maximum at the requested audience. A parent holding `hook:send` at one audience does not let a child have `hook:send` at the partner hook, where the tree's ceiling lacks it. Scope is never copied from the parent: a request with no scope is refused (`MalformedScope`).
+
+**Does not show.** The typed grants that rule 12 checks narrowing on (DEL-071). The comparison here is between scope names at one audience.
+
+Tests:
+- `tatarus-token::exchange_rules::a_mint_succeeds_exactly_when_the_scope_is_within_every_bound`
+- `tatarus-token::exchange_rules::a_scope_string_grants_nothing_at_another_audience`
+- `tatarus-token::exchange_rules::scope_must_be_asked_for_and_well_formed`
+
+### DEL-073: A tree may make 200 calls by default
+
+Partial; security-critical; components at level library.
+
+**Shows.** A tree opened without a call budget may make 200 calls. A budget of 200 is accepted, and 0 or 201 is refused. Each mint charges one call, and in a tree with a budget of 2 the third mint is refused (`CallBudgetExhausted`).
+
+**Does not show.** Calls made with a token after it is minted: only mints are charged, and a token can serve several calls in its 60 seconds. Concurrent exchanges against one stored record are not built: `Minted` documents a compare-and-swap, but there is no store.
+
+Tests:
+- `tatarus-token::lib::tree::tests::defaults_are_the_specifications`
+- `tatarus-token::lib::tree::tests::bounds_are_refused_not_clamped`
+- `tatarus-token::exchange_rules::the_call_budget_is_spent_one_mint_at_a_time`
+
+### DEL-074: Rejected alternative: child tokens are not capped at the parent's remaining lifetime
+
+Full; not security-critical; components at level library.
+
+**Shows.** A parent with 5 seconds left yields a child that lives 60 seconds, past the parent's `exp`. What caps a child is the tree's record: its expiry and the session's end (a session ending in 30 seconds gives a 30-second child). Every token stays at most 60 seconds.
+
+Tests:
+- `tatarus-token::exchange_rules::a_child_is_not_capped_at_its_parents_remaining_lifetime`
+- `tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree`
+
+### DEL-075: Hop spending follows what the callee is, never how it is reached
+
+Partial; security-critical; components at level library.
+
+**Shows.** Whether a hop is spent is read only from `Target::kind`, what the Registry says the callee is. The request has no protocol field. An agentic tool server (the summariser in the fixture) spends a hop like an agent and is refused at zero hops. A tool server entry that records nothing for `agentic` is read as agentic, so a missing declaration cannot extend a chain for free.
+
+**Does not show.** The egress enforcement point that refuses a model route or an agent to a server not registered as agentic, and the finding raised against the entry. Those are the other half of "cannot be skipped quietly" and are not built.
+
+Tests:
+- `tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does`
+- `tatarus-token::exchange_rules::at_zero_hops_tools_and_models_remain_and_agents_do_not`
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+
+### DEL-076: An agent callee spends a hop
+
+Partial; security-critical; components at level library.
+
+**Shows.** `CalleeKind::Agent` spends a hop. Each delegation from agent to agent in the example chain lowers `hops_left` by one, and at zero the next one is refused.
+
+**Does not show.** The protocols themselves (A2A, MCP, HTTP) are not modelled, because the kind alone decides. The classification comes from the Registry as an input.
+
+Tests:
+- `tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does`
+- `tatarus-token::exchange_rules::the_hop_budget_ends_a_chain_of_agents`
+
+### DEL-077: A tool server marked agentic: true spends a hop
+
+Partial; security-critical; components at level library.
+
+**Shows.** `CalleeKind::tool_server(Some(true))` is `AgenticToolServer`, which spends a hop. A parent at zero hops is refused toward the agentic summariser tool server (`HopBudgetExhausted`).
+
+**Does not show.** The Registry entry the flag is read from, which is an input.
+
+Tests:
+- `tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does`
+- `tatarus-token::exchange_rules::at_zero_hops_tools_and_models_remain_and_agents_do_not`
+
+### DEL-078: A plain tool server does not spend a hop
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `CalleeKind::tool_server(Some(false))` is `ToolServer`, which spends no hop. With a parent at zero hops, a token for the ERP tool server is minted, and it also has zero hops.
+
+**Does not show.** An entry that records nothing for `agentic` is read as agentic and spends a hop, the same reading `tatarus-registry` gives. So "not marked agentic" here means marked `agentic: false`, which is stricter than one reading of the statement.
+
+Tests:
+- `tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does`
+- `tatarus-token::exchange_rules::at_zero_hops_tools_and_models_remain_and_agents_do_not`
+
+### DEL-079: A model callee does not spend a hop
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `CalleeKind::Model` spends no hop. With a parent at zero hops, a token for the model route is minted, and it also has zero hops.
+
+**Does not show.** Model routes as Registry entries, and the provider's API, are not built. The kind is an input.
+
+Tests:
+- `tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does`
+- `tatarus-token::exchange_rules::at_zero_hops_tools_and_models_remain_and_agents_do_not`
+
 ### DEL-084: Two reviewers sign stateIsolation with the entry's grants
 
 Partial; security-critical; components at level library.
@@ -97,6 +481,53 @@ Tests:
 - `tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads`
 - `tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
+
+### DEL-104: High-assurance mode is required for high-impact routes and for exchanges by delegated agents
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** When only the enforcement point vouched for the actor (`ActorProof::EndpointVouched`), two kinds of exchange are refused with `AgentProofRequired` (reason `proof_required`). The first is an exchange toward a target whose route is high-impact. The second is an exchange by a caller whose parent token already has an actor chain, meaning another agent delegated to it. The same exchanges are minted when the agent proved itself (`ActorProof::AgentProven`).
+
+**Does not show.** The agent's proof itself: a direct exchange over mutual TLS, a DPoP or RFC 9421 proof, and the replay cache. `exchange` takes the kind of proof as an input. Whether a route is high-impact is also an input (`Target::high_assurance`). A parent with an actor chain also identifies a tool server that an agent called, so such a caller must prove itself too. That is stricter than the statement.
+
+Tests:
+- `tatarus-token::exchange_rules::a_high_impact_route_needs_the_agents_own_proof`
+- `tatarus-token::exchange_rules::an_agent_another_agent_delegated_to_must_prove_itself`
+
+### DEL-105: Renewal window: the enforcement point's word is accepted for 15 minutes at most
+
+Partial; security-critical; components at level library.
+
+**Shows.** An exchange the enforcement point vouched for is minted 15 minutes less 1 millisecond after the root, and refused (`AgentProofRequired`) at exactly 15 minutes, in a tree that lives an hour. The tree test writes out the 15 minutes.
+
+**Does not show.** Renewal: a fresh token for a live record without a live parent token is not built, so the window is only exercised on exchange.
+
+Tests:
+- `tatarus-token::exchange_rules::the_renewal_window_closes_after_fifteen_minutes_and_reopens_on_the_agents_proof`
+- `tatarus-token::lib::tree::tests::defaults_are_the_specifications`
+
+### DEL-106: The window opens at the root and reopens each time the agent proves possession itself
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The window is open as soon as the tree opens. An exchange the agent proved at the 15-minute mark reopens it: the record returned with that mint accepts the enforcement point's word again ten minutes later. An exchange the enforcement point vouched for does not reopen it.
+
+**Does not show.** Storage of the last agent-proven time in the txn record (DEL-122). The record is a value the caller keeps.
+
+Tests:
+- `tatarus-token::exchange_rules::the_renewal_window_closes_after_fifteen_minutes_and_reopens_on_the_agents_proof`
+- `tatarus-token::lib::tree::tests::defaults_are_the_specifications`
+
+### DEL-107: When the window closes the next exchange or renewal needs the agent's own proof
+
+Partial; security-critical; components at level library.
+
+**Shows.** Once the window has closed, an exchange the enforcement point vouched for is refused (`AgentProofRequired`), and the same exchange proved by the agent is minted.
+
+**Does not show.** Renewal, which is not built. Only the exchange path is shown.
+
+Tests:
+- `tatarus-token::exchange_rules::the_renewal_window_closes_after_fifteen_minutes_and_reopens_on_the_agents_proof`
 
 ### POL-075: A trust tier runs from 0 to 3
 

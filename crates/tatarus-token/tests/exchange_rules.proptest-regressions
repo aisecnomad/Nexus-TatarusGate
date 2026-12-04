@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2f6a83fd2d8c3d1109db0168f248a8fba02c5ed9d2f69ca19845e057f5181bc6 # shrinks to steps = [(0, 29, false, 1, false, 0)], untrusted_content = false, sensitive_data = false
+cc 792470481d824cd0cefdde8bd6b9afb50bd2be14b74b38a1a59d4b8e1dee6bdc # shrinks to ceiling = 1, policy = 56, held = 1, asked = 56, same_audience = false
+cc 0508b01f3c4345796828dc918ec47820c8c38083882e8bcd5bb3434d2eaac433 # shrinks to ceiling = 52, policy = 1, held = 1, asked = 52, same_audience = false
+cc 79e68378e5fd7a488befcf667656b4be0e2b6aa68ce1afa717ee73786a132750 # shrinks to ceiling = 15, policy = 45, held = 1, asked = 4, same_audience = true
+cc 06ea5053c35e6dd39bdb093914463dffa236dee10e74713d0e3ff30d2d2fb1df # shrinks to steps = [(2, 162, false, 17, false, 0), (2, 246, false, 1, true, 0)], untrusted_content = false, sensitive_data = false
+cc 2b4b84fc6e98331431d51929c6c18b3066c44730e3e2c850129ea77d3882f814 # shrinks to ceiling = 16, policy = 16, held = 32, asked = 16, same_audience = false
+cc d7353cce266e6be93a517e6385d1f13dd4862419e33d2996f9a681c60985e7bd # shrinks to steps = [(3, 103, false, 1, false, 0)], untrusted_content = true, sensitive_data = true

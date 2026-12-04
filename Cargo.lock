@@ -2081,6 +2081,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-token"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-trust"
 version = "0.1.0"
 dependencies = [

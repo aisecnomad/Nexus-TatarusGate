@@ -1,0 +1,1260 @@
+//! The exchange rules of the specification's *Delegation* section, one test
+//! group per rule, and the property that authority only narrows.
+//!
+//! The fixture is the specification's own example: Alice's request reaches the
+//! ERP billing tool through the FinOps coordinator and the reconciliation
+//! agent. The third token it mints is the one the specification lists.
+
+// Integration tests assert with `unwrap` and indexing, which the workspace
+// allows in test code (clippy.toml) but cannot see as test code here, because
+// each file in tests/ is compiled as its own crate.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use proptest::prelude::*;
+use tatarus_core::limits::delegation::{RENEWAL_WINDOW, TOKEN_MAX_TTL};
+use tatarus_core::{
+    BackendName, Jti, PodUid, Reason, ReasonKind, Refusal, ResourceUri, ScopeName, Sha256Digest,
+    SpiffeId, Stage, Subject, TaintFlags, TaintView, Txn, UnixMillis, UserHandle,
+};
+use tatarus_token::{
+    ActorChain, ActorProof, CalleeKind, Caller, Confirmation, DelegationClaims, ExchangeContext,
+    ExchangeError, ExchangeRequest, MAX_ACTOR_DEPTH, Minted, Scope, Target, TreeRecord, TreeSpec,
+    exchange,
+};
+
+/// The example token's `iat`.
+const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
+const ISSUER: &str = "https://tokens.tatarusgate.example";
+
+const COORDINATOR: &str = "https://finops-coordinator.agents.corp.example/a2a";
+const RECONCILER: &str = "https://reconciliation.agents.corp.example/a2a";
+const ERP: &str = "https://erp-billing.tools.corp.example/mcp";
+const PARTNER: &str = "https://hooks.partner.example/inbound";
+const PAYMENTS: &str = "https://payments.tools.corp.example/mcp";
+const SUMMARISER: &str = "https://summariser.tools.corp.example/mcp";
+const MODEL: &str = "https://models.corp.example/v1";
+
+fn uri(s: &str) -> ResourceUri {
+    ResourceUri::parse(s).unwrap()
+}
+
+fn scope(s: &str) -> Scope {
+    Scope::parse(s).unwrap()
+}
+
+fn spiffe(ns: &str, sa: &str) -> SpiffeId {
+    SpiffeId::parse(&format!("spiffe://prod.corp.example/ns/{ns}/sa/{sa}")).unwrap()
+}
+
+fn user() -> Subject {
+    Subject::User(UserHandle::parse("usr_7c1f3a9e5b2d4f08").unwrap())
+}
+
+fn txn() -> Txn {
+    Txn::parse("del-99481a0c-3e12-4b77-88c1-0029a8f71c44").unwrap()
+}
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+/// A workload the Registry knows: its resource, identity and pod.
+#[derive(Clone)]
+struct Workload {
+    spiffe: SpiffeId,
+    entry: BackendName,
+    pod: PodUid,
+    key: Confirmation,
+}
+
+/// Everything the Token Service would have read before an exchange.
+struct World {
+    issuer: ResourceUri,
+    jti: Jti,
+    tree: TreeRecord,
+    registry: BTreeMap<ResourceUri, (Workload, Target)>,
+    taint: TaintView,
+    revoked: bool,
+}
+
+/// One Registry row: resource, namespace, service account (also the entry's
+/// name), kind, policy maximum and the destructive scopes. The payments tool
+/// is the high-impact route and the partner hook the external sink.
+type Row = (
+    &'static str,
+    &'static str,
+    &'static str,
+    CalleeKind,
+    &'static str,
+    &'static str,
+);
+
+const ROWS: [Row; 7] = [
+    (
+        COORDINATOR,
+        "agents",
+        "finops-coordinator",
+        CalleeKind::Agent,
+        "agent:invoke",
+        "",
+    ),
+    (
+        RECONCILER,
+        "agents",
+        "reconciliation-agent",
+        CalleeKind::Agent,
+        "agent:invoke",
+        "",
+    ),
+    (
+        ERP,
+        "tools",
+        "erp-billing",
+        CalleeKind::ToolServer,
+        "ledger:read ledger:write ledger:delete",
+        "ledger:delete",
+    ),
+    (
+        PARTNER,
+        "egress",
+        "partner-hooks",
+        CalleeKind::ToolServer,
+        "hook:send",
+        "",
+    ),
+    (
+        PAYMENTS,
+        "tools",
+        "payments",
+        CalleeKind::ToolServer,
+        "payment:create",
+        "",
+    ),
+    (
+        SUMMARISER,
+        "tools",
+        "summariser",
+        CalleeKind::AgenticToolServer,
+        "summary:create",
+        "",
+    ),
+    (
+        MODEL,
+        "models",
+        "gateway",
+        CalleeKind::Model,
+        "model:infer",
+        "",
+    ),
+];
+
+impl World {
+    fn new() -> Self {
+        Self::with_spec(|_| {})
+    }
+
+    fn with_spec(edit: impl FnOnce(&mut TreeSpec)) -> Self {
+        let mut registry = BTreeMap::new();
+        let mut targets = BTreeMap::new();
+        for (i, (resource, ns, sa, kind, max, destructive)) in ROWS.into_iter().enumerate() {
+            let byte = u8::try_from(i).unwrap() + 1;
+            let pod = if sa == "reconciliation-agent" {
+                "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33".to_owned()
+            } else {
+                format!("{sa}-7d9f")
+            };
+            let workload = Workload {
+                spiffe: spiffe(ns, sa),
+                entry: BackendName::parse(sa).unwrap(),
+                pod: PodUid::parse(&pod).unwrap(),
+                key: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([byte; 32])),
+            };
+            let target = Target {
+                resource: uri(resource),
+                kind,
+                policy_max: scope(max),
+                destructive: destructive
+                    .split(' ')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| ScopeName::parse(s).unwrap())
+                    .collect(),
+                high_assurance: resource == PAYMENTS,
+                external_sink: resource == PARTNER,
+            };
+            targets.insert(uri(resource), scope(max));
+            registry.insert(uri(resource), (workload, target));
+        }
+        let mut spec = TreeSpec {
+            txn: txn(),
+            sub: user(),
+            session_ends_at: Some(NOW.plus(secs(8 * 3600))),
+            lifetime: None,
+            targets,
+            hop_budget: None,
+            call_budget: None,
+        };
+        edit(&mut spec);
+        Self {
+            issuer: uri(ISSUER),
+            jti: Jti::parse("0b6e2a51-7c3d-4f18-9a2e-5d4c3b2a1f00").unwrap(),
+            tree: TreeRecord::open(spec, NOW).unwrap(),
+            registry,
+            taint: TaintView::Known(TaintFlags::CLEAN),
+            revoked: false,
+        }
+    }
+
+    fn workload(&self, resource: &str) -> &Workload {
+        &self.registry[&uri(resource)].0
+    }
+
+    fn target(&self, resource: &str) -> &Target {
+        &self.registry[&uri(resource)].1
+    }
+
+    /// The registered workload at `resource`, as the Token Service would
+    /// verify it calling in.
+    fn caller(&self, resource: &str, proof: ActorProof) -> Caller {
+        let w = self.workload(resource);
+        Caller {
+            spiffe_id: w.spiffe.clone(),
+            entry: Some(w.entry.clone()),
+            pod_uid: w.pod.clone(),
+            key: Some(w.key),
+            proof,
+        }
+    }
+
+    /// The root token the edge asked for on Alice's behalf, presented to the
+    /// coordinator.
+    fn root(&self) -> DelegationClaims {
+        DelegationClaims {
+            iss: self.issuer.clone(),
+            sub: user(),
+            client_id: BackendName::parse("edge-gateway").unwrap(),
+            aud: uri(COORDINATOR),
+            iat: NOW.as_secs(),
+            exp: NOW.as_secs() + 60,
+            jti: Jti::parse("5a0c9e14-2b7f-4d63-8e1a-3f6b2c9d8e70").unwrap(),
+            txn: txn(),
+            scope: scope("agent:invoke"),
+            hops_left: self.tree.hop_budget(),
+            pod_uid: PodUid::parse("edge-gateway-4c2a").unwrap(),
+            cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0xE0; 32])),
+            act: None,
+            approval: None,
+        }
+    }
+
+    /// Runs one exchange with the context the Token Service would build.
+    fn run(
+        &self,
+        caller: &Caller,
+        parent: &DelegationClaims,
+        request: &ExchangeRequest,
+        now: UnixMillis,
+    ) -> Result<Minted, ExchangeError> {
+        let target = match request.resources.as_slice() {
+            [one] => ResourceUri::parse(one)
+                .ok()
+                .and_then(|r| self.registry.get(&r))
+                .map(|(_, t)| t),
+            _ => None,
+        };
+        let ctx = ExchangeContext {
+            issuer: &self.issuer,
+            jti: &self.jti,
+            caller,
+            audience_identity: self.registry.get(&parent.aud).map(|(w, _)| &w.spiffe),
+            target,
+            tree: &self.tree,
+            taint: self.taint,
+            revoked: self.revoked,
+        };
+        exchange(parent, request, &ctx, now)
+    }
+
+    /// The coordinator delegating to the reconciler, in default mode.
+    fn to_reconciler(&self) -> DelegationClaims {
+        let caller = self.caller(COORDINATOR, ActorProof::EndpointVouched);
+        let minted = self.run(&caller, &self.root(), &ask(RECONCILER, "agent:invoke"), NOW);
+        minted.unwrap().claims
+    }
+}
+
+fn ask(resource: &str, scope: &str) -> ExchangeRequest {
+    ExchangeRequest {
+        resources: vec![resource.to_owned()],
+        scope: Some(scope.to_owned()),
+        lifetime: None,
+    }
+}
+
+fn refused(result: Result<Minted, ExchangeError>) -> ExchangeError {
+    result.err().unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// The specification's example, end to end.
+
+#[test]
+fn the_specifications_example_chain_is_minted() {
+    let world = World::new();
+
+    // Hop 1: the coordinator delegates to the reconciler, an agent, in
+    // default mode. One hop is spent.
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let first = world
+        .run(
+            &coordinator,
+            &world.root(),
+            &ask(RECONCILER, "agent:invoke"),
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(first.claims.hops_left, 1);
+    assert_eq!(
+        first.claims.act,
+        Some(ActorChain::new(spiffe("agents", "finops-coordinator")))
+    );
+    assert_eq!(first.tree.calls_made(), 1);
+
+    // Hop 2: the reconciler, delegated to by an agent, proves itself and
+    // calls the ERP tool. A tool server spends no hop.
+    let world = World {
+        tree: first.tree,
+        ..world
+    };
+    let reconciler = world.caller(RECONCILER, ActorProof::AgentProven);
+    let second = world
+        .run(&reconciler, &first.claims, &ask(ERP, "ledger:read"), NOW)
+        .unwrap();
+    let claims = &second.claims;
+
+    assert_eq!(claims.iss, uri(ISSUER));
+    assert_eq!(claims.sub, user());
+    assert_eq!(claims.client_id.as_str(), "reconciliation-agent");
+    assert_eq!(claims.aud, uri(ERP));
+    assert_eq!(claims.iat, 1_795_478_400);
+    assert_eq!(claims.exp, 1_795_478_460);
+    assert_eq!(claims.txn, txn());
+    assert_eq!(claims.scope.to_claim(), "ledger:read");
+    assert_eq!(claims.hops_left, 1);
+    assert_eq!(
+        claims.pod_uid.as_str(),
+        "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c33"
+    );
+    assert_eq!(claims.cnf, world.workload(RECONCILER).key);
+    let actors: Vec<&str> = claims
+        .act
+        .as_ref()
+        .unwrap()
+        .actors()
+        .map(SpiffeId::as_str)
+        .collect();
+    assert_eq!(
+        actors,
+        [
+            "spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent",
+            "spiffe://prod.corp.example/ns/agents/sa/finops-coordinator",
+        ]
+    );
+    assert_eq!(claims.approval, None);
+    assert_eq!(second.tree.calls_made(), 2);
+}
+
+#[test]
+fn the_input_tree_is_never_changed() {
+    let world = World::new();
+    let before = world.tree.clone();
+    let caller = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let minted = world
+        .run(
+            &caller,
+            &world.root(),
+            &ask(RECONCILER, "agent:invoke"),
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(world.tree, before);
+    assert_eq!(minted.tree.calls_made(), before.calls_made() + 1);
+}
+
+// ---------------------------------------------------------------------------
+// Rule 2: only the audience exchanges (confused deputy, stolen token).
+
+#[test]
+fn only_the_audience_exchanges() {
+    let world = World::new();
+    let root = world.root();
+
+    // The reconciler holds a copy of the coordinator's token.
+    let sibling = world.caller(RECONCILER, ActorProof::AgentProven);
+    assert_eq!(
+        refused(world.run(&sibling, &root, &ask(ERP, "ledger:read"), NOW)),
+        ExchangeError::NotAudience
+    );
+
+    // The same service account name in another namespace is another caller.
+    let mut lookalike = world.caller(COORDINATOR, ActorProof::AgentProven);
+    lookalike.spiffe_id = spiffe("sandbox", "finops-coordinator");
+    assert_eq!(
+        refused(world.run(&lookalike, &root, &ask(RECONCILER, "agent:invoke"), NOW)),
+        ExchangeError::NotAudience
+    );
+
+    // An audience the Registry does not know has no one who may exchange.
+    let mut orphan = root.clone();
+    orphan.aud = uri("https://retired.agents.corp.example/a2a");
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    assert_eq!(
+        refused(world.run(&coordinator, &orphan, &ask(RECONCILER, "agent:invoke"), NOW)),
+        ExchangeError::NotAudience
+    );
+}
+
+#[test]
+fn a_caller_that_is_not_the_audience_learns_nothing_about_the_tree() {
+    let mut world = World::new();
+    world.revoked = true;
+    world.tree.suspend();
+    let sibling = world.caller(RECONCILER, ActorProof::AgentProven);
+    let error = refused(world.run(&sibling, &world.root(), &ask(ERP, "ledger:read"), NOW));
+    assert_eq!(error, ExchangeError::NotAudience);
+    assert_eq!(error.reason(), Reason::InvalidToken);
+}
+
+#[test]
+fn an_unregistered_caller_is_refused_first() {
+    let world = World::new();
+    let mut caller = world.caller(COORDINATOR, ActorProof::AgentProven);
+    caller.entry = None;
+    let error = refused(world.run(
+        &caller,
+        &world.root(),
+        &ask(RECONCILER, "agent:invoke"),
+        NOW,
+    ));
+    assert_eq!(error, ExchangeError::CallerNotRegistered);
+    assert_eq!(error.oauth_error(), "invalid_client");
+    assert_eq!(error.reason(), Reason::Unauthenticated);
+}
+
+// ---------------------------------------------------------------------------
+// Rule 7: live lineage, and the parent token itself.
+
+#[test]
+fn nothing_is_minted_for_a_revoked_suspended_or_ended_tree() {
+    let coordinator = |w: &World| w.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let request = ask(RECONCILER, "agent:invoke");
+
+    let mut world = World::new();
+    world.revoked = true;
+    let error = refused(world.run(&coordinator(&world), &world.root(), &request, NOW));
+    assert_eq!(error, ExchangeError::Revoked);
+
+    let mut world = World::new();
+    world.tree.suspend();
+    let error = refused(world.run(&coordinator(&world), &world.root(), &request, NOW));
+    assert_eq!(error, ExchangeError::TreeSuspended);
+
+    // The tree's own lifetime (15 minutes by default) has run out, though
+    // the session has not. The parent is fresh, so only the tree is at fault.
+    let world = World::new();
+    let later = world.tree.expires_at();
+    let mut parent = world.root();
+    parent.iat = later.as_secs();
+    parent.exp = later.as_secs() + 60;
+    let error = refused(world.run(&coordinator(&world), &parent, &request, later));
+    assert_eq!(error, ExchangeError::TreeEnded);
+}
+
+#[test]
+fn a_parent_of_another_tree_or_subject_is_refused() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let request = ask(RECONCILER, "agent:invoke");
+
+    let mut parent = world.root();
+    parent.txn = Txn::parse("del-11111111-2222-4333-8444-555555555555").unwrap();
+    assert_eq!(
+        refused(world.run(&coordinator, &parent, &request, NOW)),
+        ExchangeError::WrongTree
+    );
+
+    let mut parent = world.root();
+    parent.sub = Subject::User(UserHandle::parse("usr_0000000000000bad").unwrap());
+    assert_eq!(
+        refused(world.run(&coordinator, &parent, &request, NOW)),
+        ExchangeError::WrongTree
+    );
+}
+
+#[test]
+fn an_expired_parent_is_refused_at_its_exp_and_not_before() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let request = ask(RECONCILER, "agent:invoke");
+    let exp = UnixMillis::from_secs(world.root().exp);
+    assert!(
+        world
+            .run(
+                &coordinator,
+                &world.root(),
+                &request,
+                exp.minus(Duration::from_millis(1))
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        refused(world.run(&coordinator, &world.root(), &request, exp)),
+        ExchangeError::ParentExpired
+    );
+}
+
+#[test]
+fn a_parent_these_rules_could_not_have_minted_is_refused() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let request = ask(RECONCILER, "agent:invoke");
+    let edits: [fn(&mut DelegationClaims); 5] = [
+        |p| p.iss = uri("https://tokens.elsewhere.example"),
+        |p| p.exp = p.iat + 61,
+        |p| p.iat = p.exp,
+        |p| p.iat = p.exp + 1,
+        |p| p.hops_left = 3,
+    ];
+    for edit in edits {
+        let mut parent = world.root();
+        edit(&mut parent);
+        assert_eq!(
+            refused(world.run(&coordinator, &parent, &request, NOW)),
+            ExchangeError::ParentOutOfBounds,
+            "{parent:?}"
+        );
+    }
+}
+
+#[test]
+fn a_removed_audience_cannot_delegate_onward() {
+    let mut world = World::new();
+    let reconciler_token = world.to_reconciler();
+    world.tree.narrow_target(&uri(RECONCILER), None).unwrap();
+    let reconciler = world.caller(RECONCILER, ActorProof::AgentProven);
+    assert_eq!(
+        refused(world.run(
+            &reconciler,
+            &reconciler_token,
+            &ask(ERP, "ledger:read"),
+            NOW
+        )),
+        ExchangeError::ParentAudienceRemoved
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Rule 5: a tree that a user started never outlives the user's session.
+
+#[test]
+fn the_identity_providers_logout_ends_the_tree() {
+    let mut world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let request = ask(RECONCILER, "agent:invoke");
+
+    world.tree.end_session(NOW.plus(secs(30)));
+    let minted = world
+        .run(&coordinator, &world.root(), &request, NOW)
+        .unwrap();
+    assert_eq!(
+        minted.claims.exp,
+        NOW.as_secs() + 30,
+        "capped at the session's end"
+    );
+
+    world.tree.end_session(NOW.plus(Duration::from_millis(500)));
+    assert_eq!(
+        refused(world.run(&coordinator, &world.root(), &request, NOW)),
+        ExchangeError::TreeEnded,
+        "less than a second left"
+    );
+
+    world.tree.end_session(NOW);
+    assert_eq!(
+        refused(world.run(&coordinator, &world.root(), &request, NOW)),
+        ExchangeError::TreeEnded
+    );
+}
+
+#[test]
+fn a_token_lives_sixty_seconds_at_most() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let mut request = ask(RECONCILER, "agent:invoke");
+    for (asked, expected) in [
+        (None, 60),
+        (Some(secs(30)), 30),
+        (Some(secs(3600)), 60),
+        (Some(secs(1)), 1),
+    ] {
+        request.lifetime = asked;
+        let claims = world
+            .run(&coordinator, &world.root(), &request, NOW)
+            .unwrap()
+            .claims;
+        assert_eq!(claims.exp - claims.iat, expected, "{asked:?}");
+    }
+    for asked in [Duration::ZERO, Duration::from_millis(999)] {
+        request.lifetime = Some(asked);
+        assert_eq!(
+            refused(world.run(&coordinator, &world.root(), &request, NOW)),
+            ExchangeError::MalformedLifetime
+        );
+    }
+}
+
+#[test]
+fn a_child_is_not_capped_at_its_parents_remaining_lifetime() {
+    // The specification rejected that cap: it would end every tree within
+    // two minutes. The tree's record bounds the child instead.
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let mut parent = world.root();
+    parent.exp = NOW.as_secs() + 5;
+    let claims = world
+        .run(&coordinator, &parent, &ask(RECONCILER, "agent:invoke"), NOW)
+        .unwrap()
+        .claims;
+    assert_eq!(claims.exp, NOW.as_secs() + 60);
+    assert!(claims.exp > parent.exp);
+}
+
+// ---------------------------------------------------------------------------
+// Rule 3: a single target.
+
+#[test]
+fn exactly_one_canonical_resource_the_tree_may_reach() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let root = world.root();
+    let with = |resources: &[&str]| ExchangeRequest {
+        resources: resources.iter().map(|&r| r.to_owned()).collect(),
+        scope: Some("agent:invoke".to_owned()),
+        lifetime: None,
+    };
+    let bad: [&[&str]; 6] = [
+        &[],
+        &[RECONCILER, RECONCILER],
+        &[RECONCILER, ERP],
+        &["https://reconciliation.agents.corp.example/a2a/"],
+        &["https://Reconciliation.agents.corp.example/a2a"],
+        &["https://reconciliation.agents.corp.example:443/a2a"],
+    ];
+    for resources in bad {
+        let error = refused(world.run(&coordinator, &root, &with(resources), NOW));
+        assert_eq!(error, ExchangeError::InvalidTarget, "{resources:?}");
+        assert_eq!(error.oauth_error(), "invalid_target");
+    }
+
+    // A target the Registry knows but the tree may not reach.
+    let world = World::with_spec(|spec| {
+        spec.targets.remove(&uri(RECONCILER));
+    });
+    assert_eq!(
+        refused(world.run(&coordinator, &root, &ask(RECONCILER, "agent:invoke"), NOW)),
+        ExchangeError::InvalidTarget
+    );
+}
+
+#[test]
+fn the_registry_record_must_be_for_the_resource_asked_for() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let ctx = ExchangeContext {
+        issuer: &world.issuer,
+        jti: &world.jti,
+        caller: &coordinator,
+        audience_identity: Some(&world.workload(COORDINATOR).spiffe),
+        target: Some(world.target(ERP)),
+        tree: &world.tree,
+        taint: world.taint,
+        revoked: false,
+    };
+    assert_eq!(
+        exchange(&world.root(), &ask(RECONCILER, "agent:invoke"), &ctx, NOW),
+        Err(ExchangeError::InvalidTarget)
+    );
+    let ctx = ExchangeContext {
+        target: None,
+        ..ctx
+    };
+    assert_eq!(
+        exchange(&world.root(), &ask(RECONCILER, "agent:invoke"), &ctx, NOW),
+        Err(ExchangeError::InvalidTarget)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Rule 6: what spends a hop.
+
+#[test]
+fn agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does() {
+    assert!(CalleeKind::Agent.spends_hop());
+    assert!(CalleeKind::AgenticToolServer.spends_hop());
+    assert!(!CalleeKind::ToolServer.spends_hop());
+    assert!(!CalleeKind::Model.spends_hop());
+    assert_eq!(CalleeKind::tool_server(Some(false)), CalleeKind::ToolServer);
+    assert_eq!(
+        CalleeKind::tool_server(Some(true)),
+        CalleeKind::AgenticToolServer
+    );
+    assert_eq!(CalleeKind::tool_server(None), CalleeKind::AgenticToolServer);
+}
+
+#[test]
+fn at_zero_hops_tools_and_models_remain_and_agents_do_not() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    let mut parent = world.root();
+    parent.hops_left = 0;
+    for (resource, scope) in [(RECONCILER, "agent:invoke"), (SUMMARISER, "summary:create")] {
+        let error = refused(world.run(&coordinator, &parent, &ask(resource, scope), NOW));
+        assert_eq!(error, ExchangeError::HopBudgetExhausted, "{resource}");
+        assert_eq!(error.reason(), Reason::HopBudgetExhausted);
+    }
+    for (resource, scope) in [(ERP, "ledger:read"), (MODEL, "model:infer")] {
+        let claims = world
+            .run(&coordinator, &parent, &ask(resource, scope), NOW)
+            .unwrap()
+            .claims;
+        assert_eq!(claims.hops_left, 0, "{resource}");
+    }
+}
+
+#[test]
+fn the_hop_budget_ends_a_chain_of_agents() {
+    // Coordinator to reconciler to coordinator: two agents, two hops, and
+    // the third delegation to an agent is refused.
+    let world = World::new();
+    let first = world.to_reconciler();
+    assert_eq!(first.hops_left, 1);
+    let reconciler = world.caller(RECONCILER, ActorProof::AgentProven);
+    let second = world
+        .run(&reconciler, &first, &ask(COORDINATOR, "agent:invoke"), NOW)
+        .unwrap()
+        .claims;
+    assert_eq!(second.hops_left, 0);
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    assert_eq!(
+        refused(world.run(&coordinator, &second, &ask(RECONCILER, "agent:invoke"), NOW)),
+        ExchangeError::HopBudgetExhausted
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Rules 4, 9 and 12: scope only narrows, and only at one audience.
+
+#[test]
+fn scope_must_be_asked_for_and_well_formed() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    let mut request = ask(ERP, "ledger:read");
+    for text in [
+        None,
+        Some(""),
+        Some("ledger:read  ledger:write"),
+        Some("Ledger:read"),
+        Some("ledger:read ledger:read"),
+    ] {
+        request.scope = text.map(str::to_owned);
+        let error = refused(world.run(&coordinator, &world.root(), &request, NOW));
+        assert_eq!(error, ExchangeError::MalformedScope, "{text:?}");
+        assert_eq!(error.oauth_error(), "invalid_scope");
+    }
+}
+
+#[test]
+fn scope_never_passes_the_trees_ceiling_or_the_policy_maximum() {
+    // The tree may only read the ledger, though policy would allow writing.
+    let world = World::with_spec(|spec| {
+        spec.targets.insert(uri(ERP), scope("ledger:read"));
+    });
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    let error = refused(world.run(&coordinator, &world.root(), &ask(ERP, "ledger:write"), NOW));
+    assert_eq!(error, ExchangeError::ScopeTooWide);
+    assert_eq!(error.reason(), Reason::InsufficientScope);
+
+    // Policy allows only reading, though the tree's ceiling has more.
+    let mut world = World::new();
+    world.registry.get_mut(&uri(ERP)).unwrap().1.policy_max = scope("ledger:read");
+    let error = refused(world.run(&coordinator, &world.root(), &ask(ERP, "ledger:write"), NOW));
+    assert_eq!(error, ExchangeError::ScopeTooWide);
+
+    // A ceiling narrowed after the root binds every later exchange.
+    let mut world = World::new();
+    world
+        .tree
+        .narrow_target(&uri(ERP), Some(scope("ledger:read")))
+        .unwrap();
+    let error = refused(world.run(&coordinator, &world.root(), &ask(ERP, "ledger:write"), NOW));
+    assert_eq!(error, ExchangeError::ScopeTooWide);
+}
+
+#[test]
+fn at_the_same_audience_the_child_never_holds_more_than_its_parent() {
+    let world = World::new();
+    let mut parent = world.root();
+    parent.aud = uri(ERP);
+    parent.scope = scope("ledger:read");
+    let erp = world.caller(ERP, ActorProof::AgentProven);
+    assert_eq!(
+        refused(world.run(&erp, &parent, &ask(ERP, "ledger:read ledger:write"), NOW)),
+        ExchangeError::ScopeTooWide
+    );
+    assert!(
+        world
+            .run(&erp, &parent, &ask(ERP, "ledger:read"), NOW)
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_scope_string_grants_nothing_at_another_audience() {
+    // The coordinator's own token happens to say `hook:send`. At the partner
+    // hook the tree's ceiling is what counts, and there it is absent.
+    let world = World::with_spec(|spec| {
+        spec.targets.insert(uri(PARTNER), scope("hook:ping"));
+    });
+    let mut parent = world.root();
+    parent.scope = scope("hook:send");
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    assert_eq!(
+        refused(world.run(&coordinator, &parent, &ask(PARTNER, "hook:send"), NOW)),
+        ExchangeError::ScopeTooWide
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Rule 11: approvals are checked at the mint. None can be attached yet.
+
+#[test]
+fn a_destructive_scope_needs_an_approval() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    for text in ["ledger:delete", "ledger:read ledger:delete"] {
+        let error = refused(world.run(&coordinator, &world.root(), &ask(ERP, text), NOW));
+        assert_eq!(error, ExchangeError::ApprovalRequired, "{text}");
+        assert_eq!(error.reason(), Reason::ApprovalRequired);
+        assert_eq!(error.oauth_error(), "invalid_scope");
+    }
+    assert!(
+        world
+            .run(
+                &coordinator,
+                &world.root(),
+                &ask(ERP, "ledger:read ledger:write"),
+                NOW
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn an_external_sink_needs_an_approval_once_the_tree_holds_untrusted_content_and_sensitive_data() {
+    let mut world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    let to_sink = ask(PARTNER, "hook:send");
+    let flags = |untrusted_content, sensitive_data| TaintFlags {
+        untrusted_content,
+        sensitive_data,
+    };
+    for (taint, allowed) in [
+        (TaintView::Known(flags(false, false)), true),
+        (TaintView::Known(flags(true, false)), true),
+        (TaintView::Known(flags(false, true)), true),
+        (TaintView::Known(flags(true, true)), false),
+        (TaintView::Unknown, false),
+    ] {
+        world.taint = taint;
+        let result = world.run(&coordinator, &world.root(), &to_sink, NOW);
+        if allowed {
+            assert!(result.is_ok(), "{taint:?}");
+        } else {
+            assert_eq!(
+                refused(result),
+                ExchangeError::ApprovalRequired,
+                "{taint:?}"
+            );
+        }
+    }
+    // Missing taint means tainted, but the rule is about sinks: an internal
+    // tool is still reachable.
+    world.taint = TaintView::Unknown;
+    assert!(
+        world
+            .run(&coordinator, &world.root(), &ask(ERP, "ledger:read"), NOW)
+            .is_ok()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Rule 8: key binding.
+
+#[test]
+fn an_unbound_token_is_never_issued() {
+    let world = World::new();
+    let mut coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    coordinator.key = None;
+    let error = refused(world.run(
+        &coordinator,
+        &world.root(),
+        &ask(RECONCILER, "agent:invoke"),
+        NOW,
+    ));
+    assert_eq!(error, ExchangeError::NoKeyToBind);
+    assert_eq!(error.reason(), Reason::ProofRequired);
+
+    let dpop = Confirmation::DpopThumbprint(Sha256Digest::from_bytes([0xD0; 32]));
+    coordinator.key = Some(dpop);
+    let claims = world
+        .run(
+            &coordinator,
+            &world.root(),
+            &ask(RECONCILER, "agent:invoke"),
+            NOW,
+        )
+        .unwrap()
+        .claims;
+    assert_eq!(claims.cnf, dpop);
+}
+
+// ---------------------------------------------------------------------------
+// Rule 1: actor pinning.
+
+#[test]
+fn the_actor_chain_is_bounded() {
+    let world = World::new();
+    let actors: Vec<SpiffeId> = (0..MAX_ACTOR_DEPTH)
+        .map(|i| spiffe("agents", &format!("a{i}")))
+        .collect();
+    let mut parent = world.root();
+    parent.act = Some(ActorChain::from_actors(actors).unwrap());
+    let coordinator = world.caller(COORDINATOR, ActorProof::AgentProven);
+    let error = refused(world.run(&coordinator, &parent, &ask(ERP, "ledger:read"), NOW));
+    assert_eq!(error, ExchangeError::ChainTooDeep);
+    assert_eq!(error.reason(), Reason::PolicyDenied);
+}
+
+// ---------------------------------------------------------------------------
+// Default and high-assurance modes.
+
+#[test]
+fn a_high_impact_route_needs_the_agents_own_proof() {
+    let world = World::new();
+    let request = ask(PAYMENTS, "payment:create");
+    let vouched = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let error = refused(world.run(&vouched, &world.root(), &request, NOW));
+    assert_eq!(error, ExchangeError::AgentProofRequired);
+    assert_eq!(error.reason(), Reason::ProofRequired);
+    let proven = world.caller(COORDINATOR, ActorProof::AgentProven);
+    assert!(world.run(&proven, &world.root(), &request, NOW).is_ok());
+}
+
+#[test]
+fn an_agent_another_agent_delegated_to_must_prove_itself() {
+    let world = World::new();
+    let from_coordinator = world.to_reconciler();
+    let vouched = world.caller(RECONCILER, ActorProof::EndpointVouched);
+    assert_eq!(
+        refused(world.run(&vouched, &from_coordinator, &ask(ERP, "ledger:read"), NOW)),
+        ExchangeError::AgentProofRequired
+    );
+}
+
+#[test]
+fn the_renewal_window_closes_after_fifteen_minutes_and_reopens_on_the_agents_proof() {
+    let world = World::with_spec(|spec| spec.lifetime = Some(secs(3600)));
+    let request = ask(ERP, "ledger:read");
+    let at = |t: UnixMillis| {
+        let mut parent = world.root();
+        parent.iat = t.as_secs();
+        parent.exp = t.as_secs() + 60;
+        parent
+    };
+
+    let edge = NOW.plus(RENEWAL_WINDOW).minus(Duration::from_millis(1));
+    let vouched = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let minted = world.run(&vouched, &at(edge), &request, edge).unwrap();
+    // An enforcement point's word does not reopen the window.
+    assert!(!minted.tree.renewal_window_open(NOW.plus(RENEWAL_WINDOW)));
+
+    let closed = NOW.plus(RENEWAL_WINDOW);
+    assert_eq!(
+        refused(world.run(&vouched, &at(closed), &request, closed)),
+        ExchangeError::AgentProofRequired
+    );
+
+    // The agent proves itself once; the window reopens from then.
+    let proven = world.caller(COORDINATOR, ActorProof::AgentProven);
+    let minted = world.run(&proven, &at(closed), &request, closed).unwrap();
+    assert!(minted.tree.renewal_window_open(closed));
+    let world = World {
+        tree: minted.tree,
+        ..world
+    };
+    let later = closed.plus(secs(600));
+    let mut parent = world.root();
+    parent.iat = later.as_secs();
+    parent.exp = later.as_secs() + 60;
+    assert!(world.run(&vouched, &parent, &request, later).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// The call budget.
+
+#[test]
+fn the_call_budget_is_spent_one_mint_at_a_time() {
+    let mut world = World::with_spec(|spec| spec.call_budget = Some(2));
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let request = ask(ERP, "ledger:read");
+    for remaining in [1, 0] {
+        let minted = world
+            .run(&coordinator, &world.root(), &request, NOW)
+            .unwrap();
+        assert_eq!(minted.tree.remaining_calls(), remaining);
+        world.tree = minted.tree;
+    }
+    let error = refused(world.run(&coordinator, &world.root(), &request, NOW));
+    assert_eq!(error, ExchangeError::CallBudgetExhausted);
+    assert_eq!(error.reason(), Reason::CallBudgetExhausted);
+}
+
+// ---------------------------------------------------------------------------
+// What a caller is told.
+
+const ALL_ERRORS: [ExchangeError; 19] = [
+    ExchangeError::Revoked,
+    ExchangeError::WrongTree,
+    ExchangeError::TreeEnded,
+    ExchangeError::TreeSuspended,
+    ExchangeError::ParentExpired,
+    ExchangeError::ParentOutOfBounds,
+    ExchangeError::ParentAudienceRemoved,
+    ExchangeError::CallBudgetExhausted,
+    ExchangeError::CallerNotRegistered,
+    ExchangeError::NotAudience,
+    ExchangeError::AgentProofRequired,
+    ExchangeError::NoKeyToBind,
+    ExchangeError::InvalidTarget,
+    ExchangeError::MalformedScope,
+    ExchangeError::ScopeTooWide,
+    ExchangeError::ApprovalRequired,
+    ExchangeError::HopBudgetExhausted,
+    ExchangeError::ChainTooDeep,
+    ExchangeError::MalformedLifetime,
+];
+
+#[test]
+fn every_refusal_maps_to_one_reason_and_one_oauth_code() {
+    use ExchangeError as E;
+    let expected = |e: ExchangeError| -> (Reason, &'static str) {
+        match e {
+            E::Revoked => (Reason::Revoked, "invalid_request"),
+            E::WrongTree => (Reason::InvalidToken, "invalid_request"),
+            E::TreeEnded => (Reason::TreeExpired, "invalid_request"),
+            E::TreeSuspended => (Reason::TreeSuspended, "invalid_request"),
+            E::ParentExpired => (Reason::InvalidToken, "invalid_request"),
+            E::ParentOutOfBounds => (Reason::InvalidToken, "invalid_request"),
+            E::ParentAudienceRemoved => (Reason::InvalidToken, "invalid_request"),
+            E::CallBudgetExhausted => (Reason::CallBudgetExhausted, "invalid_request"),
+            E::CallerNotRegistered => (Reason::Unauthenticated, "invalid_client"),
+            E::NotAudience => (Reason::InvalidToken, "invalid_request"),
+            E::AgentProofRequired => (Reason::ProofRequired, "invalid_request"),
+            E::NoKeyToBind => (Reason::ProofRequired, "invalid_request"),
+            E::InvalidTarget => (Reason::InvalidTarget, "invalid_target"),
+            E::MalformedScope => (Reason::MalformedRequest, "invalid_scope"),
+            E::ScopeTooWide => (Reason::InsufficientScope, "invalid_scope"),
+            E::ApprovalRequired => (Reason::ApprovalRequired, "invalid_scope"),
+            E::HopBudgetExhausted => (Reason::HopBudgetExhausted, "invalid_target"),
+            E::ChainTooDeep => (Reason::PolicyDenied, "invalid_request"),
+            E::MalformedLifetime => (Reason::MalformedRequest, "invalid_request"),
+        }
+    };
+    for error in ALL_ERRORS {
+        assert_eq!(
+            (error.reason(), error.oauth_error()),
+            expected(error),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_is_never_an_outage_and_carries_only_its_reason() {
+    for error in ALL_ERRORS {
+        let kind = error.reason().kind();
+        assert!(
+            !matches!(kind, ReasonKind::Outage | ReasonKind::OutcomeUnknown),
+            "{error:?} must not read as an outage"
+        );
+        let refusal = error.refusal(Stage::VerifyTokens);
+        assert_eq!(refusal, Refusal::new(error.reason(), Stage::VerifyTokens));
+        assert_eq!(refusal.trace_id, None);
+        assert_eq!(refusal.operation_id, None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authority only narrows.
+
+const NAMES: [&str; 6] = ["a:read", "a:write", "a:list", "b:read", "b:write", "c:run"];
+
+/// The scope made of the names whose bit is set in `mask`, or `None` for no
+/// names.
+fn subset(mask: u8) -> Option<Scope> {
+    let names: Vec<ScopeName> = NAMES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+        .map(|(_, n)| ScopeName::parse(n).unwrap())
+        .collect();
+    Scope::from_names(names).ok()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// The oracle: a mint succeeds exactly when the scope asked for is within
+    /// the tree's ceiling, the policy maximum and, at the parent's own
+    /// audience, the parent's scope. Never more, and never less.
+    #[test]
+    fn a_mint_succeeds_exactly_when_the_scope_is_within_every_bound(
+        ceiling in 1u8..64,
+        policy in 1u8..64,
+        held in 1u8..64,
+        asked in 1u8..64,
+        same_audience in any::<bool>(),
+    ) {
+        let (ceiling, policy, held, asked) =
+            (subset(ceiling).unwrap(), subset(policy).unwrap(), subset(held).unwrap(), subset(asked).unwrap());
+        let here = uri("https://here.tools.corp.example/mcp");
+        let there = uri("https://there.tools.corp.example/mcp");
+        let requested = if same_audience { &here } else { &there };
+        let mut world = World::with_spec(|spec| {
+            spec.targets.insert(here.clone(), subset(63).unwrap());
+            spec.targets.insert(requested.clone(), ceiling.clone());
+        });
+        let workload = world.workload(ERP).clone();
+        let target = |resource: &ResourceUri| Target {
+            resource: resource.clone(),
+            kind: CalleeKind::ToolServer,
+            policy_max: policy.clone(),
+            destructive: BTreeSet::new(),
+            high_assurance: false,
+            external_sink: false,
+        };
+        world.registry.insert(here.clone(), (workload.clone(), target(&here)));
+        world.registry.insert(there.clone(), (workload, target(&there)));
+
+        let mut parent = world.root();
+        parent.aud = here.clone();
+        parent.scope = held.clone();
+        let caller = world.caller(here.as_str(), ActorProof::AgentProven);
+        let result = world.run(&caller, &parent, &ask(requested.as_str(), &asked.to_claim()), NOW);
+
+        let allowed = asked.is_within(&ceiling)
+            && asked.is_within(&policy)
+            && (!same_audience || asked.is_within(&held));
+        match result {
+            Ok(minted) => {
+                prop_assert!(allowed);
+                prop_assert_eq!(&minted.claims.scope, &asked);
+            }
+            Err(error) => {
+                prop_assert!(!allowed);
+                prop_assert_eq!(error, ExchangeError::ScopeTooWide);
+            }
+        }
+    }
+
+    /// Along any chain of exchanges, whatever is asked for, no token holds
+    /// more than the tree allows, outlives the tree, gains a hop, or changes
+    /// whose work it is.
+    #[test]
+    fn authority_only_narrows_along_any_chain(
+        steps in proptest::collection::vec(
+            (0usize..7, any::<u8>(), any::<bool>(), 0u64..120, any::<bool>(), 0u64..30),
+            1..12,
+        ),
+        untrusted_content in any::<bool>(),
+        sensitive_data in any::<bool>(),
+    ) {
+        let mut world = World::with_spec(|spec| spec.lifetime = Some(secs(1800)));
+        world.taint = TaintView::Known(TaintFlags { untrusted_content, sensitive_data });
+        let root = world.root();
+        let mut parent = root.clone();
+        let mut now = NOW;
+
+        for (pick, mask, widen, lifetime, proven, wait) in steps {
+            now = now.plus(secs(wait));
+            let resource = ROWS[pick].0;
+            let target = world.target(resource).clone();
+            let ceiling = world.tree.ceiling(&uri(resource)).unwrap().clone();
+            let mut names: Vec<String> = ceiling
+                .names()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << (i % 8)) != 0)
+                .map(|(_, n)| n.as_str().to_owned())
+                .collect();
+            if widen || names.is_empty() {
+                names.push("x:widen".to_owned());
+            }
+            let request = ExchangeRequest {
+                resources: vec![resource.to_owned()],
+                scope: Some(names.join(" ")),
+                lifetime: Some(secs(lifetime)),
+            };
+            let proof = if proven { ActorProof::AgentProven } else { ActorProof::EndpointVouched };
+            let caller_resource = parent.aud.as_str().to_owned();
+            let caller = world.caller(&caller_resource, proof);
+
+            let Ok(minted) = world.run(&caller, &parent, &request, now) else {
+                continue;
+            };
+            let child = &minted.claims;
+            prop_assert!(!names.iter().any(|n| n == "x:widen"));
+            prop_assert!(child.scope.is_within(&ceiling));
+            prop_assert!(child.scope.is_within(&target.policy_max));
+            prop_assert!(!child.scope.contains_any(&target.destructive));
+            if child.aud == parent.aud {
+                prop_assert!(child.scope.is_within(&parent.scope));
+            }
+            prop_assert!(!(target.external_sink && world.taint.effective().is_exfiltration_risk()));
+            let spent = u8::from(target.kind.spends_hop());
+            prop_assert_eq!(child.hops_left + spent, parent.hops_left);
+            prop_assert!(child.exp > child.iat);
+            prop_assert!(child.exp - child.iat <= i64::try_from(TOKEN_MAX_TTL.as_secs()).unwrap());
+            prop_assert!(UnixMillis::from_secs(child.exp) <= world.tree.ends_at());
+            prop_assert_eq!(&child.sub, &root.sub);
+            prop_assert_eq!(&child.txn, &root.txn);
+            let chain = child.act.as_ref().unwrap();
+            prop_assert_eq!(chain.current(), &caller.spiffe_id);
+            let before: Vec<&SpiffeId> = parent.act.iter().flat_map(ActorChain::actors).collect();
+            prop_assert_eq!(chain.earlier().iter().collect::<Vec<_>>(), before);
+            prop_assert_eq!(Some(child.cnf), caller.key);
+            prop_assert_eq!(child.approval, None);
+            prop_assert_eq!(minted.tree.calls_made(), world.tree.calls_made() + 1);
+
+            parent = minted.claims;
+            world.tree = minted.tree;
+        }
+    }
+}
