@@ -17,7 +17,7 @@ from .identity import authenticate
 from .backend import Egress
 from .transport import TLSServer
 from .config import Snapshot
-from .protocol import MAX_BODY, TOOL, VERSION, Refusal, descriptor_pin, rpc
+from .protocol import MAX_BODY, TOOL, VERSION, Refusal, admission_pin, rpc
 
 
 class Node:
@@ -81,7 +81,7 @@ class Node:
                 args = request["params"]["arguments"]
                 day_key = hmac.digest(self.mac_key, str(int(time.time()) // 86400).encode(), "sha256")
                 event["arguments_mac"] = hmac.new(day_key, rfc8785.dumps(args), hashlib.sha256).hexdigest()
-            if descriptor_pin(TOOL) != self.pin:
+            if admission_pin(TOOL) != self.pin:
                 raise Refusal(403, "tool_pin_mismatch")
             self.policy.check(claims)
 
