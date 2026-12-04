@@ -9,6 +9,7 @@ import time
 
 import rfc8785
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
 from . import evidence
 from .identity import AUDIENCE, ISSUER, authenticate
@@ -24,18 +25,24 @@ class Node:
         self.db = state / "evidence.db"
         self.signer = serialization.load_pem_private_key((state / "audit.key").read_bytes(), None)
         self.issuer = serialization.load_pem_public_key((state / "issuer.pub").read_bytes())
+        if not isinstance(self.signer, ed25519.Ed25519PrivateKey):
+            raise ValueError("audit key must be Ed25519")
+        if not isinstance(self.issuer, ec.EllipticCurvePublicKey) or not isinstance(self.issuer.curve, ec.SECP256R1):
+            raise ValueError("issuer key must be P-256")
         self.mac_key = (state / "arguments.key").read_bytes()
         if len(self.mac_key) != 32:
             raise ValueError("invalid arguments key")
         evidence.verify(self.db, self.signer.public_key())
-        self.snapshot = Snapshot(state, self.db)
+        self.snapshot = Snapshot(state)
         self.pin = self.snapshot.pin
         self.policy = self.snapshot.policy
         self.bundle = self.snapshot.id
         self.egress = Egress(state, backend_port, self.snapshot.backend)
 
     def decide(self, read_request, headers, peer, path):
-        event = {"policy": self.bundle, "pin": self.pin, "mode": "reference", "trace": os.urandom(16).hex()}
+        event = {"policy": self.bundle, "route_generation": self.snapshot.generation,
+                 "route_reviewers": self.snapshot.reviewers, "pin": self.pin,
+                 "mode": "reference", "trace": os.urandom(16).hex()}
         claims = None
         try:
             if path != "/mcp/catalog":
@@ -61,26 +68,33 @@ class Node:
                 raise Refusal(400, "invalid_length")
             if int(length) > MAX_BODY:
                 raise Refusal(413, "size_limit")
-            raw = read_request(int(length))
+            try:
+                raw = read_request(int(length))
+            except OSError as err:
+                raise Refusal(400, "invalid_length") from err
             if len(raw) != int(length):
                 raise Refusal(400, "invalid_length")
             request = rpc(raw, headers)
-            if descriptor_pin(TOOL) != self.pin:
-                raise Refusal(403, "tool_pin_mismatch")
-            self.policy.check(claims)
             method = request["method"]
             event["method"] = method
             if method == "tools/call":
                 args = request["params"]["arguments"]
                 day_key = hmac.digest(self.mac_key, str(int(time.time()) // 86400).encode(), "sha256")
                 event["arguments_mac"] = hmac.new(day_key, rfc8785.dumps(args), hashlib.sha256).hexdigest()
-            def mint():
+            if descriptor_pin(TOOL) != self.pin:
+                raise Refusal(403, "tool_pin_mismatch")
+            self.policy.check(claims)
+
+            def mint(backend_method):
                 with evidence.transaction(self.db, write=True) as conn:
                     self.snapshot.current(conn)
                     if conn.execute("SELECT 1 FROM revoked WHERE txn=?", (claims["txn"],)).fetchone():
                         raise Refusal(401, "revoked_or_expired")
                     token = self.egress.exchange(claims)
-                    evidence.append(conn, self.signer, dict(event, reason="token_mint"))
+                    mint_event = dict(event, method=backend_method, status=200, reason="token_mint")
+                    if backend_method == "tools/list":
+                        mint_event.pop("arguments_mac", None)
+                    evidence.append(conn, self.signer, mint_event)
                 return token
 
             result = self.egress.forward(request, self.pin, mint)
@@ -134,3 +148,9 @@ class Server(TLSServer):
     def __init__(self, state, port, backend_port=9444):
         self.node = Node(state, backend_port)
         super().__init__(state, port, Handler)
+        # The listener and credentials must be ready before existing nodes are fenced.
+        try:
+            self.node.snapshot.activate(self.node.db)
+        except BaseException:
+            self.server_close()
+            raise

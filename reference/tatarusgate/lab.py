@@ -28,9 +28,15 @@ from .protocol import TOOL, VERSION, descriptor_pin, digest
 PEM = serialization.Encoding.PEM
 
 
+def write_secret(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+
+
 def write_key(path, key):
-    path.write_bytes(key.private_bytes(PEM, serialization.PrivateFormat.PKCS8,
-                                       serialization.NoEncryption()))
+    write_secret(path, key.private_bytes(PEM, serialization.PrivateFormat.PKCS8,
+                                         serialization.NoEncryption()))
 
 
 def pub(key):
@@ -87,7 +93,7 @@ def init(root):
     signer = ed25519.Ed25519PrivateKey.generate()
     write_key(node / "audit.key", signer)
     (root / "audit.pub").write_bytes(pub(signer))
-    (node / "arguments.key").write_bytes(os.urandom(32))
+    write_secret(node / "arguments.key", os.urandom(32))
     payload = {"route": "/mcp/catalog", "generation": 1, "expires": int(time.time()) + 86400,
                "floor": digest(FLOOR), "team": TEAM, "pin": descriptor_pin(TOOL), "backend": backend_pin}
     signatures = []

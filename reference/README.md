@@ -82,10 +82,12 @@ The reference CI also follows the challenge on an unmodified Rust agentgateway v
 | --- | --- |
 | Caller and token | TLS 1.3 mutual authentication, pinned issuer and ES256 key, single audience, access-token type, opaque subject, actor, client registration, instance, certificate binding and at most 60 seconds of validity. The fixture registry maps exactly one client identity to one pod. |
 | Request | Reject duplicate keys, ambiguous routing headers, unknown methods, browser origins, version mismatches and out-of-schema arguments. Bound the body to 1 MiB and JSON nesting to 32. |
-| Policy | The built-in Cedar floor requires the read scope. The team policy must also permit. Any evaluator diagnostic error denies, even when a separate rule permits. The signed route binds the Cedar text, floor digest and both pins. Activation checks two distinct Ed25519 reviewer signatures, expiry and the highest locally accepted generation. A superseded node refuses further mints and withholds pending results. |
+| Policy | The built-in Cedar floor requires the read scope. The team policy must also permit. A Cedar exception or diagnostic error returns a signed denial. The signed route binds the Cedar text, floor digest and both pins. A replacement checks its keys and binds its listener before activating a reviewed generation. A superseded node refuses further mints and withholds pending results. |
 | Downstream | Pin the TLS leaf before transmitting credentials. Fetch the served definition and verify its RFC 8785 digest on every call. Each HTTP request receives its own audience- and certificate-bound token. The child preserves the original subject and transaction, narrows scope to one read and expires by the parent's deadline. |
-| Result | Only a response matching the requested public catalog entry is released. A backend outage or failed evidence write returns 503. A policy refusal or pin mismatch returns 403. |
-| Record | A single database transaction appends a hash-linked Ed25519 record before a result leaves the gateway. Argument evidence uses a keyed digest. Local verification checks signatures, sequence, chain links and the signed commitment to the wire projection. |
+| Result | Only a response matching the requested public catalog entry is released. A backend outage or failed evidence write returns 503. A backend rejection of the gateway credential returns 403 with `backend_credential_rejected`. A policy refusal or pin mismatch also returns 403, with its own reason. |
+| Record | A database transaction commits a hash-linked Ed25519 record before a result leaves the gateway. Once the call parses and validates, denials include its method and a daily keyed argument digest. An authenticated body read that times out records a 400 refusal. Local verification checks signatures, sequence, chain links and the signed commitment to the wire projection. |
+
+For gateway decisions and mints, the exported receipt identifies the local route through its generation, the SHA-256 digest of its RFC 8785 payload, and the SHA-256 fingerprints of both verified reviewers' DER SubjectPublicKeyInfo keys. These fields describe the reference route envelope in `node/route.json`. A local revocation has no route. `action: token_mint` records a successful issue even if a later decision denies the call. The Symbiote `request_digest` field is empty for this MCP route. Argument correlation uses the keyed digest in the local record, which avoids publishing a guessable hash of catalog arguments.
 
 ## Acceptance evidence and deployment limits
 
@@ -94,7 +96,14 @@ The reference CI also follows the challenge on an unmodified Rust agentgateway v
 .venv/bin/python tests/drill.py /tmp/new-tatarus-rig
 ```
 
-The drill starts the gateway and backend as separate processes, asserts the responses and terminal digest, writes `receipts.jsonl` into the new rig directory, then stops both listeners. Run `tests/verify_symbiote.py RECEIPTS TRUSTED_PUBLIC_KEY` in a separate environment containing the pinned Nexus-Symbiote version below to repeat external verification.
+The drill starts the gateway and backend as separate processes, asserts the responses and terminal digest, writes `receipts.jsonl` into the new rig directory, then stops both listeners. CI installs the verifier in an isolated environment from its pinned source revision and hash-locked dependencies. To repeat that check locally, set `symbiote` to a checkout of the revision linked below and `rig` to the drill directory.
+
+```sh
+python3.12 -m venv .verifier-venv
+.verifier-venv/bin/python -I -m pip install --isolated --only-binary=:all: --require-hashes -r "$symbiote/requirements-action.lock"
+.verifier-venv/bin/python -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$symbiote"
+.verifier-venv/bin/python -I tests/verify_symbiote.py "$rig/receipts.jsonl" "$rig/audit.pub"
+```
 
 The suite opens real TLS connections to both processes' server implementations. It covers token narrowing and binding, wrong audiences, floor and team denials, evaluation errors, live descriptor and certificate drift, malformed data, scoped revocation, concurrent appends, modified receipts and dependency failures. The pin vectors were generated with Nexus-Symbiote's `tool_definition_digest`. Its independent `verify_receipt_chain` verifier authenticated the seven-record drill using the rig's public key. Both checks used [Nexus-Symbiote at 76c28be](https://github.com/aisecnomad/Nexus-Symbiote/tree/76c28bebd417f8ea55000740bf7dd1e762b40a1a).
 

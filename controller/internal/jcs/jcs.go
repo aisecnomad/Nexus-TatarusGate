@@ -1,0 +1,612 @@
+// Package jcs implements strict RFC 8785 JSON Canonicalization Scheme (JCS),
+// duplicate-key-rejecting bounded JSON parsing, and rfc8785-jcs-v2 tool
+// definition pinning compatible with Nexus-Symbiote.
+//
+// Scope under ADR-0001: the Go control plane uses this package to verify and
+// compare canonical bytes that the Rust trust services define and sign. It is a
+// second implementation checked against the shared vectors, never the
+// authority. It therefore refuses, rather than normalises, every input whose
+// canonical form is ambiguous: numbers above 2^53 that IEEE-754 would round (rule
+// R, see parseSafeNumber) and lone surrogates.
+package jcs
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"math/big"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+// Tiered payload size limits from the TatarusGate specification (Request lifecycle).
+const (
+	LimitMCPRequestBytes           = 1 << 20  // 1 MiB
+	LimitMCPResponseBytes          = 4 << 20  // 4 MiB
+	LimitA2ARequestBytes           = 2 << 20  // 2 MiB
+	LimitA2AResponseBytes          = 4 << 20  // 4 MiB
+	LimitLLMTextRequestBytes       = 16 << 20 // 16 MiB
+	LimitLLMMultimodalRequestBytes = 32 << 20 // 32 MiB
+	DefaultMaxDepth                = 64
+
+	ToolDefinitionHashScheme = "rfc8785-jcs-v2"
+)
+
+var (
+	ErrPayloadTooLarge = errors.New("jcs: payload exceeds route size limit")
+	ErrDepthExceeded   = errors.New("jcs: json nesting depth exceeded")
+	ErrDuplicateKey    = errors.New("jcs: duplicate object key rejected")
+	ErrMalformedJSON   = errors.New("jcs: malformed json")
+	ErrNonFiniteNumber = errors.New("jcs: non-finite float cannot be canonicalized")
+	ErrUnknownField    = errors.New("jcs: unknown top-level field in tool descriptor")
+	ErrUnsafeInteger   = errors.New("jcs: number above 2^53 whose canonical spelling differs from what was written")
+	ErrLoneSurrogate   = errors.New("jcs: lone surrogate escape")
+	ErrInvalidUTF8     = errors.New("jcs: string is not valid UTF-8")
+)
+
+// MaxSafeInteger is 2^53-1, the largest magnitude below which every integer is
+// exactly representable as an IEEE-754 double (RFC 7493 section 2.2).
+const MaxSafeInteger = 1<<53 - 1
+
+// ParseOptions configures bounded, duplicate-key-rejecting JSON parsing.
+type ParseOptions struct {
+	MaxBytes int
+	MaxDepth int
+}
+
+// ParseStrict parses JSON bytes while enforcing byte-size limits BEFORE parsing,
+// maximum nesting depth, strict UTF-8 validity, duplicate-key rejection at every
+// nesting level, and zero trailing tokens.
+func ParseStrict(data []byte, opts ParseOptions) (any, error) {
+	maxBytes := opts.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = LimitMCPRequestBytes
+	}
+	maxDepth := opts.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = DefaultMaxDepth
+	}
+	if len(data) > maxBytes {
+		return nil, fmt.Errorf("%w: %d > %d", ErrPayloadTooLarge, len(data), maxBytes)
+	}
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("%w: invalid utf-8", ErrMalformedJSON)
+	}
+	// encoding/json silently replaces a lone surrogate escape with U+FFFD, which
+	// would make distinct strings share one canonical form. Refuse them first.
+	if err := rejectLoneSurrogates(data); err != nil {
+		return nil, err
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	val, err := parseValue(dec, 0, maxDepth)
+	if err != nil {
+		return nil, err
+	}
+	// Reject any trailing tokens.
+	if tok, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%w: unexpected trailing token %v", ErrMalformedJSON, tok)
+	}
+	return val, nil
+}
+
+func parseValue(dec *json.Decoder, depth, maxDepth int) (any, error) {
+	if depth > maxDepth {
+		return nil, fmt.Errorf("%w: depth > %d", ErrDepthExceeded, maxDepth)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMalformedJSON, err)
+	}
+	return parseToken(dec, tok, depth, maxDepth)
+}
+
+func parseToken(dec *json.Decoder, tok json.Token, depth, maxDepth int) (any, error) {
+	switch t := tok.(type) {
+	case json.Delim:
+		switch t {
+		case '{':
+			if depth+1 > maxDepth {
+				return nil, fmt.Errorf("%w: depth > %d", ErrDepthExceeded, maxDepth)
+			}
+			obj := make(map[string]any)
+			for dec.More() {
+				ktok, err := dec.Token()
+				if err != nil {
+					return nil, fmt.Errorf("%w: %v", ErrMalformedJSON, err)
+				}
+				key, ok := ktok.(string)
+				if !ok {
+					return nil, fmt.Errorf("%w: expected string key", ErrMalformedJSON)
+				}
+				if _, exists := obj[key]; exists {
+					return nil, fmt.Errorf("%w: %q", ErrDuplicateKey, key)
+				}
+				val, err := parseValue(dec, depth+1, maxDepth)
+				if err != nil {
+					return nil, err
+				}
+				obj[key] = val
+			}
+			end, err := dec.Token()
+			if err != nil || end != json.Delim('}') {
+				return nil, fmt.Errorf("%w: expected '}'", ErrMalformedJSON)
+			}
+			return obj, nil
+		case '[':
+			if depth+1 > maxDepth {
+				return nil, fmt.Errorf("%w: depth > %d", ErrDepthExceeded, maxDepth)
+			}
+			arr := make([]any, 0)
+			for dec.More() {
+				val, err := parseValue(dec, depth+1, maxDepth)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, val)
+			}
+			end, err := dec.Token()
+			if err != nil || end != json.Delim(']') {
+				return nil, fmt.Errorf("%w: expected ']'", ErrMalformedJSON)
+			}
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("%w: unexpected delimiter %q", ErrMalformedJSON, t)
+		}
+	case json.Number:
+		if _, err := parseSafeNumber(string(t)); err != nil {
+			return nil, err
+		}
+		return t, nil
+	case string, bool, nil:
+		return t, nil
+	default:
+		return nil, fmt.Errorf("%w: unsupported token %T", ErrMalformedJSON, tok)
+	}
+}
+
+// Canonicalize serializes an arbitrary Go value (or JSON-marshaled struct) into
+// RFC 8785 JSON Canonicalization Scheme (JCS) bytes.
+func Canonicalize(v any) ([]byte, error) {
+	// If v is already a primitive/map/slice produced by ParseStrict, serialize directly;
+	// otherwise marshal to JSON first so structs respect their json tags.
+	switch v.(type) {
+	case nil, bool, string, json.Number, float64, float32, int, int64, int32, uint, uint64, uint32, []any, map[string]any:
+		var buf bytes.Buffer
+		if err := writeCanonical(&buf, v); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	default:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		parsed, err := ParseStrict(raw, ParseOptions{MaxBytes: LimitLLMMultimodalRequestBytes, MaxDepth: DefaultMaxDepth})
+		if err != nil {
+			return nil, err
+		}
+		var buf bytes.Buffer
+		if err := writeCanonical(&buf, parsed); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
+}
+
+// CanonicalizeJSON parses raw JSON strictly (rejecting duplicate keys and limits)
+// and emits RFC 8785 JCS canonical bytes.
+func CanonicalizeJSON(raw []byte, opts ParseOptions) ([]byte, error) {
+	v, err := ParseStrict(raw, opts)
+	if err != nil {
+		return nil, err
+	}
+	return Canonicalize(v)
+}
+
+// SHA256Digest returns "sha256:<lowercase-hex>" of data.
+func SHA256Digest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func writeCanonical(buf *bytes.Buffer, v any) error {
+	switch val := v.(type) {
+	case nil:
+		buf.WriteString("null")
+	case bool:
+		if val {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case string:
+		if !utf8.ValidString(val) {
+			return ErrInvalidUTF8
+		}
+		writeCanonicalString(buf, val)
+	case json.Number:
+		f, err := parseSafeNumber(string(val))
+		if err != nil {
+			return err
+		}
+		return writeCanonicalFloat(buf, f)
+	case float64:
+		return writeCanonicalFloat(buf, val)
+	case float32:
+		return writeCanonicalFloat(buf, float64(val))
+	case int:
+		return writeSafeInt(buf, int64(val))
+	case int64:
+		return writeSafeInt(buf, val)
+	case int32:
+		buf.WriteString(strconv.FormatInt(int64(val), 10))
+	case uint:
+		return writeSafeUint(buf, uint64(val))
+	case uint64:
+		return writeSafeUint(buf, val)
+	case uint32:
+		buf.WriteString(strconv.FormatUint(uint64(val), 10))
+	case []any:
+		buf.WriteByte('[')
+		for i, elem := range val {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeCanonical(buf, elem); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		// RFC 8785 §3.2.3: sort property names by UTF-16 code units.
+		sort.Slice(keys, func(i, j int) bool {
+			return lessUTF16(keys[i], keys[j])
+		})
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if !utf8.ValidString(k) {
+				return ErrInvalidUTF8
+			}
+			writeCanonicalString(buf, k)
+			buf.WriteByte(':')
+			if err := writeCanonical(buf, val[k]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	default:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Errorf("jcs: unsupported value type %T: %w", v, err)
+		}
+		parsed, err := ParseStrict(raw, ParseOptions{MaxBytes: LimitLLMMultimodalRequestBytes, MaxDepth: DefaultMaxDepth})
+		if err != nil {
+			return err
+		}
+		return writeCanonical(buf, parsed)
+	}
+	return nil
+}
+
+func writeSafeInt(buf *bytes.Buffer, v int64) error {
+	if (v > MaxSafeInteger || v < -MaxSafeInteger) && !integerIsFaithful(strconv.FormatInt(v, 10), float64(v)) {
+		return fmt.Errorf("%w: %d", ErrUnsafeInteger, v)
+	}
+	buf.WriteString(strconv.FormatInt(v, 10))
+	return nil
+}
+
+func writeSafeUint(buf *bytes.Buffer, v uint64) error {
+	if v > MaxSafeInteger && !integerIsFaithful(strconv.FormatUint(v, 10), float64(v)) {
+		return fmt.Errorf("%w: %d", ErrUnsafeInteger, v)
+	}
+	buf.WriteString(strconv.FormatUint(v, 10))
+	return nil
+}
+
+// parseSafeNumber parses a JSON number into the double RFC 8785 serialises and
+// applies rule R from the ledger (015EESHw and zealous-bardeen, 2026-12-03):
+// below 2^53 in magnitude every integer is exact and nothing is refused. At or
+// above it, a number is accepted only if its canonical spelling means exactly
+// what was written, and a number written as plain digits must also be its own
+// canonical spelling. Accepted input therefore re-parses to the same bytes (the
+// canonical form is a fixed point), the pinned Nexus-Symbiote vector (1e+21) and
+// the RFC 8785 test input (1E30, 1e23, 1e300) are accepted, and no reader, whether
+// it keeps integers exact or reads doubles, can see a different value.
+func parseSafeNumber(s string) (float64, error) {
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("%w: invalid number %q", ErrMalformedJSON, s)
+	}
+	if math.Abs(f) < 1<<53 {
+		return f, nil
+	}
+	if !spellingIsFaithful(s, f) {
+		return 0, fmt.Errorf("%w: %q", ErrUnsafeInteger, s)
+	}
+	return f, nil
+}
+
+// spellingIsFaithful implements the at-or-above-2^53 half of rule R. The length
+// bound keeps big.Rat work constant for hostile input.
+func spellingIsFaithful(s string, f float64) bool {
+	if len(s) > 64 {
+		return false
+	}
+	var canon bytes.Buffer
+	if writeCanonicalFloat(&canon, f) != nil {
+		return false
+	}
+	c := canon.String()
+	if !strings.ContainsAny(s, ".eE") && s != c {
+		return false
+	}
+	written, ok1 := new(big.Rat).SetString(s)
+	spelled, ok2 := new(big.Rat).SetString(c)
+	return ok1 && ok2 && written.Cmp(spelled) == 0
+}
+
+// integerIsFaithful applies the same rule to a Go integer: at or above 2^53 in
+// magnitude, its digits must be the canonical spelling of its double.
+func integerIsFaithful(digits string, v float64) bool {
+	var canon bytes.Buffer
+	if writeCanonicalFloat(&canon, v) != nil {
+		return false
+	}
+	return canon.String() == digits
+}
+
+// rejectLoneSurrogates scans raw JSON text and refuses any \uD800-\uDBFF not
+// immediately followed by a \uDC00-\uDFFF escape, and any \uDC00-\uDFFF not
+// immediately preceded by a high one. Escaped backslashes are skipped, so the
+// text \\ud800 (a backslash followed by "ud800") is not misread. Malformed
+// \u escapes are left for the decoder to report.
+func rejectLoneSurrogates(data []byte) error {
+	inString := false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = false
+		case '\\':
+			if i+1 >= len(data) {
+				return nil
+			}
+			if data[i+1] != 'u' {
+				i++ // skip the escaped character, including \\ and \"
+				continue
+			}
+			u, ok := hex4(data, i+2)
+			if !ok {
+				return nil // the decoder rejects a malformed escape
+			}
+			switch {
+			case u >= 0xD800 && u <= 0xDBFF:
+				if i+11 < len(data) && data[i+6] == '\\' && data[i+7] == 'u' {
+					if lo, ok := hex4(data, i+8); ok && lo >= 0xDC00 && lo <= 0xDFFF {
+						i += 11 // consume the whole pair
+						continue
+					}
+				}
+				return fmt.Errorf("%w: high surrogate without a following low surrogate at byte %d", ErrLoneSurrogate, i)
+			case u >= 0xDC00 && u <= 0xDFFF:
+				return fmt.Errorf("%w: low surrogate without a preceding high surrogate at byte %d", ErrLoneSurrogate, i)
+			}
+			i += 5
+		}
+	}
+	return nil
+}
+
+func hex4(data []byte, at int) (rune, bool) {
+	if at+4 > len(data) {
+		return 0, false
+	}
+	var v rune
+	for _, c := range data[at : at+4] {
+		switch {
+		case c >= '0' && c <= '9':
+			v = v<<4 | rune(c-'0')
+		case c >= 'a' && c <= 'f':
+			v = v<<4 | rune(c-'a'+10)
+		case c >= 'A' && c <= 'F':
+			v = v<<4 | rune(c-'A'+10)
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+// lessUTF16 compares two UTF-8 strings by their UTF-16 code unit sequence per RFC 8785 §3.2.3.
+func lessUTF16(a, b string) bool {
+	ua := utf16.Encode([]rune(a))
+	ub := utf16.Encode([]rune(b))
+	n := len(ua)
+	if len(ub) < n {
+		n = len(ub)
+	}
+	for i := 0; i < n; i++ {
+		if ua[i] != ub[i] {
+			return ua[i] < ub[i]
+		}
+	}
+	return len(ua) < len(ub)
+}
+
+// writeCanonicalString implements RFC 8785 §3.2.2.2 string escaping.
+func writeCanonicalString(buf *bytes.Buffer, s string) {
+	buf.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			buf.WriteString(`\"`)
+		case '\\':
+			buf.WriteString(`\\`)
+		case '\b':
+			buf.WriteString(`\b`)
+		case '\f':
+			buf.WriteString(`\f`)
+		case '\n':
+			buf.WriteString(`\n`)
+		case '\r':
+			buf.WriteString(`\r`)
+		case '\t':
+			buf.WriteString(`\t`)
+		default:
+			if r >= 0 && r < 0x20 {
+				fmt.Fprintf(buf, `\u%04x`, r)
+			} else {
+				buf.WriteRune(r)
+			}
+		}
+	}
+	buf.WriteByte('"')
+}
+
+// writeCanonicalFloat implements ECMAScript Number::toString (ES2015 §7.1.12.1) / RFC 8785 §3.2.2.3.
+func writeCanonicalFloat(buf *bytes.Buffer, f float64) error {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return ErrNonFiniteNumber
+	}
+	if f == 0 {
+		buf.WriteByte('0')
+		return nil
+	}
+	if f < 0 {
+		buf.WriteByte('-')
+		f = -f
+	}
+	// Obtain shortest exact scientific representation from Go's Ryu/Grisu implementation.
+	sci := strconv.FormatFloat(f, 'e', -1, 64)
+	eIdx := strings.IndexByte(sci, 'e')
+	mantissa := sci[:eIdx]
+	exp, err := strconv.Atoi(sci[eIdx+1:])
+	if err != nil {
+		return err
+	}
+	digits := strings.ReplaceAll(mantissa, ".", "")
+	// Trim trailing zeros just in case.
+	digits = strings.TrimRight(digits, "0")
+	k := len(digits)
+	n := exp + 1 // Number of digits before decimal point in fixed notation.
+
+	if k <= n && n <= 21 {
+		buf.WriteString(digits)
+		for i := 0; i < n-k; i++ {
+			buf.WriteByte('0')
+		}
+		return nil
+	}
+	if 0 < n && n <= 21 {
+		buf.WriteString(digits[:n])
+		buf.WriteByte('.')
+		buf.WriteString(digits[n:])
+		return nil
+	}
+	if -6 < n && n <= 0 {
+		buf.WriteString("0.")
+		for i := 0; i < -n; i++ {
+			buf.WriteByte('0')
+		}
+		buf.WriteString(digits)
+		return nil
+	}
+	// Exponential notation: d(.ddd)?e[+-]exp
+	buf.WriteByte(digits[0])
+	if k > 1 {
+		buf.WriteByte('.')
+		buf.WriteString(digits[1:])
+	}
+	buf.WriteByte('e')
+	eVal := n - 1
+	if eVal >= 0 {
+		buf.WriteByte('+')
+		buf.WriteString(strconv.Itoa(eVal))
+	} else {
+		buf.WriteString(strconv.Itoa(eVal))
+	}
+	return nil
+}
+
+// allowedToolDescriptorFields defines the exact closed set of top-level MCP tool
+// descriptor fields permitted by the rfc8785-jcs-v2 pinning specification.
+var allowedToolDescriptorFields = map[string]struct{}{
+	"name":         {},
+	"description":  {},
+	"inputSchema":  {},
+	"annotations":  {},
+	"title":        {},
+	"outputSchema": {},
+	"_meta":        {},
+}
+
+// HashToolDefinition computes the canonical JSON and sha256 digest of an MCP tool
+// descriptor under profile rfc8785-jcs-v2 (byte-for-byte compatible with Nexus-Symbiote).
+// Any unknown top-level field is rejected (never hashed around).
+func HashToolDefinition(descriptor map[string]any) (canonical []byte, digest string, err error) {
+	if descriptor == nil {
+		return nil, "", fmt.Errorf("%w: nil tool descriptor", ErrMalformedJSON)
+	}
+	for k := range descriptor {
+		if _, ok := allowedToolDescriptorFields[k]; !ok {
+			return nil, "", fmt.Errorf("%w: %q", ErrUnknownField, k)
+		}
+	}
+	name, ok := descriptor["name"].(string)
+	if !ok || name == "" {
+		return nil, "", fmt.Errorf("%w: tool descriptor missing non-empty name", ErrMalformedJSON)
+	}
+	norm := make(map[string]any, len(descriptor)+1)
+	norm["name"] = name
+	// Absent means "", as in Nexus-Symbiote (descriptor.get("description", "")).
+	// A present description must be a string: an explicit null or any other type
+	// is refused rather than hashed as a third behaviour, matching tatarus-pin.
+	norm["description"] = ""
+	if desc, exists := descriptor["description"]; exists {
+		str, ok := desc.(string)
+		if !ok {
+			return nil, "", fmt.Errorf("%w: description must be a string when present", ErrMalformedJSON)
+		}
+		norm["description"] = str
+	}
+	// Omitted or nil annotations are normalized to an empty object {}.
+	if ann, exists := descriptor["annotations"]; exists && ann != nil {
+		norm["annotations"] = ann
+	} else {
+		norm["annotations"] = map[string]any{}
+	}
+	for _, opt := range []string{"inputSchema", "title", "outputSchema", "_meta"} {
+		if val, exists := descriptor[opt]; exists && val != nil {
+			norm[opt] = val
+		}
+	}
+	canonical, err = Canonicalize(norm)
+	if err != nil {
+		return nil, "", err
+	}
+	return canonical, SHA256Digest(canonical), nil
+}

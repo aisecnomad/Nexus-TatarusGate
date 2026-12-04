@@ -1,0 +1,14 @@
+# Python bytecode caches from running the CI helper scripts locally.
+bin/
+dist/
+*.out
+*.prof
+*.test
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.sock
+*.wal
+*.spool
