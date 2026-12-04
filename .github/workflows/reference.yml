@@ -3,11 +3,13 @@ on:
   pull_request:
     paths:
       - 'reference/**'
+      - 'docs/**'
       - '.github/workflows/reference.yml'
   push:
     branches: [main]
     paths:
       - 'reference/**'
+      - 'docs/**'
       - '.github/workflows/reference.yml'
 permissions:
   contents: read
