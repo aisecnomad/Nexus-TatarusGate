@@ -17,12 +17,28 @@ python3 tests/check_contracts.py
 
 The drill generates disposable keys and launches a private Unix-socket authority. It verifies that two watchers see a kill, then keeps one watcher alive through push-only operation, authority loss, rollback, and pull-only recovery. It reports local elapsed time from CLI submission to the watcher observing denial. The contract replay uses OpenSSL 3 for the published test fixtures.
 
+### Measure durable commit to denial
+
+```bash
+cargo build --locked
+python3 -B examples/revocation_latency.py --gateways 4 --evidence ./revocation-drill.jsonl
+```
+
+The latency drill runs once a minute until stopped. Each round launches a disposable authority and the requested number of watcher processes, waits for their initial gate observations, then revokes a new test transaction. Use `--rounds 3 --interval 0` for a short validation run. A bounded run returns a failure status if any watcher lacks a verified measurement. The evidence file preserves rounds across invocations.
+
+The authority timestamps a new record immediately after the journal sync, before publishing its head. The drill matches that head to the signed acknowledgment. Each watcher timestamps its first denial of the same head. All timestamps use the host's monotonic clock, so CLI startup, log collection, and wall-clock adjustments stay outside the measured interval. Retried kills keep their original commit identity and emit no new commit timing.
+
+The JSON output gives the slowest measured watcher for each round and the nearest-rank p99 of measured watcher and round pairs in the rolling 30-day window. Each watcher contributes an outcome. A process with no signal or one that exited before commit counts as disconnected. An unavailable or expired precommit observation is counted separately from a watcher that was clear but missed the denial deadline. Invalid timing and missing commit evidence are also counted. A reported local target pass requires complete evidence and p99 below one second.
+
+This drill measures a single host's reference revocation gate with disposable keys. The deployed acceptance run needs the actual gateway dispatch paths, cluster membership and authenticated time across nodes, plus evidence for stream reset, mint refusal, and regional propagation.
+
 ## Implemented controls and evidence
 
 | Control | Implementation | Verification |
 | --- | --- | --- |
 | Signed kill journal | Tenant-scoped entries, sequence and predecessor digest, RFC 8785 canonical JSON, and Ed25519 signatures. The authority signs a request-bound acknowledgment after local sync. Repeated submission of the same selector returns its original commit with a fresh acknowledgment. An independently retained checkpoint detects a restored prefix or a rewritten entry at the checkpoint position. | Rust regression tests and the two-subscriber local drill |
 | Revocation distribution | Watchers keep a push stream and run a pull on a separate socket every second. Both feeds resume by sequence and hash, validate the pinned key and cluster, and require a signed heartbeat at the verified head. The pull heartbeat also signs a fresh request challenge. The most recent consistent head governs clearance and verified kills from either feed take precedence. | Wrong key and cluster, corrupted entry, skipped sequence, replayed heartbeat, wrong pull challenge, clock skew, signed divergent histories, bounded pages, and live rollback and recovery |
+| Kill latency evidence | The recurring local drill measures durable commit to first denial against the signed journal head and records every watcher outcome. | Same-host monotonic timing, rolling nearest-rank p99, slowest watcher per round, and explicit unavailable and missing observations |
 | Degradation ladder | The shared `tatarus-revocation` crate classifies gateway freshness. From 5 seconds, only read-only calls and additive internal writes on already live trees can pass. From 15 minutes, only read-only calls on live trees can pass. Unverified state blocks requests, and known kills take precedence throughout. | Time-controlled tests at 2.5 seconds, 5 seconds, 30 seconds, and 15 minutes, and verified heartbeat binding for tree liveness |
 | Local receipt spool | Per-node Ed25519 signatures and SHA-256 chain over canonical JSON, synchronized local appends, optional argument HMAC, and streaming verification against an externally retained head. Writers can require the retained checkpoint on reopen. | Bad signature, suffix loss, torn tail, wrong node, and writer rejection of shorter and divergent histories |
 | Reference evidence | Checksum-pinned agentgateway loopback rig, signed SymBiote inventories, and actual ShadowScan output samples. | Upstream baseline and CI fixture replay |

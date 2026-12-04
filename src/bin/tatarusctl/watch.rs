@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::VerifyingKey;
-use nexus_tatarusgate::revocation::{Block, Head, Operation, Replica, Selector, unix_ms};
+use nexus_tatarusgate::revocation::{
+    Block, Head, Operation, Replica, Selector, monotonic_ns, unix_ms,
+};
 use tokio::io::BufReader;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
@@ -17,6 +19,7 @@ struct Watch {
     pull: Replica,
     selector: Selector,
     previous: Option<&'static str>,
+    drill_timing: bool,
 }
 
 impl Watch {
@@ -25,12 +28,14 @@ impl Watch {
         key: VerifyingKey,
         selector: Selector,
         checkpoint: Option<Head>,
+        drill_timing: bool,
     ) -> Result<Self> {
         Ok(Self {
             push: Replica::with_checkpoint(cluster, key, checkpoint.clone())?,
             pull: Replica::with_checkpoint(cluster, key, checkpoint)?,
             selector,
             previous: None,
+            drill_timing,
         })
     }
 
@@ -65,8 +70,17 @@ impl Watch {
             Err(Block::Revoked) => "revoked",
             Err(Block::Unavailable) => "unavailable",
         };
-        if self.previous != Some(status) {
-            println!("{}", serde_json::json!({ "status": status, "head": head }));
+        if self.drill_timing || self.previous != Some(status) {
+            let observed_at = if self.drill_timing {
+                monotonic_ns()
+            } else {
+                None
+            };
+            let mut event = serde_json::json!({ "status": status, "head": head });
+            if let Some(timestamp) = observed_at {
+                event["monotonic_ns"] = timestamp.into();
+            }
+            println!("{event}");
             self.previous = Some(status);
         }
     }
@@ -78,8 +92,15 @@ pub async fn run(
     key: VerifyingKey,
     selector: Selector,
     checkpoint: Option<Head>,
+    drill_timing: bool,
 ) -> Result<()> {
-    let state = RefCell::new(Watch::new(cluster, key, selector, checkpoint)?);
+    let state = RefCell::new(Watch::new(
+        cluster,
+        key,
+        selector,
+        checkpoint,
+        drill_timing,
+    )?);
     // Both futures run in this task and borrow state only between I/O operations.
     tokio::join!(follow_push(dir, &state), poll_pull(dir, &state));
     Ok(())
@@ -221,7 +242,13 @@ mod tests {
         Authority::initialize(&fork_journal)?;
         let mut primary = Authority::open(&journal, CLUSTER, key.clone())?;
         let mut fork = Authority::open(&fork_journal, CLUSTER, key.clone())?;
-        let mut watch = Watch::new(CLUSTER, key.verifying_key(), selector("protected"), None)?;
+        let mut watch = Watch::new(
+            CLUSTER,
+            key.verifying_key(),
+            selector("protected"),
+            None,
+            false,
+        )?;
 
         let shared = primary.kill(kill("shared"))?;
         assert_eq!(fork.kill(kill("shared"))?.hash, shared.hash);

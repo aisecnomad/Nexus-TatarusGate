@@ -6,6 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
@@ -13,6 +14,15 @@ use crate::local_file;
 
 pub(crate) const MAX_RECORD_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// Local monotonic clock reading for comparisons between processes on this host.
+pub fn monotonic_ns() -> Option<u64> {
+    let now = clock_gettime(ClockId::Monotonic);
+    u64::try_from(now.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(now.tv_nsec).ok()?)
+}
 
 pub(crate) fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(serde_json_canonicalizer::to_vec(value)?)
@@ -174,6 +184,15 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
     }
 
     pub(crate) fn append(&mut self, payload: T) -> Result<Record<T>> {
+        self.append_with_timing(payload, false)
+            .map(|(record, _)| record)
+    }
+
+    pub(crate) fn append_with_timing(
+        &mut self,
+        payload: T,
+        measure: bool,
+    ) -> Result<(Record<T>, Option<u64>)> {
         ensure!(!self.failed, "journal requires operator recovery");
         ensure!(
             self.head.sequence < self.limit as u64,
@@ -214,11 +233,13 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             self.failed = true;
             return Err(error).context("durable journal append failed");
         }
+        // Capture the commit boundary before publishing the new in-memory head.
+        let committed_at = if measure { monotonic_ns() } else { None };
         self.head = Head {
             sequence,
             hash: Some(record.hash.clone()),
         };
-        Ok(record)
+        Ok((record, committed_at))
     }
 
     pub(crate) fn head(&self) -> &Head {

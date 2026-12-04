@@ -135,7 +135,7 @@ pub async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<(
     Ok(())
 }
 
-pub async fn serve(dir: &Path, authority: Authority) -> Result<()> {
+pub async fn serve(dir: &Path, authority: Authority, drill_timing: bool) -> Result<()> {
     let metadata = fs::symlink_metadata(dir)?;
     ensure!(
         metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
@@ -164,7 +164,7 @@ pub async fn serve(dir: &Path, authority: Authority) -> Result<()> {
                 let _ = match endpoint {
                     Endpoint::Push => stream_entries(stream, state, updates.subscribe()).await,
                     Endpoint::Pull => serve_pull(stream, state).await,
-                    Endpoint::Operator => submit(stream, state, updates).await,
+                    Endpoint::Operator => submit(stream, state, updates, drill_timing).await,
                 };
             });
         }
@@ -175,6 +175,7 @@ async fn submit(
     stream: UnixStream,
     state: Arc<Mutex<Authority>>,
     updates: watch::Sender<()>,
+    drill_timing: bool,
 ) -> Result<()> {
     let mut io = BufReader::new(stream);
     let request: KillRequest = read(&mut io).await?;
@@ -182,19 +183,23 @@ async fn submit(
         let committed = state
             .lock()
             .map_err(|_| anyhow::anyhow!("authority state unavailable"))?
-            .commit(request)?;
+            .commit_with_timing(request, drill_timing)?;
         updates.send_replace(());
         Ok::<_, anyhow::Error>(committed)
     })
     .await?;
-    let frame = match result {
-        Ok(record) => Frame::Committed(record),
+    let (frame, timing) = match result {
+        Ok((record, timing)) => (Frame::Committed(record), timing),
         Err(error) => {
             eprintln!("revocation commit rejected: {error}");
-            Frame::Rejected
+            (Frame::Rejected, None)
         }
     };
-    write(io.get_mut(), &frame).await
+    let response = write(io.get_mut(), &frame).await;
+    if let Some(timing) = timing {
+        println!("{}", serde_json::to_string(&timing)?);
+    }
+    response
 }
 
 async fn stream_entries(

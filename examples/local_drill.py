@@ -13,6 +13,54 @@ import threading
 import time
 
 
+def run_cli(binary, *args):
+    return subprocess.run(
+        [binary, *map(str, args)], check=True, text=True, capture_output=True, timeout=8
+    ).stdout
+
+
+@contextlib.contextmanager
+def child_process(binary, *args, env=None):
+    with subprocess.Popen([binary, *map(str, args)], stdout=subprocess.PIPE, text=True,
+                          env=env) as child:
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=3)
+
+
+def wait_for_sockets(directory, child):
+    sockets = [directory / name for name in ("subscribe.sock", "pull.sock", "operator.sock")]
+    deadline = time.monotonic() + 5
+    while not all(path.is_socket() for path in sockets):
+        if child.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError("revocation authority did not start")
+        time.sleep(0.02)
+    return sockets
+
+
+def json_events(child):
+    events = queue.Queue()
+
+    def collect():
+        try:
+            for line in child.stdout:
+                events.put((time.monotonic_ns(), json.loads(line)))
+        except (OSError, ValueError) as error:
+            events.put((time.monotonic_ns(), error))
+        finally:
+            events.put((time.monotonic_ns(), None))
+
+    threading.Thread(target=collect, daemon=True).start()
+    return events
+
+
 def run_drill(binary, directory):
     directory = pathlib.Path(directory)
     journal = directory / "revocations.jsonl"
@@ -25,35 +73,13 @@ def run_drill(binary, directory):
     checkpoint = directory / "revocation-checkpoint.json"
 
     def run(*args):
-        return subprocess.run(
-            [binary, *map(str, args)], check=True, text=True, capture_output=True, timeout=8
-        ).stdout
-
-    @contextlib.contextmanager
-    def process(*args):
-        command = [binary, *map(str, args)]
-        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:
-            try:
-                yield child
-            finally:
-                if child.poll() is None:
-                    child.terminate()
-                try:
-                    child.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait(timeout=3)
+        return run_cli(binary, *args)
 
     @contextlib.contextmanager
     def authority(*options, journal_path=journal, unavailable=None):
-        with process("serve", *socket_dir, "--journal", journal_path, "--key", secret,
-                     "--cluster", "local", *options) as child:
-            deadline = time.monotonic() + 5
-            sockets = [directory / name for name in ("subscribe.sock", "pull.sock", "operator.sock")]
-            while not all(path.is_socket() for path in sockets):
-                if child.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError("revocation authority did not start")
-                time.sleep(0.02)
+        with child_process(binary, "serve", *socket_dir, "--journal", journal_path, "--key",
+                           secret, "--cluster", "local", *options) as child:
+            sockets = wait_for_sockets(directory, child)
             if unavailable is not None:
                 (directory / unavailable).unlink()
             yield
@@ -62,27 +88,18 @@ def run_drill(binary, directory):
 
     @contextlib.contextmanager
     def watch(*options, watched=target):
-        with process("watch", *socket_dir, "--key", public, "--cluster", "local",
-                     *watched, *options) as child:
-            events = queue.Queue()
-
-            def collect():
-                for line in child.stdout:
-                    events.put((time.monotonic(), json.loads(line)))
-                events.put((time.monotonic(), None))
-
-            reader = threading.Thread(target=collect, daemon=True)
-            reader.start()
-            yield events
+        with child_process(binary, "watch", *socket_dir, "--key", public, "--cluster", "local",
+                           *watched, *options) as child:
+            yield json_events(child)
 
     def expect(events, status):
         try:
             observed, event = events.get(timeout=5)
         except queue.Empty as error:
             raise RuntimeError(f"subscriber did not report {status}") from error
-        if event is None or event["status"] != status:
+        if not isinstance(event, dict) or event["status"] != status:
             raise AssertionError(f"expected {status}, received {event}")
-        return observed, event["head"]
+        return observed / 1_000_000_000, event["head"]
 
     def first_frame(endpoint, request):
         with socket.socket(socket.AF_UNIX) as client:

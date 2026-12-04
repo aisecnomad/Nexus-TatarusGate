@@ -10,7 +10,7 @@ use anyhow::{Result, ensure};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-pub use crate::signed::{Head, Record};
+pub use crate::signed::{Head, Record, monotonic_ns};
 use crate::signed::{Journal, MAX_SAFE_INTEGER, canonical, sha256, validate_id, verify_signature};
 pub use tatarus_revocation::{Freshness, Operation, RevocationView};
 
@@ -85,6 +85,13 @@ pub struct KillAcknowledgment {
     body: AcknowledgmentBody,
     signature: String,
     record: Record<Kill>,
+}
+
+/// Same-host measurement of a newly durable revocation commit.
+#[derive(Debug, Serialize)]
+pub struct CommitTiming {
+    pub head: Head,
+    pub monotonic_ns: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -241,6 +248,10 @@ impl Authority {
 
     /// Returns the existing commit for repeated submission of the same selector.
     pub fn kill(&mut self, kill: Kill) -> Result<Record<Kill>> {
+        self.commit_entry(kill, false).map(|(record, _)| record)
+    }
+
+    fn commit_entry(&mut self, kill: Kill, measure: bool) -> Result<(Record<Kill>, Option<u64>)> {
         kill.validate()?;
         self.journal.signing_key()?;
         if self.revoked.contains(&kill.selector) {
@@ -249,16 +260,27 @@ impl Authority {
                 .iter()
                 .find(|record| record.body.payload.selector == kill.selector)
                 .cloned()
+                .map(|record| (record, None))
                 .ok_or_else(|| anyhow::anyhow!("revocation index mismatch"));
         }
-        let record = self.journal.append(kill)?;
+        let (record, committed_at) = self.journal.append_with_timing(kill, measure)?;
         self.revoked.insert(record.body.payload.selector.clone());
         self.entries.push(record.clone());
-        Ok(record)
+        Ok((record, committed_at))
     }
 
     /// Sign a request-bound reply after the kill has been durably appended or found.
     pub fn commit(&mut self, request: KillRequest) -> Result<KillAcknowledgment> {
+        self.commit_with_timing(request, false).map(|(ack, _)| ack)
+    }
+
+    /// Optionally measure a new durable commit for the local drill. Retried
+    /// requests still receive their original record and yield no new timing.
+    pub fn commit_with_timing(
+        &mut self,
+        request: KillRequest,
+        measure: bool,
+    ) -> Result<(KillAcknowledgment, Option<CommitTiming>)> {
         ensure!(
             self.cluster == request.cluster
                 && self.journal.signing_key()?.verifying_key().to_bytes() == request.authority_key,
@@ -266,7 +288,11 @@ impl Authority {
         );
         request.kill.validate()?;
         let request_hash = sha256(&canonical(&request.kill)?);
-        let record = self.kill(request.kill)?;
+        let (record, committed_at) = self.commit_entry(request.kill, measure)?;
+        let timing = committed_at.map(|monotonic_ns| CommitTiming {
+            head: self.journal.head().clone(),
+            monotonic_ns,
+        });
         let body = AcknowledgmentBody {
             domain: ACK_DOMAIN.into(),
             cluster: self.cluster.clone(),
@@ -281,11 +307,14 @@ impl Authority {
                 .sign(&canonical(&body)?)
                 .to_bytes(),
         );
-        Ok(KillAcknowledgment {
-            body,
-            signature,
-            record,
-        })
+        Ok((
+            KillAcknowledgment {
+                body,
+                signature,
+                record,
+            },
+            timing,
+        ))
     }
 
     /// A subscriber can resume only from the same verified journal history.

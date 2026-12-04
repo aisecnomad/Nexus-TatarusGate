@@ -8,7 +8,7 @@ use ed25519_dalek::SigningKey;
 use nexus_tatarusgate::receipt::{self, Decision, DecisionReceipt, Spool};
 use nexus_tatarusgate::revocation::{
     Authority, Block, Freshness, Head, Kill, KillAcknowledgment, KillRequest, Kind, Operation,
-    Replica, Selector,
+    Replica, Selector, monotonic_ns,
 };
 
 const TIME: u64 = 1_796_309_511_000;
@@ -52,9 +52,14 @@ fn kill_acknowledgment_authenticates_the_request_and_the_durable_record() -> Res
     assert!(authority.commit(wrong_key).is_err());
     assert!(fs::read(&path)?.is_empty());
 
-    let first = authority.commit(request.clone())?;
+    let submit = monotonic_ns().unwrap();
+    let (first, timing) = authority.commit_with_timing(request.clone(), true)?;
+    let timing = timing.unwrap();
+    assert!((submit..=monotonic_ns().unwrap()).contains(&timing.monotonic_ns));
     let committed = first.clone().verify(&request, &public)?;
     assert_eq!(committed.body.sequence, 1);
+    assert_eq!(timing.head.sequence, committed.body.sequence);
+    assert_eq!(timing.head.hash.as_deref(), Some(committed.hash.as_str()));
     assert!(first.clone().verify(&request, &other_key).is_err());
     let mut changed = request.clone();
     changed.kill.reason_code = "different-reason".into();
@@ -78,7 +83,9 @@ fn kill_acknowledgment_authenticates_the_request_and_the_durable_record() -> Res
     assert!(first.verify(&retry, &public).is_err());
     drop(authority);
     let mut recovered = Authority::open(&path, "cluster-a", key)?;
-    let repeated = recovered.commit(retry.clone())?.verify(&retry, &public)?;
+    let (repeated, timing) = recovered.commit_with_timing(retry.clone(), true)?;
+    assert!(timing.is_none());
+    let repeated = repeated.verify(&retry, &public)?;
     assert_eq!(repeated.hash, committed.hash);
     assert_eq!(repeated.body.payload.reason_code, "drill");
     assert!(recovered.entry_after(1)?.is_none());

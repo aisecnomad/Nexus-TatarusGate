@@ -35,4 +35,6 @@ jobs:
       - run: cargo test --locked --workspace --all-targets
       - run: cargo build --locked --workspace
       - run: python3 examples/local_drill.py
+      - run: python3 -B -m unittest discover -s tests -p test_revocation_latency.py
+      - run: python3 -B examples/revocation_latency.py --rounds 3 --interval 0
       - run: python3 tests/check_contracts.py

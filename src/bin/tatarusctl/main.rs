@@ -55,6 +55,9 @@ enum Command {
         /// Require replay to include this independently retained JSON head.
         #[arg(long)]
         checkpoint: Option<PathBuf>,
+        /// Emit local monotonic timestamps for newly durable kill commits.
+        #[arg(long)]
+        drill_timing: bool,
     },
     /// Submit a tenant-scoped kill to a running authority.
     Kill {
@@ -85,6 +88,9 @@ enum Command {
         /// Wait for replay of this independently retained JSON head before passing the gate.
         #[arg(long)]
         checkpoint: Option<PathBuf>,
+        /// Timestamp gate observations for the same-host kill drill.
+        #[arg(long)]
+        drill_timing: bool,
     },
     /// Print a verified revocation head for retention outside the journal.
     RevocationCheckpoint {
@@ -249,6 +255,7 @@ async fn main() -> Result<()> {
             cluster,
             key,
             checkpoint,
+            drill_timing,
         } => {
             let checkpoint: Option<Head> = checkpoint.as_deref().map(read_json).transpose()?;
             let authority = Authority::open_with_checkpoint(
@@ -257,7 +264,7 @@ async fn main() -> Result<()> {
                 signing_key(&key)?,
                 checkpoint.as_ref(),
             )?;
-            transport::serve(&dir, authority).await?;
+            transport::serve(&dir, authority, drill_timing).await?;
         }
         Command::Kill {
             dir,
@@ -296,6 +303,7 @@ async fn main() -> Result<()> {
             key,
             selector,
             checkpoint,
+            drill_timing,
         } => {
             let checkpoint = checkpoint.as_deref().map(read_json).transpose()?;
             watch::run(
@@ -304,6 +312,7 @@ async fn main() -> Result<()> {
                 verifying_key(&key)?,
                 selector.into(),
                 checkpoint,
+                drill_timing,
             )
             .await?;
         }
