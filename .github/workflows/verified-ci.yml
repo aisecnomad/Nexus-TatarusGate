@@ -87,8 +87,12 @@ jobs:
       - name: Fetch the pinned gitleaks release and verify its checksum
         run: bash tools/ci/fetch_gitleaks.sh "$RUNNER_TEMP/gitleaks"
       - name: Scan every commit reachable from this ref
+        # HEAD is the pull request's merge commit (or the pushed main commit), so
+        # this covers the change and the whole history behind it. Without the
+        # revision, gitleaks scans every fetched ref, and other sessions' open
+        # branches would fail this gate before their own pull requests exist.
         run: |
-          "$RUNNER_TEMP/gitleaks/gitleaks" git --redact --no-banner --exit-code 1 .
+          "$RUNNER_TEMP/gitleaks/gitleaks" git --redact --no-banner --exit-code 1 --log-opts=HEAD .
 
   reference:
     name: Reference gateway (Python oracle)

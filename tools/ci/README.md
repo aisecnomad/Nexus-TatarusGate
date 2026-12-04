@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `inventory` | always | which lanes have code in this tree (`tools/ci/lanes.py`) |
 | `workflows` | always | every action pinned by commit SHA, read-only token, `persist-credentials: false` (`check_action_pins.py`); zizmor audit of every workflow |
-| `secrets` | always | gitleaks over the full history, binary fetched at a pinned version and SHA-256 |
+| `secrets` | always | gitleaks over every commit reachable from the checked-out ref (the PR merge commit, or `main`), binary fetched at a pinned version and SHA-256 |
 | `reference` | when `reference/tests` exists | the Python reference gateway tests |
 | `rust` | when a root `Cargo.toml` exists | fmt, clippy `-D warnings`, tests, build, licence review, cargo-deny when `deny.toml` exists |
 | `controller` | when `controller/go.mod` exists | gofmt, vet, race tests, no external dependencies |
