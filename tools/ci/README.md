@@ -11,10 +11,10 @@
 | `inventory` | always | which lanes have code in this tree (`tools/ci/lanes.py`) |
 | `workflows` | always | every action pinned by commit SHA, read-only token, `persist-credentials: false` (`check_action_pins.py`); zizmor audit of every workflow |
 | `secrets` | always | gitleaks over every commit reachable from the checked-out ref (the PR merge commit, or `main`), binary fetched at a pinned version and SHA-256 |
-| `reference` | when `reference/tests` exists | the Python reference gateway tests; the local drill, and its exported receipt chain authenticated by Nexus-Symbiote at a pinned commit, when those scripts exist |
+| `reference` | when `reference/tests` exists | the Python reference gateway tests; the local drill, and its exported receipt chain authenticated by Nexus-Symbiote at a pinned commit, and the shared tool-pin contract replayed through it, when those scripts exist |
 | `rust` | when a root `Cargo.toml` exists | fmt, clippy `-D warnings`, tests, build, licence review, cargo-deny when `deny.toml` exists |
 | `controller` | when `controller/go.mod` exists | gofmt, vet, race tests, no external dependencies |
-| `contracts` | when `tests/fixtures/contracts` exists | fixture digests against `SHA256SUMS` when present; `tests/check_contracts.py` when present |
+| `contracts` | when `tests/fixtures/contracts` exists | every `SHA256SUMS` manifest under it against its files; `tests/check_contracts.py` when present |
 | `conformance` | when `conformance/package.json` exists | `npm ci --ignore-scripts`, `npm test` |
 | `verified-ci` | always | the three repository-wide jobs succeeded and no lane failed (a lane may only be skipped because its directory is absent) |
 

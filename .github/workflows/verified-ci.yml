@@ -138,6 +138,13 @@ jobs:
           "$verifier/bin/python" -I -m pip install --isolated --only-binary=:all: --require-hashes -r "$source_tree/requirements-action.lock"
           "$verifier/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"
           "$verifier/bin/python" -I tests/verify_symbiote.py "$rig/receipts.jsonl" "$rig/audit.pub"
+      - name: Replay the shared tool-pin contract with the pinned verifier
+        # Active once reference/tests/verify_pin_contract.py lands (PR 12).
+        if: hashFiles('reference/tests/verify_pin_contract.py') != ''
+        run: |
+          fixture_dir="$GITHUB_WORKSPACE/tests/fixtures/contracts/symbiote-tool-pins"
+          revision=$(git -C "$GITHUB_WORKSPACE/.ci/symbiote" rev-parse HEAD)
+          "$RUNNER_TEMP/symbiote-venv/bin/python" -I tests/verify_pin_contract.py "$fixture_dir/vectors.json" --source-commit "$revision"
 
   rust:
     name: Rust (fmt, clippy, test, build, licences)
@@ -205,10 +212,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fixture digests match their manifest
-        if: hashFiles('tests/fixtures/contracts/SHA256SUMS') != ''
-        working-directory: tests/fixtures/contracts
-        run: sha256sum --check --strict SHA256SUMS
+      - name: Every fixture manifest matches its files
+        # Each contract keeps a SHA256SUMS beside its vectors; all of them are
+        # checked, wherever they sit under the fixtures directory.
+        run: |
+          found=0
+          while IFS= read -r -d '' manifest; do
+            found=1
+            echo "checking $manifest"
+            (cd "$(dirname "$manifest")" && sha256sum --check --strict "$(basename "$manifest")")
+          done < <(find tests/fixtures/contracts -type f -name SHA256SUMS -print0)
+          [ "$found" = 1 ] || echo "::notice::no SHA256SUMS manifest under tests/fixtures/contracts"
       - name: Replay the captured contracts
         if: hashFiles('tests/check_contracts.py') != ''
         run: python3 tests/check_contracts.py
