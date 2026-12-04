@@ -8,12 +8,21 @@ use tatarus_core::Sha256Digest;
 /// Copies a library output of a fixed, known length into an array.
 ///
 /// The callers pass the output of SHA-256 or HMAC-SHA-256, which is always 32
-/// bytes, so the fallback is never taken. It exists because the alternative is
-/// a panic path in non-test code. If it were ever taken the result would be
-/// all zeros, which matches no real digest or tag; the known-answer tests of
-/// this crate fail in that case.
+/// bytes, so the length never differs. If it ever did, the library would not
+/// be doing what this crate was built against, and no value is safe to return:
+/// [`verify_hmac_sha256`](crate::verify_hmac_sha256) compares a tag computed
+/// here with the caller's, so a fallback of all zeros would make an all-zero
+/// tag verify, and a fixed digest would make every input hash alike. The
+/// process stops instead.
+///
+/// It aborts and does not panic, because a panic can be caught and a task
+/// that catches one would keep serving with the broken primitive. A process
+/// that aborts is restarted by its supervisor.
 pub(crate) fn fixed_output<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    <[u8; N]>::try_from(bytes).unwrap_or([0u8; N])
+    match <[u8; N]>::try_from(bytes) {
+        Ok(output) => output,
+        Err(_) => std::process::abort(),
+    }
 }
 
 /// The SHA-256 digest of `data`.
@@ -109,10 +118,52 @@ mod tests {
     }
 
     #[test]
-    fn fixed_output_of_the_wrong_length_is_zero_and_never_panics() {
-        assert_eq!(fixed_output::<4>(&[1, 2, 3]), [0u8; 4]);
-        assert_eq!(fixed_output::<4>(&[1, 2, 3, 4, 5]), [0u8; 4]);
+    fn fixed_output_of_the_right_length_is_copied() {
         assert_eq!(fixed_output::<4>(&[1, 2, 3, 4]), [1, 2, 3, 4]);
+        assert_eq!(fixed_output::<0>(&[]), [0u8; 0]);
+    }
+
+    const ABORT_CHILD: &str = "TATARUS_FIXED_OUTPUT_CHILD";
+    const ABORT_TEST: &str = "digest::tests::fixed_output_of_the_wrong_length_stops_the_process";
+
+    /// A wrong length, shorter or longer, must not give the caller a value.
+    /// The call runs in a child process, which is this test binary run on this
+    /// one test, and the test reads how the child ended.
+    #[cfg(unix)]
+    #[test]
+    fn fixed_output_of_the_wrong_length_stops_the_process() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+
+        const SIGABRT: i32 = 6;
+
+        if let Some(case) = std::env::var_os(ABORT_CHILD) {
+            // Reached only in the child. The next line must end the process;
+            // a build that returns a value gets as far as `exit`.
+            let bytes: &[u8] = if case == "short" {
+                &[1, 2, 3]
+            } else {
+                &[1, 2, 3, 4, 5]
+            };
+            let output = fixed_output::<4>(bytes);
+            std::process::exit(if output == [0u8; 4] { 3 } else { 4 });
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        for case in ["short", "long"] {
+            // `ulimit -c 0` keeps the abort from leaving a core file behind.
+            let status = Command::new("sh")
+                .arg("-c")
+                .arg("ulimit -c 0 2>/dev/null; exec \"$0\" \"$@\"")
+                .arg(&exe)
+                .args(["--exact", ABORT_TEST, "--test-threads=1", "--nocapture"])
+                .env(ABORT_CHILD, case)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(status.signal(), Some(SIGABRT), "{case}: {status:?}");
+        }
     }
 
     proptest! {
