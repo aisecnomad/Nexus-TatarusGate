@@ -53,7 +53,8 @@ class CheckActionPins(unittest.TestCase):
         head = "permissions: {}\njobs:\n  a:\n"
         errors, warnings = self.check(f"{head}    uses: {builder}@v2.1.0\n")
         self.assertEqual((errors, warnings), ([], []))
-        for bad in (SHA, "main", "v2", "v2.1"):
+        # A SHA, a branch, a short tag, and a tag with anything after it.
+        for bad in (SHA, "main", "v2", "v2.1", "v2.1.0x", "v2.1.0-rc1", "v2.1.0.1"):
             with self.subTest(ref=bad):
                 errors, _ = self.check(f"{head}    uses: {builder}@{bad}\n")
                 self.assertEqual(len(errors), 1, errors)
@@ -62,6 +63,13 @@ class CheckActionPins(unittest.TestCase):
         errors, _ = self.check(f"{head}    steps:\n      - uses: slsa-framework/slsa-github-generator/actions/generator/generic/create-base64-subjects-from-file@v2.1.0\n")
         self.assertEqual(len(errors), 1)
         self.assertIn("not a 40-hex commit SHA", errors[0])
+        # And for the slsa-framework owner only: a fork of the builder is an
+        # ordinary action, so it needs a SHA like any other.
+        for fork in ("someone-else/slsa-github-generator", "slsa-framework-fork/slsa-github-generator"):
+            with self.subTest(owner=fork):
+                errors, _ = self.check(f"{head}    uses: {fork}/.github/workflows/generator_generic_slsa3.yml@v2.1.0\n")
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("not a 40-hex commit SHA", errors[0])
 
     def test_missing_version_is_an_error(self):
         errors, _ = self.check("permissions: {}\njobs:\n  a:\n    steps:\n      - uses: some/action\n")

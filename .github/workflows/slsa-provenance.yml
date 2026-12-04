@@ -90,30 +90,34 @@ jobs:
           fetch-depth: 0
       - name: Release condition — the commit is on main
         # A tag can be pushed on any commit, so where a build came from is not
-        # enough: a release is a commit that main already contains. This is the
-        # release path's condition; a dispatch is not a release and is only
-        # reported (the drill below checks the refusal itself).
+        # enough: a release is a commit that main already contains. The rule is
+        # one script, so the drill below and the offline test in Verified CI
+        # (tools/ci/tests/test_release_on_main.py) exercise the same code as
+        # this step. A dispatch is not a release and is only reported.
         env:
           IS_TAG: ${{ github.ref_type == 'tag' }}
         run: |
           set -euo pipefail
           git fetch --no-tags --quiet origin main
-          if git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "$GITHUB_SHA is on main"
-          elif [ "$IS_TAG" = "true" ]; then
-            echo "::error::$GITHUB_SHA is not on main; a release is a commit that main contains"; exit 1
-          else
-            echo "$GITHUB_SHA is not on main; as a release it would be refused (this run is a dispatch, not a release)"
-          fi
-      - name: Drill — a commit that is not on main is refused
+          tools/ci/release_on_main.sh "$GITHUB_SHA" "$IS_TAG"
+      - name: Drill — a release on a commit that is not on main is refused
         run: |
           set -euo pipefail
-          # A synthetic commit on top of HEAD that main cannot contain.
+          # A synthetic commit on top of HEAD that main cannot contain, put
+          # through the step's own script as a release: it must be refused with
+          # exit 1 (not 2, which is "could not check") and say so.
           fake=$(git -c user.name=drill -c user.email=drill@invalid commit-tree "HEAD^{tree}" -p HEAD -m "drill: not on main")
-          if git merge-base --is-ancestor "$fake" origin/main; then
-            echo "::error::the ancestry check accepted a commit that main does not contain"; exit 1
+          status=0
+          tools/ci/release_on_main.sh "$fake" true >"$RUNNER_TEMP/condition.out" 2>&1 || status=$?
+          if [ "$status" != 1 ]; then
+            echo "::error::release_on_main.sh exited $status for a release on off-main commit $fake; 1 was required"
+            cat "$RUNNER_TEMP/condition.out"; exit 1
           fi
-          echo "off-main commit $fake refused"
+          grep -q "REFUSED" "$RUNNER_TEMP/condition.out"
+          echo "refused as expected:"; sed 's/^/  /' "$RUNNER_TEMP/condition.out"
+          # The same commit as a dispatched build is reported, not refused.
+          tools/ci/release_on_main.sh "$fake" false | tee "$RUNNER_TEMP/condition.out"
+          grep -q "would be refused" "$RUNNER_TEMP/condition.out"
       - name: Fetch the archive the attestation is about
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
