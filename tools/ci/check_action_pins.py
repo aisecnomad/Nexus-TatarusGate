@@ -6,6 +6,14 @@ Rules (each failure names the file and line):
 1. Every ``uses:`` of a remote action is pinned to a full 40-hex commit SHA.
    A tag or branch can be moved; a commit cannot. ``docker://`` images must
    carry a ``@sha256:`` digest. Local actions (``./``) are exempt.
+   One reviewed exception: the SLSA reusable builders
+   (``slsa-framework/slsa-github-generator/.github/workflows/*_slsa3.yml``)
+   must be called by their release tag ``@vX.Y.Z``. The generator derives the
+   builder id in the attestation from the ref it was called by and refuses or
+   mislabels any other ref, so a SHA there breaks every verifier downstream.
+   Integrity of that call rests on slsa-verifier checking the builder id
+   against the pinned tag, and on the generator verifying its own binary.
+   A branch or a SHA on a builder is an error; the tag must be ``vX.Y.Z``.
 2. Every workflow declares a top-level ``permissions:`` block, so the default
    token is never the permissive repository default.
 3. Every ``actions/checkout`` step sets ``persist-credentials: false``, so the
@@ -26,6 +34,8 @@ from pathlib import Path
 
 USES_RE = re.compile(r"""^(?P<indent>\s*)(?P<dash>-\s+)?uses:\s*["']?(?P<ref>[^\s"'#]+)["']?\s*(?P<comment>#.*)?$""")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SLSA_BUILDER_RE = re.compile(r"^slsa-framework/slsa-github-generator/\.github/workflows/[a-z0-9_]+_slsa3\.yml$")
+RELEASE_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 TAG_COMMENT_RE = re.compile(r"#\s*v?\d+(\.\d+)*")
 PERMISSIONS_RE = re.compile(r"^permissions:\s*(\S.*)?$")
 STEP_START_RE = re.compile(r"^(\s*)-\s")
@@ -80,6 +90,13 @@ def check_file(path: Path) -> tuple[list[str], list[str]]:
             errors.append(f"{where}: `{ref}` has no version; pin it to a full commit SHA")
             continue
         action, _, version = ref.rpartition("@")
+        if SLSA_BUILDER_RE.match(action):
+            if not RELEASE_TAG_RE.match(version):
+                errors.append(
+                    f"{where}: SLSA builder `{action}` must be called by its release tag `vX.Y.Z`, not `{version}`: "
+                    "the generator derives the builder id from the calling ref"
+                )
+            continue
         if not SHA_RE.match(version):
             errors.append(f"{where}: `{action}` is pinned to `{version}`, not a 40-hex commit SHA")
         elif not TAG_COMMENT_RE.search(comment):

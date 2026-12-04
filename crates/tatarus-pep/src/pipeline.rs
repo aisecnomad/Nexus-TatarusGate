@@ -5,13 +5,15 @@
 //! match in every step lists every case; none has a branch that lets an
 //! unexpected answer through.
 
+use std::fmt;
+
 use tatarus_core::{OperationId, Outcome, Reason, ReasonKind, Refusal, Stage, TraceId};
 
 use crate::call::{Call, CallTag, Caller, Target};
 use crate::freshness::Freshness;
-use crate::obligation::{Duty, OrphanSink};
+use crate::obligation::{Debtor, Duty, Handoff, Orphan, OrphanSink};
 use crate::ports::{
-    AdmissionAnswer, EngineAnswer, EngineReply, Port, PortFailure, Ports, Reservation,
+    AdmissionAnswer, Allowed, EngineAnswer, EngineReply, Port, PortFailure, Ports, Reservation,
     RevocationView, RouteRules, TokenAnswer, TokenFacts,
 };
 use crate::verdict::{Forward, Paused, Refused, Verdict};
@@ -180,6 +182,20 @@ impl<'c> Verified<'c> {
 
     /// Gate 3, first half: limits and the budget reservation.
     ///
+    /// The limiter reserves when it answers, and this crate learns of the
+    /// reservation only when that answer is passed in here. Until then no
+    /// step holds it: if the adapter's wait on the limiter is cancelled,
+    /// as it is when the caller hangs up, the answer is lost with the wait,
+    /// no sink is told and [`abandoned`](crate::abandoned) does not move.
+    /// A caller could tie up its tree's budget that way until the
+    /// reservations expire. So the wait on the limiter must not be one
+    /// that a caller can cancel. Either run the request to the limiter
+    /// detached from the caller's connection, and release a reservation
+    /// that arrives after the caller has gone, or use a limiter that ties
+    /// the reservation to the request and releases it when the request is
+    /// cancelled. From the returned [`Reserved`] on, this crate tracks the
+    /// reservation.
+    ///
     /// # Errors
     /// Returns the limit that was hit. Admission that is down, late or
     /// unreadable is `dependency_unavailable`, an outage.
@@ -231,15 +247,18 @@ impl<'c> Reserved<'c> {
     /// Names who is told if this call is dropped before it has ended.
     ///
     /// The sink stays with the call through every later step, up to the end
-    /// of gate 8. If any of those values is dropped first, the sink receives
-    /// an [`Orphan`](crate::Orphan) that says what to do with the
+    /// of gate 8, and with the refusal or the pause the call ends in, until
+    /// the adapter takes its debt. If any of those values is dropped first,
+    /// the sink receives an [`Orphan`] that says what to do with the
     /// reservation and which operation to close, and the drop is not counted
     /// by [`abandoned`](crate::abandoned). An adapter that waits on its
     /// dependencies asynchronously should call this before the first wait:
     /// a caller that hangs up cancels the wait and drops the step.
     ///
-    /// A refusal or a pause is handed over whole and carries no sink. Read
-    /// its reservation before the next wait.
+    /// A refusal is held across waits too: the one that answers the caller,
+    /// and the one that reports the outcome to the Engine. Either take its
+    /// debt where it cannot be lost, or leave it and let the sink have it:
+    /// see [`Refused::take_debt`].
     #[must_use = "this call holds a reservation: continue it or abandon it"]
     pub fn watched(self, sink: OrphanSink) -> Self {
         let Self {
@@ -300,16 +319,21 @@ impl<'c> Reserved<'c> {
                 Reason::DependencyUnavailable
             }
         };
-        drop(obligation.discharge());
-        Err(Refused::local(reason, Stage::Admit, &call.trace_id).releasing(reservation))
+        let debtor = Debtor {
+            tag,
+            trace_id: &call.trace_id,
+            watch: obligation.discharge(),
+        };
+        Err(Refused::local(reason, Stage::Admit, &call.trace_id).releasing(reservation, debtor))
     }
 
     /// Gives the call up: the caller went away, or the adapter is shutting
-    /// down. Returns the reservation to release.
-    #[must_use = "the reservation must be released"]
-    pub fn abandon(self) -> Reservation {
+    /// down. Returns what the call owes, which is what its sink would have
+    /// been told had the step been dropped: the reservation to release. The
+    /// Engine cannot have been asked, so there is no outcome to report.
+    pub fn abandon(self) -> Orphan {
         drop(self.obligation.discharge());
-        self.reservation
+        Orphan::given_up(self.tag, &self.call.trace_id, self.reservation, None, None)
     }
 }
 
@@ -326,9 +350,17 @@ pub struct Admitted<'c> {
     obligation: Duty,
 }
 
-impl Admitted<'_> {
+impl<'c> Admitted<'c> {
     /// The tag to send with the Engine request. The Engine's reply must
     /// carry it back.
+    ///
+    /// Send the request once. A client that sends it again after a broken
+    /// connection, as a transport-level retry does, can make the Engine
+    /// decide the call twice and open two operations under one tag. Either
+    /// reply matches here, and the operation of the other is never closed.
+    /// Turn automatic retries off for this request. A request that failed
+    /// is a [`PortFailure`]: the call is refused as an outage, and the
+    /// caller's retry is a new call with a new tag.
     #[must_use]
     pub const fn tag(&self) -> CallTag {
         self.tag
@@ -356,25 +388,33 @@ impl Admitted<'_> {
         self.tree_live
     }
 
-    /// Gives the call up before the Engine was asked. Returns the
-    /// reservation to release.
-    #[must_use = "the reservation must be released"]
-    pub fn abandon(self) -> Reservation {
+    /// Gives the call up, whether or not the Engine request has gone out.
+    /// Returns what the call owes, which is what its sink would have been
+    /// told had the step been dropped: the reservation to release, and
+    /// "not sent" to report to the Engine under [`Orphan::tag`].
+    ///
+    /// Report it even if the request may not have reached the Engine. This
+    /// step is the same value before and after the request goes out, so
+    /// this crate cannot tell which it was, and an Engine that allowed a
+    /// call nobody is waiting for has opened an operation that only this
+    /// report closes.
+    pub fn abandon(self) -> Orphan {
         drop(self.obligation.discharge());
-        self.reservation
+        Orphan::given_up(
+            self.tag,
+            &self.call.trace_id,
+            self.reservation,
+            Some(Outcome::NotSent),
+            None,
+        )
     }
 
     /// Gates 4 to 7: the Engine's reply.
     ///
-    /// `now` is the state of the node's revocation copy when the reply
-    /// arrived. Call this when the reply arrives and dispatch at once: the
-    /// Engine may have taken long enough for the copy to go stale.
-    ///
-    /// The call is forwarded only on [`EngineAnswer::Allow`], in a reply
-    /// that carries this call's tag, for a target the freshness ladder
-    /// permits in the staler of the state gate 2 saw and the current view.
-    /// The current lookup runs only for a correctly tagged allow. Every other
-    /// case releases the reservation:
+    /// The call goes on only on [`EngineAnswer::Allow`], in a reply that
+    /// carries this call's tag. It goes on as a [`Cleared`] step, which still
+    /// has to pass the node's revocation copy as it is now. Every other case
+    /// releases the reservation:
     ///
     /// - An Engine that is down or late is `dependency_unavailable`, an
     ///   outage.
@@ -382,18 +422,11 @@ impl Admitted<'_> {
     ///   an unreadable reply, a reply about another call, a refusal the
     ///   Engine cannot have made, and a pause whose reason does not mean
     ///   "held for approval".
-    /// - A current kill is `revoked`. An unavailable lookup or an allow the
-    ///   ladder refuses is `stale_freshness`. Both close the named operation
-    ///   as not sent.
     ///
     /// A refusal this function makes itself reports that nothing was sent.
     /// A refusal or a pause the Engine decided carries no outcome: the
     /// Engine already knows.
-    pub fn engine<P>(
-        self,
-        reply: Port<EngineReply<P>>,
-        current: impl FnOnce(&OperationId, &Target, Option<&TokenFacts>) -> Port<RevocationView>,
-    ) -> Verdict<P> {
+    pub fn engine<P>(self, reply: Port<EngineReply<P>>) -> Ruling<'c, P> {
         let Self {
             call,
             tag,
@@ -405,56 +438,207 @@ impl Admitted<'_> {
         } = self;
         let watch = obligation.discharge();
         let trace_id = &call.trace_id;
-        let not_sent = |reason: Reason, stage: Stage| {
-            Refused::local(reason, stage, trace_id)
-                .releasing(reservation)
+        let debtor = |watch: Option<Handoff>| Debtor {
+            tag,
+            trace_id,
+            watch,
+        };
+        let not_sent = |reason: Reason, watch: Option<Handoff>| {
+            Refused::local(reason, Stage::Authorize, trace_id)
+                .releasing(reservation, debtor(watch))
                 .closing(Outcome::NotSent)
         };
         let reply = match reply {
             Ok(reply) => reply,
             Err(PortFailure::Unavailable | PortFailure::DeadlineExceeded) => {
-                return Verdict::Refuse(not_sent(Reason::DependencyUnavailable, Stage::Authorize));
+                return Ruling::Refuse(not_sent(Reason::DependencyUnavailable, watch));
             }
             Err(PortFailure::Malformed) => {
-                return Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize));
+                return Ruling::Refuse(not_sent(Reason::PolicyError, watch));
             }
         };
         if !tag.is_echoed_by(reply.tag) {
-            return Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize));
+            return Ruling::Refuse(not_sent(Reason::PolicyError, watch));
         }
         match reply.answer {
             EngineAnswer::Allow(allowed) => {
-                let reason = match current(&allowed.operation, &allowed.target, token.as_ref()) {
-                    Ok(view) if view.listed => Reason::Revoked,
-                    Ok(view)
-                        if freshness.max(view.freshness).permits(
-                            &allowed.target,
-                            tree_live && view.tree_predates_heartbeat,
-                        ) =>
-                    {
-                        return Verdict::Forward(Forward::new(
-                            allowed,
-                            tag,
-                            reservation,
-                            trace_id,
-                            watch,
-                        ));
-                    }
-                    Ok(_) | Err(_) => Reason::StaleFreshness,
-                };
-                Verdict::Refuse(not_sent(reason, Stage::Dispatch).for_operation(allowed.operation))
+                let obligation = Duty::resumed(watch).allowed_as(&allowed.operation);
+                Ruling::Allow(Cleared {
+                    trace_id,
+                    allowed,
+                    tag,
+                    token,
+                    freshness,
+                    tree_live,
+                    reservation,
+                    obligation,
+                })
             }
             EngineAnswer::Refuse(refusal) => match engine_refusal(refusal, trace_id) {
-                Some(refusal) => {
-                    Verdict::Refuse(Refused::from_engine(refusal).releasing(reservation))
-                }
-                None => Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize)),
+                Some(refusal) => Ruling::Refuse(
+                    Refused::from_engine(refusal).releasing(reservation, debtor(watch)),
+                ),
+                None => Ruling::Refuse(not_sent(Reason::PolicyError, watch)),
             },
             EngineAnswer::Pause(pending) => match engine_pause(&pending.refusal, trace_id) {
-                Some(refusal) => Verdict::Pause(Paused::new(refusal, pending.ticket, reservation)),
-                None => Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize)),
+                Some(refusal) => Ruling::Pause(Paused::new(
+                    refusal,
+                    pending.ticket,
+                    reservation,
+                    debtor(watch),
+                )),
+                None => Ruling::Refuse(not_sent(Reason::PolicyError, watch)),
             },
         }
+    }
+}
+
+/// What the Engine's reply means for a call: the result of
+/// [`Admitted::engine`].
+#[must_use]
+pub enum Ruling<'c, P> {
+    /// The Engine allowed this call. It is not forwarded yet: see
+    /// [`Cleared::revocation`].
+    Allow(Cleared<'c, P>),
+    /// Refuse the call.
+    Refuse(Refused),
+    /// Hold the call for approval.
+    Pause(Paused),
+}
+
+impl<P> fmt::Debug for Ruling<'_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Allow(cleared) => f.debug_tuple("Allow").field(cleared).finish(),
+            Self::Refuse(refused) => f.debug_tuple("Refuse").field(refused).finish(),
+            Self::Pause(paused) => f.debug_tuple("Pause").field(paused).finish(),
+        }
+    }
+}
+
+/// A call the Engine allowed, which the node has not yet checked against
+/// its revocation copy as it is now.
+///
+/// The Engine may have taken long enough for the copy to change: the caller
+/// may have been killed, or the copy may have gone stale. The only way from
+/// here to a [`Forward`] is [`Cleared::revocation`].
+///
+/// The payload stays inside. Code outside this crate cannot make a
+/// `Cleared`, or reach the payload of one:
+///
+/// ```compile_fail
+/// fn peek(seen: &tatarus_pep::Cleared<'_, String>) -> &String {
+///     seen.payload()
+/// }
+/// ```
+#[must_use = "this call holds a reservation and an open operation: check it or abandon it"]
+pub struct Cleared<'c, P> {
+    trace_id: &'c TraceId,
+    allowed: Allowed<P>,
+    tag: CallTag,
+    token: Option<TokenFacts>,
+    freshness: Freshness,
+    tree_live: bool,
+    reservation: Reservation,
+    obligation: Duty,
+}
+
+impl<P> fmt::Debug for Cleared<'_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cleared")
+            .field("operation", &self.allowed.operation)
+            .field("target", &self.allowed.target)
+            .field("payload", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P> Cleared<'_, P> {
+    /// The operation the Engine opened for the call.
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        &self.allowed.operation
+    }
+
+    /// What the call is addressed to, as the Engine resolved it. The
+    /// revocation lookup is about this target, not the one the adapter read
+    /// from the request.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        &self.allowed.target
+    }
+
+    /// What the verified token says, when the call has one.
+    #[must_use]
+    pub const fn token(&self) -> Option<&TokenFacts> {
+        self.token.as_ref()
+    }
+
+    /// Gives the call up: the caller went away, or the adapter is shutting
+    /// down. Returns what the call owes, which is what its sink would have
+    /// been told had the step been dropped: the reservation to release and
+    /// the operation to close as not sent.
+    pub fn abandon(self) -> Orphan {
+        drop(self.obligation.discharge());
+        Orphan::given_up(
+            self.tag,
+            self.trace_id,
+            self.reservation,
+            Some(Outcome::NotSent),
+            Some(self.allowed.operation),
+        )
+    }
+
+    /// Gate 7, before the send: the node's revocation copy as it is now.
+    ///
+    /// `now` is the copy's answer about the verified caller and the target
+    /// the Engine resolved, read after the Engine's reply arrived. A view
+    /// read before that says nothing gate 2 has not already judged. Dispatch
+    /// at once when this returns a [`Forward`].
+    ///
+    /// The call is forwarded only if the copy lists nothing about it and the
+    /// freshness ladder permits the resolved target in the staler of the
+    /// state gate 2 saw and the state now.
+    ///
+    /// # Errors
+    /// Each refusal releases the reservation and closes the operation as
+    /// not sent:
+    ///
+    /// - A current kill is `revoked`.
+    /// - A lookup that failed in any way, or a target the ladder refuses,
+    ///   is `stale_freshness`, an outage.
+    pub fn revocation(self, now: Port<RevocationView>) -> Result<Forward<P>, Refused> {
+        let Self {
+            trace_id,
+            allowed,
+            tag,
+            token: _,
+            freshness,
+            tree_live,
+            reservation,
+            obligation,
+        } = self;
+        let watch = obligation.discharge();
+        let reason = match now {
+            Ok(view) if view.listed => Reason::Revoked,
+            Ok(view)
+                if freshness
+                    .max(view.freshness)
+                    .permits(&allowed.target, tree_live && view.tree_predates_heartbeat) =>
+            {
+                return Ok(Forward::new(allowed, tag, reservation, trace_id, watch));
+            }
+            Ok(_) | Err(_) => Reason::StaleFreshness,
+        };
+        let debtor = Debtor {
+            tag,
+            trace_id,
+            watch,
+        };
+        Err(Refused::local(reason, Stage::Dispatch, trace_id)
+            .releasing(reservation, debtor)
+            .closing(Outcome::NotSent)
+            .for_operation(allowed.operation))
     }
 }
 
@@ -631,9 +815,16 @@ pub fn decide<P>(call: &Call<'_>, ports: &mut impl Ports<P>) -> Verdict<P> {
         Err(refused) => return Verdict::Refuse(refused),
     };
     let reply = ports.engine(call, &step);
-    step.engine(reply, |operation, target, token| {
-        ports.revocation_at_dispatch(call, token, operation, target)
-    })
+    let step = match step.engine(reply) {
+        Ruling::Allow(step) => step,
+        Ruling::Refuse(refused) => return Verdict::Refuse(refused),
+        Ruling::Pause(paused) => return Verdict::Pause(paused),
+    };
+    let now = ports.revocation_at_dispatch(call, step.token(), step.operation(), step.target());
+    match step.revocation(now) {
+        Ok(forward) => Verdict::Forward(forward),
+        Err(refused) => Verdict::Refuse(refused),
+    }
 }
 
 #[cfg(test)]
