@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Refuse a release attestation that was not built from this repository, at a tag, by the pinned builder.
+
+This is the pinned-values half of the release gate. The other half is the
+pinned ``slsa-verifier`` release, which checks the Sigstore signature and the
+Rekor entry. Both run in ``.github/workflows/slsa-provenance.yml`` and both
+must pass. This script checks no signature: it reads the DSSE envelope's
+payload as data and compares what the attestation claims against
+``tools/ci/release.lock``, so a change to what a release may be built from is
+a reviewed change to one small file.
+
+Checked, every one a refusal on its own:
+
+* the envelope is a DSSE envelope for an in-toto statement with at least one
+  signature present (the signature itself is slsa-verifier's job);
+* the statement is in-toto v0.1 with a SLSA provenance v0.2 predicate, the
+  format the pinned generator emits; any other version is refused rather than
+  guessed at;
+* exactly one subject, named as the lock says, whose SHA-256 is the SHA-256 of
+  the artifact file on disk;
+* the builder id and build type equal the lock's values;
+* the source is ``git+https://github.com/<repository>@refs/tags/<tag>`` for
+  the pinned repository and the tag the caller expects, built from the pinned
+  entry point, and the tag has the form ``vMAJOR.MINOR.PATCH``;
+* the build ran on a tag push (not a dispatch, not a branch) of the repository
+  with the pinned immutable repository id and owner id, at the commit the
+  source names, and the materials name that same source and commit.
+
+Exit status: 0 when every check passes, 1 when any check refuses, 2 on a
+usage or read error. Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+PAYLOAD_TYPE = "application/vnd.in-toto+json"
+STATEMENT_TYPE = "https://in-toto.io/Statement/v0.1"
+PREDICATE_TYPE = "https://slsa.dev/provenance/v0.2"
+TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+REQUIRED_LOCK_KEYS = (
+    "RELEASE_SOURCE_REPOSITORY",
+    "RELEASE_SOURCE_REPOSITORY_ID",
+    "RELEASE_SOURCE_OWNER_ID",
+    "RELEASE_ENTRY_POINT",
+    "RELEASE_BUILDER_ID",
+    "RELEASE_BUILD_TYPE",
+    "RELEASE_SUBJECT_NAME",
+)
+MAX_ENVELOPE_BYTES = 1 << 20  # a provenance for one archive is a few kilobytes
+
+
+class LockError(ValueError):
+    """The lock file is missing, malformed or incomplete."""
+
+
+def read_lock(path: Path) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` lines; comments and blank lines are ignored."""
+    values: dict[str, str] = {}
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) or not value:
+            raise LockError(f"{path}:{number}: expected KEY=VALUE, got {raw!r}")
+        if key in values:
+            raise LockError(f"{path}:{number}: {key} is set twice")
+        values[key] = value
+    missing = [k for k in REQUIRED_LOCK_KEYS if k not in values]
+    if missing:
+        raise LockError(f"{path}: missing {', '.join(missing)}")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", values["RELEASE_SOURCE_REPOSITORY"]):
+        raise LockError(f"{path}: RELEASE_SOURCE_REPOSITORY must be owner/name")
+    for key in ("RELEASE_SOURCE_REPOSITORY_ID", "RELEASE_SOURCE_OWNER_ID"):
+        if not values[key].isdigit():
+            raise LockError(f"{path}: {key} must be a decimal integer")
+    return values
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 16), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _get(obj: Any, *keys: str) -> Any:
+    """Walk nested dicts; return None if any step is missing or not a dict."""
+    for key in keys:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(key)
+    return obj
+
+
+def decode_envelope(raw: bytes, refusals: list[str]) -> dict[str, Any] | None:
+    """Return the in-toto statement inside a DSSE envelope, or None after recording why not."""
+    if len(raw) > MAX_ENVELOPE_BYTES:
+        refusals.append(f"envelope is {len(raw)} bytes; the limit is {MAX_ENVELOPE_BYTES}")
+        return None
+    try:
+        envelope = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        refusals.append(f"envelope is not UTF-8 JSON: {exc}")
+        return None
+    if not isinstance(envelope, dict):
+        refusals.append("envelope is not a JSON object")
+        return None
+    if envelope.get("payloadType") != PAYLOAD_TYPE:
+        refusals.append(f"payloadType is {envelope.get('payloadType')!r}, not {PAYLOAD_TYPE!r}")
+    signatures = envelope.get("signatures")
+    if not isinstance(signatures, list) or not signatures or not all(
+        isinstance(s, dict) and isinstance(s.get("sig"), str) and s["sig"] for s in signatures
+    ):
+        refusals.append("envelope carries no signature (slsa-verifier checks it; this gate requires it to be present)")
+    payload = envelope.get("payload")
+    if not isinstance(payload, str):
+        refusals.append("payload is missing or not a string")
+        return None
+    try:
+        decoded = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        refusals.append(f"payload is not strict base64: {exc}")
+        return None
+    try:
+        statement = json.loads(decoded.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        refusals.append(f"payload is not UTF-8 JSON: {exc}")
+        return None
+    if not isinstance(statement, dict):
+        refusals.append("statement is not a JSON object")
+        return None
+    return statement
+
+
+def check_statement(
+    statement: dict[str, Any],
+    lock: dict[str, str],
+    tag: str,
+    artifact_sha256: str,
+) -> tuple[list[str], list[str]]:
+    """Compare the statement against the lock. Returns (refusals, facts verified)."""
+    refusals: list[str] = []
+    facts: list[str] = []
+
+    if not TAG_RE.match(tag):
+        refusals.append(f"expected tag {tag!r} is not of the form vMAJOR.MINOR.PATCH")
+
+    if statement.get("_type") != STATEMENT_TYPE:
+        refusals.append(f"statement _type is {statement.get('_type')!r}, not {STATEMENT_TYPE!r}")
+    if statement.get("predicateType") != PREDICATE_TYPE:
+        refusals.append(
+            f"predicateType is {statement.get('predicateType')!r}, not {PREDICATE_TYPE!r}; "
+            "the gate verifies only the format the pinned builder emits"
+        )
+
+    subjects = statement.get("subject")
+    if not isinstance(subjects, list) or len(subjects) != 1:
+        count = len(subjects) if isinstance(subjects, list) else "no"
+        refusals.append(f"statement has {count} subjects; a source release has exactly one")
+    else:
+        subject = subjects[0]
+        name = _get(subject, "name")
+        digest = _get(subject, "digest", "sha256")
+        if name != lock["RELEASE_SUBJECT_NAME"]:
+            refusals.append(f"subject name is {name!r}, not {lock['RELEASE_SUBJECT_NAME']!r}")
+        if not isinstance(digest, str) or not SHA256_RE.match(digest):
+            refusals.append("subject has no well-formed sha256 digest")
+        elif digest != artifact_sha256:
+            refusals.append(f"subject sha256 {digest} is not the artifact's {artifact_sha256}")
+        else:
+            facts.append(f"subject {name} sha256 {digest} matches the artifact")
+
+    predicate = statement.get("predicate")
+    if not isinstance(predicate, dict):
+        refusals.append("statement has no predicate object")
+        return refusals, facts
+
+    builder_id = _get(predicate, "builder", "id")
+    if builder_id != lock["RELEASE_BUILDER_ID"]:
+        refusals.append(f"builder id is {builder_id!r}, not the pinned {lock['RELEASE_BUILDER_ID']!r}")
+    else:
+        facts.append(f"builder {builder_id}")
+    build_type = predicate.get("buildType")
+    if build_type != lock["RELEASE_BUILD_TYPE"]:
+        refusals.append(f"buildType is {build_type!r}, not the pinned {lock['RELEASE_BUILD_TYPE']!r}")
+
+    expected_ref = f"refs/tags/{tag}"
+    expected_uri = f"git+https://github.com/{lock['RELEASE_SOURCE_REPOSITORY']}@{expected_ref}"
+    source = _get(predicate, "invocation", "configSource")
+    uri = _get(source, "uri")
+    commit = _get(source, "digest", "sha1")
+    entry_point = _get(source, "entryPoint")
+    if uri != expected_uri:
+        refusals.append(f"source is {uri!r}, not {expected_uri!r}")
+    else:
+        facts.append(f"source {uri}")
+    if not isinstance(commit, str) or not SHA1_RE.match(commit):
+        refusals.append("source commit (configSource.digest.sha1) is missing or malformed")
+        commit = None
+    if entry_point != lock["RELEASE_ENTRY_POINT"]:
+        refusals.append(f"entry point is {entry_point!r}, not {lock['RELEASE_ENTRY_POINT']!r}")
+
+    env = _get(predicate, "invocation", "environment")
+    if not isinstance(env, dict):
+        refusals.append("invocation.environment is missing; the build's ref, event and repository id cannot be checked")
+    else:
+        def env_str(key: str) -> str | None:
+            value = env.get(key)
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                return None
+            return str(value)
+
+        checks = {
+            "github_ref": expected_ref,
+            "github_ref_type": "tag",
+            "github_event_name": "push",
+            "github_repository_id": lock["RELEASE_SOURCE_REPOSITORY_ID"],
+            "github_repository_owner_id": lock["RELEASE_SOURCE_OWNER_ID"],
+        }
+        for key, expected in checks.items():
+            actual = env_str(key)
+            if actual != expected:
+                refusals.append(f"environment {key} is {actual!r}, not {expected!r}")
+        if commit is not None and env_str("github_sha1") != commit:
+            refusals.append(f"environment github_sha1 {env_str('github_sha1')!r} is not the source commit {commit}")
+        if not refusals or all("environment" not in r for r in refusals):
+            facts.append(
+                f"built on a tag push of repository id {checks['github_repository_id']} "
+                f"(owner id {checks['github_repository_owner_id']}) at {commit}"
+            )
+
+    materials = predicate.get("materials")
+    if commit is not None and uri == expected_uri:
+        if not isinstance(materials, list) or not any(
+            isinstance(m, dict) and m.get("uri") == expected_uri and _get(m, "digest", "sha1") == commit
+            for m in materials
+        ):
+            refusals.append("materials do not name the source repository at the source commit")
+
+    return refusals, facts
+
+
+def verify(provenance: Path, artifact: Path, tag: str, lock_path: Path) -> tuple[list[str], list[str]]:
+    lock = read_lock(lock_path)
+    refusals: list[str] = []
+    statement = decode_envelope(provenance.read_bytes(), refusals)
+    if statement is None:
+        return refusals, []
+    more, facts = check_statement(statement, lock, tag, sha256_file(artifact))
+    return refusals + more, facts
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--provenance", required=True, type=Path, help="DSSE envelope (.intoto.jsonl)")
+    parser.add_argument("--artifact", required=True, type=Path, help="the file the attestation is about")
+    parser.add_argument("--tag", required=True, help="the release tag the attestation must name, vMAJOR.MINOR.PATCH")
+    parser.add_argument("--lock", type=Path, default=Path(__file__).with_name("release.lock"))
+    args = parser.parse_args(argv)
+    try:
+        refusals, facts = verify(args.provenance, args.artifact, args.tag, args.lock)
+    except (OSError, LockError) as exc:
+        print(f"release gate: cannot run: {exc}", file=sys.stderr)
+        return 2
+    if refusals:
+        print(f"release gate: REFUSED {args.artifact.name} for {args.tag}", file=sys.stderr)
+        for reason in refusals:
+            print(f"  refused: {reason}", file=sys.stderr)
+        return 1
+    print(f"release gate: accepted {args.artifact.name} for {args.tag}")
+    for fact in facts:
+        print(f"  verified: {fact}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

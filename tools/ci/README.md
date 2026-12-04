@@ -40,8 +40,16 @@ next push to it.
 - `tools/ci/requirements.txt`: Python tools installed with `--require-hashes`.
 - `tools/ci/gitleaks.lock`: gitleaks version and archive SHA-256, consumed by `fetch_gitleaks.sh`.
 - `tools/ci/agentgateway.lock`: agentgateway release and Linux AMD64 binary SHA-256, consumed by `fetch_agentgateway.sh`; `reference/tests/verify_agentgateway_discovery.py` pins the same digest and both must change together.
+- `tools/ci/slsa-verifier.lock`: slsa-verifier release and Linux AMD64 binary SHA-256 (the value the project publishes in its `SHA256SUM.md`), consumed by `fetch_slsa_verifier.sh` in the release gate.
+- `tools/ci/release.lock`: what a release attestation must name: source repository and its immutable repository and owner ids, entry point, builder id, build type and subject name. `release_gate.py` refuses an attestation that differs in any value.
 
 Update a version and its hash together, from the upstream release metadata.
+
+## Release gate
+
+`.github/workflows/slsa-provenance.yml` is not a Verified CI lane: it runs on a `v*` tag push or a dispatch, produces a SLSA provenance attestation for `source.tar.gz` with the pinned generic generator, then its `gate` job checks that attestation twice. The pinned `slsa-verifier` checks the signature, the Rekor entry, the source, the tag and the builder. `tools/ci/release_gate.py` reads the DSSE payload as data and compares every pinned value in `tools/ci/release.lock`, including the repository's immutable id, so a repository re-created under the same name is refused. It verifies no signature; it exists so that the pins are one reviewed file and so that the refusals can be unit-tested offline (`tools/ci/tests/test_release_gate.py`, which includes a real signed attestation from the slsa-verifier project that passes with that project's pins and is refused with ours).
+
+The drills run on every run of the workflow and the job fails unless each is refused: the attestation against the wrong repository (both checks), a tampered archive (both checks), a rewritten branch ref (the pinned-values check), and, on a dispatch, the real attestation as a release (both checks). A tag run adds the positive path. The workflow publishes nothing: `upload-assets` is false.
 
 ## Local run
 
@@ -51,4 +59,10 @@ python3 -m unittest discover -s tools/ci/tests
 python3 tools/ci/lanes.py
 python3 tools/ci/check_tracked_output.py
 python3 tools/ci/lanes_guard.py --base /path/to/main/checkout --head .
+```
+
+Run the release gate on an attestation by hand (the lock defaults to `tools/ci/release.lock`):
+
+```bash
+python3 -I tools/ci/release_gate.py --provenance source.tar.gz.intoto.jsonl --artifact source.tar.gz --tag v1.2.3
 ```

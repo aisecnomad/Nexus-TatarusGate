@@ -59,6 +59,8 @@ Nothing in this repository is signed, and nothing carries SLSA provenance, becau
 
 `.github/workflows/slsa-provenance.yml` can produce a provenance attestation for a source archive when it is dispatched or when a `v*` tag is pushed. That attestation is not a release, and dispatching it does not publish one.
 
+The same workflow runs the release gate on what it produced. Two independent checks must both pass: the pinned `slsa-verifier` release (its SHA-256 is in `tools/ci/slsa-verifier.lock`) verifies the Sigstore signature, the Rekor entry, the source repository, the tag and the builder; then `tools/ci/release_gate.py` compares the attestation's source repository and immutable repository id, tag (`vMAJOR.MINOR.PATCH` on a tag push, never a branch or a dispatch), entry point, builder, build type and subject digest against `tools/ci/release.lock`, so what a release may be built from is one reviewed file. The wrong-source drill runs on every run of the workflow, not twice a year: the attestation is checked against the wrong repository, a tampered archive and a branch ref, and the job fails unless every one is refused. The gate is the CI side of the roadmap's "refuses a build made from the wrong source" row. The second builder, the two-maintainer rule, signed binaries and the customer-side `tatarusctl verify release` do not exist yet.
+
 ## Dependencies and workflow permissions
 
 - Python dependencies of the reference gateway are pinned by hash in `reference/requirements.txt`
