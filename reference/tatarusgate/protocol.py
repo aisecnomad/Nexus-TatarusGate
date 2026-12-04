@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from decimal import Decimal
 
 import rfc8785
 from jsonschema import Draft202012Validator
@@ -41,6 +42,21 @@ def unique(pairs):
     return obj
 
 
+def _parse_float(token):
+    """Apply the wire profile while the sender's decimal spelling is available."""
+    value = float(token)
+    if abs(value) < 2**53:
+        return value
+    if abs(value) < 1e21 or len(token) > 64:
+        raise ValueError("number outside the canonical wire profile")
+    # At this magnitude JCS writes an exponent. The two decimal spellings
+    # must denote the same value before conversion to binary64 rounded them.
+    canonical = rfc8785.dumps(value).decode("ascii")
+    if Decimal(token) != Decimal(canonical):
+        raise ValueError("lossy numeric spelling")
+    return value
+
+
 def parse(data):
     if len(data) > MAX_BODY:
         raise Refusal(413, "size_limit")
@@ -55,7 +71,7 @@ def parse(data):
         elif char in (b"}", b"]"):
             depth -= 1
     try:
-        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_float=_parse_float)
         # Also rejects non-finite values, invalid scalars and non-I-JSON integers.
         rfc8785.dumps(obj)
         return obj
@@ -68,6 +84,7 @@ def digest(value):
 
 
 def descriptor_pin(descriptor):
+    """Fingerprint inventory using the pinned Nexus-Symbiote descriptor profile."""
     allowed = {"name", "description", "inputSchema", "annotations", "outputSchema", "title", "_meta"}
     if not isinstance(descriptor, dict) or descriptor.keys() - allowed:
         raise Refusal(403, "invalid_descriptor")
@@ -82,6 +99,13 @@ def descriptor_pin(descriptor):
     normalized["description"] = descriptor.get("description", "")
     normalized["annotations"] = descriptor.get("annotations") or {}
     return "sha256:" + digest(normalized)
+
+
+def admission_pin(descriptor):
+    """Validate the live MCP profile before returning the pin to compare."""
+    if isinstance(descriptor, dict) and not isinstance(descriptor.get("description", ""), str):
+        raise Refusal(403, "invalid_descriptor")
+    return descriptor_pin(descriptor)
 
 
 def rpc(data, headers):

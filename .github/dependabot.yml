@@ -1,36 +1,53 @@
+# Keeps the SHA pins and the hash-locked Python requirements current. Each
+# update arrives as a pull request that must pass Verified CI like any other.
 version: 2
 updates:
-  - package-ecosystem: "cargo"
-    directory: "/"
+  - package-ecosystem: github-actions
+    directory: /
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: weekly
+    open-pull-requests-limit: 5
+    # A release waits three days before it is proposed: the quarantine the
+    # specification asks for, so a compromised release is caught before it is pulled.
+    cooldown:
+      default-days: 3
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
     open-pull-requests-limit: 10
     labels:
-      - "dependencies"
-      - "security"
-    reviewers:
-      - "aisecnomad"
-
-  - package-ecosystem: "github-actions"
-    directory: "/"
+      - dependencies
+      - security
+    cooldown:
+      default-days: 3
+  - package-ecosystem: gomod
+    directory: /controller
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: weekly
+      day: monday
     open-pull-requests-limit: 5
     labels:
-      - "dependencies"
-      - "ci"
-    reviewers:
-      - "aisecnomad"
-
-  - package-ecosystem: "gomod"
-    directory: "/controller"
+      - dependencies
+    cooldown:
+      default-days: 3
+  - package-ecosystem: pip
+    directory: /reference
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: weekly
     open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
-    reviewers:
-      - "aisecnomad"
+    cooldown:
+      default-days: 3
+    groups:
+      reference:
+        patterns: ['*']
+  - package-ecosystem: pip
+    directory: /tools/ci
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3

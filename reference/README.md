@@ -34,6 +34,8 @@ From a third terminal in the same directory, list the pinned tool and call it.
 
 The second response contains HTTP 200, the text `Model Context Protocol`, and the digest of the decision receipt. The gateway accepts the `tools/list` and `tools/call` JSON-RPC methods on `POST /mcp/catalog` with protocol revision `2025-11-25`. It sends canonical JSON to the backend. The tool accepts only the two documented catalog keys. This fixture covers those two methods of the MCP protocol.
 
+The inventory fingerprint reproduces the pinned Nexus-Symbiote result for both a missing description and an explicit JSON null. Live registration and serving use a separate check. An omitted description is allowed. A present description must be a string. Registration and every observed backend listing reject an unknown top-level field. [Descriptor profile decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
+
 ## Kill a transaction and verify the evidence
 
 ```sh
@@ -53,16 +55,41 @@ In a fresh rig, the two successful requests, revocation and refused call above p
 
 Keys, pins and the SQLite database live in `.state/`, which Git ignores. Create a fresh rig under a new path after certificate expiry. Pass `--state PATH` before the command in every terminal. Stop either service with Ctrl-C.
 
+## Discover the OAuth resource
+
+A POST without a bearer token returns HTTP 401. Its `WWW-Authenticate` header gives the absolute URL of the protected resource metadata. Follow that URL with the same client certificate. The reference maps the gateway's configured HTTPS origin to a loopback listener on port 9443. With a newly initialized rig and both services running, the following commands exercise the exchange with hostname verification enabled.
+
+```sh
+gateway_curl() {
+  curl --silent --show-error --noproxy '*' \
+    --cacert .state/client/ca.pem --cert .state/client/client.pem --key .state/client/client.key \
+    --connect-to gateway.tatarusgate.test:443:127.0.0.1:9443 "$@"
+}
+gateway_curl --include --request POST https://gateway.tatarusgate.test/mcp/catalog
+gateway_curl https://gateway.tatarusgate.test/.well-known/oauth-protected-resource/mcp/catalog
+```
+
+| Listener | Token audience and metadata `resource` | Advertised authorization server |
+| --- | --- | --- |
+| Gateway | `https://gateway.tatarusgate.test/mcp/catalog` | `https://issuer.tatarusgate.test` |
+| Catalog backend | `https://catalog.tatarusgate.test/mcp/catalog` | `https://exchange.tatarusgate.test` |
+
+Both documents advertise the `catalog:read` scope and the HTTP Authorization header for bearer tokens. A valid token missing that scope receives HTTP 403 with `error="insufficient_scope"` and `scope="catalog:read"` in the challenge. The issuer URLs identify local fixture signers. The rig issues tokens in-process. Existing rigs with IP-only server certificates can read the same metadata path over their verified loopback IP, or initialize a fresh rig to use the DNS names. [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html)
+
+The reference CI also follows the challenge on an unmodified Rust agentgateway v1.8.1 listener and checks the four discovery fields above. To repeat this compatibility test on Linux AMD64, pass the release executable to `.venv/bin/python -m tests.verify_agentgateway_discovery /path/to/agentgateway` from `reference/`. The test verifies the binary's SHA-256 digest before starting it and uses a temporary mTLS identity and a local JWKS file. [Pinned agentgateway release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1)
+
 ## Decision and failure behavior
 
 | Check | Behavior on the reference route |
 | --- | --- |
 | Caller and token | TLS 1.3 mutual authentication, pinned issuer and ES256 key, single audience, access-token type, opaque subject, actor, client registration, instance, certificate binding and at most 60 seconds of validity. The fixture registry maps exactly one client identity to one pod. |
 | Request | Reject duplicate keys, ambiguous routing headers, unknown methods, browser origins, version mismatches and out-of-schema arguments. Bound the body to 1 MiB and JSON nesting to 32. |
-| Policy | The built-in Cedar floor requires the read scope. The team policy must also permit. Any evaluator diagnostic error denies, even when a separate rule permits. The signed route binds the Cedar text, floor digest and both pins. Activation checks two distinct Ed25519 reviewer signatures, expiry and the highest locally accepted generation. A superseded node refuses further mints and withholds pending results. |
+| Policy | The built-in Cedar floor requires the read scope. The team policy must also permit. A Cedar exception or diagnostic error returns a signed denial. The signed route binds the Cedar text, floor digest and both pins. A replacement checks its keys and binds its listener before activating a reviewed generation. A superseded node refuses further mints and withholds pending results. |
 | Downstream | Pin the TLS leaf before transmitting credentials. Fetch the served definition and verify its RFC 8785 digest on every call. Each HTTP request receives its own audience- and certificate-bound token. The child preserves the original subject and transaction, narrows scope to one read and expires by the parent's deadline. |
-| Result | Only a response matching the requested public catalog entry is released. A backend outage or failed evidence write returns 503. A policy refusal or pin mismatch returns 403. |
-| Record | A single database transaction appends a hash-linked Ed25519 record before a result leaves the gateway. Argument evidence uses a keyed digest. Local verification checks signatures, sequence, chain links and the signed commitment to the wire projection. |
+| Result | Only a response matching the requested public catalog entry is released. A backend outage or failed evidence write returns 503. A backend rejection of the gateway credential returns 403 with `backend_credential_rejected`. A policy refusal or pin mismatch also returns 403, with its own reason. |
+| Record | A database transaction commits a hash-linked Ed25519 record before a result leaves the gateway. Once the call parses and validates, denials include its method and a daily keyed argument digest. An authenticated body read that times out records a 400 refusal. Local verification checks signatures, sequence, chain links and the signed commitment to the wire projection. |
+
+For gateway decisions and mints, the exported receipt identifies the local route through its generation, the SHA-256 digest of its RFC 8785 payload, and the SHA-256 fingerprints of both verified reviewers' DER SubjectPublicKeyInfo keys. These fields describe the reference route envelope in `node/route.json`. A local revocation has no route. `action: token_mint` records a successful issue even if a later decision denies the call. The Symbiote `request_digest` field is empty for this MCP route. Argument correlation uses the keyed digest in the local record, which avoids publishing a guessable hash of catalog arguments.
 
 ## Acceptance evidence and deployment limits
 
@@ -71,7 +98,15 @@ Keys, pins and the SQLite database live in `.state/`, which Git ignores. Create 
 .venv/bin/python tests/drill.py /tmp/new-tatarus-rig
 ```
 
-The drill starts the gateway and backend as separate processes, asserts the responses and terminal digest, writes `receipts.jsonl` into the new rig directory, then stops both listeners. Run `tests/verify_symbiote.py RECEIPTS TRUSTED_PUBLIC_KEY` in a separate environment containing the pinned Nexus-Symbiote version below to repeat external verification.
+The drill starts the gateway and backend as separate processes, asserts the responses and terminal digest, writes `receipts.jsonl` into the new rig directory, then stops both listeners. CI installs the verifier in an isolated environment from its pinned source revision and hash-locked dependencies. To repeat that check locally, set `symbiote` to a checkout of the revision linked below and `rig` to the drill directory.
+
+```sh
+python3.12 -m venv .verifier-venv
+.verifier-venv/bin/python -I -m pip install --isolated --only-binary=:all: --require-hashes -r "$symbiote/requirements-action.lock"
+.verifier-venv/bin/python -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$symbiote"
+.verifier-venv/bin/python -I tests/verify_symbiote.py "$rig/receipts.jsonl" "$rig/audit.pub"
+.verifier-venv/bin/python -I tests/verify_pin_contract.py ../tests/fixtures/contracts/symbiote-tool-pins/vectors.json --source-commit "$(git -C "$symbiote" rev-parse HEAD)"
+```
 
 The suite opens real TLS connections to both processes' server implementations. It covers token narrowing and binding, wrong audiences, floor and team denials, evaluation errors, live descriptor and certificate drift, malformed data, scoped revocation, concurrent appends, modified receipts and dependency failures. The pin vectors were generated with Nexus-Symbiote's `tool_definition_digest`. Its independent `verify_receipt_chain` verifier authenticated the seven-record drill using the rig's public key. Both checks used [Nexus-Symbiote at 76c28be](https://github.com/aisecnomad/Nexus-Symbiote/tree/76c28bebd417f8ea55000740bf7dd1e762b40a1a).
 

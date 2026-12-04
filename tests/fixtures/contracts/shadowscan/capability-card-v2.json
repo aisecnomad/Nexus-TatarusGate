@@ -1,0 +1,22 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "agent_id": "finops-reconciliation-01",
+    "version": "1.0.0",
+    "owner_team": "Finance-Platform",
+    "classification": "Internal-Restricted"
+  },
+  "autonomy_profile": {
+    "level": 3
+  },
+  "governance": {
+    "eu_ai_act_risk_class": "high",
+    "intended_purpose": "Reconcile invoices and issue policy-bounded refunds under human approval."
+  },
+  "discovery": {
+    "resources": [
+      "spiffe://prod.corp/ns/finance/sa/finops-reconciliation-01"
+    ],
+    "surfaces": ["gateway", "runtime", "identity"]
+  }
+}

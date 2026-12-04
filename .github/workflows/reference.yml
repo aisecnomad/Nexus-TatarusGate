@@ -3,11 +3,15 @@ on:
   pull_request:
     paths:
       - 'reference/**'
+      - 'docs/**'
+      - 'tests/fixtures/contracts/symbiote-tool-pins/**'
       - '.github/workflows/reference.yml'
   push:
     branches: [main]
     paths:
       - 'reference/**'
+      - 'docs/**'
+      - 'tests/fixtures/contracts/symbiote-tool-pins/**'
       - '.github/workflows/reference.yml'
 permissions:
   contents: read
@@ -19,13 +23,42 @@ jobs:
       run:
         working-directory: reference
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - run: |
           python -m pip install --only-binary=:all: --require-hashes -r requirements.txt
+      - name: Check OAuth discovery on pinned agentgateway
+        run: |
+          curl --fail --silent --show-error --location --retry 2 --proto '=https' \
+            --output "$RUNNER_TEMP/agentgateway" \
+            https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/agentgateway-linux-amd64
+          chmod u+x "$RUNNER_TEMP/agentgateway"
+          python -m tests.verify_agentgateway_discovery "$RUNNER_TEMP/agentgateway"
       - run: python -m unittest discover -s tests -v
       - run: python tests/drill.py "$RUNNER_TEMP/tatarus-reference"
+      - name: Check out the independent receipt verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: aisecnomad/Nexus-Symbiote
+          ref: 76c28bebd417f8ea55000740bf7dd1e762b40a1a
+          path: .ci/symbiote
+          persist-credentials: false
+      - name: Authenticate the exported receipts using the pinned verifier
+        run: |
+          verifier="$RUNNER_TEMP/symbiote-venv"
+          source_tree="$GITHUB_WORKSPACE/.ci/symbiote"
+          rig="$RUNNER_TEMP/tatarus-reference"
+          python -I -m venv "$verifier"
+          "$verifier/bin/python" -I -m pip install --isolated --only-binary=:all: --require-hashes -r "$source_tree/requirements-action.lock"
+          "$verifier/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"
+          "$verifier/bin/python" -I tests/verify_symbiote.py "$rig/receipts.jsonl" "$rig/audit.pub"
+      - name: Replay the shared tool pin contract with Nexus-Symbiote
+        run: |
+          fixture_dir="$GITHUB_WORKSPACE/tests/fixtures/contracts/symbiote-tool-pins"
+          revision=$(git -C "$GITHUB_WORKSPACE/.ci/symbiote" rev-parse HEAD)
+          (cd "$fixture_dir" && sha256sum --check SHA256SUMS)
+          "$RUNNER_TEMP/symbiote-venv/bin/python" -I tests/verify_pin_contract.py "$fixture_dir/vectors.json" --source-commit "$revision"

@@ -8,6 +8,7 @@ import secrets
 import ssl
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import jwt
 from cryptography import x509
@@ -19,16 +20,23 @@ import rfc8785
 
 from . import evidence
 from .config import sign
-from .identity import ACTOR, AUDIENCE, CLIENT, EGRESS, ISSUER, POD, thumbprint
+from .identity import ACTOR, AUDIENCE, CLIENT, EGRESS, ISSUER, LEAF_AUDIENCE, POD, thumbprint
+from .oauth import CATALOG_SCOPE
 from .policy import FLOOR, TEAM
-from .protocol import TOOL, VERSION, descriptor_pin, digest
+from .protocol import TOOL, VERSION, admission_pin, digest
 
 PEM = serialization.Encoding.PEM
 
 
+def write_secret(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+
+
 def write_key(path, key):
-    path.write_bytes(key.private_bytes(PEM, serialization.PrivateFormat.PKCS8,
-                                       serialization.NoEncryption()))
+    write_secret(path, key.private_bytes(PEM, serialization.PrivateFormat.PKCS8,
+                                         serialization.NoEncryption()))
 
 
 def pub(key):
@@ -54,6 +62,7 @@ def certificate(name, key, authority, ca_key, ca=False, sans=(), usage=None):
 
 
 def init(root):
+    pin = admission_pin(TOOL)
     root.mkdir(mode=0o700)  # Exclusive creation protects an existing rig.
     node, client = root / "node", root / "client"
     node.mkdir(mode=0o700)
@@ -62,9 +71,10 @@ def init(root):
     backend.mkdir(mode=0o700)
     ca_key = ec.generate_private_key(ec.SECP256R1())
     ca = certificate("TatarusGate reference CA", ca_key, None, ca_key, ca=True)
+    loopback = x509.IPAddress(ipaddress.ip_address("127.0.0.1"))
     for directory, role, sans, usage in [
-        (node, "server", [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))], ExtendedKeyUsageOID.SERVER_AUTH),
-        (backend, "server", [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))], ExtendedKeyUsageOID.SERVER_AUTH),
+        (node, "server", [loopback, x509.DNSName(urlsplit(AUDIENCE).hostname)], ExtendedKeyUsageOID.SERVER_AUTH),
+        (backend, "server", [loopback, x509.DNSName(urlsplit(LEAF_AUDIENCE).hostname)], ExtendedKeyUsageOID.SERVER_AUTH),
         (node, "egress", [x509.UniformResourceIdentifier(EGRESS)], ExtendedKeyUsageOID.CLIENT_AUTH),
         (client, "client", [x509.UniformResourceIdentifier(ACTOR)], ExtendedKeyUsageOID.CLIENT_AUTH),
     ]:
@@ -84,9 +94,9 @@ def init(root):
     signer = ed25519.Ed25519PrivateKey.generate()
     write_key(node / "audit.key", signer)
     (root / "audit.pub").write_bytes(pub(signer))
-    (node / "arguments.key").write_bytes(os.urandom(32))
+    write_secret(node / "arguments.key", os.urandom(32))
     payload = {"route": "/mcp/catalog", "generation": 1, "expires": int(time.time()) + 86400,
-               "floor": digest(FLOOR), "team": TEAM, "pin": descriptor_pin(TOOL), "backend": backend_pin}
+               "floor": digest(FLOOR), "team": TEAM, "pin": pin, "backend": backend_pin}
     signatures = []
     for i in (1, 2):
         reviewer = ed25519.Ed25519PrivateKey.generate()
@@ -96,7 +106,7 @@ def init(root):
     evidence.initialize(node / "evidence.db")
 
 
-def issue(client, txn, scope="catalog:read"):
+def issue(client, txn, scope=CATALOG_SCOPE):
     cert = x509.load_pem_x509_certificate((client / "client.pem").read_bytes())
     now = int(time.time())
     claims = {"iss": ISSUER, "sub": "usr_0123456789abcdef", "aud": AUDIENCE,

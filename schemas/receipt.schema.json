@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tatarusgate.example/schemas/receipt.json",
+  "title": "TatarusGate decision receipt",
+  "description": "Hash-chained decision record. The hash is SHA-256 over the canonical body, excluding the hash field. Compatible in intent with a runtime receipt chain; this schema does not claim the nexus-symbiote envelope.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["seq", "prev", "time", "traceId", "txn", "sub", "actor", "tool", "decision", "reason", "http", "hash"],
+  "properties": {
+    "seq": { "type": "integer", "minimum": 1 },
+    "prev": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "time": { "type": "integer" },
+    "traceId": { "type": "string" },
+    "txn": { "type": "string" },
+    "sub": { "type": "string" },
+    "actor": { "type": "string" },
+    "tool": { "type": "string" },
+    "decision": { "enum": ["allow", "deny", "require_approval", "unavailable", "unknown"] },
+    "reason": { "type": "string" },
+    "http": { "type": "integer" },
+    "rule": { "type": "string" },
+    "outcome": { "enum": ["committed", "rejected", "not_sent", "unknown"] },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}
