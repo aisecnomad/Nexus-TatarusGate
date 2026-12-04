@@ -10,8 +10,8 @@ use std::fmt;
 use tatarus_core::{OperationId, Refusal, Subject, TicketId, Txn};
 
 use crate::call::{Call, EchoedTag, Target};
-use crate::freshness::Freshness;
 use crate::pipeline::Admitted;
+pub use tatarus_revocation::RevocationView;
 
 /// Why a dependency gave no usable answer.
 ///
@@ -82,25 +82,6 @@ pub enum TokenAnswer {
     ProofRequired,
     /// The delegation tree has reached the end of its life.
     TreeExpired,
-}
-
-/// What the node's copy of the revocation list says about a call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RevocationView {
-    /// Whether the delegation tree, workload, pod instance, user, tool,
-    /// backend or tenant of the call is on the list.
-    pub listed: bool,
-    /// How current the copy is.
-    pub freshness: Freshness,
-    /// Whether the call's delegation tree began before the last heartbeat
-    /// this copy verified. The adapter compares the tree's start time in the
-    /// verified token with the signed time of that heartbeat.
-    ///
-    /// A stale copy says nothing about a tree that began after it went
-    /// quiet: the user or the workload behind that tree may have been killed
-    /// in between. Such a tree is a new tree to this node. Set `false` when
-    /// the call has no verified token or the comparison cannot be made.
-    pub tree_predates_heartbeat: bool,
 }
 
 /// A budget reservation made at gate 3. The value is the adapter's own
