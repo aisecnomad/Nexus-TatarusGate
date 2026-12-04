@@ -23,15 +23,18 @@ class SignedConfiguration(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name) / "rig"
-        lab.init(root)
+        self.keys = [Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()]
+        lab.init(root, reviewers=self.keys)
         self.state = root / "node"
         self.db = self.state / "evidence.db"
         self.path = self.state / "route.json"
         self.payload = json.loads(self.path.read_bytes())["payload"]
-        self.keys = [Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()]
-        for i, key in enumerate(self.keys, start=1):
-            (self.state / f"reviewer-{i}.pub").write_bytes(lab.pub(key))
-        self.save(self.payload)
+
+    def test_fixture_requires_two_distinct_reviewers_before_creation(self):
+        root = self.state.parent.parent / "another-rig"
+        with self.assertRaisesRegex(ValueError, "two distinct Ed25519"):
+            lab.init(root, reviewers=(self.keys[0], self.keys[0]))
+        self.assertFalse(root.exists())
 
     def save(self, payload, signatures=None):
         if signatures is None:

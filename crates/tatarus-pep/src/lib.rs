@@ -8,7 +8,7 @@
 //!
 //! It opens no socket, verifies no signature and reads no clock. A data-plane
 //! adapter does the I/O and reports each result; this crate decides what the
-//! result means. It depends only on `tatarus-core`, and the only state it
+//! result means. It uses the shared revocation policy, and the only state it
 //! keeps is process-wide: a random key chosen at first use and a counter,
 //! which together make each [`CallTag`], and the number of calls
 //! [`abandoned`].
@@ -22,7 +22,8 @@
 //! | 2 | [`TokenChecked::revocation`] | the node's revocation copy and its freshness | 401, or 503 when stale |
 //! | 3 | [`Verified::admit`] | limits and the budget reservation | 429, or 503 |
 //! | 3 | [`Reserved::route_rules`] | the route's require rules | 403, or 503 |
-//! | 4 to 7 | [`Admitted::engine`] | the Engine's reply, with the call's tag, and the node's freshness now | the Engine's own |
+//! | 4 to 7 | [`Admitted::engine`] | the Engine's reply, with the call's tag | the Engine's own |
+//! | 7 | [`Cleared::revocation`] | the node's revocation copy as it is after the reply | 401, or 503 when stale |
 //! | 7 | [`Forward::dispatch`], then [`Dispatched`] | whether the backend was reached and answered | 503 or 504 |
 //! | 8 | [`Answered::record`] | the Engine's reply on the response | response withheld |
 //!
@@ -34,8 +35,12 @@
 //!
 //! 1. **The gates run in order.** Each step consumes the value the step
 //!    before it returned. There is no other way to obtain an [`Admitted`]
-//!    than to pass gates 1 to 3, and no other way to obtain a [`Forward`]
-//!    than [`Admitted::engine`] receiving [`EngineAnswer::Allow`].
+//!    than to pass gates 1 to 3, no other way to obtain a [`Cleared`] than
+//!    [`Admitted::engine`] receiving [`EngineAnswer::Allow`], and no other
+//!    way to obtain a [`Forward`] than [`Cleared::revocation`]. A call is
+//!    never forwarded on an allow alone: the node's revocation copy is read
+//!    again after the Engine answered, and the step that asks for it cannot
+//!    be skipped.
 //! 2. **A failure is never a forward.** Every dependency answer arrives as a
 //!    [`Port`], whose error side is a [`PortFailure`]. Each step maps every
 //!    failure to a refusal. No step has a default branch that allows.
@@ -50,8 +55,9 @@
 //!    refused. This holds as long as the adapter reads the echoed tag from
 //!    the Engine's reply; the two tag types differ so that it cannot pass
 //!    the call's own tag back by accident. The freshness ladder is applied
-//!    a second time to the target the Engine resolved, in the staler of the
-//!    state gate 2 saw and the state when the reply arrived. A target the
+//!    a second time, at [`Cleared::revocation`], to the target the Engine
+//!    resolved, in the staler of the state gate 2 saw and the state after
+//!    the reply arrived. A target the
 //!    adapter misread before the body was validated, or a copy that went
 //!    stale while the Engine worked, cannot carry a call past a stale node.
 //! 5. **This crate hands nothing over around a gate.** The payload leaves a
@@ -62,15 +68,18 @@
 //!    can still send or return either without this crate. What the types
 //!    make hard is doing so by mistake.
 //! 6. **Nothing reserved is forgotten silently.** Once gate 3 has reserved
-//!    budget, every result says what to do with it: see [`Budget`] and
-//!    [`Paused::release`]. Once the Engine has opened an operation, every
-//!    ending that the Engine did not decide names it and how it ended: see
-//!    [`Refused::operation`]. A step or a forward that is dropped before the
-//!    call ended, as a cancelled future drops it, hands what it owed to the
-//!    [`OrphanSink`] the adapter named: see [`Reserved::watched`] and
-//!    [`Orphan`]. One dropped with no sink is counted by [`abandoned`], and
-//!    so is a refusal or a pause whose reservation nobody read. A value
-//!    passed to [`std::mem::forget`] escapes both.
+//!    budget, every result says what to do with it: see [`Budget`]. Once
+//!    the Engine has opened an operation, every ending that the Engine did
+//!    not decide names it and how it ended: see [`Refused::operation`]. The
+//!    adapter takes that debt from a result once, with
+//!    [`Refused::take_debt`] or [`Paused::take_debt`], and a step given up
+//!    on purpose returns it: see [`Admitted::abandon`]. A step, a forward,
+//!    or a result whose debt was not taken, that is dropped as a cancelled
+//!    future drops it, hands what it owed to the [`OrphanSink`] the adapter
+//!    named: see [`Reserved::watched`] and [`Orphan`]. One dropped with no
+//!    sink, or with a sink that could not take the debt, is counted by
+//!    [`abandoned`]. A value passed to [`std::mem::forget`] escapes both,
+//!    and so does a debt the adapter took and then lost.
 //!
 //! # Where the specification leaves a choice
 //!
@@ -84,7 +93,9 @@
 //!   ladder row is the specific one, and ledger round 6 left it to the
 //!   maintainer. Its effect is honoured like a tool's: no destructive
 //!   effect past the budget, and no write once contained. See
-//!   [`Target::is_high_impact`] and [`Freshness::permits`].
+//!   [`Target::is_high_impact`] and [`Freshness::permits`]. The exception
+//!   is for the model itself. A request that enables a registered
+//!   provider-hosted tool is judged as that tool: see [`Allowed::target`].
 //! - **The ladder's "on live trees".** It limits every entry of the
 //!   restricted row as well as the contained row, so a node past its budget
 //!   starts no new tree. The other reading, in which only additive writes
@@ -98,9 +109,11 @@
 //! - **A node that has never verified a heartbeat.** The ladder has no row
 //!   for it. Nothing runs: see [`Freshness::Unverified`].
 //! - **No answer from a backend.** The 504 row speaks of a state-changing
-//!   call. A high-impact call that only reads gets `outcome_unknown` too,
-//!   because the Token Service holds its mint open either way and a retry
-//!   would meet that hold. Any other call gets `backend_unavailable`, which
+//!   call. A call in a high-impact class that only reads gets
+//!   `outcome_unknown` too, because the Token Service holds its mint open
+//!   either way and a retry would meet that hold. That includes a model
+//!   route in such a class: the ladder's exception for model routes does
+//!   not reach this rule. Any other call gets `backend_unavailable`, which
 //!   here also covers "sent, and no answer came" for a call that changes
 //!   nothing. The reservation is held in every case. See
 //!   [`Target::outcome_must_be_resolved`].
@@ -139,7 +152,8 @@ pub use call::{Call, CallTag, Caller, EchoedTag, PresentedToken, Target, TargetK
 pub use freshness::Freshness;
 pub use obligation::{Orphan, OrphanSink, abandoned};
 pub use pipeline::{
-    Admitted, Authenticated, Reserved, TokenChecked, Verified, authenticate, decide,
+    Admitted, Authenticated, Cleared, Reserved, Ruling, TokenChecked, Verified, authenticate,
+    decide,
 };
 pub use ports::{
     AdmissionAnswer, Allowed, EngineAnswer, EngineReply, Pending, Port, PortFailure, Ports,

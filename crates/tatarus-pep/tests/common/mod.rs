@@ -17,10 +17,10 @@ use tatarus_core::{
     Txn,
 };
 use tatarus_pep::{
-    AdmissionAnswer, Admitted, Allowed, Call, CallTag, Caller, EchoedTag, EngineAnswer,
+    AdmissionAnswer, Admitted, Allowed, Call, CallTag, Caller, Cleared, EchoedTag, EngineAnswer,
     EngineReply, Forward, Freshness, Port, PortFailure, Ports, PresentedToken, Reservation,
-    RevocationView, RouteRules, Target, TargetKind, TokenAnswer, TokenFacts, Verdict, authenticate,
-    decide,
+    RevocationView, RouteRules, Ruling, Target, TargetKind, TokenAnswer, TokenFacts, Verdict,
+    authenticate, decide,
 };
 
 pub(crate) const TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
@@ -311,6 +311,35 @@ pub(crate) fn run(
 ) -> (Verdict<&'static str>, Vec<&'static str>) {
     let verdict = decide(call, &mut script);
     (verdict, script.asked)
+}
+
+/// The Engine's reply and then the node's revocation copy as it is `now`,
+/// the way an adapter that drives the steps reports them.
+pub(crate) fn engine_then<P>(
+    step: Admitted<'_>,
+    reply: Port<EngineReply<P>>,
+    now: Port<RevocationView>,
+) -> Verdict<P> {
+    match step.engine(reply) {
+        Ruling::Allow(cleared) => match cleared.revocation(now) {
+            Ok(forward) => Verdict::Forward(forward),
+            Err(refused) => Verdict::Refuse(refused),
+        },
+        Ruling::Refuse(refused) => Verdict::Refuse(refused),
+        Ruling::Pause(paused) => Verdict::Pause(paused),
+    }
+}
+
+/// The step after an Engine allow of `target` that carries the call's tag.
+pub(crate) fn cleared<'c>(step: Admitted<'c>, target: Target) -> Cleared<'c, &'static str> {
+    let reply = Ok(EngineReply {
+        tag: echo(step.tag()),
+        answer: allow(target),
+    });
+    match step.engine(reply) {
+        Ruling::Allow(cleared) => cleared,
+        other @ (Ruling::Refuse(_) | Ruling::Pause(_)) => panic!("not allowed: {other:?}"),
+    }
 }
 
 /// A forward for an ordinary call whose Engine resolved `target`.

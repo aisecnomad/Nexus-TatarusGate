@@ -10,8 +10,8 @@ use std::fmt;
 use tatarus_core::{OperationId, Refusal, Subject, TicketId, Txn};
 
 use crate::call::{Call, EchoedTag, Target};
-use crate::freshness::Freshness;
 use crate::pipeline::Admitted;
+pub use tatarus_revocation::RevocationView;
 
 /// Why a dependency gave no usable answer.
 ///
@@ -84,25 +84,6 @@ pub enum TokenAnswer {
     TreeExpired,
 }
 
-/// What the node's copy of the revocation list says about a call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RevocationView {
-    /// Whether the delegation tree, workload, pod instance, user, tool,
-    /// backend or tenant of the call is on the list.
-    pub listed: bool,
-    /// How current the copy is.
-    pub freshness: Freshness,
-    /// Whether the call's delegation tree began before the last heartbeat
-    /// this copy verified. The adapter compares the tree's start time in the
-    /// verified token with the signed time of that heartbeat.
-    ///
-    /// A stale copy says nothing about a tree that began after it went
-    /// quiet: the user or the workload behind that tree may have been killed
-    /// in between. Such a tree is a new tree to this node. Set `false` when
-    /// the call has no verified token or the comparison cannot be made.
-    pub tree_predates_heartbeat: bool,
-}
-
 /// A budget reservation made at gate 3. The value is the adapter's own
 /// handle; this crate only carries it to whoever must settle or release it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,6 +135,16 @@ pub struct Allowed<P> {
     /// What the call is addressed to, as the Engine resolved it from the
     /// validated request. The freshness ladder is applied to this before the
     /// call is sent.
+    ///
+    /// A model request that enables a registered provider-hosted tool is
+    /// not a plain model route, because a registered hosted tool is a tool.
+    /// The Engine resolves such a request to [`TargetKind::Tool`](crate::TargetKind::Tool),
+    /// in the classes of the route and of every hosted tool the request
+    /// enables together, with the most damaging of their effects. Resolved
+    /// as a model route it would take the ladder's exception for model
+    /// routes, and the provider would run a high-impact tool on behalf of a
+    /// node that can no longer hear a kill. This crate cannot check the
+    /// resolution: it sees only the target the Engine names.
     pub target: Target,
     /// What to send.
     pub payload: P,
@@ -278,15 +269,19 @@ pub trait Ports<P> {
     /// the pod instance and the route are in `call`.
     fn revocation(&mut self, call: &Call<'_>, token: Option<&TokenFacts>) -> Port<RevocationView>;
 
-    /// Gate 3: apply bulkheads and rate limits and reserve budget.
+    /// Gate 3: apply bulkheads and rate limits and reserve budget. An
+    /// answer that reserved and is then lost leaks the reservation: see
+    /// [`Verified::admit`](crate::Verified::admit).
     fn admit(&mut self, call: &Call<'_>, token: Option<&TokenFacts>) -> Port<AdmissionAnswer>;
 
     /// Gate 3: evaluate the route's require rules.
     fn route_rules(&mut self, call: &Call<'_>) -> Port<RouteRules>;
 
-    /// Gates 4 to 7: ask the Engine. `admitted` holds what the request must
-    /// carry: the call's tag, the verified token facts, the freshness state
-    /// gate 2 saw and whether the tree counts as live.
+    /// Gates 4 to 7: ask the Engine, once. `admitted` holds what the request
+    /// must carry: the call's tag, the verified token facts, the freshness
+    /// state gate 2 saw and whether the tree counts as live. The request is
+    /// not sent a second time on a transport error: see
+    /// [`Admitted::tag`](crate::Admitted::tag).
     fn engine(&mut self, call: &Call<'_>, admitted: &Admitted<'_>) -> Port<EngineReply<P>>;
 
     /// Check the verified caller and the operation's resolved dispatch
