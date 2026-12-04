@@ -139,6 +139,7 @@ cat docs/getting-started.md
 | Document | Description |
 |----------|-------------|
 | [Architecture](docs/architecture.md) | System design, components, data flows |
+| [Specification](docs/spec/architecture.md) | The architecture specification, with open questions left open |
 | [Security Model](docs/security-model.md) | Threat model, trust boundaries, attack analysis |
 | [Getting Started](docs/getting-started.md) | Installation, first deployment, adoption steps |
 | [Policy Guide](docs/policy-guide.md) | Writing Cedar policies, action classes, the platform floor |
