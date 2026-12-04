@@ -88,7 +88,7 @@ graph TB
 
 ## The Eight-Gate Request Lifecycle
 
-Every request traverses the same eight gates in order. A refusal at a gate ends the request with that gate's status (401, 429, 413, 400 or 403). An error in evaluation is a deny. A dependency that is down or late is a 503 with `Retry-After`: never an allow, and never reported as a denial.
+Every request traverses the same eight gates in order. A failure at any gate is a deny. An error in evaluation is a deny.
 
 ```mermaid
 flowchart LR
@@ -149,13 +149,13 @@ The same Engine runs in four modes. The mode determines where the enforcement po
 | **Gateway** | Standalone proxy (agentgateway fork) or Envoy ext_authz + ext_proc | No | Full | Yes |
 | **Boundary Sidecar** | Pod-level sidecar with default-deny network policy | No (egress locked) | Full | Yes |
 | **Middleware** | In-process (LangGraph, OpenAI Agents SDK) | Yes | Lower — labelled | Only with gateway confirmation |
-| **Tool Hook** | Pre/post hooks (Claude Code and Codex CLI in Phase 4; other agents through a devcontainer boundary sidecar first, native translators in Phase 5) | Yes | Lower — labelled | Only with gateway confirmation |
+| **Tool Hook** | Pre/post hooks (Claude Code, Codex CLI, Cursor, Grok Build) | Yes | Lower — labelled | Only with gateway confirmation |
 
 **The gateway is the authority.** Middleware and hook decisions are advisory until a gateway or boundary sidecar confirms them. Receipts from advisory modes are labelled as lower-assurance and reconciled against gateway traffic.
 
 ### The Thin Fork
 
-No fork exists yet. The agentgateway fork has a budget of about 20 upstream files. Everything that can be a separate process is: the Engine, the inspection services, and all trust services run outside the proxy. The fork adds delegation-token validation at gate 2, stream reset for revocation, rate limits at gate 3, the call to the Engine, the approval pause-signal relay and the local receipt spool.
+The agentgateway fork modifies approximately 20 upstream files. Everything that can be a separate process is: the Engine, the inspection services, and all trust services run outside the proxy. The fork adds delegation-token validation at gate 2, stream reset for revocation, rate limits at gate 3, and the Engine call at gate 5.
 
 A weekly rebase with performance and licence gates keeps the fork thin. Generic hardening is offered upstream first. If the fork cannot be kept thin, the fallback is Envoy mode — the same Engine already runs behind plain Envoy.
 
@@ -194,8 +194,8 @@ sequenceDiagram
 | Lifetime | 60 seconds max |
 | Audience | Single destination (SPIFFE ID or Registry entry) |
 | Key binding | `cnf` claim — proof of possession required |
-| Hop budget | Platform ceiling of 3. A hop is spent only when the callee is an agent or a tool server registered as agentic; a plain tool server or a model spends none |
-| State isolation | `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable` (assumed when none is declared) |
+| Hop budget | Platform ceiling of 3. Agents and tool servers marked `agentic: true` spend one. Tool servers and models do not |
+| State isolation | `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable`. An entry that omits it is treated as `shared_mutable` |
 
 ### High-Assurance Proof
 
@@ -210,8 +210,8 @@ Two flags travel with the delegation tree:
 
 Taint is monotonic: once set, it never clears. Two rules gate actions on tainted trees:
 
-- **Exfiltration rule**: a tree that holds Zone 3 content and sensitive data cannot reach an external sink without approval
-- **Mutation rule**: a tree that has taken in Zone 3 content needs approval for every call that changes state, and for code execution. That covers any destructive call, any financial transaction, any production filesystem or database write, any state-changing call to an external sink, and any additive write outside the task's starting record set or by an agent below autonomy L3. The one exemption is an additive write to an internal record inside the task's scope by an agent at L3 or above
+- **Exfiltration rule**: a tainted tree with sensitive data cannot reach an external sink without approval
+- **Mutation rule**: a tainted tree cannot perform a destructive action without approval
 
 ---
 
@@ -249,11 +249,10 @@ flowchart TD
     FP -->|Flagged| DP
     FP -->|Service down, route allows| TAINT[Pass + Taint Tree]
 
-    DP -->|Aligned| PASS
-    DP -->|Not aligned| DENY[Deny + Raise Taint]
-    DP -->|Unsure| HOLD[Hold for Approval]
-    DP -->|Inline timeout, 1,000 ms| TAINT
-    DP -->|Hold timeout, 2,000 ms| PEND[Pending Ticket<br/>audit continues]
+    DP -->|Clean| PASS
+    DP -->|Inline mode, flagged| DENY[Deny]
+    DP -->|Hold mode, flagged| HOLD[Hold for Approval]
+    DP -->|Timeout| HOLD
 ```
 
 ### Fast Path
@@ -267,9 +266,8 @@ flowchart TD
 
 - An auditor model from a **different model family** than the agent's model
 - Two modes:
-  - **Inline** (routes that are not high-impact): the call waits up to 1,000 ms. Past the deadline the item counts as fast-path only, and its tree is tainted.
-  - **Hold** (the default on every high-impact route): the call waits up to 2,000 ms. If no verdict has arrived, the caller receives a pending ticket with the reason `audit_pending`, and the audit continues.
-- A verdict can only restrict, in either mode. Aligned: the action continues to the remaining gates. Not aligned: the action is denied and the tree's taint is raised. Unsure: the action requires approval.
+  - **Inline**: 1,000 ms deadline. If the auditor flags the content, deny.
+  - **Hold**: 2,000 ms deadline, then a pending approval ticket. The call waits.
 - Reserved capacity per tenant prevents one tenant's traffic from starving another
 - Quality measured against AgentDojo, InjecAgent, and Agent Security Bench
 
@@ -299,18 +297,8 @@ Human approval is a cryptographic control, not a UI prompt. The approver signs t
 | Mode | How It Works | When Required |
 |------|-------------|---------------|
 | **Compare** | Approver reviews the page and signs | Default for governed actions |
-| **Code entry** | Approver types a code from the Token Service's independent notice into the Verifier page | Every financial transaction, every destructive call, and every call that needs a second approver |
+| **Code entry** | Approver types a code from the Token Service's independent notice into the Verifier page | Financial actions, destructive actions, production writes |
 | **Secure Payment Confirmation** | Browser-native confirmation flow (Chromium) | Financial transactions where supported |
-
-### Clocks
-
-| Clock | Value |
-|-------|-------|
-| Ticket lifetime, one approver | 15 minutes |
-| Ticket lifetime, two approvers | 30 minutes |
-| Ticket lifetime on a route marked asynchronous | Up to 24 hours |
-| Challenge freshness | 5 minutes from page load |
-| Single use | Always: an assertion is marked used at the mint |
 
 ### Safeguards
 

@@ -1,0 +1,11 @@
+{
+  "name": "@nexus-tatarusgate/conformance",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Language-neutral decision conformance for Nexus TatarusGate. A contract, not a deployment.",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/**/*.test.ts"
+  }
+}

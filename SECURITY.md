@@ -1,81 +1,72 @@
 # Security Policy
 
-## Reporting a Vulnerability
+TatarusGate is at the design stage. No release has been published: there is no container image, package, Helm chart, or `tatarusctl` binary. A control described in the documentation is not a control that exists until its acceptance evidence is linked. This policy says how to report a vulnerability in what is in this repository, and what a release will have to meet before one is published.
 
-If you discover a security vulnerability in TatarusGate, please report it responsibly. **Do not open a public issue.**
+## Reporting a vulnerability
 
-**Report privately through GitHub:** open this repository's **Security** tab and choose **Report a vulnerability** ([direct link](https://github.com/aisecnomad/Nexus-TatarusGate/security/advisories/new)).
+Do not open a public issue for a security finding.
 
-The project does not publish a security e-mail address.
+Report it through GitHub's private vulnerability reporting: open the **Security** tab and choose **Report a vulnerability** ([direct link](https://github.com/aisecnomad/Nexus-TatarusGate/security/advisories/new)).
+
+The project does not publish a security email address.
 
 Include:
-- A description of the vulnerability and its impact
-- Steps to reproduce, or a proof of concept
-- The component affected (Engine, Token Service, enforcement point, etc.)
-- Your assessment of severity, if you have one
 
-Reports are handled on a best-effort basis while the project is at the design stage. Response targets will be published before the first release.
+- What is wrong, and what an attacker can do with it
+- How to reproduce it, or a proof of concept
+- Which part of the repository is affected
+- Your view of the severity, if you have one
+
+We aim to acknowledge a report within **48 hours** and to give an initial triage within **5 business days**. Those are targets for a project that does not yet have a release to patch.
 
 ## Scope
 
-The following are in scope for security reports:
+In scope:
 
-- TatarusGate Engine and Cedar policy evaluation
-- Enforcement points (gateway, sidecar, middleware, tool hook modes)
-- Token Service, delegation token profile, and token exchange
-- Revocation Service and the kill switch
-- Receipt chain integrity and the Audit Ledger
-- Registry, AgentBOM admission, and tool pin verification
-- Human approval flow (Approval Verifier, Approval Broker, Token Service tickets)
-- Inspection pipeline (fast-path and deep-path services)
-- The release pipeline, once one exists
-- Supply-chain governance (admission, drift detection, findings API)
-- Configuration and policy bundle handling
+- The reference gateway under `reference/`
+- The canonical-JSON contract and its oracles, when present
+- Policy examples and other documentation that a reader would copy into a deployment
+- The workflows in `.github/workflows/`
+- The design of the Engine, the Token Service, delegation, revocation, the receipt chain, approval, and the Registry, including defects in the specification text published from this repository
 
-## Out of Scope
+Out of scope:
 
-- Manipulation of the model itself (prompt injection that stays within the agent's allowed actions is by design — the controls limit what it can do, not what it thinks)
-- The key manager hardware or its physical security
-- The enterprise identity provider's own vulnerabilities
-- Third-party model provider APIs
-- Vulnerabilities in unmodified upstream agentgateway (report those to [agentgateway](https://github.com/agentgateway/agentgateway/security))
+- Prompt injection that stays inside the actions policy already allows. The design limits what an agent can do, not what a model will say
+- The key manager's hardware and its physical security
+- An enterprise identity provider's own vulnerabilities
+- A third-party model provider's API
+- Unmodified upstream agentgateway. Report those to [agentgateway](https://github.com/agentgateway/agentgateway/security)
 
-## Response and Disclosure
+## Safe harbor
 
-The project has not yet committed to response or fix times. Disclosure is coordinated with the reporter. No release has been published, so there is no supported version to patch; once releases exist, fixes will ship as patch releases with a signed advisory.
+Security research conducted in good faith is welcome when it:
 
-## Good-Faith Research
+- Targets your own deployment or this repository's tests
+- Does not access, modify, or destroy someone else's data
+- Does not disrupt a service you do not own
+- Is reported here before any public disclosure
+- Follows applicable law
 
-We welcome security research conducted in good faith that:
+## What a release has to meet
 
-- Is performed against your own deployment. The project runs no test environment, and no hosted system is authorised for testing
-- Does not access, modify, or destroy another user's data
-- Does not disrupt production services
-- Is reported to us before any public disclosure
-- Complies with applicable law
+Nothing in this repository is signed, and nothing carries SLSA provenance, because nothing has been released. Before the first release the pipeline has to do all of the following. Until it does, there is no release artifact to verify and no `tatarusctl verify release` command.
 
-This section states the project's intent. It is not a legal undertaking.
+- Sign images and binaries with Sigstore keyless signing
+- Publish SLSA provenance that names this repository, a protected tag, and the builder
+- Rebuild on a second builder under a different administrative domain, and publish only when the digests match
+- Publish a signed CycloneDX SBOM
+- Use short-lived credentials for publication. Two maintainers approve a release
 
-## Build and Release Integrity
+`.github/workflows/slsa-provenance.yml` can produce a provenance attestation for a source archive when it is dispatched or when a `v*` tag is pushed. That attestation is not a release, and dispatching it does not publish one.
 
-No release has been published and no release pipeline exists yet. The specification requires every release to be:
+## Dependencies and workflow permissions
 
-- **Signed** with [Sigstore](https://www.sigstore.dev/) on every image and binary
-- **Accompanied by SLSA provenance** naming the canonical source repository and pinned builder (the target is Build L3)
-- **Reproduced** by a second builder under a different administrative domain, with publication waiting until digests match
-- **Verifiable** by the customer: a `tatarusctl verify release` command is specified to check the signature, the source named in the provenance and the bill of materials. It is not implemented
+- Python dependencies of the reference gateway are pinned by hash in `reference/requirements.txt`
+- Third-party GitHub Actions are pinned by commit SHA
+- The always-on **Verified CI** workflow grants `contents: read` only. Jobs that need a token for Scorecard or provenance set that permission on that job alone
+- CodeQL runs through GitHub's default setup, which is already enabled. A second, advanced CodeQL workflow cannot upload results while that setup is on, so this repository does not add one
+- Dependabot is configured with a three-day cooldown, which is the 72-hour wait before a new third-party version is adopted. Two maintainers can waive it for a security fix; that waiver is an owner action, not something this file performs
 
-Until then, anything offered as a TatarusGate image, chart, package or binary did not come from this project.
+## Repository settings this policy does not change
 
-## Dependencies
-
-Planned controls, from the specification. None is in force on `main` yet:
-
-- Dependencies will be pinned by hash and constrained to a permissive license allowlist
-- Third-party CI actions will be pinned by digest
-- New dependency versions will observe a 72-hour quarantine before adoption, which two maintainers can waive for a security fix
-- Build jobs will run with default-deny egress
-
----
-
-For general security architecture details, see the [Security Model](docs/security-model.md).
+Branch protection, rulesets, secret scanning, and push protection are repository settings. This change does not modify them. The recommended ruleset, including the empty target list on the existing ruleset named `main`, is written down in [docs/governance/branch-protection.md](docs/governance/branch-protection.md). Enabling GitHub secret scanning and push protection is an owner action recorded in that document.
