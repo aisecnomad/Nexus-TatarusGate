@@ -80,6 +80,7 @@ python3.12 -m venv .verifier-venv
 .verifier-venv/bin/python -I -m pip install --isolated --only-binary=:all: --require-hashes -r "$symbiote/requirements-action.lock"
 .verifier-venv/bin/python -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$symbiote"
 .verifier-venv/bin/python -I tests/verify_symbiote.py "$rig/receipts.jsonl" "$rig/audit.pub"
+.verifier-venv/bin/python -I tests/verify_pin_contract.py ../tests/fixtures/contracts/symbiote-tool-pins/vectors.json --source-commit "$(git -C "$symbiote" rev-parse HEAD)"
 ```
 
 The suite opens real TLS connections to both processes' server implementations. It covers token narrowing and binding, wrong audiences, floor and team denials, evaluation errors, live descriptor and certificate drift, malformed data, scoped revocation, concurrent appends, modified receipts and dependency failures. The pin vectors were generated with Nexus-Symbiote's `tool_definition_digest`. Its independent `verify_receipt_chain` verifier authenticated the seven-record drill using the rig's public key. Both checks used [Nexus-Symbiote at 76c28be](https://github.com/aisecnomad/Nexus-Symbiote/tree/76c28bebd417f8ea55000740bf7dd1e762b40a1a).

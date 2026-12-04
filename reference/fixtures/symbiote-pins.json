@@ -2,6 +2,7 @@
   "repository": "aisecnomad/Nexus-Symbiote",
   "commit": "76c28bebd417f8ea55000740bf7dd1e762b40a1a",
   "profile": "rfc8785-jcs-v2",
+  "shared_fixture": "../../tests/fixtures/contracts/symbiote-tool-pins/vectors.json",
   "vectors": [
     {
       "descriptor": {
