@@ -392,6 +392,7 @@ fn the_trait_implementations_are_exactly_these() {
     // every type, so that a new one is a decision.
     let expected = [
         "call: fmt::Debug for PresentedToken",
+        "freshness: From<&Target> for Operation",
         "obligation: fmt::Debug for Debt",
         "obligation: Drop for Debt",
         "obligation: fmt::Debug for Duty",
