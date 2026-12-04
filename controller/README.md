@@ -22,6 +22,10 @@ plane, Engine, trust services) is Rust and lives under `crates/`.
 
 For differential replay, `InventoryFingerprint` preserves the upstream digest of an explicit null description. Existing registration and drift checks call `HashToolDefinition`, which requires a string when a description is present. Both functions refuse unknown top-level fields. Raw JSON and typed numbers enforce the approved range before emitting canonical bytes. [Numeric decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7403249407) · [Descriptor decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
 
+## Differential receipt replay
+
+`internal/receipts` verifies signed Nexus-Symbiote runtime-receipt/v1 JSONL against a trusted Ed25519 key ring. Its tests compare hashes, signatures and the odd-leaf Merkle root with a chain generated and independently verified by Nexus-Symbiote at the pinned commit. Run `go test ./internal/receipts` from this module. The Verified CI Go lane checks that executable packages in the repository do not import these differential packages. [Fixture and provenance](../tests/fixtures/contracts/symbiote-receipts/README.md)
+
 ## Run
 
 ```sh
