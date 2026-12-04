@@ -12,6 +12,7 @@ use serde::de::{DeserializeSeed, Deserializer, Error as DeError, MapAccess, SeqA
 
 use crate::number::Number;
 use crate::object::Object;
+use crate::spelling::{is_plain_integer, same_value};
 use crate::track::last_number_token;
 use crate::value::Value;
 
@@ -91,6 +92,14 @@ impl Failure {
     }
 }
 
+/// What the tokenizer reported for a number of 2^53 or more in magnitude.
+#[derive(Clone, Copy)]
+enum Reported {
+    Unsigned(u64),
+    Signed(i64),
+    Double(f64),
+}
+
 /// The state shared by every visitor of one document.
 pub(crate) struct Session<'a> {
     max_depth: usize,
@@ -152,45 +161,78 @@ impl<'a> Session<'a> {
     /// fraction and no exponent, and JSON allows neither a leading zero nor
     /// a plus sign, so the digits of `n` are the spelling.
     fn number_from_u64<E: DeError>(&self, n: u64) -> Result<Number, E> {
-        Number::from_u64(n).map_err(|_| self.fail(Failure::NumberOutOfRange))
+        match Number::from_u64(n) {
+            Ok(number) => Ok(number),
+            Err(_) => self.large(Reported::Unsigned(n)),
+        }
     }
 
     /// As [`Session::number_from_u64`], for a negative number.
     fn number_from_i64<E: DeError>(&self, n: i64) -> Result<Number, E> {
-        Number::from_i64(n).map_err(|_| self.fail(Failure::NumberOutOfRange))
+        match Number::from_i64(n) {
+            Ok(number) => Ok(number),
+            Err(_) => self.large(Reported::Signed(n)),
+        }
     }
 
     fn number_from_f64<E: DeError>(&self, x: f64) -> Result<Number, E> {
         // Written so that NaN takes the careful path, although a tokenizer
         // reading JSON text never reports one.
-        let spelling_cannot_matter = x.abs() < TWO_POW_53;
-        match self.source {
-            Source::Text if spelling_cannot_matter => self.finite(x),
-            Source::Text => Err(self.fail(Failure::NeedsTokenText)),
-            Source::TrackedText { .. } if spelling_cannot_matter => self.finite(x),
-            Source::TrackedText { input, consumed } => {
-                let Some(token) = last_number_token(input, consumed.get()) else {
-                    return Err(self.fail(Failure::TokenMismatch));
+        if x.abs() < TWO_POW_53 {
+            return self.finite(x);
+        }
+        self.large(Reported::Double(x))
+    }
+
+    /// A number of 2^53 or more in magnitude, which a double holds only
+    /// approximately. It is accepted when what the sender wrote means exactly
+    /// what the canonical form will say, and when it is written as plain
+    /// digits, is that form (rule R in [`parse`](crate::parse)).
+    fn large<E: DeError>(&self, reported: Reported) -> Result<Number, E> {
+        let (input, consumed) = match self.source {
+            Source::Text => return Err(self.fail(Failure::NeedsTokenText)),
+            Source::TrackedText { input, consumed } => (input, consumed),
+            // There is no spelling to consult. An integer type promises an
+            // exact value for every number of its type, which a double
+            // cannot keep; a double type promises a double.
+            Source::Typed => {
+                return match reported {
+                    Reported::Double(x) => self.finite(x),
+                    Reported::Unsigned(_) | Reported::Signed(_) => {
+                        Err(self.fail(Failure::NumberOutOfRange))
+                    }
                 };
-                // The text is trusted only if the tokenizer itself reads it
-                // as the very double it has just reported.
-                let confirmed = serde_json::from_str::<f64>(token)
-                    .is_ok_and(|again| again.to_bits() == x.to_bits());
-                if !confirmed {
-                    return Err(self.fail(Failure::TokenMismatch));
-                }
-                if token.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E')) {
-                    // Written with a fraction or an exponent: the sender
-                    // asked for a double, and any finite one is accepted.
-                    self.finite(x)
-                } else {
-                    // Plain digits beyond 2^53 - 1 that did not fit a 64-bit
-                    // integer. A parser that keeps integers exact and one
-                    // that reads doubles would disagree about the value.
-                    Err(self.fail(Failure::NumberOutOfRange))
-                }
             }
-            Source::Typed => self.finite(x),
+        };
+        let Some(token) = last_number_token(input, consumed.get()) else {
+            return Err(self.fail(Failure::TokenMismatch));
+        };
+        // The text is trusted only if the tokenizer itself reads it as the
+        // very number it has just reported.
+        let as_double = serde_json::from_str::<f64>(token).ok();
+        let confirmed = match reported {
+            Reported::Unsigned(n) => token.parse::<u64>() == Ok(n),
+            Reported::Signed(n) => token.parse::<i64>() == Ok(n),
+            Reported::Double(x) => as_double.is_some_and(|again| again.to_bits() == x.to_bits()),
+        };
+        let Some(x) = as_double.filter(|_| confirmed) else {
+            return Err(self.fail(Failure::TokenMismatch));
+        };
+        let number = self.finite(x)?;
+        let mut buffer = ryu_js::Buffer::new();
+        let canonical = number.canonical_text(&mut buffer);
+        let means_what_it_says = if is_plain_integer(token) {
+            // Plain digits: a reader that keeps integers exact prints the
+            // digits it read, and a reader of doubles prints the canonical
+            // form. They agree only if the two are one text.
+            token == canonical
+        } else {
+            same_value(token, canonical)
+        };
+        if means_what_it_says {
+            Ok(number)
+        } else {
+            Err(self.fail(Failure::NumberOutOfRange))
         }
     }
 

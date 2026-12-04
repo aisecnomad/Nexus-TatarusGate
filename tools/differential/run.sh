@@ -5,7 +5,7 @@
 #
 #   tools/differential/run.sh canon    <other-checkout>   # Rust crate against Rust crate
 #   tools/differential/run.sh crypto   <other-checkout>   # Rust crate against Rust crate
-#   tools/differential/run.sh canon-go <other-checkout>   # Rust crate against pkg/jcs (Go)
+#   tools/differential/run.sh canon-go <other-checkout>   # Rust crate against the Go package jcs
 #
 # The other checkout is only read. Its code is copied into a temporary directory outside both repositories
 # and is compiled and run there, so run this where running that code is acceptable (a container, not a
@@ -66,8 +66,10 @@ case "$kind" in
     fi
     ;;
   canon-go)
-    gosrc="$other/pkg/jcs/jcs.go"
-    [ -f "$gosrc" ] || die "no $gosrc: is $other a checkout of the branch that has pkg/jcs?"
+    # The package moved from pkg/jcs to controller/internal/jcs; either is accepted.
+    gosrc="$other/controller/internal/jcs/jcs.go"
+    [ -f "$gosrc" ] || gosrc="$other/pkg/jcs/jcs.go"
+    [ -f "$gosrc" ] || die "no jcs.go under $other/controller/internal/jcs or $other/pkg/jcs: is $other a checkout of the branch that has it?"
     [ ! -L "$gosrc" ] || die "$gosrc is a symbolic link"
     # Only the standard library is accepted: a third-party import would need a module download, and cgo
     # and go:generate would run code of the other checkout in ways this tool does not control.

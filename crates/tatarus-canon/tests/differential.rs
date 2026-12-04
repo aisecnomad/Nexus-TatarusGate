@@ -76,24 +76,45 @@ fn names_are_compared_after_unescaping() {
 }
 
 #[test]
-fn integers_beyond_two_to_the_53_are_refused() {
+fn integers_beyond_two_to_the_53_are_refused_unless_they_are_the_canonical_spelling() {
     // Attack: 9007199254740993 is 2^53 + 1. A parser that reads doubles
     // sees 9007199254740992, one that keeps 64-bit integers sees ...993, so
     // two checks of "amount <= limit" can give opposite answers.
     for text in [
-        "9007199254740992",
         "9007199254740993",
         "-9007199254740993",
+        "9007199254740995",
         "9223372036854775807",
         "18446744073709551615",
         "18446744073709551616",
         "123456789012345678901234567890",
+        // Every one of these is a double, and the digits are not what the
+        // canonical form of that double says.
+        "1152921504606846976",
+        "1180591620717411303424",
     ] {
         assert!(
             matches!(
                 read(text.as_bytes()),
                 Err(ParseError::NumberOutOfRange { .. })
             ),
+            "{text}"
+        );
+    }
+    // 2^53 itself, and the plain-digit integers that are what the canonical
+    // form of their double says, are one number to every reader: the digits
+    // printed are the digits written, whether the reader keeps integers
+    // exact or reads doubles.
+    for text in [
+        "9007199254740992",
+        "-9007199254740992",
+        "100000000000000000",
+        "1152921504606847000",
+        "100000000000000000000",
+    ] {
+        assert_eq!(
+            to_canonical_string(&read(text.as_bytes()).unwrap()),
+            text,
             "{text}"
         );
     }
@@ -105,9 +126,72 @@ fn integers_beyond_two_to_the_53_are_refused() {
         read(b"-9007199254740991").unwrap().as_i64(),
         Some(-9_007_199_254_740_991)
     );
-    // Written with a fraction or an exponent the sender asks for a double.
-    assert!(read(b"9007199254740993.0").is_ok());
-    assert!(read(b"9.007199254740993e15").is_ok());
+}
+
+#[test]
+fn a_fraction_or_an_exponent_does_not_make_a_different_integer_acceptable() {
+    // Attack: write the same too-precise integer with a ".0" or as a
+    // mantissa and an exponent, hoping the double rule that applies to
+    // fractions waves it through. `9007199254740993.0` must not read as
+    // `9007199254740992`: a reader that keeps the digits would read ...993.
+    for text in [
+        "9007199254740993.0",
+        "9.007199254740993e15",
+        "9007199254740992.5",
+        "1152921504606846976.0",
+        "1.152921504606846976e18",
+        "1.23456789012345678e30",
+    ] {
+        assert!(
+            matches!(
+                read(text.as_bytes()),
+                Err(ParseError::NumberOutOfRange { .. })
+            ),
+            "{text}"
+        );
+    }
+    // These say exactly what the canonical form of their double says.
+    for (text, canonical) in [
+        ("9007199254740992.0", "9007199254740992"),
+        ("1e17", "100000000000000000"),
+        ("1E30", "1e+30"),
+        ("1e+21", "1e+21"),
+        ("1e23", "1e+23"),
+        ("1e300", "1e+300"),
+        ("1.1805916207174113e+21", "1.1805916207174113e+21"),
+        ("1152921504606847000.0", "1152921504606847000"),
+    ] {
+        assert_eq!(
+            to_canonical_string(&read(text.as_bytes()).unwrap()),
+            canonical,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn what_is_accepted_is_written_in_a_form_that_is_accepted_and_written_again() {
+    // Attack: a verifier that re-reads canonical bytes. If it refused what
+    // this parser wrote, or wrote something else the second time, the same
+    // document would have two digests, one for the signer and one for the
+    // verifier.
+    for text in [
+        "[1e17]",
+        "[100000000000000000]",
+        "[9007199254740992]",
+        "[9007199254740992.0]",
+        "[1152921504606847000]",
+        "[1e+21]",
+        "[1.1805916207174113e+21]",
+        "[1e23]",
+        "[1e300]",
+        "[1.7976931348623157e308]",
+        "[-1e21]",
+    ] {
+        let first = to_canonical_string(&read(text.as_bytes()).unwrap());
+        let second = to_canonical_string(&read(first.as_bytes()).unwrap());
+        assert_eq!(first, second, "{text}");
+    }
 }
 
 #[test]

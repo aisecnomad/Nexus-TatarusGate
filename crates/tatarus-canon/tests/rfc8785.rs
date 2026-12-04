@@ -63,10 +63,17 @@ fn every_reference_output_is_the_bytes_its_hex_file_spells() {
 
 #[test]
 fn a_canonical_output_is_its_own_canonical_form() {
-    // Where the output is within this parser's rules, canonicalising it again
-    // changes nothing. (`values.json` writes integral doubles as plain
-    // digits, which `parse` refuses by design; see the test below.)
-    for name in ["arrays", "french", "structures", "unicode", "weird"] {
+    // Canonicalising the output again changes nothing, including for
+    // `values.json`, which writes doubles from 2^53 up to 10^21 as plain
+    // digits and the others in exponent form.
+    for name in [
+        "arrays",
+        "french",
+        "structures",
+        "unicode",
+        "values",
+        "weird",
+    ] {
         let output = fs::read(fixtures().join("output").join(format!("{name}.json"))).unwrap();
         let value = parse(&output, &Limits::DEFAULT).unwrap();
         assert_eq!(to_canonical_bytes(&value), output, "{name}");
@@ -74,16 +81,17 @@ fn a_canonical_output_is_its_own_canonical_form() {
 }
 
 #[test]
-fn the_canonical_form_of_a_large_integral_double_is_not_read_back_by_parse() {
-    // RFC 8785 writes an integral double below 10^21 as plain digits, and
-    // `parse` refuses plain-digit integers beyond 2^53 - 1 because exact-
-    // integer and double-based parsers disagree about them. So canonical
-    // bytes are an output format: they are hashed and signed, and never fed
-    // back through `parse`. This test pins that consequence.
+fn the_canonical_form_of_a_large_integral_double_is_read_back_by_parse() {
+    // RFC 8785 writes an integral double below 10^21 as plain digits. Those
+    // digits are the canonical spelling of the double, which is what `parse`
+    // requires of a plain-digit number from 2^53 up, so canonical bytes are
+    // read back and written again unchanged.
     let value = parse(b"[1e20, 9007199254740992.0]", &Limits::DEFAULT).unwrap();
     let bytes = to_canonical_bytes(&value);
     assert_eq!(bytes, b"[100000000000000000000,9007199254740992]");
-    assert!(parse(&bytes, &Limits::DEFAULT).is_err());
+    let again = parse(&bytes, &Limits::DEFAULT).unwrap();
+    assert_eq!(again, value);
+    assert_eq!(to_canonical_bytes(&again), bytes);
 }
 
 #[test]

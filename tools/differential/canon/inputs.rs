@@ -49,6 +49,61 @@ fn gen_value(r: &mut Rng, depth: u32) -> String {
     }
 }
 
+/// The ways one sender can write a number of 2^53 or more in magnitude, for doubles from a fixed
+/// seed. A reader that keeps integers exact, one that reads doubles and one that reads decimals
+/// can differ on exactly these, so each spelling is an input: the exact digits, the exact digits with
+/// a fraction, the shortest digits with an exponent, the shortest digits as plain digits, and the exact
+/// digits with the last digit changed by one.
+fn large_number_inputs(r: &mut Rng, out: &mut Vec<(String, Vec<u8>)>) {
+    for i in 0..30_000 {
+        // Biased exponents 1076 to 1090 are 2^53 up to 2^67; the rest reach the top of the range.
+        let exponent = if r.below(10) < 7 { 1076 + r.below(15) } else { 1091 + r.below(955) };
+        let bits = (r.below(2) << 63) | (exponent << 52) | (r.next() & 0x000F_FFFF_FFFF_FFFF);
+        let x = f64::from_bits(bits);
+        if !x.is_finite() { continue; }
+        let exact = format!("{x:.0}");
+        let shortest = format!("{x:e}");
+        // `{:e}` is `d.ddde<k>`: the digits and the exponent give the plain-digit form.
+        let (mantissa, exp) = shortest.split_once('e').unwrap();
+        let negative = mantissa.starts_with('-');
+        let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
+        let k: i64 = exp.parse().unwrap();
+        let mut forms = vec![
+            ("exact", exact.clone()),
+            ("exact.0", format!("{exact}.0")),
+            ("shortest-e", shortest.clone()),
+            ("shortest-E+", shortest.replace('e', "E+").replace("E+-", "E-")),
+        ];
+        if k < 21 && k + 1 >= digits.len() as i64 {
+            let zeros = "0".repeat((k + 1) as usize - digits.len());
+            forms.push(("canonical-digits", format!("{}{digits}{zeros}", if negative { "-" } else { "" })));
+        }
+        // The exact digits with the last digit moved by one: another integer, the same double or not.
+        let mut tweaked = exact.clone().into_bytes();
+        if let Some(last) = tweaked.last_mut() { *last = if *last == b'9' { b'8' } else { *last + 1 }; }
+        forms.push(("exact-last-digit+1", String::from_utf8(tweaked).unwrap()));
+        for (label, text) in forms {
+            for wrapped in [format!("[{text}]"), format!("{{\"n\":{text}}}")] {
+                out.push((format!("num{i}:{label}:{wrapped}"), wrapped.into_bytes()));
+            }
+        }
+    }
+}
+
+/// The documents of `tests/fixtures/numbers/vectors.json` (in the checkout under test), read with the
+/// crate under test: the file is plain JSON of this repository.
+fn vector_inputs(jcs_dir: &str, out: &mut Vec<(String, Vec<u8>)>) {
+    let path = std::path::Path::new(jcs_dir).join("../../numbers/vectors.json");
+    let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let file = mine::parse(&bytes, &mine::Limits::DEFAULT).expect("the vectors file is JSON");
+    let mut i = 0;
+    while let Some(text) = file.pointer(&format!("/vectors/{i}/input")).and_then(|v| v.as_str()) {
+        out.push((format!("vector{i}:{text}"), text.as_bytes().to_vec()));
+        i += 1;
+    }
+    assert!(i > 0, "no vectors in {}", path.display());
+}
+
 /// Every input, in a fixed order. `jcs_dir` holds the RFC 8785 input documents and `jts_dir` the
 /// JSONTestSuite `test_parsing` files.
 pub fn build_inputs(jcs_dir: &str, jts_dir: &str) -> Vec<(String, Vec<u8>)> {
@@ -84,7 +139,22 @@ pub fn build_inputs(jcs_dir: &str, jts_dir: &str) -> Vec<(String, Vec<u8>)> {
     inputs.push(("deep64".into(), format!("{}{}", "[".repeat(64), "]".repeat(64)).into_bytes()));
     inputs.push(("deep63".into(), format!("{}{}", "[".repeat(63), "]".repeat(63)).into_bytes()));
 
+    // Hand-made large numbers beyond what the generator writes: literals that mean the same as their
+    // canonical form with many digits (a Go implementation bounds the length of such a literal at 64
+    // characters), and the exponent extremes.
+    for (i, s) in [
+        "[1.00000000000000000000000000000000000000000000000000000000000000000000e30]",
+        "[0.00000000000000000000000000000000000000000000000000000000000000000001e100]",
+        "[1e0000000000000000000030]",
+        "[10000000000000000000000000000000e-2]",
+        "[1e9999999999999999999999]", "[1e-9999999999999999999999]", "[0.1e400]", "[9007199254740992e0]",
+    ].iter().enumerate() {
+        inputs.push((format!("big{i}:{s}"), s.as_bytes().to_vec()));
+    }
+    vector_inputs(jcs_dir, &mut inputs);
+
     let mut rng = Rng(0x9E3779B97F4A7C15);
     for i in 0..300_000 { inputs.push((format!("gen{i}"), gen_value(&mut rng, 0).into_bytes())); }
+    large_number_inputs(&mut Rng(0x2545F4914F6CDD1D), &mut inputs);
     inputs
 }

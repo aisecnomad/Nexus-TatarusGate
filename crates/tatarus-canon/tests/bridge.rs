@@ -225,6 +225,12 @@ fn a_free_form_value_field_is_read_through_from_value_and_parse_as() {
     // A typed integer beyond the safe range cannot reach a `Value` field.
     let direct = serde_json::from_str::<Value>("9007199254740993");
     assert!(direct.is_err());
+    // A deserializer that has already turned digits into a double cannot say
+    // how they were written, so it accepts digits that `parse` refuses
+    // because the double they read as (1e20) is not what they say.
+    let digits = "100000000000000000001";
+    assert!(serde_json::from_str::<Value>(digits).is_ok());
+    assert!(parse(digits.as_bytes(), &Limits::DEFAULT).is_err());
     // A duplicate name cannot be hidden in the free-form part.
     let refused = parse_as::<Request>(
         br#"{"method":"m","params":{"a":1,"a":2}}"#,

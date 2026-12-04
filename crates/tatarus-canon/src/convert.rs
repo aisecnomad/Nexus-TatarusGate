@@ -227,8 +227,8 @@ impl Serialize for Value {
 /// through [`from_value`] or [`parse_as`]. It is not a way to read untrusted
 /// text: a deserializer that has already turned a number into a double cannot
 /// say how it was spelled, so `serde_json::from_str::<Value>` accepts
-/// `100000000000000000000`, which [`parse`] refuses. Untrusted text goes
-/// through [`parse`].
+/// `100000000000000000001`, which [`parse`] refuses because the double it
+/// reads as is `1e20`. Untrusted text goes through [`parse`].
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let session = Session::new(Limits::MAX_DEPTH, usize::MAX, Source::Typed);

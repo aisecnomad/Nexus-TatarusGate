@@ -1,7 +1,7 @@
 # Differential comparison of canonicalizers and crypto crates
 
 Two sessions each built `tatarus-canon` (RFC 8785 canonical JSON) and `tatarus-crypto` (digests, MACs,
-signatures), and a third wrote a canonicalizer in Go (`pkg/jcs`). Until one of each remains, this tool runs
+signatures), and a third wrote a canonicalizer in Go (`pkg/jcs`, now `controller/internal/jcs`). Until one of each remains, this tool runs
 them on the same inputs and reports every case where they disagree. It exists so the choice between them
 rests on evidence and so that a change to either that breaks agreement is seen the day it happens.
 
@@ -14,11 +14,12 @@ tools/differential/run.sh canon-go <other-checkout>   # this tatarus-canon again
 ```
 
 `<other-checkout>` is a git checkout (or `git archive` extract) that has `crates/tatarus-canon`,
-`crates/tatarus-crypto` or `pkg/jcs/jcs.go`. It is only read. The script copies that crate's `src/` into a temporary directory
+`crates/tatarus-crypto`, `controller/internal/jcs/jcs.go` or `pkg/jcs/jcs.go`. It is only read. The script copies that crate's `src/` into a temporary directory
 outside both repositories, gives it another package name (cargo cannot hold two packages called
 `tatarus-canon`), builds a small harness against both, and runs it. Dependency versions come from this
 repository's `Cargo.lock`. Add `CARGO_FLAGS=--offline` when the registry is not reachable and `KEEP=1` to
-keep the temporary directory.
+keep the temporary directory. `DIFF_ALL=1` lists every difference instead of the first 25, each with its input, so
+that a script can check what the differing inputs have in common.
 
 | Exit status | Meaning |
 |---|---|
@@ -29,7 +30,7 @@ keep the temporary directory.
 **This compiles and runs the other checkout's code.** Run it where that is acceptable: a container, not a
 workstation holding credentials. The script refuses a crate with a `build.rs` and a `src/` with symbolic
 links, and the crate's own `Cargo.toml` is replaced by the one in `templates/`, so it cannot add a
-dependency or a procedural macro without the build failing. For Go it copies the one file `pkg/jcs/jcs.go`,
+dependency or a procedural macro without the build failing. For Go it copies the one file `jcs.go`,
 refuses it if it imports anything outside the standard library or uses cgo, `go:generate`, `go:linkname`
 or `go:embed`, and runs it with the module proxy off. That limits the exposure; it does not remove it.
 
@@ -48,6 +49,12 @@ README next to each directory):
   nesting at 63, 64 and 65 levels;
 - 300,000 generated documents (random 64-bit floats in several spellings, escaped and astral characters,
   shuffled key order), from a fixed seed.
+- the 39 documents of `crates/tatarus-canon/tests/fixtures/numbers/vectors.json`, the shared contract for
+  numbers of 2^53 or more, and 8 hand-written literals around it (long mantissas, leading zeros in an
+  exponent, exponents beyond 64 bits);
+- 341,764 documents with 30,000 random doubles of 2^53 or more in magnitude, each written five or six ways
+  (exact digits, exact digits with `.0`, shortest digits with `e` and with `E+`, the canonical plain digits when
+  there are any, and the exact digits with the last digit changed by one), in an array and in an object.
 
 It fails when one canonicalizer accepts and the other refuses, or when both accept and the bytes differ.
 
@@ -147,3 +154,51 @@ Where both accept they agree on every byte, including the ES2015 number form and
   change, edit `templates/theirs-*.toml` and `templates/crypto.toml` together.
 - A new input belongs in `crates/tatarus-canon/tests/fixtures/` with its provenance, so that the tests of the
   crate and this tool read the same files.
+
+### Result of `canon-go` on 2026-12-04, after the rule for large numbers
+
+This branch at `8d3c0b0` plus the change below, against the Go package `jcs` of
+`feat/tatarusgate-architecture-v1` at `753fc09`, 645,386 inputs.
+
+| Outcome | Inputs |
+|---|---:|
+| Both accept, identical bytes | 426,765 |
+| Both refuse | 218,619 |
+| Only the Go package accepts | 0 |
+| Both accept with different bytes, or the Go package panics | 0 |
+| Only this branch accepts | 2 |
+
+The 2 are hand-written: `[1.00000000000000000000000000000000000000000000000000000000000000000000e30]` and
+`[0.00000000000000000000000000000000000000000000000000000000000000000001e100]`. Each means exactly what its
+canonical form (`1e+30`, `1e+32`) says, and has 70 characters. The Go package refuses a literal of 2^53 or
+more that is longer than 64 characters, to bound its decimal arithmetic. This crate has no such bound, because
+the number is bounded by the size limit of the whole document. The difference fails closed on the Go side.
+
+Both implementations apply one rule, implemented separately in Rust and in Go: below 2^53 in magnitude a number
+is read as the nearest double; from 2^53 up it is accepted only when the canonical spelling of its double has
+exactly the value that was written, and a number written as plain digits must be that spelling. The 39
+vectors and the 341,764 generated documents are the part of the run that exercises the rule.
+
+### Result of `canon` against the other Rust crate on 2026-12-04
+
+This branch at `8d3c0b0` plus the same change, against `claude/zealous-bardeen-biriqv` at `2531328`, whose
+`crates/tatarus-canon` still applies the earlier rule (plain digits from 2^53 up are refused; a fraction or an
+exponent is read as a double and rounded). 645,386 inputs.
+
+| Outcome | Inputs |
+|---|---:|
+| Both accept, identical bytes | 376,272 |
+| Both refuse | 166,464 |
+| Only this branch accepts | 50,495 |
+| Only the other crate accepts | 52,155 |
+| Both accept with different bytes | 0 |
+
+Each of the 102,650 differences comes down to the rule. A script written for this check
+(`DIFF_ALL=1` output; it finds the numbers of each differing input outside strings and judges them with its
+own code for both rules) puts each difference in one class: this branch accepts and the other crate refuses
+because a plain-digit number from 2^53 up is the canonical spelling of its double (50,495 inputs); the other
+crate accepts and this branch refuses because a number written with a fraction or an exponent means more
+than its double (`9007199254740993.0`, `9.007199254740993e15`, `1.23456789012345678e30`; 52,155 inputs).
+No difference is left over. The check shows that each difference has a number the two rules judge differently
+and does not prove that the crates are otherwise identical. The first run, of 303,575 inputs that also held
+such numbers, agreed in full while both crates applied the earlier rule.

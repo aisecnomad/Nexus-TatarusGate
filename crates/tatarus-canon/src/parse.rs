@@ -57,11 +57,12 @@ pub enum ParseError {
         /// The column the parser had reached, counted from 1.
         column: usize,
     },
-    /// A number is too large for a double, or is an integer beyond
-    /// 2^53 - 1 in magnitude. Such an integer is refused even when a double
-    /// holds it exactly (`1e20`), because two different digit strings
-    /// (`9007199254740993` and `9007199254740992`) would name one double and
-    /// so one canonical form.
+    /// A number is too large for a double, or is 2^53 or more in magnitude
+    /// and written so that its meaning is not the meaning of its canonical
+    /// form. `9007199254740993` is refused because the double it reads as
+    /// prints as `9007199254740992`: two different digit strings would name
+    /// one double and so one canonical form. `9007199254740992` is accepted,
+    /// because the canonical form says exactly what it says.
     #[error("a number cannot be read without loss as a double, near line {line} column {column}")]
     NumberOutOfRange {
         /// The line the parser had reached, counted from 1.
@@ -112,17 +113,35 @@ pub enum ParseError {
 /// - Every number denotes a finite double. A number whose value is an
 ///   integer between `-(2^53 - 1)` and `2^53 - 1` is held as that integer
 ///   whatever its spelling, so `1`, `1.0` and `1e0` are equal and `-0` is
-///   `0`.
-/// - A number written as plain digits (no fraction, no exponent) that lies
-///   outside that range is refused, because a parser that keeps integers
-///   exact and one that reads doubles would disagree about it:
-///   `9007199254740993` is refused, and so is `9007199254740992`. A caller
-///   that needs a larger value writes it with an exponent or a fraction, or
-///   as a string.
-/// - A number written with a fraction or an exponent is accepted when it is
-///   finite: `1e30` is, `1e400` is not. A number too small for a double,
-///   such as `1e-400`, is read as zero, as every double-based parser reads
-///   it.
+///   `0`. Below 2^53 in magnitude a number is read as the double nearest to
+///   what was written, as ECMAScript reads it: `0.10000000000000001` is
+///   `0.1`. A number too small for a double, such as `1e-400`, is read as
+///   zero, as every double-based parser reads it; one too large, such as
+///   `1e400`, is refused.
+/// - From 2^53 in magnitude a double no longer tells neighbouring integers
+///   apart, so the spelling decides, and a number is accepted only if what
+///   was written means exactly what its canonical form says (RFC 8785
+///   writes the shortest digits that read back as the same double):
+///   - Written with a fraction or an exponent, it is accepted when the
+///     canonical form has the very value that was written. `1e30`, `1E30`,
+///     `1e+21`, `1e23`, `1e300`, `9007199254740992.0` and
+///     `1.1805916207174113e+21` are accepted. `9007199254740993.0`,
+///     `9.007199254740993e15` and `1.23456789012345678e30` are refused,
+///     because the double they read as is a different number.
+///   - Written as plain digits, it is accepted only when those digits are
+///     the canonical form. `9007199254740992`, `100000000000000000` and
+///     `1152921504606847000` are accepted. `9007199254740993`,
+///     `1152921504606846976` (2^60) and `1000000000000000000000`
+///     (canonically `1e+21`) are refused. A reader that keeps such an integer
+///     exact and prints its digits would otherwise sign `…846976` where this
+///     crate signs `…847000`, for one and the same document.
+///
+///   So every number this function accepts is written in canonical form
+///   by [`to_canonical_bytes`](crate::to_canonical_bytes) in a way this
+///   function accepts again, and the bytes of that second reading are the
+///   bytes of the first. A reader that keeps integers exact, one that reads
+///   doubles and one that reads decimals all produce the same canonical
+///   bytes for a document accepted here.
 /// - A `\u` escape that names half of a surrogate pair without the other
 ///   half is refused. A string cannot hold it, and parsers replace it in
 ///   different ways.
@@ -156,11 +175,12 @@ pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Value, ParseError> {
     match read_document(serde_json::Deserializer::from_str(text), &session, limits) {
         Reading::Done(result) => result,
         Reading::NeedsTokenText => {
-            // The document has a number at or above 2^53 in magnitude that
-            // the tokenizer reported as a double. Whether it is acceptable
-            // depends on its spelling, so the document is read again from
-            // the start through a reader that knows where the tokenizer
-            // stands. Nothing of the first reading is kept.
+            // The document has a number at or above 2^53 in magnitude, which
+            // the tokenizer reported as a double or as an integer beyond
+            // 2^53 - 1. Whether it is acceptable depends on its spelling, so
+            // the document is read again from the start through a reader that
+            // knows where the tokenizer stands. Nothing of the first reading
+            // is kept.
             let consumed = Cell::new(0);
             let session = Session::new(
                 limits.effective_depth(),
@@ -315,33 +335,69 @@ mod tests {
     }
 
     #[test]
-    fn large_numbers_are_judged_by_their_spelling() {
-        // Written with a fraction or an exponent: any finite double.
-        assert_eq!(canonical("1e30"), "1e+30");
-        assert_eq!(canonical("1E30"), "1e+30");
-        assert_eq!(canonical("-1.5e300"), "-1.5e+300");
-        assert_eq!(canonical("9007199254740993.0"), "9007199254740992");
-        assert_eq!(canonical("1000000000000000000000.0"), "1e+21");
-        // Written as plain digits: refused, in each of the three ways the
-        // tokenizer can report such a number, and whether or not the digits
-        // are the canonical spelling of a double.
+    fn a_large_number_that_means_what_its_canonical_form_says_is_accepted() {
+        // Written with a fraction or an exponent: the canonical form has the
+        // value that was written.
+        for (written, canonical_form) in [
+            ("1e30", "1e+30"),
+            ("1E30", "1e+30"),
+            ("1e+21", "1e+21"),
+            ("1e23", "1e+23"),
+            ("1e300", "1e+300"),
+            ("-1.5e300", "-1.5e+300"),
+            ("1e17", "100000000000000000"),
+            ("9007199254740992.0", "9007199254740992"),
+            ("9.007199254740992e15", "9007199254740992"),
+            ("1000000000000000000000.0", "1e+21"),
+            ("1.1805916207174113e+21", "1.1805916207174113e+21"),
+            ("1152921504606847000.0", "1152921504606847000"),
+            ("1.152921504606847e18", "1152921504606847000"),
+        ] {
+            assert_eq!(canonical(written), canonical_form, "{written}");
+        }
+        // Written as plain digits: they are the canonical form, in each of the
+        // three ways the tokenizer can report such a number.
         for text in [
-            "9007199254740992",               // u64: 2^53, exact as a double
-            "-9007199254740992",              // i64
-            "9007199254740993",               // u64
+            "9007199254740992",       // u64: 2^53
+            "-9007199254740992",      // i64
+            "100000000000000000",     // u64: 10^17
+            "1152921504606847000",    // u64, canonical form of 2^60
+            "295147905179352830000",  // double: canonical form of 2^68
+            "100000000000000000000",  // double: 10^20
+            "999999999999999900000",  // double: canonical form
+            "-295147905179352830000", // double, negative
+        ] {
+            assert_eq!(canonical(text), text);
+        }
+    }
+
+    #[test]
+    fn a_large_number_that_means_more_than_its_canonical_form_says_is_refused() {
+        for text in [
+            // One double, two integers: the reason for the rule.
+            "9007199254740993",
+            "-9007199254740993",
+            "9007199254740993.0",
+            "9.007199254740993e15",
+            "9007199254740992.5",
+            // Plain digits that are not the canonical form of their double.
             "9223372036854775807",            // u64, i64::MAX
             "9223372036854775808",            // u64: 2^63 written exactly
             "18446744073709551615",           // u64::MAX
-            "-9007199254740993",              // i64
             "-9223372036854775808",           // i64::MIN
             "18446744073709551616",           // double, one past u64::MAX
             "-9223372036854775809",           // double, one before i64::MIN
             "295147905179352825856",          // double: 2^68 written exactly
-            "295147905179352830000",          // double: 2^68 in its canonical spelling
-            "100000000000000000000",          // double: 10^20 in its canonical spelling
-            "999999999999999900000",          // double, canonical spelling
+            "1152921504606846976",            // u64: 2^60 written exactly
+            "12345678901234567890",           // u64
+            "123456789012345678901234567890", // double
             "1000000000000000000000",         // double: 10^21, canonically 1e+21
             "100000000000000000000000000000", // double: 10^29
+            // A fraction or an exponent does not make a different number the
+            // same one.
+            "1.152921504606846976e18",
+            "1.23456789012345678e30",
+            "1152921504606846976.0",
         ] {
             assert!(
                 matches!(strict(text), Err(ParseError::NumberOutOfRange { .. })),
@@ -368,6 +424,9 @@ mod tests {
             "[1e30,100000000000000000000.0,-1e30]",
             "[\"1e999\",1e30]",
             "\t100000000000000000000e0\r\n",
+            "[1e30,100000000000000000000]",
+            "\t100000000000000000000\r\n",
+            "{\"a\":9007199254740992}",
         ] {
             assert!(
                 strict(accepted).is_ok(),
@@ -382,14 +441,40 @@ mod tests {
             " 100000000000000000001 ",
             "[1e30,100000000000000000001]",
             "[100000000000000000001,1e30]",
-            "[1e30,100000000000000000000]",
-            "\t100000000000000000000\r\n",
+            "[1e30,1000000000000000000000]",
+            "\t1000000000000000000000\r\n",
+            "{\"a\":9007199254740993}",
         ] {
             assert!(
                 matches!(strict(refused), Err(ParseError::NumberOutOfRange { .. })),
                 "{refused}: {:?}",
                 strict(refused)
             );
+        }
+    }
+
+    #[test]
+    fn what_parse_accepts_it_writes_in_a_form_it_accepts_again() {
+        // The property the rule exists for. Each accepted input is read,
+        // written, read again and written again, and the two writings are
+        // the same bytes.
+        for text in [
+            "[1e17]",
+            "[100000000000000000]",
+            "[9007199254740992]",
+            "[9007199254740992.0]",
+            "[1152921504606847000]",
+            "[1e+21]",
+            "[1.1805916207174113e+21]",
+            "[1e23]",
+            "[1e300]",
+            "[-1e21]",
+            "[1.7976931348623157e308]",
+            "[1E30]",
+        ] {
+            let first = to_canonical_string(&strict(text).unwrap());
+            let second = to_canonical_string(&strict(&first).unwrap());
+            assert_eq!(first, second, "{text}");
         }
     }
 

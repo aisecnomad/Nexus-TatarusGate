@@ -6,9 +6,9 @@
 //! policy engine would decide on one request and the backend would run another.
 //! So [`parse`] refuses everything on which parsers are known to differ
 //! (duplicate member names, a byte order mark, a second value after the first,
-//! invalid UTF-8, lone surrogates, integers a double cannot hold, numbers a
-//! double cannot hold at all) and enforces size, depth and value-count limits
-//! while it reads.
+//! invalid UTF-8, lone surrogates, numbers from 2^53 up that mean more than
+//! the double they read as, numbers a double cannot hold at all) and enforces
+//! size, depth and value-count limits while it reads.
 //!
 //! - [`parse`] and [`Limits`] read untrusted text into a [`Value`].
 //! - [`to_canonical_bytes`] writes the RFC 8785 form of a [`Value`].
@@ -19,10 +19,12 @@
 //!
 //! The crate does not hash: hashing is in `tatarus-crypto`.
 //!
-//! Canonical bytes are an output format. RFC 8785 writes an integral double
-//! from 2^53 up to 10^21 as plain digits, and [`parse`] refuses such digits on
-//! purpose, so canonical bytes are not always readable by [`parse`]. Hash and
-//! sign them; do not feed them back in.
+//! Canonical bytes can be read back. RFC 8785 writes an integral double from
+//! 2^53 up to 10^21 as plain digits, and [`parse`] accepts plain digits from
+//! 2^53 up only when they are the canonical spelling of their double, so every
+//! number written by [`to_canonical_bytes`] is accepted by [`parse`], and
+//! writing what was read gives the same bytes again. A verifier that re-reads
+//! the bytes it hashed therefore hashes the same bytes.
 //!
 //! ```
 //! use tatarus_canon::{Limits, parse, to_canonical_string};
@@ -43,6 +45,7 @@ mod object;
 mod order;
 mod parse;
 mod ser;
+mod spelling;
 mod text;
 mod track;
 mod value;

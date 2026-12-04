@@ -15,6 +15,11 @@ fn theirs(bytes: &[u8]) -> Result<Vec<u8>, String> {
     theirs::canonicalize(bytes, &limits).map_err(|e| format!("{e}"))
 }
 
+/// The input as a Rust string literal on its own line, for DIFF_ALL=1; nothing otherwise.
+fn shown(bytes: &[u8]) -> String {
+    if std::env::var_os("DIFF_ALL").is_some() { format!("\n      INPUT {:?}", String::from_utf8_lossy(bytes)) } else { String::new() }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 3 {
@@ -29,16 +34,19 @@ fn main() {
         match (&a, &b) {
             (Ok(x), Ok(y)) if x == y => { agree += 1; both_ok += 1; if name.starts_with("hand") || name.starts_with("deep") { println!("  ok   {name}  ->  {}", String::from_utf8_lossy(x).chars().take(70).collect::<String>()); } }
             (Ok(x), Ok(y)) => classes.entry("both accept, bytes differ").or_default().push(format!("{name}\n      mine   {}\n      theirs {}", String::from_utf8_lossy(x), String::from_utf8_lossy(y))),
-            (Ok(x), Err(e)) => classes.entry("only mine accepts").or_default().push(format!("{name} -> {} | theirs: {e}", String::from_utf8_lossy(x).chars().take(60).collect::<String>())),
-            (Err(e), Ok(y)) => classes.entry("only theirs accepts").or_default().push(format!("{name} -> {} | mine: {e}", String::from_utf8_lossy(y).chars().take(60).collect::<String>())),
+            (Ok(x), Err(e)) => classes.entry("only mine accepts").or_default().push(format!("{name} -> {} | theirs: {e}{}", String::from_utf8_lossy(x).chars().take(60).collect::<String>(), shown(bytes))),
+            (Err(e), Ok(y)) => classes.entry("only theirs accepts").or_default().push(format!("{name} -> {} | mine: {e}{}", String::from_utf8_lossy(y).chars().take(60).collect::<String>(), shown(bytes))),
             (Err(e1), Err(e2)) => { agree += 1; both_err += 1; if name.starts_with("hand") || name.starts_with("deep") { println!("  err  {name}  | mine: {e1} | theirs: {e2}"); } }
         }
     }
     println!("inputs: {}  agree: {} (both accept with identical bytes: {}, both refuse: {})", inputs.len(), agree, both_ok, both_err);
+    // DIFF_ALL=1 lists every difference, each followed by its input as a Rust string literal, so that a script can
+    // check what the differing inputs have in common.
+    let all = std::env::var_os("DIFF_ALL").is_some();
     for (k, v) in &classes {
         println!("\n== {k}: {}", v.len());
-        for line in v.iter().take(25) { println!("  {line}"); }
-        if v.len() > 25 { println!("  ... {} more", v.len() - 25); }
+        for line in v.iter().take(if all { usize::MAX } else { 25 }) { println!("  {line}"); }
+        if !all && v.len() > 25 { println!("  ... {} more", v.len() - 25); }
     }
     if !classes.is_empty() {
         std::process::exit(1);

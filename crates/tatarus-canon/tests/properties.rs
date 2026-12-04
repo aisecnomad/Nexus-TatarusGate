@@ -13,22 +13,96 @@
 
 use proptest::prelude::*;
 use tatarus_canon::{
-    Limits, Number, Object, Value, from_serde_json, parse, to_canonical_bytes, to_serde_json,
+    EncodeError, Limits, Number, Object, Value, from_serde_json, parse, to_canonical_bytes,
+    to_serde_json,
 };
 
 const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
 
-/// A double whose canonical spelling `parse` reads back. RFC 8785 writes an
-/// integral double from 2^53 up to 10^21 as plain digits, which `parse`
-/// refuses on purpose (see `tests/rfc8785.rs`).
+/// Any finite double. Its canonical spelling is read back by `parse`, from
+/// 2^53 up to 10^21 as well (see `tests/rfc8785.rs`).
 fn readable_double() -> impl Strategy<Value = f64> {
     any::<u64>()
         .prop_map(f64::from_bits)
         .prop_filter("finite", |x| x.is_finite())
-        .prop_filter("canonical spelling is readable", |x| {
-            let magnitude = x.abs();
-            !(TWO_POW_53..1e21).contains(&magnitude)
-        })
+}
+
+/// The decimal value of a number spelled as JSON spells it, as a sign, the
+/// digits with the point removed, and the power of ten the last digit stands
+/// for. Two spellings are compared by lining their last digits up, which is
+/// a different method from the one `parse` uses (it strips trailing zeros).
+fn decimal_parts(text: &str) -> (bool, Vec<u8>, i64) {
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (mantissa, exponent) = match rest.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().unwrap()),
+        None => (rest, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits: Vec<u8> = whole.bytes().chain(fraction.bytes()).collect();
+    (
+        negative,
+        digits,
+        exponent - i64::try_from(fraction.len()).unwrap(),
+    )
+}
+
+fn same_decimal(a: &str, b: &str) -> bool {
+    let (negative_a, mut digits_a, exponent_a) = decimal_parts(a);
+    let (negative_b, mut digits_b, exponent_b) = decimal_parts(b);
+    let lowest = exponent_a.min(exponent_b);
+    digits_a.extend(std::iter::repeat_n(
+        b'0',
+        usize::try_from(exponent_a - lowest).unwrap(),
+    ));
+    digits_b.extend(std::iter::repeat_n(
+        b'0',
+        usize::try_from(exponent_b - lowest).unwrap(),
+    ));
+    let strip =
+        |digits: Vec<u8>| -> Vec<u8> { digits.into_iter().skip_while(|d| *d == b'0').collect() };
+    let (digits_a, digits_b) = (strip(digits_a), strip(digits_b));
+    if digits_a.is_empty() && digits_b.is_empty() {
+        return true;
+    }
+    negative_a == negative_b && digits_a == digits_b
+}
+
+/// The plain digits of a number written as Rust writes `{:e}` (`1.5e18`), or
+/// the text itself when that would need an exponent of 21 or more, which is
+/// where RFC 8785 stops writing plain digits.
+fn plain_digits_of(shortest: &str) -> String {
+    let (negative, digits, exponent) = decimal_parts(shortest);
+    let digit_count = i64::try_from(digits.len()).unwrap();
+    // Value is below 10^21 in magnitude exactly when the digits and the
+    // exponent put the leading digit below the 21st place.
+    if digit_count + exponent > 21 {
+        return shortest.to_owned();
+    }
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    out.extend(digits.iter().map(|d| char::from(*d)));
+    out.extend(std::iter::repeat_n(
+        '0',
+        usize::try_from(exponent.max(0)).unwrap(),
+    ));
+    out
+}
+
+/// Whether the value has a number of 2^53 or more in magnitude anywhere in it.
+fn holds_a_large_number(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number.as_f64().abs() >= TWO_POW_53,
+        Value::Array(items) => items.iter().any(holds_a_large_number),
+        Value::Object(object) => object
+            .iter()
+            .any(|(_, member)| holds_a_large_number(member)),
+        Value::Null | Value::Bool(_) | Value::String(_) => false,
+    }
 }
 
 fn number() -> impl Strategy<Value = Number> {
@@ -161,7 +235,18 @@ proptest! {
     fn what_this_parser_accepts_serde_json_accepts_with_the_same_value(bytes in mutated_json()) {
         if let Ok(ours) = parse(&bytes, &Limits::DEFAULT) {
             let theirs: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            prop_assert_eq!(from_serde_json(&theirs).unwrap(), ours.clone());
+            match from_serde_json(&theirs) {
+                Ok(read_by_them) => prop_assert_eq!(read_by_them, ours.clone()),
+                // `serde_json::Value` holds `9007199254740992` as a 64-bit
+                // integer, and an integer type promises an exact value for
+                // every number of its type, which beyond 2^53 - 1 a double
+                // cannot keep, so `from_serde_json` refuses it. `parse` has
+                // the spelling and accepts it when the digits are the
+                // canonical form. The refusal is the bridge's and is right;
+                // what matters here is that it is the only way they differ.
+                Err(EncodeError::IntegerOutOfRange) => prop_assert!(holds_a_large_number(&ours)),
+                Err(error) => prop_assert!(false, "{:?}", error),
+            }
             // And the other way: handing the value to another library and
             // reading it back changes nothing.
             prop_assert_eq!(from_serde_json(&to_serde_json(&ours).unwrap()).unwrap(), ours);
@@ -248,18 +333,28 @@ proptest! {
     fn a_number_is_read_as_the_standard_library_reads_it_or_refused(text in number_text()) {
         let reference: f64 = text.parse().unwrap();
         let result = parse(text.as_bytes(), &Limits::DEFAULT);
+        let plain = !text.contains(['.', 'e', 'E']);
         if !reference.is_finite() {
             prop_assert!(result.is_err(), "{} was accepted", text);
-        } else if text.contains(['.', 'e', 'E']) {
-            // Written with a fraction or an exponent: any finite double.
+        } else if reference.abs() < TWO_POW_53 {
+            // Below 2^53 the spelling cannot change what a reader makes of
+            // the number: any finite double, and every plain-digit integer
+            // that is below it.
             let read = result.unwrap_or_else(|e| panic!("{text}: {e}")).as_f64().unwrap();
             prop_assert!(read.to_bits() == reference.to_bits() || (read == 0.0 && reference == 0.0), "{} read as {}", text, read);
         } else {
-            // Plain digits: exactly the integers a double holds without
-            // doubt, and nothing else.
-            let exact: i128 = text.parse().unwrap_or(i128::MAX);
-            let safe = exact.abs() <= 9_007_199_254_740_991;
-            prop_assert_eq!(result.is_ok(), safe, "{}", text);
+            // From 2^53 up, a number is accepted when the canonical spelling
+            // of its double says what was written; written as plain digits,
+            // when it is that spelling. The oracle is the standard library's
+            // shortest-digits formatter and the comparison below, not this
+            // crate's.
+            let canonical = format!("{reference:e}");
+            let expected = if plain {
+                text == plain_digits_of(&canonical)
+            } else {
+                same_decimal(&text, &canonical)
+            };
+            prop_assert_eq!(result.is_ok(), expected, "{} with canonical form {}", text, canonical);
         }
     }
 
@@ -277,6 +372,55 @@ proptest! {
             // element inside the wrapper.
             (Err(tatarus_canon::ParseError::TrailingData { .. }), _) | (Err(_), Err(_)) => {}
             (a, b) => prop_assert!(false, "{:?}: {:?} against {:?}", text, a, b),
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(config(4096))]
+
+    // The exact decimal expansion of a double is what a reader that keeps
+    // integers exact would read from the digits. It is accepted when it is
+    // the canonical spelling and refused otherwise, whichever way it is
+    // written: as plain digits, or with ".0".
+    #[test]
+    fn the_exact_digits_of_a_large_double_are_accepted_only_if_they_are_canonical(
+        bits in (any::<bool>(), 1076_u64..=1092, 0_u64..(1 << 52)).prop_filter_map(
+            "below 10^21",
+            // Biased exponents 1076 to 1092 are 2^53 up to 2^70, which
+            // reaches past 10^21; those are left out.
+            |(negative, exponent, fraction)| {
+                let bits = (u64::from(negative) << 63) | (exponent << 52) | fraction;
+                (f64::from_bits(bits).abs() < 1e21).then_some(bits)
+            },
+        )
+    ) {
+        let x = f64::from_bits(bits);
+        let exact = format!("{x:.0}");
+        let canonical = to_canonical_bytes(&Value::Number(Number::from_f64(x).unwrap()));
+        let canonical = String::from_utf8(canonical).unwrap();
+        let expected = exact == canonical;
+        for text in [exact.clone(), format!("{exact}.0")] {
+            let result = parse(text.as_bytes(), &Limits::DEFAULT);
+            prop_assert_eq!(result.is_ok(), expected, "{} against {}", text, canonical);
+        }
+        // The shortest digits with an exponent say exactly what the
+        // canonical spelling says, so they are always accepted, and the
+        // canonical bytes of the result are the canonical spelling.
+        let shortest = format!("{x:e}");
+        let parsed = parse(shortest.as_bytes(), &Limits::DEFAULT).unwrap();
+        prop_assert_eq!(to_canonical_bytes(&parsed), canonical.into_bytes());
+    }
+
+    // Whatever is accepted is written in a form that is accepted again and
+    // written the same way.
+    #[test]
+    fn an_accepted_number_is_a_fixed_point_of_read_and_write(text in number_text()) {
+        if let Ok(value) = parse(text.as_bytes(), &Limits::DEFAULT) {
+            let once = to_canonical_bytes(&value);
+            let again = parse(&once, &Limits::DEFAULT).unwrap();
+            prop_assert_eq!(&again, &value);
+            prop_assert_eq!(to_canonical_bytes(&again), once);
         }
     }
 }
