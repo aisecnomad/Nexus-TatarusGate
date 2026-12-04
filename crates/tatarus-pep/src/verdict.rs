@@ -9,6 +9,25 @@ use crate::call::{CallTag, Target};
 use crate::obligation::{Debt, Debtor, Duty, Handoff, Orphan, OrphanSink};
 use crate::ports::{Allowed, Port, PortFailure, Reservation, ResponseAnswer, ResponseReply};
 
+/// The longest retry delay passed on from another component, in seconds. A
+/// longer one is cut to this. The specification sets no upper bound; five
+/// minutes is this crate's choice, so that one bad reply cannot park a
+/// caller for years.
+pub(crate) const RETRY_AFTER_CAP_SECS: u32 = 300;
+
+/// `refusal` with the retry delay another component gave, if it gave a
+/// usable one.
+///
+/// A missing delay or a zero keeps the default. A longer one than
+/// [`RETRY_AFTER_CAP_SECS`] is cut. A reason that must not invite a retry
+/// keeps none, whatever was given.
+pub(crate) fn with_given_delay(refusal: Refusal, given: Option<u32>) -> Refusal {
+    match given {
+        Some(secs) if secs > 0 => refusal.with_retry_after_secs(secs.min(RETRY_AFTER_CAP_SECS)),
+        Some(_) | None => refusal,
+    }
+}
+
 /// Who made a decision, and so who must record it.
 ///
 /// The Engine writes the receipt for what it decides. A decision the
@@ -69,6 +88,18 @@ impl Refused {
             operation: None,
             debt: Debt::none(),
         }
+    }
+
+    /// A refusal for a limit that gate 3 hit, with the delay the limiter gave.
+    pub(crate) fn local_after(
+        reason: Reason,
+        stage: Stage,
+        trace_id: &TraceId,
+        given: Option<u32>,
+    ) -> Self {
+        let mut refused = Self::local(reason, stage, trace_id);
+        refused.refusal = with_given_delay(refused.refusal, given);
+        refused
     }
 
     /// A refusal the Engine decided, already rebuilt for the caller.
@@ -724,6 +755,24 @@ mod tests {
 
     fn operation() -> OperationId {
         OperationId::parse("op-123e4567-e89b-42d3-a456-426614174001").unwrap()
+    }
+
+    /// A delay someone else gave never turns a refusal into an invitation to
+    /// retry, and never exceeds the cap.
+    #[test]
+    fn a_given_delay_is_kept_only_where_a_retry_is_invited_and_never_past_the_cap() {
+        for &reason in Reason::ALL {
+            for given in [None, Some(0), Some(1), Some(7), Some(300), Some(u32::MAX)] {
+                let told = with_given_delay(Refusal::new(reason, Stage::Admit), given);
+                match told.retry_after_secs {
+                    None => assert!(!reason.carries_retry_after(), "{reason} {given:?}"),
+                    Some(secs) => {
+                        assert!(reason.carries_retry_after(), "{reason} {given:?}");
+                        assert!((1..=RETRY_AFTER_CAP_SECS).contains(&secs), "{reason}");
+                    }
+                }
+            }
+        }
     }
 
     /// A refusal owes the same debt whatever order its builder calls come in.
