@@ -291,6 +291,22 @@ impl<'s, 'i> Run<'s, 'i> {
 
     #[inline(always)]
     fn rules(&mut self, rules: &'s Rules, value: &'i Value) -> bool {
+        // Before anything that can end the evaluation of this subschema, and
+        // whatever `mute` says: see `refuse_aliases`.
+        let twins = match value {
+            Value::Object(object) => {
+                let twins = self.refuse_aliases(rules, object);
+                if self.stopped {
+                    return false;
+                }
+                twins
+            }
+            Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Array(_) => false,
+        };
         let mut ok = self.any_type(rules, value);
         if !ok && self.halt() {
             return false;
@@ -299,7 +315,7 @@ impl<'s, 'i> Run<'s, 'i> {
             Value::Number(number) => self.number(rules, *number),
             Value::String(text) => self.string(rules, text),
             Value::Array(items) => self.array(rules, items),
-            Value::Object(object) => self.object(rules, object),
+            Value::Object(object) => self.object(rules, object, twins),
             Value::Null | Value::Bool(_) => true,
         };
         ok &= specific;
@@ -464,7 +480,10 @@ impl<'s, 'i> Run<'s, 'i> {
         ok
     }
 
-    fn object(&mut self, rules: &'s Rules, object: &'i Object) -> bool {
+    /// `twins` says that [`Run::refuse_aliases`] found members whose names a
+    /// reader that ignores case would take for declared ones. They are
+    /// refused already, and are not looked at again here.
+    fn object(&mut self, rules: &'s Rules, object: &'i Object, twins: bool) -> bool {
         let mut ok = true;
         let length = u64::try_from(object.len()).unwrap_or(u64::MAX);
         if rules.min_properties.is_some_and(|min| length < min) {
@@ -485,19 +504,25 @@ impl<'s, 'i> Run<'s, 'i> {
                 return false;
             }
         }
-        if rules.declared_by_fold.is_empty() && rules.additional_properties.is_none() {
+        // Nothing below looks at a member unless a property or
+        // `additionalProperties` gives it a subschema. A name that only
+        // `required` declares has none, and its twins were refused already.
+        if rules.properties.is_empty() && rules.additional_properties.is_none() {
             return ok;
         }
         for (name, member) in object {
             let verdict = if let Some(subschema) = rules.properties.get(name) {
                 self.member(*subschema, name, member)
             } else {
-                let is_alias = self.aliases_a_declared_name(rules, name);
+                // A twin was refused by `refuse_aliases` already. The fold is
+                // cached, so asking again costs a lookup, unless the cache
+                // dropped it, and then it is charged again.
+                let is_alias = twins && self.aliases_a_declared_name(rules, name);
                 if self.stopped {
                     return false;
                 }
                 if is_alias {
-                    self.aliased(name)
+                    continue;
                 } else if let Some(subschema) = rules.additional_properties {
                     self.additional(subschema, name, member)
                 } else {
@@ -553,15 +578,50 @@ impl<'s, 'i> Run<'s, 'i> {
         verdict
     }
 
-    /// A member whose name only a reader that ignores case would take for a
-    /// declared name. It is refused whether or not the schema is open: policy
-    /// reads the declared name and never this member, and the tool server may
-    /// bind this member as the declared one.
-    fn aliased(&mut self, name: &'i str) -> bool {
-        self.path.push(Seg::Key(name));
-        self.fail(Keyword::AliasedName);
-        self.path.pop();
-        false
+    /// Refuses each member whose name only a reader that ignores case would
+    /// take for a name that `rules` declares, and says whether there was one.
+    /// It is refused whether or not the schema is open: policy reads the
+    /// declared name and never this member, and the tool server may bind this
+    /// member as the declared one.
+    ///
+    /// The refusal is recorded wherever `mute` is on, and it leaves the verdict
+    /// of the subschema alone, as [`Run::give_up`] does. A verdict would not
+    /// do. Under `not`, a subschema that fails makes the instance pass, and
+    /// `{"not": {"required": ["force"]}}` fails for `{"Force": true}` because
+    /// `Force` is not `force`: the instance would be accepted, and a reader
+    /// that ignores case binds the member as `force`, which the schema
+    /// forbids. For the same reason it runs before `type`, `enum`, `const` and
+    /// the bounds on the members, which can end the evaluation of a muted
+    /// subschema. The price is that a twin is also refused where the branch
+    /// that declares the name is not taken, and once for each subschema that
+    /// declares it, up to the error limit.
+    fn refuse_aliases(&mut self, rules: &Rules, object: &'i Object) -> bool {
+        if rules.declared_by_fold.is_empty() {
+            return false;
+        }
+        let mut found = false;
+        for (name, _) in object {
+            let is_alias = self.aliases_a_declared_name(rules, name);
+            if self.stopped {
+                // The work bound was reached while folding: `give_up` recorded it.
+                break;
+            }
+            if !is_alias {
+                continue;
+            }
+            found = true;
+            self.path.push(Seg::Key(name));
+            self.violations.push(Violation {
+                pointer: pointer(&self.path, MAX_POINTER_BYTES),
+                keyword: Keyword::AliasedName,
+            });
+            self.path.pop();
+            if self.violations.len() >= self.schema.max_errors {
+                self.stopped = true;
+                break;
+            }
+        }
+        found
     }
 
     /// A member that no `properties` entry names. Where the subschema is
