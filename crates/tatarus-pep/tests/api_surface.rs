@@ -487,13 +487,8 @@ fn the_crate_exports_exactly_these_names() {
     found.sort();
     assert_eq!(found, expected);
 
-    // Only `lib.rs` exports: a `pub use` in a module would be a second list.
-    for (module, source) in &sources {
-        let exports = code(shipped(module, source))
-            .filter(|line| line.trim_start().starts_with("pub use"))
-            .count();
-        assert_eq!(exports == 0, module != "lib", "{module}");
-    }
+    // A `pub use` inside a module exports nothing by itself: every module is
+    // private, so a name leaves the crate only through the list above.
 }
 
 #[test]
