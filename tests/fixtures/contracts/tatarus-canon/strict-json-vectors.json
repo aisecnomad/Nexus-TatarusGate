@@ -1,0 +1,235 @@
+{
+  "about": "Strict JSON vectors for every implementation that reads or canonicalises JSON for Nexus TatarusGate. `input_hex` is the whole document as bytes. `accepted` says whether a conforming reader accepts it. When it does, `canonical` is the RFC 8785 form it writes, and reading `canonical` must be accepted and written unchanged. When it does not, the reader must refuse the document; the reason is not part of the contract, the refusal is. Written by crates/tatarus-canon/tests/contract_vectors.rs; do not edit by hand.",
+  "vectors": [
+    {
+      "input_hex": "7b7d",
+      "accepted": true,
+      "canonical": "{}",
+      "note": "an empty object"
+    },
+    {
+      "input_hex": "5b5d",
+      "accepted": true,
+      "canonical": "[]",
+      "note": "an empty array"
+    },
+    {
+      "input_hex": "20090d0a7b20226122203a2031207d0a",
+      "accepted": true,
+      "canonical": "{\"a\":1}",
+      "note": "JSON whitespace is allowed outside tokens"
+    },
+    {
+      "input_hex": "7b2262223a322c2261223a317d",
+      "accepted": true,
+      "canonical": "{\"a\":1,\"b\":2}",
+      "note": "members are written in sorted order"
+    },
+    {
+      "input_hex": "7b2261223a7b2261223a317d2c2262223a7b2261223a327d7d",
+      "accepted": true,
+      "canonical": "{\"a\":{\"a\":1},\"b\":{\"a\":2}}",
+      "note": "one name in different objects is not a duplicate"
+    },
+    {
+      "input_hex": "5b7b2261223a317d2c7b2261223a327d5d",
+      "accepted": true,
+      "canonical": "[{\"a\":1},{\"a\":2}]",
+      "note": "one name in different array elements is not a duplicate"
+    },
+    {
+      "input_hex": "5b225c7530306539225d",
+      "accepted": true,
+      "canonical": "[\"é\"]",
+      "note": "an escape for a printable character is written as the character"
+    },
+    {
+      "input_hex": "5b225c75643833645c7564653030225d",
+      "accepted": true,
+      "canonical": "[\"😀\"]",
+      "note": "a surrogate pair is one character"
+    },
+    {
+      "input_hex": "5b312e302c3165322c2d302c302e355d",
+      "accepted": true,
+      "canonical": "[1,100,0,0.5]",
+      "note": "numbers are written in their shortest form, and -0 is 0"
+    },
+    {
+      "input_hex": "5b31452d372c316532315d",
+      "accepted": true,
+      "canonical": "[1e-7,1e+21]",
+      "note": "exponents follow the RFC 8785 rules"
+    },
+    {
+      "input_hex": "",
+      "accepted": false,
+      "note": "an empty document"
+    },
+    {
+      "input_hex": "202020",
+      "accepted": false,
+      "note": "only whitespace"
+    },
+    {
+      "input_hex": "7b2261223a312c2261223a327d",
+      "accepted": false,
+      "note": "a duplicate name: a reader that keeps the first and one that keeps the last would show different values"
+    },
+    {
+      "input_hex": "7b2261223a312c2261223a317d",
+      "accepted": false,
+      "note": "a duplicate name, even with the same value"
+    },
+    {
+      "input_hex": "7b2261223a312c225c7530303631223a327d",
+      "accepted": false,
+      "note": "a duplicate name hidden behind an escape"
+    },
+    {
+      "input_hex": "7b225c7530303631223a312c2261223a327d",
+      "accepted": false,
+      "note": "a duplicate name hidden behind an escape, in the other order"
+    },
+    {
+      "input_hex": "7b2278223a7b2261223a312c2262223a322c2261223a337d7d",
+      "accepted": false,
+      "note": "a duplicate name in a nested object"
+    },
+    {
+      "input_hex": "5b225c7564383030225d",
+      "accepted": false,
+      "note": "a high surrogate with no low surrogate after it"
+    },
+    {
+      "input_hex": "5b225c7564633030225d",
+      "accepted": false,
+      "note": "a low surrogate with no high surrogate before it"
+    },
+    {
+      "input_hex": "5b225c75643830305c7530303431225d",
+      "accepted": false,
+      "note": "a high surrogate followed by an ordinary character"
+    },
+    {
+      "input_hex": "5b22ff225d",
+      "accepted": false,
+      "note": "a byte that is not UTF-8"
+    },
+    {
+      "input_hex": "5b22c0af225d",
+      "accepted": false,
+      "note": "an overlong encoding of a slash"
+    },
+    {
+      "input_hex": "efbbbf7b7d",
+      "accepted": false,
+      "note": "a byte order mark before the document"
+    },
+    {
+      "input_hex": "7b7d2078",
+      "accepted": false,
+      "note": "text after the document"
+    },
+    {
+      "input_hex": "7b7d7b7d",
+      "accepted": false,
+      "note": "two documents"
+    },
+    {
+      "input_hex": "5b312c5d",
+      "accepted": false,
+      "note": "a trailing comma in an array"
+    },
+    {
+      "input_hex": "7b2261223a312c7d",
+      "accepted": false,
+      "note": "a trailing comma in an object"
+    },
+    {
+      "input_hex": "5b3120325d",
+      "accepted": false,
+      "note": "a missing comma"
+    },
+    {
+      "input_hex": "7b2761273a317d",
+      "accepted": false,
+      "note": "single quotes"
+    },
+    {
+      "input_hex": "7b613a317d",
+      "accepted": false,
+      "note": "an unquoted name"
+    },
+    {
+      "input_hex": "2f2a2063202a2f207b7d",
+      "accepted": false,
+      "note": "a comment"
+    },
+    {
+      "input_hex": "5b4e614e5d",
+      "accepted": false,
+      "note": "NaN is not a JSON number"
+    },
+    {
+      "input_hex": "5b496e66696e6974795d",
+      "accepted": false,
+      "note": "Infinity is not a JSON number"
+    },
+    {
+      "input_hex": "5b2d496e66696e6974795d",
+      "accepted": false,
+      "note": "-Infinity is not a JSON number"
+    },
+    {
+      "input_hex": "5b2b315d",
+      "accepted": false,
+      "note": "a leading plus"
+    },
+    {
+      "input_hex": "5b30315d",
+      "accepted": false,
+      "note": "a leading zero"
+    },
+    {
+      "input_hex": "5b312e5d",
+      "accepted": false,
+      "note": "a dot with no digits after it"
+    },
+    {
+      "input_hex": "5b2e355d",
+      "accepted": false,
+      "note": "a dot with no digits before it"
+    },
+    {
+      "input_hex": "5b307831305d",
+      "accepted": false,
+      "note": "hexadecimal"
+    },
+    {
+      "input_hex": "5b2201225d",
+      "accepted": false,
+      "note": "a raw control character inside a string"
+    },
+    {
+      "input_hex": "5b220a225d",
+      "accepted": false,
+      "note": "a raw line feed inside a string"
+    },
+    {
+      "input_hex": "5b225c783431225d",
+      "accepted": false,
+      "note": "an escape JSON does not have"
+    },
+    {
+      "input_hex": "5b7472755d",
+      "accepted": false,
+      "note": "a truncated literal"
+    },
+    {
+      "input_hex": "5b226162635d",
+      "accepted": false,
+      "note": "an unterminated string"
+    }
+  ]
+}

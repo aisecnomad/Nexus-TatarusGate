@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f2c2ced74e63e485667e62321ec9caaf9039e0310858aecead7b67bc97320f12 # shrinks to budget = 4
+cc 18c0b865a27a874e9ab6ded28eee5bab0e613173d6c14a1a93adbc4fd0911f56 # shrinks to recorded = Recorded { effect: None, classes: None, zone: None, idempotent: None, labels: None }
+cc 5703a0c819fe107bbcc8e755abdcbb73ddde6c093cc7a7b1a22eae5f4b5eb4d1 # shrinks to budget = 4
+cc 541a33b294c76c297030fca05c5ce61883121ab71bf3d6ac3d0e6b9e3f8861db # shrinks to budget = 0

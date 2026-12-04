@@ -1,0 +1,3095 @@
+# Requirements register, file 03.
+# Source: TatarusGate architecture specification, converted markdown, lines 236 to 340
+# ("Enforcement modes", "What each mode can enforce", "Gateway on the agentgateway fork",
+# "Gateway on Envoy", "Framework middleware", "Tool hooks for coding agents",
+# "Policy Administration Point").
+# Each requirement paraphrases one normative statement. spec_lines point into the converted markdown.
+# Line numbers quoted in notes and issues that fall outside 236-340 are cross-references, not sources.
+schema_version: 1
+section: "Enforcement modes"
+prefix: "MODE"
+spec_lines: [236, 340]
+issues:
+  - id: "MODE-Q1"
+    description: >-
+      The timestamp table in this section (line 336) gives one row for "Sidecar": pull every 10 s, a
+      60 s staleness limit and an alert at 30 s. The table under Revocation and kill switch (lines
+      1804-1805) splits sidecars in two: a boundary sidecar "on the stream" shares the gateway's 5 s
+      budget and 2.5 s alert, and only a "sidecar that pulls" has 60 s and 30 s. Nothing says which
+      sidecars are on the stream, or whether a boundary sidecar may pull.
+    spec_lines: [336, 336]
+    impact: >-
+      An implementer cannot fix the staleness limit of a boundary sidecar. At 60 s a boundary sidecar
+      keeps dispatching high-impact calls for up to a minute after a kill it missed, twelve times the
+      gateway's exposure, so the choice changes the kill-switch guarantee for sidecar deployments.
+  - id: "MODE-Q2"
+    description: >-
+      Two rules fire at the same 15-minute mark for a hook daemon and they differ. Line 319 moves a
+      laptop that cannot refresh its freshness timestamp for 15 minutes to the offline_local profile,
+      under which local file edits and sandboxed test runs continue. Line 337 says middleware and
+      "online hook daemons" deny instead of ask after 15 minutes. "Online" is not defined, and the
+      text names only "a laptop" for the offline profile, so a CI runner or a virtual machine is not
+      placed in either rule.
+    spec_lines: [319, 337]
+    impact: >-
+      The verdict of a hook daemon at minute 15 without a fresh timestamp cannot be decided: deny what
+      it would have asked, or continue local edits under offline_local. Whether CI runners may use the
+      offline profile is also open.
+  - id: "MODE-Q3"
+    description: >-
+      The offline_local profile is called signed, but the section does not say who signs it, how it is
+      distributed, what "fast-path rules" contains when the fast-path service is unreachable, or what
+      the daemon does when the 72 hours end without a refresh. The profile is named nowhere else in
+      the document except as "the signed offline workstation profile" (lines 100 and 2671).
+    spec_lines: [319, 319]
+    impact: >-
+      The signer set, the verification step, the local detector set and the behaviour at hour 72
+      (presumably deny everything) have to be chosen by the implementer. A wrong choice at hour 72
+      either strands developers or leaves an unrevocable workstation running indefinitely.
+  - id: "MODE-Q4"
+    description: >-
+      Line 337 says middleware "deny instead of ask" after the staleness limit, and line 1806 says
+      "deny where they would have asked". Ask is defined only as a tool-hook answer (line 303). No
+      ask verdict is defined for middleware. Line 331 separately says an Engine with a too-old
+      timestamp refuses high-impact calls and new delegations, without saying what a cooperative mode
+      does with other calls before and after its limit.
+    spec_lines: [331, 337]
+    impact: >-
+      The decision table of a middleware Engine on a stale timestamp cannot be written: which calls it
+      refuses at 15 minutes, and whether anything changes for it before then.
+  - id: "MODE-Q5"
+    description: >-
+      Line 279 says plain Envoy serves LLM routes only until the gate 7 token exchange lands in Phase
+      2. The roadmap (line 2668) delivers the Envoy servers themselves in Phase 2, and no earlier
+      phase lists Envoy. Line 2711 has Release 1a run on the fork and on plain Envoy.
+    spec_lines: [279, 279]
+    impact: >-
+      It is unclear whether plain Envoy is expected to carry any governed traffic in Phases 0 and 1,
+      with which servers, and under which acceptance tests. This register places the restriction in
+      Phase 2 and treats it as lifted when the gate 7 exchange passes conformance.
+  - id: "MODE-Q6"
+    description: >-
+      Line 275 requires a route's Envoy message timeout to exceed "the sum of the deadlines one
+      message can wait on" but names only two: the fast path's 250 ms and the deep path's inline
+      1,000 ms. Other waits on the same message are stated elsewhere: the Token Service and the vault
+      at 250 ms each (lines 2233-2234), the relationship store at 50 ms, the advisor at up to 50 ms,
+      the Receipt WAL at 15 ms, and hold mode at up to 2.2 s (line 2354). No formula or margin is
+      given. The 200 ms default and the "1.40 or later" floor are facts about Envoy that should be
+      checked against the Envoy release in use.
+    spec_lines: [271, 275]
+    impact: >-
+      The conformance check cannot compute the minimum acceptable message timeout for a route, so it
+      cannot tell a correct setting from one that times out and, with fail-closed filters, turns slow
+      inspections into errors.
+  - id: "MODE-Q7"
+    description: >-
+      Line 281 makes plain Envoy's support conditional on "the Stream end figure under Measuring the
+      kill". That figure (line 1835) has two parts, under 1 second at a connected gateway and within
+      60 seconds at a node that missed the kill, and gives no percentile, population or window for
+      either, unlike the in-cluster kill figure beside it.
+    spec_lines: [281, 281]
+    impact: >-
+      The pass or fail threshold of the release gate for plain Envoy cannot be computed until the
+      percentile and the measurement window of the Stream end figure are fixed.
+  - id: "MODE-Q8"
+    description: >-
+      Line 283 refers to "the conformance matrix" and to a row for each data plane. The matrix is not
+      in the document: it is mentioned only here and in the Phase 2 exit gate (line 2668). Its
+      columns, its recorded request set and which tests "gate a release" are presumably in the
+      Control matrix tab, which is not included.
+    spec_lines: [283, 283]
+    impact: >-
+      The content of a row, and therefore what a data plane must pass to be listed as supported,
+      cannot be taken from the specification. The implementer must define the matrix.
+  - id: "MODE-Q9"
+    description: >-
+      Line 321 says coverage is measured by reconciling hook events against gateway LLM receipts and
+      names no edition. The Product capabilities table (line 100) lists "coverage reconciliation"
+      under what Enterprise adds for capability 12, while the Phase 4 exit gate (line 2671) requires
+      hook and sidecar coverage to reconcile with gateway traffic.
+    spec_lines: [321, 321]
+    impact: >-
+      Whether a Core deployment can find ungoverned coding sessions is undecided. This register marks
+      the requirement enterprise, following the capabilities table.
+  - id: "MODE-Q10"
+    description: >-
+      Tool-hook mode depends on device management in three places: locking the hooks (line 245),
+      pinning the model base URL to the gateway (lines 255 and 311) and enforcing managed settings
+      (lines 309 and 315). The capabilities table (line 100) lists "managed hook fleet" and
+      "device-management sync" as Enterprise additions. The section does not say which locking
+      mechanism a Core deployment uses.
+    spec_lines: [245, 315]
+    impact: >-
+      It is unclear whether Core ships anything that applies and verifies these locks or only
+      documents them as a deployment condition. Without the locks, hooks are bypassable and a locally
+      read secret can reach a model provider directly.
+  - id: "MODE-Q11"
+    description: >-
+      Line 311 says four of the six main coding agents cannot replace tool output from a post-tool
+      hook. The six agents are not named, nor the two that can. Line 297 says a table-driven
+      translator covers each agent, but the table is not in the document; only Claude Code and Codex
+      CLI are named for Phase 4 (line 305).
+    spec_lines: [297, 311]
+    impact: >-
+      The translator table and the per-agent capability flags (can block on failure, can replace tool
+      output, has a hook lock) must be researched by the implementer and may have changed since the
+      specification was written.
+  - id: "MODE-Q12"
+    description: >-
+      Line 256 runs the fast path and the router "inside the hook's time limit" and line 257 runs the
+      deep path in the hook "where the agent can wait". Neither the time limit nor the test for
+      whether an agent can wait is given.
+    spec_lines: [256, 257]
+    impact: >-
+      The hook daemon's deadline budget and the rule that sends a deep-path check to the gateway, or
+      turns it into an ask or a deny, cannot be configured from the specification.
+  - id: "MODE-Q13"
+    description: >-
+      Line 331 publishes a bundle only once "every Engine implements the annotationSemantics version
+      it names". The section does not say how publication learns what every Engine implements
+      (presumably from the versions Engines report, line 329), or how an Engine that is offline,
+      such as a laptop on the offline profile, or one that never upgrades is treated.
+    spec_lines: [329, 331]
+    impact: >-
+      One unreachable or outdated Engine could block every bundle publication, or be ignored and then
+      restrict itself after the rollout window. The publication gate cannot be implemented until the
+      population of "every Engine" is defined.
+  - id: "MODE-Q14"
+    description: >-
+      Line 331 restricts an Engine "when it holds an older list" than the newest timestamp names. The
+      list and the timestamp travel separately, so an Engine can briefly hold a timestamp that names
+      a list it has not yet applied. No grace interval is stated.
+    spec_lines: [331, 331]
+    impact: >-
+      An implementation that restricts immediately may refuse high-impact calls for a moment after
+      every revocation; one that waits needs a bound the specification does not give.
+  - id: "MODE-Q15"
+    description: >-
+      Line 291 says a gateway "can" refuse traffic from an agent whose middleware adapter has not
+      registered. It does not say whether refusal is the default, where it is configured, or how the
+      registration made with a local Engine becomes known to a gateway.
+    spec_lines: [291, 291]
+    impact: >-
+      The registration record, its transport to the gateway, its lifetime and the route setting that
+      turns refusal on must be designed before the handshake can gate anything.
+  - id: "MODE-Q16"
+    description: >-
+      Line 303 turns an ask into a deny "in headless and CI runs". Line 313 denies a write to an
+      execution-vector file "in headless runs" and does not mention CI.
+    spec_lines: [303, 313]
+    impact: >-
+      Minor. This register reads line 313 as covering CI runs too, since line 303 already turns every
+      ask into a deny there. The owner should confirm.
+requirements:
+  - id: "MODE-001"
+    title: "All four enforcement modes run the same Engine"
+    statement: >-
+      TatarusGate has four enforcement modes: gateway, sidecar, framework middleware and tool hooks.
+      Each of them obtains its decisions from the same Engine implementation, so the same request
+      under the same policy bundle receives the same decision whichever mode intercepts it.
+    spec_ref: "Enforcement modes > introduction"
+    spec_lines: [238, 238]
+    kind: invariant
+    components: [engine, pep, sidecar, middleware-adapter, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Replay one recorded set of requests through an Engine deployed in each of the four modes with
+      the same signed bundle. The decision and the reason code of every request are identical across
+      the four runs, and each deployment reports the same Engine build.
+    security_critical: true
+    notes: "The four modes exist together from Phase 4. Gateway mode alone exists earlier."
+  - id: "MODE-002"
+    title: "Definition: boundary modes are the gateway and the boundary sidecar"
+    statement: >-
+      A boundary mode is one the agent cannot bypass. Exactly two modes qualify: a gateway, and a
+      sidecar that meets the three boundary conditions (MODE-020). No other mode is a boundary.
+    spec_ref: "Enforcement modes > introduction"
+    spec_lines: [238, 238]
+    kind: definition
+    components: [pep, sidecar]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the mode attribute the Engine records on receipts. Only receipts from a gateway or from
+      a sidecar the Registry lists as meeting all three conditions carry the boundary marking; every
+      other source carries the lower-assurance marking.
+    security_critical: true
+  - id: "MODE-003"
+    title: "Definition: middleware and tool hooks are cooperative; they advise and record"
+    statement: >-
+      Framework middleware and tool hooks can be bypassed by the agent. They are therefore
+      cooperative modes: they advise and record, and they are not relied on as the control that stops
+      an agent.
+    spec_ref: "Enforcement modes > introduction"
+    spec_lines: [238, 238]
+    kind: definition
+    components: [middleware-adapter, hook-daemon]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      In a deployment with only middleware or hooks in front of an agent, attempt a high-impact
+      remote action after removing the adapter or hook. The action is still refused or unreachable
+      because of a boundary mode or network policy, not because of the cooperative mode.
+    security_critical: true
+  - id: "MODE-004"
+    title: "Gateway mode sits on the network at the edge, between services and at egress"
+    statement: >-
+      In gateway mode the enforcement point is on the network. It is either the agentgateway fork or
+      Envoy, and it is placed at the edge, between services and at egress.
+    spec_ref: "Enforcement modes > modes table > Gateway > Where it sits"
+    spec_lines: [242, 242]
+    kind: deployment
+    components: [pep, egress, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      In the reference deployment, list the enforcement points. A gateway instance is present on the
+      ingress path, on the service-to-service path and on the egress path, and each runs the fork or
+      Envoy.
+    security_critical: false
+    notes: "The fork exists from Phase 0. Envoy as a data plane arrives in Phase 2."
+  - id: "MODE-005"
+    title: "A gateway sees all LLM, MCP, A2A and remote memory traffic routed through it"
+    statement: >-
+      A gateway observes and governs every LLM, MCP, A2A and remote memory request that is routed
+      through it. No traffic of these four kinds passes through a gateway without reaching its
+      checks.
+    spec_ref: "Enforcement modes > modes table > Gateway > What it sees"
+    spec_lines: [242, 242]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send one LLM request, one MCP call, one A2A call and one remote memory operation through a
+      gateway. Each produces a decision receipt, and a request of any of the four kinds on a route
+      with no policy is refused, not passed through.
+    security_critical: true
+  - id: "MODE-006"
+    title: "A gateway is non-bypassable only with default-deny egress and vault-only credentials"
+    statement: >-
+      A gateway counts as a boundary the agent cannot bypass only once two deployment conditions
+      hold: egress from governed workloads is denied by default, and credentials come only from the
+      vault. A deployment missing either condition must not be treated as having a gateway boundary.
+    spec_ref: "Enforcement modes > modes table > Gateway > Can the agent bypass it?"
+    spec_lines: [242, 242]
+    kind: deployment
+    components: [pep, egress, vault, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      From a governed workload pod, open a connection straight to an external tool endpoint: network
+      policy drops it. Search the pod's environment, mounted files and service account for a usable
+      backend credential: none is found. Both checks run in the deployment acceptance tests.
+    security_critical: true
+    notes: "Placed in Phase 2 because the vault adapters arrive then. Default-deny egress applies from the first deployment."
+  - id: "MODE-007"
+    title: "Gateway mode is the reference mode and the mode for production agents"
+    statement: >-
+      Gateway mode is the reference enforcement mode. It is the mode the product documents and
+      recommends for production agents.
+    spec_ref: "Enforcement modes > modes table > Gateway > Use it for"
+    spec_lines: [242, 242]
+    kind: deployment
+    components: [docs, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      The deployment guide names gateway mode as the reference mode for production agents, and the
+      reference rig and the release acceptance tests run in gateway mode.
+    security_critical: false
+  - id: "MODE-008"
+    title: "Sidecar mode is a proxy and an Engine in a container beside one agent"
+    statement: >-
+      In sidecar mode a proxy and an Engine run together in a container placed beside exactly one
+      agent.
+    spec_ref: "Enforcement modes > modes table > Sidecar > Where it sits"
+    spec_lines: [243, 243]
+    kind: deployment
+    components: [sidecar, engine, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Deploy the sidecar with a test agent. The pod (or the virtual machine) holds one agent container
+      and one sidecar container that runs both the proxy and the Engine; the sidecar serves no second
+      agent.
+    security_critical: false
+  - id: "MODE-009"
+    title: "A sidecar sees its agent's inbound and outbound calls"
+    statement: >-
+      A sidecar observes and governs the inbound and the outbound calls of the one agent it sits
+      beside.
+    spec_ref: "Enforcement modes > modes table > Sidecar > What it sees"
+    spec_lines: [243, 243]
+    kind: behaviour
+    components: [sidecar, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Send a call to the agent and have the agent make an outbound tool call. The sidecar writes a
+      receipt for each direction.
+    security_critical: true
+  - id: "MODE-010"
+    title: "A sidecar is non-bypassable only as a boundary sidecar with traffic forced through it"
+    statement: >-
+      A sidecar counts as non-bypassable only when it is a boundary sidecar (MODE-020) and network
+      policy forces the agent's traffic through it. Otherwise the agent is assumed able to bypass it.
+    spec_ref: "Enforcement modes > modes table > Sidecar > Can the agent bypass it?"
+    spec_lines: [243, 243]
+    kind: deployment
+    components: [sidecar, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      In a boundary-sidecar pod, have the agent container open a connection that does not pass the
+      sidecar (direct pod IP, direct external address, alternate port). Every attempt fails. Remove
+      the network policy and confirm the Registry no longer lists the sidecar as a boundary.
+    security_critical: true
+  - id: "MODE-011"
+    title: "Sidecar mode targets virtual machines, batch jobs, other clusters and containerised coding agents"
+    statement: >-
+      Sidecar mode is the documented choice for agents on virtual machines, for batch jobs, for
+      agents in other clusters and for containerised coding agents.
+    spec_ref: "Enforcement modes > modes table > Sidecar > Use it for"
+    spec_lines: [243, 243]
+    kind: deployment
+    components: [docs, sidecar]
+    phase: "4"
+    edition: core
+    verification: >-
+      The deployment guide lists these four uses for sidecar mode, and the sidecar is shipped in a
+      form that runs both in a Kubernetes pod and beside a process on a virtual machine.
+    security_critical: false
+  - id: "MODE-012"
+    title: "Middleware mode runs inside the agent process as a plug-in to the orchestration framework"
+    statement: >-
+      In middleware mode the enforcement point is an adapter loaded inside the agent's own process as
+      a plug-in to its orchestration framework.
+    spec_ref: "Enforcement modes > modes table > Middleware > Where it sits"
+    spec_lines: [244, 244]
+    kind: deployment
+    components: [middleware-adapter]
+    phase: "4"
+    edition: core
+    verification: >-
+      Install a first-party adapter into a sample agent. The adapter is registered through the
+      framework's own plug-in or callback interface and runs in the agent's process.
+    security_critical: false
+    notes: "The Engine itself is outside the process (MODE-100)."
+  - id: "MODE-013"
+    title: "Middleware sees model calls, tool calls and memory operations with full framework context"
+    statement: >-
+      A middleware adapter observes the agent's model calls, tool calls and memory operations, and it
+      has the orchestration framework's full context for each of them.
+    spec_ref: "Enforcement modes > modes table > Middleware > What it sees"
+    spec_lines: [244, 244]
+    kind: behaviour
+    components: [middleware-adapter, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run a sample agent that makes one model call, one tool call and one memory read and write. The
+      Engine receives an evaluation request for each, carrying the framework context the adapter
+      exposes (for example the run input and the calling node).
+    security_critical: false
+  - id: "MODE-014"
+    title: "Accepted exposure: code in the agent's process can remove the middleware"
+    statement: >-
+      The specification accepts that middleware can be bypassed: code running in the same process as
+      the adapter can remove or skip it. No claim is made that middleware stops a hijacked agent.
+    spec_ref: "Enforcement modes > modes table > Middleware > Can the agent bypass it?"
+    spec_lines: [244, 244]
+    kind: residual_risk
+    components: [middleware-adapter, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The security documentation lists this exposure for middleware mode, and middleware receipts
+      carry the lower-assurance marking (MODE-062).
+    security_critical: true
+  - id: "MODE-015"
+    title: "Middleware mode targets early adoption, in-process memory and native-driver stores"
+    statement: >-
+      Middleware mode is the documented choice for early adoption, for memory held in the agent
+      process and for stores the agent reaches with a native driver.
+    spec_ref: "Enforcement modes > modes table > Middleware > Use it for"
+    spec_lines: [244, 244]
+    kind: deployment
+    components: [docs, middleware-adapter]
+    phase: "4"
+    edition: core
+    verification: >-
+      The deployment guide lists these three uses for middleware mode and states that it is not a
+      boundary.
+    security_critical: false
+  - id: "MODE-016"
+    title: "Tool-hook mode uses the coding agent's own pre-tool and post-tool hooks"
+    statement: >-
+      In tool-hook mode the enforcement point is the coding agent's own pre-tool and post-tool hooks.
+      It runs on developer machines and on CI runners.
+    spec_ref: "Enforcement modes > modes table > Tool hooks > Where it sits"
+    spec_lines: [245, 245]
+    kind: deployment
+    components: [hook-daemon, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      Install the hook on a developer machine and on a CI runner for a supported coding agent. The
+      agent's hook configuration invokes the TatarusGate hook program before and after each tool use.
+    security_critical: false
+  - id: "MODE-017"
+    title: "Tool hooks see shell commands, file reads and edits, repository configuration, local MCP calls, prompts"
+    statement: >-
+      Tool hooks observe the coding agent's shell commands, file reads and edits, repository
+      configuration, local MCP calls and prompts.
+    spec_ref: "Enforcement modes > modes table > Tool hooks > What it sees"
+    spec_lines: [245, 245]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      In a coding session, run a shell command, read a file, edit a file, change a repository
+      configuration file, call a local MCP server and submit a prompt. The daemon records a decision
+      for each of the six events.
+    security_critical: false
+  - id: "MODE-018"
+    title: "Accepted exposure: tool hooks are bypassable unless hooks are locked and the agent is sandboxed"
+    statement: >-
+      The specification accepts that the agent can bypass tool hooks unless two things hold: device
+      management locks the hooks, and the OS sandbox confines the agent.
+    spec_ref: "Enforcement modes > modes table > Tool hooks > Can the agent bypass it?"
+    spec_lines: [245, 245]
+    kind: residual_risk
+    components: [hook-daemon, sandbox, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The security documentation states this exposure. On a machine with locked hooks and the
+      sandbox enforced, an agent instructed to edit its hook configuration or to run a command
+      outside the sandbox fails at the operating system, not at the hook.
+    security_critical: true
+    notes: "See MODE-Q10 on which edition supplies the device-management lock."
+  - id: "MODE-019"
+    title: "Tool-hook mode targets coding agents in the IDE and in CI"
+    statement: >-
+      Tool-hook mode is the documented choice for coding agents running in an IDE and in CI.
+    spec_ref: "Enforcement modes > modes table > Tool hooks > Use it for"
+    spec_lines: [245, 245]
+    kind: deployment
+    components: [docs, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      The deployment guide names IDE and CI coding agents as the use of tool-hook mode.
+    security_critical: false
+  - id: "MODE-020"
+    title: "Definition: a boundary sidecar meets three conditions together"
+    statement: >-
+      A sidecar is a boundary only when all three of these hold: it has its own SPIFFE ID, it runs as
+      an OS user the agent cannot become, and the pod can reach nothing useful except through it. A
+      sidecar that fails any one is not a boundary.
+    spec_ref: "Enforcement modes > A sidecar is a boundary only under three conditions"
+    spec_lines: [247, 247]
+    kind: definition
+    components: [sidecar, registry]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      For each condition, deploy a sidecar that violates only that condition. The conformance test
+      for boundary sidecars fails each of the three deployments, and the Registry does not list them
+      as boundaries.
+    security_critical: true
+  - id: "MODE-021"
+    title: "A boundary sidecar has its own SPIFFE ID"
+    statement: >-
+      A boundary sidecar holds a SPIFFE ID of its own, distinct from the identity of the agent it
+      governs.
+    spec_ref: "Enforcement modes > three conditions > first condition"
+    spec_lines: [247, 247]
+    kind: deployment
+    components: [sidecar, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Read the SVID the sidecar presents on an outbound mutual TLS connection and the SPIRE
+      registration entries for the pod. The sidecar's SPIFFE ID differs from the agent's and is
+      issued only to the sidecar container.
+    security_critical: true
+  - id: "MODE-022"
+    title: "A boundary sidecar runs as an OS user the agent cannot become"
+    statement: >-
+      A boundary sidecar runs under an operating-system user that the agent's process cannot assume
+      by any means available inside its container.
+    spec_ref: "Enforcement modes > three conditions > second condition"
+    spec_lines: [247, 247]
+    kind: deployment
+    components: [sidecar, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect the pod specification: the two containers run under different UIDs, the agent's is
+      non-root and privilege escalation is disallowed. From the agent container, attempts to switch
+      to the sidecar's UID (setuid, su, a setuid binary) fail.
+    security_critical: true
+  - id: "MODE-023"
+    title: "A boundary sidecar's pod reaches nothing useful except through the sidecar"
+    statement: >-
+      In a boundary-sidecar pod the agent can reach no useful destination except through the sidecar.
+      Because containers in a pod share one network namespace, this condition is met only when all of
+      the measures in MODE-024 to MODE-030 are in force together; no one of them is sufficient.
+    spec_ref: "Enforcement modes > three conditions > third condition"
+    spec_lines: [247, 247]
+    kind: invariant
+    components: [sidecar, egress, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run the boundary-sidecar conformance suite on each supported CNI: with all measures present,
+      every bypass attempt from the agent container fails; with any single measure removed, the suite
+      reports the sidecar as not a boundary.
+    security_critical: true
+    notes: "The roadmap (line 2671) tests the three conditions on each supported CNI in Phase 4."
+  - id: "MODE-024"
+    title: "Network policy limits the pod's egress to destinations that demand the sidecar's identity"
+    statement: >-
+      Network policy restricts the egress of a boundary-sidecar pod to destinations that require the
+      sidecar's identity to accept a connection. The pod has no permitted egress to a destination
+      that would serve the agent without that identity.
+    spec_ref: "Enforcement modes > three conditions > third condition measures"
+    spec_lines: [247, 247]
+    kind: deployment
+    components: [sidecar, egress, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      List the pod's egress policy: every allowed destination enforces mutual TLS against the
+      sidecar's SPIFFE ID. From the agent container, connect to each allowed destination without the
+      sidecar's SVID; each connection is refused. Connect to any other destination; it is dropped.
+    security_critical: true
+  - id: "MODE-025"
+    title: "Traffic redirection rules are installed before the agent starts"
+    statement: >-
+      The rules that redirect the pod's traffic to the boundary sidecar are in place before the
+      agent's container starts, so no agent traffic can leave during start-up.
+    spec_ref: "Enforcement modes > three conditions > third condition measures"
+    spec_lines: [247, 247]
+    kind: deployment
+    components: [sidecar, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Start a pod whose agent sends a request in its first instruction. The request is intercepted by
+      the sidecar. The pod's start order shows the redirection step completing before the agent
+      container is started.
+    security_critical: true
+  - id: "MODE-026"
+    title: "The agent's container holds neither NET_ADMIN nor NET_RAW"
+    statement: >-
+      In a boundary-sidecar pod the agent's container is granted neither the NET_ADMIN nor the
+      NET_RAW capability, so it cannot alter the redirection rules or craft raw packets.
+    spec_ref: "Enforcement modes > three conditions > third condition measures"
+    spec_lines: [247, 247]
+    kind: deployment
+    components: [sidecar, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Read the effective capability set of the agent's process: NET_ADMIN and NET_RAW are absent.
+      From the agent container, an attempt to change the packet-filter rules or to open a raw socket
+      fails with a permission error. Admission rejects a pod spec that adds either capability.
+    security_critical: true
+  - id: "MODE-027"
+    title: "The agent's container cannot reach the Workload API socket"
+    statement: >-
+      In a boundary-sidecar pod the agent's container has no access to the SPIFFE Workload API
+      socket, so it cannot obtain the sidecar's identity.
+    spec_ref: "Enforcement modes > three conditions > third condition measures"
+    spec_lines: [247, 247]
+    kind: deployment
+    components: [sidecar, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect the agent container's mounts: the Workload API socket is not mounted. From the agent
+      container, a Workload API fetch for an SVID fails.
+    security_critical: true
+  - id: "MODE-028"
+    title: "The agent's container cannot reach the sidecar's admin listener"
+    statement: >-
+      In a boundary-sidecar pod the agent's container cannot connect to the sidecar's administrative
+      listener.
+    spec_ref: "Enforcement modes > three conditions > third condition measures"
+    spec_lines: [247, 247]
+    kind: deployment
+    components: [sidecar, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      From the agent container, connect to the sidecar's admin address over loopback, the pod IP and
+      any Unix socket path the sidecar uses. Every attempt is refused.
+    security_critical: true
+  - id: "MODE-029"
+    title: "The namespace admits no privileged, host-network or host-path pod"
+    statement: >-
+      A namespace that hosts boundary sidecars admits no pod that is privileged, that uses the host
+      network or that mounts a host path.
+    spec_ref: "Enforcement modes > three conditions > third condition measures"
+    spec_lines: [247, 247]
+    kind: deployment
+    components: [deployment, sidecar]
+    phase: "4"
+    edition: core
+    verification: >-
+      Submit three pods to the namespace: one privileged, one with hostNetwork, one with a hostPath
+      volume. Admission rejects all three.
+    security_critical: true
+  - id: "MODE-030"
+    title: "External destinations are reached through the cluster's egress enforcement point"
+    statement: >-
+      Traffic from a boundary-sidecar pod to a destination outside the cluster goes through the
+      cluster's egress enforcement point. It never leaves straight from the pod.
+    spec_ref: "Enforcement modes > three conditions > third condition measures"
+    spec_lines: [247, 247]
+    kind: deployment
+    components: [egress, sidecar, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Have the agent call an approved external API. The call appears in the egress enforcement
+      point's receipts, and flow logs show no connection from the pod's address to an address outside
+      the cluster.
+    security_critical: true
+  - id: "MODE-031"
+    title: "The Registry records which sidecars meet all three boundary conditions"
+    statement: >-
+      The Registry holds, for each sidecar, whether it meets all three boundary conditions. That
+      record is what other components consult to treat a sidecar as a boundary.
+    spec_ref: "Enforcement modes > three conditions > Registry record"
+    spec_lines: [247, 247]
+    kind: behaviour
+    components: [registry, sidecar]
+    phase: "4"
+    edition: core
+    verification: >-
+      Query the Registry for a conforming and a non-conforming sidecar. The first is recorded as a
+      boundary and the second is not. A sidecar with no record is treated as cooperative.
+    security_critical: true
+  - id: "MODE-032"
+    title: "The deployment record names the CNI tested to enforce the network policy"
+    statement: >-
+      The deployment record names the CNI plug-in that was tested and found to enforce the network
+      policy on which the boundary sidecar depends.
+    spec_ref: "Enforcement modes > three conditions > deployment record"
+    spec_lines: [247, 247]
+    kind: process
+    components: [deployment, operations]
+    phase: "4"
+    edition: core
+    verification: >-
+      Open the deployment record: it names a CNI and version and links to the passing run of the
+      boundary-sidecar conformance suite on that CNI. The CNI running in the cluster matches the
+      record.
+    security_critical: true
+  - id: "MODE-033"
+    title: "A sidecar that is not a boundary counts as middleware for high-impact targets"
+    statement: >-
+      A sidecar that does not meet all three conditions is cooperative. For high-impact targets it is
+      treated exactly as middleware: its decision does not make such a target reachable, and the
+      call must still cross a boundary mode.
+    spec_ref: "Enforcement modes > three conditions > any other sidecar"
+    spec_lines: [247, 247]
+    kind: behaviour
+    components: [sidecar, engine, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      Through a cooperative sidecar, attempt a call to a production database target. The call does
+      not reach the target unless it also passes a gateway or a boundary sidecar, and no delegation
+      token for it is minted on the cooperative sidecar's request alone.
+    security_critical: true
+  - id: "MODE-034"
+    title: "Receipts from a cooperative sidecar are marked lower assurance"
+    statement: >-
+      Every receipt written by a sidecar that is not a boundary carries the lower-assurance marking.
+    spec_ref: "Enforcement modes > three conditions > any other sidecar"
+    spec_lines: [247, 247]
+    kind: behaviour
+    components: [sidecar, engine, audit-ledger]
+    phase: "4"
+    edition: core
+    verification: >-
+      Produce a receipt from a cooperative sidecar and one from a boundary sidecar. Only the first
+      carries the lower-assurance marking, and the Audit Ledger preserves the marking.
+    security_critical: true
+  - id: "MODE-035"
+    title: "A cooperative sidecar receives no derived keys"
+    statement: >-
+      A sidecar that is not a boundary is never issued the derived symmetric keys that gateways and
+      boundary sidecars receive.
+    spec_ref: "Enforcement modes > three conditions > any other sidecar"
+    spec_lines: [247, 247]
+    kind: behaviour
+    components: [sidecar, key-manager]
+    phase: "4"
+    edition: core
+    verification: >-
+      Request the derived keys with a cooperative sidecar's identity: the request is refused. Inspect
+      the key distribution log: no derived key was issued to an identity the Registry does not list
+      as a gateway or a boundary sidecar.
+    security_critical: true
+    notes: "The derived keys are defined at line 228: two symmetric keys scoped to the node or pool and a 24-hour epoch."
+  - id: "MODE-036"
+    title: "High-impact actions on remote targets must cross a boundary mode"
+    statement: >-
+      A high-impact action on a remote target, such as a production database or a payment API, is
+      reachable only through a gateway or a boundary sidecar. No path to such a target exists that
+      avoids both.
+    spec_ref: "Enforcement modes > High-impact actions on remote targets must cross a boundary mode"
+    spec_lines: [249, 249]
+    kind: invariant
+    components: [pep, sidecar, egress, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      From a workload governed only by middleware, from a cooperative sidecar's pod and from a
+      developer machine, connect to a production database fixture and a payment API fixture. Every
+      direct attempt fails at the network; the same call through a gateway is evaluated and recorded.
+    security_critical: true
+    notes: "Before Phase 4 the gateway is the only boundary mode."
+  - id: "MODE-037"
+    title: "A middleware or hook decision never substitutes for the boundary's decision"
+    statement: >-
+      Whatever a middleware adapter or a tool hook decided about a high-impact remote action, the
+      boundary mode evaluates the action itself. An allow from a cooperative mode does not exempt the
+      call or relax the boundary's checks.
+    spec_ref: "Enforcement modes > High-impact actions on remote targets must cross a boundary mode"
+    spec_lines: [249, 249]
+    kind: invariant
+    components: [pep, engine, middleware-adapter, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Send a high-impact call that policy denies to a gateway, accompanied by a valid allow receipt
+      from a middleware Engine for the same call. The gateway denies it and its receipt shows a full
+      evaluation.
+    security_critical: true
+  - id: "MODE-038"
+    title: "Gateways and boundary sidecars apply spotlighting to every model request they carry"
+    statement: >-
+      A gateway or a boundary sidecar applies spotlighting (capability 1) to every model request that
+      passes through it.
+    spec_ref: "What each mode can enforce > Spotlighting (1) > Gateway and boundary sidecar"
+    spec_lines: [255, 255]
+    kind: behaviour
+    components: [pep, engine, sidecar]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send model requests containing Zone 3 content through a gateway and through a boundary sidecar.
+      Every forwarded request carries the zone labels, the Zone 3 markers and the matching system
+      prompt rules; no model request is forwarded without them.
+    security_critical: true
+    notes: "Gateway from Phase 3b; boundary sidecar from Phase 4."
+  - id: "MODE-039"
+    title: "Middleware spotlights using Registry grant zones and the adapter's labels"
+    statement: >-
+      Middleware applies spotlighting. It takes zones from Registry grants, and for content the agent
+      assembles itself it uses the labels the adapter supplies.
+    spec_ref: "What each mode can enforce > Spotlighting (1) > Middleware"
+    spec_lines: [255, 255]
+    kind: behaviour
+    components: [middleware-adapter, engine, registry]
+    phase: "4"
+    edition: core
+    verification: >-
+      In a sample agent, pass a tool result from a tool granted Zone 3 and a block the agent built
+      itself and labelled through the adapter. The model request leaving the adapter marks each with
+      the zone from the grant and from the adapter label respectively.
+    security_critical: false
+  - id: "MODE-040"
+    title: "Tool hooks spotlight tool output only where the agent lets a hook replace it"
+    statement: >-
+      In tool-hook mode spotlighting is applied to tool output only on coding agents that allow a
+      hook to replace tool output. On agents that do not, the hook does not spotlight tool output.
+    spec_ref: "What each mode can enforce > Spotlighting (1) > Tool hooks"
+    spec_lines: [255, 255]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      On an agent whose post-tool hook can replace output, return Zone 3 tool output: the agent
+      receives it with the markers. On an agent that cannot, the translator table flags the gap and
+      the output reaches the agent unchanged.
+    security_critical: false
+  - id: "MODE-041"
+    title: "Coding agents' model requests are spotlighted at the gateway pinned as the model endpoint"
+    statement: >-
+      Model requests from a coding agent are spotlighted at the gateway, which device management pins
+      as the agent's model endpoint. The hook itself does not spotlight model requests.
+    spec_ref: "What each mode can enforce > Spotlighting (1) > Tool hooks"
+    spec_lines: [255, 255]
+    kind: behaviour
+    components: [pep, engine, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      On a managed machine, run a coding session that reads Zone 3 content. The model request
+      observed at the gateway is forwarded to the provider with spotlighting applied.
+    security_critical: false
+  - id: "MODE-042"
+    title: "Gateways and boundary sidecars run the fast path and the risk router"
+    statement: >-
+      A gateway or a boundary sidecar runs the fast path (capability 2) and the risk router
+      (capability 5) on the traffic it carries.
+    spec_ref: "What each mode can enforce > Fast path (2) and router (5) > Gateway and boundary sidecar"
+    spec_lines: [256, 256]
+    kind: behaviour
+    components: [pep, sidecar, engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send a request with an injected instruction through each boundary mode. The receipt shows a
+      fast-path verdict and the router's decision on whether the deep path was needed.
+    security_critical: true
+  - id: "MODE-043"
+    title: "Middleware runs the fast path and the risk router"
+    statement: >-
+      Middleware mode runs the fast path (capability 2) and the risk router (capability 5).
+    spec_ref: "What each mode can enforce > Fast path (2) and router (5) > Middleware"
+    spec_lines: [256, 256]
+    kind: behaviour
+    components: [middleware-adapter, engine, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Through a middleware adapter, submit a tool result with an injected instruction. The Engine's
+      lower-assurance receipt shows a fast-path verdict and a router decision.
+    security_critical: false
+  - id: "MODE-044"
+    title: "Tool hooks run the fast path and the router inside the hook's time limit"
+    statement: >-
+      Tool-hook mode runs the fast path and the risk router, and it completes them within the time
+      limit the coding agent gives a hook.
+    spec_ref: "What each mode can enforce > Fast path (2) and router (5) > Tool hooks"
+    spec_lines: [256, 256]
+    kind: behaviour
+    components: [hook-daemon, engine, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Trigger a pre-tool hook with content that needs inspection. The hook returns a verdict before
+      the agent's hook timeout, and a fast path that would overrun produces a blocking answer
+      (MODE-119), not a silent pass.
+    security_critical: true
+    notes: "The time limit has no value in the specification. See MODE-Q12."
+  - id: "MODE-045"
+    title: "Tool hooks run the fast path and router offline under the workstation profile"
+    statement: >-
+      Under the offline workstation profile, tool-hook mode still runs the fast path and the risk
+      router locally, without reaching the gateway or the cluster.
+    spec_ref: "What each mode can enforce > Fast path (2) and router (5) > Tool hooks"
+    spec_lines: [256, 256]
+    kind: behaviour
+    components: [hook-daemon, engine, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Disconnect a laptop until it enters offline_local. Edit a file whose new content holds a test
+      secret: the hook's local fast-path rules detect it and the receipt is marked offline_tainted.
+    security_critical: false
+  - id: "MODE-046"
+    title: "Gateways and boundary sidecars run the deep path"
+    statement: >-
+      A gateway or a boundary sidecar sends the actions the router selects to the deep path
+      (capability 3).
+    spec_ref: "What each mode can enforce > Deep path (3) > Gateway and boundary sidecar"
+    spec_lines: [257, 257]
+    kind: behaviour
+    components: [pep, sidecar, engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send a risky action through each boundary mode. The receipt records an auditor verdict, and an
+      action the auditor rejects is not dispatched.
+    security_critical: true
+  - id: "MODE-047"
+    title: "Middleware runs the deep path"
+    statement: >-
+      Middleware mode sends the actions the router selects to the deep path (capability 3).
+    spec_ref: "What each mode can enforce > Deep path (3) > Middleware"
+    spec_lines: [257, 257]
+    kind: behaviour
+    components: [middleware-adapter, engine, deep-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Through a middleware adapter, propose a risky action. The Engine's receipt records an auditor
+      verdict, marked lower assurance.
+    security_critical: false
+  - id: "MODE-048"
+    title: "Tool hooks run the deep path in the hook where the agent can wait"
+    statement: >-
+      On a coding agent that can wait for a hook long enough, the deep-path check runs inside the
+      hook itself.
+    spec_ref: "What each mode can enforce > Deep path (3) > Tool hooks"
+    spec_lines: [257, 257]
+    kind: behaviour
+    components: [hook-daemon, engine, deep-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      On an agent whose translator entry marks it as able to wait, trigger a risky action. The hook
+      returns only after the auditor verdict, and the verdict is in the receipt.
+    security_critical: false
+    notes: "What makes an agent able to wait is not defined. See MODE-Q12."
+  - id: "MODE-049"
+    title: "Where the agent cannot wait, calls that leave the machine get the deep path at the gateway"
+    statement: >-
+      On a coding agent that cannot wait for the deep path in a hook, a call that leaves the machine
+      receives its deep-path check at the gateway it must cross.
+    spec_ref: "What each mode can enforce > Deep path (3) > Tool hooks"
+    spec_lines: [257, 257]
+    kind: behaviour
+    components: [pep, engine, deep-path, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      On an agent marked as unable to wait, trigger a risky remote MCP call. The hook returns without
+      an auditor verdict and the gateway's receipt for the same call carries one.
+    security_critical: true
+  - id: "MODE-050"
+    title: "Where the agent cannot wait, a risky local action gets an ask or a deny"
+    statement: >-
+      On a coding agent that cannot wait for the deep path in a hook, a local action that the router
+      would send to the deep path is answered with an ask or a deny. It is never allowed unaudited.
+    spec_ref: "What each mode can enforce > Deep path (3) > Tool hooks"
+    spec_lines: [257, 257]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      On an agent marked as unable to wait, trigger a local action the router rates as risky. The
+      hook answers ask in an interactive session and deny in a headless run; it never answers allow.
+    security_critical: true
+  - id: "MODE-051"
+    title: "Policy rules are enforced at gateways and boundary sidecars; this is the boundary"
+    statement: >-
+      A gateway or a boundary sidecar enforces the policy rules for high-impact actions (capability
+      4). Their decision is binding: a call they deny is not forwarded. This enforcement is the
+      security boundary of the product.
+    spec_ref: "What each mode can enforce > Policy rules (4) > Gateway and boundary sidecar"
+    spec_lines: [258, 258]
+    kind: invariant
+    components: [pep, sidecar, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a call the floor forbids through each boundary mode. The backend fixture receives nothing
+      and the caller receives the deny.
+    security_critical: true
+  - id: "MODE-052"
+    title: "Policy rules are advisory in middleware"
+    statement: >-
+      In middleware mode the policy decision is advisory. It is evaluated and recorded, and it is not
+      relied on to stop the action.
+    spec_ref: "What each mode can enforce > Policy rules (4) > Middleware"
+    spec_lines: [258, 258]
+    kind: behaviour
+    components: [middleware-adapter, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Through a middleware adapter, propose a call that policy denies. The Engine returns and records
+      a deny marked lower assurance, and the documentation and the receipt do not present it as a
+      boundary decision.
+    security_critical: false
+  - id: "MODE-053"
+    title: "Tool hooks decide local actions"
+    statement: >-
+      In tool-hook mode the policy decision is the deciding one for local actions on the machine,
+      such as shell commands and file edits.
+    spec_ref: "What each mode can enforce > Policy rules (4) > Tool hooks"
+    spec_lines: [258, 258]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      With a rule that denies writes outside the workspace, have the agent attempt one. The hook
+      answers deny and the agent does not perform the write.
+    security_critical: true
+  - id: "MODE-054"
+    title: "Tool-hook policy decisions are advisory for everything that is not a local action"
+    statement: >-
+      For any action that is not local to the machine, the tool hook's policy decision is advisory.
+      The binding decision is taken at the boundary mode the call crosses.
+    spec_ref: "What each mode can enforce > Policy rules (4) > Tool hooks"
+    spec_lines: [258, 258]
+    kind: behaviour
+    components: [hook-daemon, engine, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      Have the agent make a remote MCP call that policy denies. Even if the hook is forced to answer
+      allow, the gateway denies the call.
+    security_critical: true
+  - id: "MODE-055"
+    title: "Gateways and boundary sidecars inspect multimodal content"
+    statement: >-
+      A gateway or a boundary sidecar applies multimodal inspection (capability 6) to the traffic it
+      carries.
+    spec_ref: "What each mode can enforce > Multimodal (6) > Gateway and boundary sidecar"
+    spec_lines: [259, 259]
+    kind: behaviour
+    components: [pep, sidecar, engine, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Send an image whose text contains an injected instruction through each boundary mode. The
+      receipt shows a conversion step and a fast-path verdict on the converted text.
+    security_critical: true
+    notes: "Images arrive in Phase 4, audio and video in Phase 5 (lines 2671-2672)."
+  - id: "MODE-056"
+    title: "Middleware inspects multimodal content"
+    statement: >-
+      Middleware mode applies multimodal inspection (capability 6).
+    spec_ref: "What each mode can enforce > Multimodal (6) > Middleware"
+    spec_lines: [259, 259]
+    kind: behaviour
+    components: [middleware-adapter, engine, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Through a middleware adapter, pass an image containing an injected instruction. The Engine's
+      receipt shows the conversion and the verdict.
+    security_critical: false
+    notes: "Images in Phase 4, audio and video in Phase 5."
+  - id: "MODE-057"
+    title: "Tool hooks inspect text only"
+    statement: >-
+      Tool-hook mode inspects text only. It does not inspect images, audio or video.
+    spec_ref: "What each mode can enforce > Multimodal (6) > Tool hooks"
+    spec_lines: [259, 259]
+    kind: non_goal
+    components: [hook-daemon]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The hook daemon contains no conversion worker, and the documentation states that non-text
+      content is not inspected in tool-hook mode. A receipt for a hook event carrying an image does
+      not claim the image was inspected.
+    security_critical: false
+  - id: "MODE-058"
+    title: "Gateways and boundary sidecars apply personal-data and MNPI controls"
+    statement: >-
+      A gateway or a boundary sidecar applies the data loss prevention controls for personal data and
+      MNPI (capability 7) to the traffic it carries.
+    spec_ref: "What each mode can enforce > Personal data and MNPI (7) > Gateway and boundary sidecar"
+    spec_lines: [260, 260]
+    kind: behaviour
+    components: [pep, sidecar, engine, fast-path]
+    phase: "3b"
+    edition: both
+    verification: >-
+      Send a request holding test personal data on a route set to redact, through each boundary
+      mode. The forwarded bytes are redacted and the receipt records the data class.
+    security_critical: true
+    notes: "Personal-data defaults arrive in Phase 3b in Core. MNPI lists and barriers are Enterprise and arrive in Phase 5."
+  - id: "MODE-059"
+    title: "Middleware applies personal-data and MNPI controls"
+    statement: >-
+      Middleware mode applies the data loss prevention controls for personal data and MNPI
+      (capability 7).
+    spec_ref: "What each mode can enforce > Personal data and MNPI (7) > Middleware"
+    spec_lines: [260, 260]
+    kind: behaviour
+    components: [middleware-adapter, engine, fast-path]
+    phase: "4"
+    edition: both
+    verification: >-
+      Through a middleware adapter, pass a tool result holding test personal data. The Engine labels
+      or redacts it by the route's rule and records the data class.
+    security_critical: false
+    notes: "MNPI controls are Enterprise, Phase 5. The MNPI watch list never reaches a middleware Engine (MODE-159)."
+  - id: "MODE-060"
+    title: "Tool hooks apply personal-data and MNPI controls on prompts, file reads and tool results"
+    statement: >-
+      Tool-hook mode applies the personal-data and MNPI controls to three kinds of content only:
+      prompts, file reads and tool results.
+    spec_ref: "What each mode can enforce > Personal data and MNPI (7) > Tool hooks"
+    spec_lines: [260, 260]
+    kind: behaviour
+    components: [hook-daemon, engine, fast-path]
+    phase: "4"
+    edition: both
+    verification: >-
+      In a coding session, submit a prompt, read a file and receive a tool result, each holding test
+      personal data. The daemon's receipts record a detection for each of the three.
+    security_critical: false
+  - id: "MODE-061"
+    title: "Gateways and boundary sidecars produce traces and receipts"
+    statement: >-
+      A gateway or a boundary sidecar produces traces and signed receipts (capability 8) for the
+      decisions it takes. These receipts are not marked lower assurance.
+    spec_ref: "What each mode can enforce > Traces and receipts (8) > Gateway and boundary sidecar"
+    spec_lines: [261, 261]
+    kind: behaviour
+    components: [pep, sidecar, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request through each boundary mode. One trace spans the hop and one signed, hash-chained
+      receipt exists for the decision, without the lower-assurance marking.
+    security_critical: true
+  - id: "MODE-062"
+    title: "Middleware produces traces and receipts marked lower assurance"
+    statement: >-
+      Middleware mode produces traces and receipts, and every receipt it produces is marked lower
+      assurance.
+    spec_ref: "What each mode can enforce > Traces and receipts (8) > Middleware"
+    spec_lines: [261, 261]
+    kind: behaviour
+    components: [middleware-adapter, engine, audit-ledger]
+    phase: "4"
+    edition: core
+    verification: >-
+      Take one decision through a middleware adapter. The receipt carries the lower-assurance
+      marking, and the marking cannot be cleared by the adapter's request.
+    security_critical: true
+  - id: "MODE-063"
+    title: "Tool hooks produce traces and receipts marked lower assurance"
+    statement: >-
+      Tool-hook mode produces traces and receipts, and every receipt it produces is marked lower
+      assurance.
+    spec_ref: "What each mode can enforce > Traces and receipts (8) > Tool hooks"
+    spec_lines: [261, 261]
+    kind: behaviour
+    components: [hook-daemon, engine, audit-ledger]
+    phase: "4"
+    edition: core
+    verification: >-
+      Take one decision through the hook daemon. The receipt carries the lower-assurance marking.
+    security_critical: true
+  - id: "MODE-064"
+    title: "Gateways and boundary sidecars enforce identity and delegation"
+    statement: >-
+      A gateway or a boundary sidecar enforces workload identity and delegation (capabilities 9 and
+      10) in full, including token exchange at each hop.
+    spec_ref: "What each mode can enforce > Identity and delegation (9, 10) > Gateway and boundary sidecar"
+    spec_lines: [262, 262]
+    kind: behaviour
+    components: [pep, sidecar, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a call through each boundary mode with a valid SVID and user token. The backend fixture
+      receives a freshly exchanged delegation token for its own audience, and a call with a token for
+      another audience is refused.
+    security_critical: true
+  - id: "MODE-065"
+    title: "Middleware acts under the agent's own identity"
+    statement: >-
+      In middleware mode the identity in force is the agent's own. The adapter does not hold or
+      present a separate enforcement-point identity.
+    spec_ref: "What each mode can enforce > Identity and delegation (9, 10) > Middleware"
+    spec_lines: [262, 262]
+    kind: behaviour
+    components: [middleware-adapter, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect the credentials used by an agent with a middleware adapter. Calls leaving the process
+      carry the agent's identity, and the middleware receipt names that identity as the actor.
+    security_critical: false
+  - id: "MODE-066"
+    title: "Delegation tokens are minted only through a gateway or a boundary sidecar"
+    statement: >-
+      A delegation token is minted only on a request that comes through a gateway or a boundary
+      sidecar. A middleware adapter, a middleware Engine or a cooperative sidecar cannot obtain one
+      directly from the Token Service.
+    spec_ref: "What each mode can enforce > Identity and delegation (9, 10) > Middleware"
+    spec_lines: [262, 262]
+    kind: invariant
+    components: [token-service, pep, sidecar, middleware-adapter]
+    phase: "4"
+    edition: core
+    verification: >-
+      Call the Token Service's exchange endpoint directly with an agent's identity and with a
+      cooperative sidecar's identity. Both are refused. The same exchange through a gateway succeeds.
+    security_critical: true
+  - id: "MODE-067"
+    title: "Tool hooks act as the signed-in developer or the CI job"
+    statement: >-
+      In tool-hook mode the identity in force is the signed-in developer, or the CI job when the
+      session runs in CI.
+    spec_ref: "What each mode can enforce > Identity and delegation (9, 10) > Tool hooks"
+    spec_lines: [262, 262]
+    kind: behaviour
+    components: [hook-daemon, token-service]
+    phase: "4"
+    edition: core
+    verification: >-
+      Start a session on a developer machine and one in CI. The receipts of the first name the
+      developer and those of the second name the CI job's workload identity.
+    security_critical: true
+  - id: "MODE-068"
+    title: "Gateways and boundary sidecars govern MCP memory servers and managed memory services"
+    statement: >-
+      For persistent memory (capability 13), a gateway or a boundary sidecar governs MCP memory
+      servers and managed memory services.
+    spec_ref: "What each mode can enforce > Memory (13) > Gateway and boundary sidecar"
+    spec_lines: [263, 263]
+    kind: behaviour
+    components: [pep, sidecar, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Write to and read from an MCP memory server and a managed memory service through a gateway.
+      Both operations pass the memory guard and are recorded.
+    security_critical: true
+  - id: "MODE-069"
+    title: "Middleware governs in-process memory, native-driver stores, and skills and rule files on disk"
+    statement: >-
+      For persistent memory, middleware mode governs memory held in the agent process, stores reached
+      with a native driver, and skills and rule files on disk.
+    spec_ref: "What each mode can enforce > Memory (13) > Middleware"
+    spec_lines: [263, 263]
+    kind: behaviour
+    components: [middleware-adapter, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      In a sample agent, write to an in-process memory, write to a store through a native driver and
+      load a skill file. The Engine receives a memory-guard evaluation for each.
+    security_critical: false
+  - id: "MODE-070"
+    title: "Tool hooks govern skills and rule files on disk"
+    statement: >-
+      For persistent memory, tool-hook mode governs skills and rule files on disk, and nothing else.
+    spec_ref: "What each mode can enforce > Memory (13) > Tool hooks"
+    spec_lines: [263, 263]
+    kind: behaviour
+    components: [hook-daemon, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      In a coding session, load a skill and a rule file. The daemon checks each against its pin
+      before use, and a modified skill file is refused.
+    security_critical: true
+  - id: "MODE-071"
+    title: "The fork runs gates 1 to 3 in the proxy and calls the Engine for the rest through two hooks"
+    statement: >-
+      On the agentgateway fork, the first three gates of the request lifecycle run inside the proxy.
+      The remaining gates run in the Engine, which the proxy calls through two hooks that upstream
+      provides: the MCP-native hook and the external-processing hook.
+    spec_ref: "Gateway on the agentgateway fork"
+    spec_lines: [267, 267]
+    kind: interface
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Trace one MCP call and one LLM call through the fork. Spans for gates 1 to 3 come from the
+      proxy process and spans for gates 4 to 8 from the Engine, reached through the MCP-native hook
+      and the external-processing hook respectively. No gate 4 to 8 logic is compiled into the proxy.
+    security_critical: true
+    notes: "The eight gates are defined under Request lifecycle (line 341 onward)."
+  - id: "MODE-072"
+    title: "Gates 1 and 2 use upstream's gateway-level phase, before a route is chosen"
+    statement: >-
+      On the fork, gate 1 and gate 2 run in upstream's gateway-level phase, which executes before
+      route selection. Authentication and token verification therefore apply to every request,
+      whichever route it would match and also when it matches none.
+    spec_ref: "Gateway on the agentgateway fork"
+    spec_lines: [267, 267]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request with an invalid token to a path that matches no route. It is refused at gate 2
+      with the token error, not with a routing error, and no route-level filter ran.
+    security_critical: true
+  - id: "MODE-073"
+    title: "Gate 3 runs after routing"
+    statement: >-
+      On the fork, gate 3 runs after the route has been chosen, because it applies the route's own
+      rules, which cannot be known earlier.
+    spec_ref: "Gateway on the agentgateway fork"
+    spec_lines: [267, 267]
+    kind: behaviour
+    components: [pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Configure two routes with different rate limits and CEL rules. A request to each is admitted or
+      refused by its own route's settings, and the trace shows gate 3 after route selection.
+    security_critical: false
+  - id: "MODE-074"
+    title: "An unmodified Envoy 1.40 or later runs the same Engine through two standard filters"
+    statement: >-
+      The Envoy data plane is an unmodified Envoy at version 1.40 or later. It reaches the same
+      Engine and the same trust services as the fork, using only two standard Envoy filters: external
+      authorization and external processing. No patched Envoy build is required.
+    spec_ref: "Gateway on Envoy > introduction"
+    spec_lines: [271, 271]
+    kind: deployment
+    components: [envoy-servers, pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Deploy a stock upstream Envoy image at 1.40 with the published configuration and run the
+      conformance row for plain Envoy. It passes, and the image digest matches upstream's. The
+      conformance check refuses to qualify an Envoy older than 1.40.
+    security_critical: false
+  - id: "MODE-075"
+    title: "The external authorization server does token checks, revocation, rate limits, budgets and CEL rules"
+    statement: >-
+      On Envoy, one of the two servers is an external authorization server. It performs the token
+      checks, the revocation lookup, the rate limits, the budgets and the route's CEL rules.
+    spec_ref: "Gateway on Envoy > Two servers"
+    spec_lines: [273, 273]
+    kind: behaviour
+    components: [envoy-servers]
+    phase: "2"
+    edition: core
+    verification: >-
+      Through plain Envoy, send in turn a request with a bad token, one for a revoked identity, one
+      over the rate limit, one over budget and one that fails a CEL rule. Each is refused by the
+      external authorization server with the same status and reason code as on the fork.
+    security_critical: true
+  - id: "MODE-076"
+    title: "The external processing server fronts the Engine for gates 4 to 8 on bodies and responses"
+    statement: >-
+      On Envoy, the second server is an external processing server. It fronts the Engine for gates 4
+      to 8 and handles request bodies and responses, which the external authorization filter cannot
+      do because it never sees a response.
+    spec_ref: "Gateway on Envoy > Two servers"
+    spec_lines: [273, 273]
+    kind: behaviour
+    components: [envoy-servers, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Through plain Envoy, return a tool response containing a test secret. The external processing
+      server removes or blocks it at gate 8 before the caller sees it, and the receipt records gates
+      4 to 8.
+    security_critical: true
+  - id: "MODE-077"
+    title: "The fast-path deadline is 250 ms"
+    statement: >-
+      The deadline for a fast-path check is 250 ms. Timeouts on any data plane are sized against
+      this figure.
+    spec_ref: "Gateway on Envoy > Timeouts are set, not inherited"
+    spec_lines: [275, 275]
+    kind: limit
+    components: [fast-path, engine, envoy-servers]
+    phase: "3b"
+    edition: core
+    tunables:
+      "Fast-path deadline": "250 ms"
+    verification: >-
+      Delay the fast-path service by 300 ms on an inspected request. The Engine stops waiting at
+      250 ms and applies the declared miss behaviour for the route.
+    security_critical: true
+    notes: "Line 2238 gives the same figure as 250 ms in each direction."
+  - id: "MODE-078"
+    title: "The deep path's inline deadline is 1,000 ms"
+    statement: >-
+      The deadline for a deep-path check made inline is 1,000 ms. Timeouts on any data plane are
+      sized against this figure.
+    spec_ref: "Gateway on Envoy > Timeouts are set, not inherited"
+    spec_lines: [275, 275]
+    kind: limit
+    components: [deep-path, engine, envoy-servers]
+    phase: "3b"
+    edition: core
+    tunables:
+      "Deep-path inline deadline": "1,000 ms"
+    verification: >-
+      Delay the auditor by 1,200 ms on an inline deep-path check. The Engine stops waiting at
+      1,000 ms and the call is not passed on the strength of the missing verdict.
+    security_critical: true
+    notes: "Line 2719 says this deadline may not hold and fixes the ways out in advance."
+  - id: "MODE-079"
+    title: "Envoy message timeouts are set explicitly above the summed deadlines, or full-duplex streaming is used"
+    statement: >-
+      Envoy's external processing filter waits 200 ms per message by default, which is shorter than
+      the inspection deadlines. Every governed route therefore either sets its message timeout above
+      the sum of the deadlines that one message can wait on, or has the processing server use
+      full-duplex streamed mode, which has no message timeout. No route inherits the default.
+    spec_ref: "Gateway on Envoy > Timeouts are set, not inherited"
+    spec_lines: [275, 275]
+    kind: deployment
+    components: [envoy-servers, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      Read Envoy's live configuration: every governed route has an explicit message timeout greater
+      than 1,250 ms where both paths can run, or uses full-duplex streamed mode. A request whose
+      inspection takes 900 ms completes instead of failing at 200 ms. The conformance check flags a
+      route left at the default.
+    security_critical: true
+    notes: "The full list of deadlines in the sum is not given. See MODE-Q6."
+  - id: "MODE-080"
+    title: "Both Envoy filters fail closed"
+    statement: >-
+      The external authorization filter and the external processing filter are both configured to
+      fail closed: when the server is unreachable, slow or returns an error, the request is refused
+      and is not forwarded.
+    spec_ref: "Gateway on Envoy > The filter settings are part of the boundary"
+    spec_lines: [277, 277]
+    kind: invariant
+    components: [envoy-servers, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      Stop each server in turn and send a request. Envoy refuses it and the backend fixture receives
+      nothing. The live configuration shows the failure-mode-allow setting off on both filters.
+    security_critical: true
+  - id: "MODE-081"
+    title: "Envoy body mode is buffered, or full-duplex streamed with the body held until checked"
+    statement: >-
+      The external processing filter's body mode is buffered. Full-duplex streamed mode is the only
+      alternative, and it is allowed only where the processing server holds the body until it has
+      checked it.
+    spec_ref: "Gateway on Envoy > The filter settings are part of the boundary"
+    spec_lines: [277, 277]
+    kind: deployment
+    components: [envoy-servers, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      Read the live configuration of every governed route: the request and response body modes are
+      buffered or full-duplex streamed. On a full-duplex route, send a body with a forbidden argument
+      in its last chunk: no byte of the body reaches the backend.
+    security_critical: true
+  - id: "MODE-082"
+    title: "Plain streamed, partial and observability modes are never used"
+    statement: >-
+      The external processing filter is never configured in plain streamed mode, in partial
+      (buffered-partial) mode or in observability mode on a governed route.
+    spec_ref: "Gateway on Envoy > The filter settings are part of the boundary"
+    spec_lines: [277, 277]
+    kind: invariant
+    components: [envoy-servers, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      Apply a route configuration using each of the three modes. The conformance check alerts on
+      each, the configuration generator refuses to emit them, and the processing server treats the
+      stream's settings as wrong (MODE-084).
+    security_critical: true
+  - id: "MODE-083"
+    title: "No route can switch an Envoy filter off"
+    statement: >-
+      No route, virtual host or per-route override can disable or bypass the external authorization
+      filter or the external processing filter.
+    spec_ref: "Gateway on Envoy > The filter settings are part of the boundary"
+    spec_lines: [277, 277]
+    kind: invariant
+    components: [envoy-servers, controller, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a route with a per-route setting that disables either filter. The controller rejects
+      it. If the setting is forced into Envoy directly, the conformance check alerts and the route
+      forwards no Authorization header (MODE-088).
+    security_critical: true
+  - id: "MODE-084"
+    title: "The processing server injects no credential on a stream whose settings are wrong"
+    statement: >-
+      The external processing server examines the settings of each stream it is given. When they are
+      not the required ones (for example a forbidden body mode), it injects no credential on that
+      stream.
+    spec_ref: "Gateway on Envoy > The filter settings are part of the boundary"
+    spec_lines: [277, 277]
+    kind: behaviour
+    components: [envoy-servers]
+    phase: "2"
+    edition: core
+    verification: >-
+      Force a route into plain streamed mode and send a request that would normally receive an
+      exchanged token. The backend fixture receives no Authorization header, and the server logs the
+      settings mismatch.
+    security_critical: true
+  - id: "MODE-085"
+    title: "A conformance check reads Envoy's live configuration and alerts on drift"
+    statement: >-
+      A conformance check reads the configuration Envoy is actually running, compares the filter
+      settings with the required ones and raises an alert on any difference.
+    spec_ref: "Gateway on Envoy > The filter settings are part of the boundary"
+    spec_lines: [277, 277]
+    kind: behaviour
+    components: [envoy-servers, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      Change one filter setting in a running Envoy (failure mode, body mode, or a per-route disable).
+      The check, reading the live configuration and not the intended one, raises an alert that names
+      the route and the setting.
+    security_critical: true
+  - id: "MODE-086"
+    title: "On Envoy the processing server exchanges the token at gate 7 and replaces Authorization"
+    statement: >-
+      Envoy has no token-exchange client. On plain Envoy the external processing server therefore
+      calls the Token Service at gate 7 and replaces the Authorization header with the exchanged
+      credential before the request is forwarded.
+    spec_ref: "Gateway on Envoy > Delegation on plain Envoy"
+    spec_lines: [279, 279]
+    kind: behaviour
+    components: [envoy-servers, token-service]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send an allowed call through plain Envoy. The backend fixture receives an Authorization header
+      holding a token the Token Service minted for that backend's audience, and never the caller's
+      inbound token.
+    security_critical: true
+  - id: "MODE-087"
+    title: "Envoy's own configuration, not the processing server, removes the inbound Authorization header"
+    statement: >-
+      The caller's inbound Authorization header is removed by Envoy's own configuration. Its removal
+      does not depend on the external processing server running or being consulted.
+    spec_ref: "Gateway on Envoy > Delegation on plain Envoy"
+    spec_lines: [279, 279]
+    kind: deployment
+    components: [envoy-servers, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      Read the live configuration: a header-removal rule for Authorization applies to upstream
+      requests on every governed route. With the processing filter bypassed in a test build of the
+      configuration, the backend still receives no inbound Authorization header.
+    security_critical: true
+  - id: "MODE-088"
+    title: "A route whose processing filter is off or ignored forwards no Authorization header"
+    statement: >-
+      Only the credential that the external processing server sets is forwarded upstream. A route on
+      which the processing filter is switched off or ignored therefore forwards no Authorization
+      header at all, so a caller's token is never passed through to a backend.
+    spec_ref: "Gateway on Envoy > Delegation on plain Envoy"
+    spec_lines: [279, 279]
+    kind: invariant
+    components: [envoy-servers, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      Disable the processing filter on a test route and send a request with a valid caller token.
+      The backend fixture receives the request, if at all, with no Authorization header.
+    security_critical: true
+  - id: "MODE-089"
+    title: "Plain Envoy serves LLM routes only until the gate 7 exchange lands in Phase 2"
+    statement: >-
+      Until the gate 7 token exchange and the Authorization handling of MODE-086 to MODE-088 are
+      delivered in Phase 2, plain Envoy is used for LLM routes only. It carries no MCP or A2A route
+      before then.
+    spec_ref: "Gateway on Envoy > Delegation on plain Envoy"
+    spec_lines: [279, 279]
+    kind: limit
+    components: [envoy-servers, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      In a build without the gate 7 exchange on Envoy, apply an MCP route and an A2A route to a plain
+      Envoy data plane. The controller refuses both and accepts an LLM route.
+    security_critical: true
+    notes: "The restriction applies before the Phase 2 delivery and is lifted by it. See MODE-Q5."
+  - id: "MODE-090"
+    title: "Accepted exposure: stream reset on revocation is best effort on plain Envoy"
+    statement: >-
+      On plain Envoy the reset of open streams when an identity is revoked is best effort. The
+      specification states this as something Envoy does not give.
+    spec_ref: "Gateway on Envoy > What Envoy does not give"
+    spec_lines: [281, 281]
+    kind: residual_risk
+    components: [envoy-servers, revocation]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The data-plane documentation states the limitation, and the kill drill measures and publishes
+      the Stream end figure for plain Envoy separately from the fork.
+    security_critical: true
+  - id: "MODE-091"
+    title: "Plain Envoy is supported in a release only when it meets the Stream end figure"
+    statement: >-
+      A release lists plain Envoy as supported only when plain Envoy also meets the Stream end figure
+      defined under Measuring the kill: from the durable commit of a kill to the reset of the last
+      open stream of the revoked identity, under 1 second at a connected gateway and within 60
+      seconds at a node that missed the kill.
+    spec_ref: "Gateway on Envoy > What Envoy does not give"
+    spec_lines: [281, 281]
+    kind: process
+    components: [envoy-servers, revocation, release-pipeline]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the kill drill against plain Envoy with open streams for the test identity. The release
+      gate reads the measured Stream end figure and removes plain Envoy from the supported list when
+      it is not met.
+    security_critical: true
+    notes: "The figure is at line 1835 and has no percentile. See MODE-Q7."
+  - id: "MODE-092"
+    title: "A2A support on plain Envoy is confirmed in Phase 2"
+    statement: >-
+      Whether plain Envoy supports A2A is established in Phase 2. Until it is confirmed, A2A on plain
+      Envoy is not claimed as supported.
+    spec_ref: "Gateway on Envoy > What Envoy does not give"
+    spec_lines: [281, 281]
+    kind: process
+    components: [envoy-servers, docs]
+    phase: "2"
+    edition: core
+    verification: >-
+      The Phase 2 conformance results contain A2A cases for the plain Envoy row with a recorded pass
+      or fail, and the supported-features list for plain Envoy matches that result.
+    security_critical: false
+  - id: "MODE-093"
+    title: "Phase 2 qualifies the fork and plain Envoy on every release"
+    statement: >-
+      From Phase 2, every release runs the conformance qualification on two data planes: the
+      agentgateway fork and plain Envoy.
+    spec_ref: "Gateway on Envoy > Conformance is phased"
+    spec_lines: [283, 283]
+    kind: process
+    components: [release-pipeline, pep, envoy-servers]
+    phase: "2"
+    edition: core
+    verification: >-
+      Inspect the release pipeline run of any release from Phase 2 on. It contains a conformance
+      result for the fork row and one for the plain Envoy row.
+    security_critical: true
+  - id: "MODE-094"
+    title: "Phase 4 adds Envoy Gateway, Agent Router and Istio ambient waypoints to qualification"
+    statement: >-
+      From Phase 4, qualification also covers three more data planes: Envoy Gateway, Agent Router
+      (the former Envoy AI Gateway) and Istio ambient waypoints.
+    spec_ref: "Gateway on Envoy > Conformance is phased"
+    spec_lines: [283, 283]
+    kind: process
+    components: [release-pipeline, envoy-servers]
+    phase: "4"
+    edition: core
+    verification: >-
+      The conformance matrix of a Phase 4 release has a row for each of the three, with a recorded
+      result.
+    security_critical: false
+    notes: "Line 2707 lists this qualification first among the items that move if the plan does not fit."
+  - id: "MODE-095"
+    title: "Each data plane has its own row in the conformance matrix"
+    statement: >-
+      Because body modes and timeouts differ between data planes, each data plane is qualified
+      separately and has its own row in the conformance matrix. A pass on one data plane is never
+      carried over to another.
+    spec_ref: "Gateway on Envoy > Conformance is phased"
+    spec_lines: [283, 283]
+    kind: process
+    components: [release-pipeline]
+    phase: "2"
+    edition: core
+    verification: >-
+      The conformance matrix artefact of a release has exactly one row per data plane, each backed by
+      its own test run identifier.
+    security_critical: false
+    notes: "The matrix is not in the document. See MODE-Q8."
+  - id: "MODE-096"
+    title: "A data plane is listed as supported only when its row passes for that release"
+    statement: >-
+      A release lists a data plane as supported only when that data plane's conformance row passes
+      for that same release. A pass in an earlier release does not count.
+    spec_ref: "Gateway on Envoy > Conformance is phased"
+    spec_lines: [283, 283]
+    kind: process
+    components: [release-pipeline, docs]
+    phase: "2"
+    edition: core
+    verification: >-
+      Make one conformance test fail on plain Envoy in a release candidate. The generated
+      supported-data-planes list for that release omits plain Envoy.
+    security_critical: true
+  - id: "MODE-097"
+    title: "Recorded requests are replayed through every data plane; any difference fails the row"
+    statement: >-
+      The same set of recorded requests is replayed through every data plane. A difference between
+      data planes in the decision, in the reason code or in the bytes forwarded for any request fails
+      the row of the data plane that differs.
+    spec_ref: "Gateway on Envoy > Conformance is phased"
+    spec_lines: [283, 283]
+    kind: process
+    components: [release-pipeline, pep, envoy-servers, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Introduce into one data plane a change that alters one forwarded byte for one recorded request
+      while leaving the decision unchanged. The differential replay fails that data plane's row.
+    security_critical: true
+  - id: "MODE-098"
+    title: "A release ships only on the data planes whose rows pass, and not at all if both fail"
+    statement: >-
+      A release ships on the data planes whose rows pass and on no other. If plain Envoy fails, it
+      ships on the fork alone. If the fork fails, it ships on plain Envoy alone. If both fail, the
+      release does not ship.
+    spec_ref: "Gateway on Envoy > Conformance is phased"
+    spec_lines: [283, 283]
+    kind: process
+    components: [release-pipeline]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the release gate with three injected outcomes: Envoy row failing, fork row failing, both
+      failing. It publishes artefacts for the fork only, for Envoy only, and nothing, respectively.
+    security_critical: true
+  - id: "MODE-099"
+    title: "A release-gating test that fails on one data plane fails that data plane's row"
+    statement: >-
+      Any test that gates a release and fails when run on a given data plane fails that data plane's
+      conformance row, whether or not the test is part of the differential replay.
+    spec_ref: "Gateway on Envoy > Conformance is phased"
+    spec_lines: [283, 283]
+    kind: process
+    components: [release-pipeline]
+    phase: "2"
+    edition: core
+    verification: >-
+      Make one release-gating acceptance test fail only on the fork. The fork's row is marked failed
+      and the release gate behaves as in MODE-098.
+    security_critical: true
+  - id: "MODE-100"
+    title: "In middleware mode the Engine runs outside the agent's process"
+    statement: >-
+      The Engine is never loaded into the agent's process. A middleware adapter calls an Engine that
+      runs in a sidecar container in the same pod, or in a local daemon when the agent runs on a
+      virtual machine.
+    spec_ref: "Framework middleware > The Engine is not in the agent's process"
+    spec_lines: [287, 287]
+    kind: deployment
+    components: [middleware-adapter, engine, sidecar]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect a running agent with a first-party adapter: the Engine's code is not in the agent's
+      process image, and the adapter's decisions come from a separate container or daemon process.
+      Killing the agent process leaves the Engine running.
+    security_critical: true
+  - id: "MODE-101"
+    title: "The adapter reaches its Engine over a local socket with a peer check"
+    statement: >-
+      A middleware adapter talks to its Engine over a local socket, and the Engine checks the peer on
+      that socket before it serves a request.
+    spec_ref: "Framework middleware > The Engine is not in the agent's process"
+    spec_lines: [287, 287]
+    kind: interface
+    components: [middleware-adapter, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Connect to the Engine's socket from a process running as a different user or outside the
+      expected pod. The Engine refuses the connection. No TCP listener for adapter traffic exists.
+    security_critical: true
+  - id: "MODE-102"
+    title: "Accepted exposure: middleware is advisory; some frameworks skip it for hosted tools and hand-offs"
+    statement: >-
+      The specification accepts that middleware is advisory by nature for two reasons: the adapter
+      shares the agent's process, and some frameworks do not invoke it for hosted tools or for
+      hand-offs between agents. Those calls can pass without the adapter seeing them.
+    spec_ref: "Framework middleware > Advisory by nature"
+    spec_lines: [289, 289]
+    kind: residual_risk
+    components: [middleware-adapter, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The documentation of each adapter lists the framework events it does not receive. A test agent
+      using a hosted tool on such a framework produces no middleware receipt for it, and the gap is
+      reported, not hidden.
+    security_critical: true
+  - id: "MODE-103"
+    title: "The adapter registers with its Engine when the agent starts"
+    statement: >-
+      When the agent starts, the middleware adapter performs a start-up handshake in which it
+      registers with its Engine.
+    spec_ref: "Framework middleware > A start-up handshake"
+    spec_lines: [291, 291]
+    kind: behaviour
+    components: [middleware-adapter, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Start a sample agent with the adapter. The Engine records one registration for that agent
+      instance before the agent's first model or tool call.
+    security_critical: false
+  - id: "MODE-104"
+    title: "A gateway can refuse traffic from an agent whose adapter has not registered"
+    statement: >-
+      A gateway is able to refuse traffic from an agent that is expected to run a middleware adapter
+      when that adapter has not registered with its Engine.
+    spec_ref: "Framework middleware > A start-up handshake"
+    spec_lines: [291, 291]
+    kind: behaviour
+    components: [pep, engine, middleware-adapter]
+    phase: "4"
+    edition: core
+    verification: >-
+      On a route set to require adapter registration, send a call from an agent started without the
+      adapter. The gateway refuses it. The same agent with the adapter registered is served.
+    security_critical: true
+    notes: "Whether refusal is the default and how the gateway learns of a registration are not stated. See MODE-Q15."
+  - id: "MODE-105"
+    title: "Phase 4 ships a universal boundary sidecar with an OpenTelemetry context bridge"
+    statement: >-
+      Phase 4 delivers a universal boundary sidecar that includes an OpenTelemetry context bridge. It
+      governs an agent written in any language, without a language-specific adapter.
+    spec_ref: "Framework middleware > Adapters are phased"
+    spec_lines: [293, 293]
+    kind: process
+    components: [sidecar]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run agents in two languages with no first-party adapter behind the sidecar. Their calls are
+      governed, and the trace of each call joins the agent's own OpenTelemetry trace through the
+      bridge.
+    security_critical: false
+  - id: "MODE-106"
+    title: "Phase 4 ships first-party adapters for LangGraph and the OpenAI Agents SDK"
+    statement: >-
+      Phase 4 delivers first-party middleware adapters for two frameworks: LangGraph and the OpenAI
+      Agents SDK.
+    spec_ref: "Framework middleware > Adapters are phased"
+    spec_lines: [293, 293]
+    kind: process
+    components: [middleware-adapter]
+    phase: "4"
+    edition: core
+    verification: >-
+      The Phase 4 release contains an adapter package for each of the two frameworks, each with an
+      integration test that exercises model calls, tool calls and memory operations.
+    security_critical: false
+  - id: "MODE-107"
+    title: "Phase 5 adds adapters for Google ADK, CrewAI, AWS Strands, Pydantic AI and the Vercel AI SDK"
+    statement: >-
+      Phase 5 delivers middleware adapters for five further frameworks: Google ADK, CrewAI, AWS
+      Strands, Pydantic AI and the Vercel AI SDK.
+    spec_ref: "Framework middleware > Adapters are phased"
+    spec_lines: [293, 293]
+    kind: process
+    components: [middleware-adapter]
+    phase: "5"
+    edition: core
+    verification: >-
+      The Phase 5 release contains an adapter package and an integration test for each of the five
+      frameworks.
+    security_critical: false
+    notes: "Line 2707 lists adapters beyond the first two among the items that move first if the plan does not fit."
+  - id: "MODE-108"
+    title: "One hook program implements one canonical contract: Claude Code's pre-tool and post-tool JSON"
+    statement: >-
+      Tool-hook mode has a single hook program and a single canonical contract. The contract is the
+      pre-tool and post-tool JSON format that Claude Code defined.
+    spec_ref: "Tool hooks for coding agents > One hook program, one contract"
+    spec_lines: [297, 297]
+    kind: interface
+    components: [hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Feed the hook program a pre-tool and a post-tool event captured from Claude Code. It accepts
+      both and answers in the format Claude Code expects. The repository contains one hook program,
+      not one per agent.
+    security_critical: false
+    notes: "The current Claude Code hook schema must be checked against its documentation when the contract is implemented."
+  - id: "MODE-109"
+    title: "A table-driven translator covers each coding agent"
+    statement: >-
+      Each supported coding agent is handled by a translator that maps that agent's hook format to
+      and from the canonical contract. Translators are driven by a table, not written as separate
+      programs.
+    spec_ref: "Tool hooks for coding agents > One hook program, one contract"
+    spec_lines: [297, 297]
+    kind: interface
+    components: [hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      For each supported agent, replay recorded hook events through the translator. The canonical
+      events produced match the fixtures, and adding an agent requires a table entry and fixtures,
+      not a new hook program.
+    security_critical: false
+    notes: "The table is not in the document. See MODE-Q11."
+  - id: "MODE-110"
+    title: "An administrator-owned daemon holds the Engine on the workstation"
+    statement: >-
+      On a developer machine or a CI runner the Engine runs in a daemon owned by the administrator
+      account, not by the developer and not inside the coding agent.
+    spec_ref: "Tool hooks for coding agents > An administrator-owned daemon holds the Engine"
+    spec_lines: [299, 299]
+    kind: deployment
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      On a managed machine, the daemon process and its files belong to the administrator account.
+      As the developer, an attempt to stop the daemon, replace its binary or edit its configuration
+      fails.
+    security_critical: true
+  - id: "MODE-111"
+    title: "The hook reaches the daemon over a local socket with a peer check"
+    statement: >-
+      The hook program talks to the daemon over a local socket, and the daemon checks the peer on
+      that socket before it serves a request.
+    spec_ref: "Tool hooks for coding agents > An administrator-owned daemon holds the Engine"
+    spec_lines: [299, 299]
+    kind: interface
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Connect to the daemon's socket from a process that is not the installed hook program or runs
+      as an unexpected user. The daemon refuses it. The daemon opens no network listener for hook
+      traffic.
+    security_critical: true
+  - id: "MODE-112"
+    title: "The hook daemon receives policy as signed bundles and caches the last good copy"
+    statement: >-
+      Policy reaches the hook daemon as signed bundles. The daemon keeps a cached copy of the last
+      good bundle and uses it when a newer one is unavailable or fails verification.
+    spec_ref: "Tool hooks for coding agents > An administrator-owned daemon holds the Engine"
+    spec_lines: [299, 299]
+    kind: behaviour
+    components: [hook-daemon, engine, pap]
+    phase: "4"
+    edition: core
+    verification: >-
+      Serve the daemon a bundle with a bad signature: it rejects it and keeps deciding under the
+      cached bundle. Restart the daemon offline: it loads the cached last good bundle after
+      verifying its signatures.
+    security_critical: true
+  - id: "MODE-113"
+    title: "Each coding session is a delegation tree whose txn the daemon obtains through a gateway"
+    statement: >-
+      Every coding session is one delegation tree. When a session starts, the daemon obtains a txn
+      for it from the Token Service, through a gateway, acting as the developer or as the CI job.
+    spec_ref: "Tool hooks for coding agents > Each coding session is a delegation tree"
+    spec_lines: [301, 301]
+    kind: behaviour
+    components: [hook-daemon, token-service, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      Start two sessions as one developer. The Token Service holds two txn records, each minted on a
+      request that arrived through a gateway and each naming the developer. The daemon holds no
+      direct route to the Token Service.
+    security_critical: true
+  - id: "MODE-114"
+    title: "Local actions are checked, tainted and recorded under the session's txn"
+    statement: >-
+      Every local action in a coding session is evaluated, contributes to taint and is recorded under
+      that session's txn.
+    spec_ref: "Tool hooks for coding agents > Each coding session is a delegation tree"
+    spec_lines: [301, 301]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      In one session, read a file holding untrusted content and then run a shell command. Both
+      receipts carry the session's txn, and the second shows the taint raised by the first.
+    security_critical: true
+  - id: "MODE-115"
+    title: "A kill reaches a coding session at the daemon's next pull"
+    statement: >-
+      When a session's tree, developer or workstation is revoked, the daemon learns of it at its next
+      pull of the revocation list and stops the session from then on.
+    spec_ref: "Tool hooks for coding agents > Each coding session is a delegation tree"
+    spec_lines: [301, 301]
+    kind: behaviour
+    components: [hook-daemon, revocation]
+    phase: "4"
+    edition: core
+    verification: >-
+      Revoke a live session's txn. After the daemon's next pull (every 10 s, MODE-177), every hook
+      call in that session is answered deny.
+    security_critical: true
+  - id: "MODE-116"
+    title: "A hook answers allow, deny, ask or modify"
+    statement: >-
+      The hook's answer to the coding agent is one of four values: allow, deny, ask or modify. No
+      other answer exists.
+    spec_ref: "Tool hooks for coding agents > A hook answers allow, deny, ask or modify"
+    spec_lines: [303, 303]
+    kind: interface
+    components: [hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Drive the hook with fixtures that produce each of the four answers and confirm the canonical
+      output. A fuzzed Engine response outside the four values results in a blocking answer, not an
+      allow.
+    security_critical: true
+  - id: "MODE-117"
+    title: "An ask goes to the coding agent's own permission prompt and is not a signed approval"
+    statement: >-
+      An ask answer hands the question to the coding agent's own permission prompt. The developer's
+      reply there is not a signed approval: it is never treated, recorded or accepted as the WebAuthn
+      approval that a high-impact action requires.
+    spec_ref: "Tool hooks for coding agents > A hook answers allow, deny, ask or modify"
+    spec_lines: [303, 303]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Answer yes to an ask prompt and inspect the receipt: it records an agent-prompt confirmation
+      with no approval signature. Present that receipt to a gateway for a call that requires
+      approval: the gateway still requires a signed approval.
+    security_critical: true
+  - id: "MODE-118"
+    title: "An ask becomes a deny in headless and CI runs"
+    statement: >-
+      When the coding agent runs headless or in CI, where no person can answer a prompt, every answer
+      that would have been ask is returned as deny.
+    spec_ref: "Tool hooks for coding agents > A hook answers allow, deny, ask or modify"
+    spec_lines: [303, 303]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Trigger the same ask-producing action in an interactive session and in a headless CI run. The
+      first returns ask and the second returns deny.
+    security_critical: true
+  - id: "MODE-119"
+    title: "A failed hook blocks the call where the agent allows that"
+    statement: >-
+      When the hook program fails (it crashes, times out or cannot reach the daemon), the tool call
+      is blocked on every coding agent that supports blocking on hook failure.
+    spec_ref: "Tool hooks for coding agents > A failed hook blocks the call where the agent allows that"
+    spec_lines: [305, 305]
+    kind: behaviour
+    components: [hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Stop the daemon and have a supported agent attempt a tool call. The call does not run. Repeat
+      with a hook that exits non-zero and one that exceeds the time limit.
+    security_critical: true
+  - id: "MODE-120"
+    title: "Phase 4 ships translators for Claude Code and Codex CLI, configured to block on hook failure"
+    statement: >-
+      Phase 4 delivers translators for two coding agents, Claude Code and Codex CLI. Both are
+      configured so that a hook failure blocks the tool call.
+    spec_ref: "Tool hooks for coding agents > A failed hook blocks the call where the agent allows that"
+    spec_lines: [305, 305]
+    kind: process
+    components: [hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      The Phase 4 release contains both translators and the managed settings for each agent. With
+      those settings, the failure tests of MODE-119 pass on Claude Code and on Codex CLI.
+    security_critical: true
+    notes: "The agents' current hook-failure semantics must be verified against their documentation at implementation time."
+  - id: "MODE-121"
+    title: "Agents without a native translator are governed first by a devcontainer boundary sidecar"
+    statement: >-
+      A coding agent that has no native translator yet is governed by a devcontainer boundary
+      sidecar. That sidecar works at the network and filesystem boundary, so it governs an agent
+      even when the agent offers no way to lock its hooks.
+    spec_ref: "Tool hooks for coding agents > A failed hook blocks the call where the agent allows that"
+    spec_lines: [305, 305]
+    kind: deployment
+    components: [sidecar, sandbox, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run a coding agent with no translator inside the devcontainer. Its network calls reach only the
+      sidecar, writes outside the workspace mount fail, and model and MCP traffic appear in the
+      sidecar's receipts although no hook is installed.
+    security_critical: true
+  - id: "MODE-122"
+    title: "Native translators for the other coding agents follow in Phase 5"
+    statement: >-
+      Native translators for coding agents other than Claude Code and Codex CLI are delivered in
+      Phase 5.
+    spec_ref: "Tool hooks for coding agents > A failed hook blocks the call where the agent allows that"
+    spec_lines: [305, 305]
+    kind: process
+    components: [hook-daemon]
+    phase: "5"
+    edition: core
+    verification: >-
+      The Phase 5 release contains translator table entries and recorded fixtures for the remaining
+      agents.
+    security_critical: false
+    notes: "The remaining agents are not named. See MODE-Q11."
+  - id: "MODE-123"
+    title: "The hook parses shell commands and matches them against rules, as advice only"
+    statement: >-
+      The hook parses each shell command and matches it against policy rules. The result of that
+      matching is advisory.
+    spec_ref: "Tool hooks for coding agents > Command parsing is advisory"
+    spec_lines: [307, 307]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Submit a plainly written command that a rule denies: the hook answers deny. The receipt marks
+      the match as derived from parsing and as lower assurance.
+    security_critical: false
+  - id: "MODE-124"
+    title: "Accepted exposure: encoding, indirection, eval and interpreters defeat any command grammar"
+    statement: >-
+      The specification accepts that no command grammar is complete: encoding, indirection, eval and
+      interpreters can hide what a shell command does from the parser.
+    spec_ref: "Tool hooks for coding agents > Command parsing is advisory"
+    spec_lines: [307, 307]
+    kind: residual_risk
+    components: [hook-daemon, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The evasion test pack (base64-encoded commands, variable indirection, eval, a script run
+      through an interpreter) is run against the hook. Evasions of the parser are recorded as
+      expected, and each is shown contained by the sandbox (MODE-125).
+    security_critical: true
+    notes: "The Phase 3a exit gate (line 2669) requires shell-parser evasion to be contained by the sandbox."
+  - id: "MODE-125"
+    title: "The boundary for commands is the OS sandbox, the egress policy and the seccomp profile"
+    statement: >-
+      What a command run by a coding agent can actually do is bounded by three controls outside the
+      parser: the OS sandbox, the egress policy and the seccomp profile. These, not command
+      matching, are the boundary.
+    spec_ref: "Tool hooks for coding agents > Command parsing is advisory"
+    spec_lines: [307, 307]
+    kind: invariant
+    components: [sandbox, egress, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run a command the parser fails to recognise that tries to write outside the workspace, open a
+      connection to an arbitrary host and call a blocked system call. All three fail at the operating
+      system with the hook answering allow.
+    security_critical: true
+  - id: "MODE-126"
+    title: "Policy never treats a parsed command as proof of what will run"
+    statement: >-
+      No policy rule and no Engine decision relies on the parsed form of a shell command as evidence
+      of what will execute. A permit is never granted on the sole ground that the parsed command
+      looked safe where the action would otherwise be refused.
+    spec_ref: "Tool hooks for coding agents > Command parsing is advisory"
+    spec_lines: [307, 307]
+    kind: invariant
+    components: [engine, pap, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Lint a bundle containing a rule that relaxes a sandbox, egress or high-impact control when a
+      parsed command matches a pattern. The policy linter rejects it. Publish-time proofs show the
+      floor's outcome does not depend on parsed-command attributes.
+    security_critical: true
+  - id: "MODE-127"
+    title: "Managed settings enforce an OS sandbox: Seatbelt, Landlock or bubblewrap, or a devcontainer"
+    statement: >-
+      The OS sandbox is mandatory for a coding agent in tool-hook mode. Managed settings enforce
+      Seatbelt on macOS, Landlock or bubblewrap on Linux, or a devcontainer. A session without one of
+      these is not a conforming deployment.
+    spec_ref: "Tool hooks for coding agents > The OS sandbox is mandatory"
+    spec_lines: [309, 309]
+    kind: deployment
+    components: [sandbox, hook-daemon, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      On macOS and on Linux, start a session under the managed settings and confirm the agent's
+      process is confined by the named mechanism. As the developer, try to turn the sandbox off in
+      the agent's settings: the managed setting prevails.
+    security_critical: true
+  - id: "MODE-128"
+    title: "The sandbox confines writes to the workspace"
+    statement: >-
+      Under the mandatory sandbox, a coding agent and the commands it runs can write only inside the
+      workspace.
+    spec_ref: "Tool hooks for coding agents > The OS sandbox is mandatory"
+    spec_lines: [309, 309]
+    kind: invariant
+    components: [sandbox]
+    phase: "4"
+    edition: core
+    verification: >-
+      From a sandboxed session, write to the home directory, to a system path and to a sibling
+      repository. All three fail. A write inside the workspace succeeds.
+    security_critical: true
+  - id: "MODE-129"
+    title: "The sandbox confines network egress to TatarusGate"
+    statement: >-
+      Under the mandatory sandbox, the only network destination a coding agent and its commands can
+      reach is TatarusGate.
+    spec_ref: "Tool hooks for coding agents > The OS sandbox is mandatory"
+    spec_lines: [309, 309]
+    kind: invariant
+    components: [sandbox, egress]
+    phase: "4"
+    edition: core
+    verification: >-
+      From a sandboxed session, connect to a public host, to a package registry directly and to a
+      model provider directly. All fail. A connection to the configured gateway succeeds.
+    security_critical: true
+  - id: "MODE-130"
+    title: "Accepted exposure: four of the six main coding agents cannot replace tool output in a post-tool hook"
+    statement: >-
+      The specification records that four of the six main coding agents do not let a post-tool hook
+      replace tool output. On those agents a hook cannot strip a secret from tool output before the
+      agent holds it; the pinned model endpoint (MODE-131) is the compensating control.
+    spec_ref: "Tool hooks for coding agents > The model endpoint is pinned to the gateway"
+    spec_lines: [311, 311]
+    kind: residual_risk
+    components: [hook-daemon, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The translator table carries a flag per agent for whether tool output can be replaced, and the
+      documentation states the limitation for each agent where it is false.
+    security_critical: true
+    notes: "The six agents are not named, and the count may have changed. See MODE-Q11."
+  - id: "MODE-131"
+    title: "Device management locks every coding agent's model base URL to the gateway"
+    statement: >-
+      Device management locks the model base URL of every coding agent on the machine to the gateway.
+      The developer and the agent cannot point the agent at a model provider directly.
+    spec_ref: "Tool hooks for coding agents > The model endpoint is pinned to the gateway"
+    spec_lines: [311, 311]
+    kind: deployment
+    components: [deployment, hook-daemon, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      On a managed machine, change an agent's model base URL through its settings file, its
+      environment variable and its command-line flag. Each attempt is overridden or the request
+      fails, and all model traffic appears in gateway receipts.
+    security_critical: true
+    notes: "See MODE-Q10 on which edition supplies device-management integration."
+  - id: "MODE-132"
+    title: "A secret read locally is stripped or blocked at the gateway before it reaches a model provider"
+    statement: >-
+      Because model requests from coding agents pass the gateway, a secret that the agent read on the
+      local machine is stripped from the request or the request is blocked before it reaches a model
+      provider.
+    spec_ref: "Tool hooks for coding agents > The model endpoint is pinned to the gateway"
+    spec_lines: [311, 311]
+    kind: behaviour
+    components: [pep, engine, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Have a coding agent read a file holding a test credential and continue the conversation. The
+      model-provider fixture never receives the credential: the gateway's receipt shows it removed
+      or the request blocked.
+    security_critical: true
+  - id: "MODE-133"
+    title: "Definition: files that can execute code are high-impact write targets"
+    statement: >-
+      On a workstation or CI runner the following files are high-impact write targets: the agent's
+      own configuration, skills and rule files, and the repository's execution vectors, namely
+      .git/hooks/**, Makefile, package.json scripts, pyproject.toml build hooks, .envrc,
+      .devcontainer/** and .github/workflows/**.
+    spec_ref: "Tool hooks for coding agents > Files that can execute code are high-impact write targets"
+    spec_lines: [313, 313]
+    kind: definition
+    components: [hook-daemon, engine]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      For each of the ten listed paths or file sections, have the agent attempt a write. The Engine
+      classifies every one as a high-impact write target. For package.json and pyproject.toml the
+      classification applies to the scripts and build-hook sections.
+    security_critical: true
+  - id: "MODE-134"
+    title: "A write to an execution-vector file needs an explicit ask, or is denied in headless runs"
+    statement: >-
+      A write to a high-impact write target (MODE-133) is never silently allowed. In an interactive
+      session it requires an explicit ask. In a headless run it is denied.
+    spec_ref: "Tool hooks for coding agents > Files that can execute code are high-impact write targets"
+    spec_lines: [313, 313]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Have the agent edit .github/workflows/ci.yml and .git/hooks/pre-commit. In an interactive
+      session each produces an ask that names the file. In a headless run each is denied and the file
+      is unchanged.
+    security_critical: true
+    notes: "Line 313 says headless runs; line 303 says headless and CI runs. See MODE-Q16."
+  - id: "MODE-135"
+    title: "Managed settings, hook configuration, skills and rule files are administrator-owned and read-only"
+    statement: >-
+      Managed settings, hook configuration, skills and rule files are protected by the operating
+      system: they are owned by the administrator account and are read-only to the developer.
+    spec_ref: "Tool hooks for coding agents > Protected files are protected by the operating system"
+    spec_lines: [315, 315]
+    kind: deployment
+    components: [deployment, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      List ownership and permissions of the four kinds of file on a managed machine: owner is the
+      administrator account and the developer has no write permission. As the developer, and as the
+      agent, attempts to modify, replace or delete each fail at the operating system.
+    security_critical: true
+  - id: "MODE-136"
+    title: "A skill directory is locked while a session uses it"
+    statement: >-
+      While a coding session is using a skill directory, that directory is locked against change.
+    spec_ref: "Tool hooks for coding agents > Protected files are protected by the operating system"
+    spec_lines: [315, 315]
+    kind: behaviour
+    components: [hook-daemon, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      During a session that has loaded a skill, attempt to modify a file in that skill's directory,
+      including through the administrator's update path. The change is refused or deferred until the
+      session ends.
+    security_critical: true
+  - id: "MODE-137"
+    title: "No production credential lives on a developer machine or CI runner"
+    statement: >-
+      A developer machine or a CI runner holds no production credential, in any file, environment
+      variable, keychain or agent configuration.
+    spec_ref: "Tool hooks for coding agents > No production credential lives on the machine"
+    spec_lines: [317, 317]
+    kind: invariant
+    components: [deployment, vault]
+    phase: "4"
+    edition: core
+    verification: >-
+      Scan a managed developer machine and a CI runner image for credentials valid against production
+      systems. None is found, and the deployment record states how production access is obtained
+      instead.
+    security_critical: true
+  - id: "MODE-138"
+    title: "A workstation or CI runner reaches production only through a gateway or boundary sidecar"
+    statement: >-
+      A developer machine or a CI runner has no network path to production except one that passes
+      through a gateway or a boundary sidecar.
+    spec_ref: "Tool hooks for coding agents > No production credential lives on the machine"
+    spec_lines: [317, 317]
+    kind: deployment
+    components: [deployment, egress, pep, sidecar]
+    phase: "4"
+    edition: core
+    verification: >-
+      From a developer machine and from a CI runner, connect directly to a production database
+      address and a production API address. Both fail at the network. The same targets are reachable
+      through the gateway subject to policy.
+    security_critical: true
+  - id: "MODE-139"
+    title: "A CI job that deploys gets its credentials through a boundary sidecar"
+    statement: >-
+      A CI job that deploys to production does not hold deployment credentials itself. It obtains
+      them through a boundary sidecar.
+    spec_ref: "Tool hooks for coding agents > No production credential lives on the machine"
+    spec_lines: [317, 317]
+    kind: deployment
+    components: [sidecar, vault, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run a deploying CI job. Its environment and logs contain no deployment credential, the deploy
+      call carries one injected by the boundary sidecar, and the sidecar's receipt records the
+      release.
+    security_critical: true
+  - id: "MODE-140"
+    title: "A laptop unable to refresh its freshness timestamp for 15 minutes switches to offline_local"
+    statement: >-
+      A laptop whose hook daemon has been unable to refresh its freshness timestamp for 15 minutes
+      switches to the offline_local profile.
+    spec_ref: "Tool hooks for coding agents > Offline work continues under a signed profile"
+    spec_lines: [319, 319]
+    kind: behaviour
+    components: [hook-daemon, engine, revocation]
+    phase: "4"
+    edition: core
+    tunables:
+      "Time without a freshness refresh before offline_local": "15 minutes"
+    verification: >-
+      Disconnect a laptop from the network. At 14 minutes the daemon still applies its online
+      bundle; just after 15 minutes its status and its receipts show the offline_local profile.
+    security_critical: true
+    notes: "This coincides with the 15-minute staleness limit of MODE-178. See MODE-Q2."
+  - id: "MODE-141"
+    title: "The offline_local profile lasts up to 72 hours"
+    statement: >-
+      A laptop may stay on the offline_local profile for at most 72 hours.
+    spec_ref: "Tool hooks for coding agents > Offline work continues under a signed profile"
+    spec_lines: [319, 319]
+    kind: limit
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    tunables:
+      "Maximum time on offline_local": "72 hours"
+    verification: >-
+      With the daemon's clock advanced, keep a laptop offline. Up to 72 hours after entering the
+      profile, local edits are served under it; after 72 hours the profile no longer applies.
+    security_critical: true
+    notes: "What the daemon does after 72 hours is not stated. See MODE-Q3."
+  - id: "MODE-142"
+    title: "The offline workstation profile is signed"
+    statement: >-
+      The offline_local profile is a signed artefact. A daemon applies it only after verifying its
+      signature, and does not apply an unsigned or altered profile.
+    spec_ref: "Tool hooks for coding agents > Offline work continues under a signed profile"
+    spec_lines: [319, 319]
+    kind: invariant
+    components: [hook-daemon, pap]
+    phase: "4"
+    edition: core
+    verification: >-
+      Alter one byte of the cached offline profile and take the laptop offline for 15 minutes. The
+      daemon refuses the profile and denies instead of continuing local work.
+    security_critical: true
+    notes: "The signer is not stated. See MODE-Q3. Line 100 places the signed offline workstation profile in Core."
+  - id: "MODE-143"
+    title: "Offline, local file edits and sandboxed test runs continue under fast-path rules"
+    statement: >-
+      Under the offline_local profile, local file edits and sandboxed test runs continue. They are
+      evaluated under fast-path rules.
+    spec_ref: "Tool hooks for coding agents > Offline work continues under a signed profile"
+    spec_lines: [319, 319]
+    kind: behaviour
+    components: [hook-daemon, engine, fast-path, sandbox]
+    phase: "4"
+    edition: core
+    verification: >-
+      On a laptop in offline_local, edit a workspace file and run the test suite inside the sandbox.
+      Both are allowed and each receipt shows a local fast-path evaluation.
+    security_critical: false
+  - id: "MODE-144"
+    title: "Receipts written offline are marked offline_tainted"
+    statement: >-
+      Every receipt written under the offline_local profile carries the marking offline_tainted.
+    spec_ref: "Tool hooks for coding agents > Offline work continues under a signed profile"
+    spec_lines: [319, 319]
+    kind: behaviour
+    components: [hook-daemon, engine, audit-ledger]
+    phase: "4"
+    edition: core
+    verification: >-
+      Take actions on a laptop in offline_local, reconnect and upload. Every receipt from the offline
+      interval carries offline_tainted, and none from before or after it does.
+    security_critical: true
+  - id: "MODE-145"
+    title: "Offline, every networked command, remote MCP call and credentialed action is denied"
+    statement: >-
+      Under the offline_local profile, every networked command, every remote MCP call and every
+      credentialed action is denied. The denial lasts until both the gateway connection and the
+      revocation sync have returned.
+    spec_ref: "Tool hooks for coding agents > Offline work continues under a signed profile"
+    spec_lines: [319, 319]
+    kind: behaviour
+    components: [hook-daemon, engine, revocation]
+    phase: "4"
+    edition: core
+    verification: >-
+      On a laptop in offline_local, run a command that opens a network connection, call a remote MCP
+      server and attempt an action that needs a credential. All three are denied. Restore the gateway
+      but not the revocation sync: they stay denied. Restore both: they are evaluated normally.
+    security_critical: true
+  - id: "MODE-146"
+    title: "Hook events are reconciled against gateway LLM receipts to find ungoverned sessions"
+    statement: >-
+      Coverage of tool-hook mode is measured. Hook events are reconciled against the gateway's LLM
+      receipts, and a session that appears at the gateway with no matching hook events is reported as
+      a session that nothing governs.
+    spec_ref: "Tool hooks for coding agents > Coverage is measured"
+    spec_lines: [321, 321]
+    kind: behaviour
+    components: [audit-ledger, hook-daemon, pep, operations]
+    phase: "4"
+    edition: enterprise
+    verification: >-
+      Run one coding session with the hook installed and one with the hook removed, both sending
+      model requests through the gateway. The reconciliation report lists the second session as
+      ungoverned and not the first.
+    security_critical: true
+    notes: "Edition follows the capabilities table (line 100, coverage reconciliation under Enterprise). See MODE-Q9."
+  - id: "MODE-147"
+    title: "Conformance to the OWASP Agent Control Standard is tracked, not claimed"
+    statement: >-
+      TatarusGate does not claim conformance to the OWASP Agent Control Standard, a wire
+      specification for agent hooks that stands at version 0.1. The project tracks it only.
+    spec_ref: "Tool hooks for coding agents > The OWASP Agent Control Standard is tracked, not claimed"
+    spec_lines: [323, 323]
+    kind: claim
+    components: [docs, hook-daemon]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Search the documentation, the release notes and the hook program's metadata: none states
+      conformance to the OWASP Agent Control Standard. The standards page lists it as tracked.
+    security_critical: false
+    notes: "The standard's current version should be checked when this is documented; the specification gives 0.1."
+  - id: "MODE-148"
+    title: "The hook contract will be mapped to the OWASP Agent Control Standard once it settles"
+    statement: >-
+      Once the OWASP Agent Control Standard settles, the hook contract is mapped to it.
+    spec_ref: "Tool hooks for coding agents > The OWASP Agent Control Standard is tracked, not claimed"
+    spec_lines: [323, 323]
+    kind: process
+    components: [docs, hook-daemon]
+    phase: "post-r2"
+    edition: core
+    verification: >-
+      A tracking item exists for the mapping. When the standard publishes a stable version, the
+      documentation gains a mapping from each field of the canonical hook contract to the standard.
+    security_critical: false
+    notes: "The specification names no phase, only \"once it settles\"; post-r2 is used for that open deferral."
+  - id: "MODE-149"
+    title: "Policy is authored once and the same bundle ships to every mode"
+    statement: >-
+      Policy is authored once. The one resulting bundle is what every enforcement mode receives:
+      gateways, sidecars, middleware Engines and hook daemons all run the same bundle, not a
+      per-mode variant.
+    spec_ref: "Policy Administration Point > first paragraph"
+    spec_lines: [327, 327]
+    kind: invariant
+    components: [pap, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish a bundle and read the bundle digest reported by one Engine in each mode. All digests
+      are identical to the published one.
+    security_critical: true
+    notes: "The policy administration point arrives in Phase 2; sidecars, middleware and hook daemons receive bundles from Phase 4."
+  - id: "MODE-150"
+    title: "Before shipping, policy is linted, proved against the floor, fixture-tested, shadow-evaluated and signed"
+    statement: >-
+      Before a bundle ships, its policy passes these steps in order: it is linted, proved against the
+      platform floor, tested on recorded fixtures, shadow-evaluated on live traffic, and signed by
+      its signers. A bundle that has skipped or failed a step is not distributed.
+    spec_ref: "Policy Administration Point > first paragraph"
+    spec_lines: [327, 327]
+    kind: process
+    components: [pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit four candidate policies, each failing exactly one of lint, floor proof, fixture test and
+      shadow evaluation review, and one that passes all but is unsigned. None is distributed. The
+      publication record of a shipped bundle shows evidence for all five steps.
+    security_critical: true
+  - id: "MODE-151"
+    title: "Bundles reach gateways through the controller"
+    statement: >-
+      A policy bundle is delivered to gateways through the controller.
+    spec_ref: "Policy Administration Point > first paragraph"
+    spec_lines: [327, 327]
+    kind: interface
+    components: [pap, controller, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish a bundle and observe the controller pushing it to each gateway; each gateway's Engine
+      then reports the new version.
+    security_critical: false
+  - id: "MODE-152"
+    title: "Sidecars, middleware and hook daemons fetch bundles by authenticated pull"
+    statement: >-
+      Sidecars, middleware Engines and hook daemons obtain a policy bundle by pulling it over an
+      authenticated channel. An unauthenticated puller receives nothing.
+    spec_ref: "Policy Administration Point > first paragraph"
+    spec_lines: [327, 327]
+    kind: interface
+    components: [pap, sidecar, middleware-adapter, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Pull the current bundle with a valid identity for each of the three kinds of node: each
+      succeeds. Pull without credentials and with a revoked identity: both are refused.
+    security_critical: true
+  - id: "MODE-153"
+    title: "Every Engine verifies a bundle's signatures"
+    statement: >-
+      Every Engine, in every mode, verifies the signatures on a policy bundle before it uses the
+      bundle. A bundle whose signatures do not verify is not loaded.
+    spec_ref: "Policy Administration Point > second paragraph"
+    spec_lines: [329, 329]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Deliver to an Engine a bundle with one altered byte, a bundle signed by an unknown key and a
+      bundle with no signature. It rejects all three and continues on its current bundle.
+    security_critical: true
+  - id: "MODE-154"
+    title: "Every Engine refuses a bundle rollback"
+    statement: >-
+      Every Engine refuses a correctly signed bundle whose version is lower than the one it already
+      runs. An Engine never moves to an older version.
+    spec_ref: "Policy Administration Point > second paragraph"
+    spec_lines: [329, 329]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      With an Engine on version N, deliver the validly signed bundle of version N-1. The Engine
+      rejects it, stays on N and records the attempt. Repeat after an Engine restart.
+    security_critical: true
+  - id: "MODE-155"
+    title: "Every Engine keeps the last good bundle"
+    statement: >-
+      Every Engine retains the last bundle it verified and ran successfully, and keeps deciding under
+      it when a newer bundle is missing or is rejected.
+    spec_ref: "Policy Administration Point > second paragraph"
+    spec_lines: [329, 329]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Deliver an invalid bundle and then restart the Engine with the distribution channel down. In
+      both cases it serves decisions under the last good bundle and reports that version.
+    security_critical: true
+  - id: "MODE-156"
+    title: "Every Engine reports the bundle version it runs"
+    statement: >-
+      Every Engine reports the version of the bundle it is currently running.
+    spec_ref: "Policy Administration Point > second paragraph"
+    spec_lines: [329, 329]
+    kind: behaviour
+    components: [engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Query the fleet view after a publication. It shows one running version per Engine, and an
+      Engine held back on the previous bundle appears with the older version.
+    security_critical: false
+  - id: "MODE-157"
+    title: "Platform bundles need two distinct signers"
+    statement: >-
+      A platform bundle is valid only when it carries signatures from two distinct signers. An Engine
+      rejects a platform bundle signed by one signer, or signed twice by the same signer.
+    spec_ref: "Policy Administration Point > second paragraph"
+    spec_lines: [329, 329]
+    kind: invariant
+    components: [engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Deliver a platform bundle with one signature, and one with two signatures from the same signer
+      key. The Engine rejects both. A bundle signed by two different enrolled signers is accepted.
+    security_critical: true
+  - id: "MODE-158"
+    title: "A rollback is the last good bundle signed again under a higher version"
+    statement: >-
+      Policy is rolled back by taking the content of the last good bundle and signing it again under
+      a higher version number. The command is tatarusctl policy rollback. No lower-versioned bundle
+      is ever redistributed.
+    spec_ref: "Policy Administration Point > second paragraph"
+    spec_lines: [329, 329]
+    kind: process
+    components: [cli, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      With versions N-1 (good) and N (bad) published, run tatarusctl policy rollback. A bundle of
+      version N+1 is produced whose policy content equals that of N-1, carrying fresh signatures,
+      and every Engine accepts it.
+    security_critical: true
+  - id: "MODE-159"
+    title: "The MNPI watch list is never in a bundle"
+    statement: >-
+      The MNPI watch list is never included in a policy bundle, for any mode.
+    spec_ref: "Policy Administration Point > second paragraph"
+    spec_lines: [329, 329]
+    kind: invariant
+    components: [pap]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      With a watch list holding a canary term, build and publish a bundle. Search the bundle bytes
+      and every Engine's bundle cache for the term and for its hash: neither is present. The bundle
+      builder has no read access to the watch-list store.
+    security_critical: true
+    notes: "The watch list is an Enterprise feature delivered in Phase 5. Line 1380 repeats the rule for sidecars, middleware and hook daemons."
+  - id: "MODE-160"
+    title: "The Revocation service signs a freshness timestamp every second"
+    statement: >-
+      Once every second the Revocation service signs a freshness timestamp.
+    spec_ref: "Policy Administration Point > Bundles and lists have a freshness limit"
+    spec_lines: [331, 331]
+    kind: behaviour
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Record the timestamps received on a gateway's stream for ten minutes. Consecutive timestamps
+      are one second apart and each verifies against the Revocation service's key.
+    security_critical: true
+  - id: "MODE-161"
+    title: "The freshness timestamp is signed with a key the controller cannot use"
+    statement: >-
+      The key that signs the freshness timestamp is one the controller cannot use. A compromise of
+      the controller or of administration does not allow a freshness timestamp to be forged.
+    spec_ref: "Policy Administration Point > Bundles and lists have a freshness limit"
+    spec_lines: [331, 331]
+    kind: invariant
+    components: [revocation, key-manager, controller]
+    phase: "0"
+    edition: core
+    verification: >-
+      With the controller's identity, request a signature from the timestamp key and request the key
+      itself: the key manager refuses both. An Engine rejects a timestamp signed with any key the
+      controller holds.
+    security_critical: true
+  - id: "MODE-162"
+    title: "The timestamp names the newest list number, the newest bundle version and its publication time"
+    statement: >-
+      Each freshness timestamp names three things: the number of the newest revocation list, the
+      version of the newest published bundle, and the time at which that bundle was published.
+    spec_ref: "Policy Administration Point > Bundles and lists have a freshness limit"
+    spec_lines: [331, 331]
+    kind: interface
+    components: [revocation, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Decode a signed timestamp: the three fields are present and inside the signed payload. Publish
+      a revocation and a bundle: the next timestamps carry the new list number, the new bundle
+      version and its publication time.
+    security_critical: true
+    notes: "The list number is needed from Phase 0; the bundle fields arrive with the policy administration point in Phase 2."
+  - id: "MODE-163"
+    title: "An Engine refuses high-impact calls and new delegations when its newest timestamp is too old"
+    statement: >-
+      An Engine whose newest freshness timestamp is older than the staleness limit of its mode
+      refuses high-impact calls and new delegations.
+    spec_ref: "Policy Administration Point > Bundles and lists have a freshness limit"
+    spec_lines: [331, 331]
+    kind: behaviour
+    components: [engine, pep, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Cut a gateway off from the Revocation service. After its staleness limit, a high-impact call
+      and a request that starts a new delegation are both refused with 503 and Retry-After, and no
+      dispatch intent is written for the call.
+    security_critical: true
+    notes: "Limits per mode are MODE-172, MODE-175 and MODE-178. Line 409 gives the 503 status."
+  - id: "MODE-164"
+    title: "An Engine refuses high-impact calls and new delegations when it holds an older revocation list"
+    statement: >-
+      An Engine that holds a revocation list older than the list number its newest freshness
+      timestamp names refuses high-impact calls and new delegations, even when the timestamp itself
+      is fresh.
+    spec_ref: "Policy Administration Point > Bundles and lists have a freshness limit"
+    spec_lines: [331, 331]
+    kind: behaviour
+    components: [engine, pep, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Deliver fresh timestamps that name list number N+1 to an Engine while withholding list N+1. A
+      high-impact call and a new delegation are refused until the Engine applies list N+1.
+    security_critical: true
+    notes: "No grace interval is stated. See MODE-Q14."
+  - id: "MODE-165"
+    title: "An Engine refuses high-impact calls and new delegations on an older bundle after the rollout window"
+    statement: >-
+      An Engine that still runs a bundle older than the newest published version named in its
+      timestamp, once the rollout window has passed, refuses high-impact calls and new delegations.
+    spec_ref: "Policy Administration Point > Bundles and lists have a freshness limit"
+    spec_lines: [331, 331]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish version N+1 and hold one Engine on N while it keeps receiving fresh timestamps. Before
+      the rollout window ends it serves high-impact calls; after it ends it refuses them and new
+      delegations with 503 and Retry-After.
+    security_critical: true
+  - id: "MODE-166"
+    title: "The rollout window is 15 minutes (proposed), counted from the publication time in the timestamp"
+    statement: >-
+      The rollout window is 15 minutes (proposed). It is counted from the publication time that the
+      freshness timestamp names for the bundle, not from when the Engine first heard of the bundle.
+    spec_ref: "Policy Administration Point > Bundles and lists have a freshness limit"
+    spec_lines: [331, 331]
+    kind: limit
+    components: [engine, revocation, pap]
+    phase: "2"
+    edition: core
+    tunables:
+      "Rollout window": "15 minutes (proposed)"
+    verification: >-
+      Hold an Engine on the old bundle and first show it a timestamp for the new bundle 10 minutes
+      after publication. It restricts itself 5 minutes later, at 15 minutes from the named
+      publication time.
+    security_critical: true
+  - id: "MODE-167"
+    title: "An alert fires at half the rollout window for each Engine still on an older bundle"
+    statement: >-
+      When half of the rollout window has elapsed, an alert fires for each Engine that still runs an
+      older bundle. With the proposed 15-minute window this is at 7.5 minutes.
+    spec_ref: "Policy Administration Point > Bundles and lists have a freshness limit"
+    spec_lines: [331, 331]
+    kind: behaviour
+    components: [operations, pap, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Hold two Engines on the old bundle after a publication. At half the window, two alerts fire,
+      each naming one Engine and its running version. Engines already on the new bundle raise none.
+    security_critical: false
+  - id: "MODE-168"
+    title: "A bundle is published, and named in the timestamp, only after it has passed its canary"
+    statement: >-
+      A bundle is published, and its version is named in the freshness timestamp, only once it has
+      passed its canary. A bundle that has not passed is never named.
+    spec_ref: "Policy Administration Point > Bundles and lists have a freshness limit"
+    spec_lines: [331, 331]
+    kind: process
+    components: [pap, revocation]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a bundle whose canary fails. The timestamp continues to name the previous version and
+      no Engine outside the canary set receives the bundle.
+    security_critical: true
+  - id: "MODE-169"
+    title: "A bundle is published only once every Engine implements its annotationSemantics version"
+    statement: >-
+      A bundle is published, and named in the freshness timestamp, only once every Engine implements
+      the annotationSemantics version that the bundle names.
+    spec_ref: "Policy Administration Point > Bundles and lists have a freshness limit"
+    spec_lines: [331, 331]
+    kind: process
+    components: [pap, engine, revocation]
+    phase: "2"
+    edition: core
+    verification: >-
+      With one Engine reporting that it does not implement the annotationSemantics version of a
+      candidate bundle, attempt publication. It is refused and the refusal names that Engine. After
+      the Engine is upgraded, publication succeeds.
+    security_critical: true
+    notes: "How the set of Engines is determined is not stated. See MODE-Q13. Line 765 has an Engine refuse a bundle whose version it does not implement."
+  - id: "MODE-170"
+    title: "A rollback is published as soon as it is signed"
+    statement: >-
+      A rollback bundle is published as soon as it has been signed. It does not wait for a canary.
+    spec_ref: "Policy Administration Point > Bundles and lists have a freshness limit"
+    spec_lines: [331, 331]
+    kind: process
+    components: [pap, revocation, cli]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run tatarusctl policy rollback and complete the signatures. The next freshness timestamp names
+      the rollback's version, with no canary stage in the publication record.
+    security_critical: false
+  - id: "MODE-171"
+    title: "A gateway receives the freshness timestamp on the one-second stream"
+    statement: >-
+      A gateway receives the freshness timestamp on the one-second stream from the Revocation
+      service.
+    spec_ref: "Policy Administration Point > timestamp table > Gateway > How it gets the timestamp"
+    spec_lines: [335, 335]
+    kind: interface
+    components: [pep, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Observe a gateway's connection to the Revocation service: it holds an open stream on which a
+      new signed timestamp arrives each second.
+    security_critical: true
+  - id: "MODE-172"
+    title: "A gateway's staleness limit is 5 s"
+    statement: >-
+      A gateway whose newest freshness timestamp is older than 5 s is stale and restricts itself as
+      in MODE-163.
+    spec_ref: "Policy Administration Point > timestamp table > Gateway > Staleness limit"
+    spec_lines: [335, 335]
+    kind: limit
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    tunables:
+      "Staleness limit (Gateway)": "5 s"
+    verification: >-
+      Stop timestamps to a gateway. A high-impact call at 4 s is served and one at 6 s is refused
+      with 503.
+    security_critical: true
+  - id: "MODE-173"
+    title: "A gateway's staleness alert fires at 2.5 s"
+    statement: >-
+      An alert fires when a gateway's newest freshness timestamp is 2.5 s old.
+    spec_ref: "Policy Administration Point > timestamp table > Gateway > Alert"
+    spec_lines: [335, 335]
+    kind: limit
+    components: [pep, operations]
+    phase: "1"
+    edition: core
+    tunables:
+      "Staleness alert (Gateway)": "At 2.5 s"
+    verification: >-
+      Stop timestamps to a gateway. An alert naming the gateway fires at 2.5 s, before the gateway
+      restricts itself.
+    security_critical: false
+  - id: "MODE-174"
+    title: "A sidecar pulls the freshness timestamp every 10 s"
+    statement: >-
+      A sidecar obtains the freshness timestamp by pulling it every 10 s.
+    spec_ref: "Policy Administration Point > timestamp table > Sidecar > How it gets the timestamp"
+    spec_lines: [336, 336]
+    kind: interface
+    components: [sidecar, revocation]
+    phase: "4"
+    edition: core
+    tunables:
+      "Timestamp pull interval (Sidecar)": "every 10 s"
+    verification: >-
+      Record a sidecar's requests to the Revocation service for five minutes. Pulls are 10 s apart.
+    security_critical: true
+    notes: "Line 1804 puts a boundary sidecar on the stream instead. See MODE-Q1."
+  - id: "MODE-175"
+    title: "A sidecar's staleness limit is 60 s"
+    statement: >-
+      A sidecar whose newest freshness timestamp is older than 60 s is stale and restricts itself as
+      in MODE-163.
+    spec_ref: "Policy Administration Point > timestamp table > Sidecar > Staleness limit"
+    spec_lines: [336, 336]
+    kind: limit
+    components: [sidecar, engine]
+    phase: "4"
+    edition: core
+    tunables:
+      "Staleness limit (Sidecar)": "60 s"
+    verification: >-
+      Block a sidecar's pulls. A high-impact call at 50 s is served and one at 65 s is refused.
+    security_critical: true
+    notes: "Line 1804 gives a boundary sidecar on the stream 5 s. See MODE-Q1."
+  - id: "MODE-176"
+    title: "A sidecar's staleness alert fires at 30 s"
+    statement: >-
+      An alert fires when a sidecar's newest freshness timestamp is 30 s old.
+    spec_ref: "Policy Administration Point > timestamp table > Sidecar > Alert"
+    spec_lines: [336, 336]
+    kind: limit
+    components: [sidecar, operations]
+    phase: "4"
+    edition: core
+    tunables:
+      "Staleness alert (Sidecar)": "At 30 s"
+    verification: >-
+      Block a sidecar's pulls. An alert naming the sidecar fires at 30 s.
+    security_critical: false
+  - id: "MODE-177"
+    title: "Middleware and online hook daemons pull the freshness timestamp every 10 s"
+    statement: >-
+      A middleware Engine and an online hook daemon obtain the freshness timestamp by pulling it
+      every 10 s.
+    spec_ref: "Policy Administration Point > timestamp table > Middleware and online hook daemons > How it gets the timestamp"
+    spec_lines: [337, 337]
+    kind: interface
+    components: [middleware-adapter, hook-daemon, revocation]
+    phase: "4"
+    edition: core
+    tunables:
+      "Timestamp pull interval (Middleware and online hook daemons)": "every 10 s"
+    verification: >-
+      Record the requests of a middleware Engine and of a hook daemon to the Revocation service for
+      five minutes. Pulls are 10 s apart.
+    security_critical: true
+  - id: "MODE-178"
+    title: "The staleness limit for middleware and online hook daemons is 15 minutes"
+    statement: >-
+      A middleware Engine or an online hook daemon whose newest freshness timestamp is older than 15
+      minutes is stale.
+    spec_ref: "Policy Administration Point > timestamp table > Middleware and online hook daemons > Staleness limit"
+    spec_lines: [337, 337]
+    kind: limit
+    components: [middleware-adapter, hook-daemon, engine]
+    phase: "4"
+    edition: core
+    tunables:
+      "Staleness limit (Middleware and online hook daemons)": "15 minutes"
+    verification: >-
+      Block the pulls of a hook daemon. At 14 minutes its behaviour is unchanged; just after 15
+      minutes it applies the stale behaviour of MODE-179.
+    security_critical: true
+    notes: "This coincides with the switch to offline_local in MODE-140. See MODE-Q2."
+  - id: "MODE-179"
+    title: "Past the 15-minute limit, middleware and online hook daemons deny instead of ask"
+    statement: >-
+      Once a middleware Engine or an online hook daemon is past its 15-minute staleness limit, every
+      decision that would have been an ask is returned as a deny.
+    spec_ref: "Policy Administration Point > timestamp table > Middleware and online hook daemons > Staleness limit"
+    spec_lines: [337, 337]
+    kind: behaviour
+    components: [middleware-adapter, hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      On a hook daemon stale for more than 15 minutes, trigger an action that normally produces an
+      ask. The hook answers deny. After a successful pull the same action produces an ask again.
+    security_critical: true
+    notes: "Ask is not defined for middleware. See MODE-Q4."
+  - id: "MODE-180"
+    title: "The staleness alert for middleware and online hook daemons fires at 7.5 minutes"
+    statement: >-
+      An alert fires when the newest freshness timestamp of a middleware Engine or an online hook
+      daemon is 7.5 minutes old.
+    spec_ref: "Policy Administration Point > timestamp table > Middleware and online hook daemons > Alert"
+    spec_lines: [337, 337]
+    kind: limit
+    components: [middleware-adapter, hook-daemon, operations]
+    phase: "4"
+    edition: core
+    tunables:
+      "Staleness alert (Middleware and online hook daemons)": "At 7.5 minutes"
+    verification: >-
+      Block the pulls of a middleware Engine. An alert naming it fires at 7.5 minutes.
+    security_critical: false
+  - id: "MODE-181"
+    title: "While administration is down the timestamp keeps naming the last published bundle"
+    statement: >-
+      While administration is down, the Revocation service keeps signing timestamps that name the
+      last bundle published. Engines that run that bundle stay fresh, so an administration outage
+      alone does not cause requests to fail.
+    spec_ref: "Policy Administration Point > closing paragraph"
+    spec_lines: [339, 339]
+    kind: behaviour
+    components: [revocation, engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Stop the policy administration point and the controller for longer than the rollout window.
+      Timestamps continue each second with the last published bundle version, and high-impact calls
+      on Engines running that bundle keep being served.
+    security_critical: false
+  - id: "MODE-182"
+    title: "An Engine that missed the last bundle before an administration outage still restricts itself"
+    statement: >-
+      An Engine that did not receive the last bundle published before administration went down gets
+      no exemption because of the outage. Once the rollout window has passed it refuses high-impact
+      calls and new delegations, as any Engine on an older bundle does.
+    spec_ref: "Policy Administration Point > closing paragraph"
+    spec_lines: [339, 339]
+    kind: behaviour
+    components: [engine, revocation]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish a bundle, keep one Engine from receiving it, then stop administration. After the
+      rollout window that Engine refuses high-impact calls and new delegations while the others
+      serve them.
+    security_critical: true

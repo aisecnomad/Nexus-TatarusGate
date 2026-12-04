@@ -1,0 +1,930 @@
+//! JWS compact serialisation (RFC 7515 section 7.1).
+//!
+//! This module moves bytes: it joins and splits the three segments, checks
+//! their encoding and checks the signature. It reads the payload never, and
+//! the header only in [`verify_compact_pinned`], and then only the `alg` and
+//! `crit` members. Which key, which issuer, what expiry: those are decisions
+//! for the caller, made on values this module has verified.
+//!
+//! # Why the algorithm cannot be confused
+//!
+//! The classic JWS attacks let the token choose how it is checked: an `alg`
+//! of `none`, or `HS256` with the public key as the MAC key. Here the header
+//! never chooses. [`verify_compact`] takes a [`PublicKey`], the key's own
+//! algorithm is the only one tried, and the module has no MAC and no
+//! unsigned mode. That function does not read the header at all, so a token
+//! whose header lies about its algorithm still verifies under it, and other
+//! verifiers of the same token will then disagree. Call
+//! [`verify_compact_pinned`], which also requires the authenticated header to
+//! name the key's algorithm, unless the caller has its own header policy.
+//!
+//! # One spelling
+//!
+//! [`split_compact`] accepts a token only in its canonical spelling: three
+//! non-empty segments of unpadded base64url with no stray bits and no
+//! whitespace. Two different strings therefore never decode to the same
+//! token, so a token can be compared, cached or revoked by its text.
+
+use std::fmt;
+
+use serde::Deserialize;
+use serde::de::{Deserializer, Error as _, IgnoredAny, MapAccess, Visitor};
+use serde_json::Value;
+use zeroize::Zeroize;
+
+pub use crate::b64::{
+    Base64Error, b64_decode_strict, b64_encode, b64url_decode_strict, b64url_encode,
+};
+use crate::sig::{PublicKey, SignError, SignatureAlgorithm, SignatureError, Signer};
+
+/// Why a compact JWS could not be made, was malformed or did not verify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum JwsError {
+    /// The token is longer than the limit the caller set.
+    #[error("the token is longer than the limit")]
+    TooLong,
+    /// The token does not have exactly three segments.
+    #[error("the token does not have exactly three segments")]
+    SegmentCount,
+    /// A segment is empty. Unsigned tokens and detached payloads are not
+    /// supported.
+    #[error("a segment of the token is empty")]
+    EmptySegment,
+    /// A segment is not canonical unpadded base64url: it has padding,
+    /// whitespace, a character of another alphabet or stray trailing bits.
+    #[error("a segment of the token is not canonical unpadded base64url")]
+    Encoding,
+    /// The signature does not verify under the key.
+    #[error("the token signature was not accepted: {0}")]
+    Signature(#[from] SignatureError),
+    /// The header is not one JSON object, or it repeats a member this module
+    /// reads. Two parsers that disagree about a repeated `alg` would check
+    /// two different algorithms.
+    #[error("the token header is not a JSON object with each checked member once")]
+    Header,
+    /// The header has no `alg`, it is not a string, or it does not name the
+    /// algorithm of the key the signature was checked with.
+    #[error("the token header does not name the algorithm of the key")]
+    AlgMismatch,
+    /// The header has a `crit` member. This module understands no header
+    /// extension, and RFC 7515 section 4.1.11 says to refuse a token whose
+    /// critical extensions the verifier does not understand.
+    #[error("the token header lists critical extensions this verifier does not understand")]
+    Critical,
+    /// The signer failed.
+    #[error("signing failed: {0}")]
+    Sign(#[from] SignError),
+}
+
+/// Signs a header and a payload and returns the compact serialisation
+/// `base64url(header) "." base64url(payload) "." base64url(signature)`.
+///
+/// `header_json` is used as given. This function does not parse it, so the
+/// caller must make its `alg` member name the signer's algorithm (`ES256`, or
+/// for Ed25519 the name the consumer of the token expects).
+///
+/// # Errors
+/// Returns [`JwsError::EmptySegment`] when the header or the payload is
+/// empty, and [`JwsError::Sign`] when the signer fails.
+pub fn sign_compact(
+    header_json: &[u8],
+    payload: &[u8],
+    signer: &dyn Signer,
+) -> Result<String, JwsError> {
+    if header_json.is_empty() || payload.is_empty() {
+        return Err(JwsError::EmptySegment);
+    }
+    let mut token = b64url_encode(header_json);
+    token.push('.');
+    token.push_str(&b64url_encode(payload));
+    let signature = signer.sign(token.as_bytes())?;
+    if signature.is_empty() {
+        return Err(JwsError::Sign(SignError::Failed));
+    }
+    token.push('.');
+    token.push_str(&b64url_encode(&signature));
+    Ok(token)
+}
+
+/// The decoded parts of a compact JWS whose signature has **not** been
+/// checked.
+///
+/// The accessors say `unverified` because that is what the bytes are: use
+/// them to choose the key (for example by a `kid` in the header) and for
+/// nothing else, then call [`verify_compact`] and read the header and the
+/// payload from the [`VerifiedCompact`] it returns.
+///
+/// A token is a credential. `Debug` prints lengths only, and the bytes are
+/// erased when the value is dropped.
+pub struct CompactParts {
+    header: Vec<u8>,
+    payload: Vec<u8>,
+    signature: Vec<u8>,
+    signing_input: Vec<u8>,
+}
+
+impl CompactParts {
+    /// The decoded header, not yet authenticated.
+    #[must_use]
+    pub fn unverified_header(&self) -> &[u8] {
+        &self.header
+    }
+
+    /// The decoded payload, not yet authenticated.
+    #[must_use]
+    pub fn unverified_payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// The decoded signature. Signature bytes are not an identifier: see the
+    /// note on malleability in [`crate::sig`].
+    #[must_use]
+    pub fn signature(&self) -> &[u8] {
+        &self.signature
+    }
+
+    /// The bytes the signature covers: the first two segments and the dot
+    /// between them, exactly as they appeared in the token.
+    #[must_use]
+    pub fn signing_input(&self) -> &[u8] {
+        &self.signing_input
+    }
+}
+
+impl Drop for CompactParts {
+    fn drop(&mut self) {
+        self.header.zeroize();
+        self.payload.zeroize();
+        self.signature.zeroize();
+        self.signing_input.zeroize();
+    }
+}
+
+impl fmt::Debug for CompactParts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompactParts")
+            .field("header_len", &self.header.len())
+            .field("payload_len", &self.payload.len())
+            .field("signature_len", &self.signature.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Splits a compact JWS into its parts and decodes them.
+///
+/// The token must be at most `max_len` bytes and consist of exactly three
+/// non-empty segments separated by `.`, each canonical unpadded base64url.
+/// The length is checked before anything else, so an oversized token costs
+/// nothing to refuse.
+///
+/// Nothing is authenticated by this function.
+///
+/// # Errors
+/// Returns [`JwsError::TooLong`], [`JwsError::SegmentCount`],
+/// [`JwsError::EmptySegment`] or [`JwsError::Encoding`]. Whitespace anywhere,
+/// including a trailing newline, is an encoding error.
+pub fn split_compact(token: &str, max_len: usize) -> Result<CompactParts, JwsError> {
+    if token.len() > max_len {
+        return Err(JwsError::TooLong);
+    }
+    // Splitting from the right gives the signing input as one piece of the
+    // original text, with no need to join it again.
+    let (signing_input, signature) = token.rsplit_once('.').ok_or(JwsError::SegmentCount)?;
+    let (header, payload) = signing_input
+        .split_once('.')
+        .ok_or(JwsError::SegmentCount)?;
+    if payload.contains('.') {
+        return Err(JwsError::SegmentCount);
+    }
+    if header.is_empty() || payload.is_empty() || signature.is_empty() {
+        return Err(JwsError::EmptySegment);
+    }
+    let decode = |segment: &str| b64url_decode_strict(segment).map_err(|_| JwsError::Encoding);
+    Ok(CompactParts {
+        header: decode(header)?,
+        payload: decode(payload)?,
+        signature: decode(signature)?,
+        signing_input: signing_input.as_bytes().to_vec(),
+    })
+}
+
+/// The header and payload of a compact JWS whose signature has been checked.
+///
+/// A value of this type exists only as the result of [`verify_compact`]. The
+/// bytes are authentic for the key that was used; what they *say* is still
+/// for the caller to parse and judge.
+#[derive(Clone, Copy)]
+pub struct VerifiedCompact<'a> {
+    parts: &'a CompactParts,
+}
+
+impl<'a> VerifiedCompact<'a> {
+    /// The header bytes, authenticated.
+    #[must_use]
+    pub fn header(&self) -> &'a [u8] {
+        &self.parts.header
+    }
+
+    /// The payload bytes, authenticated.
+    #[must_use]
+    pub fn payload(&self) -> &'a [u8] {
+        &self.parts.payload
+    }
+}
+
+impl fmt::Debug for VerifiedCompact<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedCompact")
+            .field("header_len", &self.parts.header.len())
+            .field("payload_len", &self.parts.payload.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Checks the signature of a split token under `key`.
+///
+/// The algorithm is the key's and nothing else: the header is not read. A
+/// token signed with another algorithm, with a MAC, or not at all, does not
+/// verify, whatever its header claims.
+///
+/// # Errors
+/// Returns [`JwsError::Signature`] when the signature has the wrong length
+/// for the key's algorithm or does not verify.
+pub fn verify_compact<'a>(
+    parts: &'a CompactParts,
+    key: &PublicKey,
+) -> Result<VerifiedCompact<'a>, JwsError> {
+    key.verify(&parts.signing_input, &parts.signature)?;
+    Ok(VerifiedCompact { parts })
+}
+
+/// Checks the signature under `key`, and then that the authenticated header
+/// names that key's algorithm.
+///
+/// This is the function to call unless the caller applies its own header
+/// policy. [`verify_compact`] does not read the header, so a token whose
+/// header says `none`, `HS256` or another key's algorithm still verifies
+/// under it; other verifiers of the same token then disagree with this one.
+///
+/// After the signature checks out, the header must be a JSON object in which
+/// `alg` appears once, as a string, spelled exactly as the key's algorithm
+/// is spelled in JOSE (`ES256`; `EdDSA` or `Ed25519`), and which has no
+/// `crit` member. The header is read only after it is authenticated, and it
+/// never chooses the algorithm.
+///
+/// # Errors
+/// [`JwsError::Signature`] first. Then [`JwsError::Header`] for a header that
+/// is not an object or repeats `alg` or `crit`, [`JwsError::AlgMismatch`] for
+/// an `alg` that is missing, not a string or not this key's, and
+/// [`JwsError::Critical`] for a `crit` member.
+pub fn verify_compact_pinned<'a>(
+    parts: &'a CompactParts,
+    key: &PublicKey,
+) -> Result<VerifiedCompact<'a>, JwsError> {
+    let verified = verify_compact(parts, key)?;
+    let facts: HeaderFacts =
+        serde_json::from_slice(verified.header()).map_err(|_| JwsError::Header)?;
+    if facts.critical {
+        return Err(JwsError::Critical);
+    }
+    let names: &[&str] = match key.algorithm() {
+        SignatureAlgorithm::Es256 => &["ES256"],
+        // RFC 8037 registered "EdDSA"; the fully-specified "Ed25519" came
+        // later. The JWK reader accepts both, so this does too.
+        SignatureAlgorithm::Ed25519 => &["EdDSA", "Ed25519"],
+    };
+    match facts.alg {
+        Some(Alg::Text(name)) if names.contains(&name.as_str()) => Ok(verified),
+        _ => Err(JwsError::AlgMismatch),
+    }
+}
+
+/// What this module reads from a header: the `alg` and whether `crit` is
+/// there. A repeated `alg` or `crit` is an error, and a name written with a
+/// JSON escape (the first letter of `alg` as a six-character `u0061` escape)
+/// counts as the plain name, because the key is unescaped before it is
+/// compared.
+struct HeaderFacts {
+    alg: Option<Alg>,
+    critical: bool,
+}
+
+enum Alg {
+    Text(String),
+    NotText,
+}
+
+impl<'de> Deserialize<'de> for HeaderFacts {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Facts;
+
+        impl<'de> Visitor<'de> for Facts {
+            type Value = HeaderFacts;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<HeaderFacts, A::Error> {
+                let mut alg = None;
+                let mut critical = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "alg" => {
+                            if alg.is_some() {
+                                return Err(A::Error::duplicate_field("alg"));
+                            }
+                            alg = Some(match map.next_value::<Value>()? {
+                                Value::String(text) => Alg::Text(text),
+                                Value::Null
+                                | Value::Bool(_)
+                                | Value::Number(_)
+                                | Value::Array(_)
+                                | Value::Object(_) => Alg::NotText,
+                            });
+                        }
+                        "crit" => {
+                            if critical {
+                                return Err(A::Error::duplicate_field("crit"));
+                            }
+                            critical = true;
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(HeaderFacts { alg, critical })
+            }
+        }
+
+        deserializer.deserialize_map(Facts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::mac::{HmacKey, hmac_sha256};
+    use crate::sig::{SignatureAlgorithm, SigningKey};
+
+    const MAX: usize = 4096;
+    const ES256_HEADER: &[u8] = br#"{"alg":"ES256","typ":"JWT"}"#;
+    const EDDSA_HEADER: &[u8] = br#"{"alg":"EdDSA"}"#;
+
+    // RFC 7515 appendix A.3: an ES256 JWS and the key that verifies it.
+    const RFC7515_JWK: &str = r#"{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}"#;
+    const RFC7515_TOKEN: &str = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q";
+    // RFC 8037 appendix A.4: an Ed25519 JWS and its key.
+    const RFC8037_JWK: &str =
+        r#"{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#;
+    const RFC8037_TOKEN: &str = "eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc.hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg";
+
+    fn es256() -> SigningKey {
+        SigningKey::generate(SignatureAlgorithm::Es256).unwrap()
+    }
+
+    fn ed25519() -> SigningKey {
+        SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap()
+    }
+
+    #[test]
+    fn verifies_the_rfc_7515_es256_example() {
+        let key = PublicKey::from_jwk(RFC7515_JWK.as_bytes()).unwrap();
+        let parts = split_compact(RFC7515_TOKEN, MAX).unwrap();
+        assert_eq!(parts.unverified_header(), br#"{"alg":"ES256"}"#);
+        assert_eq!(parts.signature().len(), 64);
+        let verified = verify_compact(&parts, &key).unwrap();
+        assert_eq!(verified.header(), br#"{"alg":"ES256"}"#);
+        assert!(verified.payload().starts_with(br#"{"iss":"joe","#));
+    }
+
+    #[test]
+    fn verifies_the_rfc_8037_ed25519_example() {
+        let key = PublicKey::from_jwk(RFC8037_JWK.as_bytes()).unwrap();
+        let parts = split_compact(RFC8037_TOKEN, MAX).unwrap();
+        let verified = verify_compact(&parts, &key).unwrap();
+        assert_eq!(verified.header(), br#"{"alg":"EdDSA"}"#);
+        assert_eq!(verified.payload(), b"Example of Ed25519 signing");
+    }
+
+    #[test]
+    fn sign_split_verify_round_trip() {
+        for (key, header) in [(es256(), ES256_HEADER), (ed25519(), EDDSA_HEADER)] {
+            let token = sign_compact(header, br#"{"sub":"agent"}"#, &key).unwrap();
+            assert_eq!(token.matches('.').count(), 2);
+            assert!(!token.contains('='));
+            let parts = split_compact(&token, MAX).unwrap();
+            assert_eq!(parts.unverified_header(), header);
+            assert_eq!(parts.unverified_payload(), br#"{"sub":"agent"}"#);
+            let (input, _) = token.rsplit_once('.').unwrap();
+            assert_eq!(parts.signing_input(), input.as_bytes());
+            let verified = verify_compact(&parts, &key.public_key()).unwrap();
+            assert_eq!(verified.header(), header);
+            assert_eq!(verified.payload(), br#"{"sub":"agent"}"#);
+        }
+    }
+
+    // A token that is genuinely signed, with a header that is the only thing
+    // wrong with it. The signature check cannot be what refuses these.
+    fn signed_with_header(key: &SigningKey, header: &[u8]) -> String {
+        sign_compact(header, br#"{"sub":"agent"}"#, key).unwrap()
+    }
+
+    fn pinned(token: &str, key: &SigningKey) -> Result<(), JwsError> {
+        let parts = split_compact(token, MAX).unwrap();
+        verify_compact_pinned(&parts, &key.public_key()).map(|_| ())
+    }
+
+    #[test]
+    fn the_pinned_verifier_accepts_the_rfc_examples_and_both_ed25519_names() {
+        for (jwk, token) in [(RFC7515_JWK, RFC7515_TOKEN), (RFC8037_JWK, RFC8037_TOKEN)] {
+            let key = PublicKey::from_jwk(jwk.as_bytes()).unwrap();
+            let parts = split_compact(token, MAX).unwrap();
+            verify_compact_pinned(&parts, &key).unwrap();
+        }
+        let key = ed25519();
+        for header in [
+            br#"{"alg":"EdDSA"}"#.as_slice(),
+            br#"{"alg":"Ed25519","typ":"JWT"}"#,
+        ] {
+            pinned(&signed_with_header(&key, header), &key).unwrap();
+        }
+        let key = es256();
+        pinned(&signed_with_header(&key, ES256_HEADER), &key).unwrap();
+    }
+
+    #[test]
+    fn the_unpinned_verifier_accepts_a_header_that_lies_and_the_pinned_one_does_not() {
+        // This is the gap the pinned verifier closes: the signature is real,
+        // and the header says the token is something else.
+        let key = es256();
+        let token = signed_with_header(&key, br#"{"alg":"none"}"#);
+        let parts = split_compact(&token, MAX).unwrap();
+        verify_compact(&parts, &key.public_key()).unwrap();
+        assert_eq!(
+            verify_compact_pinned(&parts, &key.public_key()).unwrap_err(),
+            JwsError::AlgMismatch
+        );
+    }
+
+    #[test]
+    fn a_header_that_does_not_name_the_algorithm_of_the_key_is_refused() {
+        let es = es256();
+        let ed = ed25519();
+        let cases: [(&SigningKey, &[u8]); 15] = [
+            (&es, br#"{"alg":"none"}"#),
+            (&es, br#"{"alg":"HS256"}"#),
+            (&es, br#"{"alg":"RS256"}"#),
+            (&es, br#"{"alg":"ES384"}"#),
+            (&es, br#"{"alg":"es256"}"#),
+            (&es, br#"{"alg":"ES256 "}"#),
+            (&es, br#"{"alg":"EdDSA"}"#),
+            (&ed, br#"{"alg":"ES256"}"#),
+            (&ed, br#"{"alg":"eddsa"}"#),
+            (&es, br#"{"typ":"JWT"}"#),
+            (&es, br#"{"alg":null}"#),
+            (&es, br#"{"alg":256}"#),
+            (&es, br#"{"alg":["ES256"]}"#),
+            (&es, br#"{"alg":{"ES256":true}}"#),
+            (&es, br#"{"alg":""}"#),
+        ];
+        for (key, header) in cases {
+            assert_eq!(
+                pinned(&signed_with_header(key, header), key).unwrap_err(),
+                JwsError::AlgMismatch,
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
+    }
+
+    // The second `alg` is written as a JSON escape: the backslash is `\x5c`
+    // so that this file holds the six characters of the escape and not the
+    // letter they stand for. A test that sent plain `alg` twice would pass
+    // for the wrong reason, so the guard test below checks for the backslash.
+    const ESCAPED_ALG_SECOND: &[u8] = b"{\"alg\":\"ES256\",\"\x5cu0061lg\":\"none\"}";
+    const ESCAPED_ALG_FIRST: &[u8] = b"{\"\x5cu0061lg\":\"none\",\"alg\":\"ES256\"}";
+
+    #[test]
+    fn the_escaped_cases_really_contain_an_escape() {
+        for header in [ESCAPED_ALG_FIRST, ESCAPED_ALG_SECOND] {
+            assert!(
+                header.contains(&b'\\'),
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_alg_is_refused_whichever_comes_first_and_however_it_is_spelled() {
+        // A verifier that keeps the first member and one that keeps the last
+        // would check different algorithms, so neither order is accepted.
+        let key = es256();
+        for header in [
+            br#"{"alg":"ES256","alg":"none"}"#.as_slice(),
+            br#"{"alg":"none","alg":"ES256"}"#,
+            br#"{"alg":"ES256","alg":"ES256"}"#,
+            ESCAPED_ALG_SECOND,
+            ESCAPED_ALG_FIRST,
+        ] {
+            assert_eq!(
+                pinned(&signed_with_header(&key, header), &key).unwrap_err(),
+                JwsError::Header,
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_that_is_not_one_json_object_is_refused() {
+        let key = es256();
+        for header in [
+            br#"["ES256"]"#.as_slice(),
+            br#""ES256""#,
+            b"ES256",
+            b"null",
+            b"42",
+            br#"{"alg":"ES256"} {"alg":"ES256"}"#,
+            br#"{"alg":"ES256"}x"#,
+            br#"{"alg":"ES256""#,
+            b"{ }x",
+        ] {
+            assert_eq!(
+                pinned(&signed_with_header(&key, header), &key).unwrap_err(),
+                JwsError::Header,
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
+    }
+
+    #[test]
+    fn a_critical_extension_list_is_refused_even_when_it_is_empty_or_null() {
+        let key = es256();
+        for header in [
+            br#"{"alg":"ES256","crit":["exp"],"exp":1}"#.as_slice(),
+            br#"{"alg":"ES256","crit":[]}"#,
+            br#"{"alg":"ES256","crit":null}"#,
+            br#"{"crit":["b64"],"alg":"ES256","b64":false}"#,
+        ] {
+            assert_eq!(
+                pinned(&signed_with_header(&key, header), &key).unwrap_err(),
+                JwsError::Critical,
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
+        assert_eq!(
+            pinned(
+                &signed_with_header(&key, br#"{"alg":"ES256","crit":[],"crit":[]}"#),
+                &key
+            )
+            .unwrap_err(),
+            JwsError::Header
+        );
+    }
+
+    #[test]
+    fn the_pinned_verifier_checks_the_signature_before_it_reads_the_header() {
+        // A forged header changes the signing input, so the signature is what
+        // fails, and an unauthenticated header is never parsed for an answer.
+        let key = es256();
+        let token = signed_with_header(&key, ES256_HEADER);
+        let (_, rest) = token.split_once('.').unwrap();
+        let forged = format!("{}.{rest}", b64url_encode(br#"{"alg":"none"}"#));
+        assert_eq!(
+            pinned(&forged, &key).unwrap_err(),
+            JwsError::Signature(SignatureError::Invalid)
+        );
+        assert_eq!(
+            pinned(&token, &es256()).unwrap_err(),
+            JwsError::Signature(SignatureError::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_token_does_not_verify_under_another_key() {
+        let token = sign_compact(ES256_HEADER, b"payload", &es256()).unwrap();
+        let parts = split_compact(&token, MAX).unwrap();
+        assert_eq!(
+            verify_compact(&parts, &es256().public_key()).unwrap_err(),
+            JwsError::Signature(SignatureError::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_changed_header_or_payload_does_not_verify() {
+        let key = es256();
+        let token = sign_compact(ES256_HEADER, br#"{"admin":false}"#, &key).unwrap();
+        let mut segments = token.split('.');
+        let (header, payload, signature) = (
+            segments.next().unwrap(),
+            segments.next().unwrap(),
+            segments.next().unwrap(),
+        );
+        let forged_payload = b64url_encode(br#"{"admin":true}"#);
+        let forged_header = b64url_encode(br#"{"alg":"ES256","typ":"at+jwt"}"#);
+        for forged in [
+            format!("{header}.{forged_payload}.{signature}"),
+            format!("{forged_header}.{payload}.{signature}"),
+        ] {
+            let parts = split_compact(&forged, MAX).unwrap();
+            assert_eq!(
+                verify_compact(&parts, &key.public_key()).unwrap_err(),
+                JwsError::Signature(SignatureError::Invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn four_segments_and_fewer_than_three_are_refused() {
+        for token in [
+            "",
+            "abcd",
+            "abcd.abcd",
+            "abcd.abcd.abcd.abcd",
+            "abcd.abcd.abcd.abcd.abcd",
+            "abcd.abcd.abcd.",
+            ".abcd.abcd.abcd",
+        ] {
+            assert_eq!(
+                split_compact(token, MAX).unwrap_err(),
+                JwsError::SegmentCount,
+                "{token:?}"
+            );
+        }
+        let jwe_shaped = format!("{RFC7515_TOKEN}.abcd.abcd");
+        assert_eq!(
+            split_compact(&jwe_shaped, MAX).unwrap_err(),
+            JwsError::SegmentCount
+        );
+    }
+
+    #[test]
+    fn empty_segments_are_refused() {
+        for token in [
+            "..",
+            "abcd..abcd",
+            ".abcd.abcd",
+            "abcd.abcd.",
+            "abcd..",
+            "..abcd",
+        ] {
+            assert_eq!(
+                split_compact(token, MAX).unwrap_err(),
+                JwsError::EmptySegment,
+                "{token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unsigned_token_is_refused_whatever_its_header_says() {
+        let header = b64url_encode(br#"{"alg":"none"}"#);
+        let payload = b64url_encode(br#"{"admin":true}"#);
+        assert_eq!(
+            split_compact(&format!("{header}.{payload}."), MAX).unwrap_err(),
+            JwsError::EmptySegment
+        );
+        assert_eq!(
+            split_compact(&format!("{header}.{payload}"), MAX).unwrap_err(),
+            JwsError::SegmentCount
+        );
+    }
+
+    #[test]
+    fn padding_is_refused_in_every_segment() {
+        // "YQ" is "a"; "YQ==" is the padded spelling.
+        for token in [
+            "YQ==.YWJj.YWJj",
+            "YWJj.YQ==.YWJj",
+            "YWJj.YWJj.YQ==",
+            "YWJj.YWJj.YWI=",
+        ] {
+            assert_eq!(
+                split_compact(token, MAX).unwrap_err(),
+                JwsError::Encoding,
+                "{token:?}"
+            );
+        }
+        split_compact("YQ.YWJj.YWI", MAX).unwrap();
+    }
+
+    #[test]
+    fn non_canonical_trailing_bits_are_refused_in_every_segment() {
+        // "YQ" and "YR" would both decode to "a" in a lenient decoder: the
+        // last four bits of 'R' are not zero.
+        for token in [
+            "YR.YWJj.YWJj",
+            "YWJj.YR.YWJj",
+            "YWJj.YWJj.YR",
+            "YWJj.YWJj.YWJ",
+        ] {
+            assert_eq!(
+                split_compact(token, MAX).unwrap_err(),
+                JwsError::Encoding,
+                "{token:?}"
+            );
+        }
+        // A real token with only the last signature character changed in
+        // its unused bits is a second spelling of the same token: refused.
+        let (rest, _) = RFC8037_TOKEN.split_at(RFC8037_TOKEN.len() - 1);
+        assert!(RFC8037_TOKEN.ends_with('g'));
+        assert_eq!(
+            split_compact(&format!("{rest}h"), MAX).unwrap_err(),
+            JwsError::Encoding
+        );
+    }
+
+    #[test]
+    fn whitespace_is_refused_anywhere() {
+        for token in [
+            " YWJj.YWJj.YWJj",
+            "YWJj.YWJj.YWJj ",
+            "YWJj.YWJj.YWJj\n",
+            "YWJj.YWJj.YWJj\r\n",
+            "YWJj .YWJj.YWJj",
+            "YWJj. YWJj.YWJj",
+            "YW\tJj.YWJj.YWJj",
+            "YWJj.YW\nJj.YWJj",
+            "YWJj.YWJj.YW Jj",
+        ] {
+            assert_eq!(
+                split_compact(token, MAX).unwrap_err(),
+                JwsError::Encoding,
+                "{token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn characters_of_the_standard_alphabet_are_refused() {
+        for token in ["YW+j.YWJj.YWJj", "YWJj.YW/j.YWJj", "YWJj.YWJj.YW+/"] {
+            assert_eq!(split_compact(token, MAX).unwrap_err(), JwsError::Encoding);
+        }
+        split_compact("YW-j.YW_j.YW-_", MAX).unwrap();
+    }
+
+    #[test]
+    fn a_token_over_the_size_limit_is_refused_before_anything_else() {
+        let len = RFC7515_TOKEN.len();
+        split_compact(RFC7515_TOKEN, len).unwrap();
+        assert_eq!(
+            split_compact(RFC7515_TOKEN, len - 1).unwrap_err(),
+            JwsError::TooLong
+        );
+        assert_eq!(
+            split_compact(RFC7515_TOKEN, 0).unwrap_err(),
+            JwsError::TooLong
+        );
+        // The length is checked first: this is also malformed in every
+        // other way.
+        let garbage = " . . . . ".repeat(1000);
+        assert_eq!(split_compact(&garbage, 100).unwrap_err(), JwsError::TooLong);
+    }
+
+    #[test]
+    fn the_algorithm_is_the_keys_and_the_header_cannot_change_it() {
+        let es = es256();
+        let ed = ed25519();
+
+        // A header that lies about the algorithm changes nothing: the token
+        // verifies under the key that signed it and under no other.
+        let token = sign_compact(EDDSA_HEADER, b"payload", &es).unwrap();
+        let parts = split_compact(&token, MAX).unwrap();
+        verify_compact(&parts, &es.public_key()).unwrap();
+        assert_eq!(
+            verify_compact(&parts, &ed.public_key()).unwrap_err(),
+            JwsError::Signature(SignatureError::Invalid)
+        );
+
+        // The classic confusion attack: "HS256" with the public key as the
+        // MAC key. There is no MAC verification to fall into; the 32-byte
+        // tag is simply not a signature.
+        for public in [es.public_key(), ed.public_key()] {
+            let header = b64url_encode(br#"{"alg":"HS256"}"#);
+            let payload = b64url_encode(br#"{"admin":true}"#);
+            let input = format!("{header}.{payload}");
+            for mac_key in [public.as_bytes().to_vec(), public.to_spki_der()] {
+                let mac_key = HmacKey::from_bytes_for_test(&mac_key);
+                let tag = b64url_encode(&hmac_sha256(&mac_key, input.as_bytes()));
+                let parts = split_compact(&format!("{input}.{tag}"), MAX).unwrap();
+                assert_eq!(
+                    verify_compact(&parts, &public).unwrap_err(),
+                    JwsError::Signature(SignatureError::InvalidLength)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_der_signature_in_a_token_is_refused() {
+        // RFC 7518 section 3.4 requires r || s. A DER signature in a token is
+        // a different spelling and is not accepted.
+        use crate::sig::testkeys::{P256_POINT, P256_SIG_DER};
+        let key =
+            PublicKey::from_bytes(SignatureAlgorithm::Es256, &hex::decode(P256_POINT).unwrap())
+                .unwrap();
+        let der = b64url_encode(&hex::decode(P256_SIG_DER).unwrap());
+        let parts = split_compact(&format!("YWJj.YWJj.{der}"), MAX).unwrap();
+        assert_eq!(
+            verify_compact(&parts, &key).unwrap_err(),
+            JwsError::Signature(SignatureError::InvalidLength)
+        );
+    }
+
+    /// A signer that claims success and returns no signature.
+    struct EmptySigner(SigningKey);
+
+    impl Signer for EmptySigner {
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.0.algorithm()
+        }
+        fn key_id(&self) -> tatarus_core::KeyId {
+            self.0.key_id()
+        }
+        fn public_key(&self) -> PublicKey {
+            self.0.public_key()
+        }
+        fn sign(&self, _message: &[u8]) -> Result<Vec<u8>, SignError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn a_signer_that_returns_no_signature_does_not_yield_a_token() {
+        assert_eq!(
+            sign_compact(b"{}", b"{}", &EmptySigner(es256())),
+            Err(JwsError::Sign(SignError::Failed))
+        );
+    }
+
+    #[test]
+    fn signing_refuses_an_empty_header_or_payload() {
+        let key = ed25519();
+        assert_eq!(
+            sign_compact(b"", b"payload", &key).unwrap_err(),
+            JwsError::EmptySegment
+        );
+        assert_eq!(
+            sign_compact(EDDSA_HEADER, b"", &key).unwrap_err(),
+            JwsError::EmptySegment
+        );
+    }
+
+    #[test]
+    fn debug_of_the_parts_shows_lengths_and_no_token_bytes() {
+        let parts = split_compact(RFC7515_TOKEN, MAX).unwrap();
+        let verified = verify_compact(
+            &parts,
+            &PublicKey::from_jwk(RFC7515_JWK.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let shown = format!("{parts:?} {parts:#?} {verified:?}");
+        assert!(shown.contains("payload_len"));
+        for segment in RFC7515_TOKEN.split('.') {
+            assert!(!shown.contains(segment));
+        }
+        assert!(!shown.contains("joe"));
+        assert!(!shown.contains(&hex::encode(parts.signature())));
+        assert!(!shown.contains(&hex::encode(&parts.unverified_payload()[..8])));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn any_header_and_payload_round_trip(
+            header in proptest::collection::vec(any::<u8>(), 1..80),
+            payload in proptest::collection::vec(any::<u8>(), 1..300),
+            ed in any::<bool>(),
+        ) {
+            let key = if ed { ed25519() } else { es256() };
+            let token = sign_compact(&header, &payload, &key).unwrap();
+            let parts = split_compact(&token, token.len()).unwrap();
+            let verified = verify_compact(&parts, &key.public_key()).unwrap();
+            prop_assert_eq!(verified.header(), header.as_slice());
+            prop_assert_eq!(verified.payload(), payload.as_slice());
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn splitting_never_panics_and_accepts_only_canonical_text(token in "[A-Za-z0-9_.= +/-]{0,60}") {
+            if let Ok(parts) = split_compact(&token, 60) {
+                let rebuilt = format!(
+                    "{}.{}.{}",
+                    b64url_encode(parts.unverified_header()),
+                    b64url_encode(parts.unverified_payload()),
+                    b64url_encode(parts.signature()),
+                );
+                prop_assert_eq!(rebuilt, token);
+            }
+        }
+    }
+}

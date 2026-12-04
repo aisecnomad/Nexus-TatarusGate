@@ -1,0 +1,54 @@
+# cargo-deny policy. Every dependency is supply-chain surface: this file
+# fixes which licences, sources and duplicate versions are acceptable.
+# Run: cargo deny check   (CI job "supply-chain")
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisories fail the build; unmaintained crates are reported for
+# direct workspace dependencies.
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+confidence-threshold = 0.93
+# Permissive licences only. This list was derived from `cargo metadata` over
+# the locked tree (188 third-party crates) on 2026-12-03.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies inside the workspace are not wildcards.
+allow-wildcard-paths = true
+# One cryptography provider (aws-lc-rs, through tatarus-crypto and rustls; ADR-2)
+# and no ambient trust: the configured trust bundle is the only root. None of
+# these is in the build graph today; the bans keep it that way. Proposed and
+# tested by session 015EESHw (#1, comment 7396935390).
+deny = [
+    { crate = "ring", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
+    { crate = "openssl", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
+    { crate = "openssl-sys", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
+    { crate = "native-tls", reason = "one cryptography provider: aws-lc-rs (ADR-2)" },
+    { crate = "rustls-native-certs", reason = "ambient trust: the trust bundle is the only root" },
+    { crate = "webpki-roots", reason = "ambient trust: the trust bundle is the only root" },
+    { crate = "reqwest", reason = "brings its own TLS, proxy and redirect behaviour" },
+]
+
+[sources]
+# crates.io only: no git dependencies, no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

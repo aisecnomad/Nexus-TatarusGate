@@ -1,0 +1,491 @@
+//! The replica server: the three endpoints a Receipt WAL replica offers on
+//! the internal network.
+//!
+//! - `POST /v1/wal/records` stores one signed statement.
+//! - `GET /v1/wal/records?after=<position>&limit=<n>` reads records back.
+//! - `GET /v1/wal/health` reports the replica's state.
+//!
+//! # Who the caller is
+//!
+//! The caller is the SPIFFE ID, and pod instance, of the certificate it
+//! proved on the mutual TLS connection (Architecture specification,
+//! "Identity and trust"). No header and no member of a body names a caller:
+//! headers that claim an identity are removed before the request is read,
+//! and the message types have no member for one.
+//!
+//! # What a replica stores
+//!
+//! "A replica never stores a statement it cannot attribute." A record is
+//! stored only if all of these hold, checked in this order, cheapest first:
+//!
+//! 1. the caller is an authorised writer, and may write this kind of
+//!    statement, judged from the payload type before any payload is read;
+//! 2. the envelope has exactly one signature and a payload of a size a
+//!    statement can have;
+//! 3. the node certificate chain verifies against the pinned trust roots at
+//!    the replica's own clock, and certifies a node audit key for the
+//!    caller's own SPIFFE ID (and pod instance, if the certificate names
+//!    one);
+//! 4. the signature verifies under that key, the payload is a canonical
+//!    statement of the kind the payload type names, the statement names the
+//!    caller as its writer where it names one, and a high-impact statement
+//!    is not signed under evaluation custody;
+//! 5. the statement's time is within a minute of the replica's clock;
+//! 6. the replica holds no contradicting statement (record 0010).
+//!
+//! The answer is sent after the record is on disk.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Method, Request, Response};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use tatarus_canon::parse_as;
+use tatarus_core::{Clock, Reason, Refusal, SpiffeId, Stage, UnixMillis};
+use tatarus_net::{
+    BodyError, PeerIdentity, ServerLimits, ServerTls, ShutdownReport, read_limited_within,
+    strip_untrusted_headers,
+};
+use tatarus_trust::{TrustRoots, verify_node_chain};
+use tokio::net::TcpListener;
+use tokio::time::Instant;
+
+use crate::record::{RecordError, WalRecord};
+use crate::statement::StatementKind;
+use crate::store::{MAX_PAGE_RECORDS, StoreError, StoreOpenReport, WalStore};
+use crate::wire::{
+    AppendAck, AppendRequest, HEALTH_PATH, HealthReport, MAX_REQUEST_BYTES, RECORDS_PATH,
+    REQUEST_LIMITS, ReadResponse, WireRecord, ok_response, refusal_response,
+};
+
+/// How far a statement's own time may be from the replica's clock. A writer
+/// stamps a statement when it writes it, and it is sent at once, so a
+/// statement far from now is a clock that is wrong or a statement that is
+/// being replayed under a key that has since been replaced.
+pub const MAX_STATEMENT_SKEW: Duration = Duration::from_secs(60);
+
+/// How many records a read returns when it does not say.
+const DEFAULT_READ_LIMIT: usize = 100;
+
+/// Who may use a replica, and for what. Deny by default.
+///
+/// A writer is granted the kinds of statement it may write: the Engine's
+/// node writes intents and outcomes, the Token Service's writes mint records
+/// and approval uses, and the Revocation service's writes its acceptances. A
+/// node whose key is stolen then cannot forge the records of another
+/// service.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WalAccess {
+    writers: BTreeMap<SpiffeId, BTreeSet<StatementKind>>,
+    readers: BTreeSet<SpiffeId>,
+}
+
+impl WalAccess {
+    /// Nobody may do anything.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lets `workload` write statements of `kinds`. Calling it again for
+    /// the same workload adds kinds.
+    #[must_use]
+    pub fn allow_writer(
+        mut self,
+        workload: SpiffeId,
+        kinds: impl IntoIterator<Item = StatementKind>,
+    ) -> Self {
+        self.writers.entry(workload).or_default().extend(kinds);
+        self
+    }
+
+    /// Lets `workload` read records.
+    #[must_use]
+    pub fn allow_reader(mut self, workload: SpiffeId) -> Self {
+        self.readers.insert(workload);
+        self
+    }
+
+    /// Whether `workload` may write a statement of `kind`.
+    #[must_use]
+    pub fn may_write(&self, workload: &SpiffeId, kind: StatementKind) -> bool {
+        self.writers
+            .get(workload)
+            .is_some_and(|kinds| kinds.contains(&kind))
+    }
+
+    /// Whether `workload` may read records.
+    #[must_use]
+    pub fn may_read(&self, workload: &SpiffeId) -> bool {
+        self.readers.contains(workload)
+    }
+
+    /// Whether `workload` may write at least one kind of statement.
+    #[must_use]
+    pub fn is_writer(&self, workload: &SpiffeId) -> bool {
+        self.writers
+            .get(workload)
+            .is_some_and(|kinds| !kinds.is_empty())
+    }
+
+    /// Whether `workload` may ask for the health report: any workload that
+    /// may write or read.
+    #[must_use]
+    pub fn may_see_health(&self, workload: &SpiffeId) -> bool {
+        self.may_read(workload) || self.is_writer(workload)
+    }
+}
+
+/// Everything a replica needs besides its store and its TLS configuration.
+#[derive(Debug, Clone)]
+pub struct ReplicaConfig {
+    /// This replica's own SPIFFE ID, named in every acknowledgement.
+    pub identity: SpiffeId,
+    /// Who may write and read.
+    pub access: WalAccess,
+    /// The pinned trust roots node certificate chains are verified against.
+    pub roots: Arc<TrustRoots>,
+    /// The clock the replica judges certificates and statement times by.
+    pub clock: Arc<dyn Clock>,
+    /// The limits on connections and requests.
+    pub limits: ServerLimits,
+}
+
+impl ReplicaConfig {
+    /// Limits for a replica: the defaults of the server, with a request
+    /// timeout of five seconds. A write that has not finished then is a
+    /// disk that is failing, and the writer's quorum has long moved on.
+    #[must_use]
+    pub fn default_limits() -> ServerLimits {
+        ServerLimits {
+            request_timeout: Duration::from_secs(5),
+            ..ServerLimits::default()
+        }
+    }
+}
+
+struct State {
+    store: WalStore,
+    config: ReplicaConfig,
+    dropped_bytes_at_open: u64,
+}
+
+/// Serves the replica on `listener` until `shutdown` resolves.
+///
+/// `opened` is the report of the store's opening; the replica repeats its
+/// dropped byte count in its health report. Connections are authenticated
+/// and limited by [`tatarus_net::serve`]. When it cannot decide, an endpoint
+/// answers with a refusal and stores nothing.
+pub async fn serve<S>(
+    listener: TcpListener,
+    tls: ServerTls,
+    store: WalStore,
+    opened: StoreOpenReport,
+    config: ReplicaConfig,
+    shutdown: S,
+) -> ShutdownReport
+where
+    S: Future<Output = ()>,
+{
+    let limits = config.limits;
+    let state = Arc::new(State {
+        store,
+        config,
+        dropped_bytes_at_open: opened.log.dropped_bytes,
+    });
+    let handler = move |request: Request<Incoming>, peer: Arc<PeerIdentity>| {
+        let state = state.clone();
+        async move { handle(&state, request, &peer).await }
+    };
+    tatarus_net::serve(listener, tls, limits, handler, shutdown).await
+}
+
+fn refuse(reason: Reason, stage: Stage) -> Response<Full<Bytes>> {
+    refusal_response(&Refusal::new(reason, stage))
+}
+
+async fn handle(
+    state: &State,
+    mut request: Request<Incoming>,
+    peer: &PeerIdentity,
+) -> Response<Full<Bytes>> {
+    // Nothing in a header names a caller; a header that claims to is dropped
+    // before anything can read it.
+    strip_untrusted_headers(request.headers_mut(), &[]);
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let access = &state.config.access;
+    let caller = peer.spiffe_id();
+    match (&method, path.as_str()) {
+        (&Method::POST, RECORDS_PATH) => {
+            // The caller must be a writer of something before its body is
+            // read. Which kinds is judged once the payload type is known.
+            if !access.is_writer(caller) {
+                tracing::debug!("refused a write from a workload that is not a writer");
+                return refuse(Reason::RouteForbidden, Stage::Admit);
+            }
+            append(state, request, peer).await
+        }
+        (&Method::GET, RECORDS_PATH) => {
+            if !access.may_read(caller) {
+                tracing::debug!("refused a read from a workload that is not a reader");
+                return refuse(Reason::RouteForbidden, Stage::Admit);
+            }
+            read(state, &request).await
+        }
+        (&Method::GET, HEALTH_PATH) => {
+            if !access.may_see_health(caller) {
+                return refuse(Reason::RouteForbidden, Stage::Admit);
+            }
+            health(state)
+        }
+        _ => refuse(Reason::UnsupportedOperation, Stage::Validate),
+    }
+}
+
+fn health(state: &State) -> Response<Full<Bytes>> {
+    if state.store.is_poisoned() {
+        // A replica that cannot write is down: a load balancer and a
+        // monitor must see that, and the quorum client counts it as such.
+        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
+    }
+    ok_response(&HealthReport {
+        replica: state.config.identity.clone(),
+        last_position: state.store.last_position(),
+        dropped_bytes_at_open: state.dropped_bytes_at_open,
+        conflicts_refused: state.store.conflicts_refused(),
+    })
+}
+
+/// Reads the body and the one statement it holds, and attributes it.
+async fn append(
+    state: &State,
+    request: Request<Incoming>,
+    peer: &PeerIdentity,
+) -> Response<Full<Bytes>> {
+    let deadline = Instant::now()
+        .checked_add(state.config.limits.request_timeout)
+        .unwrap_or_else(Instant::now);
+    let body = match read_limited_within(request.into_body(), MAX_REQUEST_BYTES, deadline).await {
+        Ok(body) => body,
+        Err(BodyError::TooLarge { .. }) => return refuse(Reason::TooLarge, Stage::Validate),
+        Err(BodyError::Read(_) | BodyError::DeadlineExceeded) => {
+            return refuse(Reason::MalformedRequest, Stage::Validate);
+        }
+    };
+    let parsed: AppendRequest = match parse_as(&body, &REQUEST_LIMITS) {
+        Ok(parsed) => parsed,
+        Err(_) => return refuse(Reason::MalformedRequest, Stage::Validate),
+    };
+
+    // The payload type is judged before the payload is read, and before any
+    // signature is checked: a writer is refused for a kind it has no grant
+    // for without costing the replica a verification.
+    let record = match WalRecord::from_envelope(parsed.envelope) {
+        Ok(record) => record,
+        Err(error) => return refuse(error.reason(), Stage::Validate),
+    };
+    let caller = peer.spiffe_id();
+    if !state.config.access.may_write(caller, record.kind()) {
+        tracing::debug!(kind = %record.kind(), "refused a statement of a kind the caller may not write");
+        return refuse(Reason::RouteForbidden, Stage::Admit);
+    }
+
+    let now = state.config.clock.now();
+    let key = match verify_node_chain(&parsed.node_chain, &state.config.roots, now) {
+        Ok(key) => key,
+        Err(_) => return refuse(Reason::Unauthenticated, Stage::Authenticate),
+    };
+    // The key must be the caller's: its certificate names the SPIFFE ID of
+    // the connection, and the pod instance too where the certificate names
+    // one. A key certified for another workload proves nothing about this
+    // one, however valid it is.
+    if key.subject() != caller {
+        tracing::debug!("refused a statement signed by a key certified for another workload");
+        return refuse(Reason::Unauthenticated, Stage::Authenticate);
+    }
+    if let Some(pod) = key.pod_uid()
+        && peer.pod_uid() != Some(pod)
+    {
+        tracing::debug!("refused a statement signed by a key certified for another pod");
+        return refuse(Reason::Unauthenticated, Stage::Authenticate);
+    }
+
+    let verified = match record.with_chain(Arc::new(parsed.node_chain)).verify(&key) {
+        Ok(verified) => verified,
+        Err(error) => {
+            tracing::debug!(%error, "refused a statement that did not verify");
+            let stage = match error {
+                RecordError::EvaluationCustody => Stage::Dispatch,
+                RecordError::Statement(_) | RecordError::Malformed => Stage::Validate,
+                RecordError::UnknownPayloadType
+                | RecordError::PayloadTooLarge
+                | RecordError::SignatureCount
+                | RecordError::Encode
+                | RecordError::Chain(_)
+                | RecordError::WrongKeyClass
+                | RecordError::WrongAlgorithm
+                | RecordError::UnknownKey
+                | RecordError::BadSignature
+                | RecordError::NodeMismatch
+                | RecordError::OutsideKeyWindow => Stage::Authenticate,
+            };
+            return refuse(error.reason(), stage);
+        }
+    };
+
+    if skewed(verified.statement().time(), now) {
+        tracing::debug!("refused a statement whose time is far from the replica's clock");
+        return refuse(Reason::MalformedRequest, Stage::Validate);
+    }
+
+    match state.store.append(&verified).await {
+        Ok(appended) => ok_response(&AppendAck {
+            digest: verified.digest(),
+            replica: state.config.identity.clone(),
+            position: appended.position,
+        }),
+        Err(error) => {
+            match &error {
+                StoreError::Conflict { kind } => {
+                    // The digest is a hash and safe to log; it lets an
+                    // operator find both statements.
+                    tracing::warn!(%kind, digest = %verified.digest().to_hex(), "refused a statement that contradicts one already stored");
+                }
+                StoreError::Log(_)
+                | StoreError::NoChain
+                | StoreError::TooLarge
+                | StoreError::Encode
+                | StoreError::Damaged { .. } => {
+                    tracing::error!(%error, "could not store a verified statement");
+                }
+            }
+            refuse(error.reason(), Stage::Dispatch)
+        }
+    }
+}
+
+fn skewed(time: UnixMillis, now: UnixMillis) -> bool {
+    time.abs_diff(now) > MAX_STATEMENT_SKEW
+}
+
+async fn read(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes>> {
+    let Some((after, limit)) = parse_read_query(request.uri().query()) else {
+        return refuse(Reason::MalformedRequest, Stage::Validate);
+    };
+    let page = match state.store.read_after(after, limit).await {
+        Ok(page) => page,
+        Err(error) => {
+            tracing::error!(%error, "could not read the log");
+            return refuse(error.reason(), Stage::Dispatch);
+        }
+    };
+    let mut records = Vec::with_capacity(page.records.len());
+    for stored in &page.records {
+        // Every stored record carries its chain; one that does not is not
+        // something this replica wrote.
+        match WireRecord::of(stored) {
+            Some(wire) => records.push(wire),
+            None => return refuse(Reason::RecordUnavailable, Stage::Dispatch),
+        }
+    }
+    ok_response(&ReadResponse {
+        records,
+        next_after: page.next_after,
+        last_position: page.last_position,
+    })
+}
+
+/// Reads `after` and `limit` from a query string, and nothing else.
+///
+/// Both are plain decimal numbers. A repeated name, an unknown name, a sign,
+/// an empty value or a `limit` of zero or above [`MAX_PAGE_RECORDS`] is
+/// refused rather than corrected, so that a caller's mistake is not turned
+/// into a different read.
+fn parse_read_query(query: Option<&str>) -> Option<(u64, usize)> {
+    let mut after: Option<u64> = None;
+    let mut limit: Option<usize> = None;
+    for pair in query
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+    {
+        let (name, value) = pair.split_once('=')?;
+        if value.is_empty() || value.len() > 20 || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        match name {
+            "after" if after.is_none() => after = Some(value.parse().ok()?),
+            "limit" if limit.is_none() => limit = Some(value.parse().ok()?),
+            _ => return None,
+        }
+    }
+    let limit = limit.unwrap_or(DEFAULT_READ_LIMIT);
+    if limit == 0 || limit > MAX_PAGE_RECORDS {
+        return None;
+    }
+    Some((after.unwrap_or(0), limit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_query_with_both_numbers_is_read() {
+        assert_eq!(parse_read_query(Some("after=7&limit=20")), Some((7, 20)));
+        assert_eq!(parse_read_query(Some("limit=20&after=7")), Some((7, 20)));
+    }
+
+    #[test]
+    fn a_query_without_numbers_reads_from_the_start_with_the_default_limit() {
+        assert_eq!(parse_read_query(None), Some((0, DEFAULT_READ_LIMIT)));
+        assert_eq!(parse_read_query(Some("")), Some((0, DEFAULT_READ_LIMIT)));
+    }
+
+    #[test]
+    fn a_query_that_is_not_exactly_the_two_numbers_is_refused() {
+        for query in [
+            "after=-1",
+            "after=+1",
+            "after=",
+            "after=1&after=2",
+            "limit=0",
+            "limit=501",
+            "limit=1.5",
+            "after=0x10",
+            "after=1&unknown=2",
+            "after",
+            "after=99999999999999999999999",
+        ] {
+            assert_eq!(parse_read_query(Some(query)), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn the_largest_page_is_allowed() {
+        assert_eq!(
+            parse_read_query(Some("limit=500")),
+            Some((0, MAX_PAGE_RECORDS))
+        );
+    }
+
+    #[test]
+    fn a_statement_a_minute_from_now_is_accepted_and_one_beyond_is_not() {
+        let now = UnixMillis(1_800_000_000_000);
+        assert!(!skewed(now.plus(MAX_STATEMENT_SKEW), now));
+        assert!(!skewed(now.minus(MAX_STATEMENT_SKEW), now));
+        assert!(skewed(
+            now.plus(MAX_STATEMENT_SKEW + Duration::from_millis(1)),
+            now
+        ));
+        assert!(skewed(
+            now.minus(MAX_STATEMENT_SKEW + Duration::from_millis(1)),
+            now
+        ));
+    }
+}

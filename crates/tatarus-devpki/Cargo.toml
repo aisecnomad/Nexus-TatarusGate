@@ -1,0 +1,23 @@
+[package]
+name = "tatarus-devpki"
+description = "Development-only certificate authority that issues SPIFFE-style workload certificates for evaluation and tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+rcgen.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+x509-parser.workspace = true
+
+[lints]
+workspace = true

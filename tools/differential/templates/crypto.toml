@@ -1,0 +1,14 @@
+[package]
+name = "diffcrypto"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+mine = { package = "tatarus-crypto", path = "@REPO@/crates/tatarus-crypto" }
+core_ = { package = "tatarus-core", path = "@REPO@/crates/tatarus-core" }
+theirs = { package = "theirs-crypto", path = "theirs" }
+aws-lc-rs = "=1.19.0"
+hex = "=0.4.3"
+
+[workspace]
