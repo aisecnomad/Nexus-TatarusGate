@@ -1,0 +1,2252 @@
+schema_version: 1
+section: "Human approval"
+prefix: "APR"
+spec_lines: [833, 999]
+issues:
+  - id: "APR-Q1"
+    description: >-
+      The Clocks, Throughput and other tables give defaults but no setting names (the Delegation section names
+      settings such as rootsPerUserHour; this section names none). The specification elsewhere refers to a
+      "Configuration reference" tab, which is not part of the converted document and is the likely home of the
+      names, the units and the permitted ranges.
+    spec_lines: [945, 982]
+    impact: >-
+      An implementer cannot name the configuration keys for ticket lifetimes, challenge freshness, the per-tree,
+      per-agent, per-user, per-team and per-group limits, or say whether each is tunable per route, per tenant
+      or globally. The register therefore keys the tunables by the specification's own row labels.
+  - id: "APR-Q2"
+    description: >-
+      Several thresholds are named but not valued: "repeated denials suspend the tree" (no count, window,
+      resume path or finding), "actions above a threshold need a second person" (no threshold, no unit, no
+      statement of where it is configured), "the expired or shed share crosses a threshold", "arrivals leave
+      their normal band" (no definition of the band or how it is learned), "one source accounts for most of a
+      queue" (no fraction), and "decisions made faster than a person can read the page" (no duration or
+      reading-speed model).
+    spec_lines: [866, 986]
+    impact: >-
+      The flood-suspension rule, the second-approver rule, the approval-pressure alert and the fast-decision
+      flag cannot be implemented or tested at an exact boundary until the numbers and windows are fixed. The
+      same denial rule is raised as DEL-Q3 in the Delegation section.
+  - id: "APR-Q3"
+    description: >-
+      The keyed code is described as eight characters of a MAC over H under a key only the Token Service holds,
+      and the compare-mode code as "derived from H". The text does not give the MAC algorithm, the character
+      alphabet, the truncation, how the compare-mode code differs from the keyed code, key rotation or storage,
+      the limit on wrong-code attempts per ticket, or what happens to a ticket after a wrong code.
+    spec_lines: [865, 927]
+    impact: >-
+      The code cannot be implemented interoperably or tested for guessing resistance (an eight-character code
+      with unlimited attempts is the weak point of entry mode). Whether the compare-mode code could leak
+      the keyed code is also undecided.
+  - id: "APR-Q4"
+    description: >-
+      Step 6 says that "for the classes named below" the approver also types the code, and entry mode is
+      mandatory for financial transactions, destructive calls and calls needing a second approver. Compare
+      mode is described only as a mode a policy may use. The text never says which mode applies to a held call
+      outside those classes when policy is silent, so the default (compare, entry or no code) is undefined.
+    spec_lines: [869, 925]
+    impact: >-
+      A held call that is not financial, destructive or second-approver cannot be given a defined code mode
+      until the default is stated. The decision receipt records a code mode, so the value set must also be fixed.
+  - id: "APR-Q5"
+    description: >-
+      The text says "Where the action class needs one" (step 2, and the preview digest in H) and later lists
+      production database or filesystem changes and financial transactions as the cases where a Registry entry
+      must name a preview tool, a preview capability or previewSupported false. It does not say whether code
+      execution or an external sink needs a preview. It also does not say what value stands in H for the
+      preview digest when a backend declares previewSupported: false.
+    spec_lines: [861, 931]
+    impact: >-
+      The set of action classes that need a preview, and the canonical form of H when no preview exists, are
+      not fixed, so two implementations can compute different H for the same request.
+  - id: "APR-Q6"
+    description: >-
+      The preview is compared in two places: step 7 (the Engine runs the preview again on retry) and the
+      Preview and change control list (the gateway re-runs it at dispatch and compares digests). The text does
+      not say whether these are one check or two, nor what the node does when the second check fails after the
+      first one passed.
+    spec_lines: [871, 935]
+    impact: >-
+      The number of preview calls per approval and the behaviour on a mismatch at dispatch (deny, re-ticket,
+      or an unknown outcome) cannot be decided.
+  - id: "APR-Q7"
+    description: >-
+      The point at which the challenge is minted and the assertion is verified is not pinned. The Token Service
+      "mints the challenge" and "verifies every assertion and marks it used", and an assertion is "marked used
+      at the mint", but the text does not say whether the challenge is minted when the signing page loads or
+      when the ticket is created, whether the assertion is verified when the approver submits it or only at the
+      mint on retry, or how a two-approver ticket collects and holds the first assertion for up to 30 minutes
+      while each challenge is valid for 5 minutes. H includes the ticket expiry, which then has to be fixed at
+      registration.
+    spec_lines: [845, 951]
+    impact: >-
+      The state machine of a ticket (created, challenged, signed, minted, used, expired) and the storage of
+      pending assertions cannot be specified exactly.
+  - id: "APR-Q8"
+    description: >-
+      Wire formats are incomplete. For older MCP revisions and A2A the text says only "a refusal that carries
+      the ticket and an approval link", with no status code, error code or body. The refusal for approver_unavailable,
+      the denial when a preview digest differs, the HTTP shape of the pause on non-MCP routes that use the
+      X-Tatarus-Approval-Ticket header, and the error code for a ticket that has expired, been used or been
+      voided are not given. The JSON-RPC code -32080 is specified for approval_pending_group; the coordination
+      ledger for this repository reports that MCP revision 2026-07-28 may reserve -32020 to -32099 for the MCP
+      specification itself (reported there, not verified here).
+    spec_lines: [863, 906]
+    impact: >-
+      Callers cannot implement the retry contract against these cases, and the -32080 code may need to move
+      if the MCP reservation is confirmed.
+  - id: "APR-Q9"
+    description: >-
+      Duplicate suppression says a request "identical" to a pending one joins it and one identical to a request
+      denied in the last 15 minutes is denied without asking. H includes a ticket nonce and expiry, so two
+      requests never share H. The text does not say what identity is compared (the canonical request, the
+      arguments after inspection, with or without the idempotency key), whether "joins it" adds a second
+      ticket, shares the first approver's signature (which would break the rule that each ticket is signed on
+      its own) or only shares the notice, or whether the 15-minute denied window counts a denial by the
+      approver, by policy or by expiry.
+    spec_lines: [980, 981]
+    impact: >-
+      The deduplication key and the effect on tickets and signatures are undecided, which affects whether a
+      joined request can run on an approval given to another request.
+  - id: "APR-Q10"
+    description: >-
+      Pending tickets per approver group are capped at 10, beyond which "the lowest lane is refused" with 503
+      and Retry-After. The text does not say whether the cap applies across all lanes together, which lane is
+      the lowest (presumably batch), what happens to a request in a higher lane when the group is at 10, or the
+      Retry-After value.
+    spec_lines: [978, 979]
+    impact: >-
+      Admission behaviour at the cap cannot be implemented or tested exactly.
+  - id: "APR-Q11"
+    description: >-
+      The section depends on material defined elsewhere in the document or not included in it: the platform
+      floor and which calls it holds, the meaning of "destructive" (see also DEL-Q4), "the rules that hold the
+      call", linked roots (Delegation), Delegation rule 11 and the token that carries H, the Registry entry
+      fields previewTool, x-tatarus-preview and previewSupported (no schema here), the data-zone and
+      unattested-input definitions used on the signing page, the governance loop that "can quarantine that
+      agent", the Operations schedule for approver drills, the deployment record in which each IdP adapter
+      states how soon a group removal takes effect, and the threat model. The Control matrix tab (acceptance
+      tests and the phase each gates) and the Configuration reference tab are not included.
+    spec_lines: [835, 998]
+    impact: >-
+      Acceptance scenarios for approval, the exact configuration schema and the cross-section behaviours listed
+      cannot be fixed from this section alone.
+  - id: "APR-Q12"
+    description: >-
+      The signing page is said to show the "source of each value with every data zone that value was found in"
+      and to mark values that arrived "as pasted or unattested input". Which sources and zones are displayed,
+      how a value spanning several zones is rendered, and what the fixed label for a deep-path finding says
+      (the text names only the conditions not aligned and unsure) are not specified. The page also says it
+      shows the key arguments and the target, but the text does not say how oversized or binary arguments are
+      shown or truncated.
+    spec_lines: [867, 867]
+    impact: >-
+      The fixed display template cannot be built or tested for exactness, and a truncation rule is a security
+      decision for display integrity that is undecided.
+
+requirements:
+  - id: "APR-001"
+    title: "A held call pauses until a human approves the exact request on a channel the agent cannot write to"
+    statement: >-
+      When policy holds a call for approval, the call does not proceed until a human has approved the exact
+      request. The approval is collected over a channel that the agent cannot write to.
+    spec_ref: "Human approval > introduction"
+    spec_lines: [835, 835]
+    kind: invariant
+    components: [engine, token-service, approval-verifier, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit a call that policy holds. Retry it repeatedly without approval, and attempt to approve it from the
+      agent's own credentials and tool channels: the backend never receives the call and no approval is recorded.
+      Approve it through the signing page and the call runs once.
+    security_critical: true
+
+  - id: "APR-002"
+    title: "Every destructive call and every taint-flagged call is held for approval"
+    statement: >-
+      The set of calls that policy holds for approval includes every destructive call and every call that
+      the taint rules flag.
+    spec_ref: "Human approval > introduction"
+    spec_lines: [835, 835]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Send one call to a tool whose Registry effect is destructive, and one call on a delegation tree whose
+      taint flags make the taint rules flag it. Both return a pause signal with an approval_ticket_id and neither
+      reaches the backend before approval.
+    security_critical: true
+    notes: "What counts as destructive is open (see APR-Q11 and DEL-Q4)."
+
+  - id: "APR-003"
+    title: "An approval is a WebAuthn signature over a digest of the request"
+    statement: >-
+      An approval is a WebAuthn signature made over a digest of the request. Nothing that is not such a
+      signature counts as an approval.
+    spec_ref: "Human approval > introduction"
+    spec_lines: [837, 837]
+    kind: invariant
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Present to the Token Service an approval in any other form (a bare yes, a chat reply, a signature that
+      is not a WebAuthn assertion, an assertion over a different digest): the Token Service refuses to mint.
+      A valid WebAuthn assertion over H is accepted.
+    security_critical: true
+
+  - id: "APR-004"
+    title: "An authenticator signature proves that a person signed, not what the person saw"
+    statement: >-
+      The specification states that an authenticator shows no transaction text, so the signature proves that
+      a person signed and not what that person saw. No requirement may rely on the signature alone to show
+      informed consent.
+    spec_ref: "Human approval > introduction"
+    spec_lines: [837, 837]
+    kind: claim
+    components: [approval-verifier, token-service, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the product documentation and the approval design record: no text claims that a WebAuthn
+      signature on its own proves the approver saw the request, and the four trust measures
+      (APR-063 to APR-070) are cited as the basis for what the approver saw.
+    security_critical: false
+
+  - id: "APR-005"
+    title: "The design binds the signature to the request and makes the approver's view independent of any one component"
+    statement: >-
+      The approval design has two jobs. It binds the signature to the request, and it makes what the approver
+      sees independent of any single component.
+    spec_ref: "Human approval > introduction"
+    spec_lines: [837, 837]
+    kind: invariant
+    components: [approval-verifier, token-service, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Compromise each of the Token Service display data, the Approval Verifier and the Approval Broker in turn
+      in a test rig. For each one, show that at least one independent account of the request (the notice, the
+      browser dialog for payments, or the digest check at the mint) contradicts a falsified display and the
+      approval is not minted.
+    security_critical: true
+
+  - id: "APR-006"
+    title: "The Token Service stores each ticket with the canonical request, preview, H, holding rules and approvers"
+    statement: >-
+      The Token Service stores each approval ticket. A stored ticket contains the canonical request and its
+      preview, the digest H, the rules that hold the request and the approvers.
+    spec_ref: "Human approval > Who does what > Token Service"
+    spec_lines: [845, 845]
+    kind: interface
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register a ticket and read it back from the Token Service store: it contains the canonical request, the
+      preview, H, the rule identifiers that hold the call and the approver list, and nothing the Verifier
+      could alter.
+    security_critical: true
+
+  - id: "APR-007"
+    title: "The Token Service mints the challenge"
+    statement: >-
+      The Token Service mints the WebAuthn challenge for a ticket. No other component mints one.
+    spec_ref: "Human approval > Who does what > Token Service"
+    spec_lines: [845, 846]
+    kind: behaviour
+    components: [token-service, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Have the Approval Verifier, the Approval Broker and a test client attempt to obtain a challenge for a
+      ticket by any path other than the Token Service: all fail. Present an assertion whose challenge the Token
+      Service did not issue: it is refused.
+    security_critical: true
+
+  - id: "APR-008"
+    title: "The Token Service sends each approver an independent notice"
+    statement: >-
+      The Token Service itself sends each approver a notice, independently of the Approval Broker.
+    spec_ref: "Human approval > Who does what > Token Service"
+    spec_lines: [845, 845]
+    kind: behaviour
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register a ticket with the Approval Broker disabled: each listed approver still receives a notice sent
+      by the Token Service.
+    security_critical: true
+
+  - id: "APR-009"
+    title: "The Token Service verifies every assertion and marks it used"
+    statement: >-
+      The Token Service verifies every assertion that is offered for a ticket and marks each accepted assertion
+      as used.
+    spec_ref: "Human approval > Who does what > Token Service"
+    spec_lines: [845, 845]
+    kind: behaviour
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit a valid assertion, then submit the same assertion again: the second submission is refused. Submit
+      a tampered assertion: it is refused.
+    security_critical: true
+
+  - id: "APR-010"
+    title: "The Token Service holds no approver key and cannot sign for a person"
+    statement: >-
+      The Token Service holds no approver private key and cannot sign on behalf of a person.
+    spec_ref: "Human approval > Who does what > Token Service"
+    spec_lines: [845, 845]
+    kind: invariant
+    components: [token-service, key-manager]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the Token Service key inventory and its key-manager grants: no approver credential private key
+      exists, and the Token Service has no operation that produces a WebAuthn assertion.
+    security_critical: true
+
+  - id: "APR-011"
+    title: "The Approval Verifier serves the only page on the relying-party origin and runs the ceremony"
+    statement: >-
+      The Approval Verifier serves the signing page, which is the only page on the WebAuthn relying-party
+      origin. It reads the ticket from the Token Service and runs the WebAuthn ceremony.
+    spec_ref: "Human approval > Who does what > Approval Verifier"
+    spec_lines: [846, 846]
+    kind: behaviour
+    components: [approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Enumerate every path served on the relying-party origin: only the signing page and its ceremony
+      endpoints exist. The page loads a ticket by reading it from the Token Service.
+    security_critical: true
+
+  - id: "APR-012"
+    title: "The Approval Verifier cannot write a ticket, pick the request or mint a challenge"
+    statement: >-
+      The Approval Verifier cannot write a ticket, cannot choose which request is approved and cannot mint
+      a challenge.
+    spec_ref: "Human approval > Who does what > Approval Verifier"
+    spec_lines: [846, 846]
+    kind: invariant
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Using the Verifier's workload identity, call the Token Service ticket-write and challenge-mint
+      operations: both are refused. The Verifier's credentials grant read access to tickets only.
+    security_critical: true
+
+  - id: "APR-013"
+    title: "The Approval Broker routes tickets to people"
+    statement: >-
+      The Approval Broker routes tickets to people through queues, rotas, reminders, escalation and chat or
+      email links.
+    spec_ref: "Human approval > Who does what > Approval Broker"
+    spec_lines: [847, 847]
+    kind: behaviour
+    components: [approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register a ticket and observe that the Broker queues it, notifies the on-duty approvers, sends a reminder
+      and escalates it per the rota, each as a chat or email link to the signing page.
+    security_critical: false
+
+  - id: "APR-014"
+    title: "The Approval Broker cannot obtain a signature because it runs on a different origin"
+    statement: >-
+      The Approval Broker cannot obtain a signature. It runs on a different origin from the Approval Verifier,
+      and a browser will not let that origin request an assertion scoped to the Verifier's origin.
+    spec_ref: "Human approval > Who does what > Approval Broker"
+    spec_lines: [847, 847]
+    kind: invariant
+    components: [approval-broker, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Host the Broker on its own origin and have a page there call the WebAuthn API with the Verifier's
+      relying-party ID: the browser refuses. Confirm the Broker and the Verifier do not share an origin.
+    security_critical: true
+
+  - id: "APR-015"
+    title: "No single component of the three can produce an approval alone"
+    statement: >-
+      The Token Service, the Approval Verifier and the Approval Broker share the work, and no one of the three
+      can produce an approval alone.
+    spec_ref: "Human approval > Who does what"
+    spec_lines: [841, 841]
+    kind: invariant
+    components: [token-service, approval-verifier, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For each of the three components, fully compromise it in a test rig and attempt to cause the mint of a
+      token carrying H for a ticket no approver signed: no token is minted.
+    security_critical: true
+
+  - id: "APR-016"
+    title: "The Approval Verifier is one static template and one ceremony, with its own identity and origin"
+    statement: >-
+      The Approval Verifier is deliberately small. It consists of one static template and one ceremony. It has
+      its own workload identity and its own origin, and it has no dependency on the Approval Broker.
+    spec_ref: "Human approval > Who does what"
+    spec_lines: [849, 849]
+    kind: deployment
+    components: [approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the Verifier build: it serves one static template, has a distinct SPIFFE identity and origin, and
+      starts and completes a ceremony with the Approval Broker stopped.
+    security_critical: true
+
+  - id: "APR-017"
+    title: "Authenticators are enrolled at the Verifier's origin after phishing-resistant IdP sign-in"
+    statement: >-
+      Authenticators are enrolled at the Approval Verifier's origin, and enrolment follows a phishing-resistant
+      sign-in at the IdP.
+    spec_ref: "Human approval > Who does what"
+    spec_lines: [849, 849]
+    kind: process
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Attempt enrolment with a password-only IdP session: enrolment is refused. Attempt enrolment from another
+      origin: the browser refuses it. Enrol with a phishing-resistant sign-in at the Verifier's origin: it
+      succeeds.
+    security_critical: true
+
+  - id: "APR-018"
+    title: "Each approver public key is recorded in the Registry under a second administrator's signature"
+    statement: >-
+      Each approver public key is recorded in the Registry, and the entry carries the signature of a second
+      administrator.
+    spec_ref: "Human approval > Who does what"
+    spec_lines: [849, 849]
+    kind: process
+    components: [registry, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Attempt to record an approver public key signed by only one administrator: the Registry refuses it.
+      Record one with a second administrator's signature: it is accepted and the Token Service accepts
+      assertions under that key.
+    security_critical: true
+
+  - id: "APR-019"
+    title: "The Broker only delivers a link; the displayed request comes from the Token Service and Verifier"
+    statement: >-
+      The Approval Broker only delivers a link. The request the approver reads comes from the Token Service
+      and the Approval Verifier, and the signature is made at the Verifier's origin.
+    spec_ref: "Human approval > The flow"
+    spec_lines: [857, 857]
+    kind: invariant
+    components: [approval-broker, approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Modify the request text carried in a Broker message: the signing page and the notice are unchanged
+      because both are derived from the Token Service ticket.
+    security_critical: true
+
+  - id: "APR-020"
+    title: "On hold the Engine re-evaluates as if every hold were satisfied and denies at once on a deny"
+    statement: >-
+      When policy returns require approval (step 1, Hold), the Engine first evaluates the request again as if
+      every hold were satisfied. If the answer would still be a deny, the Engine denies at once and creates no
+      ticket.
+    spec_ref: "Human approval > The flow > 1 Hold"
+    spec_lines: [859, 859]
+    kind: behaviour
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Send a request that policy holds for approval and that a separate rule denies independently of the hold:
+      the response is an immediate deny and no ticket is registered. Send one whose only obstacle is the
+      hold: a ticket is registered.
+    security_critical: true
+
+  - id: "APR-021"
+    title: "The Engine calls the tool's read-only preview under the caller's identity where the class needs one"
+    statement: >-
+      Where the action class needs a preview (step 2), the Engine calls the tool's paired read-only preview
+      under the caller's identity and receives the records matched and the paths resolved, with their versions.
+    spec_ref: "Human approval > The flow > 2 Preview"
+    spec_lines: [861, 861]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a production-database change: the preview call reaches the paired preview tool with the caller's
+      delegated token (not a service account), and the response lists matched record identifiers with versions.
+    security_critical: true
+    notes: "Which classes need a preview is open (APR-Q5)."
+
+  - id: "APR-022"
+    title: "The Engine computes H and registers a ticket with the canonical request as it will be sent"
+    statement: >-
+      The Engine computes H and registers a ticket at the Token Service. The ticket carries the canonical
+      request exactly as it will be sent, after inspection, together with its preview.
+    spec_ref: "Human approval > The flow > 3 Ticket"
+    spec_lines: [863, 863]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call whose arguments are redacted by inspection: the ticket's canonical request is the redacted
+      form that will be dispatched, and the stored H equals the digest computed over it.
+    security_critical: true
+
+  - id: "APR-023"
+    title: "The caller gets approval_ticket_id in the protocol's own pause signal and no connection is held open"
+    statement: >-
+      The caller receives an approval_ticket_id in the protocol's own pause signal. No connection is held open
+      while the ticket waits.
+    spec_ref: "Human approval > The flow > 3 Ticket"
+    spec_lines: [863, 863]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call and observe that the response returns immediately with an approval_ticket_id in the pause
+      signal for the protocol in use, and that the gateway holds no open upstream or client connection for the
+      ticket while it is pending.
+    security_critical: false
+
+  - id: "APR-024"
+    title: "The Approval Broker places the ticket in a lane and notifies the approvers on duty"
+    statement: >-
+      The Approval Broker places the ticket in a lane and notifies the approvers who are on duty (step 4,
+      Routing).
+    spec_ref: "Human approval > The flow > 4 Routing"
+    spec_lines: [865, 865]
+    kind: behaviour
+    components: [approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register a ticket during a rota's hours: it appears in the matching lane and a link notification goes
+      to the approvers on duty and to nobody else.
+    security_critical: false
+
+  - id: "APR-025"
+    title: "The Token Service's notice carries tool, target, key arguments and an eight-character code"
+    statement: >-
+      Separately from the Broker, the Token Service sends each approver its own notice that names the tool,
+      the target and the key arguments, and carries an eight-character code.
+    spec_ref: "Human approval > The flow > 4 Routing"
+    spec_lines: [865, 865]
+    kind: interface
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Register a ticket and capture the notice for each approver: it states the raw tool name, the target and
+      the key arguments from the ticket, and an eight-character code.
+    security_critical: true
+
+  - id: "APR-026"
+    title: "The signing page shows tool, target and arguments in a fixed template with real values and sources"
+    statement: >-
+      The signing page shows the raw tool name, the target and the arguments in a fixed template. It shows the
+      real values, the names of the records they refer to, and the source of each value with every data zone
+      in which that value was found.
+    spec_ref: "Human approval > The flow > 5 Display"
+    spec_lines: [867, 867]
+    kind: behaviour
+    components: [approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Load the page for a ticket whose value appears in two data zones: the page shows the raw tool name, the
+      target, each argument value, the record names and both zones for that value, in the same template for
+      every ticket.
+    security_critical: true
+
+  - id: "APR-027"
+    title: "The signing page marks pasted or unattested values and shows the tree's taint flags"
+    statement: >-
+      The signing page marks any value that arrived as pasted or unattested input, and it shows the taint
+      flags of the delegation tree.
+    spec_ref: "Human approval > The flow > 5 Display"
+    spec_lines: [867, 867]
+    kind: behaviour
+    components: [approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call with one pasted argument on a tainted tree: the page marks that argument as pasted or
+      unattested and lists the tree's taint flags.
+    security_critical: true
+
+  - id: "APR-028"
+    title: "Where a cumulative limit applies the page shows the running total and the total after this call"
+    statement: >-
+      Where a cumulative limit applies, the signing page shows the running total and what this call would
+      bring it to.
+    spec_ref: "Human approval > The flow > 5 Display"
+    spec_lines: [867, 867]
+    kind: behaviour
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a payment on a route with a cumulative limit with a running total of N: the page shows N and N plus
+      the amount of this call.
+    security_critical: true
+
+  - id: "APR-029"
+    title: "The signing page shows the preview or says that the backend offers none"
+    statement: >-
+      The signing page shows the preview, or states that the backend offers none.
+    spec_ref: "Human approval > The flow > 5 Display"
+    spec_lines: [867, 867]
+    kind: behaviour
+    components: [approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Load the page for a ticket with a preview and for one whose tool declares previewSupported: false: the
+      first shows the preview, the second states that the backend offers no preview.
+    security_critical: true
+
+  - id: "APR-030"
+    title: "A deep-path finding shows only as a fixed label, and only when not aligned or unsure"
+    statement: >-
+      A deep-path finding appears on the signing page only when the verdict is not aligned or unsure, and only
+      as a fixed label. The auditor's own text is never shown.
+    spec_ref: "Human approval > The flow > 5 Display"
+    spec_lines: [867, 867]
+    kind: behaviour
+    components: [approval-verifier, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Hold calls whose deep-path verdicts are aligned, not aligned and unsure, and whose auditor output contains
+      a distinctive string: the aligned case shows no finding, the other two show only the fixed label, and the
+      distinctive string appears nowhere on the page.
+    security_critical: true
+    notes: "Phase 3b because the deep-path auditor ships in Phase 3b; the display rule is an approval rule."
+
+  - id: "APR-031"
+    title: "The approver signs with a WebAuthn assertion that requires user verification"
+    statement: >-
+      The approver signs with a WebAuthn assertion that requires user verification (step 6).
+    spec_ref: "Human approval > The flow > 6 Signature"
+    spec_lines: [869, 869]
+    kind: behaviour
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit an assertion whose authenticator data does not carry the user-verified flag: the Token Service
+      refuses it. One with the user-verified flag is accepted.
+    security_critical: true
+
+  - id: "APR-032"
+    title: "The challenge derives from a fresh random value and H and must be used within 5 minutes of page load"
+    statement: >-
+      The challenge is derived from a fresh random value and H, and it must be used within 5 minutes of the
+      signing page loading.
+    spec_ref: "Human approval > The flow > 6 Signature"
+    spec_lines: [869, 869]
+    kind: limit
+    components: [token-service, approval-verifier]
+    phase: "3a"
+    edition: core
+    tunables:
+      challengeFreshness: "5 minutes from page load"
+    verification: >-
+      Obtain two challenges for the same ticket: they differ. Sign within 5 minutes of load and the assertion is
+      accepted. Sign after more than 5 minutes: it is refused.
+    security_critical: true
+    notes: "Same figure as APR-088 (Clocks table)."
+
+  - id: "APR-033"
+    title: "For the entry-mode classes the approver also types the code from the notice"
+    statement: >-
+      For the classes that require entry mode, the approver also types the code from the notice when signing.
+    spec_ref: "Human approval > The flow > 6 Signature"
+    spec_lines: [869, 869]
+    kind: behaviour
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a financial transaction and sign with no code, a wrong code and the right code: only the right code
+      leads to a mint.
+    security_critical: true
+
+  - id: "APR-034"
+    title: "On retry the node re-checks the token, the revocation list and policy and re-runs the preview"
+    statement: >-
+      When the caller retries with the ticket (step 7), the node checks the token, the revocation list and
+      policy again, and the Engine runs the preview again.
+    spec_ref: "Human approval > The flow > 7 Retry"
+    spec_lines: [871, 871]
+    kind: behaviour
+    components: [pep, engine, revocation]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve a ticket, then revoke the token's transaction (or change policy to deny) before the retry: the
+      retry is denied. Observe that a preview call is made at retry time.
+    security_critical: true
+
+  - id: "APR-035"
+    title: "A preview digest that differs from the one in H voids the approval and the call is denied"
+    statement: >-
+      If the preview's digest at retry differs from the one in H, the approval is void and the call is denied.
+    spec_ref: "Human approval > The flow > 7 Retry"
+    spec_lines: [871, 871]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve a ticket, then change a row the preview covers before the retry: the retry is denied, the
+      approval cannot be used again and no token is minted.
+    security_critical: true
+
+  - id: "APR-036"
+    title: "The Token Service verifies assertions against the Registry key and mints the token carrying H"
+    statement: >-
+      The Token Service verifies each assertion against the approver's public key in the Registry and mints
+      the token that carries H (Delegation rule 11). Where a third-party credential is involved, the Token Vault
+      releases the credential against H instead.
+    spec_ref: "Human approval > The flow > 8 Mint and run"
+    spec_lines: [873, 873]
+    kind: behaviour
+    components: [token-service, vault, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit an assertion signed by a key that is not the Registry's key for that approver: no token is minted
+      and no credential is released. Submit a valid one: the token carries H, or the Vault releases the
+      credential.
+    security_critical: true
+
+  - id: "APR-037"
+    title: "The node executes the stored request once, byte for byte, with its original idempotency key"
+    statement: >-
+      After the mint, the node executes the stored request once, byte for byte, with the request's original
+      idempotency key.
+    spec_ref: "Human approval > The flow > 8 Mint and run"
+    spec_lines: [873, 873]
+    kind: invariant
+    components: [pep, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve a ticket and capture the bytes sent to the backend: they equal the ticket's canonical request and
+      carry the original idempotency key. Retry with the ticket again: the backend sees no second execution.
+    security_critical: true
+
+  - id: "APR-038"
+    title: "The decision receipt records approver, time, H, preview digest and code mode"
+    statement: >-
+      The decision receipt records who approved, when, H, the preview digest and the code mode (step 9).
+    spec_ref: "Human approval > The flow > 9 Record"
+    spec_lines: [875, 875]
+    kind: behaviour
+    components: [engine, token-service, audit-ledger]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Complete an approval and read the signed receipt: it contains the approver identity, the approval
+      time, H, the preview digest and the code mode used.
+    security_critical: true
+
+  - id: "APR-039"
+    title: "Assertions are kept with the approval record for 400 days"
+    statement: >-
+      The WebAuthn assertions are kept with the approval record for 400 days.
+    spec_ref: "Human approval > The flow > 9 Record"
+    spec_lines: [875, 875]
+    kind: limit
+    components: [token-service, audit-ledger]
+    phase: "3a"
+    edition: core
+    tunables:
+      assertionRetention: "400 days"
+    verification: >-
+      Inspect retention settings and the stored record: the assertions are retrievable with the approval
+      record for 400 days after the approval and are not purged before that.
+    security_critical: true
+
+  - id: "APR-040"
+    title: "The retry never rebuilds the request"
+    statement: >-
+      The retry never rebuilds the request. The node dispatches the stored request, so a model or an SDK
+      that regenerates whitespace or an idempotency key on retry does not cause a false mismatch.
+    spec_ref: "Human approval > The flow"
+    spec_lines: [877, 877]
+    kind: invariant
+    components: [pep, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Retry an approved ticket with a body whose whitespace and idempotency key differ from the original: the
+      node dispatches the stored request unchanged and raises no mismatch.
+    security_critical: true
+
+  - id: "APR-041"
+    title: "The ticket travels in _meta.tatarus.approvalTicketId or X-Tatarus-Approval-Ticket; sub, actor, txn must match"
+    statement: >-
+      The caller passes the ticket in the field _meta.tatarus.approvalTicketId or in the header
+      X-Tatarus-Approval-Ticket. The node checks that sub, the actor and txn of the retry match those of the
+      ticket.
+    spec_ref: "Human approval > The flow"
+    spec_lines: [877, 877]
+    kind: interface
+    components: [pep, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Retry with the ticket in each location: both are accepted. Retry with a ticket created for another sub,
+      another actor chain or another txn: each is refused.
+    security_critical: true
+
+  - id: "APR-042"
+    title: "H is a SHA-256 digest over the RFC 8785 canonical JSON of the approved request fields"
+    statement: >-
+      H is a SHA-256 digest over the canonical JSON (RFC 8785) of the fields listed in the following
+      requirements (the tool, the arguments, the idempotency key, the target and identity, the policy and
+      rules, the ticket nonce and expiry, and the preview digest).
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [881, 881]
+    kind: interface
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Compute H over a reference ticket with an independent RFC 8785 and SHA-256 implementation and compare it
+      with the Engine's and the Token Service's values: they are byte-identical.
+    security_critical: true
+
+  - id: "APR-043"
+    title: "H covers the tool name and the digest of its pinned definition"
+    statement: >-
+      H covers the tool name and the digest of the tool's pinned definition.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [883, 883]
+    kind: interface
+    components: [engine, token-service, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Change the pinned definition digest of the tool and recompute H: it changes.
+    security_critical: true
+
+  - id: "APR-044"
+    title: "H covers the final arguments after inspection and any redaction"
+    statement: >-
+      H covers the final arguments, that is, the arguments after inspection and any redaction.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [885, 885]
+    kind: interface
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Change one argument byte after redaction and recompute H: it changes. Show that H is computed over the
+      redacted arguments and not over the raw model output.
+    security_critical: true
+
+  - id: "APR-045"
+    title: "H covers the idempotency key where one is required"
+    statement: >-
+      H covers the idempotency key where the call requires one.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [887, 887]
+    kind: interface
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For a call that requires an idempotency key, change the key and recompute H: it changes.
+    security_critical: true
+
+  - id: "APR-046"
+    title: "H covers the target"
+    statement: >-
+      H covers the target of the call.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [889, 889]
+    kind: interface
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Change the target and recompute H: it changes.
+    security_critical: true
+
+  - id: "APR-047"
+    title: "H covers sub, the actor chain and txn"
+    statement: >-
+      H covers sub, the actor chain and txn.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [889, 889]
+    kind: interface
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Change sub, then one actor in the chain, then txn, and recompute H each time: it changes each time.
+    security_critical: true
+
+  - id: "APR-048"
+    title: "H covers the policy version and the rules that hold the call"
+    statement: >-
+      H covers the policy version and the rules that hold the call.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [891, 891]
+    kind: interface
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Change the policy version, then the set of holding rules, and recompute H each time: it changes each
+      time.
+    security_critical: true
+
+  - id: "APR-049"
+    title: "H covers the ticket's nonce and expiry"
+    statement: >-
+      H covers the ticket's nonce and its expiry.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [893, 893]
+    kind: interface
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Create two tickets for the same request: their nonces differ and so do their values of H. Change the
+      expiry and recompute H: it changes.
+    security_critical: true
+
+  - id: "APR-050"
+    title: "H covers the preview digest where the class needs a preview"
+    statement: >-
+      H covers the digest of the preview where the action class needs one.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [895, 895]
+    kind: interface
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For a class that needs a preview, change one row version in the preview and recompute H: it changes.
+    security_critical: true
+    notes: "The value used when no preview exists is open (APR-Q5)."
+
+  - id: "APR-051"
+    title: "The Engine recomputes H before it treats an approval as a fact for policy"
+    statement: >-
+      The Engine recomputes H before it accepts an approval as a fact for policy.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [897, 897]
+    kind: behaviour
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Present the Engine an approval record whose stored H does not match the H it computes from the request:
+      the Engine does not treat the call as approved.
+    security_critical: true
+
+  - id: "APR-052"
+    title: "The Token Service recomputes H at the mint"
+    statement: >-
+      The Token Service recomputes H at the mint instead of using a value supplied by another component.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [897, 897]
+    kind: behaviour
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Alter the ticket's stored request after signing so its recomputed H differs from the signed H: the mint
+      is refused.
+    security_critical: true
+
+  - id: "APR-053"
+    title: "The Token Vault recomputes H at release where no token or call handle carries it"
+    statement: >-
+      Where no token or call handle carries H, the Token Vault recomputes H at the moment it releases a
+      credential.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [897, 897]
+    kind: behaviour
+    components: [vault]
+    phase: "4"
+    edition: core
+    verification: >-
+      Ask the Vault to release a credential for a held call with no H-carrying token and a request whose
+      recomputed H does not match the approval: the Vault refuses.
+    security_critical: true
+    notes: "Phase 4 because the native Token Vault ships in Phase 4; external vault adapters from Phase 2 are expected to meet the same rule."
+
+  - id: "APR-054"
+    title: "No component takes another component's word on H"
+    statement: >-
+      The Engine, the Token Service and the Token Vault each recompute H themselves, and none of them takes
+      another component's word for it.
+    spec_ref: "Human approval > What the approver signs"
+    spec_lines: [897, 897]
+    kind: invariant
+    components: [engine, token-service, vault]
+    phase: "3a"
+    edition: core
+    verification: >-
+      In a rig where one component is made to report a false H, show that each of the other two recomputes
+      and rejects the mismatch.
+    security_critical: true
+
+  - id: "APR-055"
+    title: "MCP 2026-07-28 with an approving user in sub gets an input-required result with URL-mode elicitation"
+    statement: >-
+      When the user in sub may approve, on MCP revision 2026-07-28, the caller receives an input-required
+      result that carries a URL-mode elicitation.
+    spec_ref: "Human approval > Pause signals"
+    spec_lines: [903, 903]
+    kind: interface
+    components: [pep, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call by the user's own policy on an MCP 2026-07-28 session: the result is input-required with a
+      URL-mode elicitation pointing at the signing page and carrying the approval_ticket_id.
+    security_critical: false
+
+  - id: "APR-056"
+    title: "MCP 2025-11-25 with an approving user in sub gets the URL-elicitation-required error -32042"
+    statement: >-
+      When the user in sub may approve, on MCP revision 2025-11-25, the caller receives the
+      URL-elicitation-required error with code -32042.
+    spec_ref: "Human approval > Pause signals"
+    spec_lines: [904, 904]
+    kind: interface
+    components: [pep, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call on an MCP 2025-11-25 session where the user in sub may approve: the JSON-RPC error code is
+      -32042 and it carries the elicitation URL.
+    security_critical: false
+
+  - id: "APR-057"
+    title: "A group-named hold returns -32080 approval_pending_group with ticket, group and poll_after_ms"
+    statement: >-
+      When policy names a group, so the user may not approve, the caller receives error -32080 with the reason
+      approval_pending_group. The error carries approval_ticket_id, approver_group and poll_after_ms.
+    spec_ref: "Human approval > Pause signals"
+    spec_lines: [905, 905]
+    kind: interface
+    components: [pep, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call whose rule names a group: the JSON-RPC error code is -32080, the reason is
+      approval_pending_group, and the data contains approval_ticket_id, approver_group and poll_after_ms.
+    security_critical: false
+    notes: "See APR-Q8 on the -32080 code and the value of poll_after_ms."
+
+  - id: "APR-058"
+    title: "The orchestrator checkpoints and polls on a group approval pause"
+    statement: >-
+      On the group pause signal the orchestrator is expected to checkpoint and then poll, waiting at least
+      poll_after_ms between polls.
+    spec_ref: "Human approval > Pause signals"
+    spec_lines: [905, 905]
+    kind: process
+    components: [sdk, middleware-adapter, docs]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run the reference orchestrator or SDK against a group-pending ticket: it persists its state, does not
+      poll sooner than poll_after_ms, and resumes with the ticket once approved.
+    security_critical: false
+    notes: "The orchestrator's duty is stated as an expectation; what the gateway does to a client that polls early is not stated."
+
+  - id: "APR-059"
+    title: "Older MCP revisions and A2A get a refusal carrying the ticket and an approval link"
+    statement: >-
+      On older MCP revisions and on A2A, the caller receives a refusal that carries the ticket and an approval
+      link, and the caller retries.
+    spec_ref: "Human approval > Pause signals"
+    spec_lines: [906, 906]
+    kind: interface
+    components: [pep, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call on MCP 2025-06-18 and on an A2A route: the refusal contains the approval_ticket_id and the
+      signing-page link, and a retry with the ticket after approval succeeds.
+    security_critical: false
+    notes: "Status and body format are open (APR-Q8)."
+
+  - id: "APR-060"
+    title: "A group approval is never sent to the requesting user as a link"
+    statement: >-
+      A group approval is never sent to the requesting user as a link, because the link would fail when clicked.
+    spec_ref: "Human approval > Pause signals"
+    spec_lines: [908, 908]
+    kind: invariant
+    components: [pep, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call whose policy names a group and observe the response and every notification to the
+      requesting user: none contains the signing link.
+    security_critical: false
+
+  - id: "APR-061"
+    title: "The A2A auth-required task state for approval is deferred"
+    statement: >-
+      Pausing a task in A2A's auth-required state follows later, because the gateway would have to own a
+      task that the agent never saw. It is not part of this design.
+    spec_ref: "Human approval > Pause signals"
+    spec_lines: [908, 908]
+    kind: non_goal
+    components: [pep]
+    phase: "post-r2"
+    edition: core
+    verification: >-
+      Inspect the release notes and the A2A adapter: no A2A task is paused in the auth-required state for an
+      approval hold, and approval uses the refusal of APR-059.
+    security_critical: false
+    notes: "The text says only that it follows later; post-r2 is assumed."
+
+  - id: "APR-062"
+    title: "A signing page that lies is the central risk and four measures each cover a distinct failure"
+    statement: >-
+      The specification names a signing page that lies as the central risk: it could show request A and
+      collect a signature for request B. Four measures (origin separation, independent notice, code entry and
+      transaction confirmation) address it, and each covers a failure the others do not.
+    spec_ref: "Human approval > Why the signature can be trusted"
+    spec_lines: [912, 912]
+    kind: definition
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run the display-integrity suite with a lying signing page: for each of the four measures alone,
+      identify an attack it stops and one it does not, and show that the combination stops a page that
+      displays A while collecting a signature for B.
+    security_critical: true
+
+  - id: "APR-063"
+    title: "Only the Approval Verifier's origin can request an assertion"
+    statement: >-
+      Only the Approval Verifier's origin can request an assertion for an approver credential (origin
+      separation).
+    spec_ref: "Human approval > Why the signature can be trusted > Origin separation"
+    spec_lines: [916, 916]
+    kind: invariant
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From a look-alike origin and from the Broker's origin, request a WebAuthn assertion with the Verifier's
+      relying-party ID: the browser refuses.
+    security_critical: true
+
+  - id: "APR-064"
+    title: "The Token Service checks the origin and relying-party ID inside every signed assertion"
+    statement: >-
+      The Token Service checks the origin and the relying-party ID inside every signed assertion. This defeats
+      a compromised broker, a phishing page and a look-alike link.
+    spec_ref: "Human approval > Why the signature can be trusted > Origin separation"
+    spec_lines: [916, 916]
+    kind: behaviour
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit assertions whose client data carries a wrong origin and a wrong RP ID hash: both are refused;
+      an assertion with the Verifier's origin and RP ID is accepted.
+    security_critical: true
+
+  - id: "APR-065"
+    title: "The independent notice uses a channel neither the broker nor the Verifier controls"
+    statement: >-
+      The Token Service sends the request summary and a code through a channel that neither the Approval
+      Broker nor the Approval Verifier controls (independent notice). This gives the approver a second account
+      of the request and defeats a wrong or stale page.
+    spec_ref: "Human approval > Why the signature can be trusted > Independent notice"
+    spec_lines: [917, 917]
+    kind: invariant
+    components: [token-service, approval-broker, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the notice channel configuration: neither the Broker nor the Verifier holds credentials to send,
+      read or alter it. Show a stale page and a correct notice side by side for the same ticket.
+    security_critical: true
+
+  - id: "APR-066"
+    title: "The keyed code is eight characters of a MAC over H under a key only the Token Service holds"
+    statement: >-
+      The keyed code is eight characters of a MAC over H, computed under a key that only the Token Service
+      holds.
+    spec_ref: "Human approval > Why the signature can be trusted > Code entry"
+    spec_lines: [918, 918]
+    kind: interface
+    components: [token-service, key-manager]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Compute the code for two different values of H: the codes are eight characters and differ. Show that
+      the key is not available to the Verifier, the Broker or the Engine.
+    security_critical: true
+    notes: "Algorithm, alphabet and truncation are open (APR-Q3)."
+
+  - id: "APR-067"
+    title: "The keyed code appears nowhere on the signing page"
+    statement: >-
+      The keyed code appears nowhere on the signing page, so that a compromised page cannot display it.
+    spec_ref: "Human approval > Why the signature can be trusted > Code entry"
+    spec_lines: [918, 918]
+    kind: invariant
+    components: [approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For an entry-mode ticket, load the page and search the full response (markup, scripts, data) for the
+      code: it does not occur.
+    security_critical: true
+
+  - id: "APR-068"
+    title: "The Token Service accepts an assertion only with the code for the same H"
+    statement: >-
+      In entry mode the approver types the code and the Token Service accepts the assertion only together with
+      the code for the same H. A compromised page that wants request B approved would need the approver to read
+      B's notice and type B's code.
+    spec_ref: "Human approval > Why the signature can be trusted > Code entry"
+    spec_lines: [918, 918]
+    kind: behaviour
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For two tickets A and B, sign A's challenge while typing B's code, and the reverse: both submissions are
+      refused. Sign A with A's code: accepted.
+    security_critical: true
+
+  - id: "APR-069"
+    title: "For a payment the browser's confirmation dialog shows payee and amount and the client data carries them"
+    statement: >-
+      For a payment, the browser's own confirmation dialog shows the payee and the amount, and the signed
+      client data carries them (transaction confirmation).
+    spec_ref: "Human approval > Why the signature can be trusted > Transaction confirmation"
+    spec_lines: [919, 919]
+    kind: behaviour
+    components: [approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      On a browser that supports Secure Payment Confirmation, approve a payment: the native dialog shows the
+      payee and amount, and the assertion's client data contains them.
+    security_critical: true
+
+  - id: "APR-070"
+    title: "The Token Service checks the payee and amount in the signed client data against the ticket"
+    statement: >-
+      The Token Service checks the payee and amount carried in the signed client data against the ticket. This
+      defeats a lying page on browsers that support Secure Payment Confirmation.
+    spec_ref: "Human approval > Why the signature can be trusted > Transaction confirmation"
+    spec_lines: [919, 919]
+    kind: behaviour
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit an assertion whose client data carries a different payee, then a different amount: both are
+      refused. One that matches the ticket is accepted.
+    security_critical: true
+
+  - id: "APR-071"
+    title: "Compare mode shows a code derived from H on the page and in the notice for the approver to match"
+    statement: >-
+      In compare mode the page and the notice both show a code derived from H, and the approver checks that the
+      two match.
+    spec_ref: "Human approval > Why the signature can be trusted > Compare mode"
+    spec_lines: [923, 923]
+    kind: behaviour
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      In compare mode, load the page and read the notice for one ticket: both show the same code derived from
+      H. For a ticket on a stale page, the codes differ.
+    security_critical: true
+
+  - id: "APR-072"
+    title: "Compare mode catches a wrong page but does not stop a page that lies"
+    statement: >-
+      Compare mode catches a wrong page. It does not stop a page that lies, because such a page can display any
+      code. This is an accepted limit of compare mode.
+    spec_ref: "Human approval > Why the signature can be trusted > Compare mode"
+    spec_lines: [923, 923]
+    kind: residual_risk
+    components: [approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run a lying page that displays the notice's code for another request in compare mode: show that the
+      approval can be collected, and that the documentation states this limit and that the floor does not
+      allow compare mode for financial, destructive or second-approver calls.
+    security_critical: true
+
+  - id: "APR-073"
+    title: "In entry mode the approver types the keyed code"
+    statement: >-
+      In entry mode the approver types the keyed code from the notice.
+    spec_ref: "Human approval > Why the signature can be trusted > Entry mode"
+    spec_lines: [925, 925]
+    kind: behaviour
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve an entry-mode ticket: the page presents an input for the code, and no valid approval results
+      unless the typed code is the keyed code for the ticket's H.
+    security_critical: true
+
+  - id: "APR-074"
+    title: "The platform floor requires entry mode for financial, destructive and second-approver calls"
+    statement: >-
+      The platform floor requires entry mode for every financial transaction, every destructive call and every
+      call that needs a second approver.
+    spec_ref: "Human approval > Why the signature can be trusted > Entry mode"
+    spec_lines: [925, 925]
+    kind: invariant
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Author team policy that asks for compare mode on a financial transaction, a destructive call and a call
+      with a second approver: the floor overrides it and each ticket uses entry mode.
+    security_critical: true
+
+  - id: "APR-075"
+    title: "Policy can require entry mode anywhere else"
+    statement: >-
+      Policy can require entry mode on any other call beyond those that the platform floor names.
+    spec_ref: "Human approval > Why the signature can be trusted > Entry mode"
+    spec_lines: [925, 925]
+    kind: behaviour
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Add a team rule requiring entry mode on a call outside the floor's classes: the ticket for that call is
+      issued in entry mode.
+    security_critical: false
+
+  - id: "APR-076"
+    title: "The code-bound WebAuthn use is TatarusGate's own profile and rests on the four measures"
+    statement: >-
+      WebAuthn does not define this use. Level 3 expects a random challenge and shows no transaction text, and
+      W3C's payment-confirmation specification calls a challenge that carries transaction data a misuse of the
+      field. The binding is therefore TatarusGate's own profile, and its strength rests on the four measures
+      above. Secure Payment Confirmation is not claimed to be standard for non-payment approvals.
+    spec_ref: "Human approval > Why the signature can be trusted"
+    spec_lines: [927, 927]
+    kind: claim
+    components: [docs, approval-verifier, token-service]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the protocol documentation: it describes the binding as the product's own profile, states that it
+      is not a WebAuthn-defined use, and does not describe the challenge as standard transaction signing.
+    security_critical: false
+
+  - id: "APR-077"
+    title: "Secure Payment Confirmation is used where the browser offers it"
+    statement: >-
+      Secure Payment Confirmation is used where the browser offers it, because there the display is the
+      browser's.
+    spec_ref: "Human approval > Why the signature can be trusted"
+    spec_lines: [927, 927]
+    kind: behaviour
+    components: [approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Open the signing page for a payment in a browser that supports Secure Payment Confirmation: the ceremony
+      uses it. In a browser that does not, the ceremony falls back to the standard assertion path with entry
+      mode.
+    security_critical: true
+    notes: "The fallback is implied by the entry-mode floor for financial transactions, not stated for this case."
+
+  - id: "APR-078"
+    title: "The Engine holds no database or host credentials and cannot inspect rows or files itself"
+    statement: >-
+      The Engine holds no database or host credentials, so it cannot look at rows or files itself.
+    spec_ref: "Human approval > Preview and change control"
+    spec_lines: [931, 931]
+    kind: invariant
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the Engine's credentials and network reach: it holds no database credential and no host
+      credential and cannot connect to a production database or filesystem.
+    security_critical: true
+
+  - id: "APR-079"
+    title: "A preview-class tool's Registry entry names previewTool, x-tatarus-preview or previewSupported: false"
+    statement: >-
+      For a production database or filesystem change, or a financial transaction, the tool's Registry entry
+      names a paired read-only previewTool, or states that the server implements the x-tatarus-preview
+      capability, or declares previewSupported: false. An entry that does none of these is not admitted.
+    spec_ref: "Human approval > Preview and change control"
+    spec_lines: [931, 931]
+    kind: interface
+    components: [registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit a Registry entry for a production-database write tool that has none of the three declarations:
+      the Registry refuses it. Each of the three declarations alone is accepted.
+    security_critical: true
+    notes: "That an undeclared entry is refused is inferred from 'names ... or declares'; the text does not state the refusal."
+
+  - id: "APR-080"
+    title: "The preview returns matched identifiers, resolved paths and current versions, and is bound into H"
+    statement: >-
+      The preview is bound into H. It returns the matched record identifiers, the resolved canonical paths and
+      the current version of each row or file.
+    spec_ref: "Human approval > Preview and change control"
+    spec_lines: [933, 933]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run the preview for an update that matches three rows: the response lists the three identifiers and
+      their versions, and a change to any one version changes H.
+    security_critical: true
+
+  - id: "APR-081"
+    title: "The gateway re-runs the preview at dispatch and compares digests"
+    statement: >-
+      The preview is checked again at dispatch: the gateway re-runs it and compares digests.
+    spec_ref: "Human approval > Preview and change control"
+    spec_lines: [935, 935]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Approve a ticket, change the underlying row between approval and dispatch: the dispatch-time preview
+      digest differs and the call does not run.
+    security_critical: true
+    notes: "Relation to the retry-time check in step 7 is open (APR-Q6)."
+
+  - id: "APR-082"
+    title: "The call carries the expected preview digest and the backend commits with optimistic concurrency"
+    statement: >-
+      The call carries the preview digest in _meta.tatarus.expectedPreviewDigest and in the header
+      X-Tatarus-Expected-Preview-Digest. The backend must commit with optimistic concurrency, so that a change
+      between the check and the commit fails the write.
+    spec_ref: "Human approval > Preview and change control"
+    spec_lines: [937, 937]
+    kind: interface
+    components: [pep, sdk]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Dispatch an approved call to a backend that enforces the digest and change the target row after the
+      gateway's check but before the commit: the write fails. Confirm the dispatched call carries the digest in
+      both the _meta field and the header.
+    security_critical: true
+
+  - id: "APR-083"
+    title: "Each tool entry records whether its backend enforces the digest at commit, and the page says if it does not"
+    statement: >-
+      Each tool's Registry entry records whether its backend enforces the expected preview digest at commit.
+      Where it does not, the signing page says that a change made after dispatch is not caught.
+    spec_ref: "Human approval > Preview and change control"
+    spec_lines: [937, 937]
+    kind: behaviour
+    components: [registry, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Load the signing page for a tool whose entry marks the backend as not enforcing the digest: the page
+      states that a change after dispatch is not caught. For an enforcing tool, the statement is absent.
+    security_critical: true
+
+  - id: "APR-084"
+    title: "No preview is stated, never implied: the page says no live preview exists"
+    statement: >-
+      A backend with no preview declares previewSupported: false. The signing page then says that no live
+      preview exists for this change. The absence of a preview is always stated and never implied.
+    spec_ref: "Human approval > Preview and change control"
+    spec_lines: [939, 939]
+    kind: behaviour
+    components: [registry, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call to a tool that declares previewSupported: false: the page contains the statement that no live
+      preview exists for this change, and not an empty preview section.
+    security_critical: true
+
+  - id: "APR-085"
+    title: "Ticket lifetime is 15 minutes for one approver"
+    statement: >-
+      A ticket for a call that needs one approver lives 15 minutes by default, giving a person time to notice and
+      decide. This is separate from how old a signature may be.
+    spec_ref: "Human approval > Clocks"
+    spec_lines: [943, 947]
+    kind: limit
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Ticket lifetime, one approver": "15 minutes"
+    verification: >-
+      Register a one-approver ticket and approve at 14 minutes: accepted. Attempt to approve it after 15
+      minutes: refused as expired.
+    security_critical: true
+
+  - id: "APR-086"
+    title: "Ticket lifetime is 30 minutes for two approvers"
+    statement: >-
+      A ticket for a call that needs two approvers lives 30 minutes by default, because two people rarely act
+      within one short window.
+    spec_ref: "Human approval > Clocks"
+    spec_lines: [948, 948]
+    kind: limit
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Ticket lifetime, two approvers": "30 minutes"
+    verification: >-
+      Register a two-approver ticket and collect the second signature at 29 minutes: accepted. Attempt the
+      second signature after 30 minutes: refused as expired.
+    security_critical: true
+
+  - id: "APR-087"
+    title: "Ticket lifetime on an asynchronous route is up to 24 hours"
+    statement: >-
+      On a route marked asynchronous, a ticket may live up to 24 hours, for batch work that can wait for office
+      hours.
+    spec_ref: "Human approval > Clocks"
+    spec_lines: [949, 949]
+    kind: limit
+    components: [token-service, engine]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Ticket lifetime on a route marked asynchronous": "up to 24 hours"
+    verification: >-
+      Mark a route asynchronous and register a ticket: its lifetime can be set up to 24 hours and not beyond;
+      a value above 24 hours is refused at configuration.
+    security_critical: false
+
+  - id: "APR-088"
+    title: "Challenge freshness is 5 minutes from page load, bounding the age of a signature"
+    statement: >-
+      Challenge freshness is 5 minutes from page load by default, and it bounds the age of a signature.
+    spec_ref: "Human approval > Clocks"
+    spec_lines: [950, 950]
+    kind: limit
+    components: [token-service, approval-verifier]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Challenge freshness": "5 minutes from page load"
+    verification: >-
+      Load the signing page and sign at 4 minutes: accepted. Sign at 6 minutes after load, while the ticket is
+      still live: refused, and a reload yields a new challenge.
+    security_critical: true
+
+  - id: "APR-089"
+    title: "An assertion is single use and is marked used at the mint"
+    statement: >-
+      An assertion is single use, always. It is marked used at the mint.
+    spec_ref: "Human approval > Clocks"
+    spec_lines: [951, 951]
+    kind: invariant
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Single use": "Always"
+    verification: >-
+      Obtain a token with an assertion, then replay the same assertion for a second mint and for another
+      ticket: both are refused.
+    security_critical: true
+
+  - id: "APR-090"
+    title: "The approver is the user in sub or a policy-named group, never a workload"
+    statement: >-
+      The approver is the user in sub for actions on that user's own data, or a group named by policy. The
+      approver is never a workload.
+    spec_ref: "Human approval > Who may approve"
+    spec_lines: [955, 955]
+    kind: invariant
+    components: [token-service, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Offer an approval signed by a key registered to a workload identity: the Token Service refuses it. Offer
+      one from a user who is neither the user in sub nor in the named group: refused.
+    security_critical: true
+
+  - id: "APR-091"
+    title: "With a named group the approver cannot be the user in sub or the owner of an agent in the actor chain"
+    statement: >-
+      Where policy names a group, the approver cannot be the user in sub or the owner of an agent in the actor
+      chain.
+    spec_ref: "Human approval > Who may approve"
+    spec_lines: [957, 957]
+    kind: invariant
+    components: [token-service, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With a group rule, sign as a group member who is the user in sub, then as one who owns an agent in the
+      actor chain: both are refused at the mint. A different group member is accepted.
+    security_critical: true
+
+  - id: "APR-092"
+    title: "With a named group the approver of a linked-root call cannot be the sub or an owner in a linked tree"
+    statement: >-
+      Where policy names a group, the approver of a call in a linked root also cannot be the user in sub of a
+      tree to which the root is linked, directly or through another linked root, or the owner of an agent in
+      any actor chain of such a tree.
+    spec_ref: "Human approval > Who may approve"
+    spec_lines: [959, 959]
+    kind: invariant
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Create root B linked to tree A and root C linked to root B. Sign a group approval on a call in C as the
+      user in sub of A, and as an owner of an agent in any actor chain of A: both are refused. An unrelated
+      member is accepted.
+    security_critical: true
+
+  - id: "APR-093"
+    title: "The Token Service reads linked-tree identities from its txn records and mint log and refuses at the mint"
+    statement: >-
+      The Token Service reads the linked trees' users in sub and agent owners from its txn records and its mint
+      log, and refuses an excluded approver at the mint.
+    spec_ref: "Human approval > Who may approve"
+    spec_lines: [959, 959]
+    kind: behaviour
+    components: [token-service, state-store]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Remove the information from the request (a forged claim set from the caller) and keep the Token Service's
+      records: the refusal still occurs because the Token Service uses its own txn records and mint log.
+    security_critical: true
+
+  - id: "APR-094"
+    title: "An assertion counts only if the approver is not revoked when the Token Service verifies it"
+    statement: >-
+      An assertion counts toward a rule only if, when the Token Service verifies it, the approver has not been
+      revoked.
+    spec_ref: "Human approval > Who may approve"
+    spec_lines: [961, 961]
+    kind: behaviour
+    components: [token-service, revocation]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Revoke an approver after they sign and before the mint: the Token Service does not count the assertion
+      and refuses to mint.
+    security_critical: true
+
+  - id: "APR-095"
+    title: "A group-rule assertion counts only if the approver still belongs to the group per the IdP's last report"
+    statement: >-
+      Where policy names a group for a rule, an assertion counts toward that rule only if, when the Token
+      Service verifies it, the approver still belongs to that group by the membership the IdP last reported.
+    spec_ref: "Human approval > Who may approve"
+    spec_lines: [961, 961]
+    kind: behaviour
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Have the IdP report a removal from the group after the approver signs and before the mint: the assertion
+      does not count and the mint is refused.
+    security_critical: true
+
+  - id: "APR-096"
+    title: "Each IdP adapter states in the deployment record how soon a group removal takes effect"
+    statement: >-
+      Each IdP adapter states in the deployment record how soon a removal from a group takes effect.
+    spec_ref: "Human approval > Who may approve"
+    spec_lines: [961, 961]
+    kind: process
+    components: [token-service, docs, deployment]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the deployment record for each shipped IdP adapter: it contains a stated delay (an upper bound
+      in time) for a group removal to take effect.
+    security_critical: false
+
+  - id: "APR-097"
+    title: "A user-deactivation event voids the user's approver keys and every unused approval they gave"
+    statement: >-
+      A user-deactivation event voids that user's approver keys and every approval the user gave that no mint
+      has used.
+    spec_ref: "Human approval > Who may approve"
+    spec_lines: [961, 961]
+    kind: behaviour
+    components: [token-service, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Have an approver sign two tickets, use one at the mint, then deliver a deactivation event for that user:
+      the unused approval is void and cannot mint, the already used approval is unaffected, and any new
+      assertion under the user's keys is refused.
+    security_critical: true
+
+  - id: "APR-098"
+    title: "When several rules hold a call, each rule's approvers must sign"
+    statement: >-
+      When several rules hold a call, the approvers of each rule must sign. One rule's signatures do not
+      satisfy another rule.
+    spec_ref: "Human approval > Who may approve"
+    spec_lines: [963, 963]
+    kind: behaviour
+    components: [token-service, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call by two rules with different approver groups: signatures from only one group do not mint;
+      signatures from both do.
+    security_critical: true
+
+  - id: "APR-099"
+    title: "Actions above a threshold need a second person"
+    statement: >-
+      Actions above a threshold need a second person to approve.
+    spec_ref: "Human approval > Who may approve"
+    spec_lines: [965, 965]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Configure a threshold and hold one action below it and one above it: the first mints after one approver,
+      the second only after two distinct approvers.
+    security_critical: true
+    notes: "The threshold is not given (APR-Q2)."
+
+  - id: "APR-100"
+    title: "Chat tools can notify but cannot approve"
+    statement: >-
+      Chat tools can notify an approver. They cannot approve.
+    spec_ref: "Human approval > Who may approve"
+    spec_lines: [967, 967]
+    kind: invariant
+    components: [approval-broker, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Reply to a chat notification with an approval, or press a chat button: no approval is recorded and the
+      ticket stays pending.
+    security_critical: true
+
+  - id: "APR-101"
+    title: "Approval capacity is engineered like any other capacity and floods must not train approvers to sign unread"
+    statement: >-
+      Approvers are a finite resource, and an attacker who cannot pass a control can try to exhaust the people
+      behind it. A flood of requests either stops legitimate work or teaches approvers to sign without reading.
+      Approval capacity is therefore engineered like any other capacity, with the controls in the Throughput
+      table.
+    spec_ref: "Human approval > Throughput, fatigue and abuse"
+    spec_lines: [971, 971]
+    kind: definition
+    components: [token-service, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run the approval-flood test: a source submits requests at many times the limits, and show that the
+      controls in this section hold the queue within its caps and keep legitimate approvals completing.
+    security_critical: false
+
+  - id: "APR-102"
+    title: "At most 3 pending approvals per delegation tree"
+    statement: >-
+      A delegation tree has at most 3 pending approvals at one time.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Pending approvals per tree"
+    spec_lines: [975, 975]
+    kind: limit
+    components: [token-service, engine]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Pending approvals per tree": "3"
+    verification: >-
+      On one tree, hold three calls so three tickets are pending, then hold a fourth: the fourth is not
+      admitted to the queue.
+    security_critical: false
+    notes: "The same limit appears as Delegation rule text (DEL file, line 695)."
+
+  - id: "APR-103"
+    title: "Repeated denials suspend the tree"
+    statement: >-
+      Repeated denials of approvals on a tree suspend the tree.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Pending approvals per tree"
+    spec_lines: [975, 975]
+    kind: behaviour
+    components: [token-service, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Have approvers deny the held calls of one tree repeatedly until the suspension rule fires: further calls
+      on that tree are refused without a ticket.
+    security_critical: false
+    notes: "The count, window and resume path are not given (APR-Q2)."
+
+  - id: "APR-104"
+    title: "At most 12 requests an hour per requesting agent (proposed)"
+    statement: >-
+      A requesting agent may raise at most 12 approval requests an hour (proposed), so that one agent cannot
+      fill a queue.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Requests per requesting agent, and per user"
+    spec_lines: [976, 976]
+    kind: limit
+    components: [token-service, engine]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Requests per requesting agent": "12 an hour (proposed)"
+    verification: >-
+      From one agent identity register 12 requests in an hour: accepted. The 13th within that hour is refused.
+    security_critical: false
+
+  - id: "APR-105"
+    title: "At most 12 requests an hour per user (proposed)"
+    statement: >-
+      A user may raise at most 12 approval requests an hour (proposed), so that one user cannot fill a queue.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Requests per requesting agent, and per user"
+    spec_lines: [976, 976]
+    kind: limit
+    components: [token-service, engine]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Requests per user": "12 an hour (proposed)"
+    verification: >-
+      Using several agents acting for one user, register 12 requests in an hour: accepted. The 13th within that
+      hour is refused even though no single agent exceeded its own limit.
+    security_critical: false
+
+  - id: "APR-106"
+    title: "At most 60 requests an hour per team (proposed)"
+    statement: >-
+      A team may raise at most 60 approval requests an hour (proposed), so that one team cannot starve the
+      others.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Requests per team"
+    spec_lines: [977, 977]
+    kind: limit
+    components: [token-service, engine]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Requests per team": "60 an hour (proposed)"
+    verification: >-
+      From one team, register 60 requests in an hour across users and agents: accepted. The 61st within that
+      hour is refused, and another team's requests are still accepted.
+    security_critical: false
+
+  - id: "APR-107"
+    title: "At most 10 pending tickets per approver group"
+    statement: >-
+      An approver group has at most 10 pending tickets by default.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Pending tickets per approver group"
+    spec_lines: [978, 978]
+    kind: limit
+    components: [approval-broker, token-service]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Pending tickets per approver group": "10"
+    verification: >-
+      Fill a group's queue with 10 pending tickets and register an 11th: the cap is applied as in APR-108.
+    security_critical: false
+
+  - id: "APR-108"
+    title: "Beyond the group cap the lowest lane is refused with 503 and Retry-After, and the refusal is counted"
+    statement: >-
+      Beyond the pending-ticket cap of an approver group, the lowest lane is refused with HTTP status 503 and a
+      Retry-After header, and the refusal is counted.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Pending tickets per approver group"
+    spec_lines: [978, 978]
+    kind: behaviour
+    components: [approval-broker, token-service, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With a group at 10 pending tickets, submit a batch-lane request: the response is 503 with a Retry-After
+      header, and the refusal counter increases by one.
+    security_critical: false
+    notes: "Which lane is lowest and the Retry-After value are open (APR-Q10)."
+
+  - id: "APR-109"
+    title: "Three priority lanes serve a waiting person before a batch job"
+    statement: >-
+      There are three priority lanes: interactive personal, interactive group and batch. A person who is
+      waiting is served before a batch job.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Priority lanes"
+    spec_lines: [979, 979]
+    kind: behaviour
+    components: [approval-broker]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Priority lanes": "Interactive personal, interactive group, batch"
+    verification: >-
+      Queue a batch ticket and then an interactive ticket for the same group: the interactive ticket is
+      presented to the approvers first.
+    security_critical: false
+
+  - id: "APR-110"
+    title: "Duplicate suppression is on: an identical request joins the pending one"
+    statement: >-
+      Duplicate suppression is on by default. A request identical to a pending one joins it.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Duplicate suppression"
+    spec_lines: [980, 980]
+    kind: behaviour
+    components: [approval-broker, token-service]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Duplicate suppression": "On"
+    verification: >-
+      Submit the same request twice while the first ticket is pending: the second does not create a second
+      queue entry for the approvers.
+    security_critical: false
+    notes: "What 'identical' compares, and how a joined request is approved, are open (APR-Q9)."
+
+  - id: "APR-111"
+    title: "A request identical to one denied in the last 15 minutes is denied without asking"
+    statement: >-
+      A request identical to one that was denied in the last 15 minutes is denied without asking the approvers.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Duplicate suppression"
+    spec_lines: [980, 980]
+    kind: behaviour
+    components: [approval-broker, token-service]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Denied-request window": "15 minutes"
+    verification: >-
+      Deny a ticket, then submit the identical request at 14 minutes: denied at once with no new notice. At 16
+      minutes: a new ticket is created.
+    security_critical: false
+
+  - id: "APR-112"
+    title: "Related tickets from one tree and rule are grouped on the page but each is signed on its own"
+    statement: >-
+      Grouping is on by default. Related tickets from one tree and one rule appear together, and each is still
+      signed on its own.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Grouping"
+    spec_lines: [981, 981]
+    kind: behaviour
+    components: [approval-broker, approval-verifier]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Grouping": "On"
+    verification: >-
+      Hold three related calls on one tree under one rule: the approver sees them together but must produce
+      one assertion per ticket; one assertion never approves two tickets.
+    security_critical: true
+
+  - id: "APR-113"
+    title: "A rule that names a group names its rota"
+    statement: >-
+      A rule that names an approver group also names the group's rota. A rota is required.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Rota"
+    spec_lines: [982, 982]
+    kind: behaviour
+    components: [pap, engine]
+    phase: "3a"
+    edition: core
+    tunables:
+      "Rota": "Required"
+    verification: >-
+      Author a rule that names a group without a rota: policy lint rejects the rule.
+    security_critical: false
+
+  - id: "APR-114"
+    title: "Policy lint fails where the rota does not cover the route's hours"
+    statement: >-
+      Policy lint fails where the rota does not cover the hours of the route.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Rota"
+    spec_lines: [982, 982]
+    kind: behaviour
+    components: [pap, cli]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Lint a rule whose rota leaves gaps within the route's operating hours: lint fails and names the gap. A
+      rota that covers all hours passes.
+    security_critical: false
+
+  - id: "APR-115"
+    title: "An approver excluded from a call does not count as on duty for it"
+    statement: >-
+      An approver who is excluded from approving a particular call does not count as on duty for that call.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Rota"
+    spec_lines: [982, 982]
+    kind: behaviour
+    components: [approval-broker, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Put only the user in sub on duty for a group rule: the call is treated as having nobody on duty
+      (APR-116).
+    security_critical: false
+
+  - id: "APR-116"
+    title: "With nobody on duty who may approve, the call is refused at once with reason approver_unavailable"
+    statement: >-
+      When nobody who may approve the call is on duty, the call is refused at once with the reason
+      approver_unavailable. No ticket waits for an approver who cannot act.
+    spec_ref: "Human approval > Throughput, fatigue and abuse > Rota"
+    spec_lines: [982, 982]
+    kind: behaviour
+    components: [engine, approval-broker, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call outside the rota's hours, or with all on-duty approvers excluded: the response is an
+      immediate refusal with the reason approver_unavailable and no ticket is left pending.
+    security_critical: false
+    notes: "Status or error code is not given (APR-Q8)."
+
+  - id: "APR-117"
+    title: "Each approver group has four published measures"
+    statement: >-
+      Each approver group has four published measures: arrivals, time to decision, the share approved, and the
+      share that expired or was shed.
+    spec_ref: "Human approval > Throughput, fatigue and abuse"
+    spec_lines: [984, 984]
+    kind: behaviour
+    components: [approval-broker, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run a mixed workload through a group and read its published metrics: all four are present and agree with
+      the counts of the workload.
+    security_critical: false
+
+  - id: "APR-118"
+    title: "Decisions made faster than a person can read the page are flagged"
+    statement: >-
+      Decisions made faster than a person can read the page are flagged.
+    spec_ref: "Human approval > Throughput, fatigue and abuse"
+    spec_lines: [984, 984]
+    kind: behaviour
+    components: [approval-broker, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit an approval within a fraction of a second of page load for a request with a long argument list:
+      the decision is flagged. A decision after a plausible reading time is not flagged.
+    security_critical: false
+    notes: "The reading-time threshold is not given (APR-Q2)."
+
+  - id: "APR-119"
+    title: "The approval-pressure alert fires when a group's arrivals leave their normal band"
+    statement: >-
+      An approval-pressure alert fires when an approver group's arrivals leave their normal band.
+    spec_ref: "Human approval > Throughput, fatigue and abuse"
+    spec_lines: [986, 986]
+    kind: behaviour
+    components: [approval-broker, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Raise a group's arrival rate well beyond its history: the alert fires. A normal rate does not fire it.
+    security_critical: false
+    notes: "The band is not defined (APR-Q2)."
+
+  - id: "APR-120"
+    title: "The approval-pressure alert fires when the expired or shed share crosses a threshold"
+    statement: >-
+      An approval-pressure alert fires when the share of a group's tickets that expired or were shed crosses a
+      threshold.
+    spec_ref: "Human approval > Throughput, fatigue and abuse"
+    spec_lines: [986, 986]
+    kind: behaviour
+    components: [approval-broker, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Let enough tickets expire or be refused with 503 to exceed the configured share: the alert fires.
+    security_critical: false
+    notes: "The threshold is not given (APR-Q2)."
+
+  - id: "APR-121"
+    title: "The approval-pressure alert fires when one source accounts for most of a queue"
+    statement: >-
+      An approval-pressure alert fires when one source accounts for most of a queue.
+    spec_ref: "Human approval > Throughput, fatigue and abuse"
+    spec_lines: [986, 986]
+    kind: behaviour
+    components: [approval-broker, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Fill a group's queue so that one agent is the source of most tickets: the alert fires. A queue spread
+      across many sources does not fire it.
+    security_critical: false
+    notes: "The fraction that counts as most is not given (APR-Q2)."
+
+  - id: "APR-122"
+    title: "The approval-pressure alert is a security signal and names the source"
+    statement: >-
+      The approval-pressure alert is a security signal, not only an operations signal, and it names the source.
+      A campaign that tries to weaponise the queue is thus visible as an attack and not only as a run of 503s.
+    spec_ref: "Human approval > Throughput, fatigue and abuse"
+    spec_lines: [986, 986]
+    kind: behaviour
+    components: [approval-broker, operations, audit-ledger]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Trigger the alert from a single noisy agent: the alert is delivered on the security channel and its
+      content names that agent as the source.
+    security_critical: false
+
+  - id: "APR-123"
+    title: "The governance loop can quarantine the agent that an approval-pressure alert names"
+    statement: >-
+      The governance loop can quarantine the agent that the approval-pressure alert names as the source.
+    spec_ref: "Human approval > Throughput, fatigue and abuse"
+    spec_lines: [986, 986]
+    kind: behaviour
+    components: [operations, registry, revocation]
+    phase: "5"
+    edition: core
+    verification: >-
+      Trigger the alert from one agent in a deployment with the governance loop enabled: the agent can be
+      quarantined through the loop, and its pending tickets stop being queued.
+    security_critical: false
+    notes: "The governance loop is a Phase 5 delivery (inventory and findings loop); what 'can' means (automatic or by decision) is open (APR-Q11)."
+
+  - id: "APR-124"
+    title: "Drill tickets with a mismatching page and notice measure each group's false-accept rate"
+    statement: >-
+      Approvers are tested. The attack loop sends drill tickets whose page and notice disagree and measures
+      each approver group's false-accept rate. The schedule is given by Operations.
+    spec_ref: "Human approval > Throughput, fatigue and abuse"
+    spec_lines: [988, 988]
+    kind: process
+    components: [operations, approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run one drill cycle: a drill ticket is delivered whose page and notice disagree, the outcome per approver
+      is recorded, and each group's false-accept rate is computed and reported.
+    security_critical: false
+
+  - id: "APR-125"
+    title: "An attacker controlling both the signing page and the notice channel can defeat code entry"
+    statement: >-
+      An attacker who controls both the signing page and the approver's notice channel can defeat code entry.
+      This exposure is accepted.
+    spec_ref: "Human approval > What remains"
+    spec_lines: [992, 992]
+    kind: residual_risk
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Show in the threat model and documentation that this exposure is recorded as residual risk, with the
+      administrator-separation control of APR-126 as the mitigation.
+    security_critical: true
+
+  - id: "APR-126"
+    title: "The page and notice channels are chosen so that no one administrator holds both"
+    statement: >-
+      The signing page and the notice channel are chosen so that no single administrator holds both.
+    spec_ref: "Human approval > What remains"
+    spec_lines: [992, 992]
+    kind: process
+    components: [deployment, operations, docs]
+    phase: "3a"
+    edition: core
+    verification: >-
+      List the administrators with write access to the Verifier deployment and those with write access to the
+      notice channel: the two sets do not intersect, and a change that would make them intersect is blocked or
+      reported.
+    security_critical: true
+
+  - id: "APR-127"
+    title: "A compromised approver device is outside this design and is limited by the second approver and the notice"
+    statement: >-
+      A compromised approver device is outside this design. The second approver and the notice are what limit
+      its effect.
+    spec_ref: "Human approval > What remains"
+    spec_lines: [994, 994]
+    kind: residual_risk
+    components: [approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Confirm the threat model and documentation record the compromised approver device as out of scope for
+      the approval design and name the second approver and the notice as its limits.
+    security_critical: true
+
+  - id: "APR-128"
+    title: "The Token Service is trusted for approvals, and its compromise is a compromise of the trust core"
+    statement: >-
+      The Token Service is trusted for approvals, as it is for every token. Its compromise is a compromise of
+      the trust core, which the threat model covers.
+    spec_ref: "Human approval > What remains"
+    spec_lines: [996, 996]
+    kind: residual_risk
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Confirm the threat model contains an entry for compromise of the Token Service that covers forged
+      approvals and that the documentation does not claim the approval design resists that compromise.
+    security_critical: true
+
+  - id: "APR-129"
+    title: "Compare mode depends on a person looking, and drills measure how often they do"
+    statement: >-
+      Compare mode depends on a person looking at the two codes. The drills measure how often people do.
+    spec_ref: "Human approval > What remains"
+    spec_lines: [998, 998]
+    kind: residual_risk
+    components: [operations, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run the drill of APR-124 for compare-mode tickets and report, per group, the share of mismatching drill
+      tickets that were approved.
+    security_critical: true

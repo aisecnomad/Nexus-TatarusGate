@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3e44ffa7179aaf5a321078e1cf73f469ee5154cdfcf122bc5e6f22660779fb3e # shrinks to host = "mcp.eval.example", segments = []

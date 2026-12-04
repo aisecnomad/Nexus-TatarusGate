@@ -1,0 +1,20 @@
+[package]
+name = "tatarus-pep"
+description = "The enforcement hook of Nexus TatarusGate: the gate order every data plane follows, with no I/O, so that a call is forwarded only on an explicit allow."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

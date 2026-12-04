@@ -43,17 +43,76 @@ You can author policy in Cedar directly, or write rules in JSON/YAML that compil
 
 ## Cedar Basics for TatarusGate
 
-Cedar has three policy effects:
+Cedar has two policy effects and a default:
 
 | Effect | Meaning |
 |--------|---------|
-| `permit` | Allow the request if no `forbid` overrides |
-| `forbid` | Deny the request unconditionally — overrides any `permit` |
-| `deny` (implicit) | If no `permit` matches, the request is denied |
+| `permit` | Allow the request if no `forbid` matches |
+| `forbid` | Deny the request — overrides any `permit` |
+| Default deny | If no `permit` matches, the request is denied |
 
-**Evaluation rule:** a request is allowed only if at least one `permit` matches and **zero** `forbid` rules match. An error during evaluation — a malformed request, a missing attribute, an exception in a condition — is treated as a **deny**, in every mode, always.
+**Evaluation rule:** a request is allowed only if at least one `permit` matches and **zero** `forbid` policies match.
 
-Stock Cedar does not do that by itself. A policy whose condition errors is skipped, and a skipped `forbid` does not forbid. If any `permit` still matches, the decision is **Allow**. Every example below is written so the restrictive outcome is a condition that evaluates to `true`, including when the optional attribute is absent. The Engine also denies when evaluation reports an error. Both are required: a guarded condition, and deny-on-error. Do not write `||` as a guard. When its left side is false, Cedar evaluates the right side, so `context has approval || context.approval.status == "approved"` errors on a missing record.
+**Errors.** Stock Cedar *skips* a policy whose condition raises an error, such as reading an attribute that is absent. For a `permit` that is safe: the permit does not apply. For a `forbid` it is not: the rule silently stops forbidding and the request can be allowed. TatarusGate closes this in two independent ways, and a policy author is responsible for the second:
+
+1. **The Engine treats any error as a deny.** Any failure to build the request, load an entity or evaluate a policy ends in a deny with the reason `policy_error`, in every enforcement mode. The Engine does not rely on Cedar's own handling of a missing value.
+2. **Every `forbid` guards every optional attribute it reads**, so that it never raises the error in the first place. A bundle with an unguarded `forbid` fails strict validation against the schema: lint reports it before signing, and an Engine refuses to load it.
+
+### Writing a forbid that cannot be skipped
+
+The schema declares every attribute of the principal, of the resource and of the fixed context as required. The Engine writes each of them on every request, so a rule reads them directly, and where a fact is not recorded the Engine writes the dangerous reading: a tool with no class is in every high-impact class, and a tree whose taint record cannot be read counts as fully tainted.
+
+Tool arguments are different, because a call may leave one out. The schema declares each argument as optional, in `context.input` (the typed value) and in `context.arg_zones` (its data zone). Guard each read of an argument with `has`, and make the missing case match:
+
+```cedar
+// Team bundle, namespace payments.
+// Deny a refund above 500.00 USD, and deny a refund that names no amount.
+@id("refund-limit")
+forbid (
+    principal,
+    action == Tatarus::Action::"tools/call",
+    resource == Tatarus::Tool::"erp/issue_refund"
+)
+when {
+    if context.input has amount_usd
+    then context.input.amount_usd.greaterThan(decimal("500.0000"))
+    else true
+};
+```
+
+Three rules follow from the specification:
+
+- **A missing value restricts.** The `else` branch of a restricting rule is `true`. A rule that reads a value it cannot find must hold or deny, not pass.
+- **No `&&` or `||` guards in a restricting rule.** `context.input has x && <condition on x>` passes strict validation, and it does not match a call that leaves `x` out. The loader refuses a `forbid` or an approval rule written that way, and the validator rejects `!(context.input has x) || <condition on x>`. Use `if … then … else true`.
+- **Guards cover absence, not type.** A value of the wrong type never reaches a condition. The request is checked against the schema before any policy runs, and a mismatch is a deny with the reason `policy_error`.
+- **Check the spelling of a guarded name.** `has` on a name the schema does not declare is not an error: the test is false. A restricting rule written `if context.input has amuont_usd then … else true` loads, and it applies to every call. It fails closed, and nothing reports the mistake until the rule stops calls it was not written for.
+
+A `permit` is the other way round: a missing value must not grant. Write a limit in a permit as `when { if context.input has x then <the allowed case> else false }`.
+
+### How a rule asks for approval
+
+Cedar answers only allow or deny. A rule that needs approval is written as a `forbid` carrying the annotation `@effect("require_approval")`. Its condition stops matching once a verified approval **for that rule** is in the request context. The Engine reports a deny caused only by such rules as *require approval*.
+
+```cedar
+// Team bundle, namespace payments.
+@id("refunds-need-approval")
+@effect("require_approval")
+@approvers("group:finance-leads")
+@rota("finance-oncall")
+forbid (
+    principal,
+    action == Tatarus::Action::"tools/call",
+    resource == Tatarus::Tool::"erp/issue_refund"
+)
+unless { context.approved_rules.contains("payments::refunds-need-approval") };
+```
+
+- The `unless` clause names the rule's own qualified ID, `<namespace>::<name>`. The loader refuses an approval rule without that clause, and refuses any other read of `approved_rules`.
+- The annotations say who is asked. `@approvers` is `"self"`, the user the tree acts for, or `"group:<name>"`. A rule that names a group names its rota with `@rota`. `@approver_count("2")` asks for two different approvers, which needs a group. `@code_mode` is `"compare"` or `"entry"`. A rule can ask for entry mode and cannot lower it: a financial transaction, a destructive call and a call that needs two approvers are approved in entry mode whatever the rule states.
+- Approval is given per rule. One rule's approval never lifts another, and a request needs every hold that applies to it, from the floor, team policy and the advisor.
+- Approval facts enter the context only from an assertion the Engine has verified. A team policy cannot set them.
+- Before it opens an approval, the Engine evaluates the request again as if every hold were satisfied. If the answer would still be a deny, it denies at once, so nobody is asked in vain.
+- The reading of the annotation is TatarusGate's own. Every bundle names its `annotationSemantics` version, and an Engine refuses a bundle whose version it does not implement.
 
 ### The TatarusGate Policy Model
 
@@ -61,28 +120,49 @@ Cedar's `principal`, `action`, `resource` triple maps to TatarusGate as follows:
 
 | Cedar Concept | TatarusGate Mapping |
 |--------------|---------------------|
-| **Principal** | The actor chain: the user (`sub`), the agent (SPIFFE ID), and the delegation path that led here |
-| **Action** | The operation: `Action::"tool_call"`, `Action::"model_route"`, `Action::"delegation"`, `Action::"memory_read"`, `Action::"memory_write"` |
-| **Resource** | The target: the backend, its Registry entry, the specific tool, and its action class |
+| **Principal** | `Tatarus::Agent`: the current actor, named by its SPIFFE ID. The user the delegation tree acts for is `context.sub` |
+| **Action** | The protocol method: `Tatarus::Action::"tools/call"` or `Tatarus::Action::"tools/list"`. The schema declares these two. Model routes, delegation and memory operations are not in it yet |
+| **Resource** | `Tatarus::Tool`, named `<backend>/<tool>`: the tool as the Registry records it |
 
-The Engine also exposes **context** attributes for conditions:
+A call from one namespace to a tool that another namespace owns needs both teams. The caller's team decides what its agents may do, and the owner's team decides who may use its tools.
+
+The schema fixes the attributes a policy may read. All of them are required, except the members of `input` and `arg_zones`:
 
 ```
-context.taint.untrusted_content    // bool — tree has touched Zone 3
-context.taint.sensitive_data       // bool — tree carries sensitive data
-context.data_zones                 // set of zones present in the request
-context.delegation.hop_count       // int — current hop depth
-context.delegation.hop_budget      // int — remaining hops
-context.cost.currency              // string — ISO 4217 code. A cap names one currency
-context.cost.accumulated_minor     // long — spend so far, in integer minor units
-context.cost.this_call_minor       // long — this call, in integer minor units
-context.action_class               // string — from the Registry entry
-context.trust_tier                 // int 0-3 — granted tier of the caller
-context.autonomy_level             // int 1-5 — granted level of the caller
-context.enforcement_mode           // string — gateway|sidecar|middleware|hook
-context.approval.status            // string — none|pending|approved
-context.inspection.fast_path       // string — pass|flag|skip
-context.inspection.deep_path       // string — pass|flag|skip|pending
+principal.namespace             // String, from the SPIFFE ID: decides which team's policy applies
+principal.trust_domain          // String
+principal.entry                 // String: the actor's Registry entry
+principal.trust_tier            // Long 0-3: granted tier of the caller
+principal.autonomy_level        // Long 1-5: granted level of the caller
+resource.namespace              // String: the team that owns the tool's backend
+resource.backend                // String: the Registry entry of the tool server
+resource.name                   // String: the tool
+resource.classes                // Set<String>: action classes from the Registry, never empty
+resource.effect                 // String: read_only | additive | destructive
+resource.high_impact            // Bool: whether any of the classes is high-impact
+resource.server_trust_tier      // Long 0-3
+resource.agentic                // Bool: the backend is registered as an agent
+context.sub                     // String: who the delegation tree acts for
+context.sub_is_user             // Bool
+context.scope                   // Set<String>: scopes of the token presented for this backend
+context.tree.untrusted_content  // Bool: the tree has touched Zone 3
+context.tree.sensitive_data     // Bool: the tree carries sensitive data
+context.input                   // record: the typed tool arguments, each optional
+context.arg_zones               // record: the data zone (1, 2 or 3) of each argument, each optional
+context.record_in_task_scope    // Bool: result of the Engine's relationship check
+context.mode                    // String: gateway | boundary_sidecar | cooperative_sidecar | middleware | tool_hook
+context.boundary                // Bool: the agent cannot route around the enforcement point
+context.high_assurance          // Bool: the route runs in high-assurance mode
+context.hops_left               // Long: delegations to an agent the tree may still make
+context.key_custody             // String: hardware | evaluation
+context.approved_rules          // Set<String>: rules with a verified approval; read only in an approval clause
+```
+
+The base schema declares `input` and `arg_zones` as empty records, so under it no policy can read an argument. A deployment's schema declares the arguments of its approved tools. The examples on this page assume these two declarations:
+
+```
+input: { amount_usd?: decimal, query?: String },
+arg_zones: { amount_usd?: Long, query?: Long },
 ```
 
 ---
@@ -125,20 +205,20 @@ Every tool in the Registry carries an **action class** that determines policy tr
 | Action Class | Examples | Default Policy Treatment |
 |-------------|----------|------------------------|
 | `code_execution` | Shell commands, script interpreters, code sandboxes | Sandboxed execution required; operation templates for high-impact variants |
-| `financial` | Payment transfers, invoice creation, trading operations | Approval required; cumulative limits per user, agent, and time window |
+| `financial_transaction` | Payment transfers, invoice creation, trading operations | Approval required; cumulative limits per user, agent, and time window |
 | `production_filesystem` / `production_database` | Database writes, file mutations, infrastructure changes | Approval required for destructive operations; preview digest checked at dispatch |
 | `external_sink` | Email, Slack, webhooks, external APIs | Taint rules apply; denied when tree carries `sensitive_data` without explicit grant |
 
 ### High-Impact Actions
 
-An action is **high-impact** when its Registry action class is one of `code_execution`, `financial`, `production_filesystem`, `production_database`, or `external_sink`. Reviewers assign the class when they sign the grant. A tool with no class is treated as the most dangerous one, and a tool in more than one class carries the safeguards of each. `internal_record`, ordinary writes to internal business records, is not high-impact.
+An action is **high-impact** when its Registry action class is one of `code_execution`, `financial_transaction`, `production_filesystem`, `production_database`, or `external_sink`. Reviewers assign the class when they sign the grant. A tool with no class is treated as the most dangerous one, and a tool in more than one class carries the safeguards of each. `internal_record`, ordinary writes to internal business records, is not high-impact.
 
 What each class always applies, and when it needs approval:
 
 | Action class | Always applied | Needs approval when |
 |---|---|---|
 | `code_execution` | Sandbox when the call crosses a gateway, and a deep-path audit on every call | The tree is tainted |
-| `financial` | Per-call and cumulative limits, an idempotency key, and a deep-path audit on every call | The call is above the limit. Two approvers above a higher limit |
+| `financial_transaction` | Per-call and cumulative limits, an idempotency key, and a deep-path audit on every call | The call is above the limit. Two approvers above a higher limit |
 | `production_filesystem` | Allowlists on resolved paths. Reads follow the processing domain | The call writes or deletes |
 | `production_database` | Read-only database roles for reads. Statements are parsed, with row limits and timeouts. Schema changes are denied | The call writes |
 | `external_sink` | No extra rule | The tree holds Zone 3 content and sensitive data |
@@ -149,182 +229,179 @@ A high-impact call has a durable dispatch intent in the Receipt WAL before it is
 
 ## Policy Examples
 
+Each example is one bundle. Its first comment line names the team whose namespace it is loaded under, and the loader qualifies every `@id` with that namespace.
+
 ### Allow a Specific Agent to Call a Read-Only Tool
 
 ```cedar
-// tg:scenario catalog-read-permit
-// Team policy: the inventory-reader agent may query the product catalog.
-// `has` keeps a missing method from becoming an evaluation error.
+// Team bundle, namespace commerce.
+// The inventory-reader agent may query the product catalog.
+@id("inventory-reader-may-search")
 permit (
-    principal == Agent::"spiffe://prod/ns/commerce/sa/inventory-reader",
-    action == Action::"tool_call",
-    resource == Tool::"product-catalog/search"
+    principal == Tatarus::Agent::"spiffe://prod.example/ns/commerce/sa/inventory-reader",
+    action == Tatarus::Action::"tools/call",
+    resource == Tatarus::Tool::"product-catalog/search"
 )
-when {
-    resource has method &&
-    resource.method == "read"
-};
+when { resource.effect == "read_only" };
 ```
 
-### Require Approval for Financial Tool Calls
+The effect is the one the Registry records, and a tool with no recorded effect is read as destructive. The loader refuses a team permit that constrains neither principal, action nor resource and has no condition that restricts it.
+
+### Require Approval for Every Financial Tool Call
 
 ```cedar
-// tg:scenario financial-requires-approval
-// Team policy: any financial tool call requires human approval.
-// A missing approval record forbids. The condition does not read an
-// optional attribute unless `has` has already confirmed it.
+// Team bundle, namespace finance.
+// Narrower than the floor: every financial call needs approval, not only those above the limit.
+@id("financial-needs-approval")
+@effect("require_approval")
+@approvers("group:finance-leads")
+@rota("finance-oncall")
 forbid (
     principal,
-    action == Action::"tool_call",
+    action == Tatarus::Action::"tools/call",
+    resource
+)
+when { resource.classes.contains("financial_transaction") }
+unless { context.approved_rules.contains("finance::financial-needs-approval") };
+```
+
+A tool that the Registry gives no class is in every high-impact class, so this rule holds it too.
+
+### Deny an External Sink When the Tree Carries Sensitive Data
+
+The floor holds an external-sink call for approval when the tree holds Zone 3 content **and** sensitive data. A team may go further and deny outright on sensitive data alone:
+
+```cedar
+// Team bundle, namespace support.
+// No external sink while the tree carries sensitive data.
+@id("no-sensitive-data-to-external-sink")
+forbid (
+    principal,
+    action == Tatarus::Action::"tools/call",
     resource
 )
 when {
-    context has action_class &&
-    context.action_class == "financial" &&
-    (if context has approval && context.approval has status
-     then context.approval.status != "approved"
-     else true)
+    resource.classes.contains("external_sink") &&
+    context.tree.sensitive_data
 };
 ```
 
-### Deny External Sink When Tree Is Tainted
+A tree whose taint record is missing, unsigned or out of date counts as carrying both kinds of taint, so this rule denies it.
+
+### Ask Two Approvers Above a Higher Limit
+
+Money is compared as a Cedar decimal with four places or as integer minor units, never as a float, and never without its currency. Here the argument name fixes the currency.
 
 ```cedar
-// tg:scenario tainted-external-sink
-// Team policy: no external sink access when carrying sensitive data.
-// A missing taint record counts as tainted, so the forbid fires.
+// Team bundle, namespace finance.
+// A financial call above 5,000.00 USD, or one that names no amount, needs two approvers.
+@id("large-amount-two-approvers")
+@effect("require_approval")
+@approvers("group:finance-leads")
+@approver_count("2")
+@rota("finance-oncall")
 forbid (
     principal,
-    action == Action::"tool_call",
+    action == Tatarus::Action::"tools/call",
     resource
 )
 when {
-    context has action_class &&
-    context.action_class == "external_sink" &&
-    (if context has taint && context.taint has sensitive_data
-     then context.taint.sensitive_data
+    resource.classes.contains("financial_transaction") &&
+    (if context.input has amount_usd
+     then context.input.amount_usd.greaterThan(decimal("5000.0000"))
      else true)
-};
+}
+unless { context.approved_rules.contains("finance::large-amount-two-approvers") };
 ```
 
-### Enforce Per-User Spend Limits
+A per-call threshold in policy is always paired with a cumulative limit. The running total is not an attribute a policy reads. For a high-impact class the Token Service keeps it and reserves it in the same transaction as the mint, so a lost cache cannot reset it.
+
+### Require Approval When Zone 3 Content Reaches an External Sink
 
 ```cedar
-// tg:scenario spend-cap
-// Team policy: cap per-tree financial spend at 5000 minor units (50.00 USD).
-// Cedar has no `+` or `>` on decimals; those operators error, the forbid is
-// skipped, and a matching permit allows the call. Money is integer minor units.
-// A financial call with no cost record is forbidden.
+// Team bundle, namespace support.
+// Narrower than the floor: hold on Zone 3 content alone.
+@id("zone3-to-external-sink-needs-approval")
+@effect("require_approval")
+@approvers("group:support-leads")
+@rota("support-oncall")
 forbid (
     principal,
-    action == Action::"tool_call",
+    action == Tatarus::Action::"tools/call",
     resource
 )
 when {
-    context has action_class &&
-    context.action_class == "financial" &&
-    (if context has cost &&
-        context.cost has currency &&
-        context.cost.currency == "USD" &&
-        context.cost has accumulated_minor &&
-        context.cost has this_call_minor
-     then context.cost.accumulated_minor + context.cost.this_call_minor > 5000
-     else true)
-};
+    resource.classes.contains("external_sink") &&
+    context.tree.untrusted_content
+}
+unless { context.approved_rules.contains("support::zone3-to-external-sink-needs-approval") };
 ```
 
-### Require Approval When Zone 3 Content Targets an External Destination
+### Stop Partner and Untrusted Agents From Delegating
+
+The hop budget itself is not a policy: it travels in the delegation token as `hops_left` and drops by one at every delegation to an agent. A team can narrow who may delegate at all:
 
 ```cedar
-// tg:scenario zone3-external-approval
-// Team policy: Zone 3 content aimed at an external sink requires approval.
-// A missing zone set or a missing approval record forbids.
+// Team bundle, namespace partners.
+// An agent at trust tier 2 or 3 may not call a backend that is itself an agent.
+@id("partners-do-not-delegate")
 forbid (
     principal,
-    action == Action::"tool_call",
+    action == Tatarus::Action::"tools/call",
     resource
 )
 when {
-    context has action_class &&
-    context.action_class == "external_sink" &&
-    (if context has data_zones
-     then context.data_zones.contains(Zone::"zone_3")
-     else true) &&
-    (if context has approval && context.approval has status
-     then context.approval.status != "approved"
-     else true)
+    principal.trust_tier >= 2 &&
+    resource.agentic
 };
 ```
 
-### Limit Delegation Depth for a Specific Agent Class
-
-```cedar
-// tg:scenario hop-limit
-// Team policy: trust tier 2 and above get at most 2 hops.
-// A missing tier or hop count forbids. The tier is the Registry grant in
-// context, not an attribute the caller entity asserts.
-forbid (
-    principal,
-    action == Action::"delegation",
-    resource
-)
-when {
-    (if context has trust_tier &&
-        context has delegation &&
-        context.delegation has hop_count
-     then context.trust_tier >= 2 && context.delegation.hop_count >= 2
-     else true)
-};
-```
+An agent with no recorded tier is read as untrusted, which is tier 3.
 
 ---
 
 ## Typed Values and Argument Rules
 
-Policy can inspect tool arguments when the route enables it. Each argument carries:
+Policy compares values, so their types must be exact. Gate 4 validates the arguments against the pinned schema, using JSON Schema 2020-12. It then converts money and other fractional numbers to Cedar decimals with four places, or to integer minor units. An amount is never compared without its currency: either the attribute fixes it, as `amount_usd` does, or the rule must also test an ISO 4217 code. A value that cannot be converted is an error, and an error is a deny.
 
-- **Value** — the argument content (typed: string, number, boolean, array, object)
-- **Zone** — which data zone the value came from (Zone 1, 2, or 3)
-- **Provenance** — whether it was supplied by the user, generated by the model, or retrieved from memory/tools
+A policy reads two facts about each argument:
+
+- **Value**: `context.input.<name>`, typed as the schema declares it
+- **Zone**: `context.arg_zones.<name>`, the data zone the value came from, as the number 1, 2 or 3
 
 ### Argument-Level Conditions
 
 ```cedar
-// tg:scenario argument-zone
-// Deny a database write where the query's zone is missing or is Zone 3.
+// Team bundle, namespace data.
+// Deny a statement whose text comes from Zone 3.
+// A call with no zone recorded for the statement is denied too.
+@id("no-zone3-sql")
 forbid (
     principal,
-    action == Action::"tool_call",
-    resource == Tool::"postgres/execute"
+    action == Tatarus::Action::"tools/call",
+    resource == Tatarus::Tool::"postgres/execute"
 )
 when {
-    (if context has arguments &&
-        context.arguments has query &&
-        context.arguments["query"] has zone
-     then context.arguments["query"].zone == Zone::"zone_3"
-     else true)
+    if context.arg_zones has query
+    then context.arg_zones.query >= 3
+    else true
 };
 ```
 
 ### Record-Level Checks
 
-For tools that operate on records (database rows, documents), policy can check ownership at the record level through the relationship store:
+For tools that operate on records (database rows, documents), the **Engine** runs the relationship check against the relationship store. Cedar cannot call out to a store, and no policy does. When a delegation starts from named records, such as one ticket, that set is stored on the transaction record and can only shrink. The check requires both the user's relationship to the record and the record's membership of that set. Policy reads the result as `context.record_in_task_scope`:
 
 ```cedar
-// tg:scenario record-owner-permit
-// Allow updates only when the relationship store has already answered that
-// the user owns the contact. Cedar has no method calls. A missing answer
-// does not match this permit, so the default is deny.
+// Team bundle, namespace crm.
+// Allow updates only to records the user is related to and that are inside this task's scope.
+@id("update-contact-in-scope")
 permit (
     principal,
-    action == Action::"tool_call",
-    resource == Tool::"crm/update-contact"
+    action == Tatarus::Action::"tools/call",
+    resource == Tatarus::Tool::"crm/update-contact"
 )
-when {
-    context has relationships &&
-    context.relationships has user_owns_contact &&
-    context.relationships.user_owns_contact
-};
+when { context.record_in_task_scope };
 ```
 
 ### Short and Low-Entropy Values

@@ -1,0 +1,8 @@
+[package]
+name = "theirs-canon"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The other crate has no dependencies. If it gains one, the build fails and this file must be updated.
+[dependencies]

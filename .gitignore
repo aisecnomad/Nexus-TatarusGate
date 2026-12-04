@@ -1,18 +1,46 @@
-# Python bytecode caches from running the CI helper scripts locally.
+# Build output
+/target/
+**/target/
+
+# Local state written by the evaluation profile and the tests. Key material
+# generated for a lab never belongs in a repository.
+/.tatarus/
+/var/
+*.key
+*.key.pem
+*.p8
+!crates/**/tests/fixtures/**/*.pem
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Python tooling under tools/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Coverage and fuzzing artefacts
+*.profraw
+*.profdata
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
+
+# Scratch files left by mutation testing must never be committed
+*.mutbak
+*.orig
+*.rej
+
+# Build and distribution artefacts
 bin/
 dist/
 *.out
 *.prof
 *.test
-.DS_Store
-__pycache__/
-*.pyc
-.pytest_cache/
-.venv/
 *.sock
 *.wal
 *.spool
-
-# Cargo output, at the root and in any nested workspace (tools/ci/check_tracked_output.py guards the index).
-/target/
-**/target/

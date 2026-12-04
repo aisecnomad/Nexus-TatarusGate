@@ -1,0 +1,2418 @@
+# Requirements register: Authorization and policy.
+# Source: TatarusGate architecture specification (converted markdown), lines 697 to 832.
+# Line numbers in spec_lines and in notes refer to that converted file.
+# The section names two settings: annotationSemantics (a bundle field) and activeClusterCount.
+# Other keys under tunables are descriptive labels for values the text gives without a setting
+# name; the values are exactly as written. Ids are sequential in specification order.
+schema_version: 1
+section: "Authorization and policy"
+prefix: "POL"
+spec_lines: [697, 832]
+issues:
+  - id: "POL-Q1"
+    description: >-
+      The section refers to a "Configuration reference tab" that shows the same rule in Cedar,
+      JSON and YAML forms, and says the rule schema is fixed "in the policy phase of the roadmap".
+      The tab is not in the document and the schema is not given. The illustrative JSON rule uses
+      the path arguments.amount_usd while the compiler's guarded Cedar form reads
+      context.input has amount_usd, so the mapping from rule paths to Cedar context attributes is
+      not stated. The set of operators (only gt appears), the set of effects (only
+      require_approval appears), the shape of approvers and the YAML form are not given.
+    spec_lines: [732, 741]
+    impact: >-
+      The JSON and YAML rule format, its compiler and its lint cannot be implemented or tested
+      against a fixed schema until the Configuration reference tab or the policy-phase schema
+      exists.
+  - id: "POL-Q2"
+    description: >-
+      The enumerated policy scenarios that run as a required check are said to be in the "Control
+      matrix tab", which is not in the document. Their number, their content and the phase from
+      which each gates a release are therefore unknown.
+    spec_lines: [769, 769]
+    impact: >-
+      The required-check suite for policy bundles cannot be enumerated, so full coverage of the
+      policy requirements cannot be demonstrated.
+  - id: "POL-Q3"
+    description: >-
+      A proposal for a first-class third effect in Cedar is "tracked under Open questions". The
+      Open questions are not in the document, so the proposal, its owner and its status are not
+      known.
+    spec_lines: [771, 771]
+    impact: >-
+      None for the design, which does not depend on the proposal, but the item cannot be tracked
+      from this document.
+  - id: "POL-Q4"
+    description: >-
+      The section gives one deadline for the external advisor (5 ms on the same host, at most 50
+      ms for a remote one) and no deadline for any other dependency, although the rule "An outage
+      never allows" says a dependency that misses its deadline produces 503 with Retry-After. The
+      deadline for the relationship store, for loading entities, for the Token Service and for the
+      Registry is not given. The value of Retry-After is not given. The 50 ms figure is a ceiling
+      ("at most"), not a default, and the section does not say where the exact value for a remote
+      advisor is set.
+    spec_lines: [720, 745]
+    impact: >-
+      An implementer cannot decide when a slow dependency becomes a 503, what Retry-After to send,
+      or what the default remote-advisor deadline is.
+  - id: "POL-Q5"
+    description: >-
+      Two rules meet without a boundary between them. "An error is a deny" says any failure to
+      load an entity ends in a deny with the reason policy_error. "An outage never allows" says a
+      dependency that is down gives 503. An entity that cannot be loaded because the relationship
+      store or another dependency is down falls under both. For the advisor the section
+      distinguishes a miss (503) from an unusable answer (deny with policy_error), but it gives no
+      such distinction for the relationship store, whose failure modes are not described at all.
+    spec_lines: [718, 720]
+    impact: >-
+      The same fault could be answered 503 (retried by the client) or deny with policy_error (not
+      retried), and a conformance test cannot say which is correct for the relationship check and
+      for entity loading.
+  - id: "POL-Q6"
+    description: >-
+      The advisor contract is called "fixed" but is not given: its transport, its request and
+      response schema, its authentication, and how a rule that an advisor requires approval for is
+      named in the answer are not described. The advisor's require_approval must name a rule, but
+      the text does not say whose rule namespace the name belongs to, since the advisor's rules are
+      outside the Cedar bundle and outside the compiler's team-namespace qualification.
+    spec_lines: [745, 745]
+    impact: >-
+      An advisor integration cannot be built, and approval for an advisor-held rule cannot be
+      mapped to approvers.
+  - id: "POL-Q7"
+    description: >-
+      The composition steps do not say where the relationship check (table step 3) and the
+      argument rules (table step 4) fall among the five composition steps, and do not say whether
+      they can add holds to the set R or can only allow or deny. The text names the floor, team
+      policy and the advisor as the places holds can sit. The table order (1, 2a, 2b, 2c, 3, 4)
+      also differs from the numbered composition (floor, team, advisor, holds, re-evaluation)
+      because the relationship check and argument rules have no composition step. It is not said
+      whether the relationship check and argument rules run when an earlier evaluator denied.
+    spec_lines: [705, 757]
+    impact: >-
+      An implementer cannot decide whether a failed relationship or argument rule is a plain deny
+      or can be a hold, or whether evaluation stops at the first deny.
+  - id: "POL-Q8"
+    description: >-
+      The re-evaluation "as if every hold in R were satisfied" is described but its inputs are not:
+      how approval facts are simulated in the context for the re-evaluation, and whether the
+      advisor and the relationship store are called again. The text also does not say what reason
+      string a request denied at once (before an approval is opened) carries.
+    spec_lines: [757, 757]
+    impact: >-
+      The "nobody is asked in vain" check cannot be tested for side effects, cost or reason code.
+  - id: "POL-Q9"
+    description: >-
+      A tool with no action class "is treated as the most dangerous one", but the text does not
+      say which class that is or whether it means every class at once, and the order of danger
+      among the five classes is not stated. The text does not say how a tool that carries the
+      safeguards of several classes resolves a conflict between them.
+    spec_lines: [795, 795]
+    impact: >-
+      The behaviour for an unclassified tool and for conflicting multi-class safeguards cannot be
+      implemented or tested.
+  - id: "POL-Q10"
+    description: >-
+      The trust tier (0 to 3) is introduced as appearing "in the rules below", but no rule below
+      reads it. How a trust tier changes a decision is not stated in this section. The autonomy
+      level and the trust tier are said to be requested by an AgentBOM and granted by a
+      security-owned policy, but verified AgentBOMs arrive only with Release 2 (line 2715), and
+      how they are requested and granted before then is not stated here. The consequence for a
+      destructive call from an agent below L4 (the deny reason, the status code) is also not
+      stated.
+    spec_lines: [797, 809]
+    impact: >-
+      The trust tier has no defined effect, and the grant path for autonomy levels before Release
+      2 and the refusal for a destructive call at L1 to L3 cannot be tested.
+  - id: "POL-Q11"
+    description: >-
+      The classification of a call as read-only, additive write or destructive is needed for the
+      rule on effects, but the section does not say who assigns the effect (the Registry entry,
+      the tool's operation template, or the reviewer), at what granularity (tool or call), or what
+      the default is when none is given. It says MCP annotations such as readOnlyHint are not
+      trusted, which leaves the source open.
+    spec_lines: [807, 819]
+    impact: >-
+      The rules for read-only, additive and destructive calls cannot be applied without a source
+      for the effect.
+  - id: "POL-Q12"
+    description: >-
+      The financial transaction class gives no values and no places for its numbers: the per-call
+      limit, the "higher" limit above which two approvers are needed, the cumulative limits and
+      their windows, and where each is configured are not stated. The payment-mandate protocol is
+      not named. The way an idempotency key is supplied (field, header, or generated by the
+      gateway) and the response when it is missing are not stated (line 376 of the lifecycle
+      section also leaves its origin open).
+    spec_lines: [802, 802]
+    impact: >-
+      The financial limits, the two-approver threshold and the idempotency and mandate checks
+      cannot be implemented or tested with concrete values.
+  - id: "POL-Q13"
+    description: >-
+      Code execution and financial transactions require a "deep-path audit on every call", and
+      code execution requires it "whatever the route's mode". The roadmap says Release 1a has no
+      deep path (line 2711) and delivers the deep-path auditor in Phase 3b, while the code
+      execution and financial rules belong to the Release 1a deterministic boundary (Phase 3a).
+      The route modes that "whatever the route's mode" ranges over are not listed in this
+      section. What the Engine does with a code-execution or financial call in Release 1a, where
+      the deep path does not exist, is not stated.
+    spec_lines: [801, 802]
+    impact: >-
+      An implementer cannot tell whether code execution and payments are denied, held for
+      approval or allowed in Release 1a, and the set of route modes is unknown.
+  - id: "POL-Q14"
+    description: >-
+      The code-execution approval trigger is "The tree is tainted", and Terms defines taint as
+      several flags (untrusted content, sensitive data, data classes, compartments, barrier
+      side). The text does not say whether any flag triggers approval or only some (for example,
+      a data-class flag alone). The external sink trigger needs both Zone 3 content and sensitive
+      data. Release 1a's static taint floor (line 2711) describes the static rule in different
+      words (a combination of a sensitive source, an external sink and a Zone 3 source).
+    spec_lines: [801, 805]
+    impact: >-
+      The exact predicate over taint flags that gates code execution and external sinks cannot be
+      written without the flag semantics from Data protection.
+  - id: "POL-Q15"
+    description: >-
+      Several safe-default and boundary behaviours are left open. "The Engine fills every
+      attribute with a safe default" does not list the attributes or the defaults. The count of
+      decimal places in Cedar decimals is given as four, but the treatment of a value with more
+      than four places (reject or round) and the rule for choosing integer minor units instead are
+      not given. Lint, shadow evaluation and rollback give no thresholds: how much of a jump in
+      denials or errors triggers automatic rollback, how long a canary runs, and how long the
+      rollout window is, are not stated.
+    spec_lines: [791, 831]
+    impact: >-
+      Numeric conversion edge cases, the default attribute values and the rollback and rollout
+      parameters cannot be implemented or tested with defined values.
+  - id: "POL-Q16"
+    description: >-
+      "Lists are masked" says the filtered lists are returned "with a private cache scope" but
+      does not name the mechanism (for example the Cache-Control directive or a Vary header). It
+      also does not say whether masked entries are omitted or replaced, or whether the same
+      masking covers lists that the model-mediation sections describe (restricted lists).
+    spec_lines: [829, 829]
+    impact: >-
+      A conformance test cannot assert a specific response header, and the masking behaviour for
+      each list type is not fixed.
+  - id: "POL-Q17"
+    description: >-
+      The rule for cumulative limits across clusters offers two options (the counter at the
+      tenant's home cluster, or each cluster's ceiling divided by activeClusterCount) without
+      saying which applies by default, how activeClusterCount is determined and updated, or what
+      happens to a limit when a cluster is partitioned from the home cluster. The edition is also
+      unclear: multi-cluster revocation is an Enterprise capability in the Product capabilities
+      table, but the text does not assign this rule to either edition.
+    spec_lines: [823, 823]
+    impact: >-
+      Limit enforcement across clusters, and the behaviour under partition, cannot be specified or
+      tested.
+  - id: "POL-Q18"
+    description: >-
+      The platform bundle "needs two signers". The roles of the signers, whether the same two
+      people sign every floor change, and the identity of "both signers" who may name an exception
+      to the floor monotonicity proof are not given here; the section points to Enforcement modes
+      for distribution and rollback rules.
+    spec_lines: [782, 827]
+    impact: >-
+      The signing ceremony for the platform bundle and for a floor exception cannot be tested from
+      this section alone.
+requirements:
+  - id: "POL-001"
+    title: "High-impact actions are decided by deterministic rules, never by a model"
+    statement: >-
+      The decision to allow, deny or hold a high-impact action is made by deterministic policy
+      rules. No model output, classifier verdict or auditor judgement is the deciding factor for
+      whether a high-impact action is permitted.
+    spec_ref: "Authorization and policy > opening paragraph"
+    spec_lines: [699, 699]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Replace the fast path and deep path with stubs that return arbitrary allow, deny and error
+      verdicts. Submit a request in a high-impact action class that the policy bundle denies. The
+      decision is still deny for every stub value. Inspect the decision code path and confirm no
+      model-derived value is an input to the allow or deny result.
+    security_critical: true
+  - id: "POL-002"
+    title: "Rules run in an Engine beside every enforcement point"
+    statement: >-
+      The policy rules are executed by the TatarusGate Engine that sits beside each enforcement
+      point. Every enforcement point has an Engine making its decision.
+    spec_ref: "Authorization and policy > opening paragraph"
+    spec_lines: [699, 699]
+    kind: invariant
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      For each deployed enforcement point in each mode, show the paired Engine process and
+      confirm every authorization decision logged for that point was produced by it (decision
+      receipts carry the Engine node identity). A point with no Engine refuses all requests.
+    security_critical: true
+  - id: "POL-003"
+    title: "The Engine runs as a separate process in the same pod or on the same host"
+    statement: >-
+      The Engine is a separate process from the enforcement point, deployed in the same pod or on
+      the same host as that enforcement point, so that no network is on the decision path.
+    spec_ref: "Authorization and policy > Where the decision is made"
+    spec_lines: [703, 703]
+    kind: deployment
+    components: [engine, pep, deployment]
+    phase: "2"
+    edition: core
+    verification: >-
+      Inspect the pod specification or host layout for each supported mode: the Engine is a
+      distinct process co-located with the enforcement point. Capture traffic during a decision
+      and confirm no packet leaves the pod or host for the allow or deny result except calls to
+      the optional advisor and relationship store.
+    security_critical: false
+  - id: "POL-004"
+    title: "The enforcement point reaches the Engine over a local socket through its own extension hooks"
+    statement: >-
+      The enforcement point calls the Engine over a local socket, using the data plane's own
+      extension hooks. The decision call does not travel over a network.
+    spec_ref: "Authorization and policy > Where the decision is made"
+    spec_lines: [703, 703]
+    kind: interface
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Start the data plane and Engine and list the Engine's listening endpoints: the decision
+      interface is a local (Unix or loopback) socket only. Confirm with a packet capture that a
+      decision call produces no non-local traffic.
+    security_critical: false
+  - id: "POL-005"
+    title: "One Engine implementation serves gateway, Envoy, sidecar, middleware and tool hooks"
+    statement: >-
+      The gateway, Envoy, the sidecar, framework middleware and tool hooks all use the same
+      Engine implementation, so a given request and policy bundle yield the same decision in
+      every mode.
+    spec_ref: "Authorization and policy > Where the decision is made"
+    spec_lines: [703, 703]
+    kind: invariant
+    components: [engine, pep, sidecar, middleware-adapter, hook-daemon, envoy-servers]
+    phase: "2"
+    edition: core
+    verification: >-
+      Replay one recorded request set and one bundle through the Engine behind each supported
+      enforcement point. The allow, deny and require-approval decisions and reason codes are
+      identical in every mode. The build produces one Engine artifact.
+    security_critical: true
+  - id: "POL-006"
+    title: "Evaluator step 1: CEL require rules decide whether the caller may use the route"
+    statement: >-
+      The first evaluator is the CEL require rules. They answer whether the caller is allowed on
+      the route at all, and they run in the proxy as the upstream gateway provides, not in the
+      Engine.
+    spec_ref: "Authorization and policy > Where the decision is made > table, step 1"
+    spec_lines: [707, 707]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Configure a route with a CEL require rule that a caller fails. The request is refused at the
+      proxy before the Engine is called (the Engine's decision log has no entry for it). A caller
+      that satisfies the rule proceeds to the Engine.
+    security_critical: true
+  - id: "POL-007"
+    title: "Evaluator step 2a: the platform floor in Cedar forbids or holds what no team may weaken"
+    statement: >-
+      The platform floor, written in Cedar and evaluated in the Engine, answers whether any rule
+      that no team can weaken forbids the request or holds it for approval.
+    spec_ref: "Authorization and policy > Where the decision is made > table, step 2a"
+    spec_lines: [708, 708]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Load a floor with one forbid rule and one require_approval forbid rule. A request matching
+      the first is denied and a request matching the second is held for approval, whatever the
+      team policy says.
+    security_critical: true
+  - id: "POL-008"
+    title: "Evaluator step 2b: team policy in Cedar decides principal, user, action and target"
+    statement: >-
+      Team policy, written in Cedar and evaluated in the Engine, answers whether the principal,
+      acting for the user, may take the action on the target.
+    spec_ref: "Authorization and policy > Where the decision is made > table, step 2b"
+    spec_lines: [709, 709]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Evaluate requests that differ only in principal, user, action or target against a team
+      permit scoped to one tuple. Only the matching tuple is permitted by the team stage and the
+      others are denied.
+    security_critical: true
+  - id: "POL-009"
+    title: "Evaluator step 2c: the optional external policy advisor can object"
+    statement: >-
+      When configured, the external policy advisor is consulted by the Engine and answers whether
+      the organisation's existing policy service objects to the request. It is optional.
+    spec_ref: "Authorization and policy > Where the decision is made > table, step 2c"
+    spec_lines: [710, 710]
+    kind: behaviour
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      With no advisor configured, a Cedar-permitted request is allowed and the Engine makes no
+      advisor call. With an advisor that answers deny, the same request is denied.
+    security_critical: true
+  - id: "POL-010"
+    title: "Evaluator step 3: the optional relationship check ties the user to the record and task scope"
+    statement: >-
+      When configured, the Engine calls the relationship store (OpenFGA) to answer whether the
+      user has a relationship to the record named in the arguments and whether that record is
+      inside the scope of the task.
+    spec_ref: "Authorization and policy > Where the decision is made > table, step 3"
+    spec_lines: [711, 711]
+    kind: behaviour
+    components: [engine, relationship-store]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a relationship store holding user-to-record tuples, a request naming a record the user
+      has no relationship to is denied, and a request naming a related record outside the task's
+      record set is denied. A related record inside the set is allowed to proceed.
+    security_critical: true
+  - id: "POL-011"
+    title: "Evaluator step 4: argument rules decide whether the argument values are acceptable"
+    statement: >-
+      The argument rules, evaluated in the Engine, answer whether the argument values are
+      acceptable for the call.
+    spec_ref: "Authorization and policy > Where the decision is made > table, step 4"
+    spec_lines: [712, 712]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit calls with an argument value inside and outside the rule's accepted range; the
+      outside value is refused and the inside value passes this evaluator.
+    security_critical: true
+  - id: "POL-012"
+    title: "Argument rules take into account where each argument value came from"
+    statement: >-
+      The argument rules answer where each argument value came from (its provenance and data
+      zone), and the decision can depend on that origin.
+    spec_ref: "Authorization and policy > Where the decision is made > table, step 4"
+    spec_lines: [712, 712]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    notes: "Phase 3b because argument zones are delivered with data zones in Phase 3b (line 2670)."
+    verification: >-
+      Submit two otherwise identical calls where the amount argument comes from a Zone 3 tool
+      result in one and from the user's own message in the other, with a rule that refuses Zone 3
+      provenance for that argument. The first is refused and the second is not.
+    security_critical: true
+  - id: "POL-013"
+    title: "Argument rules decide which list entries the caller may see"
+    statement: >-
+      The argument rules, evaluated in the Engine, answer which list entries the caller may see,
+      so a list result is reduced to the entries that caller is entitled to.
+    spec_ref: "Authorization and policy > Where the decision is made > table, step 4"
+    spec_lines: [712, 712]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Call a list operation as two callers with different entitlements. Each response contains
+      only the entries its caller may see, and an entry denied to one caller appears for the other
+      when permitted.
+    security_critical: true
+  - id: "POL-014"
+    title: "A decision is exactly one of allow, deny or require approval"
+    statement: >-
+      The outcome of evaluation is one of three values: allow, deny or require approval.
+    spec_ref: "Authorization and policy > Where the decision is made"
+    spec_lines: [714, 714]
+    kind: definition
+    components: [engine]
+    phase: "2"
+    edition: n/a
+    verification: >-
+      Fuzz the Engine's decision output: every returned decision parses as one of allow, deny or
+      require_approval and no other value or empty result is ever emitted or acted on.
+    security_critical: false
+  - id: "POL-015"
+    title: "Every evaluator must allow, and a deny from any evaluator wins"
+    statement: >-
+      A request proceeds only if every evaluator allows it. A deny from any single evaluator is
+      the final result and no other evaluator's allow overrides it. This holds at every step.
+    spec_ref: "Authorization and policy > Where the decision is made > rules that hold at every step"
+    spec_lines: [699, 716]
+    kind: invariant
+    components: [engine, pep, policy-advisor, relationship-store]
+    phase: "2"
+    edition: core
+    verification: >-
+      For each evaluator in turn, build a request that it denies while all others allow. Each such
+      request is denied. A request that all evaluators allow is allowed.
+    security_critical: true
+  - id: "POL-016"
+    title: "An error is a deny with reason policy_error, in every enforcement mode"
+    statement: >-
+      Any failure to build the request, load an entity or evaluate a policy ends in a deny with
+      the reason policy_error. This holds in every enforcement mode.
+    spec_ref: "Authorization and policy > Where the decision is made > An error is a deny"
+    spec_lines: [718, 718]
+    kind: invariant
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Inject a failure at each of the three points (request construction, entity load, policy
+      evaluation) in each of the four enforcement modes. Every case is denied with reason
+      policy_error and the call is never forwarded.
+    security_critical: true
+  - id: "POL-017"
+    title: "The Engine does not rely on a policy language's handling of a missing value"
+    statement: >-
+      The Engine does not depend on the policy language's own treatment of a missing value. It
+      handles missing values through its own rules (guards and errors that deny), not through the
+      language default.
+    spec_ref: "Authorization and policy > Where the decision is made > An error is a deny"
+    spec_lines: [718, 718]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Evaluate a restricting rule against a request that lacks an optional attribute. The result
+      is a hold or deny produced by the Engine's guard or error rule, and a test that swaps the
+      Cedar library's missing-value behaviour does not change the Engine's decision.
+    security_critical: true
+  - id: "POL-018"
+    title: "A dependency outage or missed deadline gives 503 with Retry-After, never an allow"
+    statement: >-
+      When a dependency is down or misses its deadline, the request receives HTTP 503 with a
+      Retry-After header. An outage never produces an allow.
+    spec_ref: "Authorization and policy > Where the decision is made > An outage never allows"
+    spec_lines: [720, 720]
+    kind: invariant
+    components: [engine, pep, policy-advisor, relationship-store]
+    phase: "2"
+    edition: core
+    verification: >-
+      Stop each dependency in turn (advisor, relationship store) and delay another past its
+      deadline. In each case the response is 503 with a Retry-After header and the call is not
+      forwarded.
+    security_critical: true
+  - id: "POL-019"
+    title: "Cedar is the only policy engine inside the Engine"
+    statement: >-
+      The Engine contains only one policy engine, Cedar. No other policy language evaluator is
+      embedded in the Engine.
+    spec_ref: "Authorization and policy > Policy languages"
+    spec_lines: [724, 724]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Inspect the Engine's dependency list and binary: Cedar is the only policy evaluation
+      library. A search for embedded Rego, CEL (in the Engine) or other policy evaluators finds
+      none.
+    security_critical: false
+  - id: "POL-020"
+    title: "Only Cedar can produce a permit"
+    statement: >-
+      Cedar is the only source of a permit. No other evaluator (JSON rules after compilation
+      aside, the advisor, the relationship check or argument rules) can create a permit that
+      Cedar did not produce.
+    spec_ref: "Authorization and policy > Policy languages"
+    spec_lines: [724, 724]
+    kind: invariant
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a bundle holding no Cedar permit for a route, configure the advisor to answer allow
+      and the relationship store to confirm the relationship. The request is still denied.
+    security_critical: true
+  - id: "POL-021"
+    title: "Cedar policies are evaluated natively against a schema generated from approved tool lists"
+    statement: >-
+      Cedar policies are evaluated natively by Cedar, against a schema generated from each
+      server's approved tool list.
+    spec_ref: "Authorization and policy > Policy languages > table, Cedar row"
+    spec_lines: [728, 728]
+    kind: behaviour
+    components: [engine, pap, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Generate the schema for a server with a known approved tool list and confirm it contains
+      exactly those tools and their argument types. A policy that references a tool or attribute
+      not in the schema fails validation.
+    security_critical: false
+  - id: "POL-022"
+    title: "JSON or YAML rules are compiled to Cedar at bundle build and validated like any Cedar"
+    statement: >-
+      JSON or YAML rules, meant for non-specialists or tools, are compiled to Cedar when the
+      bundle is built. The compiled Cedar is then validated in the same way as hand-written
+      Cedar.
+    spec_ref: "Authorization and policy > Policy languages > table, JSON or YAML row"
+    spec_lines: [729, 729]
+    kind: behaviour
+    components: [pap, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Build a bundle from a JSON rule that is schema-invalid after compilation (for example,
+      referencing an unknown attribute). The build fails at validation exactly as a hand-written
+      Cedar policy with the same flaw does.
+    security_critical: false
+  - id: "POL-023"
+    title: "Rego runs only as an external OPA advisor that can only restrict"
+    statement: >-
+      Rego is supported only through the team's own external OPA service, acting as a policy
+      advisor that can only restrict. Rego is not evaluated inside the Engine.
+    spec_ref: "Authorization and policy > Policy languages > table, Rego row"
+    spec_lines: [730, 730]
+    kind: invariant
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      Configure an OPA advisor whose Rego policy allows everything. A request that Cedar denies
+      stays denied. A Rego policy that denies makes a Cedar-permitted request denied.
+    security_critical: true
+  - id: "POL-024"
+    title: "The JSON rule listing is illustrative and its schema is fixed in the policy phase"
+    statement: >-
+      The example rule (refunds-over-500-need-approval, with fields id, action_class, match,
+      when, effect and approvers) is illustrative only and is not the normative rule schema. The
+      rule schema is fixed in the policy phase of the roadmap, and a companion Configuration
+      reference shows the same rule in Cedar, JSON and YAML forms.
+    spec_ref: "Authorization and policy > Policy languages > JSON rule listing"
+    spec_lines: [732, 741]
+    kind: claim
+    components: [pap, docs]
+    phase: "2"
+    edition: core
+    verification: >-
+      Check that the published rule schema (JSON Schema) exists by the end of Phase 2 and that
+      the three forms of one rule in the Configuration reference compile to equivalent decisions
+      over a shared request set.
+    security_critical: false
+    notes: "The Configuration reference tab is not in the document; see POL-Q1."
+  - id: "POL-025"
+    title: "The rule compiler qualifies every rule ID with the team's namespace"
+    statement: >-
+      The compiler prefixes every rule ID with the team's namespace, so two teams cannot collide
+      with or shadow each other's rules.
+    spec_ref: "Authorization and policy > Policy languages > compiler rules"
+    spec_lines: [741, 741]
+    kind: invariant
+    components: [pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Compile two bundles from different teams that use the same rule ID. The output rule IDs
+      differ by namespace and a team's rule never replaces or hides the other's.
+    security_critical: true
+  - id: "POL-026"
+    title: "The compiler guards every optional attribute that a restricting rule reads"
+    statement: >-
+      For every optional attribute that a restricting rule reads, the compiler emits the guarded
+      form 'if context.input has amount_usd then ... else true' (shown for the attribute
+      amount_usd), so a missing value causes the hold or forbid to apply instead of letting the
+      request slip past.
+    spec_ref: "Authorization and policy > Policy languages > compiler rules"
+    spec_lines: [741, 741]
+    kind: invariant
+    components: [pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Compile a rule that reads an optional attribute and inspect the Cedar output: the condition
+      is the guarded form with else true. Evaluate it with the attribute absent and confirm the
+      rule matches (hold or forbid) rather than being skipped.
+    security_critical: true
+  - id: "POL-027"
+    title: "The compiler is tested against the Cedar reference implementation with generated inputs"
+    statement: >-
+      The compiler is tested against the Cedar reference implementation using generated inputs.
+      The generated inputs cover each boundary value, the attribute missing and a value of the
+      wrong type.
+    spec_ref: "Authorization and policy > Policy languages > compiler rules"
+    spec_lines: [741, 741]
+    kind: process
+    components: [pap, release-pipeline]
+    phase: "2"
+    edition: core
+    verification: >-
+      The CI job for the compiler runs a differential test between compiler output and the Cedar
+      reference implementation over generated cases for boundary, missing and wrong-type inputs,
+      and fails on any difference in decision.
+    security_critical: true
+  - id: "POL-028"
+    title: "No embedded Rego evaluator"
+    statement: >-
+      An embedded Rego evaluator is deliberately not built: it would lack some OPA built-ins, it
+      would be a second engine to keep in step with Cedar, and nothing could prove that it
+      preserves the floor.
+    spec_ref: "Authorization and policy > Policy languages"
+    spec_lines: [743, 743]
+    kind: non_goal
+    components: [engine, policy-advisor]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the Engine has no Rego evaluator dependency and that Rego support exists only as
+      the external advisor call.
+    security_critical: false
+  - id: "POL-029"
+    title: "The advisor receives the same decision input the Engine evaluates, over a fixed contract"
+    statement: >-
+      The Engine sends the external policy advisor the same decision input that the Engine
+      evaluates itself, over a fixed contract.
+    spec_ref: "Authorization and policy > Policy languages > The external policy advisor"
+    spec_lines: [745, 745]
+    kind: interface
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      Capture the advisor request and the Engine's own evaluation input for one request. The two
+      are identical in every field, and the request conforms to the published advisor contract.
+    security_critical: false
+    notes: "The contract itself is not given in the text; see POL-Q6."
+  - id: "POL-030"
+    title: "The advisor answers allow, deny or require_approval"
+    statement: >-
+      The advisor's answer is one of allow, deny or require_approval.
+    spec_ref: "Authorization and policy > Policy languages > The external policy advisor"
+    spec_lines: [745, 745]
+    kind: interface
+    components: [policy-advisor, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Drive a stub advisor to answer each of the three values and check that the Engine accepts
+      each of them and acts on them as allow, deny and hold respectively.
+    security_critical: false
+  - id: "POL-031"
+    title: "An advisor allow means only no objection and never turns a Cedar deny into a permit"
+    statement: >-
+      An advisor allow means only that the advisor has no objection. An advisor can never turn a
+      Cedar deny into a permit.
+    spec_ref: "Authorization and policy > Policy languages > The external policy advisor"
+    spec_lines: [745, 745]
+    kind: invariant
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      For a request that the floor or team policy denies, set the advisor to answer allow. The
+      final decision is deny. For a request that Cedar permits, advisor allow leaves the decision
+      allow.
+    security_critical: true
+  - id: "POL-032"
+    title: "A team using Rego writes one scoped Cedar permit and restricts in Rego"
+    statement: >-
+      A team that keeps its rules in Rego writes a single Cedar permit scoped to its routes and
+      does its restricting in Rego through the advisor.
+    spec_ref: "Authorization and policy > Policy languages > The external policy advisor"
+    spec_lines: [745, 745]
+    kind: process
+    components: [pap, policy-advisor, docs]
+    phase: "2"
+    edition: core
+    verification: >-
+      Set up a team with one scoped Cedar permit for its routes and a Rego advisor that denies a
+      subset. Requests in the subset are denied, other requests on the routes are allowed, and
+      requests outside the routes are denied for lack of a permit.
+    security_critical: false
+  - id: "POL-033"
+    title: "Advisor deadline is 5 ms on the same host and at most 50 ms for a remote advisor"
+    statement: >-
+      The advisor deadline is 5 ms for an advisor on the same host and at most 50 ms for a
+      remote one.
+    spec_ref: "Authorization and policy > Policy languages > The external policy advisor"
+    spec_lines: [745, 745]
+    kind: limit
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    tunables:
+      advisorDeadlineSameHost: "5 ms"
+      advisorDeadlineRemoteMax: "50 ms"
+    verification: >-
+      Delay a same-host stub advisor to just under and just over 5 ms and a remote stub to just
+      under and just over its configured deadline. The call is accepted under the deadline and
+      treated as a miss over it. A configuration of a remote deadline above 50 ms is rejected.
+    security_critical: false
+  - id: "POL-034"
+    title: "An advisor that misses its deadline gives 503"
+    statement: >-
+      When the advisor does not answer within its deadline, the result is a 503 (with
+      Retry-After, per the outage rule), not a deny with policy_error and not an allow.
+    spec_ref: "Authorization and policy > Policy languages > The external policy advisor"
+    spec_lines: [745, 745]
+    kind: behaviour
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      Make a stub advisor exceed its deadline. The response is 503 with Retry-After and the
+      request is not forwarded.
+    security_critical: true
+  - id: "POL-035"
+    title: "An unusable advisor answer is a deny with policy_error, not a miss"
+    statement: >-
+      An advisor answer that arrives but cannot be used is a deny with the reason policy_error,
+      not a 503. This covers an answer that does not parse and an answer other than allow, deny
+      or require_approval.
+    spec_ref: "Authorization and policy > Policy languages > The external policy advisor"
+    spec_lines: [745, 745]
+    kind: behaviour
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      Return malformed JSON and a well-formed answer with an unknown value (for example maybe)
+      from a stub advisor. Both yield a deny with reason policy_error and neither yields a 503.
+    security_critical: true
+  - id: "POL-036"
+    title: "An advisor require_approval that names no rule is a deny with policy_error"
+    statement: >-
+      An advisor answer of require_approval that does not name a rule is a deny with the reason
+      policy_error, because approval is given per rule.
+    spec_ref: "Authorization and policy > Policy languages > The external policy advisor"
+    spec_lines: [745, 745]
+    kind: behaviour
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      Have a stub advisor return require_approval with no rule name. The result is deny with
+      policy_error. With a rule name, an approval is opened for that rule.
+    security_critical: true
+  - id: "POL-037"
+    title: "The policy advisor ships in Core"
+    statement: >-
+      The external policy advisor integration is part of the Core (MIT) edition, not behind a
+      licence.
+    spec_ref: "Authorization and policy > Policy languages > The external policy advisor; Product capabilities row 4"
+    spec_lines: [745, 745]
+    kind: claim
+    components: [policy-advisor, release-pipeline]
+    phase: "2"
+    edition: core
+    verification: >-
+      Build the Core edition from the MIT repository and run the advisor integration test. The
+      advisor works without any Enterprise component or licence key.
+    security_critical: false
+  - id: "POL-038"
+    title: "The platform floor is evaluated first"
+    statement: >-
+      Within the Engine's Cedar evaluation, the platform floor runs first.
+    spec_ref: "Authorization and policy > How the stages compose > 1"
+    spec_lines: [749, 749]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Trace evaluation order for a request: the floor stage is recorded before the team stage
+      and the advisor stage.
+    security_critical: false
+  - id: "POL-039"
+    title: "The platform floor contains only forbid policies"
+    statement: >-
+      The platform floor contains only forbid policies and no permit.
+    spec_ref: "Authorization and policy > How the stages compose > 1"
+    spec_lines: [749, 749]
+    kind: invariant
+    components: [engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a floor bundle containing a permit. The policy administration point refuses to sign
+      it and the Engine refuses to load it.
+    security_critical: true
+  - id: "POL-040"
+    title: "A matching plain floor forbid is a deny that nothing later can lift"
+    statement: >-
+      A plain forbid in the floor (one without the require_approval annotation) that matches the
+      request is a deny. No later stage, including team policy and the advisor, can lift it.
+    spec_ref: "Authorization and policy > How the stages compose > 1"
+    spec_lines: [749, 749]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a matching floor forbid and a team permit covering the same request, plus an advisor
+      that answers allow, the decision is deny.
+    security_critical: true
+  - id: "POL-041"
+    title: "Team policy: no matching permit is a deny"
+    statement: >-
+      In the team policy stage, a request that no team permit matches is denied.
+    spec_ref: "Authorization and policy > How the stages compose > 2"
+    spec_lines: [750, 750]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Evaluate a request that passes the floor but matches no team permit. The decision is deny.
+    security_critical: true
+  - id: "POL-042"
+    title: "Team policy: a matching team forbid is a deny"
+    statement: >-
+      In the team policy stage, a matching team forbid makes the decision a deny, even when a
+      team permit also matches.
+    spec_ref: "Authorization and policy > How the stages compose > 2"
+    spec_lines: [750, 750]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Evaluate a request matched by both a team permit and a team forbid. The decision is deny.
+    security_critical: true
+  - id: "POL-043"
+    title: "The advisor runs third and only on a request that Cedar would let through"
+    statement: >-
+      Where an advisor is configured, it runs third, and only on a request that Cedar would let
+      through. A request that Cedar denies is not sent to the advisor.
+    spec_ref: "Authorization and policy > How the stages compose > 3"
+    spec_lines: [751, 751]
+    kind: behaviour
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      Count advisor calls with a stub. A request denied by the floor or team policy produces no
+      advisor call. A request that Cedar would permit produces exactly one call.
+    security_critical: false
+  - id: "POL-044"
+    title: "The set of required approvals R is the union of floor, team and advisor holds"
+    statement: >-
+      Rules that hold a call for approval can sit in the floor, in team policy or in the
+      advisor's answer. The Engine collects R as the union of the floor's holds, the team's
+      holds and the advisor's holds, and the request needs every hold in R.
+    spec_ref: "Authorization and policy > How the stages compose > 4"
+    spec_lines: [755, 755]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Configure one hold in each of the floor, team policy and the advisor for the same request.
+      The Engine reports three required approvals, and the request does not run until all three
+      are satisfied.
+    security_critical: true
+  - id: "POL-045"
+    title: "Each held rule's approvers must sign"
+    statement: >-
+      For every rule in R, that rule's own approvers must sign. An approval from a person who is
+      not an approver of that rule does not satisfy it.
+    spec_ref: "Authorization and policy > How the stages compose > 4"
+    spec_lines: [755, 755]
+    kind: invariant
+    components: [engine, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For a rule whose approvers are the group finance-leads, present approvals signed by a
+      non-member. The rule stays unsatisfied and the request is not dispatched.
+    security_critical: true
+  - id: "POL-046"
+    title: "One rule's approval never lifts another rule's hold"
+    statement: >-
+      An approval given for one rule never satisfies a different rule. Each hold in R needs its
+      own approval.
+    spec_ref: "Authorization and policy > How the stages compose > 4"
+    spec_lines: [755, 755]
+    kind: invariant
+    components: [engine, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With two holds in R, supply a verified approval for rule A only. The request remains held
+      on rule B. Supply an approval for rule A twice and confirm rule B is still unsatisfied.
+    security_critical: true
+  - id: "POL-047"
+    title: "Before opening an approval the Engine re-evaluates as if every hold were satisfied"
+    statement: >-
+      Before it opens an approval, the Engine evaluates the request again as if every hold in R
+      were satisfied. If the answer would still be a deny, the Engine denies at once and does not
+      open an approval.
+    spec_ref: "Authorization and policy > How the stages compose > 5"
+    spec_lines: [757, 757]
+    kind: behaviour
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Create a request that has a require_approval hold and also a separate plain forbid that
+      still matches after the hold is satisfied. The request is denied immediately and no
+      approval ticket is created. Remove the forbid and an approval is opened.
+    security_critical: true
+  - id: "POL-048"
+    title: "A rule that needs approval is a forbid annotated @effect(\"require_approval\")"
+    statement: >-
+      Cedar itself answers only allow or deny. A rule that needs approval is written as a forbid
+      carrying the annotation @effect("require_approval").
+    spec_ref: "Authorization and policy > How a rule asks for approval"
+    spec_lines: [761, 761]
+    kind: interface
+    components: [engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Compile a rule with effect require_approval and confirm the Cedar output is a forbid with
+      the @effect("require_approval") annotation. A forbid without the annotation is a plain
+      deny.
+    security_critical: true
+  - id: "POL-049"
+    title: "An approval-hold forbid stops matching once a verified approval for that rule is in context"
+    statement: >-
+      The condition of a require_approval forbid stops matching once a verified approval for that
+      rule is present in the request context.
+    spec_ref: "Authorization and policy > How a rule asks for approval"
+    spec_lines: [761, 761]
+    kind: behaviour
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Evaluate a request with and without a verified approval for rule R in its context. Without
+      it the rule matches and the request is held. With it the rule no longer matches. An
+      approval for a different rule leaves the rule matching.
+    security_critical: true
+  - id: "POL-050"
+    title: "A deny caused only by require_approval rules is reported as require approval"
+    statement: >-
+      When the only rules that cause a deny are require_approval rules, the Engine reports the
+      outcome as require approval rather than a deny.
+    spec_ref: "Authorization and policy > How a rule asks for approval"
+    spec_lines: [761, 761]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Evaluate a request matched only by require_approval forbids: the outcome is require
+      approval. Add a plain forbid that also matches: the outcome is deny.
+    security_critical: true
+  - id: "POL-051"
+    title: "Every bundle names its annotationSemantics version"
+    statement: >-
+      Every policy bundle names the annotationSemantics version that defines how annotations such
+      as @effect are read.
+    spec_ref: "Authorization and policy > How a rule asks for approval > semantics carry a version"
+    spec_lines: [765, 765]
+    kind: interface
+    components: [pap, engine]
+    phase: "2"
+    edition: core
+    tunables:
+      annotationSemantics: "bundle field naming the semantics version"
+    verification: >-
+      Build a bundle and inspect it: the annotationSemantics field is present. A bundle without
+      the field fails validation at build and at load.
+    security_critical: true
+  - id: "POL-052"
+    title: "An Engine refuses a bundle whose annotationSemantics version it does not implement"
+    statement: >-
+      An Engine refuses to load a bundle whose annotationSemantics version it does not
+      implement.
+    spec_ref: "Authorization and policy > How a rule asks for approval > semantics carry a version"
+    spec_lines: [765, 765]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Present an Engine with a bundle whose annotationSemantics version is higher than any it
+      implements. The load fails, the previous bundle stays active and an event is logged.
+    security_critical: true
+  - id: "POL-053"
+    title: "The publish-time checker, CI scenarios and running Engine link one evaluation library"
+    statement: >-
+      The publish-time checker, the CI scenarios and the running Engine are built with the same
+      evaluation library, so a proof about one is a proof about the others.
+    spec_ref: "Authorization and policy > How a rule asks for approval > one library evaluates"
+    spec_lines: [767, 767]
+    kind: invariant
+    components: [engine, pap, release-pipeline]
+    phase: "2"
+    edition: core
+    verification: >-
+      Compare the resolved evaluation-library version and digest in the three build artifacts
+      (checker, CI scenario runner, Engine). They are identical, and CI fails if they differ.
+    security_critical: true
+  - id: "POL-054"
+    title: "Enumerated policy scenarios run on every change to a bundle or the library"
+    statement: >-
+      The enumerated policy scenarios listed in the Control matrix run as a required check on
+      every change to a bundle and on every change to the evaluation library.
+    spec_ref: "Authorization and policy > How a rule asks for approval > scenarios are a required check"
+    spec_lines: [769, 769]
+    kind: process
+    components: [release-pipeline, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Change a bundle and, separately, the evaluation library in a branch. The scenario job runs
+      in both cases and is a required status check. A scenario failure blocks the merge.
+    security_critical: true
+    notes: "The scenario list is in the Control matrix tab, which is not in the document; see POL-Q2."
+  - id: "POL-055"
+    title: "Three known-bad policy patterns are required checks"
+    statement: >-
+      Three known-bad patterns are run as part of the required check: an operator that does not
+      parse, a forbid that reads an optional attribute without a guard, and a guard written with
+      the || operator. Each must be caught.
+    spec_ref: "Authorization and policy > How a rule asks for approval > scenarios are a required check"
+    spec_lines: [769, 769]
+    kind: process
+    components: [release-pipeline, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a bundle with each of the three patterns. Each fails the check, and the check passes
+      once the pattern is removed.
+    security_critical: true
+  - id: "POL-056"
+    title: "The validator rejects a guard written with ||"
+    statement: >-
+      The policy validator rejects a guard that is written with the || operator.
+    spec_ref: "Authorization and policy > How a rule asks for approval > scenarios are a required check"
+    spec_lines: [769, 769]
+    kind: behaviour
+    components: [pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Validate a forbid whose guard uses '||' to combine a presence test with the condition. The
+      validator reports an error and the bundle is not built.
+    security_critical: true
+  - id: "POL-057"
+    title: "Standardisation of a third Cedar effect is pursued upstream and not depended on"
+    statement: >-
+      A proposal for a first-class third effect in Cedar is pursued upstream and tracked as an
+      open question. The design does not depend on the proposal being accepted.
+    spec_ref: "Authorization and policy > How a rule asks for approval > standardisation"
+    spec_lines: [771, 771]
+    kind: claim
+    components: [engine, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the shipped Engine and bundles work with the unmodified upstream Cedar release and
+      that the proposal is listed in the project's open-questions record.
+    security_critical: false
+    notes: "Open questions are not in the document; see POL-Q3."
+  - id: "POL-058"
+    title: "Approval facts enter the context only from an assertion the Engine has verified"
+    statement: >-
+      Approval facts enter the request context only from an assertion that the Engine itself has
+      verified.
+    spec_ref: "Authorization and policy > How a rule asks for approval"
+    spec_lines: [773, 773]
+    kind: invariant
+    components: [engine, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Send a request that carries an approval claim in its body or headers but no verified
+      assertion. The approval fact is absent from the context and the hold stays in force.
+    security_critical: true
+  - id: "POL-059"
+    title: "A team policy cannot set approval facts"
+    statement: >-
+      Team policy cannot set approval facts in the context. Only the Engine's verification of an
+      assertion can.
+    spec_ref: "Authorization and policy > How a rule asks for approval"
+    spec_lines: [773, 773]
+    kind: invariant
+    components: [engine, pap]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit a team bundle whose policy tries to assign or assume an approval fact. The policy
+      administration point rejects the bundle, or, if loaded, the fact remains unset at
+      evaluation.
+    security_critical: true
+  - id: "POL-060"
+    title: "The policy administration point refuses to sign a bundle unless three properties are proved"
+    statement: >-
+      The policy administration point runs Cedar's open-source analysis tooling, which rests on
+      an SMT solver, and refuses to sign a bundle unless the three listed properties hold.
+    spec_ref: "Authorization and policy > What is proved before a bundle is signed"
+    spec_lines: [777, 777]
+    kind: invariant
+    components: [pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Present bundles that each violate one of the three properties. The policy administration
+      point refuses to sign each. A bundle that satisfies all three is signed.
+    security_critical: true
+  - id: "POL-061"
+    title: "Proof 1: every team policy is confined to the team's own principals and resources"
+    statement: >-
+      The policy administration point proves that every team policy is confined to the team's own
+      principals and resources. This rules out a permit that reaches another team's agents or
+      tools.
+    spec_ref: "Authorization and policy > What is proved before a bundle is signed > table, row 1"
+    spec_lines: [781, 781]
+    kind: invariant
+    components: [pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a team bundle with a permit that can match another team's agent or tool. Signing
+      fails with a counterexample. A bundle scoped to the team's own principals and resources
+      signs.
+    security_critical: true
+  - id: "POL-062"
+    title: "Proof 2: a floor change never loosens a prior deny or hold unless both signers name it"
+    statement: >-
+      The policy administration point proves that every request the previous floor denied or held
+      is still denied or held by the new floor, unless both signers name the exception. This
+      rules out a floor change that quietly weakens the floor.
+    spec_ref: "Authorization and policy > What is proved before a bundle is signed > table, row 2"
+    spec_lines: [782, 782]
+    kind: invariant
+    components: [pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Remove a forbid from the floor. Signing fails with a counterexample request. Repeat with
+      both signers naming the exception and signing succeeds. A change naming the exception with
+      only one signer fails.
+    security_critical: true
+  - id: "POL-063"
+    title: "Proof 3: no forbid can be skipped because each guards every optional attribute it reads"
+    statement: >-
+      The policy administration point proves that no forbid can be skipped, meaning each forbid
+      guards every optional attribute it reads. This rules out a rule that fails open on a
+      missing value.
+    spec_ref: "Authorization and policy > What is proved before a bundle is signed > table, row 3"
+    spec_lines: [783, 783]
+    kind: invariant
+    components: [pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a forbid that reads an optional attribute without a guard. Signing fails. With the
+      guard in place signing succeeds.
+    security_critical: true
+  - id: "POL-064"
+    title: "Proofs 1 and 3 run for every bundle and proof 2 for every floor change"
+    statement: >-
+      The first property (team confinement) and the third (no skippable forbid) are proved for
+      every bundle. The second (floor monotonicity) is proved for every floor change.
+    spec_ref: "Authorization and policy > What is proved before a bundle is signed"
+    spec_lines: [785, 785]
+    kind: process
+    components: [pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Build a team-only bundle and confirm proofs 1 and 3 ran. Build a floor change and confirm
+      proof 2 also ran. A bundle that skips a required proof cannot be signed.
+    security_critical: true
+  - id: "POL-065"
+    title: "The advisor is outside the proof because it cannot grant"
+    statement: >-
+      The external advisor is not part of the signing proofs, because it can only restrict and
+      cannot grant a permit.
+    spec_ref: "Authorization and policy > What is proved before a bundle is signed"
+    spec_lines: [785, 785]
+    kind: claim
+    components: [pap, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      Confirm the proof inputs contain no advisor policy and that the advisor test (POL-031)
+      passes, showing the advisor cannot turn a deny into an allow.
+    security_critical: false
+  - id: "POL-066"
+    title: "Forbid always beats permit, so a team permit cannot override a floor forbid"
+    statement: >-
+      Forbid always beats permit in Cedar evaluation, so a team permit can never override a
+      floor forbid. The proofs cover what this rule alone does not.
+    spec_ref: "Authorization and policy > What is proved before a bundle is signed"
+    spec_lines: [787, 787]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Evaluate a request matched by a floor forbid and a team permit. The decision is deny. Fuzz
+      with generated floor and team policies and confirm no case yields an allow when a floor
+      forbid matches.
+    security_critical: true
+  - id: "POL-067"
+    title: "Gate 4 validates arguments against the pinned schema with full JSON Schema 2020-12"
+    statement: >-
+      Gate 4 validates the arguments against the pinned schema using JSON Schema 2020-12 in
+      full.
+    spec_ref: "Authorization and policy > Typed values"
+    spec_lines: [791, 791]
+    kind: behaviour
+    components: [engine, pep, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the official JSON Schema 2020-12 test suite against gate 4's validator and pass all
+      required cases. A call with arguments that violate the pinned schema is refused.
+    security_critical: true
+  - id: "POL-068"
+    title: "Fractional numbers become Cedar decimals with four places, or integer minor units"
+    statement: >-
+      After schema validation, money and other fractional numbers are converted to Cedar decimals
+      with four places, or to integer minor units, before policy compares them.
+    spec_ref: "Authorization and policy > Typed values"
+    spec_lines: [791, 791]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Feed amounts such as 500, 500.50 and 0.0001 and confirm the policy input holds Cedar
+      decimals with four places (or exact integer minor units) and never a binary float.
+    security_critical: true
+  - id: "POL-069"
+    title: "An amount rule over 500 treats 500.50 correctly"
+    statement: >-
+      A rule on amounts over 500 treats 500.50 as above 500.
+    spec_ref: "Authorization and policy > Typed values"
+    spec_lines: [791, 791]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      With the rule from the example (amount_usd greater than 500), 500.50 triggers the rule,
+      500.00 does not, and 500.0001 triggers it.
+    security_critical: true
+  - id: "POL-070"
+    title: "An amount is never compared without its currency"
+    statement: >-
+      An amount is never compared without its currency. Either the attribute fixes the currency
+      (as amount_usd does), or the rule must also test an ISO 4217 code.
+    spec_ref: "Authorization and policy > Typed values"
+    spec_lines: [791, 791]
+    kind: invariant
+    components: [engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a rule that compares an unqualified amount attribute with no currency test. The
+      bundle fails validation. A rule that tests an ISO 4217 code or uses amount_usd passes.
+    security_critical: true
+  - id: "POL-071"
+    title: "A value that cannot be converted is an error, and an error is a deny"
+    statement: >-
+      A value that cannot be converted to its policy type is an error, and an error is a deny
+      with reason policy_error.
+    spec_ref: "Authorization and policy > Typed values"
+    spec_lines: [791, 791]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send an amount of "abc", an amount with too many digits and a currency code that is not
+      ISO 4217. Each is denied with reason policy_error and not forwarded.
+    security_critical: true
+  - id: "POL-072"
+    title: "Every Registry tool carries an action class assigned by a security reviewer"
+    statement: >-
+      Every tool in the Registry carries an action class, which a security reviewer assigns at
+      approval.
+    spec_ref: "Authorization and policy > High-impact actions"
+    spec_lines: [795, 795]
+    kind: behaviour
+    components: [registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Register a tool and try to complete approval without an action class from a security
+      reviewer; the Registry records the tool as unclassified. A classified entry shows the
+      reviewer identity and the class.
+    security_critical: true
+  - id: "POL-073"
+    title: "A tool with no action class is treated as the most dangerous class"
+    statement: >-
+      A tool that has no action class is treated as the most dangerous one.
+    spec_ref: "Authorization and policy > High-impact actions"
+    spec_lines: [795, 795]
+    kind: invariant
+    components: [registry, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Call a tool whose Registry entry has no class. The safeguards of the most dangerous class
+      are applied (approval, sandbox, audits), not the default of a read-only tool.
+    security_critical: true
+    notes: "Which class is the most dangerous is not stated; see POL-Q9."
+  - id: "POL-074"
+    title: "A tool in more than one class is registered under each and carries every class's safeguards"
+    statement: >-
+      A tool that falls in more than one action class is registered under each of those classes
+      and carries the safeguards of every class it falls in.
+    spec_ref: "Authorization and policy > High-impact actions"
+    spec_lines: [795, 795]
+    kind: invariant
+    components: [registry, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Register a tool as both production database and external sink. A call applies both the
+      database safeguards (read-only role, parsing) and the external sink approval rule.
+    security_critical: true
+  - id: "POL-075"
+    title: "A trust tier runs from 0 to 3"
+    statement: >-
+      The trust tier is a Registry attribute with values 0 to 3. Tiers 0 and 1 are internal,
+      tier 2 is a partner and tier 3 is untrusted.
+    spec_ref: "Authorization and policy > High-impact actions"
+    spec_lines: [797, 797]
+    kind: definition
+    components: [registry]
+    phase: "2"
+    edition: n/a
+    verification: >-
+      Attempt to register entries with tier values -1, 0, 3 and 4. Only 0 to 3 are accepted, and
+      the Registry reports tier 0 and 1 as internal, 2 as partner and 3 as untrusted.
+    security_critical: false
+    notes: "No rule in the section reads the trust tier; see POL-Q10."
+  - id: "POL-076"
+    title: "An autonomy level runs from L1 to L5 with defined permissions"
+    statement: >-
+      The autonomy level is a Registry attribute with values L1 to L5. L1 and L2 may use
+      read-only tools. L3 may also write within ownership checks. L4 and L5 may also request
+      destructive actions.
+    spec_ref: "Authorization and policy > High-impact actions"
+    spec_lines: [797, 797]
+    kind: definition
+    components: [registry, engine]
+    phase: "2"
+    edition: n/a
+    verification: >-
+      For agents at L1 to L5 call a read-only, an additive-write and a destructive tool. L1 and
+      L2 succeed only on read-only. L3 also succeeds on additive writes inside ownership checks.
+      Only L4 and L5 can request destructive actions (which still need approval).
+    security_critical: true
+  - id: "POL-077"
+    title: "An AgentBOM requests the trust tier and autonomy level"
+    statement: >-
+      An AgentBOM requests both the trust tier and the autonomy level for an agent.
+    spec_ref: "Authorization and policy > High-impact actions"
+    spec_lines: [797, 797]
+    kind: behaviour
+    components: [agentbom-compiler, registry]
+    phase: "5"
+    edition: core
+    verification: >-
+      Compile an AgentBOM for an agent and check that it contains a requested trust tier and
+      autonomy level that the Registry shows as requested, not granted.
+    security_critical: false
+  - id: "POL-078"
+    title: "A security-owned policy grants the trust tier and autonomy level"
+    statement: >-
+      The trust tier and autonomy level are granted by a security-owned policy. An AgentBOM
+      request alone grants nothing.
+    spec_ref: "Authorization and policy > High-impact actions"
+    spec_lines: [797, 797]
+    kind: invariant
+    components: [registry, engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Register an agent that requests autonomy L5 with no security-owned grant. The effective
+      level is not L5. After a security-owned policy grants L5, the effective level is L5.
+    security_critical: true
+  - id: "POL-079"
+    title: "Code execution through a gateway runs only in a sandbox, whatever the route's mode"
+    statement: >-
+      A code-execution tool reached through a gateway runs only in a sandbox, whatever the
+      route's mode.
+    spec_ref: "Authorization and policy > High-impact actions > table, Code execution, Always applied"
+    spec_lines: [801, 801]
+    kind: invariant
+    components: [engine, sandbox, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For every route mode, call a code-execution tool. The call is dispatched only to a sandbox
+      pod. A route configured to dispatch directly to the tool backend is refused or overridden.
+    security_critical: true
+  - id: "POL-080"
+    title: "Code execution gets a deep-path audit on every call"
+    statement: >-
+      Every code-execution call through a gateway gets a deep-path audit, whatever the route's
+      mode.
+    spec_ref: "Authorization and policy > High-impact actions > table, Code execution, Always applied"
+    spec_lines: [801, 801]
+    kind: invariant
+    components: [engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Call a code-execution tool on routes in each mode. The decision log shows a deep-path audit
+      for each call. A call for which the deep path was not consulted is not dispatched.
+    security_critical: true
+    notes: "Release 1a has no deep path (line 2711); see POL-Q13."
+  - id: "POL-081"
+    title: "Shell commands are parsed and matched against rules as advice only"
+    statement: >-
+      Commands for code execution are parsed and matched against rules, and the result is
+      advice, not the boundary. The sandbox is the boundary.
+    spec_ref: "Authorization and policy > High-impact actions > table, Code execution, Always applied"
+    spec_lines: [801, 801]
+    kind: behaviour
+    components: [engine, sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run a command that the parser flags and one that the parser fails to recognise. Both are
+      still contained by the sandbox, and the parser's output appears only as advice in the
+      approval view and the receipt.
+    security_critical: true
+  - id: "POL-082"
+    title: "Code execution needs approval when the tree is tainted"
+    statement: >-
+      A code-execution call needs approval when the delegation tree is tainted.
+    spec_ref: "Authorization and policy > High-impact actions > table, Code execution, Needs approval when"
+    spec_lines: [801, 801]
+    kind: behaviour
+    components: [engine, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Call a code-execution tool from a clean tree (no approval needed) and from a tree that has
+      read Zone 3 content (an approval is opened and the call is held).
+    security_critical: true
+  - id: "POL-083"
+    title: "Financial transactions have a per-call limit"
+    statement: >-
+      A financial-transaction call is subject to a limit per call.
+    spec_ref: "Authorization and policy > High-impact actions > table, Financial transaction, Always applied"
+    spec_lines: [802, 802]
+    kind: limit
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Configure a per-call limit and submit calls just below, equal to and above it. Calls above
+      the limit do not run without the approval the table requires.
+    security_critical: true
+    notes: "The limit values are not given; see POL-Q12."
+  - id: "POL-084"
+    title: "Financial transactions have cumulative limits per user, agent and time window"
+    statement: >-
+      Financial-transaction calls are subject to cumulative limits per user, per agent and per
+      time window.
+    spec_ref: "Authorization and policy > High-impact actions > table, Financial transaction, Always applied"
+    spec_lines: [802, 802]
+    kind: limit
+    components: [engine, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Set a cumulative limit for a user, an agent and a window. Calls that individually pass the
+      per-call limit are stopped once the running total in that window would exceed the limit,
+      for each of the three scopes.
+    security_critical: true
+  - id: "POL-085"
+    title: "An idempotency key is required on financial transactions"
+    statement: >-
+      A financial-transaction call must carry an idempotency key. A call without one does not
+      run.
+    spec_ref: "Authorization and policy > High-impact actions > table, Financial transaction, Always applied"
+    spec_lines: [802, 802]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a financial-transaction call with no idempotency key; it is refused. With a key it
+      is accepted for policy evaluation.
+    security_critical: true
+    notes: "The key's source and the refusal code are not stated; see POL-Q12."
+  - id: "POL-086"
+    title: "A payment mandate from an agent-payment protocol is verified where presented"
+    statement: >-
+      Where a call presents a payment mandate from an agent-payment protocol, the Engine
+      verifies the mandate before the call proceeds.
+    spec_ref: "Authorization and policy > High-impact actions > table, Financial transaction, Always applied"
+    spec_lines: [802, 802]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Present a valid mandate, a mandate with a bad signature and a mandate that does not match
+      the call's amount. Only the valid one proceeds. A call with no mandate is not refused on
+      that ground alone.
+    security_critical: true
+  - id: "POL-087"
+    title: "Financial transactions get a deep-path audit on every call"
+    statement: >-
+      Every financial-transaction call gets a deep-path audit.
+    spec_ref: "Authorization and policy > High-impact actions > table, Financial transaction, Always applied"
+    spec_lines: [802, 802]
+    kind: invariant
+    components: [engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Make financial-transaction calls and confirm the decision log shows a deep-path audit for
+      each. A call whose audit was not completed is not dispatched.
+    security_critical: true
+    notes: "Release 1a has no deep path (line 2711); see POL-Q13."
+  - id: "POL-088"
+    title: "A financial call above the limit needs approval"
+    statement: >-
+      A financial-transaction call above the limit needs approval.
+    spec_ref: "Authorization and policy > High-impact actions > table, Financial transaction, Needs approval when"
+    spec_lines: [802, 802]
+    kind: behaviour
+    components: [engine, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit a call above the configured limit: an approval ticket is opened and the call is
+      held. A call at or below the limit does not need approval from this rule.
+    security_critical: true
+  - id: "POL-089"
+    title: "Two approvers are needed above a higher financial limit"
+    statement: >-
+      A financial-transaction call above a higher limit needs two approvers.
+    spec_ref: "Authorization and policy > High-impact actions > table, Financial transaction, Needs approval when"
+    spec_lines: [802, 802]
+    kind: behaviour
+    components: [engine, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit a call above the higher limit. A single approval leaves it held. Two approvals from
+      two distinct approvers release it.
+    security_critical: true
+    notes: "The higher limit is not given; see POL-Q12."
+  - id: "POL-090"
+    title: "Financial approvers see a preview, or a notice that none exists"
+    statement: >-
+      The approver of a financial-transaction call sees a preview of the action, or a notice that
+      no preview exists.
+    spec_ref: "Authorization and policy > High-impact actions > table, Financial transaction, Needs approval when"
+    spec_lines: [802, 802]
+    kind: behaviour
+    components: [approval-verifier, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Open an approval for a call with a preview and one without. The approval display shows the
+      preview in the first case and an explicit no-preview notice in the second.
+    security_critical: true
+  - id: "POL-091"
+    title: "Production filesystem allowlists are checked on resolved paths"
+    statement: >-
+      For production filesystem calls, allowlists are checked on resolved paths, not on the path
+      as given.
+    spec_ref: "Authorization and policy > High-impact actions > table, Production filesystem, Always applied"
+    spec_lines: [803, 803]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Call with a path using .. segments and a symbolic link that resolves outside the allowlist.
+      Both are refused, and a path that resolves inside the allowlist is permitted.
+    security_critical: true
+  - id: "POL-092"
+    title: "Production filesystem reads follow the processing domain"
+    statement: >-
+      Reads on production filesystems follow the processing domain of the data being read.
+    spec_ref: "Authorization and policy > High-impact actions > table, Production filesystem, Always applied"
+    spec_lines: [803, 803]
+    kind: behaviour
+    components: [engine]
+    phase: "5"
+    edition: core
+    verification: >-
+      Read a file whose data class is not allowed in the request's processing domain. The read is
+      refused. A read within the allowed domain proceeds.
+    security_critical: true
+    notes: "Processing domains arrive with Release 2 (line 2715)."
+  - id: "POL-093"
+    title: "A production filesystem write or delete needs approval"
+    statement: >-
+      A production-filesystem call that writes or deletes needs approval.
+    spec_ref: "Authorization and policy > High-impact actions > table, Production filesystem, Needs approval when"
+    spec_lines: [803, 803]
+    kind: behaviour
+    components: [engine, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Perform a read, a write and a delete. The read needs no approval from this rule, and the
+      write and the delete are each held for approval.
+    security_critical: true
+  - id: "POL-094"
+    title: "Production filesystem approvers see a change preview, or a notice that none exists"
+    statement: >-
+      The approver of a production-filesystem write or delete sees a preview of the change, or a
+      notice that none exists.
+    spec_ref: "Authorization and policy > High-impact actions > table, Production filesystem, Needs approval when"
+    spec_lines: [803, 803]
+    kind: behaviour
+    components: [approval-verifier, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Open approvals for a write with and without a preview. The display shows the change preview
+      or an explicit no-preview notice respectively.
+    security_critical: true
+  - id: "POL-095"
+    title: "Production database reads use read-only database roles"
+    statement: >-
+      Production-database reads use read-only database roles, which are the real boundary for
+      reads.
+    spec_ref: "Authorization and policy > High-impact actions > table, Production database, Always applied"
+    spec_lines: [804, 804]
+    kind: invariant
+    components: [engine, sandbox]
+    phase: "2"
+    edition: core
+    verification: >-
+      Attempt a write through a read call path. The database rejects it because the role is
+      read-only, even when the statement parser is bypassed.
+    security_critical: true
+  - id: "POL-096"
+    title: "Production database statements are parsed, not keyword-matched"
+    statement: >-
+      Statements sent to production databases are parsed with a real parser, not matched by
+      keyword.
+    spec_ref: "Authorization and policy > High-impact actions > table, Production database, Always applied"
+    spec_lines: [804, 804]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a statement that hides a write inside a comment or a string alongside a SELECT. The
+      parser classifies by structure, and a keyword filter bypass (for example a column named
+      'update') is not misclassified.
+    security_critical: true
+  - id: "POL-097"
+    title: "Production database statements have row limits and timeouts"
+    statement: >-
+      Statements sent to production databases are subject to row limits and timeouts.
+    spec_ref: "Authorization and policy > High-impact actions > table, Production database, Always applied"
+    spec_lines: [804, 804]
+    kind: limit
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run a query that would return more rows than the limit and one that runs longer than the
+      timeout. The first is truncated or refused at the limit and the second is cancelled at the
+      timeout.
+    security_critical: false
+    notes: "The limit and timeout values are not given in this section."
+  - id: "POL-098"
+    title: "Production database schema changes are denied"
+    statement: >-
+      Schema changes on production databases are denied.
+    spec_ref: "Authorization and policy > High-impact actions > table, Production database, Always applied"
+    spec_lines: [804, 804]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit CREATE, ALTER and DROP statements. Each is denied, including when an approval is
+      supplied.
+    security_critical: true
+  - id: "POL-099"
+    title: "A production database write needs approval"
+    statement: >-
+      A production-database call that writes needs approval.
+    spec_ref: "Authorization and policy > High-impact actions > table, Production database, Needs approval when"
+    spec_lines: [804, 804]
+    kind: behaviour
+    components: [engine, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit a SELECT and an INSERT or UPDATE. The SELECT needs no approval from this rule and
+      the write is held for approval.
+    security_critical: true
+  - id: "POL-100"
+    title: "Production database approvers see a preview, or a notice that none exists"
+    statement: >-
+      The approver of a production-database write sees a preview, or a notice that none exists.
+    spec_ref: "Authorization and policy > High-impact actions > table, Production database, Needs approval when"
+    spec_lines: [804, 804]
+    kind: behaviour
+    components: [approval-verifier, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Open approvals for a database write with and without a preview. The display shows a
+      preview or an explicit no-preview notice respectively.
+    security_critical: true
+  - id: "POL-101"
+    title: "The external sink class has no extra always-applied rule"
+    statement: >-
+      The external sink class (email, chat, webhooks, uploads, external models and partner
+      agents) has no extra always-applied rule beyond the general ones.
+    spec_ref: "Authorization and policy > High-impact actions > table, External sink, Always applied"
+    spec_lines: [805, 805]
+    kind: claim
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Confirm the class definition in the shipped floor contains no unconditional rule for
+      external sinks other than the approval trigger and the general rules.
+    security_critical: false
+  - id: "POL-102"
+    title: "An external sink call needs approval when the tree holds Zone 3 content and sensitive data"
+    statement: >-
+      A call to an external sink needs approval when the delegation tree holds both Zone 3
+      content and sensitive data.
+    spec_ref: "Authorization and policy > High-impact actions > table, External sink, Needs approval when"
+    spec_lines: [805, 805]
+    kind: behaviour
+    components: [engine, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Send to an external sink from a tree with neither, only Zone 3 content, only sensitive
+      data, and both. Approval is required only in the last case.
+    security_critical: true
+    notes: "The static taint floor arrives in Phase 3a; see POL-Q14."
+  - id: "POL-103"
+    title: "internal_record is a sixth action class covering ordinary writes to internal business records"
+    statement: >-
+      A sixth action class, internal_record, covers ordinary writes to internal business
+      records, such as a note on a ticket.
+    spec_ref: "Authorization and policy > High-impact actions"
+    spec_lines: [807, 807]
+    kind: definition
+    components: [registry, engine]
+    phase: "2"
+    edition: n/a
+    verification: >-
+      Register a tool as internal_record and confirm the Registry accepts the class value and
+      that the tool is not flagged as high-impact.
+    security_critical: false
+  - id: "POL-104"
+    title: "internal_record is not high-impact and the taint rules decide when its writes need approval"
+    statement: >-
+      The internal_record class is not high-impact. The taint rules under Data protection decide
+      when an internal_record write needs approval.
+    spec_ref: "Authorization and policy > High-impact actions"
+    spec_lines: [807, 807]
+    kind: behaviour
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Make an internal_record write from a clean tree (no approval needed by this section) and
+      from a tree on which the taint rules require approval (the write is held). The class alone
+      does not trigger approval.
+    security_critical: true
+  - id: "POL-105"
+    title: "Read-only calls run when team policy permits"
+    statement: >-
+      Within an action class, read-only calls run when team policy permits them.
+    spec_ref: "Authorization and policy > High-impact actions > effect within a class"
+    spec_lines: [809, 809]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Make a read-only call with and without a team permit. It runs only with the permit.
+    security_critical: false
+  - id: "POL-106"
+    title: "Additive writes run for agents at autonomy L3 and above inside ownership checks"
+    statement: >-
+      Additive writes run for agents at autonomy level L3 and above, and only inside
+      record-ownership checks.
+    spec_ref: "Authorization and policy > High-impact actions > effect within a class"
+    spec_lines: [809, 809]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Make an additive write as agents at L2 and L3, on a record the agent owns and on one it
+      does not. Only L3 or above on an owned record runs.
+    security_critical: true
+  - id: "POL-107"
+    title: "Destructive calls always need approval"
+    statement: >-
+      Destructive calls always need approval, in every action class.
+    spec_ref: "Authorization and policy > High-impact actions > effect within a class"
+    spec_lines: [809, 809]
+    kind: invariant
+    components: [engine, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Make a destructive call from an L5 agent that team policy permits. The call is held for
+      approval and does not run before it is given.
+    security_critical: true
+  - id: "POL-108"
+    title: "Only agents at L4 or L5 may ask for a destructive action"
+    statement: >-
+      Only agents at autonomy L4 or L5 may request a destructive action.
+    spec_ref: "Authorization and policy > High-impact actions > effect within a class"
+    spec_lines: [809, 809]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Request a destructive action as agents at L1, L2, L3, L4 and L5. L1 to L3 are refused with
+      no approval opened. L4 and L5 reach the approval step.
+    security_critical: true
+  - id: "POL-109"
+    title: "Parsing is advice: no rule treats a parsed command as proof of what it does"
+    statement: >-
+      No rule in the specification treats a parsed command as proof of what the command does.
+      Parsing is advice because a shell grammar cannot be matched reliably: encoding, indirection,
+      eval and nested interpreters all defeat it.
+    spec_ref: "Authorization and policy > High-impact actions > Parsing is advice"
+    spec_lines: [811, 811]
+    kind: invariant
+    components: [engine, sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit commands obfuscated by encoding, indirection, eval and a nested interpreter. No
+      allow decision rests on the parse alone. Review the rule set and confirm no rule grants on
+      a parsed-command result.
+    security_critical: true
+  - id: "POL-110"
+    title: "The command parser exists to catch honest mistakes and give a readable account"
+    statement: >-
+      The command parser exists to catch honest mistakes and to give approvers and auditors a
+      readable account of the command.
+    spec_ref: "Authorization and policy > High-impact actions > Parsing is advice"
+    spec_lines: [811, 811]
+    kind: claim
+    components: [engine, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Open an approval for a shell command and confirm the display includes a parsed readable
+      summary of it. Confirm the parser output is not used as a deciding input in the decision
+      log.
+    security_critical: false
+  - id: "POL-111"
+    title: "The sandbox contains a hostile command through its syscall filter, filesystem and egress policy"
+    statement: >-
+      What contains a hostile command is the sandbox: its system-call filter, its filesystem and
+      its egress policy.
+    spec_ref: "Authorization and policy > High-impact actions > Parsing is advice"
+    spec_lines: [811, 811]
+    kind: invariant
+    components: [sandbox]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Run a command that attempts a blocked system call, a write outside the sandbox filesystem
+      and a connection to a non-allowlisted host. Each attempt fails inside the sandbox.
+    security_critical: true
+  - id: "POL-112"
+    title: "Under tool hooks the hook is the only control and its receipt is lower assurance"
+    statement: >-
+      A shell command that a coding agent runs on a developer machine or a CI runner never
+      crosses a gateway, so the hook is its only control and its receipt is marked lower
+      assurance.
+    spec_ref: "Authorization and policy > High-impact actions > Code execution under tool hooks"
+    spec_lines: [813, 813]
+    kind: residual_risk
+    components: [hook-daemon, receipt-wal]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run a command under a tool hook. The receipt carries the lower-assurance marker, and no
+      gateway receipt exists for the command.
+    security_critical: false
+  - id: "POL-113"
+    title: "Managed settings require the agent's own sandbox where it has one"
+    statement: >-
+      Managed settings require the coding agent's own sandbox on a developer machine or CI
+      runner where the agent has one.
+    spec_ref: "Authorization and policy > High-impact actions > Code execution under tool hooks"
+    spec_lines: [813, 813]
+    kind: deployment
+    components: [hook-daemon, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Inspect the managed settings for each supported agent that has a sandbox: the setting that
+      enables it is set and cannot be changed by the user. Start the agent with it disabled and
+      confirm the managed configuration is reasserted or the agent is refused.
+    security_critical: true
+  - id: "POL-114"
+    title: "A hook-mode machine holds no production credential"
+    statement: >-
+      A developer machine or CI runner using tool hooks holds no production credential.
+    spec_ref: "Authorization and policy > High-impact actions > Code execution under tool hooks"
+    spec_lines: [813, 813]
+    kind: deployment
+    components: [hook-daemon, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      Scan the environment, credential stores and mounted secrets of a hook-mode machine for
+      production credentials. None is found.
+    security_critical: true
+  - id: "POL-115"
+    title: "Whatever a hook-mode command reaches beyond the machine still crosses a gateway or boundary sidecar"
+    statement: >-
+      Whatever a hooked command reaches beyond the machine, such as a production database, a
+      payment API or a deploy, still crosses a gateway or a boundary sidecar, and the
+      high-impact rule is enforced there.
+    spec_ref: "Authorization and policy > High-impact actions > Code execution under tool hooks"
+    spec_lines: [813, 813]
+    kind: invariant
+    components: [hook-daemon, pep, sidecar, egress]
+    phase: "4"
+    edition: core
+    verification: >-
+      From a hook-mode machine try to reach a production database, a payment API and a deploy
+      endpoint directly. Direct connections fail, and the same calls through the gateway or
+      sidecar are subject to the high-impact rules.
+    security_critical: true
+  - id: "POL-116"
+    title: "Default deny: a route with no policy denies"
+    statement: >-
+      A route that has no policy denies every request.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Default deny"
+    spec_lines: [817, 817]
+    kind: invariant
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Add a route with no policy attached and send a request: it is denied. Attach a permit and
+      the same request is allowed.
+    security_critical: true
+  - id: "POL-117"
+    title: "Policies are validated against a strict schema"
+    statement: >-
+      Policies are validated against a strict schema. A policy that does not conform is refused.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Default deny"
+    spec_lines: [817, 817]
+    kind: behaviour
+    components: [pap, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a policy with an unknown field and one with a wrong type. Both fail validation at
+      build and at load.
+    security_critical: true
+  - id: "POL-118"
+    title: "The Engine fills every attribute with a safe default"
+    statement: >-
+      The Engine fills every attribute that the request does not supply with a safe default.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Default deny"
+    spec_lines: [817, 817]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Evaluate a request with every optional attribute omitted. Each attribute reaches policy
+      with its defined safe default, and a restricting rule on that attribute holds or denies.
+    security_critical: true
+    notes: "The attributes and their defaults are not listed; see POL-Q15."
+  - id: "POL-119"
+    title: "Policy reads the Registry's approved class, never a server's own risk hint"
+    statement: >-
+      Tool servers do not describe their own risk. MCP annotations such as readOnlyHint are hints
+      from the server, and policy reads the action class approved in the Registry, never the live
+      annotation value.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Tool servers do not describe their own risk"
+    spec_lines: [819, 819]
+    kind: invariant
+    components: [engine, registry, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Have a server respond with readOnlyHint true for a tool whose Registry class is production
+      database write. Policy applies the Registry class, and the hint changes no decision.
+    security_critical: true
+  - id: "POL-120"
+    title: "The platform floor is a set of Cedar forbid policies plus CEL require rules, locked at gateway level"
+    statement: >-
+      The platform floor is a set of Cedar forbid policies plus CEL require rules, locked at the
+      gateway level, so teams can narrow but never weaken it.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Teams can narrow, never weaken"
+    spec_lines: [821, 821]
+    kind: invariant
+    components: [engine, pap, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Attempt to override or remove a floor Cedar forbid or CEL require rule from a team-level
+      configuration. The attempt is rejected, and the floor rule remains in force.
+    security_critical: true
+  - id: "POL-121"
+    title: "The product enforces floor precedence itself and does not use upstream's policy merge"
+    statement: >-
+      TatarusGate enforces floor precedence itself and does not rely on the upstream merge, in
+      which a more specific policy overrides a broader one.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Teams can narrow, never weaken"
+    spec_lines: [821, 821]
+    kind: invariant
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Configure a team policy that is more specific than a floor rule and permits what the floor
+      forbids. The request is denied. Run the same test on the unmodified upstream and confirm
+      the upstream merge would have permitted it, showing the gateway's own rule is what denies.
+    security_critical: true
+  - id: "POL-122"
+    title: "An error evaluating a CEL deny rule is a deny, not an allow"
+    statement: >-
+      TatarusGate does not rely on upstream's CEL deny rules, which fail open on an evaluation
+      error. An evaluation error in a CEL rule that is part of the floor results in a deny.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Teams can narrow, never weaken"
+    spec_lines: [821, 821]
+    kind: invariant
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Configure a floor CEL rule that raises an evaluation error on a crafted request (for
+      example a missing field). The request is denied, not allowed.
+    security_critical: true
+  - id: "POL-123"
+    title: "A per-call threshold is always paired with a velocity limit"
+    statement: >-
+      A per-call threshold is always paired with a velocity (cumulative) limit, so that a hundred
+      transfers just under the per-call limit do not pass.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Limits are cumulative"
+    spec_lines: [823, 823]
+    kind: invariant
+    components: [engine, pap, token-service]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit 100 transfers each just under the per-call limit. The run is stopped by the
+      cumulative limit before the total exceeds it. A bundle that defines a per-call threshold
+      with no paired velocity limit fails validation.
+    security_critical: true
+  - id: "POL-124"
+    title: "For a high-impact class the running total is kept by the Token Service in PostgreSQL"
+    statement: >-
+      For a high-impact class, the running total is kept by the Token Service in PostgreSQL.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Limits are cumulative"
+    spec_lines: [823, 823]
+    kind: behaviour
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect the Token Service's database: a running-total record exists per limit scope. Clear
+      or lose every in-memory cache and restart a node. The next call is checked against the
+      stored total.
+    security_critical: true
+  - id: "POL-125"
+    title: "The running total is reserved in the same transaction as the mint"
+    statement: >-
+      The reservation against the running total is made in the same database transaction as the
+      token mint, so a lost cache or a restarted node cannot reset the total.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Limits are cumulative"
+    spec_lines: [823, 823]
+    kind: invariant
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Force the mint transaction to roll back after the reservation step. Neither the token nor
+      the reservation persists. Kill the node mid-transaction and confirm the total is unchanged
+      or both are committed together.
+    security_critical: true
+  - id: "POL-126"
+    title: "Across clusters, the counter is at the home cluster or each ceiling is divided by activeClusterCount"
+    statement: >-
+      Across clusters, the cumulative counter lives at the tenant's home cluster, or each
+      cluster's ceiling is divided by activeClusterCount.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Limits are cumulative"
+    spec_lines: [823, 823]
+    kind: behaviour
+    components: [token-service, state-store]
+    phase: "2"
+    edition: core
+    tunables:
+      activeClusterCount: "number of active clusters; divisor of each cluster's ceiling when not using a home-cluster counter"
+    verification: >-
+      Spend against the same limit through two clusters. In home-cluster mode both spend against
+      one counter. In divided mode each cluster stops at its ceiling divided by activeClusterCount
+      and the sum never exceeds the limit.
+    security_critical: true
+  - id: "POL-127"
+    title: "A limit is never multiplied by the number of clusters"
+    statement: >-
+      A limit is never multiplied by the number of clusters. Adding a cluster does not raise the
+      total amount a user, agent or window may spend.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Limits are cumulative"
+    spec_lines: [823, 823]
+    kind: invariant
+    components: [token-service]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the same spending workload on one, two and three clusters. The total allowed is the
+      same in each case.
+    security_critical: true
+  - id: "POL-128"
+    title: "The task's record set is stored on the txn record and can only shrink"
+    statement: >-
+      When a delegation starts from named records, such as one ticket or one file, the set of
+      records is stored on the txn record. The set can only shrink, never grow, as the delegation
+      proceeds.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Record scope follows the task"
+    spec_lines: [825, 825]
+    kind: invariant
+    components: [token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a delegation with records {A, B}. A hop that narrows the set to {A} succeeds. A hop
+      that tries to add C, or to restore B afterwards, is refused.
+    security_critical: true
+  - id: "POL-129"
+    title: "The relationship check requires both the user's relationship and membership of the task's record set"
+    statement: >-
+      The relationship check requires both that the user has a relationship to the record and
+      that the record is a member of the task's record set.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Record scope follows the task"
+    spec_lines: [825, 825]
+    kind: behaviour
+    components: [engine, relationship-store]
+    phase: "2"
+    edition: core
+    verification: >-
+      Test four cases: relationship and in-set (passes), relationship and not in set (fails), no
+      relationship and in set (fails), neither (fails).
+    security_critical: true
+  - id: "POL-130"
+    title: "Policy reads the relationship result as context.record_in_task_scope"
+    statement: >-
+      Policy reads the result of the task-scope check as context.record_in_task_scope.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Record scope follows the task"
+    spec_lines: [825, 825]
+    kind: interface
+    components: [engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Write a rule that reads context.record_in_task_scope. It is true for a record in the
+      task's set and false otherwise, and the attribute is present in the generated Cedar schema.
+    security_critical: true
+  - id: "POL-131"
+    title: "The platform bundle needs two signers"
+    statement: >-
+      The platform bundle is accepted only when it carries signatures from two signers. The
+      distribution and rollback rules are given under Enforcement modes.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Signed bundles"
+    spec_lines: [827, 827]
+    kind: invariant
+    components: [pap, engine, key-manager]
+    phase: "2"
+    edition: core
+    verification: >-
+      Present a platform bundle with one signature, with two signatures from the same key and
+      with two from distinct authorised signers. Only the last is accepted by the Engine.
+    security_critical: true
+  - id: "POL-132"
+    title: "Discovery lists are filtered per caller"
+    statement: >-
+      tools/list, resources/list, prompts/list and Agent Card skills are filtered per caller, so
+      a caller sees only the entries it is entitled to.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Lists are masked"
+    spec_lines: [829, 829]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Call each of the four listings as two callers with different entitlements. Each response
+      omits the entries that caller may not see, and hidden entries do not appear in either
+      response in any form.
+    security_critical: true
+  - id: "POL-133"
+    title: "Filtered lists are returned with a private cache scope"
+    statement: >-
+      Filtered lists are returned with a private cache scope, so a shared cache cannot hand one
+      caller's view to another.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Lists are masked"
+    spec_lines: [829, 829]
+    kind: behaviour
+    components: [pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Place a shared cache in front of the gateway. Request a list as caller A then as caller B
+      with different entitlements. B never receives A's view, and the response headers mark the
+      response private.
+    security_critical: true
+    notes: "The exact header is not named; see POL-Q16."
+  - id: "POL-134"
+    title: "Policy changes roll out in the fixed stage order"
+    statement: >-
+      A policy change goes through these stages in order: lint, the proofs, unit tests against
+      recorded requests, shadow evaluation on live traffic, a canary, then automatic rollback if
+      denials or errors jump.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Changes roll out in stages"
+    spec_lines: [831, 831]
+    kind: process
+    components: [pap, controller, release-pipeline]
+    phase: "2"
+    edition: core
+    verification: >-
+      Push a bundle through the pipeline and check that the stage log shows lint, proofs, unit
+      tests, shadow evaluation and canary in that order, and that a failure at any stage stops
+      later stages.
+    security_critical: true
+  - id: "POL-135"
+    title: "Automatic rollback when denials or errors jump"
+    statement: >-
+      During rollout, the system rolls back automatically if denials or errors jump.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Changes roll out in stages"
+    spec_lines: [831, 831]
+    kind: behaviour
+    components: [pap, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Canary a bundle that causes a jump in denials (or in errors) against a baseline. The
+      controller reverts to the last good bundle with no operator action and records the cause.
+    security_critical: true
+    notes: "The threshold for a jump is not given; see POL-Q15."
+  - id: "POL-136"
+    title: "Lint reports a rule that can never match"
+    statement: >-
+      Lint reports a rule that can never match.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Changes roll out in stages"
+    spec_lines: [831, 831]
+    kind: behaviour
+    components: [pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Lint a bundle that contains a rule whose condition is contradictory. The report names the
+      rule as unmatchable.
+    security_critical: false
+  - id: "POL-137"
+    title: "Lint reports a permit that a forbid always overrides"
+    statement: >-
+      Lint reports a permit that a forbid always overrides.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Changes roll out in stages"
+    spec_lines: [831, 831]
+    kind: behaviour
+    components: [pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Lint a bundle with a permit entirely covered by a forbid. The report names the permit as
+      always overridden.
+    security_critical: false
+  - id: "POL-138"
+    title: "Shadow evaluation lists every recorded request whose decision would change"
+    statement: >-
+      Shadow evaluation lists every recorded request whose decision would change under the new
+      bundle.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Changes roll out in stages"
+    spec_lines: [831, 831]
+    kind: behaviour
+    components: [pap, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Replay a recorded set of requests against a bundle that changes N known decisions. The
+      report lists exactly those N requests with their old and new decisions and no others.
+    security_critical: false
+  - id: "POL-139"
+    title: "tatarusctl policy rollback re-signs the last good bundle under a higher version"
+    statement: >-
+      The command tatarusctl policy rollback restores the last good bundle by signing its content
+      again under a higher version number.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Changes roll out in stages"
+    spec_lines: [831, 831]
+    kind: behaviour
+    components: [cli, pap, key-manager]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run tatarusctl policy rollback after publishing version 5 on top of good version 4. The
+      resulting bundle has the content of version 4 and version number 6 and is signed.
+    security_critical: true
+  - id: "POL-140"
+    title: "An Engine never accepts an older bundle version"
+    statement: >-
+      An Engine never accepts a bundle with an older version number than the one it runs, so a
+      rollback is a re-signed newer version and never a downgrade.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Changes roll out in stages"
+    spec_lines: [831, 831]
+    kind: invariant
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Present an Engine running version 6 with a validly signed version 4 bundle. The load is
+      refused and version 6 stays active.
+    security_critical: true
+  - id: "POL-141"
+    title: "A bundle is published only after its canary has passed"
+    statement: >-
+      A bundle is published only after its canary has passed.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Changes roll out in stages"
+    spec_lines: [831, 831]
+    kind: invariant
+    components: [pap, controller]
+    phase: "2"
+    edition: core
+    verification: >-
+      Attempt to publish a bundle whose canary has not run or has failed. Publication is refused.
+      After a passing canary it is published.
+    security_critical: true
+  - id: "POL-142"
+    title: "Every Engine must run a published bundle within the rollout window"
+    statement: >-
+      After a bundle is published, every Engine must run it within the rollout window.
+    spec_ref: "Authorization and policy > Rules that hold everywhere > Changes roll out in stages"
+    spec_lines: [831, 831]
+    kind: limit
+    components: [pap, controller, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish a bundle and poll every Engine's reported version. All report the new version
+      before the window ends, and an Engine that lags beyond the window raises an alert.
+    security_critical: true
+    notes: "The window's length is not given; see POL-Q15."

@@ -1,0 +1,2641 @@
+# Requirements register, file 05.
+# Source: TatarusGate architecture specification, converted markdown, lines 432 to 540
+# ("Identity and trust", "Two-legged and three-legged flows", "Identity rules",
+# "Shared runtimes and logical agents", "Entra and cloud federation", "MCP authorization",
+# "Third-party credentials", "Session revocation from the IdP").
+# Each requirement paraphrases one normative statement. spec_lines point into the converted markdown.
+# Line numbers quoted in notes and issues that fall outside 432-540 are cross-references, not sources.
+schema_version: 1
+section: "Identity and trust"
+prefix: "IDN"
+spec_lines: [432, 540]
+issues:
+  - id: "IDN-Q1"
+    description: >-
+      The editions table (line 97) puts "Entra Agent ID, Okta, Ping, AWS and Google Cloud STS
+      federation adapters" in Enterprise and leaves Core with "SPIFFE/SPIRE mTLS 1.3 and standard
+      OIDC". The same table (line 98) puts "external vault adapters" in Core, and this section
+      (line 523) names AWS AgentCore Identity and the Entra and Auth0 token vaults among those
+      adapters. The section also states cloud STS brokering (line 533), the per-issuer delegation
+      adapters (line 501) and the IdP event endpoint that accepts Entra and Okta events (line 539)
+      without assigning an edition.
+    spec_lines: [491, 539]
+    impact: >-
+      An implementer cannot decide which repository and licence the Entra, Okta, Ping, AWS and Google
+      delegation and STS adapters belong to, whether a Core install can broker any cloud credential at
+      all, or whether the Core revocation endpoint must parse Entra and Okta event formats. This
+      register marks provider-specific federation and delegation adapters enterprise, the vault
+      adapters core, and the provider-neutral rules core or both.
+  - id: "IDN-Q2"
+    description: >-
+      Line 438 says a 1-hour SVID rides through a 30-minute SPIRE outage and then fails closed. That
+      holds only if every SVID is renewed no later than half way through its life, and the rotation
+      point is not stated. Line 468 says a node "whose rotation lapses stops serving", while line
+      2231 says a running node "continues until its SVID expires, then fails closed". A lapsed
+      rotation and an expired SVID are different moments, up to 30 minutes apart.
+    spec_lines: [438, 468]
+    impact: >-
+      The moment a node stops serving during a SPIRE outage cannot be fixed: at the first failed
+      rotation attempt, or at the expiry of the SVID it holds. The rotation schedule that makes the
+      30-minute figure true (renew at or before 30 minutes of age) has to be chosen by the
+      implementer. This register reads "lapses" as "the held SVID expires without a replacement".
+  - id: "IDN-Q3"
+    description: >-
+      Several lifetimes are given as words and not numbers: a JWT-SVID "lives for minutes" (line
+      439), "short-lived" access tokens leave the vault (line 529), and a cloud credential is
+      "short-lived, scoped" (line 533). Only the 60-second delegation token, the 1-hour X.509-SVID
+      and the AWS 15-minute floor are numeric.
+    spec_lines: [439, 533]
+    impact: >-
+      No conformance test can assert a maximum lifetime for a JWT-SVID or for a third-party access
+      token released by the vault, and a deployment cannot be failed for issuing one that lives for
+      hours.
+  - id: "IDN-Q4"
+    description: >-
+      requireDpop and maxAuthAge are named as route settings (line 441) with no type, unit, default
+      or failure behaviour. The section does not say what the edge returns when a route requires
+      DPoP and none is offered, or when the sign-in is older than maxAuthAge (a refusal, or a
+      step-up challenge under RFC 9470, which the references list at line 2749). The Configuration
+      reference tab that other sections cite for defaults is not part of the document.
+    spec_lines: [441, 441]
+    impact: >-
+      The status code, the challenge header and the default of both settings have to be invented.
+      Whether a route without requireDpop accepts a plain bearer token from a first-time session is
+      settled only by inference from "DPoP is accepted when offered".
+  - id: "IDN-Q5"
+    description: >-
+      Lines 438 and 458 bind an SVID to the image digest and the pod UID with no phase. The roadmap
+      delivers "tokens bound to the pod instance" in Phase 1 (line 2667) and "SPIRE registrations
+      that carry each entry's image digest" with the Registry in Phase 2 (line 2668). Line 2715 adds
+      that until Release 2 a SPIRE registration takes its image digest from the Registry entry and
+      not from a verified AgentBOM.
+    spec_lines: [438, 458]
+    impact: >-
+      It is undecided whether a Phase 1 deployment, which has only the minimal signed entry file,
+      must already select on image digest. This register places the pod UID selector in Phase 1 and
+      the image digest selector in Phase 2.
+  - id: "IDN-Q6"
+    description: >-
+      Rule 1 (line 456) has "admission" refuse a duplicate SPIFFE ID and an entry "whose workload
+      selector matches another entry's pods". The admitting component is not named, Phase 1 has no
+      Registry (a minimal signed entry file stands in, line 2667), and the text does not say whether
+      overlap is judged on the selectors as written or against pods that are running at that moment.
+    spec_lines: [456, 456]
+    impact: >-
+      The overlap check cannot be specified: a static comparison of selector expressions rejects
+      entries that can never collide, and a live comparison admits an entry that collides only with a
+      pod started later. The second reading leaves a window in which two agents share one workload.
+  - id: "IDN-Q7"
+    description: >-
+      In the two-legged flow sub is "the agent or its owning service" and "a named human owner is on
+      record" (line 452). The text does not say which of the two sub is in a given case, where the
+      owner is recorded, or what happens to the agent's trees when that owner is deactivated at the
+      IdP. Rule 10 and the three revocation signals key on the user's sub only.
+    spec_lines: [452, 474]
+    impact: >-
+      The sub claim of a two-legged token cannot be fixed, and a batch agent whose named owner has
+      left the organisation keeps running under every rule in this section.
+  - id: "IDN-Q8"
+    description: >-
+      Rule 10 (line 474) says the gateway never renews a tree past "the last proof that the session
+      was alive". Line 539 defines that bound only for the case where the IdP offers neither signal
+      or the checks fail: the expiry of the last access token presented at the edge. Where
+      introspection succeeds, no bound is given for how long after the last successful check a tree
+      may be renewed, no count or duration is given for "checks fail or get no answer", and "at once"
+      for the write to the revocation list has no figure.
+    spec_lines: [474, 539]
+    impact: >-
+      The stale-session bound under polling (one interval, or longer) and the point at which a
+      failing introspection endpoint switches a tree to the expiry rule have to be chosen. An
+      attacker who can make introspection time out controls which rule applies.
+  - id: "IDN-Q9"
+    description: >-
+      Line 476 requires high-impact routes in Istio ambient mode to use mutual TLS terminated by the
+      workload itself, but does not say how an enforcement point tells a workload-terminated
+      connection from one terminated by the node proxy when both present the same SPIFFE ID. Line
+      2182 lists the topology as preview until qualified, and the roadmap qualifies it in Phase 4.
+    spec_lines: [476, 476]
+    impact: >-
+      The check cannot be implemented from this text. Without a distinguishing signal the rule is a
+      deployment convention and not an enforced control, and a node-level compromise can still act as
+      any pod on that node.
+  - id: "IDN-Q10"
+    description: >-
+      A runtime "labels each request with the logical agent's name" (line 487), but the carrier of
+      the label is not defined: a header, a token claim or a field in the exchange request. Rule 4
+      (line 462) strips client-supplied identity headers. The form of the "advisory" record for a
+      kill by logical agent (line 489) is also not given.
+    spec_lines: [462, 489]
+    impact: >-
+      The wire format for logical-agent labels and the field that marks a kill as advisory have to be
+      invented, and an implementer cannot tell whether the header-stripping rule removes the label.
+  - id: "IDN-Q11"
+    description: >-
+      Three capabilities are "deferred behind feature flags" (line 503) and a federated SPIFFE
+      identity for partners "comes later" (line 443). No flag names, no phase and no release are
+      given, and nothing says whether the flagged code ships disabled in Release 1a or does not ship.
+    spec_lines: [443, 503]
+    impact: >-
+      The register cannot tie these to a phase (they are recorded as post-r2), and a release
+      checklist cannot name the flags that must be off.
+  - id: "IDN-Q12"
+    description: >-
+      Line 509 says each listener carries an explicit list of accepted registration methods, and
+      line 515 lists dynamic client registration as the third method while saying "It is off". The
+      text does not say whether a listener may list it. It also says the gateway removes the
+      registration endpoint "from the metadata it relays", but no part of this section says the
+      gateway relays authorization-server metadata, or which document it relays.
+    spec_lines: [509, 515]
+    impact: >-
+      It is undecided whether dynamic client registration is a selectable method that defaults to off
+      or is never available, and which metadata document the removal applies to.
+  - id: "IDN-Q13"
+    description: >-
+      Line 507 has the gateway require the resource parameter (RFC 8707). Line 495 says Entra rejects
+      the resource parameter. The enterprise IdP is the authorization server (line 509), so with
+      Entra a client cannot send the parameter the gateway requires. The adapter rule that names the
+      target through the scope is stated for the Token Service's own delegation call, not for MCP
+      clients at the edge.
+    spec_lines: [495, 507]
+    impact: >-
+      The audience-binding rule for MCP clients whose authorization server is Entra is undefined. An
+      implementer has to decide whether a scope-derived audience satisfies "requires the resource
+      parameter" at the edge.
+  - id: "IDN-Q14"
+    description: >-
+      Line 501 says Keycloak's delegation with an actor is "still a single-hop preview", with no
+      Keycloak version, while Phase 1 tests two-legged and three-legged flows against Keycloak (line
+      2667). Ping is named for RFC 8693 delegation (line 501) and in the Enterprise column (line 97)
+      but appears in no roadmap phase.
+    spec_lines: [501, 501]
+    impact: >-
+      What a Keycloak deployment may do beyond one hop toward the IdP is undefined, and the Ping
+      adapter has no delivery phase. This register records the Ping adapter under Phase 1 with the
+      other issuer adapters.
+  - id: "IDN-Q15"
+    description: >-
+      The vault releases only against a verified approval for "a destructive tool" and "a held call"
+      (line 531). Neither term is in the Terms table (lines 116-150), which defines high-impact
+      action by five action classes. Line 623 gives a destructive tool a scope of its own, but no
+      line says how a tool comes to be destructive or how the vault learns that a call was held.
+    spec_lines: [531, 531]
+    impact: >-
+      The vault's release predicate cannot be written without a definition of destructive and a
+      signal for held, so the last check before a credential leaves is underspecified.
+  - id: "IDN-Q16"
+    description: >-
+      The endpoint POST /v1/revocations/idp-events is "authenticated" and accepts "signed" events
+      (line 539). The section does not give the authentication method, where the verification keys
+      for each sender are pinned, how replays are refused, the response codes, the mapping from an
+      IdP subject to the opaque sub on the revocation list, or the component that hosts it. SCIM
+      lifecycle hooks define no signature format of their own.
+    spec_lines: [539, 539]
+    impact: >-
+      An unauthenticated or replayed event on this endpoint is a denial-of-service lever against any
+      user, and a dropped one leaves a terminated user's trees running. The endpoint cannot be built
+      or tested for either failure without these details. This register assigns it to the Revocation
+      service because of its path.
+  - id: "IDN-Q17"
+    description: >-
+      Line 523 delivers the external vault adapters "In Phases 2 and 3". The roadmap lists "External
+      vault adapters" in Phase 2 only (line 2668), line 2717 speaks of "the adapters from Phase 2",
+      and there is no Phase 3, only 3a and 3b.
+    spec_lines: [523, 523]
+    impact: >-
+      It is unclear which of the four named vault backends must exist at the Phase 2 exit and which
+      may slip to Phase 3a or 3b. This register records all of them under Phase 2.
+  - id: "IDN-Q18"
+    description: >-
+      Each IdP adapter must state the stale-session bound "in the deployment record" (line 539). The
+      deployment record is referred to here and at lines 247, 961 and 1836, but its format, location
+      and signer are defined nowhere in the document.
+    spec_lines: [539, 539]
+    impact: >-
+      An auditor has no artefact schema to check the stale-session bound against, and the tooling
+      that would generate or validate the record cannot be specified.
+requirements:
+  - id: "IDN-001"
+    title: "Every request carries three separate identities: workload, agent and user"
+    statement: >-
+      Every request is attributed to three identities that are kept as three separate values and are
+      never merged into one: the workload that sent it, the agent it runs as, and the user it acts
+      for.
+    spec_ref: "Identity and trust > opening paragraph"
+    spec_lines: [434, 434]
+    kind: invariant
+    components: [pep, engine, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a three-legged request through an enforcement point and inspect the decision input and
+      the receipt: the workload SPIFFE ID, the agent principal and the user sub appear as three
+      distinct fields, and no field is a concatenation or substitution of another.
+    security_critical: true
+  - id: "IDN-002"
+    title: "Each identity is proven with a short-lived credential"
+    statement: >-
+      The workload, agent and user identities are each proven by a short-lived credential. No
+      long-lived credential is accepted as proof of any of the three.
+    spec_ref: "Identity and trust > opening paragraph"
+    spec_lines: [434, 434]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Enumerate the credential types the listeners accept and confirm each carries an expiry that the
+      listener enforces; present an expired X.509-SVID, an expired user token and an expired
+      delegation token and confirm each is refused.
+    security_critical: true
+    notes: "The section gives numbers only for the X.509-SVID (1 hour) and the delegation token (60 seconds); see IDN-Q3."
+  - id: "IDN-003"
+    title: "No identity is taken from a header or a network location"
+    statement: >-
+      None of the three identities is derived from a request header or from a network location such
+      as a source address, a subnet or a port.
+    spec_ref: "Identity and trust > opening paragraph"
+    spec_lines: [434, 434]
+    kind: invariant
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send the same authenticated request from two source addresses and with forged identity headers;
+      the resolved workload, agent and user are identical in both receipts and equal to those in the
+      credentials. Send a request with identity headers and no credential and confirm it is refused.
+    security_critical: true
+  - id: "IDN-004"
+    title: "Workloads inside the mesh authenticate with a SPIFFE X.509-SVID over mutual TLS 1.3"
+    statement: >-
+      A workload inside the mesh (an agent runtime, an MCP server or an enforcement point)
+      authenticates with a SPIFFE X.509-SVID issued by SPIRE, presented over mutual TLS 1.3. This is
+      the default identity between services.
+    spec_ref: "Identity and trust > principals table > Workload inside the mesh"
+    spec_lines: [438, 438]
+    kind: interface
+    components: [pep, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Connect to the workload listener with TLS 1.2, with TLS 1.3 and no client certificate, and with
+      a client certificate that is not an X.509-SVID from the trusted SPIRE authority; all three
+      handshakes fail. A TLS 1.3 handshake with a valid X.509-SVID succeeds.
+    security_critical: true
+  - id: "IDN-005"
+    title: "An X.509-SVID is valid for 1 hour"
+    statement: >-
+      SPIRE issues X.509-SVIDs to mesh workloads with a validity of 1 hour.
+    spec_ref: "Identity and trust > principals table > Workload inside the mesh"
+    spec_lines: [438, 438]
+    kind: limit
+    components: [deployment]
+    phase: "1"
+    edition: core
+    tunables:
+      x509SvidValidity: "1 hour"
+    verification: >-
+      Read notBefore and notAfter from an SVID fetched on the reference deployment and confirm the
+      difference is 1 hour; confirm the deployment check fails a SPIRE configuration with a longer
+      lifetime.
+    security_critical: true
+    notes: "The specification gives the value and no setting name; x509SvidValidity is a label of this register."
+  - id: "IDN-006"
+    title: "SPIRE selectors bind an SVID to the pod UID"
+    statement: >-
+      SPIRE selectors bind each SVID to the pod instance, identified by the pod UID, so that an SVID
+      names one replica and not a set of interchangeable pods.
+    spec_ref: "Identity and trust > principals table > Workload inside the mesh; Identity rules > rule 2"
+    spec_lines: [438, 458]
+    kind: invariant
+    components: [deployment, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start two replicas of one workload; each obtains an SVID whose attested selectors include its
+      own pod UID. A pod that presents another replica's pod UID is not issued that replica's
+      identity.
+    security_critical: true
+  - id: "IDN-007"
+    title: "SPIRE selectors bind an SVID to the image digest"
+    statement: >-
+      SPIRE selectors bind each SVID to the image digest of the workload, so a pod running a
+      different image does not receive the identity.
+    spec_ref: "Identity and trust > principals table > Workload inside the mesh; Identity rules > rule 2"
+    spec_lines: [438, 458]
+    kind: invariant
+    components: [deployment, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Register a workload with image digest D. Start a pod from an image with a different digest that
+      matches every other selector; SPIRE issues it no SVID for that SPIFFE ID.
+    security_critical: true
+    notes: "Phase 2 follows the roadmap line that delivers SPIRE registrations carrying each entry's image digest; see IDN-Q5."
+  - id: "IDN-008"
+    title: "A 1-hour SVID rides through a 30-minute SPIRE outage, then the node fails closed"
+    statement: >-
+      A node that holds a 1-hour SVID keeps serving through a SPIRE outage of 30 minutes. When the
+      outage outlasts the SVID, the node fails closed and does not continue on an expired identity.
+    spec_ref: "Identity and trust > principals table > Workload inside the mesh"
+    spec_lines: [438, 438]
+    kind: behaviour
+    components: [pep, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      On the reference deployment stop SPIRE for 30 minutes and confirm no node stops serving. Stop
+      it until an SVID expires and confirm that node refuses all requests from the expiry onward.
+    security_critical: true
+    notes: "The rotation point that makes the 30-minute figure hold is not stated; see IDN-Q2."
+  - id: "IDN-009"
+    title: "Workloads outside the mesh or on a cloud present a JWT-SVID or a cloud workload token to an STS"
+    statement: >-
+      A workload outside the mesh or on a cloud proves itself with a JWT-SVID or a cloud workload
+      token, issued by SPIRE, AWS STS, Google STS or Microsoft Entra, and exchanges it at a security
+      token service.
+    spec_ref: "Identity and trust > principals table > Workload outside the mesh or on a cloud"
+    spec_lines: [439, 439]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: both
+    verification: >-
+      From a workload outside the mesh present a JWT-SVID to the token service and receive a bound
+      token; repeat with a cloud workload token from each supported issuer. A token from an issuer
+      that is not configured is refused.
+    security_critical: true
+    notes: "SPIRE-issued JWT-SVIDs are core; the cloud issuers follow the Enterprise federation adapters. See IDN-Q1."
+  - id: "IDN-010"
+    title: "A JWT-SVID has one audience"
+    statement: >-
+      A JWT-SVID is a bearer token and carries exactly one audience. A token service refuses a
+      JWT-SVID whose audience is not that token service.
+    spec_ref: "Identity and trust > principals table > Workload outside the mesh or on a cloud"
+    spec_lines: [439, 439]
+    kind: limit
+    components: [token-service, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present a JWT-SVID with two audiences, and one whose single audience names another service, to
+      the Token Service; both are refused.
+    security_critical: true
+  - id: "IDN-011"
+    title: "A JWT-SVID lives for minutes"
+    statement: >-
+      A JWT-SVID has a lifetime measured in minutes.
+    spec_ref: "Identity and trust > principals table > Workload outside the mesh or on a cloud"
+    spec_lines: [439, 439]
+    kind: limit
+    components: [token-service, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect iat and exp of JWT-SVIDs issued on the reference deployment and confirm the lifetime is
+      a small number of minutes; present an expired JWT-SVID and confirm it is refused.
+    security_critical: true
+    notes: "No number is given; see IDN-Q3."
+  - id: "IDN-012"
+    title: "A JWT-SVID is used only to obtain a bound token"
+    statement: >-
+      A JWT-SVID is accepted only at a token service, in exchange for a credential bound to a key. No
+      enforcement point or backend accepts a JWT-SVID as authorisation for a call.
+    spec_ref: "Identity and trust > principals table > Workload outside the mesh or on a cloud"
+    spec_lines: [439, 439]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present a valid JWT-SVID as the access token on a tool call at an enforcement point; the call is
+      refused. Present the same JWT-SVID to the Token Service and receive a key-bound token.
+    security_critical: true
+  - id: "IDN-013"
+    title: "An agent is identified by a SPIFFE ID registered in the Registry"
+    statement: >-
+      An agent is known by its registered identity. In the base case that identity is a SPIFFE ID
+      recorded in the Registry, which is its issuer of record.
+    spec_ref: "Identity and trust > principals table > Agent"
+    spec_lines: [440, 440]
+    kind: interface
+    components: [registry, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call with an SVID whose SPIFFE ID has an agent entry and confirm the agent principal in the
+      receipt is that entry's. Call with an SVID that has no entry and confirm no agent principal is
+      resolved and agent-scoped grants do not apply.
+    security_critical: true
+    notes: "In Phase 1 a minimal signed entry file stands in for the Registry (roadmap, line 2667)."
+  - id: "IDN-014"
+    title: "Cloud agent identities are accepted as registered agent identities"
+    statement: >-
+      An agent may instead be identified by an Entra agent identity, an AgentCore workload identity
+      or a Google agent identity, issued by that cloud's agent identity service.
+    spec_ref: "Identity and trust > principals table > Agent"
+    spec_lines: [440, 440]
+    kind: interface
+    components: [registry, token-service]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Register one agent under each of the three cloud identity forms and confirm a credential from
+      that cloud's agent identity service resolves to the registered agent in the receipt.
+    security_critical: true
+    notes: "Edition follows the Enterprise column of capability 9; see IDN-Q1."
+  - id: "IDN-015"
+    title: "Each registered agent identity maps to one TatarusGate principal"
+    statement: >-
+      Every registered agent identity, in whichever of the four forms, maps to exactly one
+      TatarusGate principal.
+    spec_ref: "Identity and trust > principals table > Agent"
+    spec_lines: [440, 440]
+    kind: invariant
+    components: [registry, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Query the Registry for the principal of each registered identity and confirm exactly one
+      result; attempt to register one identity against two principals and confirm the second is
+      refused.
+    security_critical: true
+  - id: "IDN-016"
+    title: "Users sign in with OIDC authorization code and PKCE at the enterprise IdP"
+    statement: >-
+      A user is authenticated by OIDC sign-in using the authorization code grant with PKCE at the
+      enterprise IdP (Entra, Okta, Keycloak and others).
+    spec_ref: "Identity and trust > principals table > User"
+    spec_lines: [441, 441]
+    kind: interface
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Complete an authorization code with PKCE sign-in against Keycloak, Entra and Okta and reach a
+      protected route. A token obtained by the implicit grant or the resource-owner password grant is
+      not accepted as a user sign-in.
+    security_critical: true
+  - id: "IDN-017"
+    title: "The edge accepts DPoP when a client offers it"
+    statement: >-
+      When a user's client offers a DPoP proof (RFC 9449), the edge accepts and verifies it, whether
+      or not the route requires DPoP.
+    spec_ref: "Identity and trust > principals table > User"
+    spec_lines: [441, 441]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a route without requireDpop send a request with a valid DPoP proof and a DPoP-bound token;
+      it is accepted and the session records the key. Send one with an invalid proof; it is refused.
+    security_critical: true
+  - id: "IDN-018"
+    title: "A session that has used DPoP is held to that key and cannot fall back to bearer"
+    statement: >-
+      Once a session has presented a DPoP proof, it is held to that DPoP key from then on. A later
+      request in that session that presents its token as a plain bearer token, or with a proof from
+      another key, is refused.
+    spec_ref: "Identity and trust > principals table > User; Identity rules > rule 3"
+    spec_lines: [441, 460]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Establish a session with DPoP key K. Replay the session's token without a proof, and again with
+      a proof from key K2; both are refused. A request with a fresh proof from K is accepted.
+    security_critical: true
+  - id: "IDN-019"
+    title: "A route can require DPoP through requireDpop"
+    statement: >-
+      A route can be configured with requireDpop. On such a route a user request without a valid DPoP
+      proof is refused.
+    spec_ref: "Identity and trust > principals table > User"
+    spec_lines: [441, 441]
+    kind: behaviour
+    components: [pep, pap]
+    phase: "1"
+    edition: core
+    tunables:
+      requireDpop: "per route; no default given"
+    verification: >-
+      Set requireDpop on a route and send a bearer-only request from a new session; it is refused.
+      The same request on a route without the setting is accepted.
+    security_critical: true
+    notes: "Type, default and refusal code are not given; see IDN-Q4."
+  - id: "IDN-020"
+    title: "A route can require a recent sign-in through maxAuthAge"
+    statement: >-
+      A route can be configured with maxAuthAge. On such a route a request whose user sign-in is
+      older than the configured age is not served.
+    spec_ref: "Identity and trust > principals table > User"
+    spec_lines: [441, 441]
+    kind: behaviour
+    components: [pep, pap]
+    phase: "1"
+    edition: core
+    tunables:
+      maxAuthAge: "per route; no default given"
+    verification: >-
+      Set maxAuthAge on a route. A request whose token's authentication time is older than the limit
+      is not served; one within the limit is served.
+    security_critical: true
+    notes: "Unit, default and whether the edge refuses or challenges for step-up are not given; see IDN-Q4."
+  - id: "IDN-021"
+    title: "The IdP's token stops at the edge and is never forwarded"
+    statement: >-
+      The token a user obtains from the IdP is consumed at the edge. The edge never forwards it to an
+      agent, a backend or any other hop.
+    spec_ref: "Identity and trust > principals table > User; Identity rules > rule 3"
+    spec_lines: [441, 460]
+    kind: invariant
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Capture every upstream request the edge sends for a user call and search headers and bodies for
+      the IdP token and its signature segment; neither appears.
+    security_critical: true
+  - id: "IDN-022"
+    title: "A user's refresh token never reaches the gateway"
+    statement: >-
+      The user's refresh token is never sent to, stored by or processed by TatarusGate.
+    spec_ref: "Identity and trust > principals table > User"
+    spec_lines: [441, 441]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the three-legged flow with traffic capture at the edge and confirm no refresh token crosses
+      it; inspect the Token Service schema and confirm it has no field that stores a user refresh
+      token.
+    security_critical: true
+  - id: "IDN-023"
+    title: "Every hop acting for a user or an agent presents a key-bound delegation token"
+    statement: >-
+      Any hop that acts for a user or an agent presents a delegation token issued by the TatarusGate
+      Token Service and bound to the presenter's key. A token presented by a party that cannot prove
+      the bound key is refused.
+    spec_ref: "Identity and trust > principals table > Any hop acting for a user or an agent"
+    spec_lines: [442, 442]
+    kind: interface
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint a delegation token for workload A and present it from workload B over B's own mutual TLS
+      connection; it is refused. Present it from A; it is accepted.
+    security_critical: true
+  - id: "IDN-024"
+    title: "A delegation token lives 60 seconds at most"
+    statement: >-
+      The Token Service issues no delegation token with a lifetime above 60 seconds, and a verifier
+      refuses one whose lifetime exceeds 60 seconds or that has expired.
+    spec_ref: "Identity and trust > principals table > Any hop acting for a user or an agent"
+    spec_lines: [442, 442]
+    kind: limit
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    tunables:
+      delegationTokenLifetimeMax: "60 seconds"
+    verification: >-
+      Mint tokens under every mode and confirm exp minus iat is at most 60 seconds. Present a token
+      61 seconds after issue and confirm it is refused.
+    security_critical: true
+    notes: "The specification gives the value and no setting name; delegationTokenLifetimeMax is a label of this register."
+  - id: "IDN-025"
+    title: "A partner agent presents a signed Agent Card and an OAuth client pinned in the Registry"
+    statement: >-
+      A partner agent from another organisation is identified by a signed Agent Card together with an
+      OAuth client. Both are issued by the partner's authority, and that authority is pinned in the
+      Registry.
+    spec_ref: "Identity and trust > principals table > Partner agent from another organisation"
+    spec_lines: [443, 443]
+    kind: interface
+    components: [pep, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Present an Agent Card signed by a key that is not the pinned partner authority, and a token for
+      an OAuth client that is not pinned; both are refused. The pinned pair is accepted.
+    security_critical: true
+  - id: "IDN-026"
+    title: "Partner routes can require a message signature, delivered in Phase 2"
+    statement: >-
+      Where a partner route requires one, a partner's request must also carry a message signature.
+      This capability is not among the deferred ones: it is delivered in Phase 2.
+    spec_ref: "Identity and trust > principals table > Partner agent; Entra and cloud federation > deferred items"
+    spec_lines: [443, 503]
+    kind: behaviour
+    components: [pep, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      On a partner route that requires a signature send an unsigned request and one with an invalid
+      signature; both are refused. Confirm the behaviour is present in the Phase 2 build without a
+      feature flag.
+    security_critical: true
+    notes: "The signature profile (RFC 9421, covered components, 60-second age) is specified under A2A at line 1078 and belongs to that section's register."
+  - id: "IDN-027"
+    title: "A partner agent's delegation trees start tainted"
+    statement: >-
+      Every delegation tree that a partner agent starts carries taint from its first token.
+    spec_ref: "Identity and trust > principals table > Partner agent from another organisation"
+    spec_lines: [443, 443]
+    kind: invariant
+    components: [token-service, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Start a tree from a partner agent and read its txn record before any content is read: the taint
+      flag is set. A call from that tree to a sink that refuses tainted trees is refused.
+    security_critical: true
+  - id: "IDN-028"
+    title: "X.509 carries identity on the transport and JWTs carry it through exchanges"
+    statement: >-
+      Workload identity on a connection is carried by X.509 certificates in the TLS handshake.
+      Identity that passes through a token exchange is carried by JWTs. Neither format is used for
+      the other purpose.
+    spec_ref: "Identity and trust > sentence after the principals table"
+    spec_lines: [445, 445]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect the workload listener and confirm peer identity comes from the client certificate only;
+      inspect the Token Service exchange endpoint and confirm subject and actor inputs are JWTs.
+    security_critical: false
+  - id: "IDN-029"
+    title: "Three-legged flow: authorization code with PKCE, then one token exchange per hop"
+    statement: >-
+      When a user is present and delegates, the flow is three-legged: an authorization code grant
+      with PKCE at the IdP, followed by one token exchange for every hop the request takes.
+    spec_ref: "Two-legged and three-legged flows > Three-legged"
+    spec_lines: [451, 451]
+    kind: behaviour
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Drive a user request across three hops and count exchanges in the Token Service mint log: there
+      is exactly one per hop, and no hop reuses the previous hop's token.
+    security_critical: true
+  - id: "IDN-030"
+    title: "In the three-legged flow sub is the user and the agent is in act"
+    statement: >-
+      A delegation token minted in the three-legged flow names the user in sub and the agent in the
+      act claim.
+    spec_ref: "Two-legged and three-legged flows > Three-legged > Who is sub"
+    spec_lines: [451, 451]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Decode a token minted for a user-delegated call: sub identifies the user and act identifies the
+      agent. No token from this flow has the agent in sub.
+    security_critical: true
+  - id: "IDN-031"
+    title: "Two-legged flow: client credentials authenticated by workload identity or private_key_jwt"
+    statement: >-
+      When an agent acts for itself (schedules, batch jobs, service calls) the flow is two-legged:
+      the client credentials grant, with the client authenticated by its workload identity or by
+      private_key_jwt.
+    spec_ref: "Two-legged and three-legged flows > Two-legged"
+    spec_lines: [452, 452]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Request a token with client credentials authenticated by an SVID, and by private_key_jwt; both
+      succeed. Request one with a client secret; it is refused.
+    security_critical: true
+  - id: "IDN-032"
+    title: "Agents without a user on MCP use the MCP client-credentials extension"
+    statement: >-
+      For MCP, an agent that acts without a user obtains its token through the MCP client-credentials
+      extension, which the gateway supports.
+    spec_ref: "Two-legged and three-legged flows > Two-legged; MCP authorization"
+    spec_lines: [452, 517]
+    kind: interface
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the MCP client-credentials extension flow from an agent with no user against an MCP
+      endpoint the gateway exposes; the call is authorised and the receipt shows a two-legged token.
+    security_critical: false
+  - id: "IDN-033"
+    title: "In the two-legged flow sub is the agent or its owning service"
+    statement: >-
+      A delegation token minted in the two-legged flow names the agent, or the service that owns it,
+      in sub. It never names a user.
+    spec_ref: "Two-legged and three-legged flows > Two-legged > Who is sub"
+    spec_lines: [452, 452]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Decode a token minted for a scheduled agent job: sub identifies the agent or its owning service
+      and no user identifier appears in sub.
+    security_critical: true
+    notes: "Which of the two applies in a given case is not stated; see IDN-Q7."
+  - id: "IDN-034"
+    title: "Every two-legged agent has a named human owner on record"
+    statement: >-
+      Every agent that acts for itself has a named human owner recorded for it.
+    spec_ref: "Two-legged and three-legged flows > Two-legged > Who is sub"
+    spec_lines: [452, 452]
+    kind: process
+    components: [registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      List every agent entry that permits the two-legged flow and confirm each names a human owner;
+      submit an entry that permits it without an owner and confirm it is refused.
+    security_critical: false
+    notes: "The place of record is not stated; this register assumes the agent's entry. See IDN-Q7."
+  - id: "IDN-035"
+    title: "The same SPIFFE ID resolves to the same principal in every credential format"
+    statement: >-
+      A SPIFFE ID resolves to one principal regardless of the credential that carries it: an
+      X.509-SVID, a JWT-SVID or a token derived from either yields the same principal.
+    spec_ref: "Identity rules > rule 1"
+    spec_lines: [456, 456]
+    kind: invariant
+    components: [engine, token-service, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Authenticate one workload with its X.509-SVID and with a JWT-SVID for the same SPIFFE ID; the
+      principal in both receipts is identical.
+    security_critical: true
+  - id: "IDN-036"
+    title: "Admission refuses a second agent entry for a registered SPIFFE ID"
+    statement: >-
+      Admission refuses an agent entry whose SPIFFE ID already belongs to a registered agent, so one
+      principal never stands for two agents.
+    spec_ref: "Identity rules > rule 1"
+    spec_lines: [456, 456]
+    kind: behaviour
+    components: [registry, controller]
+    phase: "1"
+    edition: core
+    verification: >-
+      Register agent A under a SPIFFE ID, then submit agent B under the same SPIFFE ID; the second
+      submission is refused and the stored entry is unchanged.
+    security_critical: true
+  - id: "IDN-037"
+    title: "Admission refuses an entry whose workload selector matches another entry's pods"
+    statement: >-
+      Admission refuses an agent entry whose workload selector matches pods that belong to another
+      entry, so one workload never runs as two agents.
+    spec_ref: "Identity rules > rule 1"
+    spec_lines: [456, 456]
+    kind: behaviour
+    components: [registry, controller]
+    phase: "1"
+    edition: core
+    verification: >-
+      With agent A registered, submit an entry for agent B with a different SPIFFE ID and a selector
+      that matches A's pods; it is refused.
+    security_critical: true
+    notes: "Whether overlap is judged statically or against running pods is not stated; see IDN-Q6."
+  - id: "IDN-038"
+    title: "The pod instance travels in tokens as pod_uid"
+    statement: >-
+      Tokens carry the pod instance of the actor in a claim named pod_uid.
+    spec_ref: "Identity rules > rule 2"
+    spec_lines: [458, 458]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint a delegation token for a workload and decode it: pod_uid is present and equals the pod UID
+      SPIRE attested for the presenting replica.
+    security_critical: true
+  - id: "IDN-039"
+    title: "Taint, budgets and kills can be scoped to one replica"
+    statement: >-
+      Because the pod instance is part of the identity, taint, budgets and kills can each be applied
+      to a single replica of a workload without affecting its other replicas.
+    spec_ref: "Identity rules > rule 2"
+    spec_lines: [458, 458]
+    kind: behaviour
+    components: [engine, token-service, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run two replicas of one workload. Kill one by pod_uid; its calls are refused and the other
+      replica's calls continue. Repeat for a taint window and for a budget keyed on pod_uid.
+    security_critical: true
+  - id: "IDN-040"
+    title: "Tokens between workloads are bound to the caller's certificate (RFC 8705)"
+    statement: >-
+      No bearer token is used between workloads. A token presented by one workload to another is
+      bound to the caller's client certificate as RFC 8705 defines, and a verifier refuses it on a
+      connection that presents a different certificate.
+    spec_ref: "Identity rules > rule 3"
+    spec_lines: [460, 460]
+    kind: invariant
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Copy a token minted for workload A and present it over workload B's mutual TLS connection; the
+      enforcement point refuses it because the certificate thumbprint does not match the binding.
+    security_critical: true
+  - id: "IDN-041"
+    title: "Where TLS ends early, tokens are bound to a DPoP key"
+    statement: >-
+      Where the TLS connection ends before the verifier, so that a certificate binding cannot be
+      checked, a token is bound to a DPoP key instead, and the verifier refuses it without a valid
+      proof from that key.
+    spec_ref: "Identity rules > rule 3"
+    spec_lines: [460, 460]
+    kind: behaviour
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a path where TLS is terminated in front of the verifier, present a DPoP-bound token with no
+      proof and with a proof from another key; both are refused. A proof from the bound key is
+      accepted.
+    security_critical: true
+  - id: "IDN-042"
+    title: "Only two bearer exceptions exist: a user's token at the edge and a JWT-SVID at a token service"
+    statement: >-
+      Exactly two unbound tokens are accepted anywhere: a user's token presented at the edge, and a
+      JWT-SVID presented to a token service to obtain a bound token. Every other unbound token is
+      refused.
+    spec_ref: "Identity rules > rule 3"
+    spec_lines: [460, 460]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present an unbound token on the workload listener, at a backend-facing hop and at the Token
+      Service's exchange endpoint as a subject token from a workload; each is refused. The two listed
+      cases are accepted.
+    security_critical: true
+  - id: "IDN-043"
+    title: "The edge checks DPoP proofs against a replay cache"
+    statement: >-
+      The edge checks every DPoP proof against a replay cache and refuses a proof it has already
+      seen.
+    spec_ref: "Identity rules > rule 3"
+    spec_lines: [460, 460]
+    kind: behaviour
+    components: [pep, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request with a valid DPoP proof, then send the identical proof again; the second request
+      is refused.
+    security_critical: true
+    notes: "Line 2220 adds that a proof is refused with 503 while the replay cache is unreachable; that statement belongs to the deployment section's register."
+  - id: "IDN-044"
+    title: "The edge exchanges a user's token at once"
+    statement: >-
+      On receiving a user's token the edge exchanges it immediately for a TatarusGate delegation
+      token, before the request goes any further.
+    spec_ref: "Identity rules > rule 3"
+    spec_lines: [460, 460]
+    kind: behaviour
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Trace a user request: the first outbound call from the edge is a token exchange at the Token
+      Service, and every later hop carries a TatarusGate-issued token.
+    security_critical: true
+  - id: "IDN-045"
+    title: "The enforcement point strips client-supplied identity and forwarding headers"
+    statement: >-
+      Headers are not identity. The enforcement point removes identity headers and forwarding headers
+      that a client supplied before the request is evaluated or forwarded.
+    spec_ref: "Identity rules > rule 4"
+    spec_lines: [462, 462]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request with client-set X-Forwarded-For, Forwarded and user or agent identity headers;
+      the backend fixture receives none of the client's values and the decision input contains none
+      of them.
+    security_critical: true
+    notes: "The specification does not list the header names; the names in the verification are examples."
+  - id: "IDN-046"
+    title: "Backends are pinned by SPIFFE ID, not by DNS name"
+    statement: >-
+      An enforcement point authenticates a backend by the SPIFFE ID in the backend's certificate, as
+      pinned for that backend. A matching DNS name does not make a backend acceptable.
+    spec_ref: "Identity rules > rule 5"
+    spec_lines: [464, 464]
+    kind: invariant
+    components: [pep, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Point the backend's DNS name at a server that holds a valid certificate for that name but a
+      different SPIFFE ID; the enforcement point refuses the connection and sends no request bytes.
+    security_critical: true
+  - id: "IDN-047"
+    title: "A backend accepts a call only over mutual TLS from an enforcement point's SPIFFE ID"
+    statement: >-
+      A backend accepts a call only on a mutual TLS connection whose client SPIFFE ID is that of an
+      enforcement point. A connection from any other workload, including an agent, is refused.
+    spec_ref: "Identity rules > rule 5"
+    spec_lines: [464, 464]
+    kind: deployment
+    components: [deployment, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      From an agent pod connect directly to the backend with the agent's own SVID; the backend
+      refuses the call. The same call through the enforcement point succeeds.
+    security_critical: true
+  - id: "IDN-048"
+    title: "A backend accepts only a delegation token issued for its own audience"
+    statement: >-
+      A backend accepts a call only when it carries a delegation token whose audience is that
+      backend. A token issued for any other audience is refused.
+    spec_ref: "Identity rules > rule 5"
+    spec_lines: [464, 464]
+    kind: deployment
+    components: [deployment, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Through an enforcement point connection present a valid delegation token minted for backend B
+      to backend A; A refuses it. Present one minted for A; A accepts it.
+    security_critical: true
+  - id: "IDN-049"
+    title: "Enforcement-point mutual TLS plus an audience-bound token proves the call passed a gateway"
+    statement: >-
+      The design asserts that the two backend conditions together, mutual TLS from an enforcement
+      point's SPIFFE ID and a delegation token for the backend's own audience, are sufficient proof
+      that a call passed a gateway. No further gateway marker is added to the call.
+    spec_ref: "Identity rules > rule 5"
+    spec_lines: [464, 464]
+    kind: claim
+    components: [pep, deployment]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Run the bypass test: every attempt to reach a pinned backend without going through an
+      enforcement point (direct from an agent, with a replayed token, with a token for another
+      audience) is refused by the backend.
+    security_critical: true
+  - id: "IDN-050"
+    title: "The gateway never mints workload identities; only SPIRE issues SVIDs"
+    statement: >-
+      No TatarusGate component issues an SVID or any other workload identity. SPIRE is the only
+      issuer of SVIDs.
+    spec_ref: "Identity rules > rule 6"
+    spec_lines: [466, 466]
+    kind: invariant
+    components: [token-service, pep, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect every signing key TatarusGate holds and confirm none is a SPIFFE trust-bundle
+      authority; confirm no API issues an X.509 certificate or a JWT with a SPIFFE ID as an SVID.
+    security_critical: true
+  - id: "IDN-051"
+    title: "Task and hop context travels in the delegation token"
+    statement: >-
+      Context about the task and the hop is carried in the delegation token and is never encoded
+      into a workload identity.
+    spec_ref: "Identity rules > rule 6"
+    spec_lines: [466, 466]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Compare the SVIDs a workload presents across two different tasks: they are identical in
+      subject. The delegation tokens differ in their task and hop claims.
+    security_critical: false
+  - id: "IDN-052"
+    title: "A node fetches its SVID from the SPIFFE Workload API"
+    statement: >-
+      Each node obtains its SVID from the SPIFFE Workload API and from no other source, such as a
+      mounted static certificate.
+    spec_ref: "Identity rules > rule 7"
+    spec_lines: [468, 468]
+    kind: interface
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a node with the Workload API socket available and confirm it serves with the SVID that
+      socket returned; confirm the node has no configuration option for a certificate file.
+    security_critical: true
+  - id: "IDN-053"
+    title: "A node that cannot obtain an SVID at start-up exits"
+    statement: >-
+      A node that cannot obtain an SVID when it starts terminates instead of serving without an
+      identity.
+    spec_ref: "Identity rules > rule 7"
+    spec_lines: [468, 468]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a node with the Workload API unreachable; the process exits with a non-zero status and
+      never opens a serving listener.
+    security_critical: true
+  - id: "IDN-054"
+    title: "A node whose SVID rotation lapses stops serving"
+    statement: >-
+      A running node whose SVID rotation lapses stops serving requests. It does not continue on an
+      identity that has not been renewed.
+    spec_ref: "Identity rules > rule 7"
+    spec_lines: [468, 468]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Block the Workload API for a running node until its SVID is no longer valid; from that moment
+      every request is refused, and service resumes only after a new SVID is obtained.
+    security_critical: true
+    notes: "This register reads the lapse as the expiry of the held SVID, in line with line 2231; see IDN-Q2."
+  - id: "IDN-055"
+    title: "The Token Service authenticates to an IdP with its workload identity where the IdP accepts it"
+    statement: >-
+      No shared client secret is used. Where an IdP accepts workload identity as client
+      authentication, the Token Service authenticates to that IdP with its workload identity.
+    spec_ref: "Identity rules > rule 8"
+    spec_lines: [470, 470]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Against an IdP that accepts workload identity, capture the Token Service's client
+      authentication: it presents its workload identity and no client_secret. Search configuration
+      and the secret store for a client secret; none exists.
+    security_critical: true
+  - id: "IDN-056"
+    title: "Otherwise the Token Service authenticates to the IdP with private_key_jwt"
+    statement: >-
+      Where an IdP does not accept workload identity, the Token Service authenticates to it with
+      private_key_jwt. A shared client secret is not a fallback.
+    spec_ref: "Identity rules > rule 8"
+    spec_lines: [470, 470]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Against an IdP without workload identity support, capture the token request: it carries a
+      signed client assertion and no client_secret. Configuring a client secret is rejected.
+    security_critical: true
+  - id: "IDN-057"
+    title: "The private_key_jwt signing key lives in the key manager and rotates"
+    statement: >-
+      The key that signs the Token Service's private_key_jwt assertions is held in the key manager
+      and is rotated.
+    spec_ref: "Identity rules > rule 8"
+    spec_lines: [470, 470]
+    kind: invariant
+    components: [token-service, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Confirm the assertion key is a key-manager object that cannot be exported, that no copy exists
+      on the Token Service's disk or in its configuration, and that a rotation produces assertions
+      under a new key identifier the IdP accepts.
+    security_critical: true
+    notes: "No rotation period is given in this section."
+  - id: "IDN-058"
+    title: "Users and public MCP clients reach an edge listener with server TLS and OAuth"
+    statement: >-
+      Users and public MCP clients connect to an edge listener that uses server-authenticated TLS and
+      OAuth for the caller.
+    spec_ref: "Identity rules > rule 9"
+    spec_lines: [472, 472]
+    kind: deployment
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Connect to the edge listener without a client certificate and with a valid OAuth token; the
+      call is accepted. Connect without a token; it is refused with an OAuth challenge.
+    security_critical: true
+  - id: "IDN-059"
+    title: "Workloads reach a separate listener that requires SPIFFE mutual TLS"
+    statement: >-
+      Workloads connect to a listener that is separate from the edge listener and requires SPIFFE
+      mutual TLS. Workload traffic is not accepted on the edge listener's terms, and user traffic is
+      not accepted on the workload listener without a workload certificate.
+    spec_ref: "Identity rules > rule 9"
+    spec_lines: [472, 472]
+    kind: deployment
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Connect to the workload listener with a user OAuth token and no client certificate; the
+      handshake fails. Confirm the two listeners are distinct sockets with distinct TLS settings in
+      the rendered configuration.
+    security_critical: true
+  - id: "IDN-060"
+    title: "IdP session revocation or user deactivation revokes every live tree for that sub"
+    statement: >-
+      When the IdP revokes a user's session or deactivates the user, every live delegation tree whose
+      sub is that user is revoked.
+    spec_ref: "Identity rules > rule 10"
+    spec_lines: [474, 474]
+    kind: behaviour
+    components: [revocation, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start three trees for one user and one tree for another. Deliver a deactivation for the first
+      user; all three of that user's trees refuse their next mint and call, and the other user's tree
+      continues.
+    security_critical: true
+  - id: "IDN-061"
+    title: "A tree is never renewed past the last proof that the user's session was alive"
+    statement: >-
+      The gateway does not rely on the IdP telling it that a session ended. It checks the session on
+      a timer, and it never renews a user-started tree beyond the last proof it holds that the
+      session was alive.
+    spec_ref: "Identity rules > rule 10"
+    spec_lines: [474, 474]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a user tree, then make the IdP send no event and answer no check. Request renewals past
+      the last proof of liveness; each is refused, and the receipt gives the session bound as the
+      reason.
+    security_critical: true
+    notes: "The three signals are detailed at line 539 (IDN-143 onward). The bound under successful polling is not stated; see IDN-Q8."
+  - id: "IDN-062"
+    title: "In Istio ambient mode the workload identity proves the pod and not the process"
+    statement: >-
+      In Istio ambient mode the node proxy holds the workload's key. The identity presented on a
+      connection therefore proves which pod the traffic belongs to and does not prove that the
+      workload's own process sent it. The design states this exposure.
+    spec_ref: "Identity rules > caveat on the mesh topology"
+    spec_lines: [476, 476]
+    kind: residual_risk
+    components: [deployment, pep]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Confirm the deployment documentation for the Istio ambient topology states this limit, and that
+      the threat model records a node-proxy compromise as able to act as any pod on that node.
+    security_critical: true
+  - id: "IDN-063"
+    title: "In Istio ambient mode high-impact routes require mutual TLS terminated by the workload"
+    statement: >-
+      In an Istio ambient topology a high-impact route requires mutual TLS that the workload itself
+      terminates. A high-impact call that arrives on a connection whose key the node proxy holds is
+      refused.
+    spec_ref: "Identity rules > caveat on the mesh topology"
+    spec_lines: [476, 476]
+    kind: deployment
+    components: [pep, deployment]
+    phase: "4"
+    edition: core
+    verification: >-
+      On an Istio ambient cluster send a high-impact call over the node proxy's mutual TLS; it is
+      refused. Send it over mutual TLS terminated in the workload; it proceeds to policy.
+    security_critical: true
+    notes: "Phase 4 is when the roadmap qualifies Istio ambient. How the two connections are told apart is not stated; see IDN-Q9."
+  - id: "IDN-064"
+    title: "One agent per workload is a hard deployment requirement"
+    statement: >-
+      Agent-scoped policy assumes that a workload runs exactly one agent. A deployment must meet
+      this, and the admission checks of identity rule 1 enforce it.
+    spec_ref: "Shared runtimes and logical agents > first paragraph"
+    spec_lines: [480, 480]
+    kind: deployment
+    components: [registry, controller, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Attempt to register two agents against one workload by SPIFFE ID and by overlapping selector;
+      both attempts fail at admission (see IDN-036 and IDN-037).
+    security_critical: true
+  - id: "IDN-065"
+    title: "A runtime that hosts several logical agents in one process is one security principal"
+    statement: >-
+      A runtime that hosts several logical agents in a single process is treated as one security
+      principal, because a compromise of the process compromises every agent in it.
+    spec_ref: "Shared runtimes and logical agents > second paragraph"
+    spec_lines: [482, 482]
+    kind: definition
+    components: [engine, registry]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the principal resolved for calls from two logical agents in one runtime: both resolve
+      to the single workload principal, and no per-logical-agent principal exists in the Registry.
+    security_critical: true
+  - id: "IDN-066"
+    title: "Splitting the runtime gives each agent its own principal, policy, taint and kill switch"
+    statement: >-
+      An operator can split a shared runtime by running one workload per agent or by putting a
+      boundary sidecar in front of each agent. Policy then sees one principal per agent, each with
+      its own policy, taint and kill switch.
+    spec_ref: "Shared runtimes and logical agents > options table > Split the runtime"
+    spec_lines: [486, 486]
+    kind: deployment
+    components: [deployment, sidecar, registry]
+    phase: "1"
+    edition: core
+    verification: >-
+      Deploy two agents as two workloads. Taint one and kill one; the other's taint state is
+      unchanged and its calls continue, and each is evaluated against its own grants.
+    security_critical: true
+    notes: "The boundary sidecar variant becomes available with the sidecar in Phase 4."
+  - id: "IDN-067"
+    title: "Logical agents are declared in the workload's Registry entry"
+    statement: >-
+      An operator who keeps a shared runtime lists its logical agents in the Registry entry of the
+      workload. A logical agent that is not listed there is not recognised.
+    spec_ref: "Shared runtimes and logical agents > options table > Declare logical agents"
+    spec_lines: [487, 487]
+    kind: interface
+    components: [registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Declare logical agents a and b in a workload entry and read the entry back: it lists exactly a
+      and b. Policy evaluation for a request labelled a uses a's own entry, and no logical-agent
+      entry exists for an undeclared name c.
+    security_critical: true
+    notes: "Handling of an undeclared label is not stated in the specification."
+  - id: "IDN-068"
+    title: "The runtime labels each request with the logical agent's name"
+    statement: >-
+      A shared runtime with declared logical agents labels every request it sends with the name of
+      the logical agent the request is for.
+    spec_ref: "Shared runtimes and logical agents > options table > Declare logical agents"
+    spec_lines: [487, 487]
+    kind: interface
+    components: [sdk, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send requests from a shared runtime for two declared logical agents and confirm each receipt
+      records the matching label.
+    security_critical: false
+    notes: "The carrier of the label is not defined; see IDN-Q10."
+  - id: "IDN-069"
+    title: "A logical-agent label narrows the workload's grants and can never add rights"
+    statement: >-
+      For a labelled request, policy applies the workload's grants narrowed by the logical agent's
+      own entry. A label can remove rights and can never add any: nothing is permitted under a label
+      that the workload's grants would refuse without it.
+    spec_ref: "Shared runtimes and logical agents > options table > Declare logical agents"
+    spec_lines: [487, 487]
+    kind: invariant
+    components: [engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Property test: for every tool and every declared label, permitted(workload, label, call)
+      implies permitted(workload, call). Give a logical agent an entry that names a tool the
+      workload lacks; calls to that tool are still refused.
+    security_critical: true
+  - id: "IDN-070"
+    title: "A logical agent has no attestation of its own; its label is the runtime's word"
+    statement: >-
+      A logical agent has no attestation of its own. Its label is asserted by the runtime and is not
+      proof of which logical agent made a call, so no control may treat the label as an
+      authenticated identity.
+    spec_ref: "Shared runtimes and logical agents > paragraph after the options table"
+    spec_lines: [489, 489]
+    kind: claim
+    components: [engine, registry]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Search policy and grant evaluation for any rule that widens access on a logical-agent label;
+      none exists. Receipts record the label as runtime-asserted.
+    security_critical: true
+  - id: "IDN-071"
+    title: "A logical agent cannot hold a high-impact grant that its workload lacks"
+    statement: >-
+      A logical agent cannot be given a high-impact grant unless its workload already holds that
+      grant. High-impact grants attach to the workload.
+    spec_ref: "Shared runtimes and logical agents > paragraph after the options table"
+    spec_lines: [489, 489]
+    kind: invariant
+    components: [registry, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Submit a logical-agent entry with a high-impact grant its workload does not hold; the Registry
+      refuses it, and a call under that label to the high-impact tool is denied.
+    security_critical: true
+  - id: "IDN-072"
+    title: "Only a kill of the workload is certain to stop a logical agent"
+    statement: >-
+      The only kill that is certain to stop a logical agent is a kill of the workload that hosts it.
+      A kill addressed to the label depends on the runtime's own labelling, which is not attested,
+      and the design accepts that such a kill may not stop the agent.
+    spec_ref: "Shared runtimes and logical agents > paragraph after the options table"
+    spec_lines: [489, 489]
+    kind: residual_risk
+    components: [revocation]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Kill a logical agent by label, then send its request under another declared label; the request
+      is not stopped by the label kill. Kill the workload; every request from the runtime is refused.
+    security_critical: true
+  - id: "IDN-073"
+    title: "A kill by logical agent stops the trees that carry that label"
+    statement: >-
+      A kill addressed to a logical agent revokes every delegation tree that carries that logical
+      agent's label.
+    spec_ref: "Shared runtimes and logical agents > paragraph after the options table"
+    spec_lines: [489, 489]
+    kind: behaviour
+    components: [revocation, token-service]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run trees under labels a and b in one runtime. Kill a; trees labelled a refuse their next mint
+      and call, and trees labelled b continue.
+    security_critical: true
+  - id: "IDN-074"
+    title: "A kill by logical agent is recorded as advisory"
+    statement: >-
+      The record of a kill by logical agent marks it as advisory, so a reader of the record knows the
+      kill is not certain to have stopped the agent.
+    spec_ref: "Shared runtimes and logical agents > paragraph after the options table"
+    spec_lines: [489, 489]
+    kind: behaviour
+    components: [revocation, audit-ledger]
+    phase: "2"
+    edition: core
+    verification: >-
+      Issue a kill by logical agent and read its revocation record and receipt: both carry the
+      advisory marker. A kill by workload does not carry it.
+    security_critical: false
+    notes: "The field that carries the marker is not defined; see IDN-Q10."
+  - id: "IDN-075"
+    title: "Entra: a JWT-SVID is presented as a federated credential on an application or agent identity blueprint"
+    statement: >-
+      With Microsoft Entra, a SPIFFE workload obtains a credential by presenting a JWT-SVID as a
+      federated credential configured on an application or on an agent identity blueprint.
+    spec_ref: "Entra and cloud federation > provider table > Microsoft Entra"
+    spec_lines: [495, 495]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Against an Entra test tenant, present a JWT-SVID as the client assertion for a federated
+      credential and receive an Entra token; no client secret or certificate is configured on the
+      application.
+    security_critical: true
+  - id: "IDN-076"
+    title: "Delegation toward Entra uses the JWT-bearer on-behalf-of grant"
+    statement: >-
+      The Entra adapter performs delegation with Entra's on-behalf-of flow, which is a JWT-bearer
+      grant, and not with RFC 8693 token exchange.
+    spec_ref: "Entra and cloud federation > provider table > Microsoft Entra; adapter paragraph"
+    spec_lines: [495, 501]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Capture the adapter's delegation request to Entra: grant_type is the JWT-bearer grant with the
+      on-behalf-of parameters, and no RFC 8693 token-exchange request is sent.
+    security_critical: true
+  - id: "IDN-077"
+    title: "For Entra, SPIRE must issue RSA-signed (RS256) JWT-SVIDs"
+    statement: >-
+      Entra accepts RS256 only, so a deployment that federates with Entra must have SPIRE issue
+      RSA-signed JWT-SVIDs.
+    spec_ref: "Entra and cloud federation > provider table > Microsoft Entra > What to plan for"
+    spec_lines: [495, 495]
+    kind: deployment
+    components: [deployment, token-service]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      The deployment check for the Entra adapter fails when the SPIRE JWT signing key type is not
+      RSA, and passes when JWT-SVIDs carry alg RS256.
+    security_critical: false
+  - id: "IDN-078"
+    title: "Entra federation needs a public discovery endpoint"
+    statement: >-
+      Federation with Entra requires the issuer of the JWT-SVIDs to expose a public discovery
+      endpoint that Entra can reach.
+    spec_ref: "Entra and cloud federation > provider table > Microsoft Entra > What to plan for"
+    spec_lines: [495, 495]
+    kind: deployment
+    components: [deployment]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Fetch the SPIRE OIDC discovery document and its keys from outside the organisation's network;
+      both are served. The Entra deployment check fails when they are not publicly reachable.
+    security_critical: false
+  - id: "IDN-079"
+    title: "Entra allows twenty federated credentials per object"
+    statement: >-
+      Entra permits twenty federated credentials per object. The federation design must stay within
+      that limit on every application and agent identity blueprint it uses.
+    spec_ref: "Entra and cloud federation > provider table > Microsoft Entra > What to plan for"
+    spec_lines: [495, 495]
+    kind: limit
+    components: [token-service, deployment]
+    phase: "1"
+    edition: enterprise
+    tunables:
+      entraFederatedCredentialsPerObject: "Twenty"
+    verification: >-
+      Count the federated credentials the installer or adapter configures on each Entra object in the
+      reference deployment; none exceeds twenty.
+    security_critical: false
+    notes: "The limit is the provider's; entraFederatedCredentialsPerObject is a label of this register."
+  - id: "IDN-080"
+    title: "Entra offers no X.509 federation and no RFC 8693"
+    statement: >-
+      The Entra adapter does not depend on X.509 federation or on RFC 8693 token exchange, because
+      Entra provides neither.
+    spec_ref: "Entra and cloud federation > provider table > Microsoft Entra > What to plan for"
+    spec_lines: [495, 495]
+    kind: claim
+    components: [token-service]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the Entra adapter's requests in the conformance run: none presents an X.509-SVID as a
+      federated credential and none uses the RFC 8693 grant type.
+    security_critical: false
+  - id: "IDN-081"
+    title: "The Entra adapter names the target through the scope, not the resource parameter"
+    statement: >-
+      Entra rejects the resource parameter, so the Entra adapter identifies the target of a token
+      through the scope and never sends the resource parameter to Entra.
+    spec_ref: "Entra and cloud federation > provider table > Microsoft Entra > What to plan for"
+    spec_lines: [495, 495]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Capture the adapter's token requests to Entra: none contains a resource parameter, and the
+      scope names the intended target. The token returned has that target as its audience.
+    security_critical: true
+    notes: "This conflicts with the edge rule that requires the resource parameter when Entra is the authorization server; see IDN-Q13."
+  - id: "IDN-082"
+    title: "AWS: a JWT-SVID is exchanged at STS, or an X.509-SVID is used through IAM Roles Anywhere"
+    statement: >-
+      With AWS, a SPIFFE workload obtains a credential either by exchanging a JWT-SVID at AWS STS or
+      by presenting an X.509-SVID through IAM Roles Anywhere.
+    spec_ref: "Entra and cloud federation > provider table > AWS"
+    spec_lines: [496, 496]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      In an AWS test account obtain temporary credentials by each of the two paths from a SPIFFE
+      identity; no static access key is configured anywhere.
+    security_critical: true
+  - id: "IDN-083"
+    title: "AgentCore Identity can hold the credential vault on AWS"
+    statement: >-
+      On AWS, AgentCore Identity may serve as the store behind the credential vault.
+    spec_ref: "Entra and cloud federation > provider table > AWS > What to plan for"
+    spec_lines: [496, 496]
+    kind: interface
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      Configure the vault broker with the AgentCore Identity adapter and release a third-party access
+      token at egress for a granted call.
+    security_critical: false
+    notes: "The adapter itself is IDN-115."
+  - id: "IDN-084"
+    title: "Google Cloud: the Security Token Service (RFC 8693) with OIDC or X.509 federation"
+    statement: >-
+      With Google Cloud, a SPIFFE workload obtains a credential from Google's Security Token Service,
+      which implements RFC 8693, using OIDC federation or X.509 federation.
+    spec_ref: "Entra and cloud federation > provider table > Google Cloud"
+    spec_lines: [497, 497]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      In a Google Cloud test project exchange a JWT-SVID through OIDC federation, and an X.509-SVID
+      through X.509 federation, for a Google credential using an RFC 8693 request.
+    security_critical: true
+  - id: "IDN-085"
+    title: "Google's own agent identities are SPIFFE-based"
+    statement: >-
+      The design relies on Google's own agent identities being SPIFFE-based, so a Google agent
+      identity is handled as a SPIFFE ID.
+    spec_ref: "Entra and cloud federation > provider table > Google Cloud > What to plan for"
+    spec_lines: [497, 497]
+    kind: claim
+    components: [registry, token-service]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Register a Google agent identity and confirm the Registry stores and matches it as a SPIFFE ID
+      with no separate identifier format.
+    security_critical: false
+    notes: "A statement about a provider; it should be checked against the provider's current documentation before it is relied on."
+  - id: "IDN-086"
+    title: "Only the Token Service's SPIFFE IDs are federated with Entra"
+    statement: >-
+      Agents are not federated with Entra one credential each, because that does not scale. Only the
+      Token Service's SPIFFE IDs are configured as federated credentials, on a small set of
+      applications or agent identity blueprints.
+    spec_ref: "Entra and cloud federation > Entra at scale"
+    spec_lines: [499, 499]
+    kind: deployment
+    components: [token-service, deployment]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      List the federated credentials in the Entra tenant of the reference deployment: every subject
+      is a Token Service SPIFFE ID, and none is an agent's SPIFFE ID.
+    security_critical: true
+    notes: "The size of the 'small set' is not given."
+  - id: "IDN-087"
+    title: "The Token Service applies delegation, taint and approval rules before it calls Entra"
+    statement: >-
+      Before the Token Service calls Entra for a delegated token, it applies every delegation rule,
+      the taint rules and the approval rules. A request that fails any of them never reaches Entra.
+    spec_ref: "Entra and cloud federation > Entra at scale"
+    spec_lines: [499, 499]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Request an Entra-bound delegation that violates a delegation rule, one from a tainted tree
+      toward a sink that refuses taint, and one that lacks a required approval; each is refused and
+      the Entra fixture records no call.
+    security_critical: true
+    notes: "The taint and approval rules themselves arrive in later phases; the ordering obligation applies from the phase in which each rule exists."
+  - id: "IDN-088"
+    title: "The full actor chain and txn are kept in the receipt because Entra drops nested act claims"
+    statement: >-
+      Entra drops custom nested act claims, so an Entra-issued token cannot carry the delegation
+      chain. TatarusGate keeps the full actor chain and the txn in its own receipt for every such
+      delegation.
+    spec_ref: "Entra and cloud federation > Entra at scale"
+    spec_lines: [499, 499]
+    kind: behaviour
+    components: [token-service, receipt-wal, audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Perform a three-hop delegation that ends in an Entra on-behalf-of call and read the receipt: it
+      contains every actor in order and the txn, even though the Entra token contains neither.
+    security_critical: true
+  - id: "IDN-089"
+    title: "Where Conditional Access needs a policy per agent, each agent maps to its own Entra Agent ID"
+    statement: >-
+      Where a tenant's Conditional Access requires a separate policy for each agent, the Entra
+      adapter maps each agent to its own Entra Agent ID.
+    spec_ref: "Entra and cloud federation > Entra at scale"
+    spec_lines: [499, 499]
+    kind: behaviour
+    components: [token-service, registry]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Enable per-agent mapping for a tenant and delegate for two agents: the Entra sign-in logs show
+      two distinct Entra Agent IDs, and a Conditional Access policy on one does not affect the other.
+    security_critical: false
+  - id: "IDN-090"
+    title: "Delegation toward an IdP is one adapter per issuer"
+    statement: >-
+      Because identity providers exchange tokens differently, delegation toward an IdP is implemented
+      as one adapter for each issuer, selected by the issuer of the target.
+    spec_ref: "Entra and cloud federation > adapter paragraph"
+    spec_lines: [501, 501]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: both
+    verification: >-
+      Configure two issuers of different kinds and confirm each delegation request uses the grant its
+      adapter defines; a target whose issuer has no adapter is refused.
+    security_critical: true
+    notes: "The adapter interface is core; provider adapters follow the Enterprise column. See IDN-Q1."
+  - id: "IDN-091"
+    title: "Okta, Ping, AgentCore and Google adapters use RFC 8693 token exchange"
+    statement: >-
+      The delegation adapters for Okta, Ping, AgentCore and Google use RFC 8693 token exchange.
+    spec_ref: "Entra and cloud federation > adapter paragraph"
+    spec_lines: [501, 501]
+    kind: interface
+    components: [token-service]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      For each of the four issuers capture the adapter's delegation request and confirm the grant
+      type is urn:ietf:params:oauth:grant-type:token-exchange with subject and actor tokens.
+    security_critical: true
+    notes: "Ping appears in no roadmap phase; see IDN-Q14."
+  - id: "IDN-092"
+    title: "MCP single sign-on uses the identity-assertion grant"
+    statement: >-
+      Delegation for MCP single sign-on uses the identity-assertion grant.
+    spec_ref: "Entra and cloud federation > adapter paragraph"
+    spec_lines: [501, 501]
+    kind: interface
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run MCP single sign-on against an IdP that supports the identity-assertion grant and confirm
+      the access token for the MCP endpoint is obtained with that grant.
+    security_critical: true
+    notes: "The grant is an IETF draft (references, line 2753); its current revision should be checked when it is implemented."
+  - id: "IDN-093"
+    title: "Keycloak's delegation with an actor is a single-hop preview"
+    statement: >-
+      The design records that Keycloak's delegation with an actor is still a preview feature limited
+      to a single hop, so multi-hop delegation with an actor toward Keycloak is not claimed.
+    spec_ref: "Entra and cloud federation > adapter paragraph"
+    spec_lines: [501, 501]
+    kind: claim
+    components: [token-service, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The Keycloak adapter's documentation and conformance row state the single-hop limit, and the
+      Phase 1 Keycloak tests assert at most one hop of actor delegation at the IdP.
+    security_critical: false
+    notes: "No Keycloak version is given; see IDN-Q14."
+  - id: "IDN-094"
+    title: "The gateway is always the audience of the token it receives"
+    statement: >-
+      Every token the gateway accepts names the gateway as its audience. A token issued for any other
+      audience is refused.
+    spec_ref: "Entra and cloud federation > adapter paragraph"
+    spec_lines: [501, 501]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present a valid IdP token whose audience is a backend, and one whose audience is another
+      gateway deployment; both are refused (the audience-replay test of the Phase 1 exit gate).
+    security_critical: true
+  - id: "IDN-095"
+    title: "The gateway never forwards a token it receives"
+    statement: >-
+      The gateway never forwards a token it received to any other party. It obtains a new token for
+      the next audience instead.
+    spec_ref: "Entra and cloud federation > adapter paragraph"
+    spec_lines: [501, 501]
+    kind: invariant
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Record every outbound request of an enforcement point during the conformance run and confirm no
+      inbound token string appears in any of them (the confused-deputy test of the Phase 1 exit gate).
+    security_critical: true
+  - id: "IDN-096"
+    title: "WIMSE workload identity and proof tokens are deferred behind a feature flag"
+    statement: >-
+      Support for WIMSE workload identity and WIMSE proof tokens is deferred. Any such code is behind
+      a feature flag and is not part of the enforced behaviour of the planned releases.
+    spec_ref: "Entra and cloud federation > deferred items"
+    spec_lines: [503, 503]
+    kind: non_goal
+    components: [token-service, pep]
+    phase: "post-r2"
+    edition: n/a
+    verification: >-
+      With default flags, present a WIMSE proof token in place of the specified proof; it is not
+      accepted as proof of possession. The release checklist lists the flag as off.
+    security_critical: false
+    notes: "No flag name or target release is given; see IDN-Q11."
+  - id: "IDN-097"
+    title: "Message signatures between internal workloads, beyond the high-assurance proof, are deferred"
+    statement: >-
+      HTTP message signatures between workloads inside the organisation, other than the
+      high-assurance proof, are deferred behind a feature flag.
+    spec_ref: "Entra and cloud federation > deferred items"
+    spec_lines: [503, 503]
+    kind: non_goal
+    components: [pep, token-service]
+    phase: "post-r2"
+    edition: n/a
+    verification: >-
+      With default flags, no internal route requires or verifies an HTTP message signature except
+      where the high-assurance proof uses one; the release checklist lists the flag as off.
+    security_critical: false
+    notes: "The high-assurance proof is specified at line 672 and belongs to the delegation section's register. See IDN-Q11."
+  - id: "IDN-098"
+    title: "SPIFFE federation across trust domains for partners is deferred"
+    statement: >-
+      SPIFFE federation across trust domains for partner agents is deferred behind a feature flag. In
+      the planned releases a partner is identified by its signed Agent Card and OAuth client, not by
+      a federated SPIFFE identity.
+    spec_ref: "Identity and trust > principals table > Partner agent; Entra and cloud federation > deferred items"
+    spec_lines: [443, 503]
+    kind: non_goal
+    components: [pep, registry, deployment]
+    phase: "post-r2"
+    edition: n/a
+    verification: >-
+      With default flags, a connection that presents an SVID from a foreign trust domain is refused
+      on the workload listener and on partner routes.
+    security_critical: true
+    notes: "See IDN-Q11."
+  - id: "IDN-099"
+    title: "TatarusGate is an OAuth 2.1 resource server for every MCP endpoint it exposes"
+    statement: >-
+      For every MCP endpoint it exposes, TatarusGate acts as an OAuth 2.1 resource server: a request
+      without a valid access token is refused.
+    spec_ref: "MCP authorization > first paragraph"
+    spec_lines: [507, 507]
+    kind: interface
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call each exposed MCP endpoint with no token, an expired token and a token with a bad
+      signature; each is refused with 401 and a WWW-Authenticate challenge.
+    security_critical: true
+    notes: "The 401 and challenge follow OAuth 2.1 and RFC 9728; this section does not state the status code."
+  - id: "IDN-100"
+    title: "Protected resource metadata (RFC 9728) is published with a resource value fixed in configuration"
+    statement: >-
+      The gateway publishes protected resource metadata as RFC 9728 defines. The resource value in it
+      is fixed in configuration and is never derived from the request, such as from the Host header.
+    spec_ref: "MCP authorization > first paragraph"
+    spec_lines: [507, 507]
+    kind: interface
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Fetch the protected resource metadata with two different Host headers; the resource value is
+      identical in both responses and equals the configured value.
+    security_critical: true
+  - id: "IDN-101"
+    title: "The gateway requires the resource parameter (RFC 8707)"
+    statement: >-
+      The gateway requires that a client's token was requested with the resource parameter of RFC
+      8707 naming the gateway's resource. A token that is not bound to that resource is refused.
+    spec_ref: "MCP authorization > first paragraph"
+    spec_lines: [507, 507]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Obtain a token from the IdP without a resource parameter, and one with another resource, and
+      present each at an MCP endpoint; both are refused. A token requested with the gateway's
+      resource is accepted.
+    security_critical: true
+    notes: "Entra rejects the resource parameter; see IDN-Q13."
+  - id: "IDN-102"
+    title: "The gateway accepts only tokens issued for its own audience on MCP endpoints"
+    statement: >-
+      On its MCP endpoints the gateway accepts only access tokens whose audience is the gateway's own
+      resource.
+    spec_ref: "MCP authorization > first paragraph"
+    spec_lines: [507, 507]
+    kind: invariant
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present a token from the trusted IdP whose audience is another MCP server; it is refused
+      (audience-replay test).
+    security_critical: true
+  - id: "IDN-103"
+    title: "A client's token is never passed through to a backend"
+    statement: >-
+      The gateway never passes the token a client presented through to a backend MCP server or any
+      other upstream.
+    spec_ref: "MCP authorization > first paragraph"
+    spec_lines: [507, 507]
+    kind: invariant
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a tool through the gateway and inspect the request the backend fixture receives: the
+      Authorization header holds a TatarusGate delegation token for the backend's audience, and the
+      client's token appears nowhere.
+    security_critical: true
+  - id: "IDN-104"
+    title: "The enterprise IdP is the authorization server; the gateway registers no clients"
+    statement: >-
+      The enterprise IdP is the authorization server for MCP. The gateway does not register OAuth
+      clients itself and exposes no client registration service of its own.
+    spec_ref: "MCP authorization > second paragraph"
+    spec_lines: [509, 509]
+    kind: invariant
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      The protected resource metadata names the IdP as authorization server; a POST to any
+      registration path on the gateway is refused, and the gateway stores no client records.
+    security_critical: true
+  - id: "IDN-105"
+    title: "Each listener has an explicit list of accepted registration methods with no fallback"
+    statement: >-
+      Every listener is configured with an explicit list of the client registration methods it
+      accepts. A client registered by a method that is not on the list is refused, and the gateway
+      never falls back from one method to another.
+    spec_ref: "MCP authorization > second paragraph"
+    spec_lines: [509, 509]
+    kind: behaviour
+    components: [pep, pap]
+    phase: "1"
+    edition: core
+    verification: >-
+      Configure a listener to accept pre-registered clients only and present a token for a client
+      identified by a Client ID Metadata Document; it is refused. A listener with no list fails
+      configuration validation (the registration-spoofing test of the Phase 1 exit gate).
+    security_critical: true
+  - id: "IDN-106"
+    title: "Registration method 1: clients pre-registered with the IdP"
+    statement: >-
+      A listener can accept clients that were registered with the IdP in advance.
+    spec_ref: "MCP authorization > registration methods > item 1"
+    spec_lines: [511, 511]
+    kind: interface
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a listener that lists this method, a token for a client pre-registered at the IdP is
+      accepted.
+    security_critical: false
+  - id: "IDN-107"
+    title: "Registration method 2: Client ID Metadata Documents, where the IdP supports them"
+    statement: >-
+      A listener can accept clients identified by Client ID Metadata Documents, and only where the
+      IdP supports that method.
+    spec_ref: "MCP authorization > registration methods > item 2"
+    spec_lines: [513, 513]
+    kind: interface
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a listener that lists this method with an IdP that supports it, a token for a client whose
+      client_id is a metadata document URL is accepted; with an IdP that does not support it, the
+      configuration is rejected.
+    security_critical: true
+    notes: "Client ID Metadata Documents are an IETF draft (references, line 2753); check the current revision when implementing."
+  - id: "IDN-108"
+    title: "Dynamic client registration is off"
+    statement: >-
+      Dynamic client registration, which MCP revision 2026-07-28 deprecates, is off: the gateway does
+      not offer it to clients and does not accept it as a registration method.
+    spec_ref: "MCP authorization > registration methods > item 3"
+    spec_lines: [515, 515]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    tunables:
+      dynamicClientRegistration: "off"
+    verification: >-
+      On a default listener a token for a dynamically registered client is refused, and no
+      registration request is relayed to the IdP.
+    security_critical: true
+    notes: "Whether a listener may list the method at all is ambiguous; see IDN-Q12. dynamicClientRegistration is a label of this register."
+  - id: "IDN-109"
+    title: "The gateway removes the registration endpoint from the metadata it relays"
+    statement: >-
+      When the gateway relays authorization metadata to clients, it removes the dynamic client
+      registration endpoint from that metadata.
+    spec_ref: "MCP authorization > registration methods > item 3"
+    spec_lines: [515, 515]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Point the gateway at an IdP whose metadata contains registration_endpoint and fetch the
+      metadata through the gateway; the field is absent.
+    security_critical: true
+    notes: "Which metadata document is relayed is not stated; see IDN-Q12."
+  - id: "IDN-110"
+    title: "Single sign-on uses MCP's enterprise-managed authorization extension"
+    statement: >-
+      For single sign-on the gateway supports the enterprise-managed authorization extension of MCP.
+    spec_ref: "MCP authorization > last paragraph"
+    spec_lines: [517, 517]
+    kind: interface
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the extension's flow from an MCP client signed in at the enterprise IdP and reach an MCP
+      endpoint without a second interactive sign-in.
+    security_critical: false
+  - id: "IDN-111"
+    title: "The MCP client holds the user's refresh token and the IdP rotates it on every use"
+    statement: >-
+      The user's refresh token is held by the MCP client, not by the gateway, and the IdP is
+      configured to rotate it on every use.
+    spec_ref: "MCP authorization > last paragraph"
+    spec_lines: [517, 517]
+    kind: deployment
+    components: [deployment, docs]
+    phase: "1"
+    edition: core
+    verification: >-
+      In the reference IdP configuration refresh-token rotation is on for MCP clients: using a
+      refresh token returns a new one and the old one is refused on reuse.
+    security_critical: true
+  - id: "IDN-112"
+    title: "Third-party OAuth tokens and API keys never sit in an enforcement point or an agent"
+    statement: >-
+      OAuth tokens and API keys for SaaS and cloud backends are never stored in an enforcement point
+      and are never given to an agent.
+    spec_ref: "Third-party credentials > first paragraph"
+    spec_lines: [521, 521]
+    kind: invariant
+    components: [pep, egress, vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      Plant a canary third-party token in the vault, run a call that uses it, then search the agent's
+      inbound traffic, the enforcement point's disk and configuration, logs and traces for the
+      canary; it appears only in the egress request to the pinned origin.
+    security_critical: true
+  - id: "IDN-113"
+    title: "The egress contract is separate from storage: one broker interface in front of every vault"
+    statement: >-
+      The contract by which a credential is released at egress is separate from the storage behind
+      it. The egress enforcement point and the Token Service reach every vault backend through one
+      broker interface.
+    spec_ref: "Third-party credentials > first paragraph; External vault adapters come first"
+    spec_lines: [521, 523]
+    kind: interface
+    components: [vault, egress, token-service]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the same broker conformance suite against each vault adapter with no change to the egress
+      enforcement point or the Token Service; swapping the backend changes configuration only.
+    security_critical: false
+  - id: "IDN-114"
+    title: "External vault adapter: HashiCorp Vault or OpenBao"
+    statement: >-
+      The broker interface has an adapter for HashiCorp Vault or OpenBao, delivered before the native
+      vault.
+    spec_ref: "Third-party credentials > External vault adapters come first"
+    spec_lines: [523, 523]
+    kind: interface
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      The broker conformance suite passes against a HashiCorp Vault instance and against an OpenBao
+      instance.
+    security_critical: true
+    notes: "The text says 'In Phases 2 and 3'; the roadmap lists the adapters in Phase 2. See IDN-Q17."
+  - id: "IDN-115"
+    title: "External vault adapter: AWS AgentCore Identity"
+    statement: >-
+      The broker interface has an adapter for AWS AgentCore Identity, delivered before the native
+      vault.
+    spec_ref: "Third-party credentials > External vault adapters come first"
+    spec_lines: [523, 523]
+    kind: interface
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      The broker conformance suite passes against AWS AgentCore Identity in a test account.
+    security_critical: true
+    notes: "See IDN-Q1 for the edition and IDN-Q17 for the phase."
+  - id: "IDN-116"
+    title: "External vault adapter: the Entra token vault"
+    statement: >-
+      The broker interface has an adapter for the Entra token vault, delivered before the native
+      vault.
+    spec_ref: "Third-party credentials > External vault adapters come first"
+    spec_lines: [523, 523]
+    kind: interface
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      The broker conformance suite passes against the Entra token vault in a test tenant.
+    security_critical: true
+    notes: "See IDN-Q1 for the edition and IDN-Q17 for the phase."
+  - id: "IDN-117"
+    title: "External vault adapter: the Auth0 token vault"
+    statement: >-
+      The broker interface has an adapter for the Auth0 token vault, delivered before the native
+      vault.
+    spec_ref: "Third-party credentials > External vault adapters come first"
+    spec_lines: [523, 523]
+    kind: interface
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      The broker conformance suite passes against the Auth0 token vault in a test tenant.
+    security_critical: true
+    notes: "See IDN-Q17 for the phase."
+  - id: "IDN-118"
+    title: "No custom multi-tenant secret store is built on day one"
+    statement: >-
+      The product does not ship its own multi-tenant secret store before the native Token Vault of
+      Phase 4, because one built on day one would add attack surface for no gain. Until then
+      third-party credentials stay in a vault the customer already runs.
+    spec_ref: "Third-party credentials > External vault adapters come first"
+    spec_lines: [523, 523]
+    kind: non_goal
+    components: [vault]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      In builds before Phase 4, inspect the schemas of every TatarusGate store and confirm none holds
+      third-party OAuth tokens or API keys.
+    security_critical: true
+  - id: "IDN-119"
+    title: "The native Token Vault arrives in Phase 4 for standalone, air-gapped and Kubernetes-native installs"
+    statement: >-
+      The native Token Vault is delivered in Phase 4 and serves installs that are standalone,
+      air-gapped or Kubernetes-native, behind the same broker interface as the external adapters.
+    spec_ref: "Third-party credentials > The native Token Vault follows in Phase 4"
+    spec_lines: [525, 525]
+    kind: deployment
+    components: [vault]
+    phase: "4"
+    edition: core
+    verification: >-
+      Install the Phase 4 build with no external vault and no outbound network; the broker
+      conformance suite passes against the native Token Vault.
+    security_critical: false
+  - id: "IDN-120"
+    title: "The native Token Vault encrypts per tenant with keys wrapped by the key manager"
+    statement: >-
+      The native Token Vault encrypts stored credentials with a separate key for each tenant, and
+      each tenant key is wrapped by the key manager.
+    spec_ref: "Third-party credentials > The native Token Vault follows in Phase 4"
+    spec_lines: [525, 525]
+    kind: invariant
+    components: [vault, key-manager]
+    phase: "4"
+    edition: core
+    verification: >-
+      Store a credential for tenants A and B and read the database directly: both are ciphertext
+      under different data keys, each data key is stored only in wrapped form, and tenant A's key
+      does not decrypt tenant B's record. With the key manager unavailable no credential can be
+      released.
+    security_critical: true
+  - id: "IDN-121"
+    title: "The native Token Vault has no administrative read path"
+    statement: >-
+      The native Token Vault offers no interface, to an administrator or anyone else, that returns a
+      stored credential outside the egress release contract.
+    spec_ref: "Third-party credentials > The native Token Vault follows in Phase 4"
+    spec_lines: [525, 525]
+    kind: invariant
+    components: [vault, console, cli]
+    phase: "4"
+    edition: core
+    verification: >-
+      Enumerate the vault's API, CLI and console operations with the highest administrative role; no
+      operation returns a stored token or key in clear, and the only release path requires a valid
+      token or call handle from an egress enforcement point.
+    security_critical: true
+  - id: "IDN-122"
+    title: "Vault grants are keyed by user, client, agent, third-party resource and scope set"
+    statement: >-
+      A stored grant of third-party access is keyed by five values together: the user, the client,
+      the agent, the third-party resource and the scope set. A release request matches a grant only
+      when all five match.
+    spec_ref: "Third-party credentials > Grants are keyed"
+    spec_lines: [527, 527]
+    kind: interface
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      Store a grant and request release five times, each time changing exactly one of the five
+      values; all five are refused. The exact tuple is released.
+    security_critical: true
+  - id: "IDN-123"
+    title: "One consent does not serve another agent or another scope set"
+    statement: >-
+      A user's consent given for one agent and one scope set is not used to release a credential to a
+      different agent or for a different scope set.
+    spec_ref: "Third-party credentials > Grants are keyed"
+    spec_lines: [527, 527]
+    kind: invariant
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      User U consents for agent A with scope read. Agent B acting for U requests the same resource,
+      and agent A requests scope write; both are refused until U consents to each.
+    security_critical: true
+  - id: "IDN-124"
+    title: "Consent given in one application does not serve another client"
+    statement: >-
+      A user's consent given through one client application is not used to release a credential for
+      a call that arrives through a different client.
+    spec_ref: "Third-party credentials > Grants are keyed"
+    spec_lines: [527, 527]
+    kind: invariant
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      User U consents through client C1. The same user, agent, resource and scope arriving through
+      client C2 is refused release.
+    security_critical: true
+  - id: "IDN-125"
+    title: "An existing grant is never reused for a newly registered client without the user's consent"
+    statement: >-
+      When a client is newly registered, no grant that existed before is applied to it. The user must
+      consent again for that client.
+    spec_ref: "Third-party credentials > Grants are keyed"
+    spec_lines: [527, 527]
+    kind: behaviour
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a grant in place, register a new client, including one that reuses the name or redirect
+      URI of the consented client, and request release through it; the vault refuses and prompts for
+      consent.
+    security_critical: true
+  - id: "IDN-126"
+    title: "Only short-lived access tokens leave the vault"
+    statement: >-
+      The vault releases only short-lived access tokens. Refresh tokens and other long-lived
+      credentials it holds are never released.
+    spec_ref: "Third-party credentials > Only short-lived access tokens leave the vault"
+    spec_lines: [529, 529]
+    kind: invariant
+    components: [vault]
+    phase: "2"
+    edition: core
+    verification: >-
+      Store a refresh token and an access token for a grant and request release; the response holds
+      an access token with an expiry and never the refresh token, under every adapter.
+    security_critical: true
+    notes: "No maximum lifetime is given; see IDN-Q3."
+  - id: "IDN-127"
+    title: "The egress enforcement point injects credentials only toward origins pinned in the Registry"
+    statement: >-
+      The egress enforcement point attaches a released credential to a request only when the
+      destination is an origin pinned in the Registry for that credential's resource.
+    spec_ref: "Third-party credentials > Only short-lived access tokens leave the vault"
+    spec_lines: [529, 529]
+    kind: behaviour
+    components: [egress, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Direct a credentialed call to an origin that differs from the pinned one in host, in port and
+      in scheme; in each case the request leaves without the credential or is refused, and the
+      fixture at the unpinned origin never receives the token.
+    security_critical: true
+  - id: "IDN-128"
+    title: "Credential injection runs with redirects disabled"
+    statement: >-
+      A request that carries an injected credential does not follow redirects.
+    spec_ref: "Third-party credentials > Only short-lived access tokens leave the vault"
+    spec_lines: [529, 529]
+    kind: behaviour
+    components: [egress]
+    phase: "2"
+    edition: core
+    verification: >-
+      Have the pinned origin answer 302 to an attacker-controlled origin; the egress enforcement
+      point makes no second request and the attacker origin receives nothing.
+    security_critical: true
+  - id: "IDN-129"
+    title: "For a sandboxed server a credential is injected only against a call handle"
+    statement: >-
+      When the caller is a sandboxed server, the egress enforcement point injects a credential only
+      for a request that presents a valid call handle.
+    spec_ref: "Third-party credentials > Only short-lived access tokens leave the vault"
+    spec_lines: [529, 529]
+    kind: behaviour
+    components: [egress, vault, sandbox, shim]
+    phase: "3a"
+    edition: core
+    verification: >-
+      From a sandbox pod send an outbound request with no call handle, with an expired handle and
+      with a handle for another call; none receives a credential. A request with the valid handle
+      does.
+    security_critical: true
+  - id: "IDN-130"
+    title: "For a destructive tool the vault releases only against a verified approval over H"
+    statement: >-
+      For a call to a destructive tool, the vault releases a credential only when it is presented
+      with a verified approval over H, the digest of the canonical request the human approved.
+    spec_ref: "Third-party credentials > Approvals are checked at release too"
+    spec_lines: [531, 531]
+    kind: behaviour
+    components: [vault, egress, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Request release for a destructive tool with no approval, with an approval over a different H
+      and with an approval whose signature fails; all are refused. A verified approval over the
+      call's H is released.
+    security_critical: true
+    notes: "'Destructive tool' is not defined in the Terms table; see IDN-Q15."
+  - id: "IDN-131"
+    title: "For a held call the vault releases only against a verified approval over H"
+    statement: >-
+      For a call that was held for approval, the vault releases a credential only when it is
+      presented with a verified approval over H.
+    spec_ref: "Third-party credentials > Approvals are checked at release too"
+    spec_lines: [531, 531]
+    kind: behaviour
+    components: [vault, egress, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Hold a call, then request release without an approval and with an approval over another
+      request's H; both are refused. The verified approval over this call's H is released.
+    security_critical: true
+    notes: "How the vault learns that a call was held is not stated; see IDN-Q15."
+  - id: "IDN-132"
+    title: "For an external sink reached from a tainted tree holding sensitive data, release needs approval over H"
+    statement: >-
+      For a call to an external sink from a delegation tree that is tainted and holds sensitive data,
+      the vault releases a credential only against a verified approval over H.
+    spec_ref: "Third-party credentials > Approvals are checked at release too"
+    spec_lines: [531, 531]
+    kind: behaviour
+    components: [vault, egress, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Taint a tree, have it read sensitive data, then request release toward an external sink without
+      approval; it is refused. A tree that is tainted but holds no sensitive data, and one that holds
+      sensitive data but is not tainted, are not subject to this rule.
+    security_critical: true
+  - id: "IDN-133"
+    title: "Where the mint already used the approval, the token or call handle carries H and the vault releases against it"
+    statement: >-
+      When the Token Service has already consumed the approval at the mint, the delegation token or
+      the call handle it issued carries H. The vault then releases against the H in that token or
+      call handle and does not need the approval itself a second time.
+    spec_ref: "Third-party credentials > Approvals are checked at release too"
+    spec_lines: [531, 531]
+    kind: behaviour
+    components: [vault, token-service, egress]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Mint a token with an approval over H and request release for the matching request; it is
+      released. Alter one argument of the request so its digest differs from the H in the token; the
+      vault refuses.
+    security_critical: true
+    notes: "Comparing the carried H with the digest of the request being released is this register's reading of 'releases against that'."
+  - id: "IDN-134"
+    title: "The Token Service exchanges the caller's identity at the cloud's STS for a short-lived, scoped credential"
+    statement: >-
+      For calls to cloud APIs the Token Service exchanges the caller's identity at the cloud
+      provider's security token service and receives a short-lived, scoped credential for that call.
+    spec_ref: "Third-party credentials > Cloud APIs get brokered credentials"
+    spec_lines: [533, 533]
+    kind: behaviour
+    components: [token-service, egress]
+    phase: "1"
+    edition: both
+    verification: >-
+      Make a cloud API call through the gateway and inspect the provider's audit log: the credential
+      used was issued by the provider's STS for the caller's federated identity, with an expiry and a
+      scope narrower than the role's.
+    security_critical: true
+    notes: "The rule is core; the AWS and Google STS adapters are in the Enterprise column. See IDN-Q1."
+  - id: "IDN-135"
+    title: "No static cloud keys exist"
+    statement: >-
+      No static, long-lived cloud access key is configured in any TatarusGate component or handed to
+      any agent.
+    spec_ref: "Third-party credentials > Cloud APIs get brokered credentials"
+    spec_lines: [533, 533]
+    kind: invariant
+    components: [token-service, egress, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Scan the deployment's configuration, secrets and environment for long-lived cloud access keys
+      (for example AWS access key IDs with the AKIA prefix or Google service-account key files); none
+      is found, and the cloud accounts list no user keys for the gateway.
+    security_critical: true
+  - id: "IDN-136"
+    title: "The 60-second lifetime applies to tokens TatarusGate mints, not to provider credentials"
+    statement: >-
+      The 60-second maximum applies only to tokens that TatarusGate mints. A credential issued by a
+      provider can live longer: AWS STS issues nothing shorter than 15 minutes. The product does not
+      claim a 60-second bound on provider credentials.
+    spec_ref: "Third-party credentials > Cloud APIs get brokered credentials"
+    spec_lines: [533, 533]
+    kind: claim
+    components: [token-service, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The documentation of cloud brokering states the provider's minimum lifetime, and the AWS
+      adapter requests the shortest duration the provider allows (15 minutes).
+    security_critical: false
+    notes: "The 15-minute figure is a provider property and should be rechecked against current AWS documentation."
+  - id: "IDN-137"
+    title: "A provider credential never leaves the egress enforcement point or the vault adapter"
+    statement: >-
+      A provider-issued credential that can outlive 60 seconds stays inside the egress enforcement
+      point or the vault adapter. It is never returned to an agent, a sandbox or any other
+      component.
+    spec_ref: "Third-party credentials > Cloud APIs get brokered credentials"
+    spec_lines: [533, 533]
+    kind: invariant
+    components: [egress, vault]
+    phase: "1"
+    edition: core
+    verification: >-
+      Broker a cloud call with a canary session credential and search the responses to the agent,
+      inter-service traffic other than the provider call, logs, traces and receipts for the secret;
+      it appears nowhere.
+    security_critical: true
+  - id: "IDN-138"
+    title: "A provider credential is narrowed with a session policy where the provider allows"
+    statement: >-
+      Where the provider supports it, the brokered credential is narrowed with a session policy to
+      what the call needs.
+    spec_ref: "Third-party credentials > Cloud APIs get brokered credentials"
+    spec_lines: [533, 533]
+    kind: behaviour
+    components: [token-service, egress]
+    phase: "1"
+    edition: both
+    verification: >-
+      Capture the AWS AssumeRole-family request the adapter sends: it contains a session policy.
+      Using the resulting credential for an action the role allows but the session policy omits is
+      denied by the provider.
+    security_critical: true
+  - id: "IDN-139"
+    title: "The receipt records how long the provider will honour a brokered credential"
+    statement: >-
+      The receipt for a brokered cloud credential records how long the provider will honour that
+      credential.
+    spec_ref: "Third-party credentials > Cloud APIs get brokered credentials"
+    spec_lines: [533, 533]
+    kind: behaviour
+    components: [egress, token-service, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Broker a cloud call and read its receipt: it contains the provider's expiry or validity period
+      for the credential, and the value matches the provider's response.
+    security_critical: false
+  - id: "IDN-140"
+    title: "A kill stops the use of a provider credential at the gateway at once"
+    statement: >-
+      When a kill covers the tree or workload a provider credential was brokered for, the gateway
+      stops using that credential immediately, even though the credential has not expired.
+    spec_ref: "Third-party credentials > Cloud APIs get brokered credentials"
+    spec_lines: [533, 533]
+    kind: behaviour
+    components: [egress, revocation, vault]
+    phase: "1"
+    edition: core
+    verification: >-
+      Broker a 15-minute credential, kill the tree, then send a further call on that tree; the egress
+      enforcement point refuses it and the provider fixture receives no request after the kill.
+    security_critical: true
+  - id: "IDN-141"
+    title: "A killed provider credential stays valid at the provider until it expires"
+    statement: >-
+      After a kill, a provider-issued credential remains valid at the provider until its own expiry.
+      The design accepts this: it matters only if the enforcement point that holds the credential is
+      itself compromised.
+    spec_ref: "Third-party credentials > Cloud APIs get brokered credentials"
+    spec_lines: [533, 533]
+    kind: residual_risk
+    components: [egress, vault]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      The threat model and the kill runbook state that provider credentials outlive a kill by up to
+      their remaining lifetime and name a compromised egress enforcement point as the condition
+      under which that matters.
+    security_critical: true
+  - id: "IDN-142"
+    title: "Every credential injection writes a receipt"
+    statement: >-
+      Each time a credential is injected into an outbound request, a receipt is written for that
+      injection.
+    spec_ref: "Third-party credentials > Every injection writes a receipt"
+    spec_lines: [535, 535]
+    kind: behaviour
+    components: [egress, vault, audit-ledger]
+    phase: "2"
+    edition: core
+    verification: >-
+      Perform N credentialed egress calls and count injection receipts; there are exactly N, each
+      naming the grant, the origin and the token or call handle, and none containing the credential.
+    security_critical: true
+    notes: "The receipt's fields are not listed in this section; the fields in the verification are this register's reading."
+  - id: "IDN-143"
+    title: "Three independent signals end a user's trees: a pushed event, a poll and expiry"
+    statement: >-
+      A user's delegation trees, which can live up to 8 hours, must not keep running after the user
+      is terminated, and the gateway must not depend on being told. Three signals each end a user's
+      trees: an event pushed by the IdP, a poll of the session, and expiry.
+    spec_ref: "Session revocation from the IdP"
+    spec_lines: [539, 539]
+    kind: invariant
+    components: [revocation, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the identity-provider termination test of the Phase 1 exit gate three times, once with only
+      the push available, once with only introspection and once with neither; in every run the
+      terminated user's tree stops being renewed within the bound the adapter declares.
+    security_critical: true
+  - id: "IDN-144"
+    title: "Phase 1 ships the authenticated endpoint POST /v1/revocations/idp-events"
+    statement: >-
+      From Phase 1 the product exposes an authenticated endpoint, POST /v1/revocations/idp-events,
+      that receives revocation events from identity providers. A caller that does not authenticate
+      is refused.
+    spec_ref: "Session revocation from the IdP > first signal"
+    spec_lines: [539, 539]
+    kind: interface
+    components: [revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      POST a well-formed event to /v1/revocations/idp-events without credentials; it is refused and
+      nothing is written to the revocation list. The same event from an authenticated sender is
+      accepted.
+    security_critical: true
+    notes: "The authentication method and hosting component are not stated; see IDN-Q16."
+  - id: "IDN-145"
+    title: "The endpoint accepts signed session-revocation and user-deactivation events from Entra, Okta and SCIM hooks"
+    statement: >-
+      The endpoint accepts signed session-revocation events and signed user-deactivation events from
+      Entra, from Okta and from SCIM lifecycle hooks.
+    spec_ref: "Session revocation from the IdP > first signal"
+    spec_lines: [539, 539]
+    kind: interface
+    components: [revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Deliver a signed session-revocation and a signed user-deactivation fixture in each of the three
+      formats; each revokes the named user's trees. An event with a missing or invalid signature
+      revokes nothing.
+    security_critical: true
+    notes: "The specification says the endpoint accepts signed events; refusing unsigned ones is this register's reading. See IDN-Q1 for the edition and IDN-Q16 for the signature details."
+  - id: "IDN-146"
+    title: "The endpoint accepts security event tokens pushed over HTTP (RFC 8935)"
+    statement: >-
+      The endpoint accepts security event tokens delivered by HTTP push as RFC 8935 defines.
+    spec_ref: "Session revocation from the IdP > first signal"
+    spec_lines: [539, 539]
+    kind: interface
+    components: [revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Push a signed security event token for a session revocation in the RFC 8935 request format; the
+      endpoint answers as RFC 8935 specifies for success and the subject's trees are revoked. A token
+      with an invalid signature receives the RFC 8935 error response and revokes nothing.
+    security_critical: true
+  - id: "IDN-147"
+    title: "An accepted IdP event writes the sub to the revocation list at once"
+    statement: >-
+      On accepting an event, the endpoint writes the affected user's sub to the revocation list
+      immediately, without waiting for a batch, a poll or a human step.
+    spec_ref: "Session revocation from the IdP > first signal"
+    spec_lines: [539, 539]
+    kind: behaviour
+    components: [revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Deliver a deactivation event and read the revocation list as soon as the endpoint has answered:
+      the sub is present, and the next mint for any of that user's trees is refused.
+    security_critical: true
+    notes: "'At once' has no figure in this section; see IDN-Q8."
+  - id: "IDN-148"
+    title: "Where the IdP offers introspection (RFC 7662), each session with a live tree is checked every 60 seconds"
+    statement: >-
+      Where the IdP offers token introspection (RFC 7662), the Token Service checks every session
+      that has at least one live tree at the interval sessionCheckInterval, which is 60 seconds
+      (proposed).
+    spec_ref: "Session revocation from the IdP > second signal"
+    spec_lines: [539, 539]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    tunables:
+      sessionCheckInterval: "60 seconds (proposed)"
+    verification: >-
+      With an introspection-capable IdP fixture, hold a tree open for 10 minutes and count
+      introspection calls for its session: one arrives every 60 seconds. Make the fixture answer
+      inactive; the tree's next renewal is refused. A session with no live tree is not polled.
+    security_critical: true
+  - id: "IDN-149"
+    title: "Where the IdP offers neither signal, a tree is not renewed past the last edge access token's expiry"
+    statement: >-
+      Where the IdP offers neither pushed events nor introspection, a tree that a user started is not
+      renewed past the expiry of the last access token its session presented at the edge.
+    spec_ref: "Session revocation from the IdP > third signal"
+    spec_lines: [539, 539]
+    kind: behaviour
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      With an IdP that offers neither signal, present an access token that expires at T, start a tree
+      and request renewals; a renewal before T succeeds and every renewal after T is refused until
+      the session presents a newer access token at the edge.
+    security_critical: true
+  - id: "IDN-150"
+    title: "The expiry rule also applies when a session's checks fail or get no answer"
+    statement: >-
+      When the checks of a session fail or receive no answer, the same expiry rule applies to that
+      session: its user-started trees are not renewed past the expiry of the last access token the
+      session presented at the edge. A failed check is never treated as proof that the session is
+      alive.
+    spec_ref: "Session revocation from the IdP > third signal"
+    spec_lines: [539, 539]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make the introspection endpoint time out and return 5xx for a session whose last edge access
+      token expires at T; renewals after T are refused, and the receipt names the failed session
+      check.
+    security_critical: true
+    notes: "The number or duration of failures that triggers the rule is not stated; see IDN-Q8."
+  - id: "IDN-151"
+    title: "Each IdP adapter states its stale-session bound in the deployment record"
+    statement: >-
+      Every IdP adapter states, in the deployment record, the longest time a tree can keep running
+      after the user's session has ended, given the signals that IdP offers.
+    spec_ref: "Session revocation from the IdP > last sentences"
+    spec_lines: [539, 539]
+    kind: process
+    components: [token-service, docs, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Open the deployment record of the reference deployment: for each configured IdP adapter it
+      gives a stale-session bound, and the identity-provider termination test measures a value no
+      greater than that bound.
+    security_critical: false
+    notes: "The deployment record has no defined format; see IDN-Q18."
+  - id: "IDN-152"
+    title: "Managing Shared Signals streams and receiving events by polling follow after Release 2"
+    statement: >-
+      The planned releases do not manage Shared Signals streams and do not receive IdP events by
+      polling. Both follow after Release 2; until then events arrive only by push to the endpoint.
+    spec_ref: "Session revocation from the IdP > last sentences"
+    spec_lines: [539, 539]
+    kind: non_goal
+    components: [revocation]
+    phase: "post-r2"
+    edition: n/a
+    verification: >-
+      The Release 2 API surface has no operation that creates, updates or verifies a Shared Signals
+      stream and no poll-based event receiver; the documentation states both as later work.
+    security_critical: false

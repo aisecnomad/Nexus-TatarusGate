@@ -1,0 +1,2614 @@
+# Requirements register, file 16.
+# Source: TatarusGate architecture specification, converted markdown, lines 1872 to 1972
+# ("Key management": "The key manager", "Off the request path", "Key classes",
+# "No fleet-wide secrets on nodes", "When the key manager is unavailable", "Ceremony and break-glass").
+# Each requirement paraphrases one normative statement. spec_lines point into the converted markdown.
+# Line numbers quoted in notes and issues that fall outside 1872-1972 are cross-references, not sources.
+# These lines contain no reference to the Control matrix tab, the Configuration reference tab, the
+# Fork decision record tab or the Open questions; nothing is recorded under issues for them.
+schema_version: 1
+section: "Key management"
+prefix: "KEY"
+spec_lines: [1872, 1972]
+issues:
+  - id: "KEY-Q1"
+    description: >-
+      Line 1908 says the Token Vault and content stores hold "Unwrapped data keys" in memory for 15
+      minutes, and line 1954 keeps releases and reads working "on cached data keys". Line 230
+      (deployment principles) says "data keys are cached wrapped". A wrapped data key cannot be used
+      without calling the key manager to unwrap it, which would put the key manager on the request
+      path and contradict lines 230 and 1902.
+    spec_lines: [1908, 1954]
+    impact: >-
+      An implementer cannot decide whether a service caches the plaintext data key (which survives a
+      key-manager outage for 15 minutes and exposes plaintext keys to a memory dump) or the wrapped
+      form (which does not survive an outage at all). This register follows lines 1908 and 1954:
+      plaintext data keys are cached in memory for at most 15 minutes.
+  - id: "KEY-Q2"
+    description: >-
+      Line 1963 requires three of five custodians for administrative operations on the module. Line
+      1967 lets two custodians and the incident commander replace the issuer key, and Operations
+      (line 2419) gives a tenant re-key to "two key custodians and platform security". Replacing a
+      root key is an administrative operation on the module. Line 2407 forbids the incident
+      commander from being the second signer on their own action and line 2408 forbids a custodian
+      from being a platform administrator, so the incident commander is not stated to be a custodian.
+    spec_lines: [1963, 1969]
+    impact: >-
+      The quorum policy programmed into the module cannot be fixed: either a strict 3-of-5 (in which
+      case the emergency procedures need a third custodian and the 1-hour target must assume one is
+      reachable), or a separate break-glass policy of two custodians plus a named non-custodian role
+      for the two re-key operations. The second lowers the collusion threshold on the issuer key from
+      three to two custodians. This register records both statements as written.
+  - id: "KEY-Q3"
+    description: >-
+      Working keys are "valid for 12 hours" (lines 1906, 1907) and rotated "every 12 hours" (lines
+      1919, 1924), with no renewal point before expiry. Line 1952 says minting continues "up to 12
+      hours" after the key manager is lost, and line 1959 claims a failed renewal alerts "hours
+      before any service is affected". If a replica renews only at expiry, an outage that starts just
+      before the renewal stops that replica's mints within minutes. The same applies to data keys:
+      line 1954 gives "15 minutes" without "up to", and Operations (line 2422) says nothing stops for
+      15 minutes, but a data key cached 14 minutes before the outage has 1 minute left.
+    spec_lines: [1906, 1959]
+    impact: >-
+      The renewal lead time (for example renew at half-life, as line 1917 states for SVIDs), the
+      overlap between an old and a new working key, and the stagger between replicas all have to be
+      invented. Without them the "hours before" claim and the 15-minute outage runbook target (line
+      2422) cannot be tested, and the minimum guaranteed survival of an outage is zero.
+  - id: "KEY-Q4"
+    description: >-
+      Line 1898 requires keys to be available in at least three availability zones and replicated to
+      a second region, for every choice of key manager. Line 1885 allows "a pair of network HSMs" for
+      on-premises and air-gapped deployments. Two modules cannot be present in three zones, and line
+      1892 separately wants backups wrapped to "a second module".
+    spec_lines: [1885, 1898]
+    impact: >-
+      The minimum number of HSMs in an on-premises or air-gapped deployment cannot be stated (two,
+      three, or a pair per site across two sites), nor whether the PKCS#11 or KMIP service or the
+      modules must span the zones. An air-gapped single-site install cannot meet line 1898 as written
+      and no exception is defined for it.
+  - id: "KEY-Q5"
+    description: >-
+      Line 1923 puts the signer roots for policy bundles, Registry grants and AgentBOMs on "the
+      signers' own hardware tokens". Line 1957 says new bundles cannot be signed during an outage
+      "where a signer's key is in the module", which presumes some signer keys live in the key
+      manager. The section does not say which signers those are.
+    spec_lines: [1923, 1957]
+    impact: >-
+      An implementer cannot decide whether any bundle, grant or AgentBOM signing key is permitted in
+      the key manager (for example an automated pipeline signer), which workload identity would be
+      allowed to use it under the one-identity-per-key rule, or whether a key-manager outage blocks
+      emergency policy publication.
+  - id: "KEY-Q6"
+    description: >-
+      When the key manager has been unavailable past the end of an epoch, receipts "fall back to a
+      node-local key and are flagged" (line 1955). The section does not say how the node-local key is
+      generated, how long it lives, whether it is ever escrowed, or how an auditor verifies an
+      argument hash made with it, given that line 1944 has the auditor ask the key manager to
+      re-derive a key and a node-local key cannot be re-derived there. The name and place of the flag
+      in the receipt are not given.
+    spec_lines: [1944, 1955]
+    impact: >-
+      Receipts written during a long outage may be permanently unverifiable at the argument level,
+      or verifiable only if the node-local key is retained somewhere the section does not name. The
+      receipt schema field for the flag has to be invented.
+  - id: "KEY-Q7"
+    description: >-
+      A node audit key is valid for "the life of the node, 30 days at most" (lines 1909, 1921). The
+      section does not say what happens to a node that reaches 30 days: whether it enrols a new key
+      in place, restarts, or stops serving. Enrolment itself is described only as "enrolled at
+      start-up against its SVID"; line 220 says the Audit Ledger enrols node audit keys while line
+      1936 says the Revocation service distributes the list of enrolled node keys, and no interface
+      between the two is given here.
+    spec_lines: [1909, 1936]
+    impact: >-
+      The behaviour at the 30-day limit, the enrolment protocol (who verifies the SVID, what is
+      signed, how the entry reaches the distributed list and how fast), and whether a node may write
+      security state before its key appears on the list all have to be chosen by the implementer.
+  - id: "KEY-Q8"
+    description: >-
+      Use of a root key "by an unexpected identity, or at an unexpected rate, pages security" (line
+      1896). Under the one-identity-per-key rule (line 1894) a use by another identity should be
+      refused by the module, so it is unclear whether the page fires on refused attempts, on
+      successful use, or both. No baseline or threshold defines an unexpected rate.
+    spec_lines: [1894, 1896]
+    impact: >-
+      The alert rules cannot be written or tested without an expected rate per key (for example one
+      certification per replica per 12 hours for the issuer key) and a decision on whether denied
+      attempts count.
+  - id: "KEY-Q9"
+    description: >-
+      The evaluation software key store is "labelled non-production, and the platform refuses
+      high-impact routes on it" (line 1886). The section does not say where the label lives, which
+      component reads it, whether it is authenticated, or what status code and reason a refused
+      high-impact call receives.
+    spec_lines: [1886, 1886]
+    impact: >-
+      The refusal cannot be given a stable reason string or status code, and a deployment could
+      defeat the rule by omitting the label unless the implementer makes "software key store" the
+      default assumption for any key manager that does not prove otherwise.
+  - id: "KEY-Q10"
+    description: >-
+      Hash and session keys are derived "with HKDF" per node or pool and per "24-hour epoch" (lines
+      1925, 1926, 1944), and the approval code key is "derived per tenant and per day" (line 1927).
+      The hash function, salt and info layout, the epoch boundary (UTC midnight or a rolling origin),
+      and the derivation function and master location for the approval code key are not stated. Line
+      1927 says "Token Service only" without saying whether the per-tenant master sits in the key
+      manager. The "one session lifetime" for which the previous session key is kept (line 1926) has
+      no figure in this section.
+    spec_lines: [1925, 1944]
+    impact: >-
+      Two implementations (the fork and the Envoy servers, or a gateway and an auditor's tool) would
+      derive different keys from the same master. The derivation context string and the epoch
+      boundary must be fixed in an interface document before receipts or sealed session identifiers
+      can be verified across replicas.
+  - id: "KEY-Q11"
+    description: >-
+      If the revocation and freshness keys are exposed, the list is re-signed under a new key and
+      every node resyncs in full, and "nodes go stale meanwhile" (line 1924). Line 1911 has verifiers
+      pin the roots. The section does not say how a node learns and trusts the new revocation root
+      when the stream that would carry it is the thing that was compromised, and gives no time target
+      for this recovery, unlike the 1-hour targets for the issuer and tenant keys.
+    spec_lines: [1911, 1924]
+    impact: >-
+      A revocation-root compromise stops high-impact work fleet-wide for an unbounded time. The
+      channel that delivers the new pin (a signed bundle, a restart with new configuration, or a
+      pre-published next key as for the issuer) has to be designed, and no runbook row in Operations
+      covers it.
+  - id: "KEY-Q12"
+    description: >-
+      Line 1971 says the emergency re-key and the node-compromise procedure are exercised "on a
+      schedule" without a figure. Line 1946 fixes the node-compromise rehearsal at every quarter.
+      The cadence for the emergency re-key appears only in Operations (line 2449: twice a year, with
+      the tenant re-key). The 15-minute re-signing target is "to be confirmed by measurement at the
+      Phase 1 exit" (line 1946), so it is provisional.
+    spec_lines: [1946, 1971]
+    impact: >-
+      A conformance check on this section alone cannot fail a deployment for rehearsing the emergency
+      re-key too rarely; the figure has to be taken from Operations. The 15-minute figure cannot be a
+      release gate until Phase 1 publishes the measured time.
+  - id: "KEY-Q13"
+    description: >-
+      The section assigns no roadmap phase to any key class. The classes belong to components the
+      roadmap delivers in different phases: working keys and per-node keys in Phase 1, signer roots
+      and the Registry in Phase 2, approval keys in Phase 3a, the native Token Vault in Phase 4, the
+      watch-list store in Phase 5. The Agent Card signing key and the legacy session keys have no
+      roadmap entry at all. The editions table (line 96) puts Merkle-countersigned checkpoints in
+      Enterprise, while line 1922 lists the ledger checkpoint key with no edition.
+    spec_lines: [1915, 1930]
+    impact: >-
+      The phase in which each key class must exist, and whether the checkpoint key is needed in a
+      Core install, are inferred. This register assigns each key class the phase of the component
+      that uses it, puts the Agent Card key and the session keys in the earliest phase that has the
+      Registry and per-node keys respectively, and marks the checkpoint key enterprise.
+  - id: "KEY-Q14"
+    description: >-
+      Watch-list store keys rotate "per retention period" under "the control room's quorum" (line
+      1930). The retention period is set by compliance per jurisdiction with a proposed default of
+      five years (line 1388), and line 1390 says keys "rotate per period" so that destroying a
+      period's key erases its events. If the rotation period equals the whole retention period,
+      destroying one key erases up to five years of events at once and no event can be erased on
+      time without erasing younger ones. The size and membership of the control room's quorum are
+      not stated anywhere.
+    spec_lines: [1930, 1930]
+    impact: >-
+      The rotation period of the watch-list keys (a sub-period of retention such as a month, or the
+      retention period itself) and the quorum policy the key manager enforces for them cannot be
+      configured without a decision from compliance.
+requirements:
+  - id: "KEY-001"
+    title: "Every long-lived key has a named owner and a rotation rule"
+    statement: >-
+      Long-lived keys exist in only a small, enumerated set of places, and every long-lived key has
+      a named owner and a stated rotation rule. A long-lived key that appears in a deployment without
+      an entry giving its custody, owner and rotation rule is a defect.
+    spec_ref: "Key management > introduction"
+    spec_lines: [1874, 1874]
+    kind: process
+    components: [key-manager, operations, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      Enumerate every key in the key manager and every long-lived key referenced by configuration in
+      the reference deployment; for each, find a key-inventory entry naming its custody, owner and
+      rotation rule. Any key without an entry fails the check.
+    security_critical: true
+  - id: "KEY-002"
+    title: "No key that guards the whole fleet is held in the memory of a traffic-handling node"
+    statement: >-
+      A node that handles traffic never holds in memory a key whose compromise would affect the
+      whole fleet. Keys with fleet-wide effect stay outside enforcement points.
+    spec_ref: "Key management > introduction"
+    spec_lines: [1874, 1874]
+    kind: invariant
+    components: [pep, engine, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Dump the process memory and mounted secrets of a gateway and of a boundary sidecar under load
+      and search for every root key, tenant master key and working signing key of the trust services.
+      None is present; only the node's own audit key, its SVID key and its derived per-node or
+      per-pool epoch keys are found.
+    security_critical: true
+  - id: "KEY-003"
+    title: "The key manager holds the root keys"
+    statement: >-
+      The root keys from which every other signing and encryption key takes its authority are held
+      in the key manager and nowhere else.
+    spec_ref: "Key management > introduction"
+    spec_lines: [1874, 1874]
+    kind: invariant
+    components: [key-manager]
+    phase: "0"
+    edition: core
+    verification: >-
+      List the root keys (issuer, revocation, freshness, tenant key-encryption, ledger checkpoint,
+      Agent Card signing, watch-list store, tenant hash and session masters) and confirm each
+      resolves to a key handle in the key manager; search configuration, secrets stores and container
+      images for private key material of any of them and find none.
+    security_critical: true
+  - id: "KEY-004"
+    title: "The request path works only from short-lived keys derived from the roots"
+    statement: >-
+      Every key used while a request is being handled is short-lived and takes its authority from a
+      root held in the key manager, by certification, wrapping or derivation. No request-path
+      operation uses a root key directly.
+    spec_ref: "Key management > introduction"
+    spec_lines: [1874, 1874]
+    kind: invariant
+    components: [token-service, revocation, vault, pep, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Drive requests through the reference deployment while recording the key manager's operation
+      log. The log shows certification, wrap, unwrap and derive operations at renewal times only and
+      no operation correlated one-to-one with requests; every signature and decryption on the request
+      path traces to a key with a bounded validity.
+    security_critical: true
+  - id: "KEY-005"
+    title: "The key manager is an HSM validated to FIPS 140-3 Level 3 or a managed service backed by one"
+    statement: >-
+      A production deployment uses as its key manager a hardware security module validated to FIPS
+      140-3 Level 3, or a managed service that is backed by such a module.
+    spec_ref: "Key management > The key manager"
+    spec_lines: [1878, 1878]
+    kind: deployment
+    components: [key-manager, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Read the deployment record, take the module certificate number it names and look it up in the
+      validation programme's public list; the entry shows FIPS 140-3 at Level 3 and is active, or a
+      dated exception is recorded as the specification allows for FIPS 140-2 Level 3.
+    security_critical: true
+  - id: "KEY-006"
+    title: "TatarusGate consumes a key manager and does not build one"
+    statement: >-
+      The key manager is a component that a deployment supplies and TatarusGate consumes. Building
+      a hardware-backed key manager is outside the product's scope.
+    spec_ref: "Key management > The key manager"
+    spec_lines: [1878, 1878]
+    kind: non_goal
+    components: [key-manager]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the source tree and release artifacts: they contain adapters to external key managers
+      and an evaluation software key store labelled non-production, and no component presented as a
+      production key manager.
+    security_critical: false
+  - id: "KEY-007"
+    title: "On AWS the key manager is AWS KMS"
+    statement: >-
+      A deployment on AWS uses AWS KMS as its key manager.
+    spec_ref: "Key management > The key manager > table row AWS"
+    spec_lines: [1882, 1882]
+    kind: deployment
+    components: [key-manager, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the key-manager conformance suite (non-exportable root generation, per-identity key use,
+      certification of a working key, wrap and unwrap, derive, operation logging) against the AWS KMS
+      adapter in an AWS account; every case passes.
+    security_critical: false
+  - id: "KEY-008"
+    title: "On AWS a tenant that requires single-tenant hardware gets a custom key store on CloudHSM"
+    statement: >-
+      Where a tenant of an AWS deployment requires single-tenant hardware, that tenant's keys are
+      held in an AWS KMS custom key store backed by CloudHSM.
+    spec_ref: "Key management > The key manager > table row AWS"
+    spec_lines: [1882, 1882]
+    kind: deployment
+    components: [key-manager, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Configure a tenant as requiring single-tenant hardware, create its key-encryption key, and read
+      the key's metadata from AWS KMS; its origin is the CloudHSM custom key store and not the shared
+      KMS key store.
+    security_critical: false
+  - id: "KEY-009"
+    title: "On Azure the key manager is Azure Key Vault Managed HSM"
+    statement: >-
+      A deployment on Azure uses Azure Key Vault Managed HSM as its key manager.
+    spec_ref: "Key management > The key manager > table row Azure"
+    spec_lines: [1883, 1883]
+    kind: deployment
+    components: [key-manager, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the key-manager conformance suite against the Azure adapter pointed at a Managed HSM
+      instance; every case passes, and the adapter refuses to start against a standard or premium
+      Key Vault that is not a Managed HSM.
+    security_critical: false
+  - id: "KEY-010"
+    title: "On Google Cloud the key manager is Cloud KMS at the HSM protection level"
+    statement: >-
+      A deployment on Google Cloud uses Cloud KMS with keys at the HSM protection level as its key
+      manager.
+    spec_ref: "Key management > The key manager > table row Google Cloud"
+    spec_lines: [1884, 1884]
+    kind: deployment
+    components: [key-manager, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the key-manager conformance suite against the Google Cloud adapter; every case passes, and
+      each root key's metadata reports protection level HSM. A key at the software protection level
+      is rejected by the adapter's start-up check.
+    security_critical: false
+  - id: "KEY-011"
+    title: "On-premises and air-gapped deployments use a pair of network HSMs behind PKCS#11 or KMIP"
+    statement: >-
+      An on-premises or air-gapped deployment uses as its key manager a pair of network hardware
+      security modules reached through a PKCS#11 or KMIP service.
+    spec_ref: "Key management > The key manager > table row On-premises and air-gapped"
+    spec_lines: [1885, 1885]
+    kind: deployment
+    components: [key-manager, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the key-manager conformance suite once through the PKCS#11 adapter and once through the
+      KMIP adapter against two network HSMs (or their vendor simulators in CI); every case passes,
+      and the suite still passes with either one of the two modules disconnected.
+    security_critical: false
+    notes: "A pair of modules conflicts with the three-zone rule on line 1898; see issue KEY-Q4."
+  - id: "KEY-012"
+    title: "The evaluation key manager is a software key store labelled non-production"
+    statement: >-
+      For evaluation a deployment may use a software key store in place of a hardware-backed key
+      manager. That key store is labelled non-production.
+    spec_ref: "Key management > The key manager > table row Evaluation"
+    spec_lines: [1886, 1886]
+    kind: deployment
+    components: [key-manager, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Start the platform with the software key store and read its status endpoint, start-up log and
+      the deployment record it emits; each states that the key manager is a non-production software
+      key store.
+    security_critical: true
+  - id: "KEY-013"
+    title: "High-impact routes are refused when the key manager is the software key store"
+    statement: >-
+      A platform whose key manager is the evaluation software key store refuses every call on a
+      high-impact route (code execution, financial transaction, production filesystem, production
+      database or external sink).
+    spec_ref: "Key management > The key manager > table row Evaluation"
+    spec_lines: [1886, 1886]
+    kind: behaviour
+    components: [engine, pep, key-manager]
+    phase: "0"
+    edition: core
+    verification: >-
+      Start the platform with the software key store, send a call to a tool registered in each of the
+      five high-impact action classes with otherwise valid identity, policy and approval, and observe
+      a refusal and a receipt for each; the same calls on a non-high-impact route are served.
+    security_critical: true
+    notes: "The status code and reason string of the refusal are not specified; see issue KEY-Q9."
+  - id: "KEY-014"
+    title: "The deployment record names the key manager product, module certificate and validated level"
+    statement: >-
+      The deployment record names the key manager product in use, the certificate of its
+      cryptographic module and the level to which that module is validated.
+    spec_ref: "Key management > The key manager"
+    spec_lines: [1888, 1888]
+    kind: process
+    components: [deployment, key-manager, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      Open the deployment record of the reference deployment and find three populated fields for the
+      key manager: product, module certificate identifier and validated level. A record with any of
+      the three empty fails the deployment check.
+    security_critical: false
+  - id: "KEY-015"
+    title: "A module holding only FIPS 140-2 Level 3 is recorded as an exception with an expiry"
+    statement: >-
+      Where the key manager's module holds FIPS 140-2 Level 3 and its FIPS 140-3 validation is still
+      pending, the deployment record states this as an exception and gives the exception an expiry
+      date.
+    spec_ref: "Key management > The key manager"
+    spec_lines: [1888, 1888]
+    kind: process
+    components: [deployment, key-manager, docs]
+    phase: "0"
+    edition: core
+    verification: >-
+      Give the deployment check a record whose module is FIPS 140-2 Level 3: it passes only when an
+      exception entry with an expiry date is present, fails when the entry or its expiry is missing,
+      and fails once the expiry date has passed.
+    security_critical: false
+    notes: "Line 2650 lists review of key managers still validated under FIPS 140-2 as a recurring check."
+  - id: "KEY-016"
+    title: "Root keys are generated inside the module and cannot be exported"
+    statement: >-
+      Every root key is generated inside the key manager's module and is created non-exportable. No
+      root key is imported from outside the module, and no operation returns root key material in
+      the clear.
+    spec_ref: "Key management > The key manager > four requirements > 1"
+    spec_lines: [1892, 1892]
+    kind: invariant
+    components: [key-manager]
+    phase: "0"
+    edition: core
+    verification: >-
+      Read each root key's attributes from the module: origin is internal generation and the
+      extractable or exportable attribute is false. Attempt an export or plaintext read of each root
+      with the highest-privilege credential available to the platform; every attempt is refused and
+      logged.
+    security_critical: true
+  - id: "KEY-017"
+    title: "Root key backups are wrapped to a second module under the custodian quorum"
+    statement: >-
+      A backup of a root key leaves the module only wrapped to a second module, and making one
+      requires the custodian quorum.
+    spec_ref: "Key management > The key manager > four requirements > 1"
+    spec_lines: [1892, 1892]
+    kind: process
+    components: [key-manager, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Attempt a backup with fewer custodians than the quorum: the module refuses. Perform one with
+      the quorum: the output is a blob encrypted to the second module's wrapping key, it cannot be
+      unwrapped outside that module, and the operation appears in the module log with the custodians
+      who authorised it.
+    security_critical: true
+  - id: "KEY-018"
+    title: "Each key in the key manager is usable by exactly one workload identity"
+    statement: >-
+      The key manager's access policy lets each key be used by one workload identity only. A request
+      to use a key from any other identity is refused.
+    spec_ref: "Key management > The key manager > four requirements > 2"
+    spec_lines: [1894, 1894]
+    kind: invariant
+    components: [key-manager]
+    phase: "0"
+    edition: core
+    verification: >-
+      Export the key manager's access policy and confirm that every key lists exactly one workload
+      identity with use rights. From a workload holding a different identity, request a sign, unwrap
+      or derive on each key; every request is refused.
+    security_critical: true
+    notes: "Line 2001 restates this as one workload identity per key with every use logged."
+  - id: "KEY-019"
+    title: "The Token Service issuer key answers only to the Token Service"
+    statement: >-
+      The only workload identity allowed to use the Token Service issuer key in the key manager is
+      the Token Service.
+    spec_ref: "Key management > The key manager > four requirements > 2"
+    spec_lines: [1894, 1894]
+    kind: invariant
+    components: [key-manager, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Ask the key manager to certify a working key under the issuer key from the Revocation service
+      identity, from an enforcement point identity and from an operator credential; all three are
+      refused. The same request from the Token Service identity succeeds.
+    security_critical: true
+  - id: "KEY-020"
+    title: "The revocation and freshness keys answer only to the Revocation service"
+    statement: >-
+      The only workload identity allowed to use the revocation key and the freshness key in the key
+      manager is the Revocation service.
+    spec_ref: "Key management > The key manager > four requirements > 2; Key classes > Revocation and freshness keys > Custody"
+    spec_lines: [1894, 1924]
+    kind: invariant
+    components: [key-manager, revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Ask the key manager to use the revocation key and the freshness key from the Token Service
+      identity, from an enforcement point identity and from an operator credential; every request is
+      refused. The same requests from the Revocation service identity succeed.
+    security_critical: true
+    notes: "Stated on line 1894 and again in the custody cell on line 1924."
+  - id: "KEY-021"
+    title: "The controller can use none of the issuer, revocation or freshness keys"
+    statement: >-
+      The controller's workload identity has no right to use the issuer key, the revocation key or
+      the freshness key in the key manager.
+    spec_ref: "Key management > The key manager > four requirements > 2"
+    spec_lines: [1894, 1894]
+    kind: invariant
+    components: [key-manager, controller]
+    phase: "0"
+    edition: core
+    verification: >-
+      From a workload holding the controller's identity, request a sign or certify operation on the
+      issuer key, the revocation key and the freshness key; all are refused and each refusal is
+      logged in the module log.
+    security_critical: true
+  - id: "KEY-022"
+    title: "Every key manager operation is logged in the module's own log and in the Audit Ledger"
+    statement: >-
+      Every operation performed on the key manager is recorded twice: once in the module's own log
+      and once in the Audit Ledger.
+    spec_ref: "Key management > The key manager > four requirements > 3"
+    spec_lines: [1896, 1896]
+    kind: behaviour
+    components: [key-manager, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Perform a certification, an unwrap, a derivation and a refused request. For each, find one
+      matching entry in the module's log and one in the Audit Ledger with the same key, operation,
+      caller identity and time; a reconciliation job reports zero operations present in one log and
+      absent from the other.
+    security_critical: true
+  - id: "KEY-023"
+    title: "Use of a root key by an unexpected identity pages security"
+    statement: >-
+      When a root key is used, or its use is attempted, by an identity other than the one expected
+      for that key, security is paged.
+    spec_ref: "Key management > The key manager > four requirements > 3"
+    spec_lines: [1896, 1896]
+    kind: behaviour
+    components: [key-manager, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inject a module-log event in which the issuer key is used by an identity that is not the Token
+      Service; a page reaches the security on-call rotation and names the key and the identity.
+    security_critical: true
+    notes: "Whether refused attempts page is not stated; see issue KEY-Q8."
+  - id: "KEY-024"
+    title: "Use of a root key at an unexpected rate pages security"
+    statement: >-
+      When a root key is used at a rate that departs from the rate expected for it, security is
+      paged.
+    spec_ref: "Key management > The key manager > four requirements > 3"
+    spec_lines: [1896, 1896]
+    kind: behaviour
+    components: [key-manager, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      From the Token Service identity, request certifications under the issuer key at a multiple of
+      the configured expected rate; a page reaches the security on-call rotation and names the key
+      and the observed rate.
+    security_critical: true
+    notes: "No expected rate or threshold is given; see issue KEY-Q8."
+  - id: "KEY-025"
+    title: "Keys in the key manager are available in at least three availability zones"
+    statement: >-
+      The key manager makes its keys available in at least three availability zones.
+    spec_ref: "Key management > The key manager > four requirements > 4"
+    spec_lines: [1898, 1898]
+    kind: deployment
+    components: [key-manager, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      In the reference deployment, block the key manager endpoints of one availability zone, then of
+      a second; after each, a working-key certification and a data-key unwrap still succeed. The
+      deployment record lists at least three zones for the key manager.
+    security_critical: false
+  - id: "KEY-026"
+    title: "Keys in the key manager are replicated to a second region for recovery"
+    statement: >-
+      The key manager replicates its keys to a second region so that they can be recovered there.
+    spec_ref: "Key management > The key manager > four requirements > 4"
+    spec_lines: [1898, 1898]
+    kind: deployment
+    components: [key-manager, deployment]
+    phase: "0"
+    edition: core
+    verification: >-
+      Make the primary region's key manager unreachable and repoint the trust services at the second
+      region's replica; a working key is certified under the same issuer root and a data key wrapped
+      before the failure is unwrapped.
+    security_critical: false
+    notes: "Line 2291 lists root keys as replicated by the key manager to a second region; line 2422 targets service from that replica within 15 minutes."
+  - id: "KEY-027"
+    title: "No request waits on the key manager"
+    statement: >-
+      Handling a request never includes a call to the key manager. No enforcement point, Engine or
+      trust service blocks a request on a key manager operation, so the key manager's availability
+      does not set the availability of the request path.
+    spec_ref: "Key management > Off the request path"
+    spec_lines: [1902, 1902]
+    kind: invariant
+    components: [key-manager, pep, engine, token-service, revocation, vault]
+    phase: "0"
+    edition: core
+    verification: >-
+      With working keys and data keys already in place, make the key manager unreachable and replay
+      the conformance traffic for 10 minutes: every request receives the same decision and status as
+      with the key manager up, and traces show no span that calls the key manager from a request.
+    security_critical: false
+    notes: "Line 230 states the same rule as a deployment principle; line 2274 lists the key manager as absent from the request path on purpose."
+  - id: "KEY-028"
+    title: "Each Token Service replica holds its own ES256 signing key in memory"
+    statement: >-
+      Each replica of the Token Service holds in memory its own ES256 signing key, the working key
+      with which it signs tokens. The key is per replica and is held in Token Service memory only.
+    spec_ref: "Key management > Off the request path > table row Token Service; Key classes > Token Service signing keys > Custody"
+    spec_lines: [1906, 1919]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start three Token Service replicas, mint a token from each and compare the key identifiers:
+      three distinct ES256 public keys. Inspect each replica's volumes, environment and persistent
+      stores and find no private signing key on disk or in the database.
+    security_critical: true
+    notes: "Custody is restated as Token Service memory on line 1919."
+  - id: "KEY-029"
+    title: "A Token Service signing key is certified by the issuer key in the key manager"
+    statement: >-
+      A Token Service replica's working signing key is certified by the issuer key held in the key
+      manager. The replica obtains that certificate from the key manager before it signs with the
+      key.
+    spec_ref: "Key management > Off the request path > table row Token Service"
+    spec_lines: [1906, 1906]
+    kind: behaviour
+    components: [token-service, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start a replica and capture the key manager log: one certification by the issuer key for the
+      replica's public key precedes the replica's first mint. Verify the certificate served with the
+      replica's key against the pinned issuer root; it validates.
+    security_critical: true
+  - id: "KEY-030"
+    title: "A Token Service signing key is valid for 12 hours"
+    statement: >-
+      The certificate of a Token Service working signing key is valid for 12 hours. A verifier
+      rejects a token signed by a working key whose 12-hour validity has ended.
+    spec_ref: "Key management > Off the request path > table row Token Service"
+    spec_lines: [1906, 1906]
+    kind: limit
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Read the validity interval of a freshly certified working key: not-after minus not-before is 12
+      hours. Advance the verifier's authenticated clock past not-after and present a token signed by
+      that key; it is rejected.
+    security_critical: true
+  - id: "KEY-031"
+    title: "Revocation service working keys sign list entries and the freshness timestamp"
+    statement: >-
+      The Revocation service holds in memory the working keys that sign revocation list entries and
+      the freshness timestamp. Those working keys are issued by the revocation key and the freshness
+      key held in the key manager.
+    spec_ref: "Key management > Off the request path > table row Revocation service"
+    spec_lines: [1907, 1907]
+    kind: behaviour
+    components: [revocation, key-manager]
+    phase: "0"
+    edition: core
+    verification: >-
+      Capture a revocation list entry and a freshness timestamp from the stream; each is signed by a
+      working key whose certificate chains to the pinned revocation or freshness root. The key
+      manager log shows certifications at renewal times only, not one per entry or per heartbeat.
+    security_critical: true
+  - id: "KEY-032"
+    title: "A Revocation service working key is valid for 12 hours"
+    statement: >-
+      A working key of the Revocation service is valid for 12 hours. A node rejects a list entry or
+      a freshness timestamp signed by a working key whose 12-hour validity has ended.
+    spec_ref: "Key management > Off the request path > table row Revocation service"
+    spec_lines: [1907, 1907]
+    kind: limit
+    components: [revocation, pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Read the validity interval of a Revocation service working key: 12 hours. Replay to a node a
+      freshness timestamp signed by a working key that expired; the node rejects it and its
+      freshness age keeps growing.
+    security_critical: true
+  - id: "KEY-033"
+    title: "The Token Vault and content stores hold data keys in memory, issued under the tenant's key-encryption key"
+    statement: >-
+      The Token Vault and the content stores hold unwrapped data keys in memory only. Each data key
+      is issued under, and wrapped by, the key-encryption key of the tenant whose data it protects.
+    spec_ref: "Key management > Off the request path > table row Token Vault and content stores"
+    spec_lines: [1908, 1908]
+    kind: behaviour
+    components: [vault, state-store, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Store a record for each of two tenants and read the stored envelope: each carries a data key
+      wrapped under that tenant's own key-encryption key. Search the service's disk, database and
+      logs for the plaintext data key and find none.
+    security_critical: true
+    notes: "Content stores are encrypted from Phase 1; the native Token Vault ships in Phase 4 (lines 525, 2667, 2671). Line 230 says data keys are cached wrapped; see issue KEY-Q1."
+  - id: "KEY-034"
+    title: "An unwrapped data key is held for 15 minutes"
+    statement: >-
+      An unwrapped data key held by the Token Vault or a content store is valid for 15 minutes.
+      After 15 minutes the service discards it and must have it unwrapped again by the key manager
+      before further use.
+    spec_ref: "Key management > Off the request path > table row Token Vault and content stores"
+    spec_lines: [1908, 1908]
+    kind: limit
+    components: [vault, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Read a record, block the key manager, and read the same record every minute: reads succeed
+      until 15 minutes after the unwrap and fail after it. With the key manager reachable, its log
+      shows a new unwrap for a key in continuous use no later than 15 minutes after the previous one.
+    security_critical: true
+  - id: "KEY-035"
+    title: "Every enforcement point holds its own Ed25519 audit key in memory"
+    statement: >-
+      Every enforcement point holds its own Ed25519 audit key. There is one audit key per
+      enforcement point, it is held in memory, and no two enforcement points share one.
+    spec_ref: "Key management > Off the request path > table row Every enforcement point; Key classes > Node audit keys > Custody"
+    spec_lines: [1909, 1921]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start two enforcement points and read their enrolled audit public keys: two distinct Ed25519
+      keys. Restart one: its public key changes. Inspect its volumes and find no private audit key on
+      disk.
+    security_critical: true
+    notes: "Line 2108 adds that the SVID key itself is not used for receipts because it rotates within the hour."
+  - id: "KEY-036"
+    title: "A node generates its own audit key and enrols it at start-up against its SVID"
+    statement: >-
+      An enforcement point issues its audit key to itself: it generates the key at start-up and
+      enrols the public key using its SVID as proof of which workload it is. No other component
+      generates or delivers a node's audit private key.
+    spec_ref: "Key management > Off the request path > table row Every enforcement point"
+    spec_lines: [1909, 1909]
+    kind: behaviour
+    components: [pep, engine, audit-ledger, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Start an enforcement point and capture its enrolment request: it carries the new public key and
+      is authenticated by the node's SVID. Submit an enrolment with no SVID, and one whose SVID
+      belongs to another workload than the one named; both are refused and the key does not appear in
+      the list of enrolled node keys.
+    security_critical: true
+    notes: "The enrolment protocol and its endpoint are not defined in this section; see issue KEY-Q7."
+  - id: "KEY-037"
+    title: "A node audit key lasts for the life of the node and 30 days at most"
+    statement: >-
+      A node audit key is valid for the life of the enforcement point that generated it and for no
+      more than 30 days. Readers do not accept state or receipts signed by a node audit key outside
+      that validity.
+    spec_ref: "Key management > Off the request path > table row Every enforcement point; Key classes > Node audit keys > Rotation"
+    spec_lines: [1909, 1921]
+    kind: limit
+    components: [pep, engine, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Read an enrolled node key's validity: it ends no later than 30 days after enrolment. Advance
+      the authenticated clock 30 days and one second and present a security-state record signed by
+      that key with a later timestamp; readers reject it.
+    security_critical: true
+    notes: "What a node does on reaching 30 days is not stated; see issue KEY-Q7."
+  - id: "KEY-038"
+    title: "Verifiers pin the root keys"
+    statement: >-
+      Every component that verifies a token, a revocation entry or a freshness timestamp holds the
+      corresponding root public key as a pinned value and does not learn a root from the message it
+      is verifying.
+    spec_ref: "Key management > Off the request path"
+    spec_lines: [1911, 1911]
+    kind: invariant
+    components: [pep, engine, envoy-servers, sdk]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present a token signed by a working key whose certificate chains to an attacker-generated root
+      that is supplied alongside the token; the verifier rejects it. Inspect the verifier's
+      configuration and find the issuer, revocation and freshness roots as pinned values.
+    security_critical: true
+  - id: "KEY-039"
+    title: "A working key is accepted only with its certificate"
+    statement: >-
+      A verifier accepts a signature from a working key only when the key is presented with a valid
+      certificate issued by the pinned root for that key class. A working key with no certificate, an
+      expired one, or one signed by another key is rejected.
+    spec_ref: "Key management > Off the request path"
+    spec_lines: [1911, 1911]
+    kind: invariant
+    components: [pep, engine, envoy-servers, sdk]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present three tokens with valid ES256 signatures: one whose key has no certificate, one whose
+      certificate has expired and one whose certificate is signed by a key other than the pinned
+      issuer root. All three are rejected. A token whose key carries a valid certificate is accepted.
+    security_critical: true
+  - id: "KEY-040"
+    title: "The Token Service issuer key rotates every 30 days"
+    statement: >-
+      The Token Service issuer key in the key manager is replaced every 30 days.
+    spec_ref: "Key management > Off the request path; Key classes > Token Service issuer key > Rotation"
+    spec_lines: [1911, 1918]
+    kind: limit
+    components: [key-manager, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Advance the rig's clock through 61 days and list the issuer keys in the key manager: a new
+      issuer key was created at each 30-day boundary, and working keys certified after each boundary
+      chain to the new issuer.
+    security_critical: true
+    notes: "Stated on line 1911 and again in the rotation cell on line 1918."
+  - id: "KEY-041"
+    title: "The next issuer key is published 24 hours before it is used"
+    statement: >-
+      The public part of the next Token Service issuer key is published to verifiers 24 hours before
+      the first working key is certified under it.
+    spec_ref: "Key management > Off the request path; Key classes > Token Service issuer key > Rotation"
+    spec_lines: [1911, 1918]
+    kind: limit
+    components: [token-service, key-manager, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      During a scheduled rotation, record the time the next issuer public key first appears in the
+      published key set and the time of the first certification under it in the key manager log; the
+      difference is at least 24 hours. No token chains to the new issuer before then.
+    security_critical: true
+    notes: "The emergency re-key (line 1967) is the one stated exception to the 24-hour publication."
+  - id: "KEY-042"
+    title: "Workload keys (SVIDs) are held in process memory and issued by SPIRE"
+    statement: >-
+      A workload's identity key, the key of its SVID, is issued by SPIRE and held in the memory of
+      the workload's process.
+    spec_ref: "Key management > Key classes > Workload keys (SVIDs) > Custody"
+    spec_lines: [1917, 1917]
+    kind: behaviour
+    components: [pep, token-service, revocation, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      For each platform workload, confirm the X.509-SVID in use was issued by the deployment's SPIRE
+      server and fetched over the Workload API, and that no SVID private key is written to a volume,
+      a secret object or the image.
+    security_critical: true
+  - id: "KEY-043"
+    title: "An SVID is valid for 1 hour and renewed at half-life"
+    statement: >-
+      A workload key (SVID) is valid for 1 hour and is renewed when half of its validity has passed.
+    spec_ref: "Key management > Key classes > Workload keys (SVIDs) > Rotation"
+    spec_lines: [1917, 1917]
+    kind: limit
+    components: [pep, token-service, revocation, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Read a workload's X.509-SVID: not-after minus not-before is 1 hour. Watch the workload for 2
+      hours: it presents a new SVID about every 30 minutes, each obtained when the previous one was
+      at half of its life.
+    security_critical: true
+  - id: "KEY-044"
+    title: "An exposed workload key is answered by removing the SPIRE registration and revoking the SPIFFE ID"
+    statement: >-
+      When a workload key is exposed, the response is to remove the workload's SPIRE registration
+      and to revoke its SPIFFE ID through the revocation list.
+    spec_ref: "Key management > Key classes > Workload keys (SVIDs) > If it is exposed"
+    spec_lines: [1917, 1917]
+    kind: process
+    components: [revocation, operations, deployment]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the procedure against a drill workload: its SPIRE registration is gone, SPIRE issues it no
+      further SVID, and a call presenting its still-unexpired SVID is refused at an enforcement point
+      because the SPIFFE ID is on the revocation list.
+    security_critical: true
+  - id: "KEY-045"
+    title: "The Token Service issuer key is held in the key manager"
+    statement: >-
+      The Token Service issuer key is held in the key manager. It is never present in Token Service
+      memory or anywhere else outside the module.
+    spec_ref: "Key management > Key classes > Token Service issuer key > Custody"
+    spec_lines: [1918, 1918]
+    kind: invariant
+    components: [key-manager, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Confirm the issuer key is a non-exportable key in the key manager and that the Token Service
+      holds only a handle to it. Dump Token Service memory and search for the issuer private key;
+      it is absent.
+    security_critical: true
+  - id: "KEY-046"
+    title: "An exposed issuer key is replaced within 1 hour"
+    statement: >-
+      When the Token Service issuer key is exposed, it is re-keyed within 1 hour.
+    spec_ref: "Key management > Key classes > Token Service issuer key > If it is exposed"
+    spec_lines: [1918, 1918]
+    kind: limit
+    components: [key-manager, token-service, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the emergency issuer re-key drill and take the receipted start and end times: the interval
+      from the declaration of exposure to the first token accepted under the new issuer key, with the
+      old issuer rejected everywhere, is at most 1 hour.
+    security_critical: true
+    notes: "Line 2449 has this drilled twice a year against the 1-hour target."
+  - id: "KEY-047"
+    title: "Tokens live 60 seconds, which bounds the life of tokens under an exposed issuer key"
+    statement: >-
+      A token issued by the Token Service lives 60 seconds. Tokens minted under an issuer key that
+      has since been replaced are therefore unusable 60 seconds after the last one was minted.
+    spec_ref: "Key management > Key classes > Token Service issuer key > If it is exposed"
+    spec_lines: [1918, 1918]
+    kind: limit
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint a token and read its lifetime: expiry minus issue time is 60 seconds. Present it 61
+      seconds after issue; it is rejected as expired.
+    security_critical: true
+    notes: "The 60-second lifetime is defined in the delegation sections and is relied on here."
+  - id: "KEY-048"
+    title: "Token Service signing keys are replaced every 12 hours"
+    statement: >-
+      Each Token Service replica replaces its working signing key every 12 hours.
+    spec_ref: "Key management > Key classes > Token Service signing keys > Rotation"
+    spec_lines: [1919, 1919]
+    kind: limit
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run a replica for 25 hours and record the key identifier in the tokens it mints: the identifier
+      changes at least twice and no working key is used for longer than 12 hours.
+    security_critical: true
+    notes: "No renewal lead time or overlap is stated; see issue KEY-Q3. Line 2147 requires the age of each working key and the time to its renewal as metrics."
+  - id: "KEY-049"
+    title: "An exposed Token Service signing key is revoked by its identifier on the revocation stream"
+    statement: >-
+      When a Token Service working signing key is exposed, the identifier of that key is revoked on
+      the revocation stream, and enforcement points then reject tokens signed by it.
+    spec_ref: "Key management > Key classes > Token Service signing keys > If it is exposed"
+    spec_lines: [1919, 1919]
+    kind: behaviour
+    components: [revocation, token-service, pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint a token from replica A, revoke replica A's key identifier on the revocation stream, and
+      present the token, still unexpired, at an enforcement point that has received the entry: it is
+      rejected. A token minted by replica B is still accepted.
+    security_critical: true
+  - id: "KEY-050"
+    title: "Tokens from an exposed signing key die within 60 seconds"
+    statement: >-
+      Every token signed by an exposed Token Service working key is unusable within 60 seconds of
+      the key's revocation.
+    spec_ref: "Key management > Key classes > Token Service signing keys > If it is exposed"
+    spec_lines: [1919, 1919]
+    kind: limit
+    components: [token-service, revocation, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint a token immediately before revoking its signing key, then present it every second to an
+      enforcement point that is cut off from the revocation stream: it is rejected no later than 60
+      seconds after the revocation.
+    security_critical: true
+  - id: "KEY-051"
+    title: "Tenant key-encryption keys are held in the key manager"
+    statement: >-
+      Each tenant's key-encryption key is held in the deployment's key manager.
+    spec_ref: "Key management > Key classes > Tenant key-encryption keys > Custody"
+    spec_lines: [1920, 1920]
+    kind: invariant
+    components: [key-manager, vault, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      For each tenant, resolve its key-encryption key to a non-exportable key in the key manager.
+      Dump the memory of the Token Vault and of a content store and search for key-encryption key
+      material; only data keys are found.
+    security_critical: true
+    notes: "Line 1458 adds that key-encryption keys never leave the key manager."
+  - id: "KEY-052"
+    title: "In Enterprise a tenant's key-encryption key may be the tenant's own"
+    statement: >-
+      In the Enterprise edition a tenant's key-encryption key may be one the tenant holds itself,
+      outside the deployment's key manager.
+    spec_ref: "Key management > Key classes > Tenant key-encryption keys > Custody"
+    spec_lines: [1920, 1920]
+    kind: deployment
+    components: [key-manager, vault, state-store]
+    phase: "4"
+    edition: enterprise
+    verification: >-
+      Configure a tenant with a key-encryption key in a key manager the tenant controls, store and
+      read back a record, then disable the key on the tenant's side: after the cached data key
+      expires, reads of that tenant's content fail and other tenants are unaffected.
+    security_critical: true
+    notes: "Line 1460 says the tenant's key sits in the tenant's own key manager and that revoking it stops that tenant's governed traffic. The phase is inferred from the editions table (HSM-backed multi-tenant vault federation)."
+  - id: "KEY-053"
+    title: "Tenant key-encryption keys rotate yearly and data keys are re-wrapped"
+    statement: >-
+      A tenant key-encryption key is rotated yearly. At each rotation the data keys wrapped under the
+      old key-encryption key are re-wrapped under the new one.
+    spec_ref: "Key management > Key classes > Tenant key-encryption keys > Rotation"
+    spec_lines: [1920, 1920]
+    kind: limit
+    components: [key-manager, vault, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Advance the rig's clock one year: a new version of the tenant key-encryption key exists, every
+      stored envelope for that tenant names the new version, and a record written before the rotation
+      still decrypts.
+    security_critical: true
+  - id: "KEY-054"
+    title: "An exposed tenant key-encryption key is rotated, data keys re-wrapped and third-party grants revoked"
+    statement: >-
+      When a tenant key-encryption key is exposed, the key is rotated, the tenant's data keys are
+      re-wrapped under the new key, and the third-party grants that the vault held for that tenant
+      are revoked.
+    spec_ref: "Key management > Key classes > Tenant key-encryption keys > If it is exposed"
+    spec_lines: [1920, 1920]
+    kind: process
+    components: [key-manager, vault, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the tenant re-key procedure on a drill tenant: the old key version is disabled, every
+      envelope names the new version, and a refresh token the vault held before the procedure is
+      refused by the fixture authorization server because the grant was revoked.
+    security_critical: true
+    notes: "Line 2419 adds that users consent again after the grants are revoked."
+  - id: "KEY-055"
+    title: "On a developer machine the audit key belongs to the daemon and its receipts are lower-assurance"
+    statement: >-
+      On a developer machine the node audit key belongs to the local daemon, not to a separately
+      attested enforcement point, and receipts signed with it are marked lower-assurance.
+    spec_ref: "Key management > Key classes > Node audit keys > Custody"
+    spec_lines: [1921, 1921]
+    kind: behaviour
+    components: [hook-daemon, audit-ledger]
+    phase: "4"
+    edition: core
+    verification: >-
+      Produce a receipt through the hook daemon on a workstation and one through a gateway. The
+      daemon's receipt is signed by the daemon's audit key and carries the lower-assurance marking;
+      the gateway's receipt does not.
+    security_critical: true
+  - id: "KEY-056"
+    title: "A node audit public key stays in the ledger for the receipt retention period"
+    statement: >-
+      The public half of every node audit key is kept in the Audit Ledger for as long as receipts
+      are retained, so that a receipt can be verified after the node and its key are gone.
+    spec_ref: "Key management > Key classes > Node audit keys > Rotation"
+    spec_lines: [1921, 1921]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Terminate a node, advance the rig's clock past the 30-day key limit, and verify one of the
+      node's receipts with the public key fetched from the Audit Ledger; verification succeeds. The
+      ledger's deletion job never removes a node public key while any receipt it signed is retained.
+    security_critical: true
+    notes: "Receipt retention is 400 days by default (line 2128)."
+  - id: "KEY-057"
+    title: "An exposed node audit key is answered by revoking the node and its key"
+    statement: >-
+      When a node audit key is exposed, the node itself and its audit key are both revoked.
+    spec_ref: "Key management > Key classes > Node audit keys > If it is exposed"
+    spec_lines: [1921, 1921]
+    kind: process
+    components: [revocation, pep, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Revoke a drill node: its audit key leaves the list of enrolled node keys, its SPIFFE ID is on
+      the revocation list, and a security-state record signed by that key after the revocation is
+      rejected by every reader.
+    security_critical: true
+  - id: "KEY-058"
+    title: "The interval of a node key exposure is marked in the ledger"
+    statement: >-
+      When a node audit key is exposed, the interval during which the key may have been misused is
+      marked in the Audit Ledger against that node's receipts.
+    spec_ref: "Key management > Key classes > Node audit keys > If it is exposed"
+    spec_lines: [1921, 1921]
+    kind: process
+    components: [audit-ledger, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      After the node-compromise drill, query the Audit Ledger for the drill node: an annotation gives
+      the start and end of the suspect interval, and a search of that node's receipts in the interval
+      returns them flagged as written under an exposed key.
+    security_critical: true
+  - id: "KEY-059"
+    title: "State written by a node whose key was exposed is re-signed"
+    statement: >-
+      When a node audit key is exposed, the security state that node wrote is re-signed by the
+      authority so that it no longer depends on the exposed key.
+    spec_ref: "Key management > Key classes > Node audit keys > If it is exposed"
+    spec_lines: [1921, 1921]
+    kind: process
+    components: [token-service, state-store, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      After the node-compromise drill, read the state records of the trees the drill node served:
+      none is accepted on the revoked node key's signature, and each tree's state carries a Token
+      Service signature dated after the revocation.
+    security_critical: true
+    notes: "The procedure is detailed on line 1946."
+  - id: "KEY-060"
+    title: "The ledger checkpoint key is held in the key manager"
+    statement: >-
+      The key with which the Audit Ledger countersigns checkpoints is held in the key manager.
+    spec_ref: "Key management > Key classes > Ledger checkpoint key > Custody"
+    spec_lines: [1922, 1922]
+    kind: invariant
+    components: [key-manager, audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Resolve the checkpoint key to a non-exportable key in the key manager usable only by the Audit
+      Ledger's identity, and confirm that each countersigned checkpoint corresponds to a sign
+      operation in the key manager log.
+    security_critical: true
+    notes: "Edition taken from the editions table (line 96) and line 220; see issue KEY-Q13."
+  - id: "KEY-061"
+    title: "The ledger checkpoint key rotates yearly"
+    statement: >-
+      The ledger checkpoint key is rotated yearly.
+    spec_ref: "Key management > Key classes > Ledger checkpoint key > Rotation"
+    spec_lines: [1922, 1922]
+    kind: limit
+    components: [key-manager, audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Advance the rig's clock one year: checkpoints countersigned after the boundary verify under a
+      new checkpoint public key, and no key version signs checkpoints for more than one year.
+    security_critical: false
+  - id: "KEY-062"
+    title: "Old ledger checkpoint public keys are archived in the ledger"
+    statement: >-
+      When the ledger checkpoint key is rotated, the public key it replaces is archived in the Audit
+      Ledger, so that checkpoints signed under it remain verifiable.
+    spec_ref: "Key management > Key classes > Ledger checkpoint key > Rotation"
+    spec_lines: [1922, 1922]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      After a checkpoint key rotation, fetch the previous public key from the ledger's archive and
+      verify a checkpoint countersigned before the rotation; verification succeeds.
+    security_critical: true
+  - id: "KEY-063"
+    title: "An exposed checkpoint key is answered by marking affected checkpoints and countersigning from the archive"
+    statement: >-
+      When the ledger checkpoint key is exposed, the checkpoints signed during the exposure are
+      marked as affected and are countersigned again from the archive.
+    spec_ref: "Key management > Key classes > Ledger checkpoint key > If it is exposed"
+    spec_lines: [1922, 1922]
+    kind: process
+    components: [audit-ledger, key-manager, operations]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      Run the procedure in a drill: every checkpoint in the declared interval carries an affected
+      marking and a second countersignature under the replacement key, computed over the archived
+      receipt chains, and the recomputed Merkle roots equal the originals.
+    security_critical: true
+  - id: "KEY-064"
+    title: "Signer roots for policy bundles, Registry grants and AgentBOMs sit on the signers' own hardware tokens"
+    statement: >-
+      The root keys with which people sign policy bundles, Registry grants and AgentBOMs are held on
+      each signer's own hardware token.
+    spec_ref: "Key management > Key classes > Signer roots for policy bundles, Registry grants and AgentBOMs > Custody"
+    spec_lines: [1923, 1923]
+    kind: deployment
+    components: [pap, registry, agentbom-compiler, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      For every signer root listed in the platform baseline, inspect its attestation: the key was
+      generated on a hardware token and is non-exportable. A signature made with a software key that
+      is not on the list is rejected at bundle, grant and AgentBOM verification.
+    security_critical: true
+    notes: "Line 1957 implies some signer keys may be in the key manager; see issue KEY-Q5."
+  - id: "KEY-065"
+    title: "Each signer root is listed with an expiry in the platform baseline and the supply-chain policy"
+    statement: >-
+      Each signer root is listed, with an expiry date, in the platform baseline and in the
+      supply-chain policy. A signature under a root that is not listed, or whose listed expiry has
+      passed, is not accepted.
+    spec_ref: "Key management > Key classes > Signer roots for policy bundles, Registry grants and AgentBOMs > Custody"
+    spec_lines: [1923, 1923]
+    kind: interface
+    components: [pap, registry, agentbom-compiler, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Verify a policy bundle signed under a listed, unexpired root: accepted. Verify one signed under
+      an unlisted root and one signed after the listed root's expiry: both refused. A baseline entry
+      for a signer root that lacks an expiry fails baseline validation.
+    security_critical: true
+  - id: "KEY-066"
+    title: "Signer roots are rotated before they expire"
+    statement: >-
+      A signer root is replaced before its listed expiry is reached.
+    spec_ref: "Key management > Key classes > Signer roots for policy bundles, Registry grants and AgentBOMs > Rotation"
+    spec_lines: [1923, 1923]
+    kind: process
+    components: [pap, registry, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      Set a signer root's expiry inside the alerting horizon: an alert asks for its replacement
+      before the date. The baseline history shows each past root's successor was listed before the
+      predecessor expired.
+    security_critical: false
+  - id: "KEY-067"
+    title: "An exposed signer root is removed and everything it signed is verified again"
+    statement: >-
+      When a signer root is exposed, the root is removed from the platform baseline and the
+      supply-chain policy, and every policy bundle, Registry grant and AgentBOM it signed is verified
+      again without it.
+    spec_ref: "Key management > Key classes > Signer roots for policy bundles, Registry grants and AgentBOMs > If it is exposed"
+    spec_lines: [1923, 1923]
+    kind: process
+    components: [pap, registry, agentbom-compiler, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      Remove a drill signer root and run the re-verification job: it lists every bundle, grant and
+      AgentBOM that carried that root's signature, and each one that no longer has enough valid
+      signatures is reported as failing and is not loaded by any node.
+    security_critical: true
+  - id: "KEY-068"
+    title: "The revocation and freshness root keys rotate yearly"
+    statement: >-
+      The revocation key and the freshness key held in the key manager are rotated yearly.
+    spec_ref: "Key management > Key classes > Revocation and freshness keys > Rotation"
+    spec_lines: [1924, 1924]
+    kind: limit
+    components: [key-manager, revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Advance the rig's clock one year: working keys certified after the boundary chain to new
+      revocation and freshness roots, nodes accept them, and no root version certifies working keys
+      for more than one year.
+    security_critical: false
+  - id: "KEY-069"
+    title: "Revocation service working keys are replaced every 12 hours"
+    statement: >-
+      The Revocation service replaces its working keys every 12 hours.
+    spec_ref: "Key management > Key classes > Revocation and freshness keys > Rotation"
+    spec_lines: [1924, 1924]
+    kind: limit
+    components: [revocation]
+    phase: "0"
+    edition: core
+    verification: >-
+      Record the key identifier that signs the freshness timestamp over 25 hours: it changes at
+      least twice and no working key signs for longer than 12 hours.
+    security_critical: true
+  - id: "KEY-070"
+    title: "After exposure of the revocation or freshness key the whole list is re-signed under a new key"
+    statement: >-
+      When the revocation key or the freshness key is exposed, the entire revocation list is signed
+      again under a new key.
+    spec_ref: "Key management > Key classes > Revocation and freshness keys > If it is exposed"
+    spec_lines: [1924, 1924]
+    kind: process
+    components: [revocation, key-manager, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Run the procedure in a drill: afterwards every entry of the revocation list verifies under the
+      new key's chain, no entry verifies only under the old one, and the count and content of
+      entries equal the list before the procedure.
+    security_critical: true
+    notes: "How nodes come to trust the new root is not stated; see issue KEY-Q11."
+  - id: "KEY-071"
+    title: "After exposure of the revocation or freshness key every node resyncs the list in full"
+    statement: >-
+      After the revocation list has been re-signed under a new key, every node discards its copy and
+      synchronises the whole list again.
+    spec_ref: "Key management > Key classes > Revocation and freshness keys > If it is exposed"
+    spec_lines: [1924, 1924]
+    kind: process
+    components: [revocation, pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      After the drill, read each node's revocation state: its list digest equals the re-signed
+      list's digest, its sync log shows a full snapshot fetch and not an incremental one, and it
+      rejects an entry signed under the old key.
+    security_critical: true
+  - id: "KEY-072"
+    title: "Nodes are stale while the revocation list is re-signed and resynced"
+    statement: >-
+      While the revocation list is being re-signed and nodes are resyncing after an exposure of the
+      revocation or freshness key, nodes hold no acceptable freshness statement, count as stale and
+      stop high-impact work as the degradation ladder prescribes. The specification accepts this
+      loss of availability.
+    spec_ref: "Key management > Key classes > Revocation and freshness keys > If it is exposed"
+    spec_lines: [1924, 1924]
+    kind: residual_risk
+    components: [revocation, pep, engine]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      During the drill, send a high-impact call to a node that has not yet resynced: it is refused
+      as stale. The risk register and the operator documentation state that a revocation-key
+      compromise stops high-impact work fleet-wide until the resync completes.
+    security_critical: true
+  - id: "KEY-073"
+    title: "Argument-hash keys are derived per node and per 24-hour epoch"
+    statement: >-
+      The key with which a node hashes arguments in its receipts is derived separately for each node
+      and for each 24-hour epoch. Two nodes never share an argument-hash key, and one node's keys for
+      two epochs differ.
+    spec_ref: "Key management > Key classes > Argument-hash keys > Custody"
+    spec_lines: [1925, 1925]
+    kind: behaviour
+    components: [pep, engine, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send the same call with the same arguments through two nodes in one epoch and through one node
+      in two consecutive epochs. The three argument hashes in the receipts differ, and each equals
+      the hash recomputed with the key the key manager derives for that node and epoch.
+    security_critical: true
+  - id: "KEY-074"
+    title: "Argument-hash keys change every epoch"
+    statement: >-
+      A node's argument-hash key is replaced at every epoch boundary, so no argument-hash key is in
+      use for more than 24 hours.
+    spec_ref: "Key management > Key classes > Argument-hash keys > Rotation"
+    spec_lines: [1925, 1925]
+    kind: limit
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run a node across an epoch boundary: receipts written after the boundary name the new epoch
+      and their argument hashes verify only with the new epoch's key. The node's memory no longer
+      holds the previous epoch's argument-hash key.
+    security_critical: true
+  - id: "KEY-075"
+    title: "Exposure of an argument-hash key lets low-entropy arguments of that node and epoch be guessed"
+    statement: >-
+      If a node's argument-hash key for an epoch is exposed, low-entropy arguments recorded as
+      hashes in that node's receipts for that epoch can be recovered by guessing. The specification
+      accepts this exposure, which is limited to one node and one epoch.
+    spec_ref: "Key management > Key classes > Argument-hash keys > If it is exposed"
+    spec_lines: [1925, 1925]
+    kind: residual_risk
+    components: [pep, audit-ledger]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      With one node's key for one epoch, recover a four-digit argument from that node's receipt in
+      that epoch by enumeration, then fail to do so against a receipt of another node and against a
+      receipt of the same node in another epoch. The documented residual risks include this
+      exposure.
+    security_critical: true
+  - id: "KEY-076"
+    title: "The interval of an argument-hash key exposure is noted in the ledger"
+    statement: >-
+      When an argument-hash key is exposed, the affected node and epoch are noted in the Audit
+      Ledger.
+    spec_ref: "Key management > Key classes > Argument-hash keys > If it is exposed"
+    spec_lines: [1925, 1925]
+    kind: process
+    components: [audit-ledger, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      After a drill exposure, query the Audit Ledger for the node and epoch: an annotation marks the
+      interval, and receipts of that node in that epoch are returned with a flag saying their
+      argument hashes may be guessable.
+    security_critical: false
+  - id: "KEY-077"
+    title: "Legacy session and continuation-state keys are derived per gateway pool and per 24-hour epoch"
+    statement: >-
+      The key that seals legacy session identifiers and continuation state is derived separately for
+      each gateway pool and for each 24-hour epoch. Replicas of one pool share the key for an epoch;
+      another pool cannot open what it sealed.
+    spec_ref: "Key management > Key classes > Legacy session and continuation-state keys > Custody"
+    spec_lines: [1926, 1926]
+    kind: behaviour
+    components: [pep, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Obtain a sealed legacy session identifier from one replica of pool A: another replica of pool
+      A accepts it, and a replica of pool B rejects it. Compare the keys the key manager derives for
+      pool A in two consecutive epochs: they differ.
+    security_critical: true
+    notes: "Lines 1026 and 1028 describe what is sealed. The roadmap names no phase for these keys; see issue KEY-Q13."
+  - id: "KEY-078"
+    title: "Session keys change every epoch and the previous one is kept for one session lifetime"
+    statement: >-
+      The legacy session and continuation-state key is replaced at every epoch boundary. A gateway
+      keeps the previous epoch's key for one session lifetime after the boundary, so that sessions
+      sealed before it stay usable, and discards it after that.
+    spec_ref: "Key management > Key classes > Legacy session and continuation-state keys > Rotation"
+    spec_lines: [1926, 1926]
+    kind: limit
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Seal a session identifier just before an epoch boundary: it is accepted after the boundary
+      until one session lifetime has passed and rejected afterwards. Identifiers issued after the
+      boundary are sealed with the new epoch's key.
+    security_critical: true
+    notes: "The session lifetime figure is not given in this section; see issue KEY-Q10."
+  - id: "KEY-079"
+    title: "Exposure of a session key ends that pool's legacy sessions and pending input-required rounds"
+    statement: >-
+      When a legacy session and continuation-state key is exposed, the affected gateway pool's
+      legacy sessions and pending input-required rounds are ended. Clients recover by reconnecting or
+      by sending the request again; other pools are unaffected.
+    spec_ref: "Key management > Key classes > Legacy session and continuation-state keys > If it is exposed"
+    spec_lines: [1926, 1926]
+    kind: behaviour
+    components: [pep, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Invalidate pool A's current key: a request carrying a session identifier sealed under it, and
+      a round returning continuation state sealed under it, are both rejected; a new connection and a
+      re-sent request succeed; pool B's sessions continue.
+    security_critical: true
+  - id: "KEY-080"
+    title: "The approval code key is held by the Token Service only"
+    statement: >-
+      The key from which entry-mode approval codes are computed is available to the Token Service
+      only. No enforcement point, Approval Verifier, broker or other service holds it.
+    spec_ref: "Key management > Key classes > Approval code key > Custody"
+    spec_lines: [1927, 1927]
+    kind: invariant
+    components: [token-service, approval-verifier, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Search the memory, configuration and secrets of the Approval Verifier, the broker and an
+      enforcement point for the approval code key and find none. A code computed without the Token
+      Service's key for the tenant and day is rejected by the Token Service.
+    security_critical: true
+  - id: "KEY-081"
+    title: "The approval code key is derived per tenant and per day and changes daily"
+    statement: >-
+      The approval code key is derived separately for each tenant and for each day, and is replaced
+      daily. A code computed under one tenant's key or one day's key is not valid for another tenant
+      or another day.
+    spec_ref: "Key management > Key classes > Approval code key > Custody and Rotation"
+    spec_lines: [1927, 1927]
+    kind: behaviour
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Issue entry-mode codes for the same ticket contents in two tenants and on two consecutive
+      days: the codes differ. Submit tenant A's code against tenant B's ticket and yesterday's code
+      against today's ticket: both are refused.
+    security_critical: true
+    notes: "The derivation function, the master's location and the day boundary are not stated; see issue KEY-Q10."
+  - id: "KEY-082"
+    title: "Exposure of an approval code key voids that day's entry-mode codes"
+    statement: >-
+      When an approval code key is exposed, every entry-mode code computed under it for that day is
+      void, and the Token Service accepts none of them.
+    spec_ref: "Key management > Key classes > Approval code key > If it is exposed"
+    spec_lines: [1927, 1927]
+    kind: behaviour
+    components: [token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Issue an entry-mode code, declare the tenant's key for that day exposed, and submit the code:
+      it is refused, and the refusal is receipted.
+    security_critical: true
+  - id: "KEY-083"
+    title: "Pending tickets are reissued after an approval code key exposure"
+    statement: >-
+      After an approval code key is exposed, approval tickets that were pending under it are issued
+      again with codes computed under a replacement key.
+    spec_ref: "Key management > Key classes > Approval code key > If it is exposed"
+    spec_lines: [1927, 1927]
+    kind: behaviour
+    components: [token-service, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      With three tickets pending, declare the day's key exposed: each of the three is reissued, the
+      new code differs from the old one, the new code is accepted and the old one is refused.
+    security_critical: true
+  - id: "KEY-084"
+    title: "An approver's authenticator key stays on the approver's own device"
+    statement: >-
+      The private key of an approver's authenticator is held on the approver's own device. The
+      platform holds only the public key.
+    spec_ref: "Key management > Key classes > Approver authenticators > Custody"
+    spec_lines: [1928, 1928]
+    kind: invariant
+    components: [approval-verifier, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Enrol an authenticator and inspect what the Approval Verifier, the Registry and the Token
+      Service store for it: a public key and credential identifier only. Enrolment of a credential
+      that is not device-bound is refused.
+    security_critical: true
+  - id: "KEY-085"
+    title: "An approver's public key is recorded in the Registry under a second administrator's signature"
+    statement: >-
+      The public key of an approver's authenticator is recorded in the Registry, and the record
+      carries the signature of a second administrator. A public key without that signature does not
+      count for approvals.
+    spec_ref: "Key management > Key classes > Approver authenticators > Custody"
+    spec_lines: [1928, 1928]
+    kind: invariant
+    components: [registry, approval-verifier, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Write an approver public key to the Registry with no second signature, and one signed only by
+      the administrator who enrolled it: assertions from both are refused by the Token Service. With
+      a valid signature from a different administrator the assertion is accepted.
+    security_critical: true
+    notes: "Line 849 describes enrolment at the Approval Verifier's origin."
+  - id: "KEY-086"
+    title: "An approver authenticator key is replaced on re-enrolment"
+    statement: >-
+      An approver's authenticator key changes only when the approver enrols again. There is no
+      time-based rotation of approver authenticators.
+    spec_ref: "Key management > Key classes > Approver authenticators > Rotation"
+    spec_lines: [1928, 1928]
+    kind: process
+    components: [approval-verifier, registry]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Re-enrol an approver: the Registry's current public key for the approver changes to the new
+      one under a second administrator's signature, and an assertion from the old authenticator is
+      refused for new approvals.
+    security_critical: true
+  - id: "KEY-087"
+    title: "Old approver public keys are archived, countersigned, beside the approvals they verified"
+    statement: >-
+      When an approver enrols again, the replaced public key is archived together with the second
+      administrator's signature, alongside the approval records whose assertions it verified, so
+      that those approvals can still be checked.
+    spec_ref: "Key management > Key classes > Approver authenticators > Rotation"
+    spec_lines: [1928, 1928]
+    kind: behaviour
+    components: [registry, audit-ledger, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Record an approval, re-enrol the approver, then verify the stored assertion of the earlier
+      approval using the archived public key and check the archived second-administrator signature
+      over that key; both verify.
+    security_critical: true
+  - id: "KEY-088"
+    title: "Exposure of an approver authenticator voids that approver's pending approvals"
+    statement: >-
+      When an approver's authenticator is exposed or lost, every approval that approver gave which
+      has not yet been used is voided.
+    spec_ref: "Key management > Key classes > Approver authenticators > If it is exposed"
+    spec_lines: [1928, 1928]
+    kind: behaviour
+    components: [token-service, approval-verifier, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Have an approver approve a held request, declare the authenticator compromised before the
+      token is minted, then ask for the mint: it is refused because the approval was voided, and the
+      voiding is receipted.
+    security_critical: true
+    notes: "Line 2426 sets a target of pending approvals voided in 5 minutes."
+  - id: "KEY-089"
+    title: "Recent approvals by an exposed authenticator are reviewed"
+    statement: >-
+      When an approver's authenticator is exposed, the approvals recently given with it are
+      reviewed.
+    spec_ref: "Key management > Key classes > Approver authenticators > If it is exposed"
+    spec_lines: [1928, 1928]
+    kind: process
+    components: [operations, audit-ledger]
+    phase: "3a"
+    edition: core
+    verification: >-
+      After the approver-compromise drill, the incident record lists every approval made with the
+      authenticator in the review window, each with a reviewer's disposition, and the list matches
+      an Audit Ledger query for that authenticator's assertions.
+    security_critical: false
+    notes: "The length of the review window is not stated."
+  - id: "KEY-090"
+    title: "The Agent Card signing key is held in the key manager"
+    statement: >-
+      The key that signs the Agent Cards the platform serves is held in the key manager.
+    spec_ref: "Key management > Key classes > Agent Card signing key > Custody"
+    spec_lines: [1929, 1929]
+    kind: invariant
+    components: [key-manager, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Resolve the Agent Card signing key to a non-exportable key in the key manager usable by one
+      workload identity, and verify a served Agent Card's signature against that key's public half.
+    security_critical: true
+    notes: "The roadmap names no phase for Agent Card signing; see issue KEY-Q13."
+  - id: "KEY-091"
+    title: "The Agent Card signing key rotates yearly"
+    statement: >-
+      The Agent Card signing key is rotated yearly.
+    spec_ref: "Key management > Key classes > Agent Card signing key > Rotation"
+    spec_lines: [1929, 1929]
+    kind: limit
+    components: [key-manager, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Advance the rig's clock one year: served Agent Cards verify under a new public key, and no key
+      version signs cards for more than one year.
+    security_critical: false
+  - id: "KEY-092"
+    title: "After exposure of the Agent Card signing key every served card is re-signed"
+    statement: >-
+      When the Agent Card signing key is exposed, every Agent Card the platform serves is signed
+      again under a new key.
+    spec_ref: "Key management > Key classes > Agent Card signing key > If it is exposed"
+    spec_lines: [1929, 1929]
+    kind: process
+    components: [registry, key-manager, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the procedure in a drill and fetch every served Agent Card: each verifies under the new
+      key and none verifies only under the old one.
+    security_critical: true
+  - id: "KEY-093"
+    title: "Partners are told to pin the new Agent Card key after an exposure"
+    statement: >-
+      When the Agent Card signing key is replaced after an exposure, partners that pinned the old key
+      are told to pin the new one.
+    spec_ref: "Key management > Key classes > Agent Card signing key > If it is exposed"
+    spec_lines: [1929, 1929]
+    kind: process
+    components: [operations, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      The drill record shows a notification, carrying the new public key or its fingerprint, sent to
+      every partner in the Registry's list of partner routes, with the time each was sent.
+    security_critical: false
+  - id: "KEY-094"
+    title: "Watch-list store keys are held in the key manager under the control room's quorum"
+    statement: >-
+      The keys that encrypt the watch-list store are held in the key manager and can be administered
+      only under the quorum of the compliance control room, not by the platform team.
+    spec_ref: "Key management > Key classes > Watch-list store keys > Custody"
+    spec_lines: [1930, 1930]
+    kind: invariant
+    components: [key-manager, state-store, operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Attempt to read, rotate or change the policy of a watch-list key with a platform
+      administrator's credential and with fewer control-room members than the quorum: all are
+      refused. The same operation under the control room's quorum succeeds and is logged.
+    security_critical: true
+    notes: "Line 1392 requires the key to be separate from every tenant key. The quorum's size is not stated; see issue KEY-Q14."
+  - id: "KEY-095"
+    title: "Watch-list store keys rotate per retention period"
+    statement: >-
+      Watch-list store keys are rotated once per retention period, so that destroying a period's key
+      erases that period's events.
+    spec_ref: "Key management > Key classes > Watch-list store keys > Rotation"
+    spec_lines: [1930, 1930]
+    kind: limit
+    components: [key-manager, state-store]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      Write events in two consecutive periods: they are encrypted under two different keys. Destroy
+      the first period's key: its events can no longer be decrypted and the second period's events
+      still can.
+    security_critical: true
+    notes: "The period is set by compliance; see issue KEY-Q14."
+  - id: "KEY-096"
+    title: "An exposed watch-list key is rotated and every read in the control room's ledger is reviewed"
+    statement: >-
+      When a watch-list store key is exposed, the key is rotated and every read of the store
+      recorded in the control room's own ledger is reviewed.
+    spec_ref: "Key management > Key classes > Watch-list store keys > If it is exposed"
+    spec_lines: [1930, 1930]
+    kind: process
+    components: [key-manager, state-store, operations]
+    phase: "5"
+    edition: enterprise
+    verification: >-
+      After a drill exposure, the store's current events are encrypted under a new key version, and
+      the control room's incident record lists every read from its ledger for the exposure interval
+      with a reviewer's disposition.
+    security_critical: true
+  - id: "KEY-097"
+    title: "No node holds a per-tenant symmetric key that is valid across the fleet"
+    statement: >-
+      No gateway or boundary sidecar holds a per-tenant symmetric key shared with other nodes. The
+      three such keys of the earlier design, one authenticating security state, one hashing receipt
+      arguments and one sealing legacy session identifiers, do not exist. Compromise of one node
+      yields no key that is valid on another.
+    spec_ref: "Key management > No fleet-wide secrets on nodes"
+    spec_lines: [1934, 1934]
+    kind: invariant
+    components: [pep, sidecar, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Dump all symmetric keys held by one gateway and one boundary sidecar. Using them, try on a
+      second gateway in another pool to forge an accepted security-state record, to reproduce an
+      argument hash and to open a sealed session identifier; all three fail.
+    security_critical: true
+    notes: "Line 228 adds that middleware, hook daemons and cooperative sidecars hold neither derived key."
+  - id: "KEY-098"
+    title: "Each node signs the security state it writes with its own audit key"
+    statement: >-
+      Security state is authenticated by signature, not by a shared-key tag. Each node signs every
+      taint flag, counter and record it writes with its own audit key.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Security state is signed, not tagged"
+    spec_lines: [1936, 1936]
+    kind: behaviour
+    components: [pep, engine, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Cause a node to raise taint, increment a counter and write a record, then read the three items
+      from the store: each carries an Ed25519 signature that verifies under the writing node's
+      enrolled audit key. No item carries a MAC under a shared key.
+    security_critical: true
+  - id: "KEY-099"
+    title: "Readers verify security state against the list of enrolled node keys"
+    statement: >-
+      A component that reads security state verifies its signature against the list of enrolled
+      node keys and does not act on the content of a record signed by a key that is not on the list.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Security state is signed, not tagged"
+    spec_lines: [1936, 1936]
+    kind: invariant
+    components: [engine, pep, token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Write to the store a budget record signed by a well-formed Ed25519 key that is not enrolled,
+      and one signed by a key removed from the list: readers do not accept either as written and
+      treat the tree as tainted. A record signed by an enrolled key is accepted.
+    security_critical: true
+  - id: "KEY-100"
+    title: "The Revocation service distributes the list of enrolled node keys"
+    statement: >-
+      The list of enrolled node keys reaches every node from the Revocation service, over the same
+      authenticated channel as the revocation list.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Security state is signed, not tagged"
+    spec_lines: [1936, 1936]
+    kind: interface
+    components: [revocation, pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Enrol a new node and observe the Revocation service's stream: an entry adding the node's key
+      reaches every other node, signed by a Revocation service working key. Revoke the node: a
+      removal entry follows, after which other nodes reject records it signs.
+    security_critical: true
+  - id: "KEY-101"
+    title: "Restrictive state is believed from any enrolled node"
+    statement: >-
+      A record that makes state more restrictive is accepted when signed by any enrolled node. Any
+      enrolled node may raise taint on a tree or consume from a budget.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > rule 1"
+    spec_lines: [1938, 1938]
+    kind: behaviour
+    components: [engine, pep, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      From node A raise the untrusted-content flag on a tree and consume 10 units of its budget;
+      then send a call for the same tree through node B: B treats the tree as tainted and sees the
+      budget reduced by 10.
+    security_critical: true
+  - id: "KEY-102"
+    title: "Permissive state is believed only from the Token Service"
+    statement: >-
+      A record that makes state more permissive is accepted only when signed by the authority, the
+      Token Service. Only the Token Service can open a tree as clean, reset a budget window or lift
+      a hold. The same record signed by an enforcement point's audit key is rejected.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > rule 2"
+    spec_lines: [1940, 1940]
+    kind: invariant
+    components: [engine, pep, token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      With a valid enrolled node key, write three records: one opening a new tree as clean, one
+      resetting a budget window and one lifting a hold. Readers reject all three and treat the trees
+      as tainted, held and at their previous budget. The same three records signed by the Token
+      Service are accepted.
+    security_critical: true
+  - id: "KEY-103"
+    title: "Taint never clears"
+    statement: >-
+      Once a taint flag is set on a delegation tree it is never removed. No component, the Token
+      Service included, writes or accepts a record that clears taint from a tree.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > rule 2"
+    spec_lines: [1940, 1940]
+    kind: invariant
+    components: [engine, token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Taint a tree, then write a record that omits or unsets the flag, signed first by an enrolled
+      node key and then by the Token Service: readers still treat the tree as tainted in both cases.
+      A property test over random sequences of state writes never observes a flag go from set to
+      unset.
+    security_critical: true
+  - id: "KEY-104"
+    title: "A missing, unsigned or stale security-state record counts as tainted"
+    statement: >-
+      When the security-state record of a delegation tree is missing, carries no valid signature, or
+      is older than the tree's watermark, readers treat the tree as tainted.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > rule 2"
+    spec_lines: [1940, 1940]
+    kind: invariant
+    components: [engine, pep, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      For a clean tree, in turn delete its state record, strip the record's signature, and replace
+      the record with an earlier validly signed version below the watermark. After each, a call that
+      taint would hold or refuse is held or refused and the receipt gives the taint reason.
+    security_critical: true
+  - id: "KEY-105"
+    title: "A compromised node can over-restrict the trees it touches"
+    statement: >-
+      A compromised enforcement point, using its valid audit key, can raise taint on and consume the
+      budgets of the delegation trees it touches, denying service to them. The specification accepts
+      this exposure.
+    spec_ref: "Key management > No fleet-wide secrets on nodes"
+    spec_lines: [1942, 1942]
+    kind: residual_risk
+    components: [pep, engine, state-store]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      With a drill node's key, taint a tree and exhaust its budget; calls on that tree are then held
+      or refused elsewhere. The documented residual risks name this denial of service and the
+      node-compromise runbook as its remedy.
+    security_critical: false
+  - id: "KEY-106"
+    title: "A compromised node cannot clear a tree"
+    statement: >-
+      Possession of an enrolled node's audit key does not allow a tree's taint to be cleared, its
+      budget window to be reset or its hold to be lifted, on that node's own trees or on any other.
+    spec_ref: "Key management > No fleet-wide secrets on nodes"
+    spec_lines: [1942, 1942]
+    kind: invariant
+    components: [engine, pep, state-store, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      In the adversarial suite, give the attacker a valid enrolled node key and write access to the
+      state store. Every attempt to make a tainted tree read as clean, including replay of an older
+      clean record and deletion of the record, leaves the tree tainted on every other node.
+    security_critical: true
+  - id: "KEY-107"
+    title: "The tenant masters for hash and session keys stay in the key manager"
+    statement: >-
+      For each tenant, the master key from which argument-hash keys are derived and the master key
+      from which session keys are derived stay in the key manager. Neither master is ever delivered
+      to a node.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Hash and session keys are derived"
+    spec_lines: [1944, 1944]
+    kind: invariant
+    components: [key-manager, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Confirm both masters are non-exportable keys in the key manager for which nodes have no use
+      right. Capture everything a node receives at an epoch change and find derived keys only; a
+      node memory dump contains neither master.
+    security_critical: true
+  - id: "KEY-108"
+    title: "A node receives only the derived key for its own node or pool and the current epoch"
+    statement: >-
+      A node is given only the argument-hash key derived for that node and the session key derived
+      for its own pool, and only for the current 24-hour epoch. A request for another node's key,
+      another pool's key or another epoch's key is refused.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Hash and session keys are derived"
+    spec_lines: [1944, 1944]
+    kind: invariant
+    components: [key-manager, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Authenticated as node A of pool P, request the argument-hash key of node B, the session key of
+      pool Q, and the keys for the next and the previous epoch: all are refused. The request for A's
+      own keys for the current epoch succeeds.
+    security_critical: true
+    notes: "Line 228 restricts the derived keys to gateways and boundary sidecars."
+  - id: "KEY-109"
+    title: "Hash and session keys are derived with HKDF"
+    statement: >-
+      The per-node argument-hash key and the per-pool session key are derived from the tenant's
+      master with HKDF, with the node or pool and the 24-hour epoch as derivation inputs.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Hash and session keys are derived"
+    spec_lines: [1944, 1944]
+    kind: interface
+    components: [key-manager, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Against the software key store with a known test master, compute HKDF (RFC 5869) over the
+      documented inputs for a node and epoch and compare with the key the platform delivers to that
+      node: they are equal. Published test vectors cover a node key and a pool key.
+    security_critical: true
+    notes: "The references list RFC 5869 (line 2777). The hash, salt and info layout are not stated; see issue KEY-Q10."
+  - id: "KEY-110"
+    title: "Memory taken from one node yields one day of one node's derived keys"
+    statement: >-
+      An attacker who reads the memory of one node obtains that node's derived keys for one 24-hour
+      epoch and nothing for other nodes, other pools beyond the node's own, or other epochs. The
+      specification accepts this bounded exposure.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Hash and session keys are derived"
+    spec_lines: [1944, 1944]
+    kind: residual_risk
+    components: [pep, key-manager]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Using the keys dumped from one node, verify argument hashes in that node's receipts for the
+      current epoch, then fail to verify hashes in its receipts for the previous epoch and in
+      another node's receipts. The documented residual risks state the one-node, one-day bound.
+    security_critical: true
+    notes: "The previous session key is kept for one session lifetime (line 1926), so a dump can include it as well."
+  - id: "KEY-111"
+    title: "An auditor verifies an old receipt by asking the key manager to re-derive the key"
+    statement: >-
+      To verify the argument hash in a receipt from a past epoch, an auditor asks the key manager to
+      derive again the key for that node and epoch. Past epoch keys are not stored on nodes for this
+      purpose.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Hash and session keys are derived"
+    spec_lines: [1944, 1944]
+    kind: behaviour
+    components: [key-manager, audit-ledger, cli]
+    phase: "1"
+    edition: core
+    verification: >-
+      Take a receipt 10 epochs old and the original arguments, request the key for its node and
+      epoch under the auditor role, and recompute the hash: it equals the value in the receipt. The
+      same request from an identity without the auditor role is refused.
+    security_critical: true
+  - id: "KEY-112"
+    title: "Every re-derivation request is logged"
+    statement: >-
+      Each request to re-derive a past argument-hash or session key is logged, with who asked and
+      for which node or pool and epoch.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Hash and session keys are derived"
+    spec_lines: [1944, 1944]
+    kind: behaviour
+    components: [key-manager, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make one re-derivation request and find an entry for it in the module's log and in the Audit
+      Ledger naming the requester, the node or pool and the epoch. A refused request is logged as
+      well.
+    security_critical: true
+  - id: "KEY-113"
+    title: "After a node compromise the node's audit key and SVID are revoked"
+    statement: >-
+      The first step of the response to a compromised node is to revoke both its audit key and its
+      SVID.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Re-signing after a node compromise"
+    spec_lines: [1946, 1946]
+    kind: process
+    components: [revocation, operations, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the node-compromise drill: the node's audit key is removed from the list of enrolled node
+      keys and its SPIFFE ID is on the revocation list; afterwards a token exchange from the node
+      and a state record signed by it are both refused.
+    security_critical: true
+    notes: "Line 2418 targets containment in 5 minutes, with the node drained."
+  - id: "KEY-114"
+    title: "Restrictive records written by a compromised node are kept"
+    statement: >-
+      Records in which a compromised node raised taint or consumed budget stay in force after its
+      key is revoked. Revoking a node never makes a tree less restricted.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Re-signing after a node compromise"
+    spec_lines: [1946, 1946]
+    kind: invariant
+    components: [engine, state-store, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Have the drill node raise taint on a tree and consume budget, then revoke the node and run the
+      re-signing: the tree is still tainted and the budget is still reduced by the amount consumed.
+    security_critical: true
+  - id: "KEY-115"
+    title: "Trees a compromised node served count as tainted until the Token Service re-signs their state"
+    statement: >-
+      Every delegation tree served by a compromised node is treated as tainted from the moment the
+      node's key is revoked until the Token Service has re-signed that tree's state from the Token
+      Service's own watermark.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Re-signing after a node compromise"
+    spec_lines: [1946, 1946]
+    kind: behaviour
+    components: [token-service, engine, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Revoke the drill node and, before re-signing, send a call on a tree it served through another
+      node: the call is handled as tainted. After the Token Service re-signs the tree's state, the
+      state carries the Token Service's signature and reflects its watermark, not the node's
+      records.
+    security_critical: true
+    notes: "Line 2418 adds that trees the node could renew in the last 15 minutes are killed."
+  - id: "KEY-116"
+    title: "The node-compromise runbook is owned by the platform security on-call"
+    statement: >-
+      The runbook for revoking a compromised node and re-signing its state names the platform
+      security on-call as its owner.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Re-signing after a node compromise"
+    spec_lines: [1946, 1946]
+    kind: process
+    components: [operations, docs]
+    phase: "1"
+    edition: core
+    verification: >-
+      Open the node-compromise runbook in the repository: its owner field is the platform security
+      on-call, and the paging configuration routes its trigger to that rotation.
+    security_critical: false
+  - id: "KEY-117"
+    title: "Re-signing after a node compromise targets 15 minutes per tenant"
+    statement: >-
+      Re-signing the state of the trees a compromised node served has a target of 15 minutes per
+      tenant. The target is provisional until it is confirmed by measurement at the Phase 1 exit.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Re-signing after a node compromise"
+    spec_lines: [1946, 1946]
+    kind: limit
+    components: [token-service, operations]
+    phase: "1"
+    edition: core
+    tunables:
+      nodeCompromiseResignTarget: "15 minutes per tenant (to be confirmed by measurement at the Phase 1 exit)"
+    verification: >-
+      In the Phase 1 exit drill on the reference deployment, measure for each tenant the time from
+      the node's revocation to the last of its trees being re-signed; the figure is published and is
+      at most 15 minutes per tenant, or the target is changed.
+    security_critical: true
+    notes: "The specification names no setting; the tunable name is this register's label. The Phase 1 exit gate (line 2667) requires the time taken to be published."
+  - id: "KEY-118"
+    title: "The node-compromise procedure is rehearsed every quarter"
+    statement: >-
+      The procedure for revoking a compromised node and re-signing its state is rehearsed every
+      quarter.
+    spec_ref: "Key management > No fleet-wide secrets on nodes > Re-signing after a node compromise"
+    spec_lines: [1946, 1946]
+    kind: process
+    components: [operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Query the drill receipts for the node-compromise procedure: at least one exists in every
+      calendar quarter since the deployment went live, each with measured containment and re-signing
+      times.
+    security_critical: false
+    notes: "Line 2446 lists the drill as quarterly, proving the 5-minute and 15-minute targets."
+  - id: "KEY-119"
+    title: "Minting continues for up to 12 hours without the key manager"
+    statement: >-
+      While the key manager is unavailable, the Token Service keeps minting tokens with the working
+      keys that were already certified, for as long as those keys remain valid, which is up to 12
+      hours.
+    spec_ref: "Key management > When the key manager is unavailable > table row Token signing"
+    spec_lines: [1952, 1952]
+    kind: behaviour
+    components: [token-service, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Certify fresh working keys, make the key manager unreachable and mint a token every minute:
+      mints succeed and verify until the working key's 12-hour validity ends.
+    security_critical: false
+    notes: "Line 2235 gives the same 12-hour tolerance in the dependency table."
+  - id: "KEY-120"
+    title: "When working keys expire during an outage mints stop and calls needing a token get 503"
+    statement: >-
+      When the key manager has been unavailable until a Token Service replica's working key has
+      expired, that replica stops minting, and a call that needs a token is answered with status
+      503. No token is minted under an expired or uncertified key.
+    spec_ref: "Key management > When the key manager is unavailable > table row Token signing"
+    spec_lines: [1952, 1952]
+    kind: behaviour
+    components: [token-service, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Keep the key manager unreachable past the working key's expiry and send a call that requires a
+      token exchange: the response is 503, the mint log has no entry after the expiry, and no token
+      signed by the expired key is issued.
+    security_critical: true
+  - id: "KEY-121"
+    title: "Revocation entries and heartbeats are signed for up to 12 hours without the key manager"
+    statement: >-
+      While the key manager is unavailable, the Revocation service keeps signing list entries and
+      freshness heartbeats with its current working keys, for up to 12 hours.
+    spec_ref: "Key management > When the key manager is unavailable > table row Revocation and freshness"
+    spec_lines: [1953, 1953]
+    kind: behaviour
+    components: [revocation, key-manager]
+    phase: "0"
+    edition: core
+    verification: >-
+      With fresh working keys, make the key manager unreachable: nodes keep receiving valid
+      freshness timestamps every second and a kill issued during the outage still reaches nodes and
+      takes effect, until the working keys expire.
+    security_critical: true
+  - id: "KEY-122"
+    title: "When revocation working keys expire during an outage nodes go stale and follow the degradation ladder"
+    statement: >-
+      When the key manager has been unavailable until the Revocation service's working keys have
+      expired, nodes no longer receive an acceptable freshness timestamp, count as stale and apply
+      the degradation ladder. They do not accept heartbeats signed by an expired working key.
+    spec_ref: "Key management > When the key manager is unavailable > table row Revocation and freshness"
+    spec_lines: [1953, 1953]
+    kind: behaviour
+    components: [revocation, pep, engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Keep the key manager unreachable past the working keys' expiry: within the ladder's first step
+      nodes refuse high-impact calls and new delegations as stale, and a heartbeat signed by the
+      expired key is rejected.
+    security_critical: true
+    notes: "Line 2242 summarises the ladder: high-impact calls and new delegations stop after 5 seconds, writes after 15 minutes."
+  - id: "KEY-123"
+    title: "Vault releases and content reads continue on cached data keys for 15 minutes without the key manager"
+    statement: >-
+      While the key manager is unavailable, credential releases from the Token Vault and reads of
+      stored content keep working on data keys already cached in memory, for 15 minutes.
+    spec_ref: "Key management > When the key manager is unavailable > table row Vault and content data keys"
+    spec_lines: [1954, 1954]
+    kind: behaviour
+    components: [vault, state-store, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Unwrap a tenant's data key, make the key manager unreachable at once, and release a credential
+      and read stored content for that tenant every minute: both succeed for 15 minutes.
+    security_critical: false
+    notes: "The table says 15 minutes without 'up to'; see issue KEY-Q3. Line 2235 gives the same tolerance."
+  - id: "KEY-124"
+    title: "When cached data keys expire during an outage calls needing a credential or stored content get 503"
+    statement: >-
+      When the key manager has been unavailable until a cached data key has expired, a call that
+      needs a credential from the vault or needs stored content is answered with status 503. No data
+      key is used past its 15 minutes.
+    spec_ref: "Key management > When the key manager is unavailable > table row Vault and content data keys"
+    spec_lines: [1954, 1954]
+    kind: behaviour
+    components: [vault, state-store, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Keep the key manager unreachable for 16 minutes and send a call that needs a vault credential
+      and one that needs stored content: both return 503, and neither service decrypts anything
+      after the data key's expiry.
+    security_critical: true
+  - id: "KEY-125"
+    title: "Derived hash and session keys keep working until the epoch ends, 24 hours at most"
+    statement: >-
+      While the key manager is unavailable, a node keeps using its derived argument-hash and session
+      keys for the current epoch until that epoch ends, which is 24 hours at most.
+    spec_ref: "Key management > When the key manager is unavailable > table row Derived hash and session keys"
+    spec_lines: [1955, 1955]
+    kind: behaviour
+    components: [pep, engine, key-manager]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make the key manager unreachable in mid-epoch: until the epoch boundary, receipts carry
+      argument hashes under the derived key with no fallback flag, and legacy sessions keep working.
+    security_critical: false
+  - id: "KEY-126"
+    title: "After the epoch ends without the key manager receipts use a node-local key and are flagged"
+    statement: >-
+      When an epoch ends while the key manager is unavailable, a node keeps writing receipts, hashes
+      their arguments with a key local to the node, and flags each such receipt as written under the
+      fallback key.
+    spec_ref: "Key management > When the key manager is unavailable > table row Derived hash and session keys"
+    spec_lines: [1955, 1955]
+    kind: behaviour
+    components: [pep, engine, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Keep the key manager unreachable across an epoch boundary and send a call: a receipt is still
+      written and chained, it carries the fallback flag, and its argument hash does not verify under
+      any key the key manager can derive. Receipts before the boundary carry no flag.
+    security_critical: true
+    notes: "The node-local key's origin and the flag's name are not specified; see issue KEY-Q6."
+  - id: "KEY-127"
+    title: "After the epoch ends without the key manager legacy sessions and pending input-required rounds end"
+    statement: >-
+      When an epoch ends while the key manager is unavailable, the pool has no new session key, so
+      legacy sessions and pending input-required rounds end. A gateway does not seal session
+      identifiers or continuation state with an expired or node-local key.
+    spec_ref: "Key management > When the key manager is unavailable > table row Derived hash and session keys"
+    spec_lines: [1955, 1955]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Keep the key manager unreachable across an epoch boundary: a request carrying a sealed legacy
+      session identifier and a round returning sealed continuation state are rejected, and the
+      gateway issues no new sealed identifier until a derived key is available again.
+    security_critical: true
+    notes: "The interplay with the previous key being kept for one session lifetime (line 1926) is not spelled out."
+  - id: "KEY-128"
+    title: "Receipts are written and chained indefinitely without the key manager"
+    statement: >-
+      While the key manager is unavailable, for however long, receipts continue to be written and
+      hash-chained. The loss of the checkpoint key never stops receipt writing.
+    spec_ref: "Key management > When the key manager is unavailable > table row Ledger checkpoints"
+    spec_lines: [1956, 1956]
+    kind: behaviour
+    components: [pep, audit-ledger, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make the key manager unreachable for 48 hours of rig time while sending traffic: every decision
+      has a signed receipt, each node's chain verifies end to end across the outage, and no decision
+      was refused for lack of a checkpoint.
+    security_critical: true
+  - id: "KEY-129"
+    title: "Checkpoints missed during an outage are countersigned when the key manager returns"
+    statement: >-
+      Checkpoints that could not be countersigned while the key manager was unavailable are
+      countersigned once it returns, covering every receipt written during the outage.
+    spec_ref: "Key management > When the key manager is unavailable > table row Ledger checkpoints"
+    spec_lines: [1956, 1956]
+    kind: behaviour
+    components: [audit-ledger, key-manager]
+    phase: "1"
+    edition: enterprise
+    verification: >-
+      After the outage ends, list the checkpoints: every interval of the outage has a countersigned
+      checkpoint, each receipt written during the outage has an inclusion proof under one of them,
+      and no interval is left without a countersignature.
+    security_critical: true
+    notes: "Countersigned checkpoints are an Enterprise feature in the editions table (line 96)."
+  - id: "KEY-130"
+    title: "Bundle and grant verification never depends on the key manager"
+    statement: >-
+      Verification of policy bundles and Registry grants uses pinned public keys only, so it keeps
+      working indefinitely while the key manager is unavailable, and a new bundle published during
+      the outage can still be verified and loaded.
+    spec_ref: "Key management > When the key manager is unavailable > table row Bundle and grant verification"
+    spec_lines: [1957, 1957]
+    kind: behaviour
+    components: [engine, pap, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Make the key manager unreachable, publish a new bundle signed on hardware tokens, and restart
+      a node: the node verifies and loads the new bundle and verifies Registry grants, and its trace
+      shows no call to the key manager.
+    security_critical: true
+  - id: "KEY-131"
+    title: "A bundle cannot be signed during an outage where a signer's key is in the module"
+    statement: >-
+      While the key manager is unavailable, a new bundle cannot be signed by any signer whose key is
+      held in the module. The specification accepts this limitation.
+    spec_ref: "Key management > When the key manager is unavailable > table row Bundle and grant verification"
+    spec_lines: [1957, 1957]
+    kind: residual_risk
+    components: [pap, key-manager]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      With the key manager unreachable, request a signature from a signer whose key is in the
+      module: the signing fails with an explicit error and no partly signed bundle is published. The
+      operator documentation states the limitation.
+    security_critical: false
+    notes: "Which signer keys are in the module is not stated; see issue KEY-Q5."
+  - id: "KEY-132"
+    title: "An alert fires as soon as any key renewal fails"
+    statement: >-
+      The first failed renewal of any working key, data key or derived key raises an alert at once.
+      A renewal failure is never retried silently until the key expires.
+    spec_ref: "Key management > When the key manager is unavailable"
+    spec_lines: [1959, 1959]
+    kind: behaviour
+    components: [token-service, revocation, vault, pep, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Make the key manager unreachable just before a scheduled renewal of each key class in turn: an
+      alert naming the service and the key class fires on the first failed attempt, before the key
+      in use has expired.
+    security_critical: true
+    notes: "Line 2422 makes a failed renewal of any working key the trigger of the key manager outage runbook."
+  - id: "KEY-133"
+    title: "The renewal-failure alert is claimed to come hours before any service is affected"
+    statement: >-
+      The specification asserts that the alert on a failed renewal arrives hours before any service
+      is affected. The claim covers the 12-hour working keys; it presupposes that renewal is
+      attempted well before the key in use expires.
+    spec_ref: "Key management > When the key manager is unavailable"
+    spec_lines: [1959, 1959]
+    kind: claim
+    components: [operations, token-service, revocation]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      In the key manager fault-injection drill, record for the Token Service and the Revocation
+      service the time of the first renewal-failure alert and the time of the first refused mint or
+      stale node; the published gap is compared with the claim.
+    security_critical: false
+    notes: "Data keys last 15 minutes, so the claim cannot hold for them; see issue KEY-Q3."
+  - id: "KEY-134"
+    title: "Root keys are generated in a scripted, witnessed ceremony"
+    statement: >-
+      Root keys are generated in a key ceremony that follows a written script and is attended by
+      witnesses.
+    spec_ref: "Key management > Ceremony and break-glass > Key ceremony"
+    spec_lines: [1963, 1963]
+    kind: process
+    components: [key-manager, operations]
+    phase: "0"
+    edition: core
+    verification: >-
+      Inspect the ceremony record for each root key: it references a versioned script, lists each
+      step as performed, and names the witnesses who attended and signed. A root key in the module
+      with no ceremony record fails the audit.
+    security_critical: true
+    notes: "Phase 0 rehearses the first ceremony (line 2666); line 2453 has a yearly rehearsal."
+  - id: "KEY-135"
+    title: "Administrative operations on the module need three of five custodians"
+    statement: >-
+      An administrative operation on the key manager's module is carried out only with the
+      authorisation of three of the five key custodians.
+    spec_ref: "Key management > Ceremony and break-glass > Key ceremony"
+    spec_lines: [1963, 1963]
+    kind: invariant
+    components: [key-manager, operations]
+    phase: "0"
+    edition: core
+    tunables:
+      custodianQuorum: "three of five"
+    verification: >-
+      Attempt an administrative operation (create a root key, change a key policy, restore a backup)
+      with two custodian credentials: the module refuses. With three it succeeds, and the module log
+      names the three custodians.
+    security_critical: true
+    notes: "The specification names no setting; the tunable name is this register's label. The emergency re-key names two custodians and the incident commander; see issue KEY-Q2."
+  - id: "KEY-136"
+    title: "No key custodian is also a platform administrator"
+    statement: >-
+      A person who is a key custodian does not also hold the platform administrator role.
+    spec_ref: "Key management > Ceremony and break-glass > Key ceremony"
+    spec_lines: [1963, 1963]
+    kind: invariant
+    components: [operations, key-manager]
+    phase: "0"
+    edition: core
+    verification: >-
+      Compare the list of the five custodians with the membership of the platform administrator
+      role at the identity provider: the intersection is empty. A role-assignment check refuses to
+      grant either role to a holder of the other.
+    security_critical: true
+    notes: "Line 2408 states the same separation in the roles table."
+  - id: "KEY-137"
+    title: "The signed ceremony record is stored in the Audit Ledger"
+    statement: >-
+      The record of each key ceremony is signed and stored in the Audit Ledger.
+    spec_ref: "Key management > Ceremony and break-glass > Key ceremony"
+    spec_lines: [1963, 1963]
+    kind: process
+    components: [audit-ledger, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Retrieve the ceremony record for a root key from the Audit Ledger: it is present, its
+      signatures verify against the custodians' keys, and it is covered by the ledger's chain.
+    security_critical: true
+    notes: "The ceremony is rehearsed in Phase 0; the Audit Ledger that stores the record arrives in Phase 1. Line 2602 lists the record's signers as the custodians present."
+  - id: "KEY-138"
+    title: "Scheduled key rotation is automatic"
+    statement: >-
+      Every rotation that follows a schedule is performed automatically, without an operator having
+      to start it.
+    spec_ref: "Key management > Ceremony and break-glass > Scheduled rotation is automatic"
+    spec_lines: [1965, 1965]
+    kind: behaviour
+    components: [key-manager, token-service, revocation, vault, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Advance the rig's clock through each scheduled interval (12 hours, 24 hours, 30 days, one
+      year) with no operator action: the corresponding keys rotate, and the logs show the rotations
+      were started by the scheduler.
+    security_critical: false
+  - id: "KEY-139"
+    title: "A rotation that does not happen on time raises an alert and is never silently extended"
+    statement: >-
+      When a scheduled rotation does not complete on time, an alert is raised. The validity of the
+      key that should have been replaced is never extended silently.
+    spec_ref: "Key management > Ceremony and break-glass > Scheduled rotation is automatic"
+    spec_lines: [1965, 1965]
+    kind: invariant
+    components: [key-manager, token-service, revocation, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Block the rotation of each key class in turn: an alert fires when the due time passes, the
+      certificate or validity of the old key is unchanged, and verifiers reject the old key once its
+      original validity ends.
+    security_critical: true
+  - id: "KEY-140"
+    title: "Two custodians and the incident commander can replace the issuer key within 1 hour"
+    statement: >-
+      In an emergency the Token Service issuer key can be replaced on the authority of two key
+      custodians and the incident commander, and the replacement completes within 1 hour.
+    spec_ref: "Key management > Ceremony and break-glass > Emergency re-key"
+    spec_lines: [1967, 1967]
+    kind: process
+    components: [key-manager, token-service, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the emergency re-key drill with exactly two custodians and the incident commander: the
+      receipted interval from start to the new issuer key being in force everywhere is at most 1
+      hour. An attempt with one custodian, or without the incident commander, is refused.
+    security_critical: true
+    notes: "Line 2420 gives the same owner and target; the quorum differs from three of five, see issue KEY-Q2."
+  - id: "KEY-141"
+    title: "An emergency key set is pushed over the revocation stream and skips the 24-hour publication"
+    statement: >-
+      After an emergency re-key the new issuer key set reaches verifiers over the revocation stream
+      and is trusted on arrival. The 24 hours of advance publication that a scheduled rotation
+      observes do not apply.
+    spec_ref: "Key management > Ceremony and break-glass > Emergency re-key"
+    spec_lines: [1967, 1967]
+    kind: behaviour
+    components: [revocation, token-service, pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      During the drill, capture the revocation stream: it carries the new issuer key set, signed by
+      a Revocation service working key. A node that receives it accepts a token chained to the new
+      issuer at once and rejects one chained to the old issuer; a key set that arrives unsigned or
+      by another channel is ignored.
+    security_critical: true
+  - id: "KEY-142"
+    title: "After an emergency re-key every outstanding token dies within 60 seconds"
+    statement: >-
+      Once the emergency key set has been pushed, every token issued under the previous issuer key
+      is unusable within 60 seconds.
+    spec_ref: "Key management > Ceremony and break-glass > Emergency re-key"
+    spec_lines: [1967, 1967]
+    kind: limit
+    components: [token-service, revocation, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Mint tokens up to the moment of the push and present them every second at enforcement points,
+      one of them cut off from the revocation stream: none is accepted later than 60 seconds after
+      the push.
+    security_critical: true
+    notes: "Line 2420 adds that calls see brief 503s until workloads exchange again."
+  - id: "KEY-143"
+    title: "A tenant's key-encryption key can be replaced within 1 hour"
+    statement: >-
+      A tenant's key-encryption key can be replaced, with the tenant's data keys re-wrapped, within
+      1 hour.
+    spec_ref: "Key management > Ceremony and break-glass > Tenant re-key"
+    spec_lines: [1969, 1969]
+    kind: limit
+    components: [key-manager, vault, state-store, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      Run the tenant re-key drill on a tenant loaded to the reference volume: the receipted interval
+      from start to the last data key re-wrapped under the new key is at most 1 hour.
+    security_critical: true
+    notes: "Line 2449 has this drilled twice a year against the 1-hour target."
+  - id: "KEY-144"
+    title: "Operations documents the tenant re-key runbook and what stops while it runs"
+    statement: >-
+      The Operations documentation contains the runbook for a tenant re-key and states what stops
+      working while the re-key is running.
+    spec_ref: "Key management > Ceremony and break-glass > Tenant re-key"
+    spec_lines: [1969, 1969]
+    kind: process
+    components: [docs, operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Open the tenant re-key runbook in the repository: it has a trigger, an owner, steps as
+      commands, an exit check and a section stating what stops while it runs.
+    security_critical: false
+    notes: "Line 2419: that tenant's vault releases and stored content pause while data keys are re-wrapped, and third-party grants are revoked."
+  - id: "KEY-145"
+    title: "The emergency re-key and the node-compromise procedure are exercised on a schedule"
+    statement: >-
+      Both the emergency re-key and the node-compromise procedure are exercised at scheduled
+      intervals, not only when an incident occurs.
+    spec_ref: "Key management > Ceremony and break-glass > Rehearsal"
+    spec_lines: [1971, 1971]
+    kind: process
+    components: [operations]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Inspect the drill schedule: it lists both procedures with a recurrence, and the drill history
+      shows each was run at or before every scheduled date.
+    security_critical: false
+    notes: "The cadence is given elsewhere: quarterly for node compromise (lines 1946, 2446) and twice a year for the emergency issuer re-key (line 2449); see issue KEY-Q12."
+  - id: "KEY-146"
+    title: "Each rehearsal of the re-key and node-compromise procedures is receipted"
+    statement: >-
+      Every exercise of the emergency re-key or of the node-compromise procedure produces a receipt
+      that records that it ran.
+    spec_ref: "Key management > Ceremony and break-glass > Rehearsal"
+    spec_lines: [1971, 1971]
+    kind: process
+    components: [operations, audit-ledger]
+    phase: "3a"
+    edition: core
+    verification: >-
+      For each entry in the drill history of the two procedures, find a signed receipt in the Audit
+      Ledger carrying the procedure, the participants, the start and end times and the outcome.
+    security_critical: false

@@ -1,0 +1,3956 @@
+# Requirements register: Request lifecycle.
+# Source: TatarusGate architecture specification (converted markdown), lines 341 to 431.
+# Line numbers in spec_lines and in notes refer to that converted file.
+# The section names no settings except the route value pass_tainted and the Registry field
+# statusTool. Other keys under tunables are descriptive labels for values the text gives
+# without a setting name; the values are exactly as written.
+schema_version: 1
+section: "Request lifecycle"
+prefix: "LIFE"
+spec_lines: [341, 431]
+issues:
+  - id: "LIFE-Q1"
+    description: >-
+      Gate 1 joins mutual TLS and the user's OIDC token with 'or', and its failure column reads
+      'Connection refused, or 401'. The row does not say whether a request may need both (a workload
+      connection that also carries a user token), which failure gives a refused connection and which
+      gives 401, or what happens to a request whose inbound trace context fails validation (refused,
+      or continued with a fresh context). It also does not list the identity and forwarding headers
+      that are stripped.
+    spec_lines: [353, 353]
+    impact: >-
+      The gate 1 state machine and its conformance cases cannot be fixed: the implementer must
+      choose the answer for an invalid trace context and the exact header strip list.
+  - id: "LIFE-Q2"
+    description: >-
+      Gate 2 says 'An open stream is reset' without saying how for each protocol (HTTP/1.1, HTTP/2,
+      SSE, MCP Streamable HTTP), or what the caller is told. The row also does not say what the
+      expected audience value is, or which of the token's claims carry the workload, pod instance,
+      user, tool or backend, and tenant that are looked up in the revocation set.
+    spec_lines: [354, 354]
+    impact: >-
+      A client cannot tell a revocation reset from a network fault, and the revocation lookup keys
+      cannot be derived from this section alone.
+  - id: "LIFE-Q3"
+    description: >-
+      Gate 3 fails with '429, or 403' without saying which check gives which. The status table
+      suggests 429 for rate limits, call caps, budgets and shedding, which would leave 403 for a CEL
+      require rule, but that is not stated. The table mentions a call cap that gate 3 does not list.
+      The section releases budget reservations only for rejected and not_sent outcomes and does not
+      say that a reservation made at gate 3 is released when gates 4 to 7 refuse the request or an
+      approval expires.
+    spec_lines: [355, 408]
+    impact: >-
+      The code for a failed CEL rule and for a full bulkhead is a guess, and a refused request could
+      leak a budget reservation.
+  - id: "LIFE-Q4"
+    description: >-
+      Gate 4 fails with '413, 400, or deny'. Only three mappings are given elsewhere: over the limit
+      is 413, malformed JSON is 400 and a header and body mismatch is 400 with -32020. The answer
+      for a duplicate key, a depth violation, a schema failure, a failed tool pin, prompt pin, Agent
+      Card signature or destination address is not stated, and neither is the HTTP status of a gate
+      4 'deny'. The section names tiered depth limits without giving a value, does not define the
+      canonical form of a decimal, does not say what the destination address is checked against, and
+      does not say what a caller receives when it calls a tool that is hidden because it drifted.
+    spec_lines: [356, 407]
+    impact: >-
+      Status codes and reasons for most gate 4 failures, and the depth limits themselves, must be
+      taken from other sections or invented.
+  - id: "LIFE-Q5"
+    description: >-
+      Two rules meet at gate 5 without a boundary between them. The gate table says a dependency
+      that misses its deadline gives 503. The cross-gate rule says any error at gate 5 is a deny
+      with policy_error, and names a missing context attribute. A relationship store or advisor that
+      answers with an error, or an attribute that is missing because the dependency that supplies it
+      is down, falls under both. The deadlines themselves are not given in this section.
+    spec_lines: [357, 366]
+    impact: >-
+      The same fault could be answered 503 (retried by the client) or 403 policy_error (not
+      retried), and a conformance test cannot say which is correct.
+  - id: "LIFE-Q6"
+    description: >-
+      Gate 6's failure column leaves four cases open. It says a late or absent fast path gives 503
+      'unless the route sets pass_tainted' without saying what then happens (line 2238 says the
+      content passes and the tree takes taint flags, under the setting inspection.fastPathOnMiss).
+      It says a deep path that is down 'sends a high-impact action to approval or gives 503' without
+      saying what chooses between the two. It does not say what happens to an action that is not
+      high-impact when the deep path it was routed to is down. It covers a slow deep path only in
+      hold mode, not in inline mode.
+    spec_lines: [358, 358]
+    impact: >-
+      The fail-closed behaviour of inspection outages cannot be implemented or tested from this
+      section alone.
+  - id: "LIFE-Q7"
+    description: >-
+      The gate table says a policy-readable change at gate 6 returns the request 'to gate 4 once'.
+      The cross-gate rule says 'gates 4 and 5 run once more'. It is not stated whether gate 6 runs
+      again on the changed request, or what happens if a second pass through gate 6 changes a
+      policy-readable field again (deny, proceed on the second decision, or loop). 'A field that
+      policy can read' is not defined here.
+    spec_lines: [358, 370]
+    impact: >-
+      The loop bound and the terminal behaviour of the re-evaluation cannot be fixed, and an
+      implementation could dispatch on a decision taken before the last change.
+  - id: "LIFE-Q8"
+    description: >-
+      Gate 7 depends on things this section does not define: the lifetime after which a pending
+      ticket expires, what voids a preview, and which services are the 'trust service' whose outage
+      gives 503. On the retry it lists the token, revocation, policy and the preview digest, and
+      does not say whether validation (gate 4) and request inspection (gate 6) run again or whether
+      the stored request is used as approved. It does not say what happens when the vault release or
+      the taint write fails after the mint has committed.
+    spec_lines: [359, 359]
+    impact: >-
+      The approval retry path and the failure handling between mint and forwarding are
+      underspecified, so a minted token could be left without a matching dispatch or a clear
+      outcome.
+  - id: "LIFE-Q9"
+    description: >-
+      The introduction says the delegation token is minted last, 'so nothing is issued for a request
+      that will not run'. Gate 7 lists three steps after the mint: the vault releases a credential,
+      taint flags are written, and the request is forwarded. The not_sent outcome also covers a
+      dependency that is down after the mint. A token can therefore be issued for a request that is
+      then not sent.
+    spec_lines: [343, 384]
+    impact: >-
+      The invariant cannot be tested as written. An implementer must decide whether a token minted
+      for a call that ends not_sent is revoked, left to expire, or treated as never issued.
+  - id: "LIFE-Q10"
+    description: >-
+      Gate 8 says 'Mask lists' with no further definition in this section: which lists (tool lists,
+      resource lists, restricted lists) and by what rule is not stated. The gate also names the
+      Audit Ledger under 'Where it runs', while the overview says the ledger is not on the request
+      path. The row does not give the order of its steps, in particular whether the receipt is
+      signed and the intent closed before the response is released, or what gate 8 does when the
+      receipt itself cannot be written.
+    spec_lines: [360, 360]
+    impact: >-
+      The masking behaviour cannot be implemented from this section, and the durability of the
+      evidence relative to the release of the response is not fixed.
+  - id: "LIFE-Q11"
+    description: >-
+      The dispatch intent holds an operation ID and an idempotency key. The section does not say who
+      generates either, what form they take, or whether the idempotency key is the caller's or the
+      Engine's and how it reaches the backend. Intents are written for high-impact calls only, yet
+      the mint log and the receipt 'carry the same operation ID': whether a call that is not
+      high-impact has an operation ID is not stated.
+    spec_lines: [376, 376]
+    impact: >-
+      The join key of the three records and the idempotency contract with backends cannot be
+      specified.
+  - id: "LIFE-Q12"
+    description: >-
+      Outcome names differ between places. The outcome table uses committed, rejected, not_sent and
+      unknown. The gate table says the intent is 'closed as not sent' and that the caller gets
+      'outcome_unknown'. The caller-facing reason for the outcome unknown is outcome_unknown. The
+      section says gate 8 closes each intent, but a not_sent outcome arises from a failure at gate
+      7, before gate 8 runs.
+    spec_lines: [359, 389]
+    impact: >-
+      The enumeration stored in the Receipt WAL and the component that writes a not_sent outcome
+      have to be chosen by the implementer.
+  - id: "LIFE-Q13"
+    description: >-
+      The outcomes committed and rejected depend on the backend having 'confirmed the action' or
+      'refused and nothing changed'. The section does not say how the gateway decides this from a
+      response: which HTTP statuses, JSON-RPC errors or tool results count as a confirmation, as a
+      refusal with no change, or as neither. A backend error after a partial effect is not covered.
+    spec_lines: [382, 383]
+    impact: >-
+      Two implementations would classify the same backend answer differently, and a wrong 'rejected'
+      releases reservations for an action that happened.
+  - id: "LIFE-Q14"
+    description: >-
+      The outcome table says an unknown outcome gets 'No automatic retry'. The next paragraph says
+      that for a tool the Registry marks idempotent 'the stored request is sent again with the same
+      idempotency key', and that the enforcement point makes the re-send. It is not stated whether
+      the re-send and the status call are automatic or started by a person, how many are attempted,
+      or what happens when a re-send or status call itself gets no answer. For the third way, the
+      section does not say what authority 'a person with the receipt' needs, whether one person is
+      enough for a high-impact action, or through which interface the decision is recorded.
+    spec_lines: [385, 387]
+    impact: >-
+      The resolution state machine cannot be written, and the manual path has no stated
+      authorization rule even though it closes a hold on high-impact work.
+  - id: "LIFE-Q15"
+    description: >-
+      The hold and the reconciliation report both depend on a 'call deadline' ('past its call
+      deadline', '5 minutes after its deadline (proposed)'). This section gives no value and no
+      setting name for the deadline; line 1438 implies 30 seconds by default. The 5-minute figure is
+      marked proposed and has no setting name either. The fate of the proposed value is presumably
+      tracked in the open questions, which are not part of this document.
+    spec_lines: [387, 389]
+    impact: >-
+      The time at which the Token Service starts refusing further mints, and the time at which the
+      ledger reports an open intent, cannot be configured or tested against a named setting.
+  - id: "LIFE-Q16"
+    description: >-
+      The scope of the hold is stated twice and not identically. The outcome table holds the tree's
+      further high-impact calls to the target 'until the outcome is resolved', from the moment the
+      outcome is unknown. The Token Service rule blocks further high-impact mints only while a mint
+      'stays open past its call deadline'; before the deadline it refuses only a request that
+      differs in its idempotency key alone. A different high-impact call to the same target, sent
+      after an early reset but before the deadline, is held under the first text and minted under
+      the second. What a held caller receives is stated only for the idempotency-key case
+      (outcome_unknown with the open operation's ID).
+    spec_lines: [385, 387]
+    impact: >-
+      An implementer cannot decide whether a second, different high-impact call to the target may be
+      minted before the deadline, or what answer a held call gets.
+  - id: "LIFE-Q17"
+    description: >-
+      Reconciliation 'reports' intents with no outcome and 'counts' unresolved outcomes per target,
+      without saying where the report and the counts go, who is alerted, or at what count action
+      follows. It closes 'as unknown' a redeemed approval ticket, but the states of an approval
+      ticket are not defined in this section, and it is not said whether the ledger writes to the
+      Token Service's ticket store or keeps its own view.
+    spec_lines: [389, 389]
+    impact: >-
+      The reconciliation outputs have no defined consumer or format, and the component that owns the
+      ticket state change is unclear.
+  - id: "LIFE-Q18"
+    description: >-
+      The Size limits table leaves several points open. Gate 4 calls the limits tiered and includes
+      depth, but the table gives sizes only. It does not say whether the limits are fixed or
+      configurable, how bytes are counted (before or after decompression, with or without headers),
+      what happens to an A2A response over 4 MiB (only the MCP row has a note), how large the
+      hold-back window is, or how a streamed response relates to the 4 MiB inspection limits when an
+      MCP or A2A response is itself streamed.
+    spec_lines: [393, 398]
+    impact: >-
+      Boundary tests for the limits and the behaviour above the response limits cannot be written
+      without further decisions.
+  - id: "LIFE-Q19"
+    description: >-
+      The status table is incomplete for JSON-RPC and for reasons. It gives JSON-RPC codes for a
+      header and body mismatch (-32020) and for refusals, pending approvals, pending audits and
+      unknown outcomes (all -32080), but none for malformed JSON, 401, 413, 429 or 503, and it does
+      not say whether a JSON-RPC error is returned with the matching HTTP status or inside a 200.
+      The 'short fixed list' of reasons is not given: only policy_error, outcome_unknown,
+      approval_pending_group, audit_pending and insufficient_scope appear in this section. The
+      values of 'stage' are not listed, and the fields that carry reason, stage, trace ID, ticket
+      and operation ID are not named.
+    spec_lines: [402, 414]
+    impact: >-
+      The caller-facing error contract cannot be published or tested for conformance without the
+      list of reasons, the stage values and the field names.
+  - id: "LIFE-Q20"
+    description: >-
+      The 504 row applies to 'a state-changing call' whose outcome could not be established and
+      returns the operation ID. Everywhere else the section ties dispatch intents, operation IDs and
+      unknown outcomes to high-impact calls. A state-changing call that is not high-impact has no
+      intent and so, as far as this section says, no operation ID.
+    spec_lines: [374, 410]
+    impact: >-
+      It is undecided whether 504 outcome_unknown applies to every state-changing call or only to
+      high-impact ones, and what such a response carries when there is no operation ID.
+  - id: "LIFE-Q21"
+    description: >-
+      The stream rules do not say what happens when re-authorisation fails (gate 2 suggests the
+      stream is reset), what happens when the Token Service cannot be reached for the batch liveness
+      check, how a stream is ended at 1 hour and whether the client is told to reconnect, or how the
+      1-hour limit relates to the lifetime of the token that opened the stream. The 60-second
+      interval and the 1-hour lifetime have no setting names and are not marked as fixed or
+      configurable.
+    spec_lines: [418, 418]
+    impact: >-
+      A revoked tree's stream could stay open during a Token Service outage, or all streams could be
+      reset by one; the choice between the two is a security and availability decision the text does
+      not make.
+  - id: "LIFE-Q22"
+    description: >-
+      The mode table says every mode runs the same gates but leaves cooperative modes
+      underspecified. For framework middleware it does not say how gate 3 (bulkheads, rate limits,
+      budget reservation, CEL rules) runs when gates 1 to 3 are 'the agent's own credentials', or
+      how gate 7 (ticket, intent, mint, byte-for-byte forwarding) applies to a tool function that
+      the agent's own process executes. For tool hooks, the agent's ask replaces gate 7 'for local
+      actions' only; what counts as local, and how an action that is not local is handled, is not
+      stated. Neither row says what happens to taint and spend reports when no boundary mode can be
+      reached, as on an offline workstation.
+    spec_lines: [422, 430]
+    impact: >-
+      The gate conformance suite cannot be defined for the cooperative modes, and high-impact local
+      actions in tool-hook mode have no stated intent, mint or receipt path.
+  - id: "LIFE-Q23"
+    description: >-
+      The lifecycle figure (line 345) labels gate 7 'Token minted last, receipt before dispatch'.
+      The text says a dispatch intent is written before dispatch and the receipt is signed at gate
+      8, after the response. Section-level statements elsewhere (line 143) describe the Receipt WAL
+      as holding the intent before and the outcome after.
+    spec_lines: [345, 360]
+    impact: >-
+      It is unclear whether a signed decision receipt must exist before dispatch in addition to the
+      intent, or whether the figure's 'receipt' means the intent.
+requirements:
+  - id: "LIFE-001"
+    title: "Every governed request passes eight gates in one fixed order"
+    statement: >-
+      Every governed request passes the same eight gates in a fixed order: 1 Authenticate, 2 Verify
+      tokens, 3 Admit, 4 Validate, 5 Authorize, 6 Inspect request, 7 Preview, approve and dispatch,
+      8 Inspect and record. No governed request skips a gate or takes the gates in another order,
+      apart from the returns to gate 4 and the parallel execution that this section itself permits.
+    spec_ref: "Request lifecycle > introduction"
+    spec_lines: [343, 343]
+    kind: invariant
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a governed call through a node with stage tracing on, on an MCP route, an A2A route and
+      an LLM route. Each trace shows one span per gate, numbered 1 to 8 in that order, and no
+      backend span starts before the gate 7 span.
+    security_critical: true
+    notes: "Gate names are taken from the gate table (lines 353 to 360). The figure (line 345) shows the same order. Gates 6 to 8 are complete only from Phase 3b; the ordering applies from the phase in which the Engine exists."
+  - id: "LIFE-002"
+    title: "Cheap deterministic checks come before inspection, approval and minting"
+    statement: >-
+      The gate order puts the cheap deterministic checks first: authentication, token verification,
+      admission, validation and policy evaluation precede content inspection by the deep path, the
+      preview tool, approval and token minting. A request that fails a deterministic check is
+      refused without any of those later steps being started for it.
+    spec_ref: "Request lifecycle > introduction"
+    spec_lines: [343, 343]
+    kind: invariant
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a request with an expired token, one over its rate limit, one that violates the argument
+      schema and one that policy denies. Each is refused, and the deep-path service, the preview
+      tool, the Approval Broker and the Token Service mint log show no activity for those requests.
+    security_critical: false
+    notes: "The fast path is left out of the list on purpose: line 368 lets it run in parallel with the gate 5 relationship check on routes that permit it."
+  - id: "LIFE-003"
+    title: "Request inspection runs before approval, so the approver sees exactly what will be sent"
+    statement: >-
+      Request inspection (gate 6) completes before approval is requested (gate 7). Any redaction or
+      tokenisation has therefore been applied already, and the request a human approves is exactly
+      the request that will be sent.
+    spec_ref: "Request lifecycle > introduction"
+    spec_lines: [343, 343]
+    kind: invariant
+    components: [engine, approval-broker]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a route whose data-protection action redacts a field, send a call that requires approval.
+      The H presented for approval is computed over the redacted request, and the bytes later
+      forwarded to the backend hash to the request digest that H covers.
+    security_critical: true
+    notes: "Approval ships in Phase 3a and request inspection in Phase 3b; the ordering can be tested once both exist."
+  - id: "LIFE-004"
+    title: "The delegation token is minted last"
+    statement: >-
+      The delegation token for a call is minted only after every earlier step of the lifecycle has
+      passed (authentication, token verification, admission, validation, authorization, request
+      inspection and, where required, approval), so that nothing is issued for a request that will
+      not run.
+    spec_ref: "Request lifecycle > introduction"
+    spec_lines: [343, 343]
+    kind: invariant
+    components: [engine, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send requests that are refused at each of gates 1 to 6, and one whose approval expires at gate
+      7. The Token Service mint log has no entry for any of them.
+    security_critical: true
+    notes: "Within gate 7 a vault release, a taint write and the forwarding follow the mint (line 359); see LIFE-Q9."
+  - id: "LIFE-005"
+    title: "A high-impact action is recorded as an intent before it is dispatched"
+    statement: >-
+      For every high-impact action, a dispatch intent is recorded before the action is dispatched to
+      its backend.
+    spec_ref: "Request lifecycle > introduction"
+    spec_lines: [343, 343]
+    kind: invariant
+    components: [engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Dispatch 1,000 high-impact calls under load against a recording backend. For every request the
+      backend received, the Receipt WAL holds an intent with the same operation ID whose commit time
+      precedes the first byte the backend received.
+    security_critical: true
+    notes: "Line 374 restates the rule: for a high-impact call the gateway records what it is about to do, and then what happened."
+  - id: "LIFE-006"
+    title: "Every dispatch intent is closed by an outcome"
+    statement: >-
+      Every dispatch intent that is written is later closed by a recorded outcome. No intent is left
+      without one.
+    spec_ref: "Request lifecycle > introduction"
+    spec_lines: [343, 343]
+    kind: invariant
+    components: [engine, receipt-wal, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run a mixed load of high-impact calls with injected backend resets, mint failures and node
+      crashes, then let reconciliation run. Every intent in the Receipt WAL has an outcome of
+      committed, rejected, not_sent or unknown, and the Audit Ledger's list of intents without an
+      outcome is empty.
+    security_critical: true
+  - id: "LIFE-007"
+    title: "Gates 1 to 3 run in the enforcement point"
+    statement: >-
+      Gates 1 (Authenticate), 2 (Verify tokens) and 3 (Admit) are executed by the enforcement point
+      itself and not by the Engine.
+    spec_ref: "Request lifecycle > paragraph after the figure"
+    spec_lines: [349, 349]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Stop the Engine beside a gateway and send a request with no credentials, one with an expired
+      token and one over its tenant's rate limit. The enforcement point answers each (connection
+      refused or 401, 401, 429) without the Engine.
+    security_critical: false
+    notes: "In framework-middleware and tool-hook modes the Engine does the revocation lookup (lines 429 and 430)."
+  - id: "LIFE-008"
+    title: "Gates 4 to 8 run in the Engine"
+    statement: >-
+      Gates 4 (Validate), 5 (Authorize), 6 (Inspect request), 7 (Preview, approve and dispatch) and
+      8 (Inspect and record) are executed by the Engine.
+    spec_ref: "Request lifecycle > paragraph after the figure"
+    spec_lines: [349, 349]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Inspect the stage trace of a governed call: the spans for gates 4 to 8 are emitted by the
+      Engine process, and the enforcement point forwards nothing until the Engine has returned its
+      gate 7 decision.
+    security_critical: false
+  - id: "LIFE-009"
+    title: "Nothing reaches a model, tool or agent before gate 7"
+    statement: >-
+      No byte of a governed request, and no call made on its behalf, reaches a model, a tool or an
+      agent before the request has reached gate 7.
+    spec_ref: "Request lifecycle > paragraph after the figure"
+    spec_lines: [349, 349]
+    kind: invariant
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Place a recording backend behind a route and send requests that are refused at each of gates 1
+      to 6. The backend records no connection and no bytes for any of them.
+    security_critical: true
+    notes: "The figure's heading says the same: nothing is forwarded before gate 7."
+  - id: "LIFE-010"
+    title: "Nothing returns to the caller before gate 8"
+    statement: >-
+      No content of a backend's response is returned to the caller until gate 8 has processed it.
+    spec_ref: "Request lifecycle > paragraph after the figure"
+    spec_lines: [349, 349]
+    kind: invariant
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Have a backend return a response that carries a marker string gate 8 is configured to block,
+      as a whole body and as the first chunk of a stream. Capture the caller's socket: the marker
+      never appears.
+    security_critical: true
+    notes: "The text says nothing returns to the caller before gate 8. Refusals issued at gates 1 to 7 are themselves answers to the caller, so the statement is read as covering backend response content."
+  - id: "LIFE-011"
+    title: "Gate 1 terminates mutual TLS on TLS 1.3"
+    statement: >-
+      At gate 1 the enforcement point terminates mutual TLS, on TLS 1.3, for connections from
+      workloads.
+    spec_ref: "Request lifecycle > gate table > row '1 Authenticate' > What happens"
+    spec_lines: [353, 353]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Connect with a valid client certificate over TLS 1.2: the handshake fails. Connect over TLS
+      1.3 without a client certificate: the connection is refused. Connect over TLS 1.3 with a valid
+      X.509-SVID: the handshake completes.
+    security_critical: true
+  - id: "LIFE-012"
+    title: "Gate 1 binds the peer's SPIFFE ID and pod instance"
+    statement: >-
+      On a mutually authenticated connection the enforcement point binds the peer's SPIFFE ID and
+      its pod instance, and these are the workload identity that the later gates use for that
+      connection.
+    spec_ref: "Request lifecycle > gate table > row '1 Authenticate' > What happens"
+    spec_lines: [353, 353]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Connect from two pods of the same workload. The identity each request carries into gate 2, and
+      each receipt, names the SPIFFE ID from the peer certificate and the pod instance of the
+      connecting pod, and the pod instance differs between the two.
+    security_critical: true
+  - id: "LIFE-013"
+    title: "Gate 1 validates the user's OIDC token at the edge"
+    statement: >-
+      Where a user's request arrives at the edge rather than over a workload's mutual TLS
+      connection, the enforcement point validates the user's OIDC token as the gate 1
+      authentication.
+    spec_ref: "Request lifecycle > gate table > row '1 Authenticate' > What happens"
+    spec_lines: [353, 353]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present a request at an edge route with (a) a valid OIDC token from the configured IdP, (b) a
+      token with a bad signature and (c) no token. Only (a) passes gate 1; (b) and (c) get 401.
+    security_critical: true
+    notes: "The text joins mutual TLS and the OIDC token with 'or'; see LIFE-Q1."
+  - id: "LIFE-014"
+    title: "Gate 1 validates a DPoP proof when one is offered"
+    statement: >-
+      When a caller offers a DPoP proof, the enforcement point validates it at gate 1. An offered
+      proof that does not validate fails the gate.
+    spec_ref: "Request lifecycle > gate table > row '1 Authenticate' > What happens"
+    spec_lines: [353, 353]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request with a DPoP-bound token and (a) a valid proof, (b) a proof signed by another
+      key and (c) a proof made for a different method and URL. (a) passes; (b) and (c) get 401.
+    security_critical: true
+    notes: "The Terms table (line 126) defines DPoP by RFC 9449."
+  - id: "LIFE-015"
+    title: "Gate 1 strips caller-supplied identity and forwarding headers"
+    statement: >-
+      At gate 1 the enforcement point removes identity headers and forwarding headers that the
+      caller supplied, so that no later gate and no backend reads a caller-asserted identity or
+      forwarding path.
+    spec_ref: "Request lifecycle > gate table > row '1 Authenticate' > What happens"
+    spec_lines: [353, 353]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request that carries forged identity headers and forwarding headers (for example
+      X-Forwarded-For and Forwarded). Neither the Engine's decision input nor the request the
+      backend receives contains the caller's values, and the identity policy sees comes only from
+      the authenticated credential.
+    security_critical: true
+    notes: "The section does not list the header names; the two named in the verification are examples."
+  - id: "LIFE-016"
+    title: "Gate 1 validates inbound trace context"
+    statement: >-
+      At gate 1 the enforcement point validates the trace context on an inbound request before it is
+      used.
+    spec_ref: "Request lifecycle > gate table > row '1 Authenticate' > What happens"
+    spec_lines: [353, 353]
+    kind: behaviour
+    components: [pep]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send requests with a well-formed W3C trace context, a malformed traceparent and an oversized
+      tracestate. The well-formed context is continued in the node's spans. The malformed values
+      appear in no span, receipt or outbound request.
+    security_critical: false
+    notes: "What happens to a request whose trace context is invalid is not stated; see LIFE-Q1. Tracing is a Phase 0 deliverable."
+  - id: "LIFE-017"
+    title: "A gate 1 failure refuses the connection or returns 401"
+    statement: >-
+      A request that fails gate 1 goes no further: the enforcement point refuses the connection or
+      answers 401.
+    spec_ref: "Request lifecycle > gate table > row '1 Authenticate' > On failure"
+    spec_lines: [353, 353]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Connect to a mutual-TLS listener without a client certificate: the connection is refused. Send
+      an invalid OIDC token to an edge route: the status is 401. In neither case does a gate 2 span
+      appear.
+    security_critical: true
+  - id: "LIFE-018"
+    title: "Gate 2 checks that the token type is at+jwt"
+    statement: >-
+      At gate 2 the enforcement point accepts a token only if its type is at+jwt.
+    spec_ref: "Request lifecycle > gate table > row '2 Verify tokens' > What happens"
+    spec_lines: [354, 354]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present an otherwise valid token whose type header is JWT, and an ID token: both get 401. The
+      same claims in a token of type at+jwt pass.
+    security_critical: true
+  - id: "LIFE-019"
+    title: "Gate 2 checks the token's signature"
+    statement: >-
+      At gate 2 the enforcement point verifies the token's signature and rejects a token whose
+      signature does not verify.
+    spec_ref: "Request lifecycle > gate table > row '2 Verify tokens' > What happens"
+    spec_lines: [354, 354]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Alter one byte of a valid token's signature, and present a token signed by a key the issuer
+      does not publish. Both get 401.
+    security_critical: true
+  - id: "LIFE-020"
+    title: "Gate 2 checks the token's issuer"
+    statement: >-
+      At gate 2 the enforcement point checks the token's issuer and rejects a token from an issuer
+      it does not accept.
+    spec_ref: "Request lifecycle > gate table > row '2 Verify tokens' > What happens"
+    spec_lines: [354, 354]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present a correctly signed token whose issuer is a different, untrusted issuer: 401. A token
+      from the configured issuer passes this check.
+    security_critical: true
+  - id: "LIFE-021"
+    title: "Gate 2 requires a single audience"
+    statement: >-
+      At gate 2 the enforcement point checks the token's audience, and the token must name a single
+      audience.
+    spec_ref: "Request lifecycle > gate table > row '2 Verify tokens' > What happens"
+    spec_lines: [354, 354]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present a token whose audience is a list of two values that includes this resource, and a
+      token whose single audience is another resource. Both get 401. A token whose only audience is
+      this resource passes.
+    security_critical: true
+  - id: "LIFE-022"
+    title: "Gate 2 checks the token's expiry"
+    statement: >-
+      At gate 2 the enforcement point checks the token's expiry and rejects an expired token.
+    spec_ref: "Request lifecycle > gate table > row '2 Verify tokens' > What happens"
+    spec_lines: [354, 354]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Present a token one second past its expiry by the node's authenticated clock: 401. The same
+      token one second before expiry passes this check.
+    security_critical: true
+  - id: "LIFE-023"
+    title: "Gate 2 checks the token's key binding"
+    statement: >-
+      At gate 2 the enforcement point checks the token's key binding: a token bound to a key is
+      accepted only from a caller that shows it holds that key.
+    spec_ref: "Request lifecycle > gate table > row '2 Verify tokens' > What happens"
+    spec_lines: [354, 354]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Replay a token issued to workload A over workload B's mutual TLS connection, and present a
+      DPoP-bound token with a proof from another key. Both get 401.
+    security_critical: true
+  - id: "LIFE-024"
+    title: "Gate 2 checks the request-bound proof on high-assurance routes"
+    statement: >-
+      On a high-assurance route, gate 2 additionally checks a proof that is bound to the individual
+      request.
+    spec_ref: "Request lifecycle > gate table > row '2 Verify tokens' > What happens"
+    spec_lines: [354, 354]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a high-assurance route send (a) a request with a valid request-bound proof, (b) the same
+      token with no proof and (c) a proof captured from a different request. Only (a) passes; (b)
+      and (c) get 401.
+    security_critical: true
+    notes: "High-assurance mode is a Phase 1 deliverable of the Token Service."
+  - id: "LIFE-025"
+    title: "Gate 2 looks up six identifiers in the revocation set"
+    statement: >-
+      At gate 2 the enforcement point looks up each of these in its revocation set: the token's txn,
+      the workload, the pod instance, the user, the tool or backend, and the tenant. A match on any
+      of them fails the gate.
+    spec_ref: "Request lifecycle > gate table > row '2 Verify tokens' > What happens"
+    spec_lines: [354, 354]
+    kind: behaviour
+    components: [pep, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Revoke in turn a txn, a workload, a pod instance, a user, a tool or backend, and a tenant.
+      After each, send a call that matches only that entry: it gets 401. A call that matches no
+      entry passes.
+    security_critical: true
+  - id: "LIFE-026"
+    title: "The gate 2 revocation lookup is answered from memory"
+    statement: >-
+      The revocation set that gate 2 consults is held in the enforcement point's memory, and the
+      lookup is answered from that copy.
+    spec_ref: "Request lifecycle > gate table > row '2 Verify tokens' > What happens"
+    spec_lines: [354, 354]
+    kind: behaviour
+    components: [pep, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      After the node has loaded the revocation list, block its traffic to the Revocation service and
+      send a call for a revoked txn: it still gets 401, and a packet capture shows no revocation
+      query sent for the request.
+    security_critical: true
+  - id: "LIFE-027"
+    title: "A gate 2 failure returns 401"
+    statement: >-
+      A request that fails any gate 2 check is answered with 401.
+    spec_ref: "Request lifecycle > gate table > row '2 Verify tokens' > On failure"
+    spec_lines: [354, 354]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send tokens that fail each gate 2 check in turn (type, signature, issuer, audience, expiry,
+      key binding, request-bound proof, revocation). Every response has status 401 and none reaches
+      gate 3.
+    security_critical: true
+    notes: "The status table (line 405) gives 401 for no valid token or a revoked one."
+  - id: "LIFE-028"
+    title: "A gate 2 failure on an open stream resets the stream"
+    statement: >-
+      When a gate 2 check fails for a request whose stream is already open, the enforcement point
+      resets the stream.
+    spec_ref: "Request lifecycle > gate table > row '2 Verify tokens' > On failure"
+    spec_lines: [354, 354]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Open a streaming response, then revoke the token's txn. The enforcement point resets the
+      stream, and no byte from the backend reaches the caller after the reset.
+    security_critical: true
+    notes: "The mechanism of the reset per protocol is not stated; see LIFE-Q2."
+  - id: "LIFE-029"
+    title: "Gate 3 applies per-tenant bulkheads"
+    statement: >-
+      At gate 3 the enforcement point applies a bulkhead for each tenant.
+    spec_ref: "Request lifecycle > gate table > row '3 Admit' > What happens"
+    spec_lines: [355, 355]
+    kind: behaviour
+    components: [pep, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Fill tenant A's bulkhead with slow calls. Further calls from tenant A are refused at gate 3
+      while calls from tenant B through the same node are admitted.
+    security_critical: false
+    notes: "Phase is inferred: gate 3 needs a tenant identity, which arrives in Phase 1."
+  - id: "LIFE-030"
+    title: "Gate 3 applies per-tenant rate limits"
+    statement: >-
+      At gate 3 the enforcement point applies a rate limit for each tenant.
+    spec_ref: "Request lifecycle > gate table > row '3 Admit' > What happens"
+    spec_lines: [355, 355]
+    kind: behaviour
+    components: [pep, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Configure a tenant rate limit of N requests per window and send N+1 within the window. The
+      request over the limit gets 429 with Retry-After, and another tenant's requests are
+      unaffected.
+    security_critical: false
+    notes: "Phase is inferred, as for the bulkheads."
+  - id: "LIFE-031"
+    title: "Gate 3 reserves budget for the call"
+    statement: >-
+      At gate 3 the enforcement point reserves budget for the call before the call goes on.
+    spec_ref: "Request lifecycle > gate table > row '3 Admit' > What happens"
+    spec_lines: [355, 355]
+    kind: behaviour
+    components: [pep, state-store]
+    phase: "2"
+    edition: core
+    verification: >-
+      Set a budget that covers one call and send two concurrent calls. One is admitted, with a
+      reservation visible in the counter store; the other is refused at gate 3.
+    security_critical: true
+    notes: "Identity-keyed budgets are a Phase 2 deliverable. The reservation is settled at gate 8 (line 360)."
+  - id: "LIFE-032"
+    title: "Gate 3 applies the route's CEL require rules"
+    statement: >-
+      At gate 3 the enforcement point applies the CEL require rules of the matched route. A request
+      that does not satisfy them is not admitted.
+    spec_ref: "Request lifecycle > gate table > row '3 Admit' > What happens"
+    spec_lines: [355, 355]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Configure a route with a CEL require rule on a request attribute. A request that satisfies it
+      goes on to gate 4. One that does not is refused at gate 3 and never reaches the Engine.
+    security_critical: true
+    notes: "CEL is used for coarse route rules in the proxy (Terms, line 127). Phase is inferred."
+  - id: "LIFE-033"
+    title: "Gate 3 counters are kept in Valkey"
+    statement: >-
+      Gate 3 runs in the enforcement point, and its counters are kept in Valkey.
+    spec_ref: "Request lifecycle > gate table > row '3 Admit' > Where it runs"
+    spec_lines: [355, 355]
+    kind: deployment
+    components: [pep, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Drive calls for one tenant through an enforcement point and watch its Valkey instance: the
+      keys for the tenant's rate, bulkhead and budget counters change with each call.
+    security_critical: false
+  - id: "LIFE-034"
+    title: "A gate 3 failure returns 429 or 403"
+    statement: >-
+      A request refused at gate 3 is answered with 429 or with 403.
+    spec_ref: "Request lifecycle > gate table > row '3 Admit' > On failure"
+    spec_lines: [355, 355]
+    kind: behaviour
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Exceed a rate limit, a bulkhead and a budget, and violate a CEL require rule. Each response is
+      429 or 403, none is 503, and none of the requests reaches gate 4.
+    security_critical: false
+    notes: "Which failure gives which code is not stated in this row; see LIFE-Q3."
+  - id: "LIFE-035"
+    title: "Gate 4 enforces the tiered size limits"
+    statement: >-
+      At gate 4 the Engine enforces the size limit that applies to the request's route and payload
+      type.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > What happens"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send an MCP tools/call request of exactly 1 MiB and one a byte larger. The first passes the
+      size check and the second is refused with 413.
+    security_critical: true
+    notes: "The tiers are the rows of the Size limits table (lines 393 to 398)."
+  - id: "LIFE-036"
+    title: "Gate 4 enforces the tiered depth limits"
+    statement: >-
+      At gate 4 the Engine enforces a limit on the nesting depth of the request, by tier.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > What happens"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a JSON body nested one level deeper than the route's depth limit: it is refused at gate 4
+      before schema validation runs. The same body at the limit passes the depth check.
+    security_critical: true
+    notes: "This section gives no depth values; see LIFE-Q4."
+  - id: "LIFE-037"
+    title: "Gate 4 rejects duplicate keys"
+    statement: >-
+      At gate 4 the Engine rejects a request in which a JSON object contains the same key more than
+      once.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > What happens"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a tools/call whose arguments object contains the key amount twice with different values.
+      The request is refused at gate 4 and nothing is forwarded.
+    security_critical: true
+  - id: "LIFE-038"
+    title: "Gate 4 rebuilds the canonical request under RFC 8785"
+    statement: >-
+      At gate 4 the Engine rebuilds the request in canonical form according to RFC 8785.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > What happens"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send two requests that differ only in key order, whitespace and number spelling. The Engine's
+      canonical request bytes and request digest are the same for both, and they match the output of
+      an independent RFC 8785 implementation.
+    security_critical: true
+  - id: "LIFE-039"
+    title: "Gate 4 checks arguments against JSON Schema Draft 2020-12"
+    statement: >-
+      At gate 4 the Engine checks the call's arguments against the argument schema, evaluated as
+      JSON Schema Draft 2020-12.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > What happens"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Call a tool with an argument of the wrong type, with a required argument missing and with a
+      property the schema forbids. Each is refused at gate 4 and a conforming call passes. The
+      validator also passes the published Draft 2020-12 test suite.
+    security_critical: true
+  - id: "LIFE-040"
+    title: "Gate 4 canonicalises decimals"
+    statement: >-
+      At gate 4 the Engine brings decimal values in the arguments to a canonical form.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > What happens"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send the same amount spelled 10, 10.0, 1e1 and 10.00. The canonical request carries one
+      spelling in all four cases, and the four request digests are equal.
+    security_critical: true
+    notes: "The canonical form of a decimal is not defined in this section; see LIFE-Q4."
+  - id: "LIFE-041"
+    title: "Gate 4 verifies the tool pin"
+    statement: >-
+      At gate 4 the Engine verifies the pin of the tool that is called.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > What happens"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Change a tool's description or input schema on its server after the pin was approved, then
+      call the tool. The call is not forwarded. An unchanged tool on the same server is still
+      callable.
+    security_critical: true
+  - id: "LIFE-042"
+    title: "Gate 4 verifies the prompt pin"
+    statement: >-
+      At gate 4 the Engine verifies the prompt pin.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > What happens"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Change the content of a pinned prompt at its source and send a request that uses it: gate 4
+      refuses it. A request that uses the unchanged prompt passes.
+    security_critical: true
+  - id: "LIFE-043"
+    title: "Gate 4 verifies the Agent Card signature"
+    statement: >-
+      At gate 4 the Engine verifies the signature on the Agent Card of the agent that is called.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > What happens"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Route an A2A call to an agent whose Agent Card was altered after signing, and to one whose
+      card is signed by an untrusted key. Both are refused at gate 4. A card with a valid signature
+      passes.
+    security_critical: true
+  - id: "LIFE-044"
+    title: "Gate 4 verifies the destination address"
+    statement: >-
+      At gate 4 the Engine verifies the destination address of the call.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > What happens"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Make a registered backend's name resolve to a loopback or link-local address. The call is
+      refused at gate 4 and no connection to that address is opened.
+    security_critical: true
+    notes: "What the address is checked against is defined outside this section; see LIFE-Q4."
+  - id: "LIFE-045"
+    title: "Gate 4 verifies that header and body name the same method"
+    statement: >-
+      At gate 4 the Engine verifies that a header which mirrors the body names the same method as
+      the body.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > What happens"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send an MCP request whose method header names tools/list while the JSON-RPC body's method is
+      tools/call. The response is 400 with JSON-RPC error code -32020, and nothing is forwarded.
+    security_critical: true
+    notes: "The code comes from the status table (line 404)."
+  - id: "LIFE-046"
+    title: "A gate 4 failure returns 413, 400 or a deny"
+    statement: >-
+      A request that fails gate 4 is answered with 413, with 400 or with a deny.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > On failure"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send an oversize request (413), malformed JSON (400) and a request that fails pin verification
+      (deny). None is forwarded and none is answered with 503.
+    security_critical: false
+    notes: "Which check gives which answer is only partly stated; see LIFE-Q4."
+  - id: "LIFE-047"
+    title: "A drifted tool is hidden"
+    statement: >-
+      A tool whose definition no longer matches its pin is hidden from callers.
+    spec_ref: "Request lifecycle > gate table > row '4 Validate' > On failure"
+    spec_lines: [356, 356]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Change a pinned tool's definition on its MCP server and list tools through the gateway. The
+      drifted tool is absent from the list the agent receives, and the unchanged tools of the same
+      server remain.
+    security_critical: true
+  - id: "LIFE-048"
+    title: "Gate 5 evaluates the Cedar platform floor first"
+    statement: >-
+      At gate 5 the Engine evaluates the Cedar platform floor before any other policy.
+    spec_ref: "Request lifecycle > gate table > row '5 Authorize' > What happens"
+    spec_lines: [357, 357]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Evaluate a call with decision tracing on: the floor evaluation is listed before the
+      team-policy evaluation. A call the floor forbids is denied whatever team policy says.
+    security_critical: true
+  - id: "LIFE-049"
+    title: "Gate 5 evaluates team policy after the floor"
+    statement: >-
+      At gate 5 the Engine evaluates team policy after the platform floor.
+    spec_ref: "Request lifecycle > gate table > row '5 Authorize' > What happens"
+    spec_lines: [357, 357]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a floor that allows an action and team policy that denies it, the call is denied, and the
+      decision trace lists the floor and then team policy.
+    security_critical: true
+  - id: "LIFE-050"
+    title: "Gate 5 consults the OPA advisor last, where one is configured"
+    statement: >-
+      At gate 5 the Engine consults the OPA advisor after the floor and team policy, and only where
+      an advisor is configured.
+    spec_ref: "Request lifecycle > gate table > row '5 Authorize' > What happens"
+    spec_lines: [357, 357]
+    kind: behaviour
+    components: [engine, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      With an advisor configured, the trace of an allowed call lists floor, team policy and advisor
+      in that order. With none configured, the Engine makes no advisor call and decisions still
+      complete.
+    security_critical: true
+  - id: "LIFE-051"
+    title: "Gate 5 runs the relationship and task-scope check when a record is named"
+    statement: >-
+      At gate 5 the Engine runs the relationship check and the task-scope check whenever the request
+      names a record.
+    spec_ref: "Request lifecycle > gate table > row '5 Authorize' > What happens"
+    spec_lines: [357, 357]
+    kind: behaviour
+    components: [engine, relationship-store]
+    phase: "2"
+    edition: core
+    verification: >-
+      Call a tool with the ID of a record the user has no relationship to: the answer is 403. With a
+      record the user is related to and that is inside the task's scope, the call is allowed. A call
+      that names no record causes no relationship-store query.
+    security_critical: true
+  - id: "LIFE-052"
+    title: "Gate 5 applies the argument-zone rules"
+    statement: >-
+      At gate 5 the Engine applies the argument-zone rules to the call.
+    spec_ref: "Request lifecycle > gate table > row '5 Authorize' > What happens"
+    spec_lines: [357, 357]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a route with argument-zone rules, issue a high-impact call in which an argument value came
+      from Zone 3 content. The result is deny or require approval, as the rule states. The same call
+      with the value taken from Zone 1 or Zone 2 is allowed.
+    security_critical: true
+    notes: "Argument zones are a Phase 3b deliverable."
+  - id: "LIFE-053"
+    title: "Gate 5 applies the taint rules"
+    statement: >-
+      At gate 5 the Engine applies the taint rules to the call.
+    spec_ref: "Request lifecycle > gate table > row '5 Authorize' > What happens"
+    spec_lines: [357, 357]
+    kind: behaviour
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Give a delegation tree the flags for untrusted content and sensitive data, then call an
+      external sink in that tree. Gate 5 returns deny or require approval, as the taint rule states.
+      The same call in an untainted tree is allowed.
+    security_critical: true
+    notes: "Release 1a applies the static taint floor only; live taint arrives in Phase 3b (line 2711)."
+  - id: "LIFE-054"
+    title: "Gate 5 yields allow, deny or require approval"
+    statement: >-
+      Gate 5 produces exactly one of three results for a request: allow, deny or require approval.
+    spec_ref: "Request lifecycle > gate table > row '5 Authorize' > What happens"
+    spec_lines: [357, 357]
+    kind: interface
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Property-test the Engine's gate 5 output over generated requests and policy sets, including
+      sets that raise evaluation errors. The result is always one of allow, deny and require
+      approval.
+    security_critical: true
+  - id: "LIFE-055"
+    title: "Gate 5 runs in the Engine with the relationship store and the advisor"
+    statement: >-
+      Gate 5 runs in the Engine. The services it calls are the relationship store and the advisor.
+    spec_ref: "Request lifecycle > gate table > row '5 Authorize' > Where it runs"
+    spec_lines: [357, 357]
+    kind: behaviour
+    components: [engine, relationship-store, policy-advisor]
+    phase: "2"
+    edition: core
+    verification: >-
+      Trace the Engine's outbound calls during gate 5 for calls with and without a named record,
+      with and without an advisor configured. The destinations are the relationship store and the
+      advisor, each only when its condition holds.
+    security_critical: false
+  - id: "LIFE-056"
+    title: "A gate 5 denial returns 403"
+    statement: >-
+      A request that gate 5 denies is answered with 403.
+    spec_ref: "Request lifecycle > gate table > row '5 Authorize' > On failure"
+    spec_lines: [357, 357]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a call that team policy forbids on a plain HTTP route: the status is 403, with a reason
+      from the fixed list.
+    security_critical: false
+  - id: "LIFE-057"
+    title: "A gate 5 dependency that misses its deadline gives 503"
+    statement: >-
+      When a dependency of gate 5 does not answer within its deadline, the request is answered with
+      503. It is neither allowed nor reported as a denial.
+    spec_ref: "Request lifecycle > gate table > row '5 Authorize' > On failure"
+    spec_lines: [357, 357]
+    kind: behaviour
+    components: [engine, relationship-store, policy-advisor, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Delay the relationship store beyond its deadline for a call that names a record: the caller
+      gets 503 with Retry-After, nothing is forwarded, and no receipt records a policy denial.
+      Repeat with a delayed advisor.
+    security_critical: true
+    notes: "The boundary between this rule and the rule that any error at gate 5 is a deny is not drawn; see LIFE-Q5."
+  - id: "LIFE-058"
+    title: "Gate 6 labels each block with its data zone"
+    statement: >-
+      At gate 6 the Engine labels every content block of the request with its data zone.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > What happens"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send a model request made of a system prompt, a user turn, a tool result and retrieved
+      content. The Engine's inspection record gives every block exactly one zone, and no block is
+      left without a label.
+    security_critical: true
+  - id: "LIFE-059"
+    title: "Gate 6 spotlights Zone 3 content in model requests"
+    statement: >-
+      At gate 6 the Engine spotlights Zone 3 content when the request is a model request.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > What happens"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send a model request that includes a Zone 3 block. The request forwarded to the provider
+      carries the spotlighting markers around that block and none around the Zone 1 and Zone 2
+      blocks.
+    security_critical: true
+  - id: "LIFE-060"
+    title: "Gate 6 refuses stateful provider APIs the route does not allow"
+    statement: >-
+      At gate 6 the Engine refuses a call to a stateful provider API unless the route allows that
+      API.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > What happens"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a route that does not allow stateful provider APIs, send a model request that refers to
+      state the provider keeps (for example a stored response or a thread identifier). It is refused
+      and not forwarded. On a route that allows the API the request goes on.
+    security_critical: true
+  - id: "LIFE-061"
+    title: "Gate 6 runs the fast path"
+    statement: >-
+      At gate 6 the Engine runs the fast path on the request.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > What happens"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send a request that contains a known injection test string on an inspected route. The
+      fast-path service records a verdict for the request's content before gate 7 begins, and the
+      Engine acts on that verdict.
+    security_critical: true
+  - id: "LIFE-062"
+    title: "Gate 6 applies the route's data-protection action"
+    statement: >-
+      At gate 6 the Engine applies to the request the data-protection action that the route
+      configures.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > What happens"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: both
+    verification: >-
+      Configure a route to redact personal data and send a request that contains an email address
+      and a payment card number: the forwarded request contains neither. On a route set to label,
+      the content passes and the tree is labelled.
+    security_critical: true
+    notes: "Redaction and label-and-taint are Core; reversible tokenisation is an Enterprise addition (line 95)."
+  - id: "LIFE-063"
+    title: "Gate 6 applies the processing-domain check"
+    statement: >-
+      At gate 6 the Engine checks the request against the processing domain in which its data may be
+      processed.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > What happens"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine]
+    phase: "5"
+    edition: both
+    verification: >-
+      Send data of a class whose permitted processing domain excludes the destination provider's
+      region. Gate 6 refuses the request and nothing is forwarded. The same data sent to a
+      destination inside the domain passes.
+    security_critical: true
+    notes: "Processing-domain matrices are an Enterprise addition (line 95) and the matrix is a Phase 5 deliverable. Until Release 2 there are no processing domains (line 2715)."
+  - id: "LIFE-064"
+    title: "Gate 6 sends the action to the deep path when the router says so"
+    statement: >-
+      At gate 6 the Engine sends the proposed action to the deep path when the risk router selects
+      it.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > What happens"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send one call that the router's rules select for the deep path and one that they do not. The
+      deep-path service receives an audit request for the first and none for the second.
+    security_critical: true
+  - id: "LIFE-065"
+    title: "A policy-readable change at gate 6 returns the request to gate 4 once"
+    statement: >-
+      When redaction or tokenisation at gate 6 changes a field that policy can read, the request is
+      returned to gate 4. This return happens once for a request.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > What happens"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: both
+    verification: >-
+      On a redacting route, write policy that reads an argument which redaction alters. The stage
+      trace shows gate 4 and gate 5 running a second time on the changed request, and no third time.
+    security_critical: true
+    notes: "What happens if the second pass changes such a field again is not stated; see LIFE-Q7."
+  - id: "LIFE-066"
+    title: "Gate 6 runs in the Engine with the fast-path and deep-path services"
+    statement: >-
+      Gate 6 runs in the Engine, which calls the fast-path service and the deep-path service.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > Where it runs"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine, fast-path, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Trace the Engine's outbound calls during gate 6: the destinations are the fast-path service
+      and, for a routed action, the deep-path service.
+    security_critical: false
+  - id: "LIFE-067"
+    title: "A block verdict at gate 6 denies the request"
+    statement: >-
+      A block verdict from request inspection denies the request.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > On failure"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send content that the fast path classifies as block. The caller gets a refusal (403, or -32080
+      inside JSON-RPC), no token is minted and nothing is forwarded.
+    security_critical: true
+  - id: "LIFE-068"
+    title: "A not-aligned verdict at gate 6 denies the action"
+    statement: >-
+      A not-aligned verdict from the deep path denies the action.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > On failure"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Have the auditor, or a stub in its place, return not-aligned for an action. The caller gets a
+      refusal, no token is minted and nothing is dispatched.
+    security_critical: true
+  - id: "LIFE-069"
+    title: "An unsure verdict at gate 6 requires approval"
+    statement: >-
+      An unsure verdict from inspection makes the action require approval. It neither denies the
+      action nor lets it through.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > On failure"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Have the auditor stub return unsure. The request reaches gate 7 as one that requires approval,
+      and the caller receives an approval prompt or a pending ticket. Nothing is dispatched before
+      approval.
+    security_critical: true
+  - id: "LIFE-070"
+    title: "A late or absent fast path gives 503 on the six protected classes"
+    statement: >-
+      When the fast path answers late or not at all, the request is answered with 503 if it is a
+      high-impact action, external egress, a call on a model route, a memory write, a call to trust
+      tier 2 or 3, or a call on an MNPI-governed route. None of these passes uninspected.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > On failure"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine, fast-path, pep]
+    phase: "3b"
+    edition: both
+    verification: >-
+      Make the fast-path service unreachable, and separately slow it beyond its deadline. Send one
+      call of each kind: a high-impact action, external egress, a model route, a memory write, a
+      trust tier 2 destination, a trust tier 3 destination and an MNPI-governed route. Each gets 503
+      with Retry-After and none is forwarded.
+    security_critical: true
+    notes: "MNPI controls are an Enterprise addition (line 95) and arrive in Phase 5."
+  - id: "LIFE-071"
+    title: "A late or absent fast path gives 503 elsewhere unless the route sets pass_tainted"
+    statement: >-
+      On every other route a late or absent fast path also gives 503, unless the route sets
+      pass_tainted.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > On failure"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine, fast-path, pep]
+    phase: "3b"
+    edition: core
+    tunables:
+      pass_tainted: "not set by default; a route opts in"
+    verification: >-
+      With the fast path down, call a low-risk internal read route with default settings: the answer
+      is 503. Set pass_tainted on that route and repeat: the call is no longer answered with 503 for
+      this reason.
+    security_critical: true
+    notes: "What a route that sets pass_tainted does instead is not stated in this section; line 2238 names the setting inspection.fastPathOnMiss. See LIFE-Q6."
+  - id: "LIFE-072"
+    title: "A deep path that is down sends a high-impact action to approval or gives 503"
+    statement: >-
+      When the deep path is down, a high-impact action that was routed to it is either sent to
+      approval or answered with 503. It does not go on to dispatch without one of the two.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > On failure"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine, deep-path, approval-broker]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Stop the deep-path service and send a high-impact action that the router selects. The caller
+      receives an approval prompt or pending ticket, or 503 with Retry-After. The backend receives
+      nothing until an approval is redeemed.
+    security_critical: true
+    notes: "What selects between approval and 503 is not stated; see LIFE-Q6."
+  - id: "LIFE-073"
+    title: "A deep path that is slow gives a pending ticket in hold mode"
+    statement: >-
+      When the deep path is running but slow, a call on a route in hold mode receives a pending
+      ticket.
+    spec_ref: "Request lifecycle > gate table > row '6 Inspect request' > On failure"
+    spec_lines: [358, 358]
+    kind: behaviour
+    components: [engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Delay the auditor beyond the hold wait on a hold-mode route. The caller receives a pending
+      ticket with reason audit_pending, nothing is dispatched, and the audit continues.
+    security_critical: true
+    notes: "The reason audit_pending and code -32080 are given at line 412."
+  - id: "LIFE-074"
+    title: "Gate 7 runs the preview tool where the action class demands one"
+    statement: >-
+      When a request requires approval and its action class demands a preview, the Engine runs the
+      preview tool at gate 7.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Require approval for an action in a class that demands a preview: the preview tool is called
+      before the approval prompt is issued. For a class with no preview requirement, no preview call
+      is made.
+    security_critical: true
+  - id: "LIFE-075"
+    title: "Gate 7 computes H over the final request"
+    statement: >-
+      When approval is required, the Engine computes H over the final request, that is, the request
+      as it stands after validation, authorization and any change made by inspection.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Require approval on a redacting route. Recompute H from the canonical final request, the
+      preview digest and the ticket nonce: it equals the H in the ticket. H computed from the
+      request before redaction does not.
+    security_critical: true
+    notes: "H is defined in the Terms table (line 140) as the SHA-256 digest of the canonical request that a human approves, including the preview digest and a ticket nonce."
+  - id: "LIFE-076"
+    title: "Gate 7 registers an approval ticket with the Token Service"
+    statement: >-
+      When approval is required, the Engine registers a ticket for the held request with the Token
+      Service.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Trigger an approval. Before the caller's response is sent, the Token Service's store holds a
+      ticket whose approval_ticket_id is the one returned to the caller and which carries H.
+    security_critical: true
+  - id: "LIFE-077"
+    title: "Gate 7 returns an approval prompt to the user or a pending ticket for a group"
+    statement: >-
+      When approval is required, the caller receives an approval prompt for the user where the user
+      approves, or a pending ticket where a group approves.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Trigger approval under a rule the user may satisfy: the response is an approval prompt.
+      Trigger approval under a rule that names an approver group: the response is a pending ticket.
+    security_critical: false
+  - id: "LIFE-078"
+    title: "The approval retry checks the token again"
+    statement: >-
+      On the retry that follows an approval, the caller's token is verified again.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Obtain approval, let the caller's token expire and then retry. The retry gets 401 and nothing
+      is dispatched.
+    security_critical: true
+  - id: "LIFE-079"
+    title: "The approval retry checks revocation again"
+    statement: >-
+      On the retry that follows an approval, revocation is checked again.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [pep, engine, revocation]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Obtain approval, revoke the tree's txn and then retry. The retry is refused, no token is
+      minted and nothing is dispatched.
+    security_critical: true
+  - id: "LIFE-080"
+    title: "The approval retry evaluates policy again"
+    statement: >-
+      On the retry that follows an approval, policy is evaluated again.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Obtain approval, publish a policy bundle that denies the action and then retry. The retry is
+      answered with 403 and no token is minted.
+    security_critical: true
+  - id: "LIFE-081"
+    title: "The approval retry checks the preview digest again"
+    statement: >-
+      On the retry that follows an approval, the preview digest is checked again.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Obtain approval, then change the state the preview reported so that a fresh preview has a
+      different digest, and retry. The call is not dispatched on the old approval.
+    security_critical: true
+  - id: "LIFE-082"
+    title: "The dispatch steps of gate 7 run in a fixed order for every governed call"
+    statement: >-
+      For every governed call the dispatch steps of gate 7 run in this order: the confirmation of
+      route, Registry entry and policy bundle; the write of the dispatch intent, for a high-impact
+      call; the Token Service transaction that verifies and mints; the vault's release of a
+      credential, where needed; the write of taint flags for a labelled source; the forwarding of
+      the stored canonical request.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: invariant
+    components: [engine, token-service, vault, receipt-wal, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Trace a high-impact call that needs a vault credential and reads a labelled source. The six
+      steps have strictly increasing timestamps in the listed order, and a failure injected at any
+      step prevents every later step.
+    security_critical: true
+  - id: "LIFE-083"
+    title: "Gate 7 confirms the route, Registry entry and policy bundle the decision used"
+    statement: >-
+      At gate 7, before dispatch, the Engine confirms that the route, the Registry entry and the
+      policy bundle in force are the ones its decision used.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine, registry, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Hold a call between gate 5 and gate 7 with a test hook, publish a new policy bundle and
+      release the call. It is not dispatched on the old decision. Repeat with a changed Registry
+      entry and with a changed route.
+    security_critical: true
+    notes: "Line 370 says the comparison is on the Registry entry version."
+  - id: "LIFE-084"
+    title: "Gate 7 writes the dispatch intent of a high-impact call to the Receipt WAL"
+    statement: >-
+      At gate 7 the Engine writes the dispatch intent of a high-impact call to the Receipt WAL.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Dispatch a high-impact call: the Receipt WAL holds its intent, written before the backend was
+      contacted.
+    security_critical: true
+  - id: "LIFE-085"
+    title: "The Token Service verifies approval signatures at gate 7"
+    statement: >-
+      At gate 7 the Token Service verifies the approval signatures of a call that required approval.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [token-service, approval-verifier]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Submit a redemption with a forged approval signature, one signed over a different H and one
+      that lacks a required approver. The Token Service mints nothing in each case. A redemption
+      with valid signatures mints.
+    security_critical: true
+  - id: "LIFE-086"
+    title: "The Token Service verifies the taint watermark at gate 7"
+    statement: >-
+      At gate 7 the Token Service verifies the taint watermark of the tree.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Raise a taint flag on a tree after the Engine has decided and before the mint. The Token
+      Service finds a watermark newer than the one the decision carried and does not mint on that
+      decision.
+    security_critical: true
+    notes: "The authoritative watermark is a Phase 3b deliverable."
+  - id: "LIFE-087"
+    title: "The Token Service reserves cumulative limits at gate 7"
+    statement: >-
+      At gate 7 the Token Service reserves the call against the cumulative limits that apply to it.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Set a cumulative limit of 1,000 on a tree and send two concurrent high-impact calls of 600
+      through two nodes. Exactly one mint succeeds, and the running total never exceeds 1,000.
+    security_critical: true
+    notes: "Running totals for high-impact limits are kept in the Token Service's database from Phase 1."
+  - id: "LIFE-088"
+    title: "The Token Service mints the delegation token or call handle at gate 7"
+    statement: >-
+      At gate 7 the Token Service mints what the call is dispatched with: a delegation token or a
+      call handle.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Dispatch a call on a route that uses a delegation token and one on a route that uses a call
+      handle. Each mint appears in the Token Service's mint log, and no token or handle for either
+      call exists before gate 7.
+    security_critical: true
+    notes: "Call handles arrive with sandbox pods in Phase 3a."
+  - id: "LIFE-089"
+    title: "Verification, reservation and mint happen in one Token Service transaction"
+    statement: >-
+      The Token Service verifies the approval signatures and the taint watermark, reserves the
+      cumulative limits and mints the delegation token or call handle in one transaction: either all
+      of it takes effect or none of it does.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inject a failure after the limit reservation and before the mint commits: no token or call
+      handle exists, the cumulative total is unchanged and the approval is still unredeemed. Redeem
+      one approval concurrently from two nodes: exactly one transaction commits.
+    security_critical: true
+  - id: "LIFE-090"
+    title: "The vault releases a credential at gate 7 where one is needed"
+    statement: >-
+      Where the call needs a credential, the vault releases it at gate 7, after the mint and before
+      the request is forwarded.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [vault, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Dispatch a call to a backend that needs a brokered credential. The vault's release record
+      falls after the mint log entry and before the backend request. A call refused at an earlier
+      gate causes no vault release.
+    security_critical: true
+    notes: "External vault adapters arrive in Phase 2 and the native Token Vault in Phase 4."
+  - id: "LIFE-091"
+    title: "Taint flags for a labelled source are written at gate 7"
+    statement: >-
+      At gate 7, when the call reads a labelled source, the taint flags for that source are written
+      before the request is forwarded.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Call a tool registered as a labelled source and have the backend never answer. The tree's
+      taint record carries the source's flags, with a write time earlier than the backend request.
+    security_critical: true
+  - id: "LIFE-092"
+    title: "The stored canonical request is forwarded byte for byte"
+    statement: >-
+      The request forwarded to the backend at gate 7 is the stored canonical request, byte for byte.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > What happens"
+    spec_lines: [359, 359]
+    kind: invariant
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Capture the body the backend receives for a governed call. Its SHA-256 equals the request
+      digest in the receipt and, for a high-impact call, in the dispatch intent. Repeat for an
+      approved call that is redeemed on a retry.
+    security_critical: true
+  - id: "LIFE-093"
+    title: "Gate 7 runs in the Engine with five other components"
+    statement: >-
+      Gate 7 runs in the Engine together with the Token Service, the Approval Verifier, the Approval
+      Broker, the vault and the Receipt WAL.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > Where it runs"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine, token-service, approval-verifier, approval-broker, vault, receipt-wal]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Trace the Engine's outbound calls during gate 7 of an approved high-impact call that needs a
+      credential: the destinations are among the Token Service, the Approval Broker, the vault and
+      the Receipt WAL, and the approval is verified by the Approval Verifier.
+    security_critical: false
+  - id: "LIFE-094"
+    title: "An approval that is not given stays pending, then expires and is denied"
+    statement: >-
+      A request that requires approval stays pending until it is approved. If its ticket expires
+      first, the request is denied.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > On failure"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Trigger an approval and do not approve. Polls return pending until the ticket's lifetime ends.
+      After that the request is denied, and no token has been minted for it.
+    security_critical: true
+  - id: "LIFE-095"
+    title: "A voided preview returns 403"
+    statement: >-
+      A request whose preview has been voided is answered with 403.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > On failure"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Void the preview behind an approved request and retry. The status is 403 with a reason from
+      the fixed list, and nothing is dispatched.
+    security_critical: true
+    notes: "The status table (line 406) lists a voided preview under 403 as well. What voids a preview is defined outside this section; see LIFE-Q8."
+  - id: "LIFE-096"
+    title: "Gate 7 returns 503 when a trust service or the Receipt WAL is down"
+    statement: >-
+      If a trust service that gate 7 depends on, or the Receipt WAL, is down, the request is
+      answered with 503 and is not dispatched.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > On failure"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine, token-service, vault, receipt-wal, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Stop the Receipt WAL and send a high-impact call: the answer is 503 with Retry-After and the
+      backend receives nothing. Repeat with the Token Service stopped, and with the vault stopped
+      for a call that needs a credential.
+    security_critical: true
+  - id: "LIFE-097"
+    title: "An intent whose dispatch fails at gate 7 is closed as not sent"
+    statement: >-
+      When gate 7 fails with 503 after a dispatch intent has been written, the intent is closed as
+      not sent.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > On failure"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Stop the Token Service after the intent has been written. The Receipt WAL shows the intent
+      followed by an outcome of not_sent with the same operation ID.
+    security_critical: true
+  - id: "LIFE-098"
+    title: "A call that was sent and got no answer returns outcome_unknown"
+    statement: >-
+      If the call was sent and no answer came, the caller receives outcome_unknown.
+    spec_ref: "Request lifecycle > gate table > row '7 Preview, approve and dispatch' > On failure"
+    spec_lines: [359, 359]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Have the backend accept a high-impact request and then drop the connection. The caller
+      receives the reason outcome_unknown and not a 503.
+    security_critical: true
+  - id: "LIFE-099"
+    title: "Gate 8 validates and scans the response"
+    statement: >-
+      At gate 8 the Engine validates the backend's response and scans it before it is released to
+      the caller.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Have a backend return (a) a response that is not valid for its protocol and (b) a well-formed
+      response that contains an injection test string. Neither reaches the caller unhandled: (a) is
+      withheld and (b) is treated as the scan verdict requires.
+    security_critical: true
+  - id: "LIFE-100"
+    title: "Gate 8 validates and scans a JSON-RPC error payload"
+    statement: >-
+      At gate 8 the Engine validates and scans the payload of a JSON-RPC error from the backend, as
+      it does a result.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Have a backend return a JSON-RPC error whose message and data fields contain an injection test
+      string and a secret. The fast-path log shows that the error payload was scanned, and the
+      caller does not receive that content unscanned.
+    security_critical: true
+  - id: "LIFE-101"
+    title: "Gate 8 holds back streamed prose"
+    statement: >-
+      At gate 8 streamed prose is held back, so that it is scanned before it is released to the
+      caller.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Stream a completion in which a blocked string is split across two chunks. The caller does not
+      receive the first part of the string before the scan has given its verdict.
+    security_critical: true
+  - id: "LIFE-102"
+    title: "Gate 8 buffers tool-call deltas whole"
+    statement: >-
+      At gate 8 the deltas of a streamed tool call are buffered until the tool call is complete. No
+      partial tool call is released.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Stream a completion that emits one tool call in ten deltas. The caller receives no delta of
+      that call until the last one has arrived.
+    security_critical: true
+    notes: "The Size limits table (line 397) repeats this for LLM text inference: tool calls are buffered whole."
+  - id: "LIFE-103"
+    title: "Gate 8 strips disallowed links and images"
+    statement: >-
+      At gate 8 the Engine removes links and images that are not allowed from the response.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Have a model response contain a markdown image and a link to a host that is not allowed,
+      beside an allowed link. The response the caller receives lacks the disallowed image and link
+      and keeps the allowed one.
+    security_critical: true
+  - id: "LIFE-104"
+    title: "Gate 8 discards a late async A2A result for a revoked or expired tree"
+    statement: >-
+      At gate 8 an asynchronous A2A result that arrives after its delegation tree has been revoked
+      or has expired is discarded.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Start an asynchronous A2A task and revoke the tree's txn before the remote agent delivers the
+      result. The result is not delivered to the caller. Repeat with a tree that has expired.
+    security_critical: true
+  - id: "LIFE-105"
+    title: "Gate 8 raises taint where a response scan calls for it"
+    statement: >-
+      At gate 8 the Engine raises the tree's taint when the scan of a response calls for it.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Return a tool response that the scan finds to contain sensitive data or injected instructions.
+      After gate 8 the tree's taint record carries the matching flag.
+    security_critical: true
+  - id: "LIFE-106"
+    title: "Gate 8 raises taint where a Zone 3 memory entry calls for it"
+    statement: >-
+      At gate 8 the Engine raises the tree's taint when the response carries a Zone 3 memory entry.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine, memory-guard]
+    phase: "4"
+    edition: core
+    verification: >-
+      Read a memory entry that is stored as Zone 3. After gate 8 the tree's taint record carries the
+      flag for untrusted content.
+    security_critical: true
+    notes: "The memory guard is a Phase 4 deliverable. Until then a read from a memory server is Zone 3 (line 2713)."
+  - id: "LIFE-107"
+    title: "Gate 8 masks lists"
+    statement: >-
+      At gate 8 the Engine masks lists in a response before the response is released.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      List tools through the gateway as a caller that may use only some of a server's tools. The
+      list the caller receives contains only the entries it may see.
+    security_critical: true
+    notes: "The section says only 'Mask lists'. It is read here, with the rule that a drifted tool is hidden, as filtering list responses to what the caller may see; see LIFE-Q10."
+  - id: "LIFE-108"
+    title: "Gate 8 restores tokenised data where allowed"
+    statement: >-
+      At gate 8 tokenised data in a response is restored to its original values only where that is
+      allowed.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: enterprise
+    verification: >-
+      On a tokenising route, have the backend echo a token. A caller that is allowed to see the
+      original receives it. A caller that is not receives the token unchanged.
+    security_critical: true
+    notes: "Reversible format-preserving tokenisation is an Enterprise addition (line 95)."
+  - id: "LIFE-109"
+    title: "Gate 8 settles cost"
+    statement: >-
+      At gate 8 the Engine settles the cost of the call.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine, state-store]
+    phase: "2"
+    edition: core
+    verification: >-
+      Reserve budget for a model call whose actual usage is lower than the reservation. After gate 8
+      the budget counter reflects the actual cost, and no reservation remains for the call.
+    security_critical: false
+  - id: "LIFE-110"
+    title: "Gate 8 closes the dispatch intent with its outcome"
+    statement: >-
+      At gate 8 the Engine closes the call's dispatch intent by recording its outcome.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Complete a high-impact call. The Receipt WAL holds an outcome record with the intent's
+      operation ID.
+    security_critical: true
+  - id: "LIFE-111"
+    title: "Gate 8 signs the receipt"
+    statement: >-
+      At gate 8 the Engine signs the receipt of the decision.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Fetch the receipt of a completed call and verify its signature with the audit key the node
+      enrolled. Change one byte of the receipt: verification fails.
+    security_critical: true
+  - id: "LIFE-112"
+    title: "Gate 8 emits spans"
+    statement: >-
+      At gate 8 the Engine emits the trace spans of the call.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > What happens"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine]
+    phase: "0"
+    edition: core
+    verification: >-
+      Send a governed call with an inbound trace context. The collector receives spans for the call
+      under the caller's trace ID.
+    security_critical: false
+  - id: "LIFE-113"
+    title: "Gate 8 runs in the Engine with the fast-path service and the Audit Ledger"
+    statement: >-
+      Gate 8 runs in the Engine, with the fast-path service and the Audit Ledger.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > Where it runs"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine, fast-path, audit-ledger]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Trace gate 8 of a completed call: the response scan is made by the fast-path service, and the
+      signed receipt reaches the Audit Ledger.
+    security_critical: false
+    notes: "Neither administration nor the ledger is on the request path (line 108); how the Audit Ledger takes part in gate 8 is not stated here. See LIFE-Q10."
+  - id: "LIFE-114"
+    title: "A response that fails gate 8 is withheld"
+    statement: >-
+      When a response fails gate 8, it is withheld from the caller.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > On failure"
+    spec_lines: [360, 360]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Return a response that the scan blocks. The caller receives a refusal with a reason from the
+      fixed list and none of the response body.
+    security_critical: true
+  - id: "LIFE-115"
+    title: "A receipt is written even when the response is withheld"
+    statement: >-
+      The receipt of a call is still written when gate 8 withholds the response.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > On failure"
+    spec_lines: [360, 360]
+    kind: invariant
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      After a withheld response, the receipt log holds a signed receipt for the call.
+    security_critical: true
+  - id: "LIFE-116"
+    title: "A committed action is recorded as committed even when its response is withheld"
+    statement: >-
+      When gate 8 withholds the response to an action that the backend committed, the action is
+      recorded as committed.
+    spec_ref: "Request lifecycle > gate table > row '8 Inspect and record' > On failure"
+    spec_lines: [360, 360]
+    kind: invariant
+    components: [engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Have a backend commit a high-impact action and return a response that gate 8 blocks. The
+      intent's outcome is committed, and not rejected, not_sent or unknown.
+    security_critical: true
+  - id: "LIFE-117"
+    title: "A dependency that is down or late is reported as 503 with Retry-After"
+    statement: >-
+      At every gate, a dependency that is down or late is reported to the caller as 503 with a
+      Retry-After header.
+    spec_ref: "Request lifecycle > four rules > A refusal and an outage look different to the caller"
+    spec_lines: [364, 364]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Take each dependency on the request path down in turn (relationship store, advisor, fast path,
+      Token Service, vault, Receipt WAL) and send a call that needs it. Every response that reports
+      the outage is 503 and carries Retry-After.
+    security_critical: false
+    notes: "The gate table adds two cases that are not a 503: a deep path that is down may send a high-impact action to approval, and one that is slow gives a pending ticket in hold mode (line 358)."
+  - id: "LIFE-118"
+    title: "An outage is never reported as a denial"
+    statement: >-
+      A dependency that is down or late is never reported to the caller as a denial.
+    spec_ref: "Request lifecycle > four rules > A refusal and an outage look different to the caller"
+    spec_lines: [364, 364]
+    kind: invariant
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      With each dependency down in turn, no response has status 403 or a JSON-RPC refusal reason,
+      and no receipt records a policy or inspection denial for those calls.
+    security_critical: false
+  - id: "LIFE-119"
+    title: "Clients retry an outage and do not retry a refusal"
+    statement: >-
+      The caller-facing contract is that a client retries an outage and does not retry a refusal.
+    spec_ref: "Request lifecycle > four rules > A refusal and an outage look different to the caller"
+    spec_lines: [364, 364]
+    kind: interface
+    components: [sdk, docs]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the reference client against a node that answers 503 with Retry-After and then against one
+      that answers 403. It retries the first after the stated interval and does not retry the
+      second. The client documentation states the same rule.
+    security_critical: false
+  - id: "LIFE-120"
+    title: "A Cedar evaluation error at gate 5 denies with policy_error"
+    statement: >-
+      A Cedar evaluation error at gate 5 produces a deny with reason policy_error.
+    spec_ref: "Request lifecycle > four rules > Any error at gate 5 is a deny"
+    spec_lines: [366, 366]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Publish a policy whose evaluation raises an error for a known input (for example a type error
+      on an attribute) and send that input. The decision is deny with reason policy_error and the
+      call is not forwarded.
+    security_critical: true
+  - id: "LIFE-121"
+    title: "A request the Engine cannot construct denies with policy_error"
+    statement: >-
+      A request for which the Engine cannot construct the policy request produces a deny with reason
+      policy_error.
+    spec_ref: "Request lifecycle > four rules > Any error at gate 5 is a deny"
+    spec_lines: [366, 366]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a call whose principal, action or resource cannot be built into the request that the
+      policy schema expects. The decision is deny with reason policy_error.
+    security_critical: true
+  - id: "LIFE-122"
+    title: "A missing context attribute denies with policy_error"
+    statement: >-
+      A request that lacks a context attribute produces a deny with reason policy_error.
+    spec_ref: "Request lifecycle > four rules > Any error at gate 5 is a deny"
+    spec_lines: [366, 366]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a call for which a context attribute that policy reads cannot be supplied. The decision
+      is deny with reason policy_error, including under a policy that would allow if the missing
+      value were treated as false.
+    security_critical: true
+  - id: "LIFE-123"
+    title: "No enforcement point treats the absence of a decision as an allow"
+    statement: >-
+      No enforcement point, in any mode, treats the absence of a decision as an allow.
+    spec_ref: "Request lifecycle > four rules > Any error at gate 5 is a deny"
+    spec_lines: [366, 366]
+    kind: invariant
+    components: [pep, engine, envoy-servers, sidecar, middleware-adapter, hook-daemon]
+    phase: "2"
+    edition: core
+    verification: >-
+      Kill the Engine while it decides, make it return an empty answer and make it return a
+      malformed one, in gateway, sidecar, middleware and tool-hook modes. In every case the call is
+      neither forwarded nor executed.
+    security_critical: true
+    notes: "The cooperative modes arrive in Phase 4, whose exit gate is that errors deny in all four modes."
+  - id: "LIFE-124"
+    title: "Speculation is allowed only where it has no effect"
+    statement: >-
+      Work for a later gate may start before an earlier gate has decided only where that work has no
+      effect.
+    spec_ref: "Request lifecycle > four rules > Speculation is allowed only where it has no effect"
+    spec_lines: [368, 368]
+    kind: invariant
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a route that permits speculation, send calls that gate 5 denies. No preview call, deep-path
+      audit, approval ticket, dispatch intent, mint, vault release, taint write or backend request
+      exists for them.
+    security_critical: true
+  - id: "LIFE-125"
+    title: "The relationship check and the fast path may run in parallel on routes that permit it"
+    statement: >-
+      The relationship check at gate 5 and the fast path at gate 6 may run in parallel, and only on
+      a route that permits it.
+    spec_ref: "Request lifecycle > four rules > Speculation is allowed only where it has no effect"
+    spec_lines: [368, 368]
+    kind: behaviour
+    components: [engine, fast-path, relationship-store]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a route that permits it, the fast-path span starts before the relationship-check span ends.
+      On a route that does not, the fast-path span starts after gate 5 has decided.
+    security_critical: false
+  - id: "LIFE-126"
+    title: "A speculative fast-path result is discarded if gate 5 denies"
+    statement: >-
+      If gate 5 denies the request, the result of a fast path that ran in parallel is discarded.
+    spec_ref: "Request lifecycle > four rules > Speculation is allowed only where it has no effect"
+    spec_lines: [368, 368]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a permitting route, send a call that gate 5 denies and whose content the fast path would
+      block. The refusal the caller receives is the policy denial, and the fast-path verdict changes
+      no taint and appears in no response.
+    security_critical: false
+  - id: "LIFE-127"
+    title: "The preview tool never runs speculatively"
+    statement: >-
+      The preview tool is never run speculatively.
+    spec_ref: "Request lifecycle > four rules > Speculation is allowed only where it has no effect"
+    spec_lines: [368, 368]
+    kind: invariant
+    components: [engine]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Delay the gate 5 and gate 6 results of a call that requires approval with a test hook. The
+      preview tool receives no call until both have completed, and a call denied at gate 5 or gate 6
+      never causes a preview call.
+    security_critical: true
+  - id: "LIFE-128"
+    title: "The deep path never runs speculatively"
+    statement: >-
+      The deep path is never run speculatively.
+    spec_ref: "Request lifecycle > four rules > Speculation is allowed only where it has no effect"
+    spec_lines: [368, 368]
+    kind: invariant
+    components: [engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Send calls that gate 5 denies on a route whose router would select them for the deep path. The
+      deep-path service receives no request for them.
+    security_critical: false
+  - id: "LIFE-129"
+    title: "Nothing at gate 7 runs speculatively"
+    statement: >-
+      No step of gate 7 is run speculatively.
+    spec_ref: "Request lifecycle > four rules > Speculation is allowed only where it has no effect"
+    spec_lines: [368, 368]
+    kind: invariant
+    components: [engine, token-service, vault, receipt-wal]
+    phase: "2"
+    edition: core
+    verification: >-
+      Delay gate 5 and gate 6 with a test hook. Until both have completed for the final request
+      there is no approval ticket, no confirmation step, no dispatch intent, no mint, no vault
+      release, no taint write and no forwarded byte for the call.
+    security_critical: true
+  - id: "LIFE-130"
+    title: "The decision that counts is the one on the request that is sent"
+    statement: >-
+      The decision that governs a call is the one taken on the request as it is sent, not one taken
+      on an earlier form of it.
+    spec_ref: "Request lifecycle > four rules > The decision that counts is the one on the request that is sent"
+    spec_lines: [370, 370]
+    kind: invariant
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a redacting route with policy that reads the redacted field, the decision recorded in the
+      receipt is the one evaluated on the request whose digest equals the digest of the forwarded
+      bytes.
+    security_critical: true
+  - id: "LIFE-131"
+    title: "After a policy-readable change, gates 4 and 5 run once more and that decision stands"
+    statement: >-
+      Gate 6 can redact or tokenise a request. When it changes a field that policy can read, gates 4
+      and 5 run once more on the changed request, and the decision of that run stands in place of
+      the earlier one.
+    spec_ref: "Request lifecycle > four rules > The decision that counts is the one on the request that is sent"
+    spec_lines: [370, 370]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: both
+    verification: >-
+      Write policy that allows a call when an argument holds a card number and denies it when the
+      argument holds a redaction marker. On a redacting route the call is denied, because the second
+      decision stands.
+    security_critical: true
+  - id: "LIFE-132"
+    title: "H, the dispatch intent and the forwarded bytes all come from the final request"
+    statement: >-
+      H, the dispatch intent and the forwarded bytes are all taken from the same final request.
+    spec_ref: "Request lifecycle > four rules > The decision that counts is the one on the request that is sent"
+    spec_lines: [370, 370]
+    kind: invariant
+    components: [engine, receipt-wal, pep]
+    phase: "3b"
+    edition: core
+    verification: >-
+      For an approved high-impact call on a redacting route, compare the canonical request under H,
+      the request digest in the dispatch intent and the SHA-256 of the bytes the backend received.
+      All three refer to the same bytes.
+    security_critical: true
+  - id: "LIFE-133"
+    title: "A request whose route, Registry entry version or policy bundle changed returns to gate 4"
+    statement: >-
+      If at gate 7 the route, the Registry entry version or the policy bundle is no longer the one
+      the decision used, the request returns to gate 4.
+    spec_ref: "Request lifecycle > four rules > The decision that counts is the one on the request that is sent"
+    spec_lines: [370, 370]
+    kind: behaviour
+    components: [engine, registry, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Change the Registry entry version of the called tool between gate 5 and gate 7. The stage
+      trace shows a second pass from gate 4, and the receipt names the new entry version. Repeat
+      with a new policy bundle and with a changed route.
+    security_critical: true
+  - id: "LIFE-134"
+    title: "Nothing after gate 7 may change the destination or the body"
+    statement: >-
+      No filter, hook or retry that runs after gate 7 may change the destination or the body of the
+      request.
+    spec_ref: "Request lifecycle > four rules > The decision that counts is the one on the request that is sent"
+    spec_lines: [370, 370]
+    kind: invariant
+    components: [pep, engine, envoy-servers]
+    phase: "2"
+    edition: core
+    verification: >-
+      Configure a proxy filter, a hook and a retry policy after gate 7 that would rewrite the
+      destination and the body. Either configuration validation rejects them, or the request the
+      backend receives keeps the destination and the body digest recorded in the receipt.
+    security_critical: true
+  - id: "LIFE-135"
+    title: "A failover to another model provider returns the request to gate 4"
+    statement: >-
+      A failover to another model provider is not a retry that may follow gate 7. The request
+      returns to gate 4 for the new provider.
+    spec_ref: "Request lifecycle > four rules > The decision that counts is the one on the request that is sent"
+    spec_lines: [370, 370]
+    kind: behaviour
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Make the primary model provider fail on a route that has a fallback provider. The stage trace
+      shows the gates from 4 onward running again for the fallback destination, and policy that
+      denies the fallback provider for this data stops the failover.
+    security_critical: true
+  - id: "LIFE-136"
+    title: "The dispatch intent is written before the Token Service is asked for a token"
+    statement: >-
+      The Engine writes the dispatch intent to the Receipt WAL before it asks the Token Service for
+      the call's token.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Intent"
+    spec_lines: [376, 376]
+    kind: invariant
+    components: [engine, receipt-wal, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      For a high-impact call, the WAL commit time of the intent precedes the arrival of the mint
+      request at the Token Service. With the Receipt WAL unavailable, the Token Service receives no
+      mint request for the call.
+    security_critical: true
+  - id: "LIFE-137"
+    title: "A dispatch intent holds eight fields"
+    statement: >-
+      A dispatch intent holds an operation ID, the request digest, the idempotency key, the target,
+      the tool pin, the Registry entry version, the policy bundle version, and the sequence number
+      of the revocation list that the node held.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Intent"
+    spec_lines: [376, 376]
+    kind: interface
+    components: [engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      Read the intent of a dispatched high-impact call from the Receipt WAL. All eight fields are
+      present, the request digest equals the digest of the forwarded bytes, and the sequence number
+      equals that of the revocation list the node held at dispatch.
+    security_critical: true
+    notes: "The Registry entry version and tool pin come from the signed entry file that stands in for the Registry in Phase 1 (line 2667)."
+  - id: "LIFE-138"
+    title: "The mint log and the receipt carry the intent's operation ID, so the three records join"
+    statement: >-
+      The Token Service's mint log and the receipt carry the same operation ID as the dispatch
+      intent, so that the three records can be joined on it.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Intent"
+    spec_lines: [376, 376]
+    kind: interface
+    components: [engine, token-service, receipt-wal, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      For a dispatched high-impact call, query the dispatch intents, the mint log and the receipts
+      by one operation ID. Each returns exactly one record, and the three describe the same request
+      digest.
+    security_critical: true
+  - id: "LIFE-139"
+    title: "The Engine signs the intent with the node's audit key"
+    statement: >-
+      The Engine signs each dispatch intent with the node's audit key, in the way it signs a
+      receipt.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Intent"
+    spec_lines: [376, 376]
+    kind: behaviour
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Verify an intent's signature with the audit key the node enrolled: it verifies. Change one
+      byte of the intent: verification fails.
+    security_critical: true
+  - id: "LIFE-140"
+    title: "The Audit Ledger verifies the intent's signature before it joins the three records"
+    statement: >-
+      The Audit Ledger verifies the signature on a dispatch intent before it joins the intent with
+      the mint log entry and the receipt.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Intent"
+    spec_lines: [376, 376]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Deliver to the Audit Ledger an intent with an invalid signature, together with a valid mint
+      log entry and receipt for the same operation ID. The ledger does not report the three as
+      joined.
+    security_critical: true
+  - id: "LIFE-141"
+    title: "An intent that does not verify raises an alert"
+    statement: >-
+      A dispatch intent whose signature does not verify raises an alert.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Intent"
+    spec_lines: [376, 376]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Submit an intent with a tampered field, and one signed by a key that is not enrolled. Each
+      raises an alert that names the operation ID.
+    security_critical: true
+  - id: "LIFE-142"
+    title: "Gate 8 closes each intent with one of four outcomes"
+    statement: >-
+      Gate 8 closes each dispatch intent with one of four outcomes: committed, rejected, not_sent or
+      unknown.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Outcome"
+    spec_lines: [378, 385]
+    kind: interface
+    components: [engine, receipt-wal]
+    phase: "1"
+    edition: core
+    verification: >-
+      After a fault-injection run, check every outcome record in the Receipt WAL against the schema:
+      the outcome takes only the values committed, rejected, not_sent and unknown.
+    security_critical: true
+    notes: "A not_sent outcome arises from a failure at gate 7, before gate 8 is reached (line 359); see LIFE-Q12."
+  - id: "LIFE-143"
+    title: "Definition: the outcome committed"
+    statement: >-
+      The outcome committed means that the backend confirmed the action.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'committed' > Meaning"
+    spec_lines: [382, 382]
+    kind: definition
+    components: [engine, receipt-wal]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Have a backend confirm a high-impact action: the recorded outcome is committed. In every test
+      in which the backend gave no confirmation, the recorded outcome is not committed.
+    security_critical: false
+  - id: "LIFE-144"
+    title: "The receipt of a committed action records it with the backend's own reference"
+    statement: >-
+      For a committed outcome the receipt records the commit and, where the tool returns one, the
+      backend's own reference for the effect.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'committed' > What follows"
+    spec_lines: [382, 382]
+    kind: behaviour
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a payment tool stub that returns a transaction reference: the receipt records the outcome
+      committed and that reference. For a tool that returns no reference, the receipt records
+      committed without one.
+    security_critical: true
+  - id: "LIFE-145"
+    title: "A committed action with a withheld response is recorded as both"
+    statement: >-
+      If gate 8 withholds the response to a committed action, the receipt states both facts: that
+      the action happened, and that the caller did not see its result.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'committed' > What follows"
+    spec_lines: [382, 382]
+    kind: behaviour
+    components: [engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Commit an action and return a response that gate 8 blocks. The one receipt for the call states
+      that the action was committed and that the response was withheld from the caller.
+    security_critical: true
+  - id: "LIFE-146"
+    title: "Definition: the outcome rejected"
+    statement: >-
+      The outcome rejected means that the backend refused the action and nothing changed.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'rejected' > Meaning"
+    spec_lines: [383, 383]
+    kind: definition
+    components: [engine, receipt-wal]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Have a backend refuse a high-impact action without changing state: the recorded outcome is
+      rejected.
+    security_critical: false
+    notes: "How the gateway establishes that nothing changed is not stated; see LIFE-Q13."
+  - id: "LIFE-147"
+    title: "A rejected outcome releases budget and spend reservations"
+    statement: >-
+      After a rejected outcome the budget reservation and the spend reservation made for the call
+      are released.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'rejected' > What follows"
+    spec_lines: [383, 383]
+    kind: behaviour
+    components: [engine, token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Under a cumulative limit of 1,000, have the backend refuse a high-impact call of 600.
+      Afterwards the tree's reserved budget and cumulative spend are back at their earlier values,
+      and a second call of 600 can be minted.
+    security_critical: false
+  - id: "LIFE-148"
+    title: "Definition: the outcome not_sent"
+    statement: >-
+      The outcome not_sent means that nothing left the enforcement point, because the mint failed, a
+      dependency was down, or the tree was revoked first.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'not_sent' > Meaning"
+    spec_lines: [384, 384]
+    kind: definition
+    components: [engine, receipt-wal]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Fail the mint, stop a dependency, and revoke the tree before dispatch, in three separate runs.
+      In each the recorded outcome is not_sent and the backend received nothing.
+    security_critical: false
+  - id: "LIFE-149"
+    title: "A not_sent outcome releases reservations"
+    statement: >-
+      After a not_sent outcome the reservations made for the call are released.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'not_sent' > What follows"
+    spec_lines: [384, 384]
+    kind: behaviour
+    components: [engine, token-service, state-store]
+    phase: "1"
+    edition: core
+    verification: >-
+      Fail the mint for a high-impact call that had reserved budget. Afterwards the tree's reserved
+      budget and cumulative totals are back at their earlier values.
+    security_critical: false
+  - id: "LIFE-150"
+    title: "After a not_sent outcome the caller may retry"
+    statement: >-
+      After a not_sent outcome the caller may retry the call.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'not_sent' > What follows"
+    spec_lines: [384, 384]
+    kind: interface
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Fail the mint for a high-impact call by stopping the Token Service. The caller's answer is a
+      retryable one (503 with Retry-After), and the same call sent again after recovery is processed
+      as a new request.
+    security_critical: false
+  - id: "LIFE-151"
+    title: "Definition: the outcome unknown"
+    statement: >-
+      The outcome unknown means that the request was sent and no answer came, because of a reset, a
+      timeout or a crash in between.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'unknown' > Meaning"
+    spec_lines: [385, 385]
+    kind: definition
+    components: [engine, receipt-wal]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Reset the backend connection after the request was sent, let a sent request time out, and
+      crash the node after sending, in three separate runs. In each the outcome recorded for the
+      intent is unknown.
+    security_critical: false
+  - id: "LIFE-152"
+    title: "An unknown outcome is not retried automatically"
+    statement: >-
+      After an unknown outcome the call is not retried automatically.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'unknown' > What follows"
+    spec_lines: [385, 385]
+    kind: invariant
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      On a route with a transport retry policy, reset the backend connection after a high-impact
+      request has been sent. The backend receives the request exactly once.
+    security_critical: true
+    notes: "Line 387 allows a re-send for a tool the Registry marks idempotent; whether that re-send is automatic is not stated. See LIFE-Q14."
+  - id: "LIFE-153"
+    title: "An unknown outcome does not fail over to another backend"
+    statement: >-
+      After an unknown outcome the call is not failed over to another backend.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'unknown' > What follows"
+    spec_lines: [385, 385]
+    kind: invariant
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Configure two backends for a target and time out the first after the request has been sent.
+      The second backend receives nothing.
+    security_critical: true
+  - id: "LIFE-154"
+    title: "An unknown outcome holds the tree's further high-impact calls to that target"
+    statement: >-
+      After an unknown outcome the further high-impact calls of the same tree to the same target are
+      held until the outcome is resolved.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > outcome table > row 'unknown' > What follows"
+    spec_lines: [385, 385]
+    kind: behaviour
+    components: [engine, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      After an unknown outcome on target T in tree X, send another high-impact call to T in X: it is
+      not dispatched. A high-impact call from X to another target, and one to T from another tree,
+      are not held for this reason. After the outcome is resolved, a high-impact call from X to T is
+      dispatched.
+    security_critical: true
+  - id: "LIFE-155"
+    title: "An unknown outcome is resolved in one of three ways, tried in a fixed order"
+    statement: >-
+      An unknown outcome is resolved in one of three ways, tried in this order: a re-send where the
+      Registry marks the tool idempotent, a status query where the tool names a statusTool, and
+      otherwise a person's decision.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [engine, registry, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      For a tool marked idempotent that also names a statusTool, resolution uses the re-send and
+      makes no status call. For a tool that only names a statusTool, the status call is used. For a
+      tool with neither, the case goes to a person.
+    security_critical: true
+  - id: "LIFE-156"
+    title: "An idempotent tool's stored request is re-sent with the same idempotency key"
+    statement: >-
+      If the Registry marks the tool idempotent, the stored request is sent again with the same
+      idempotency key.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [engine, registry, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Resolve an unknown outcome for a tool marked idempotent. The backend receives a second request
+      whose bytes and idempotency key are identical to the first. For a tool not marked idempotent,
+      no second request is ever sent.
+    security_critical: true
+  - id: "LIFE-157"
+    title: "Where the tool names a statusTool, the Engine asks the backend what became of the key"
+    statement: >-
+      If the tool names a statusTool, the Engine asks the backend, through that tool, what became of
+      the call with that idempotency key.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [engine, registry]
+    phase: "2"
+    edition: core
+    tunables:
+      statusTool: "named per tool in the Registry; no default"
+    verification: >-
+      For a tool that names a statusTool, lose the answer to a call. The backend receives one status
+      call that carries the original idempotency key, and the original request is not executed a
+      second time.
+    security_critical: true
+  - id: "LIFE-158"
+    title: "Otherwise a person with the receipt decides, and the decision is recorded against the operation ID"
+    statement: >-
+      Where neither a re-send nor a status query applies, a person who holds the receipt decides the
+      outcome, and that decision is recorded against the operation ID.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: process
+    components: [operations, audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      For a tool with neither property, leave an outcome unknown: it appears in the list of
+      unresolved outcomes. Record a person's decision: the stored record carries the operation ID,
+      who decided and what was decided.
+    security_critical: true
+  - id: "LIFE-159"
+    title: "A re-send or status call is made by the enforcement point that dispatched the call"
+    statement: >-
+      A re-send and a status call are made by the enforcement point that dispatched the original
+      call, and by no other.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      In a two-node deployment, dispatch from node A and lose the answer. The re-send or the status
+      call originates from node A. Node B makes none, even when the tree's next request arrives at
+      node B.
+    security_critical: false
+  - id: "LIFE-160"
+    title: "A re-send or status call is made only while the tree is live"
+    statement: >-
+      A re-send and a status call are made only while the delegation tree is live.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: invariant
+    components: [pep, engine, token-service]
+    phase: "2"
+    edition: core
+    verification: >-
+      After an unknown outcome, revoke the tree, and in a second run let it expire. No re-send and
+      no status call is made afterwards, and the Token Service does not mint for one.
+    security_critical: true
+  - id: "LIFE-161"
+    title: "The Token Service mints for a re-send or status call against the operation ID in its mint log"
+    statement: >-
+      The Token Service mints the token for a re-send or for a status call against the operation ID
+      of the original call in its mint log.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [token-service]
+    phase: "2"
+    edition: core
+    verification: >-
+      Request a re-send mint that names the open operation ID: the mint is recorded against that
+      operation ID in the mint log. Request one that names an operation ID the mint log does not
+      hold: nothing is minted.
+    security_critical: true
+  - id: "LIFE-162"
+    title: "A re-send is minted for the same request digest and keeps its approval"
+    statement: >-
+      The mint for a re-send is for the same request digest as the original operation, and the
+      re-send keeps the original approval.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [token-service]
+    phase: "2"
+    edition: core
+    verification: >-
+      Resolve an approved call's unknown outcome by re-send. No new approval prompt is issued, and
+      the mint log shows the same request digest. A re-send request under that operation ID with a
+      different request digest is not minted.
+    security_critical: true
+  - id: "LIFE-163"
+    title: "The mint for a status call covers the status tool alone"
+    statement: >-
+      The token minted for a status call covers the status tool alone.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [token-service]
+    phase: "2"
+    edition: core
+    verification: >-
+      Present the token minted for a status call to the original tool and to another tool: both are
+      refused. The named statusTool accepts it.
+    security_critical: true
+  - id: "LIFE-164"
+    title: "Each re-send and each status call leaves a receipt"
+    statement: >-
+      Each re-send and each status call leaves a receipt.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      After one re-send and one status call, the receipt log holds a signed receipt for each of
+      them.
+    security_critical: true
+  - id: "LIFE-165"
+    title: "The unknown outcome of a tree that has ended goes straight to a person"
+    statement: >-
+      When the delegation tree has ended, its unknown outcome is not resolved by a re-send or a
+      status call. It goes straight to a person.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [engine, operations]
+    phase: "2"
+    edition: core
+    verification: >-
+      Let the tree end before the unknown outcome of a call to an idempotent tool is resolved. No
+      re-send happens, and the case appears for a person's decision.
+    security_critical: true
+  - id: "LIFE-166"
+    title: "The hold does not depend on the node that dispatched the call"
+    statement: >-
+      The hold that follows an unresolved outcome does not depend on the node that dispatched the
+      call.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: invariant
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Dispatch from node A, lose the answer and stop node A. Send the tree's next high-impact call
+      to the same target through node B: node B does not dispatch it.
+    security_critical: true
+  - id: "LIFE-167"
+    title: "The Token Service keeps each high-impact mint open until the Engine reports the outcome"
+    statement: >-
+      The Token Service keeps every high-impact mint open in the tree's txn record until the Engine
+      reports the outcome of the call.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [token-service, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      After the mint for a high-impact call, the tree's txn record lists the mint as open. It is
+      closed when the Engine reports the outcome. If the Engine never reports, it stays open.
+    security_critical: true
+  - id: "LIFE-168"
+    title: "An open mint past its call deadline blocks further high-impact mints to that target on any node"
+    statement: >-
+      While a high-impact mint stays open past its call deadline, the Token Service mints no further
+      high-impact token in that tree toward that target, on any node. The only exceptions are a
+      re-send and a status call against that operation ID.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Leave a high-impact mint open past its call deadline. Mint requests from two different nodes
+      for another high-impact call in the same tree to the same target are refused. A re-send mint
+      and a status-call mint that name the open operation ID succeed. A mint for another target, and
+      one in another tree, succeed.
+    security_critical: true
+    notes: "The call deadline has no value in this section; see LIFE-Q15."
+  - id: "LIFE-169"
+    title: "Before the deadline, a request that differs only in its idempotency key is refused on every node"
+    statement: >-
+      Before the call deadline as well, the Token Service refuses, on every node, a further mint in
+      that tree for the same tool and target whose canonical request differs from the open one only
+      in its idempotency key. The caller gets outcome_unknown with the open operation's ID.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [token-service, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      While a high-impact mint is open and before its call deadline, send through another node a
+      request for the same tool and target whose canonical request is identical except for a new
+      idempotency key. The mint is refused and the caller receives outcome_unknown with the open
+      operation's ID. A request that differs in an argument is not refused by this rule.
+    security_critical: true
+  - id: "LIFE-170"
+    title: "An outcome of unknown leaves the mint open until it is resolved"
+    statement: >-
+      An outcome of unknown leaves the mint open until a re-send, a status call or a person resolves
+      it.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: behaviour
+    components: [token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Report an outcome of unknown for an operation. The mint stays open in the txn record, with no
+      time-based release, and closes only after a re-send, a status call or a person's decision has
+      resolved it.
+    security_critical: true
+  - id: "LIFE-171"
+    title: "If the dispatching enforcement point is gone, a person resolves the outcome and closes the hold"
+    statement: >-
+      If the enforcement point that dispatched the call is gone, a person resolves the outcome, and
+      that decision closes the hold.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Resolving an unknown outcome"
+    spec_lines: [387, 387]
+    kind: process
+    components: [token-service, operations]
+    phase: "1"
+    edition: core
+    verification: >-
+      Dispatch from node A, lose the answer and decommission node A. No other node re-sends or calls
+      the status tool. After a person records a decision against the operation ID, the open mint is
+      closed and the tree's next high-impact call to the target is minted.
+    security_critical: true
+  - id: "LIFE-172"
+    title: "The Audit Ledger that reconciles intents is a Core component"
+    statement: >-
+      The Audit Ledger, which performs the reconciliation of intents and outcomes, is a component of
+      the Core edition.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Reconciliation"
+    spec_lines: [389, 389]
+    kind: deployment
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Install the Core (MIT) edition alone and run the reconciliation test: the Audit Ledger is
+      present and produces its report without any Enterprise component.
+    security_critical: false
+    notes: "The capability table (line 96) puts reconciliation against the mint log and the dispatch intents in Core, and the Merkle-countersigned ledger in object-lock storage, OCSF export and the 400-day search index in Enterprise."
+  - id: "LIFE-173"
+    title: "The Audit Ledger reports every intent with no outcome 5 minutes after its deadline (proposed)"
+    statement: >-
+      The Audit Ledger reports every dispatch intent that has no outcome 5 minutes after its
+      deadline (proposed).
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Reconciliation"
+    spec_lines: [389, 389]
+    kind: limit
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    tunables:
+      intentWithoutOutcomeReportDelay: "5 minutes after its deadline (proposed)"
+    verification: >-
+      Write an intent and suppress its outcome. With the test clock at the deadline plus 4 minutes
+      59 seconds the report does not list it. At the deadline plus 5 minutes the report lists it
+      with its operation ID.
+    security_critical: true
+  - id: "LIFE-174"
+    title: "The Audit Ledger counts unresolved outcomes per target"
+    statement: >-
+      The Audit Ledger keeps a count of unresolved outcomes for each target.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Reconciliation"
+    spec_lines: [389, 389]
+    kind: behaviour
+    components: [audit-ledger]
+    phase: "1"
+    edition: core
+    verification: >-
+      Leave three outcomes unresolved for target A and one for target B. The ledger's count reads 3
+      for A and 1 for B, and it falls as each is resolved.
+    security_critical: false
+  - id: "LIFE-175"
+    title: "The Audit Ledger closes as unknown a redeemed approval ticket that never reached an outcome"
+    statement: >-
+      The Audit Ledger closes as unknown an approval ticket that was redeemed and never reached an
+      outcome.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Reconciliation"
+    spec_lines: [389, 389]
+    kind: behaviour
+    components: [audit-ledger, token-service]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Redeem an approval ticket and crash the node before any outcome is written. After
+      reconciliation the ticket is closed as unknown, and is no longer shown as redeemed and
+      awaiting an outcome.
+    security_critical: true
+  - id: "LIFE-176"
+    title: "The caller is told the truth about the outcome in each case"
+    statement: >-
+      In each of these cases the answer the caller receives states what is actually known about the
+      action.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Reconciliation"
+    spec_lines: [389, 389]
+    kind: invariant
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      For calls that end committed, rejected, not_sent and unknown, compare the caller's final
+      answer with the outcome in the Receipt WAL: they agree in every case.
+    security_critical: false
+  - id: "LIFE-177"
+    title: "A committed action is never reported as failed"
+    statement: >-
+      A committed action is never reported to the caller as failed.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Reconciliation"
+    spec_lines: [389, 389]
+    kind: invariant
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Commit an action and then make gate 8 block the response; in a second run, crash the node
+      after it has read the backend's confirmation. In neither run does the caller receive an answer
+      that says the action failed or that invites a retry.
+    security_critical: true
+  - id: "LIFE-178"
+    title: "An unknown outcome is reported as outcome_unknown with the operation ID, never as an outage"
+    statement: >-
+      An unknown outcome is reported to the caller as outcome_unknown with the operation ID. It is
+      never reported as an outage to retry.
+    spec_ref: "Request lifecycle > Dispatch and outcomes > Reconciliation"
+    spec_lines: [389, 389]
+    kind: invariant
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Time out a high-impact call after it has been sent. The caller's answer carries the reason
+      outcome_unknown and the operation ID, has no Retry-After header and is not a 503.
+    security_critical: true
+  - id: "LIFE-179"
+    title: "MCP control and tools/call requests are limited to 1 MiB"
+    statement: >-
+      A request on an MCP route, whether a control message or a tools/call, may be at most 1 MiB.
+    spec_ref: "Request lifecycle > Size limits > row 'MCP control and tools/call' > Request limit"
+    spec_lines: [395, 395]
+    kind: limit
+    components: [engine]
+    phase: "2"
+    edition: core
+    tunables:
+      mcpRequestLimit: "1 MiB"
+    verification: >-
+      Send an MCP tools/call request of exactly 1 MiB (1,048,576 bytes): it passes the size check.
+      Send one a byte larger: 413. Repeat with a control request such as tools/list.
+    security_critical: false
+  - id: "LIFE-180"
+    title: "MCP responses are buffered and scanned whole up to 4 MiB"
+    statement: >-
+      A response on an MCP route is inspected up to 4 MiB, and within that limit it is buffered and
+      scanned whole before any of it is released.
+    spec_ref: "Request lifecycle > Size limits > row 'MCP control and tools/call' > Response inspection limit"
+    spec_lines: [395, 395]
+    kind: limit
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    tunables:
+      mcpResponseInspectionLimit: "4 MiB"
+    verification: >-
+      Return a tool result just under 4 MiB that has a blocked string in its last kilobyte. The
+      string is detected, and no byte of the result reaches the caller before the scan completes.
+    security_critical: true
+  - id: "LIFE-181"
+    title: "An oversize tool result is blocked or truncated by route policy"
+    statement: >-
+      A tool result larger than the response inspection limit is blocked or truncated, as the
+      route's policy sets. It is not passed on uninspected.
+    spec_ref: "Request lifecycle > Size limits > row 'MCP control and tools/call' > Notes"
+    spec_lines: [395, 395]
+    kind: behaviour
+    components: [engine]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Return a tool result over 4 MiB on a route set to block: the caller gets a refusal and no
+      content. On a route set to truncate: the caller gets no more than the inspected part. In
+      neither case does uninspected content reach the caller.
+    security_critical: true
+  - id: "LIFE-182"
+    title: "A2A JSON-RPC requests are limited to 2 MiB"
+    statement: >-
+      A request on an A2A JSON-RPC route may be at most 2 MiB.
+    spec_ref: "Request lifecycle > Size limits > row 'A2A JSON-RPC' > Request limit"
+    spec_lines: [396, 396]
+    kind: limit
+    components: [engine]
+    phase: "2"
+    edition: core
+    tunables:
+      a2aRequestLimit: "2 MiB"
+    verification: >-
+      Send an A2A JSON-RPC request of exactly 2 MiB (2,097,152 bytes): it passes the size check.
+      Send one a byte larger: 413.
+    security_critical: false
+  - id: "LIFE-183"
+    title: "A2A JSON-RPC responses are inspected up to 4 MiB"
+    statement: >-
+      A response on an A2A JSON-RPC route is inspected up to 4 MiB.
+    spec_ref: "Request lifecycle > Size limits > row 'A2A JSON-RPC' > Response inspection limit"
+    spec_lines: [396, 396]
+    kind: limit
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    tunables:
+      a2aResponseInspectionLimit: "4 MiB"
+    verification: >-
+      Return an A2A JSON-RPC response just under 4 MiB that has a blocked string near its end. The
+      string is detected before the response is released.
+    security_critical: true
+    notes: "What happens to an A2A response over the limit is not stated; see LIFE-Q18."
+  - id: "LIFE-184"
+    title: "A2A attachments travel as registered resource URIs"
+    statement: >-
+      On A2A JSON-RPC routes an attachment is not carried inline in the message. It travels as a
+      registered resource URI.
+    spec_ref: "Request lifecycle > Size limits > row 'A2A JSON-RPC' > Notes"
+    spec_lines: [396, 396]
+    kind: interface
+    components: [engine, registry]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send an A2A message that refers to an attachment by a registered resource URI: it is accepted.
+      Send one that carries the attachment inline and so exceeds 2 MiB: 413.
+    security_critical: true
+  - id: "LIFE-185"
+    title: "LLM text inference requests are limited to 16 MiB"
+    statement: >-
+      A text request on an LLM inference route may be at most 16 MiB.
+    spec_ref: "Request lifecycle > Size limits > row 'LLM inference, text' > Request limit"
+    spec_lines: [397, 397]
+    kind: limit
+    components: [engine]
+    phase: "2"
+    edition: core
+    tunables:
+      llmTextRequestLimit: "16 MiB"
+    verification: >-
+      Send a text inference request of exactly 16 MiB (16,777,216 bytes): it passes the size check.
+      Send one a byte larger: 413.
+    security_critical: false
+  - id: "LIFE-186"
+    title: "LLM text inference responses are streamed with a hold-back window"
+    statement: >-
+      The response to a text request on an LLM inference route is inspected as a stream, through a
+      hold-back window, and is not buffered whole.
+    spec_ref: "Request lifecycle > Size limits > row 'LLM inference, text' > Response inspection limit"
+    spec_lines: [397, 397]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      Stream a long completion. The caller begins to receive output before the provider's stream
+      ends, and a blocked string placed anywhere in the stream is caught before it is released.
+    security_critical: true
+    notes: "The same cell says tool calls are buffered whole; that obligation is recorded under gate 8. The size of the window is not given here; see LIFE-Q18."
+  - id: "LIFE-187"
+    title: "The 16 MiB limit fits contexts of 200,000 to 1,000,000 tokens with spotlighting overhead"
+    statement: >-
+      The specification claims that the 16 MiB request limit for LLM text inference fits contexts of
+      200,000 to 1,000,000 tokens together with the overhead that spotlighting adds.
+    spec_ref: "Request lifecycle > Size limits > row 'LLM inference, text' > Notes"
+    spec_lines: [397, 397]
+    kind: claim
+    components: [engine, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Build a spotlighted text request of 1,000,000 tokens with a reference tokenizer and measure
+      its body. It is at or under 16 MiB and passes the size check.
+    security_critical: false
+  - id: "LIFE-188"
+    title: "LLM image, audio and video inference requests are limited to 32 MiB"
+    statement: >-
+      A request that carries an image, audio or video on an LLM inference route may be at most 32
+      MiB.
+    spec_ref: "Request lifecycle > Size limits > row 'LLM inference, image, audio or video' > Request limit"
+    spec_lines: [398, 398]
+    kind: limit
+    components: [engine]
+    phase: "4"
+    edition: core
+    tunables:
+      llmMediaRequestLimit: "32 MiB"
+    verification: >-
+      Send an image inference request of exactly 32 MiB (33,554,432 bytes): it passes the size
+      check. Send one a byte larger: 413. Repeat with an audio and a video request.
+    security_critical: false
+    notes: "Images are inspected from Phase 4 and audio and video from Phase 5. Before that they are denied on high-impact and tainted paths and taint the tree elsewhere (line 2713)."
+  - id: "LIFE-189"
+    title: "LLM image, audio and video inference responses are streamed with a hold-back window"
+    statement: >-
+      The response to an image, audio or video request on an LLM inference route is inspected as a
+      stream, through a hold-back window.
+    spec_ref: "Request lifecycle > Size limits > row 'LLM inference, image, audio or video' > Response inspection limit"
+    spec_lines: [398, 398]
+    kind: behaviour
+    components: [engine, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Stream the completion of an image request with a blocked string in the stream. The string is
+      caught before it is released to the caller.
+    security_critical: true
+  - id: "LIFE-190"
+    title: "Image, audio and video content is streamed to conversion workers in the same processing domain"
+    statement: >-
+      Image, audio and video content in an LLM inference request is streamed to conversion workers,
+      and those workers are in the same processing domain as the request.
+    spec_ref: "Request lifecycle > Size limits > row 'LLM inference, image, audio or video' > Notes"
+    spec_lines: [398, 398]
+    kind: deployment
+    components: [engine, fast-path]
+    phase: "4"
+    edition: core
+    verification: >-
+      Send an image request that belongs to one processing domain in a deployment with workers in
+      two domains. The worker that receives the stream is in the request's domain, and no worker
+      outside it receives any byte of the content.
+    security_critical: true
+    notes: "Conversion workers have no entry of their own in the component vocabulary; they are filed with the inspection services. Capability 6 (line 94) places conversion in the request's processing domain in Core."
+  - id: "LIFE-191"
+    title: "Malformed JSON returns 400"
+    statement: >-
+      A request whose body is malformed JSON is answered with 400.
+    spec_ref: "Request lifecycle > Status and error codes > row '400'"
+    spec_lines: [404, 404]
+    kind: interface
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a body that is not valid JSON to an MCP route, an A2A route and an LLM route. Each answer
+      has status 400.
+    security_critical: false
+  - id: "LIFE-192"
+    title: "A header that disagrees with the body it mirrors returns 400 and JSON-RPC -32020"
+    statement: >-
+      A request in which a header disagrees with the body it mirrors, such as a header that names a
+      different MCP method from the body, is answered with 400, and the JSON-RPC error code is
+      -32020.
+    spec_ref: "Request lifecycle > Status and error codes > row '400'"
+    spec_lines: [404, 404]
+    kind: interface
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send an MCP request whose method header and body method differ. The HTTP status is 400 and the
+      JSON-RPC error code is -32020.
+    security_critical: false
+  - id: "LIFE-193"
+    title: "No valid token, or a revoked one, returns 401"
+    statement: >-
+      A request with no valid token, or with a revoked one, is answered with 401.
+    spec_ref: "Request lifecycle > Status and error codes > row '401'"
+    spec_lines: [405, 405]
+    kind: interface
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Send a request with no token, one with an invalid token and one whose token's txn is revoked.
+      Each answer has status 401.
+    security_critical: false
+  - id: "LIFE-194"
+    title: "A 401 gives the location of the resource metadata"
+    statement: >-
+      A 401 response tells the caller where the resource metadata is located.
+    spec_ref: "Request lifecycle > Status and error codes > row '401'"
+    spec_lines: [405, 405]
+    kind: interface
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Inspect a 401 from the gateway: it carries the location of the resource metadata, and fetching
+      that location returns the resource's metadata document.
+    security_critical: false
+    notes: "The section names neither the header nor the parameter that carries the location."
+  - id: "LIFE-195"
+    title: "A 401 is also the challenge for stronger sign-in under RFC 9470"
+    statement: >-
+      When a request needs a stronger sign-in than its token shows, the gateway answers 401 with the
+      challenge that RFC 9470 defines.
+    spec_ref: "Request lifecycle > Status and error codes > row '401'"
+    spec_lines: [405, 405]
+    kind: interface
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call a route that requires a stronger sign-in with a token from a weaker one. The answer is
+      401 with a step-up challenge in the form RFC 9470 defines. After the user signs in at the
+      required strength, the call passes this check.
+    security_critical: true
+  - id: "LIFE-196"
+    title: "A denial by policy or by an inspection verdict returns 403"
+    statement: >-
+      A request denied by policy or by an inspection verdict is answered with 403.
+    spec_ref: "Request lifecycle > Status and error codes > row '403'"
+    spec_lines: [406, 406]
+    kind: interface
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      On a plain HTTP route, send a call that policy denies and one whose content inspection blocks.
+      Each answer has status 403.
+    security_critical: false
+    notes: "The same row lists a voided preview, recorded under gate 7."
+  - id: "LIFE-197"
+    title: "A token that lacks a scope returns 403 insufficient_scope with the scope to request"
+    statement: >-
+      A request whose token lacks a scope the call needs is answered with 403 and the error
+      insufficient_scope, and the response names the scope to request.
+    spec_ref: "Request lifecycle > Status and error codes > row '403'"
+    spec_lines: [406, 406]
+    kind: interface
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Call with a token that lacks the required scope. The status is 403, the error is
+      insufficient_scope and the response names the missing scope. A token that carries the scope
+      passes this check.
+    security_critical: false
+  - id: "LIFE-198"
+    title: "A request over its route's limit returns 413"
+    statement: >-
+      A request larger than the limit of its route is answered with 413.
+    spec_ref: "Request lifecycle > Status and error codes > row '413'"
+    spec_lines: [407, 407]
+    kind: interface
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Send a request one byte over the limit on each of the four route and payload types of the Size
+      limits table. Each answer has status 413.
+    security_critical: false
+  - id: "LIFE-199"
+    title: "Rate limit, call cap, budget and load shedding return 429 with Retry-After"
+    statement: >-
+      A request that is over a rate limit, over a call cap or over a budget, or that is shed under
+      load, is answered with 429 and a Retry-After header.
+    spec_ref: "Request lifecycle > Status and error codes > row '429'"
+    spec_lines: [408, 408]
+    kind: interface
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      Exceed a rate limit, a call cap and a budget, and overload a node until it sheds requests.
+      Each refused request has status 429 and a Retry-After header.
+    security_critical: false
+  - id: "LIFE-200"
+    title: "A stale freshness timestamp returns 503 with Retry-After"
+    statement: >-
+      A node whose freshness timestamp is stale answers 503 with a Retry-After header.
+    spec_ref: "Request lifecycle > Status and error codes > row '503'"
+    spec_lines: [409, 409]
+    kind: interface
+    components: [pep, engine, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Cut a node off from the Revocation service until its freshness timestamp is stale, then send a
+      high-impact call. The answer is 503 with Retry-After and nothing is forwarded.
+    security_critical: true
+    notes: "A node that holds only an old freshness timestamp stops high-impact work (Terms, line 144). The same row lists a dependency that is down or late, recorded under the four rules."
+  - id: "LIFE-201"
+    title: "A node on an older bundle after the rollout window returns 503 with Retry-After"
+    statement: >-
+      A node that still runs an older policy bundle after the rollout window answers 503 with a
+      Retry-After header.
+    spec_ref: "Request lifecycle > Status and error codes > row '503'"
+    spec_lines: [409, 409]
+    kind: interface
+    components: [pep, engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Hold one node on the previous policy bundle past the rollout window. Its answers are 503 with
+      Retry-After until it has loaded the current bundle.
+    security_critical: true
+  - id: "LIFE-202"
+    title: "503 is never used for a refusal"
+    statement: >-
+      The status 503 is never used to report a refusal.
+    spec_ref: "Request lifecycle > Status and error codes > row '503'"
+    spec_lines: [409, 409]
+    kind: invariant
+    components: [pep, engine]
+    phase: "1"
+    edition: core
+    verification: >-
+      Run the refusal cases of the conformance suite (policy denial, inspection block, voided
+      preview, missing scope, expired approval). No answer has status 503.
+    security_critical: false
+  - id: "LIFE-203"
+    title: "An outcome that cannot be established returns 504 outcome_unknown with the operation ID"
+    statement: >-
+      When a state-changing call was sent and its outcome could not be established, the status is
+      504, the reason is outcome_unknown, the response carries the operation ID, and it carries no
+      Retry-After header.
+    spec_ref: "Request lifecycle > Status and error codes > row '504'"
+    spec_lines: [410, 410]
+    kind: interface
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Have the backend accept a state-changing request and never answer. The caller receives status
+      504 with reason outcome_unknown and the operation ID, and the response has no Retry-After
+      header.
+    security_critical: true
+    notes: "The row says state-changing where the rest of the section says high-impact; see LIFE-Q20."
+  - id: "LIFE-204"
+    title: "Inside JSON-RPC, outcome_unknown travels with -32080"
+    statement: >-
+      Inside JSON-RPC the reason outcome_unknown is carried by an error with code -32080.
+    spec_ref: "Request lifecycle > Status and error codes > row '504'"
+    spec_lines: [410, 410]
+    kind: interface
+    components: [engine, pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      Lose the answer to a state-changing MCP tools/call. The JSON-RPC error the caller receives has
+      code -32080 and reason outcome_unknown.
+    security_critical: false
+  - id: "LIFE-205"
+    title: "Inside JSON-RPC, a policy or inspection refusal uses error code -32080"
+    statement: >-
+      Inside JSON-RPC a refusal by policy or by inspection is returned with the application error
+      code -32080.
+    spec_ref: "Request lifecycle > Status and error codes > paragraph on JSON-RPC codes"
+    spec_lines: [412, 412]
+    kind: interface
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Deny an MCP tools/call by policy and block an A2A message by inspection. Each JSON-RPC error
+      has code -32080.
+    security_critical: false
+  - id: "LIFE-206"
+    title: "The gateway's refusal code avoids -32001 and -32042"
+    statement: >-
+      The gateway does not use -32001 or -32042 for its own refusals. A2A uses -32001 for a task
+      that is not found, legacy MCP servers use -32001 for session expiry, and MCP 2025-11-25 uses
+      -32042 for URL elicitation.
+    spec_ref: "Request lifecycle > Status and error codes > paragraph on JSON-RPC codes"
+    spec_lines: [412, 412]
+    kind: interface
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Search the gateway's error-code table and run the refusal cases of the conformance suite. No
+      error that the gateway itself originates has code -32001 or -32042.
+    security_critical: false
+  - id: "LIFE-207"
+    title: "A pending group approval returns -32080 with reason approval_pending_group and a ticket"
+    statement: >-
+      A pending group approval is returned inside JSON-RPC with code -32080, the reason
+      approval_pending_group and a ticket.
+    spec_ref: "Request lifecycle > Status and error codes > paragraph on JSON-RPC codes"
+    spec_lines: [412, 412]
+    kind: interface
+    components: [engine, approval-broker]
+    phase: "3a"
+    edition: core
+    verification: >-
+      Over JSON-RPC, trigger an approval that falls to a group. The error has code -32080 and reason
+      approval_pending_group, and it carries the ticket.
+    security_critical: false
+  - id: "LIFE-208"
+    title: "A deep-path audit still running in hold mode returns -32080 with reason audit_pending"
+    statement: >-
+      A deep-path audit that is still running in hold mode is returned inside JSON-RPC with code
+      -32080 and the reason audit_pending.
+    spec_ref: "Request lifecycle > Status and error codes > paragraph on JSON-RPC codes"
+    spec_lines: [412, 412]
+    kind: interface
+    components: [engine, deep-path]
+    phase: "3b"
+    edition: core
+    verification: >-
+      On a hold-mode route, delay the auditor beyond the hold wait. The JSON-RPC error the caller
+      receives has code -32080 and reason audit_pending.
+    security_critical: false
+  - id: "LIFE-209"
+    title: "Callers get a reason from a short fixed list, with the stage and the trace ID"
+    statement: >-
+      An answer that refuses or holds a request gives the caller a reason taken from a short fixed
+      list, together with the stage and the trace ID.
+    spec_ref: "Request lifecycle > Status and error codes > paragraph on reasons"
+    spec_lines: [414, 414]
+    kind: interface
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Collect the refusals of the whole conformance suite. Every reason is a member of the published
+      fixed list, and every refusal carries a stage and a trace ID equal to that of the request's
+      trace.
+    security_critical: false
+    notes: "The list itself is not given in this section; see LIFE-Q19."
+  - id: "LIFE-210"
+    title: "Callers never receive policy text"
+    statement: >-
+      An answer to a caller never contains policy text.
+    spec_ref: "Request lifecycle > Status and error codes > paragraph on reasons"
+    spec_lines: [414, 414]
+    kind: invariant
+    components: [engine, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      Deny calls under policies whose source contains a canary string, including one whose
+      evaluation raises an error. No response body or header contains the canary or any other
+      fragment of the policy source.
+    security_critical: true
+  - id: "LIFE-211"
+    title: "A refreshed Authorization header cannot be carried in the middle of a stream"
+    statement: >-
+      The specification states that HTTP/1.1, HTTP/2, SSE and MCP Streamable HTTP cannot carry a
+      refreshed Authorization header in the middle of a stream, so re-authorisation of an open
+      stream does not rely on the client sending one.
+    spec_ref: "Request lifecycle > Long-lived streams"
+    spec_lines: [418, 418]
+    kind: claim
+    components: [pep, docs]
+    phase: "n/a"
+    edition: n/a
+    verification: >-
+      Inspect the stream re-authorisation code and its tests: no path waits for or reads a new
+      Authorization header inside an open HTTP/1.1, HTTP/2, SSE or MCP Streamable HTTP stream.
+    security_critical: false
+  - id: "LIFE-212"
+    title: "Every open stream is re-authorised on the server side every 60 seconds"
+    statement: >-
+      The enforcement point re-authorises every open stream on the server side every 60 seconds.
+    spec_ref: "Request lifecycle > Long-lived streams"
+    spec_lines: [418, 418]
+    kind: limit
+    components: [pep]
+    phase: "1"
+    edition: core
+    tunables:
+      streamReauthorisationInterval: "60 seconds"
+    verification: >-
+      Hold a stream open: the node's log shows a re-authorisation of that stream every 60 seconds.
+      End the stream's tree at the Token Service without any push to the node: the stream stops
+      being served within 60 seconds.
+    security_critical: true
+  - id: "LIFE-213"
+    title: "Every open stream is re-authorised on every policy update"
+    statement: >-
+      The enforcement point re-authorises every open stream on every policy update, without waiting
+      for the next periodic check.
+    spec_ref: "Request lifecycle > Long-lived streams"
+    spec_lines: [418, 418]
+    kind: behaviour
+    components: [pep, engine, pap]
+    phase: "2"
+    edition: core
+    verification: >-
+      Open a stream that current policy allows, then publish a bundle that denies it. The stream is
+      re-authorised when the node loads the bundle, before the next 60-second check is due.
+    security_critical: true
+  - id: "LIFE-214"
+    title: "Stream re-authorisation checks the local revocation set"
+    statement: >-
+      Each re-authorisation of an open stream checks the node's local revocation set.
+    spec_ref: "Request lifecycle > Long-lived streams"
+    spec_lines: [418, 418]
+    kind: behaviour
+    components: [pep, revocation]
+    phase: "1"
+    edition: core
+    verification: >-
+      Open a stream and revoke its txn. At the next re-authorisation at the latest the stream fails
+      the check and is reset.
+    security_critical: true
+  - id: "LIFE-215"
+    title: "Stream re-authorisation checks current policy"
+    statement: >-
+      Each re-authorisation of an open stream evaluates the policy currently in force, not the
+      policy in force when the stream was opened.
+    spec_ref: "Request lifecycle > Long-lived streams"
+    spec_lines: [418, 418]
+    kind: behaviour
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      With a stream open, change policy so that the stream's call would be denied. The next
+      re-authorisation is evaluated against the new bundle version and fails.
+    security_critical: true
+  - id: "LIFE-216"
+    title: "Stream re-authorisation asks the Token Service in batches whether each tree is still live"
+    statement: >-
+      At re-authorisation the enforcement point asks the Token Service, in batches, whether the tree
+      of each open stream is still live.
+    spec_ref: "Request lifecycle > Long-lived streams"
+    spec_lines: [418, 418]
+    kind: behaviour
+    components: [pep, token-service]
+    phase: "1"
+    edition: core
+    verification: >-
+      Hold 1,000 streams open across 100 trees on one node. At each re-authorisation the Token
+      Service receives liveness queries that each cover many trees, far fewer than one query per
+      stream, and a stream whose tree is reported as ended fails the check.
+    security_critical: true
+  - id: "LIFE-217"
+    title: "A stream lives for at most 1 hour"
+    statement: >-
+      A stream lives for at most 1 hour.
+    spec_ref: "Request lifecycle > Long-lived streams"
+    spec_lines: [418, 418]
+    kind: limit
+    components: [pep]
+    phase: "1"
+    edition: core
+    tunables:
+      streamMaxLifetime: "1 hour"
+    verification: >-
+      Hold a stream open with continuous valid traffic. The enforcement point ends it no later than
+      1 hour after it was opened.
+    security_critical: true
+  - id: "LIFE-218"
+    title: "Every mode runs the same gates"
+    statement: >-
+      Every enforcement mode runs the same gates.
+    spec_ref: "Request lifecycle > Who runs which gate"
+    spec_lines: [422, 422]
+    kind: invariant
+    components: [pep, engine, envoy-servers, sidecar, middleware-adapter, hook-daemon]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run the gate conformance suite in gateway mode on the fork, in gateway mode on Envoy, in
+      sidecar mode, in middleware mode and in tool-hook mode. Each mode runs gates 1 to 8, apart
+      from the tool-hook exception at gate 7, and gives the same decision for the same input.
+    security_critical: true
+    notes: "The sidecar, middleware and tool-hook modes are Phase 4 deliverables."
+  - id: "LIFE-219"
+    title: "Tool hooks use the agent's own ask in place of gate 7 for local actions"
+    statement: >-
+      In tool-hook mode, for a local action, the agent's own ask takes the place of gate 7.
+    spec_ref: "Request lifecycle > Who runs which gate"
+    spec_lines: [422, 422]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      In tool-hook mode, trigger a local action for which policy requires approval. The hook answers
+      with the agent's ask decision, so that the coding agent asks its user, and the gate 7 steps
+      are not run for the action.
+    security_critical: true
+    notes: "The treatment of actions that are not local is not stated here; see LIFE-Q22."
+  - id: "LIFE-220"
+    title: "On the agentgateway fork, the proxy runs gates 1 to 3"
+    statement: >-
+      In gateway mode on the agentgateway fork, the proxy runs gates 1 to 3.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Gateway on the agentgateway fork' > Gates 1 to 3"
+    spec_lines: [426, 426]
+    kind: deployment
+    components: [pep]
+    phase: "1"
+    edition: core
+    verification: >-
+      On the fork, with the Engine stopped, requests that fail authentication, token verification
+      and admission are answered by the proxy with the codes of gates 1 to 3.
+    security_critical: false
+  - id: "LIFE-221"
+    title: "On the fork, the Engine is called through the MCP-native hook and the external-processing hook"
+    statement: >-
+      In gateway mode on the agentgateway fork, gates 4 to 8 run in the Engine, which the proxy
+      calls through the fork's MCP-native hook and its external-processing hook.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Gateway on the agentgateway fork' > Gates 4 to 8"
+    spec_lines: [426, 426]
+    kind: interface
+    components: [pep, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      On the fork, trace an MCP tools/call and an LLM request. The Engine is called through the
+      MCP-native hook or the external-processing hook, and no governed traffic reaches a backend by
+      a path that passes neither hook.
+    security_critical: true
+  - id: "LIFE-222"
+    title: "On Envoy, gates 1 to 3 run in Envoy with the external authorization server"
+    statement: >-
+      In gateway mode on Envoy, gates 1 to 3 are run by Envoy together with the external
+      authorization server.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Gateway on Envoy' > Gates 1 to 3"
+    spec_lines: [427, 427]
+    kind: deployment
+    components: [envoy-servers, pep]
+    phase: "2"
+    edition: core
+    verification: >-
+      On unmodified Envoy, requests that fail authentication, token verification and admission are
+      refused by Envoy and the external authorization server, and none reaches the external
+      processing server.
+    security_critical: true
+  - id: "LIFE-223"
+    title: "On Envoy, gates 4 to 8 run behind the external processing server, which fronts the Engine"
+    statement: >-
+      In gateway mode on Envoy, gates 4 to 8 are reached through the external processing server,
+      which fronts the Engine.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Gateway on Envoy' > Gates 4 to 8"
+    spec_lines: [427, 427]
+    kind: deployment
+    components: [envoy-servers, engine]
+    phase: "2"
+    edition: core
+    verification: >-
+      On unmodified Envoy, trace a governed call: the external processing filter calls the external
+      processing server, which calls the Engine for gates 4 to 8, and Envoy forwards nothing before
+      the gate 7 decision returns.
+    security_critical: true
+  - id: "LIFE-224"
+    title: "A sidecar runs gates 1 to 3 as the gateway does, for one agent"
+    statement: >-
+      In sidecar mode gates 1 to 3 run as they do in the gateway, and the sidecar serves one agent.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Sidecar' > Gates 1 to 3"
+    spec_lines: [428, 428]
+    kind: deployment
+    components: [sidecar, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      Deploy a sidecar beside one agent and run the gateway's conformance cases for gates 1 to 3
+      against it: the results match the gateway's. The sidecar's configuration binds it to that one
+      agent's identity.
+    security_critical: true
+  - id: "LIFE-225"
+    title: "A sidecar runs gates 4 to 8 as the gateway does"
+    statement: >-
+      In sidecar mode gates 4 to 8 run as they do in the gateway.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Sidecar' > Gates 4 to 8"
+    spec_lines: [428, 428]
+    kind: deployment
+    components: [sidecar, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run the gateway's conformance cases for gates 4 to 8 against a sidecar: the decisions, status
+      codes and receipts match the gateway's for the same input.
+    security_critical: true
+  - id: "LIFE-226"
+    title: "In middleware mode, gates 1 to 3 rest on the agent's own credentials"
+    statement: >-
+      In framework-middleware mode, gates 1 to 3 rest on the agent's own credentials.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Framework middleware' > Gates 1 to 3"
+    spec_lines: [429, 429]
+    kind: behaviour
+    components: [middleware-adapter, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Make a call through the middleware adapter. The caller identity in the Engine's decision input
+      and in the receipt is the one the agent process's own credentials establish.
+    security_critical: true
+    notes: "Middleware is a cooperative mode, so its receipts are marked lower assurance (Terms, line 131)."
+  - id: "LIFE-227"
+    title: "Middleware calls that leave the process are authenticated again at a boundary mode"
+    statement: >-
+      In framework-middleware mode, a call that leaves the agent's process is authenticated again at
+      a boundary mode.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Framework middleware' > Gates 1 to 3"
+    spec_lines: [429, 429]
+    kind: invariant
+    components: [middleware-adapter, pep, sidecar]
+    phase: "4"
+    edition: core
+    verification: >-
+      From an agent that runs the middleware adapter, call an external tool. The call passes through
+      a gateway or a boundary sidecar, which runs gate 1 and gate 2 on it and refuses it if the
+      agent's credential is invalid there.
+    security_critical: true
+  - id: "LIFE-228"
+    title: "In middleware mode, the Engine does the revocation lookup"
+    statement: >-
+      In framework-middleware mode, the revocation lookup is done by the Engine.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Framework middleware' > Gates 1 to 3"
+    spec_lines: [429, 429]
+    kind: behaviour
+    components: [middleware-adapter, engine, revocation]
+    phase: "4"
+    edition: core
+    verification: >-
+      Revoke the agent's workload, then make an in-process tool call through the middleware adapter.
+      The Engine refuses it on the revocation lookup and the tool function does not run.
+    security_critical: true
+  - id: "LIFE-229"
+    title: "In middleware mode, the Engine is called from the framework's before and after callbacks"
+    statement: >-
+      In framework-middleware mode, gates 4 to 8 run in the Engine, which is called from the
+      framework's before callback and its after callback.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Framework middleware' > Gates 4 to 8"
+    spec_lines: [429, 429]
+    kind: interface
+    components: [middleware-adapter, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      With a middleware adapter installed, make a tool call. The Engine is called once from the
+      before callback and once from the after callback, and when the before call denies, the tool
+      function is not executed.
+    security_critical: true
+  - id: "LIFE-230"
+    title: "In middleware mode, taint and spend are reported to a boundary mode, which writes the records"
+    statement: >-
+      In framework-middleware mode, the Engine reports taint and spend to a boundary mode, and the
+      boundary mode writes the records.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Framework middleware' > Gates 4 to 8"
+    spec_lines: [429, 429]
+    kind: behaviour
+    components: [middleware-adapter, engine, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      Read a Zone 3 source and spend budget through the middleware adapter. The records of the
+      boundary node show the taint flag and the spend for the tree, and they were written by the
+      boundary node, not by the adapter.
+    security_critical: true
+  - id: "LIFE-231"
+    title: "In tool-hook mode, identity is the signed-in developer or the CI job's workload identity"
+    statement: >-
+      In tool-hook mode, gates 1 to 3 rest on the identity of the signed-in developer or on the
+      workload identity of the CI job.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Tool hooks' > Gates 1 to 3"
+    spec_lines: [430, 430]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Run the hook on a workstation with a signed-in developer, and in a CI job. The receipts name
+      the developer in the first case and the job's workload identity in the second.
+    security_critical: true
+  - id: "LIFE-232"
+    title: "In tool-hook mode, the Engine does the revocation lookup for every action"
+    statement: >-
+      In tool-hook mode, the Engine does the revocation lookup for every action.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Tool hooks' > Gates 1 to 3"
+    spec_lines: [430, 430]
+    kind: behaviour
+    components: [hook-daemon, engine, revocation]
+    phase: "4"
+    edition: core
+    verification: >-
+      Revoke the developer's user entry, then trigger a file read, a file edit and a shell command.
+      Each is refused by the hook, and the Engine's log shows one revocation lookup per action.
+    security_critical: true
+  - id: "LIFE-233"
+    title: "In tool-hook mode, the Engine runs in the local daemon"
+    statement: >-
+      In tool-hook mode, the Engine that runs gates 4 to 8 is hosted in the local daemon.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Tool hooks' > Gates 4 to 8"
+    spec_lines: [430, 430]
+    kind: deployment
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      On a workstation with the hooks installed, trigger a tool action. The pre-tool hook and the
+      post-tool hook call a daemon process on the same machine, and that process hosts the Engine.
+    security_critical: false
+  - id: "LIFE-234"
+    title: "In tool-hook mode, gates 4 to 6 run on the pre-tool hook"
+    statement: >-
+      In tool-hook mode, gates 4 to 6 run on the pre-tool hook, before the tool runs.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Tool hooks' > Gates 4 to 8"
+    spec_lines: [430, 430]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Trigger a tool action whose arguments fail validation, one that policy denies and one that
+      inspection blocks. Each is stopped by the pre-tool hook and the tool does not run.
+    security_critical: true
+  - id: "LIFE-235"
+    title: "In tool-hook mode, gate 8 runs on the post-tool hook"
+    statement: >-
+      In tool-hook mode, gate 8 runs on the post-tool hook.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Tool hooks' > Gates 4 to 8"
+    spec_lines: [430, 430]
+    kind: behaviour
+    components: [hook-daemon, engine]
+    phase: "4"
+    edition: core
+    verification: >-
+      Have a tool return output that contains an injection test string. The post-tool hook passes
+      the output through gate 8: a scan verdict and a receipt exist for the action.
+    security_critical: true
+  - id: "LIFE-236"
+    title: "In tool-hook mode, taint and spend are reported to a boundary mode, which writes the records"
+    statement: >-
+      In tool-hook mode, the Engine reports taint and spend to a boundary mode, and the boundary
+      mode writes the records.
+    spec_ref: "Request lifecycle > Who runs which gate > row 'Tool hooks' > Gates 4 to 8"
+    spec_lines: [430, 430]
+    kind: behaviour
+    components: [hook-daemon, engine, pep]
+    phase: "4"
+    edition: core
+    verification: >-
+      Read a Zone 3 source and spend budget through the tool hooks. The records of the boundary node
+      show the taint flag and the spend, and they were written by the boundary node, not by the
+      local daemon.
+    security_critical: true
+    notes: "What the daemon does when no boundary mode is reachable is not stated here; see LIFE-Q22."

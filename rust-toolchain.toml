@@ -1,0 +1,9 @@
+# The toolchain is pinned so that a build is a function of the source tree.
+# It follows the agentgateway release this project forks: 1.100.0 for v1.8.1
+# (ledger V5, approved 9 of 9). `rust-version` in Cargo.toml is the lowest
+# compiler the workspace is checked on by hand, 1.97.0. Raising either one is a
+# reviewed change.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

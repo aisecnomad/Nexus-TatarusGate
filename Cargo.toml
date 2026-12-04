@@ -1,0 +1,117 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+repository = "https://github.com/aisecnomad/Nexus-TatarusGate"
+authors = ["Nexus TatarusGate contributors"]
+keywords = ["ai-agents", "security", "gateway", "mcp", "authorization"]
+categories = ["authentication", "network-programming"]
+
+# Every third-party crate is declared here once, with its version pinned exactly
+# and its feature set fixed. Member crates write `foo.workspace = true` and never
+# add features of their own. Two things follow: a dependency change is one
+# reviewable line, and every member builds each dependency with the same
+# features, so building one package never rebuilds what another already built.
+#
+# Adding a line here is a supply-chain decision. See docs/how-to/add-a-dependency.md.
+[workspace.dependencies]
+# Internal crates.
+tatarus-core = { path = "crates/tatarus-core", version = "0.1.0" }
+tatarus-canon = { path = "crates/tatarus-canon", version = "0.1.0" }
+tatarus-crypto = { path = "crates/tatarus-crypto", version = "0.1.0" }
+tatarus-trust = { path = "crates/tatarus-trust", version = "0.1.0" }
+tatarus-net = { path = "crates/tatarus-net", version = "0.1.0" }
+tatarus-devpki = { path = "crates/tatarus-devpki", version = "0.1.0" }
+
+# Third-party crates: serialisation.
+serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
+# `float_roundtrip` makes number parsing correctly rounded. Canonical JSON and
+# decimal conversion both depend on reading the exact double a number denotes.
+serde_json = { version = "=1.0.154", default-features = false, features = ["std", "float_roundtrip"] }
+# ECMAScript Number-to-string, which RFC 8785 canonical JSON requires.
+ryu-js = { version = "=1.0.4", default-features = false }
+base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
+thiserror = { version = "=2.0.21", default-features = false, features = ["std"] }
+
+# Third-party crates: cryptography and TLS. All cryptography goes through
+# tatarus-crypto, which is the only crate that names aws-lc-rs. A FIPS build
+# swaps the `aws-lc-sys` feature for `fips` on this one line.
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+# No `tls12` feature: TLS 1.2 is not compiled in.
+rustls = { version = "=0.23.47", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
+tokio-rustls = { version = "=0.26.6", default-features = false }
+rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
+rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["std"] }
+
+# Third-party crates: async runtime and HTTP.
+tokio = { version = "=1.54.1", default-features = false, features = ["net", "io-util", "rt", "rt-multi-thread", "time", "sync", "macros", "signal", "fs"] }
+hyper = { version = "=1.13.0", default-features = false, features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio", "server", "server-auto", "server-graceful", "client", "client-legacy", "http1", "http2", "service"] }
+http-body-util = { version = "=0.1.5", default-features = false }
+http = { version = "=1.6.0", default-features = false, features = ["std"] }
+bytes = { version = "=1.12.2", default-features = false, features = ["std"] }
+tracing = { version = "=0.1.44", default-features = false, features = ["std", "attributes"] }
+
+# Third-party crates: policy.
+cedar-policy = { version = "=4.15.0", default-features = false, features = ["decimal"] }
+
+# Third-party crates used only by tests, the evaluation tooling and the lab.
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+hex = { version = "=0.4.3", default-features = false, features = ["std"] }
+tempfile = { version = "=3.27.0", default-features = false }
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+x509-parser = { version = "=0.18.1", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+# A panic in a decision path is a denial of service at best and an unrecorded
+# request at worst. Library code returns errors; tests may unwrap (clippy.toml).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+# Silent truncation of a length, a counter or a time is how limits get bypassed.
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+arithmetic_side_effects = "warn"
+# A dropped `Result` is how an error stops being a deny.
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+await_holding_lock = "deny"
+large_futures = "warn"
+wildcard_enum_match_arm = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+panic = "abort"
+overflow-checks = true
+debug = "line-tables-only"
+strip = "none"
+
+[profile.dev]
+overflow-checks = true
+debug = "line-tables-only"
+
+[profile.test]
+overflow-checks = true
+debug = "line-tables-only"
