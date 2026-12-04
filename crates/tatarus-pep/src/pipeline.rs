@@ -127,6 +127,10 @@ impl<'c> TokenChecked<'c> {
     /// Returns `revoked` when the call is on the list. Returns
     /// `stale_freshness`, an outage, when the node's copy is too stale for
     /// this call or could not be read at all.
+    ///
+    /// The call counts as part of a live tree only if it carries a verified
+    /// token and the view says the tree began before the copy's last
+    /// heartbeat.
     pub fn revocation(self, view: Port<RevocationView>) -> Result<Verified<'c>, Refused> {
         let Self { call, tag, token } = self;
         let refuse =
@@ -137,13 +141,16 @@ impl<'c> TokenChecked<'c> {
             Ok(RevocationView {
                 listed: false,
                 freshness,
+                tree_predates_heartbeat,
             }) => {
-                if freshness.permits(&call.target, token.is_some()) {
+                let tree_live = token.is_some() && tree_predates_heartbeat;
+                if freshness.permits(&call.target, tree_live) {
                     Ok(Verified {
                         call,
                         tag,
                         token,
                         freshness,
+                        tree_live,
                     })
                 } else {
                     refuse(Reason::StaleFreshness)
@@ -161,6 +168,7 @@ pub struct Verified<'c> {
     tag: CallTag,
     token: Option<TokenFacts>,
     freshness: Freshness,
+    tree_live: bool,
 }
 
 impl<'c> Verified<'c> {
@@ -181,6 +189,7 @@ impl<'c> Verified<'c> {
             tag,
             token,
             freshness,
+            tree_live,
         } = self;
         let refuse = |reason: Reason| Err(Refused::local(reason, Stage::Admit, &call.trace_id));
         match answer {
@@ -189,6 +198,7 @@ impl<'c> Verified<'c> {
                 tag,
                 token,
                 freshness,
+                tree_live,
                 reservation,
                 obligation: Obligation::open(),
             }),
@@ -212,6 +222,7 @@ pub struct Reserved<'c> {
     tag: CallTag,
     token: Option<TokenFacts>,
     freshness: Freshness,
+    tree_live: bool,
     reservation: Reservation,
     obligation: Obligation,
 }
@@ -233,6 +244,7 @@ impl<'c> Reserved<'c> {
             tag,
             token,
             freshness,
+            tree_live,
             reservation,
             obligation,
         } = self;
@@ -243,6 +255,7 @@ impl<'c> Reserved<'c> {
                     tag,
                     token,
                     freshness,
+                    tree_live,
                     reservation,
                     obligation,
                 });
@@ -273,6 +286,7 @@ pub struct Admitted<'c> {
     tag: CallTag,
     token: Option<TokenFacts>,
     freshness: Freshness,
+    tree_live: bool,
     reservation: Reservation,
     obligation: Obligation,
 }
@@ -298,6 +312,15 @@ impl Admitted<'_> {
         self.freshness
     }
 
+    /// Whether the call belongs to a delegation tree this node counts as
+    /// live: it carries a verified token and the tree began before the
+    /// revocation copy's last heartbeat. The Engine needs it for the same
+    /// reason it needs the freshness state.
+    #[must_use]
+    pub const fn tree_is_live(&self) -> bool {
+        self.tree_live
+    }
+
     /// Gives the call up before the Engine was asked. Returns the
     /// reservation to release.
     #[must_use = "the reservation must be released"]
@@ -308,10 +331,14 @@ impl Admitted<'_> {
 
     /// Gates 4 to 7: the Engine's reply.
     ///
+    /// `now` is the state of the node's revocation copy when the reply
+    /// arrived. Call this when the reply arrives and dispatch at once: the
+    /// Engine may have taken long enough for the copy to go stale.
+    ///
     /// The call is forwarded only on [`EngineAnswer::Allow`], in a reply
-    /// that carries this call's tag, for a target the freshness ladder still
-    /// permits. Everything else releases the reservation and reports that
-    /// nothing was sent:
+    /// that carries this call's tag, for a target the freshness ladder
+    /// permits in the staler of the state gate 2 saw and `now`. Every other
+    /// case releases the reservation:
     ///
     /// - An Engine that is down or late is `dependency_unavailable`, an
     ///   outage.
@@ -319,61 +346,75 @@ impl Admitted<'_> {
     ///   an unreadable reply, a reply about another call, a refusal the
     ///   Engine cannot have made, and a pause whose reason does not mean
     ///   "held for approval".
-    /// - An allow for a target the ladder refuses in the state gate 2 saw is
-    ///   `stale_freshness`, an outage. Gate 2 judged the target the adapter
-    ///   read before the body was validated; this judges the one the Engine
-    ///   resolved from the validated body.
-    pub fn engine<P>(self, reply: Port<EngineReply<P>>) -> Verdict<P> {
+    /// - An allow the ladder refuses is `stale_freshness`, an outage. Gate 2
+    ///   judged the target the adapter read before the body was validated,
+    ///   in the state of that moment; this judges the target the Engine
+    ///   resolved from the validated body, in the state of this moment. The
+    ///   refusal names the operation the Engine opened, to be closed as not
+    ///   sent.
+    ///
+    /// A refusal this function makes itself reports that nothing was sent.
+    /// A refusal or a pause the Engine decided carries no outcome: the
+    /// Engine already knows.
+    pub fn engine<P>(self, reply: Port<EngineReply<P>>, now: Freshness) -> Verdict<P> {
         let Self {
             call,
             tag,
-            token,
+            token: _,
             freshness,
+            tree_live,
             reservation,
             obligation,
         } = self;
         obligation.discharge();
         let trace_id = &call.trace_id;
         let not_sent = |reason: Reason, stage: Stage| {
-            Verdict::Refuse(
-                Refused::local(reason, stage, trace_id)
-                    .releasing(reservation)
-                    .closing(Outcome::NotSent),
-            )
+            Refused::local(reason, stage, trace_id)
+                .releasing(reservation)
+                .closing(Outcome::NotSent)
         };
         let reply = match reply {
             Ok(reply) => reply,
             Err(PortFailure::Unavailable | PortFailure::DeadlineExceeded) => {
-                return not_sent(Reason::DependencyUnavailable, Stage::Authorize);
+                return Verdict::Refuse(not_sent(Reason::DependencyUnavailable, Stage::Authorize));
             }
             Err(PortFailure::Malformed) => {
-                return not_sent(Reason::PolicyError, Stage::Authorize);
+                return Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize));
             }
         };
-        if reply.tag != tag {
-            return not_sent(Reason::PolicyError, Stage::Authorize);
+        if !tag.is_echoed_by(reply.tag) {
+            return Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize));
         }
         match reply.answer {
             EngineAnswer::Allow(allowed) => {
-                if freshness.permits(&allowed.target, token.is_some()) {
-                    Verdict::Forward(Forward::new(allowed, reservation, trace_id))
+                if freshness.max(now).permits(&allowed.target, tree_live) {
+                    Verdict::Forward(Forward::new(allowed, tag, reservation, trace_id))
                 } else {
-                    not_sent(Reason::StaleFreshness, Stage::Dispatch)
+                    Verdict::Refuse(
+                        not_sent(Reason::StaleFreshness, Stage::Dispatch)
+                            .for_operation(allowed.operation),
+                    )
                 }
             }
             EngineAnswer::Refuse(refusal) => match engine_refusal(refusal, trace_id) {
                 Some(refusal) => {
                     Verdict::Refuse(Refused::from_engine(refusal).releasing(reservation))
                 }
-                None => not_sent(Reason::PolicyError, Stage::Authorize),
+                None => Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize)),
             },
             EngineAnswer::Pause(pending) => match engine_pause(&pending.refusal, trace_id) {
                 Some(refusal) => Verdict::Pause(Paused::new(refusal, pending.ticket, reservation)),
-                None => not_sent(Reason::PolicyError, Stage::Authorize),
+                None => Verdict::Refuse(not_sent(Reason::PolicyError, Stage::Authorize)),
             },
         }
     }
 }
+
+/// The longest retry delay passed on from the Engine, in seconds. A longer
+/// one is cut to this. The specification sets no upper bound; five minutes
+/// is this crate's choice, so that one bad reply cannot park a caller for
+/// years.
+const ENGINE_RETRY_AFTER_CAP_SECS: u32 = 300;
 
 /// Whether the Engine runs this gate on the request side.
 ///
@@ -385,56 +426,116 @@ const fn is_engine_request_stage(stage: Stage) -> bool {
     }
 }
 
-/// Whether only the enforcement point can give this reason: the peer check
-/// at gate 1, the route rules at gate 3, the connection to the backend, and
-/// the response at gate 8.
-const fn is_enforcement_point_reason(reason: Reason) -> bool {
-    matches!(
-        reason,
+/// The first gate at which the Engine can give this reason, or `None` when
+/// the Engine cannot give it at all.
+///
+/// A gate cannot report what a later gate checks, so a reason is accepted
+/// from its own gate and from the ones after it, which check some things
+/// again: gate 7 confirms the route, the Registry entry and the policy
+/// bundle, and on an approval retry checks the token, the revocation list
+/// and the policy once more. A missed deadline, a missing record and a stale
+/// copy or bundle can stop any gate.
+///
+/// Four reasons are the enforcement point's alone: the peer check at gate 1,
+/// the route rules at gate 3, the connection to the backend, and the
+/// response at gate 8.
+///
+/// Every reason known today is listed. The list of reasons can grow, and a
+/// reason this crate does not know is not accepted from the Engine.
+const fn earliest_engine_gate(reason: Reason) -> Option<u8> {
+    match reason {
         Reason::Unauthenticated
-            | Reason::RouteForbidden
-            | Reason::BackendUnavailable
-            | Reason::ResponseWithheld
-    )
+        | Reason::RouteForbidden
+        | Reason::BackendUnavailable
+        | Reason::ResponseWithheld => None,
+        Reason::InvalidToken
+        | Reason::Revoked
+        | Reason::ProofRequired
+        | Reason::TreeExpired
+        | Reason::RateLimited
+        | Reason::CallBudgetExhausted
+        | Reason::BudgetExhausted
+        | Reason::Overloaded
+        | Reason::MalformedRequest
+        | Reason::HeaderBodyMismatch
+        | Reason::TooLarge
+        | Reason::InvalidArguments
+        | Reason::ToolUnavailable
+        | Reason::UnsupportedOperation
+        | Reason::DependencyUnavailable
+        | Reason::RecordUnavailable
+        | Reason::StaleFreshness
+        | Reason::StaleBundle => Some(4),
+        Reason::PolicyDenied
+        | Reason::PolicyError
+        | Reason::InsufficientScope
+        | Reason::InvalidTarget
+        | Reason::HopBudgetExhausted
+        | Reason::TreeSuspended
+        | Reason::EvaluationKeyCustody
+        | Reason::ApprovalRequired
+        | Reason::ApprovalPendingGroup => Some(5),
+        Reason::InspectionBlocked => Some(6),
+        Reason::ApprovalDenied
+        | Reason::ApprovalExpired
+        | Reason::ApprovalVoid
+        | Reason::ApproverUnavailable
+        | Reason::ApprovalLimit
+        | Reason::ApprovalCapacity
+        | Reason::OutcomeUnknown => Some(7),
+        _ => None,
+    }
+}
+
+/// Whether the Engine can give `reason` from `stage`.
+const fn engine_can_say(reason: Reason, stage: Stage) -> bool {
+    match earliest_engine_gate(reason) {
+        Some(earliest) => is_engine_request_stage(stage) && stage.gate() >= earliest,
+        None => false,
+    }
 }
 
 /// What the caller is told when the Engine refuses, or `None` when the
 /// Engine cannot have made this refusal.
 ///
-/// The refusal must come from one of the Engine's own gates, with a reason
-/// the Engine can give. A "held" reason belongs in a pause, which carries the
-/// ticket. An unknown outcome is accepted only from the dispatch gate and
-/// only with the operation that is still open, which is what the Token
-/// Service reports for a second call against an unresolved one.
+/// The refusal must come from a gate at which the Engine can give its
+/// reason. A "held" reason belongs in a pause, which carries the ticket. An
+/// unknown outcome must name an operation: it is what the Token Service
+/// reports for a second call against an unresolved one. That an operation is
+/// named is all this function can check; whether it is the open one is the
+/// Engine's to get right.
 ///
 /// The refusal is built again here and not passed through. Only what fits
-/// the reason survives: the Engine's retry delay on a reason a caller may
-/// retry, the operation on an unknown outcome, and the call's own trace.
-/// A denial therefore never invites a retry, whatever the Engine sent.
+/// the reason survives: the Engine's retry delay, up to five minutes, on a
+/// reason a caller may retry, the operation on an unknown outcome, and the
+/// call's own trace. A denial therefore never invites a retry, whatever the
+/// Engine sent.
 fn engine_refusal(given: Refusal, trace_id: &TraceId) -> Option<Refusal> {
-    if !is_engine_request_stage(given.stage) || is_enforcement_point_reason(given.reason) {
+    if !engine_can_say(given.reason, given.stage) {
         return None;
     }
     let rebuilt = Refusal::new(given.reason, given.stage).with_trace(trace_id.clone());
     match given.reason.kind() {
         ReasonKind::Refusal => Some(rebuilt),
         ReasonKind::Throttled | ReasonKind::Outage => Some(match given.retry_after_secs {
-            Some(secs) if secs > 0 => rebuilt.with_retry_after_secs(secs),
+            Some(secs) if secs > 0 => {
+                rebuilt.with_retry_after_secs(secs.min(ENGINE_RETRY_AFTER_CAP_SECS))
+            }
             Some(_) | None => rebuilt,
         }),
-        ReasonKind::OutcomeUnknown => {
-            let operation = given.operation_id?;
-            matches!(given.stage, Stage::Dispatch).then(|| rebuilt.with_operation(operation))
-        }
+        ReasonKind::OutcomeUnknown => given
+            .operation_id
+            .map(|operation| rebuilt.with_operation(operation)),
         ReasonKind::Pending => None,
     }
 }
 
 /// What the caller is told when the Engine holds the call, or `None` when
-/// the reason does not mean "held for approval" or the gate is not one the
-/// Engine runs.
+/// the reason does not mean "held for approval" or comes from a gate that
+/// cannot require one. Gate 4 only validates; approval is first required at
+/// gate 5.
 fn engine_pause(given: &Refusal, trace_id: &TraceId) -> Option<Refusal> {
-    if !is_engine_request_stage(given.stage) {
+    if !engine_can_say(given.reason, given.stage) {
         return None;
     }
     match given.reason.kind() {
@@ -451,7 +552,8 @@ fn engine_pause(given: &Refusal, trace_id: &TraceId) -> Option<Refusal> {
 /// Runs gates 1 to 7 for one call against `ports`.
 ///
 /// Each port is asked at most once and only if every earlier step allowed
-/// the call. A refusal whose [`Refused::decider`] is the enforcement point
+/// the call. The node's current freshness is read after the Engine has
+/// replied. A refusal whose [`Refused::decider`] is the enforcement point
 /// has no receipt until the adapter spools one.
 pub fn decide<P>(call: &Call<'_>, ports: &mut impl Ports<P>) -> Verdict<P> {
     let step = match authenticate(call) {
@@ -481,11 +583,14 @@ pub fn decide<P>(call: &Call<'_>, ports: &mut impl Ports<P>) -> Verdict<P> {
         Err(refused) => return Verdict::Refuse(refused),
     };
     let reply = ports.engine(call, &step);
-    step.engine(reply)
+    let now = ports.freshness_now(call);
+    step.engine(reply, now)
 }
 
 #[cfg(test)]
 mod tests {
+    use tatarus_core::OperationId;
+
     use super::*;
 
     const ALL_STAGES: [Stage; 8] = [
@@ -514,48 +619,96 @@ mod tests {
         }
     }
 
+    /// The gate each reason belongs to in the specification's lifecycle
+    /// table, written out by hand, and `0` for the four reasons the
+    /// enforcement point alone gives.
+    const HOME_GATE: [(Reason, u8); 39] = [
+        (Reason::Unauthenticated, 0),
+        (Reason::InvalidToken, 4),
+        (Reason::Revoked, 4),
+        (Reason::ProofRequired, 4),
+        (Reason::TreeExpired, 4),
+        (Reason::RateLimited, 4),
+        (Reason::CallBudgetExhausted, 4),
+        (Reason::BudgetExhausted, 4),
+        (Reason::Overloaded, 4),
+        (Reason::RouteForbidden, 0),
+        (Reason::MalformedRequest, 4),
+        (Reason::HeaderBodyMismatch, 4),
+        (Reason::TooLarge, 4),
+        (Reason::InvalidArguments, 4),
+        (Reason::ToolUnavailable, 4),
+        (Reason::UnsupportedOperation, 4),
+        (Reason::PolicyDenied, 5),
+        (Reason::PolicyError, 5),
+        (Reason::InsufficientScope, 5),
+        (Reason::InvalidTarget, 5),
+        (Reason::HopBudgetExhausted, 5),
+        (Reason::TreeSuspended, 5),
+        (Reason::EvaluationKeyCustody, 5),
+        (Reason::InspectionBlocked, 6),
+        (Reason::ApprovalRequired, 5),
+        (Reason::ApprovalPendingGroup, 5),
+        (Reason::ApprovalDenied, 7),
+        (Reason::ApprovalExpired, 7),
+        (Reason::ApprovalVoid, 7),
+        (Reason::ApproverUnavailable, 7),
+        (Reason::ApprovalLimit, 7),
+        (Reason::ApprovalCapacity, 7),
+        (Reason::DependencyUnavailable, 4),
+        (Reason::RecordUnavailable, 4),
+        (Reason::StaleFreshness, 4),
+        (Reason::StaleBundle, 4),
+        (Reason::BackendUnavailable, 0),
+        (Reason::OutcomeUnknown, 7),
+        (Reason::ResponseWithheld, 0),
+    ];
+
     #[test]
-    fn every_reason_is_a_refusal_or_a_pause_or_neither_and_never_both() {
-        for reason in Reason::ALL {
+    fn the_table_of_home_gates_lists_every_reason_once() {
+        let listed: Vec<Reason> = HOME_GATE.iter().map(|(reason, _)| *reason).collect();
+        assert_eq!(listed, Reason::ALL);
+    }
+
+    #[test]
+    fn a_reason_is_accepted_from_its_own_gate_onward_and_from_no_other() {
+        let operation = OperationId::parse("op-123e4567-e89b-42d3-a456-426614174001").unwrap();
+        for (reason, home) in HOME_GATE {
             for stage in ALL_STAGES {
-                let given = Refusal::new(*reason, stage);
+                let fits = home != 0 && (home..=7).contains(&stage.gate());
+                let given = Refusal::new(reason, stage).with_operation(operation.clone());
                 let as_refusal = engine_refusal(given.clone(), &trace()).is_some();
                 let as_pause = engine_pause(&given, &trace()).is_some();
-                assert!(!(as_refusal && as_pause), "{reason} at {stage}");
-                if !is_engine_request_stage(stage) {
-                    assert!(!as_refusal && !as_pause, "{reason} at {stage}");
-                    continue;
-                }
-                match reason.kind() {
-                    ReasonKind::Refusal | ReasonKind::Throttled | ReasonKind::Outage => {
-                        assert_eq!(
-                            as_refusal,
-                            !is_enforcement_point_reason(*reason),
-                            "{reason} at {stage}"
-                        );
-                    }
-                    ReasonKind::Pending => assert!(as_pause, "{reason} at {stage}"),
-                    // Without the open operation it names nothing.
-                    ReasonKind::OutcomeUnknown => assert!(!as_refusal, "{reason} at {stage}"),
-                }
+                let held = matches!(reason.kind(), ReasonKind::Pending);
+                assert_eq!(as_refusal, fits && !held, "{reason} at {stage}");
+                assert_eq!(as_pause, fits && held, "{reason} at {stage}");
             }
         }
     }
 
     #[test]
-    fn the_reasons_only_the_enforcement_point_gives_are_these_four() {
-        let own: Vec<&Reason> = Reason::ALL
-            .iter()
-            .filter(|reason| is_enforcement_point_reason(**reason))
-            .collect();
-        assert_eq!(
-            own,
-            [
-                &Reason::Unauthenticated,
-                &Reason::RouteForbidden,
-                &Reason::BackendUnavailable,
-                &Reason::ResponseWithheld,
-            ]
-        );
+    fn an_unknown_outcome_that_names_no_operation_is_not_accepted() {
+        let given = Refusal::new(Reason::OutcomeUnknown, Stage::Dispatch);
+        assert_eq!(given.operation_id, None);
+        assert_eq!(engine_refusal(given, &trace()), None);
+    }
+
+    #[test]
+    fn a_retry_delay_from_the_engine_is_passed_on_up_to_five_minutes() {
+        for reason in [Reason::DependencyUnavailable, Reason::RateLimited] {
+            for (sent, kept) in [
+                (0, 1),
+                (1, 1),
+                (7, 7),
+                (300, 300),
+                (301, 300),
+                (u32::MAX, 300),
+            ] {
+                let mut given = Refusal::new(reason, Stage::Dispatch);
+                given.retry_after_secs = Some(sent);
+                let passed = engine_refusal(given, &trace()).unwrap();
+                assert_eq!(passed.retry_after_secs, Some(kept), "{reason} {sent}");
+            }
+        }
     }
 }

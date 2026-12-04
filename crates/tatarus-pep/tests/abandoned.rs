@@ -1,4 +1,5 @@
-//! A call that is dropped while it holds a reservation is counted.
+//! A value that is dropped while it holds a reservation nobody has read is
+//! counted.
 //!
 //! The counter is process-wide, so this file holds one test and nothing
 //! else: no other test runs in this process to move the count.
@@ -13,14 +14,14 @@
 mod common;
 
 use common::{
-    RESERVATION, Script, allow, facts, forward_to, harmless_tool, operation, ordinary_call, run,
-    ticket,
+    RESERVATION, Script, admitted, allow, copy_in, echo, facts, forward_to, harmless_tool,
+    not_echo, ordinary_call, run, ticket,
 };
 use tatarus_core::{Reason, Refusal, Stage};
 use tatarus_pep::{
-    AdmissionAnswer, Call, Completion, EngineAnswer, EngineReply, Freshness, Pending, PortFailure,
-    Reserved, ResponseAnswer, ResponseReply, RevocationView, RouteRules, TokenAnswer, Verdict,
-    abandoned, authenticate,
+    AdmissionAnswer, Answered, Budget, Call, Completion, EngineAnswer, EngineReply, Freshness,
+    Paused, Pending, PortFailure, Refused, Reserved, ResponseAnswer, ResponseReply, RouteRules,
+    TokenAnswer, Verdict, abandoned, authenticate,
 };
 
 fn reserved<'c>(call: &'c Call<'c>) -> Reserved<'c> {
@@ -28,21 +29,102 @@ fn reserved<'c>(call: &'c Call<'c>) -> Reserved<'c> {
         .unwrap()
         .token(Some(Ok(TokenAnswer::Valid(facts()))))
         .unwrap()
-        .revocation(Ok(RevocationView {
-            listed: false,
-            freshness: Freshness::Fresh,
-        }))
+        .revocation(copy_in(Freshness::Fresh))
         .unwrap()
         .admit(Ok(AdmissionAnswer::Admitted(RESERVATION)))
         .unwrap()
 }
 
+fn answered() -> Answered {
+    forward_to(harmless_tool()).dispatch().1.answered()
+}
+
+fn paused(call: &Call<'_>) -> Paused {
+    let script = Script {
+        engine: Ok(EngineAnswer::Pause(Pending {
+            refusal: Refusal::new(Reason::ApprovalRequired, Stage::Dispatch),
+            ticket: ticket(),
+        })),
+        ..Script::allowing()
+    };
+    match run(call, script).0 {
+        Verdict::Pause(paused) => paused,
+        other @ (Verdict::Forward(_) | Verdict::Refuse(_)) => panic!("not paused: {other:?}"),
+    }
+}
+
+/// Every refusal that still holds a reservation, each made afresh.
+fn refusals_that_owe(call: &Call<'_>) -> Vec<(&'static str, Refused, Budget)> {
+    let after_engine = |engine| {
+        let script = Script {
+            engine,
+            ..Script::allowing()
+        };
+        match run(call, script).0 {
+            Verdict::Refuse(refused) => refused,
+            other @ (Verdict::Forward(_) | Verdict::Pause(_)) => panic!("not refused: {other:?}"),
+        }
+    };
+    let crossed = {
+        let step = admitted(call);
+        let reply = Ok(EngineReply {
+            tag: not_echo(step.tag()),
+            answer: allow(harmless_tool()),
+        });
+        match step.engine(reply, Freshness::Fresh) {
+            Verdict::Refuse(refused) => refused,
+            other @ (Verdict::Forward(_) | Verdict::Pause(_)) => panic!("not refused: {other:?}"),
+        }
+    };
+    let withheld = match answered().record::<&str>(Err(PortFailure::Unavailable)) {
+        Completion::Withhold(refused) => refused,
+        Completion::Deliver(_) => panic!("delivered"),
+    };
+    let release = Budget::Release(RESERVATION);
+    let hold = Budget::Hold(RESERVATION);
+    vec![
+        (
+            "route rules",
+            reserved(call)
+                .route_rules(Ok(RouteRules::Fail))
+                .unwrap_err(),
+            release,
+        ),
+        (
+            "Engine refusal",
+            after_engine(Ok(EngineAnswer::Refuse(Refusal::new(
+                Reason::PolicyDenied,
+                Stage::Authorize,
+            )))),
+            release,
+        ),
+        (
+            "Engine down",
+            after_engine(Err(PortFailure::Unavailable)),
+            release,
+        ),
+        ("crossed reply", crossed, release),
+        (
+            "not sent",
+            forward_to(harmless_tool()).dispatch().1.not_sent(),
+            release,
+        ),
+        (
+            "no answer",
+            forward_to(harmless_tool()).dispatch().1.no_answer(),
+            hold,
+        ),
+        ("no reply at gate 8", withheld, hold),
+    ]
+}
+
 #[test]
-fn only_a_call_dropped_with_a_reservation_is_counted() {
+fn only_a_value_dropped_with_an_unread_reservation_is_counted() {
     let call = ordinary_call();
     assert_eq!(abandoned(), 0);
 
-    // Before gate 3 there is nothing to leak.
+    // Before gate 3 there is nothing to leak, and a refusal from gates 1 and
+    // 2 holds nothing.
     drop(authenticate(&call).unwrap());
     drop(
         authenticate(&call)
@@ -50,62 +132,73 @@ fn only_a_call_dropped_with_a_reservation_is_counted() {
             .token(Some(Ok(TokenAnswer::Valid(facts()))))
             .unwrap(),
     );
+    drop(authenticate(&call).unwrap().token(None).unwrap_err());
+    assert_eq!(abandoned(), 0);
 
-    // Every way of finishing a call through the crate.
+    // Every way of finishing a call through the crate, with the adapter
+    // reading what it owes.
     assert_eq!(reserved(&call).abandon(), RESERVATION);
-    let _refused = reserved(&call)
-        .route_rules(Ok(RouteRules::Fail))
-        .unwrap_err();
-    let admitted = reserved(&call).route_rules(Ok(RouteRules::Pass)).unwrap();
-    assert_eq!(admitted.abandon(), RESERVATION);
-    let pause = EngineAnswer::Pause(Pending {
-        refusal: Refusal::new(Reason::ApprovalRequired, Stage::Dispatch),
-        ticket: ticket(),
-    });
-    let refuse = EngineAnswer::Refuse(Refusal::new(Reason::PolicyDenied, Stage::Authorize));
-    for engine in [Ok(pause), Ok(refuse), Err(PortFailure::Unavailable)] {
-        let script = Script {
-            engine,
-            ..Script::allowing()
-        };
-        assert!(!matches!(run(&call, script).0, Verdict::Forward(_)));
+    assert_eq!(admitted(&call).abandon(), RESERVATION);
+    for (name, refused, budget) in refusals_that_owe(&call) {
+        assert_eq!(refused.budget(), budget, "{name}");
+        drop(refused);
     }
-    let step = reserved(&call).route_rules(Ok(RouteRules::Pass)).unwrap();
-    let crossed = Ok(EngineReply {
-        tag: tatarus_pep::CallTag::echoed(step.tag().value().wrapping_add(1)),
-        answer: allow(harmless_tool()),
-    });
-    assert!(matches!(step.engine(crossed), Verdict::Refuse(_)));
-    let _not_sent = forward_to(harmless_tool()).dispatch().1.not_sent();
-    let _no_answer = forward_to(harmless_tool()).dispatch().1.no_answer();
-    let release = Ok(ResponseReply {
-        operation: operation(),
-        answer: ResponseAnswer::Release("response"),
-    });
-    let delivered = forward_to(harmless_tool())
-        .dispatch()
-        .1
-        .answered()
-        .record(release);
+    let pause = paused(&call);
+    assert_eq!(pause.release(), RESERVATION);
+    drop(pause);
+    let delivered = {
+        let answered = answered();
+        let reply = Ok(ResponseReply {
+            tag: echo(answered.tag()),
+            operation: answered.operation().clone(),
+            answer: ResponseAnswer::Release("response"),
+        });
+        answered.record(reply)
+    };
     assert!(matches!(delivered, Completion::Deliver(_)));
-    let withheld = forward_to(harmless_tool())
-        .dispatch()
-        .1
-        .answered()
-        .record::<&str>(Err(PortFailure::Unavailable));
-    assert!(matches!(withheld, Completion::Withhold(_)));
+    drop(delivered);
+    let settled = {
+        let answered = answered();
+        let reply = Ok(ResponseReply::<&str> {
+            tag: echo(answered.tag()),
+            operation: answered.operation().clone(),
+            answer: ResponseAnswer::Withhold,
+        });
+        answered.record(reply)
+    };
+    // The Engine settled this one: nothing is owed, read or not.
+    assert!(matches!(settled, Completion::Withhold(_)));
+    drop(settled);
     assert_eq!(abandoned(), 0, "a finished call was counted");
 
     // Every place a call can be dropped while it holds a reservation.
+    let mut expected = 0;
+    let mut dropped = |what: &str| {
+        expected += 1;
+        assert_eq!(abandoned(), expected, "{what}");
+    };
     drop(reserved(&call));
-    assert_eq!(abandoned(), 1);
-    drop(reserved(&call).route_rules(Ok(RouteRules::Pass)).unwrap());
-    assert_eq!(abandoned(), 2);
+    dropped("a reserved step");
+    drop(admitted(&call));
+    dropped("an admitted step");
     drop(forward_to(harmless_tool()));
-    assert_eq!(abandoned(), 3);
+    dropped("a forward");
     let (_payload, dispatched) = forward_to(harmless_tool()).dispatch();
     drop(dispatched);
-    assert_eq!(abandoned(), 4);
-    drop(forward_to(harmless_tool()).dispatch().1.answered());
-    assert_eq!(abandoned(), 5);
+    dropped("a dispatched call");
+    drop(answered());
+    dropped("an answered call");
+    drop(paused(&call));
+    dropped("a pause whose reservation was not read");
+    for (name, refused, _) in refusals_that_owe(&call) {
+        // Reading everything but the budget does not take the duty on.
+        let _ = (
+            refused.refusal(),
+            refused.decider(),
+            refused.outcome(),
+            refused.operation(),
+        );
+        drop(refused);
+        dropped(name);
+    }
 }

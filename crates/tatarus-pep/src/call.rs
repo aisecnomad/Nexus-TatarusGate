@@ -1,6 +1,8 @@
 //! What an adapter knows about a call before any gate has run.
 
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tatarus_core::{ActionClasses, Effect, PodUid, RouteId, SpiffeId, Subject, TraceId};
@@ -8,30 +10,69 @@ use tatarus_core::{ActionClasses, Effect, PodUid, RouteId, SpiffeId, Subject, Tr
 /// Names one call among the calls this process is handling.
 ///
 /// [`authenticate`](crate::authenticate) mints one for every call. The
-/// adapter sends it to the Engine with the request, and the Engine's reply
-/// must carry it back: a reply with any other tag is an answer about a
-/// different call and is refused. The tag is not a secret and means nothing
-/// outside the process that minted it.
+/// adapter sends [`CallTag::wire`] to the Engine with the request and again
+/// with the response, and each reply must carry it back as an
+/// [`EchoedTag`]: a reply with any other tag is an answer about a different
+/// call and is refused.
+///
+/// A tag is a random number chosen once per process and a counter. A reply
+/// meant for another replica, or for an earlier run of this process, does
+/// not match. The tag is not a secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CallTag(u64);
+pub struct CallTag {
+    boot: u64,
+    seq: u64,
+}
 
 impl CallTag {
     /// A tag no other call in this process has.
     pub(crate) fn mint() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            boot: boot_nonce(),
+            seq: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
     }
 
-    /// The tag an Engine reply carried, as read off the wire.
+    /// The value to send to the Engine. It is never zero, so a reply whose
+    /// tag field was left at its default matches no call.
     #[must_use]
-    pub const fn echoed(value: u64) -> Self {
+    pub fn wire(self) -> u128 {
+        (u128::from(self.boot) << 64) | u128::from(self.seq)
+    }
+
+    /// Whether `echoed` is this tag come back.
+    pub(crate) fn is_echoed_by(self, echoed: EchoedTag) -> bool {
+        echoed.0 == self.wire()
+    }
+}
+
+/// The random half of every tag this process mints.
+fn boot_nonce() -> u64 {
+    static BOOT: OnceLock<u64> = OnceLock::new();
+    *BOOT.get_or_init(|| never_zero(RandomState::new().hash_one(0_u8)))
+}
+
+/// `random` with its top bit set, so that it is never zero.
+const fn never_zero(random: u64) -> u64 {
+    random | (1_u64 << 63)
+}
+
+/// The tag an Engine reply carried, as the adapter read it off the wire.
+///
+/// It is a different type from [`CallTag`] on purpose. The check that a
+/// reply is about this call is only as good as where this value came from:
+/// it must be parsed from the Engine's reply. An adapter that builds it from
+/// the call's own tag has switched the check off, and has to write that out
+/// to do it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EchoedTag(u128);
+
+impl EchoedTag {
+    /// The tag field of an Engine reply.
+    #[must_use]
+    pub const fn from_wire(value: u128) -> Self {
         Self(value)
-    }
-
-    /// The value to send to the Engine.
-    #[must_use]
-    pub const fn value(self) -> u64 {
-        self.0
     }
 }
 
@@ -134,14 +175,17 @@ impl Target {
         matches!(self.kind, TargetKind::Agent)
     }
 
-    /// Whether a call to the target can change state. A call that can is the
-    /// one whose outcome must be established before it is tried again.
+    /// Whether the outcome of a call to the target has to be established
+    /// before the call is tried again: the call can change state, or it is
+    /// high-impact.
+    ///
+    /// The Token Service keeps the mint of a high-impact call open until its
+    /// outcome is reported and holds the tree's further calls to the target
+    /// while that outcome is unknown. A caller told to retry such a call
+    /// would only meet that hold, so it is told the outcome is unknown.
     #[must_use]
-    pub const fn is_state_changing(&self) -> bool {
-        match self.kind {
-            TargetKind::Model => false,
-            TargetKind::Tool | TargetKind::Agent => !matches!(self.effect, Effect::ReadOnly),
-        }
+    pub fn outcome_must_be_resolved(&self) -> bool {
+        !matches!(self.effect, Effect::ReadOnly) || self.is_high_impact()
     }
 
     /// Whether the target is in a high-impact action class.
@@ -175,4 +219,37 @@ pub struct Call<'a> {
     /// The Registry facts about the target. Use [`Target::unknown`] when the
     /// lookup did not succeed.
     pub target: Target,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_random_half_of_a_tag_is_never_zero() {
+        assert_eq!(never_zero(0), 1 << 63);
+        assert_eq!(never_zero(5), (1 << 63) | 5);
+        assert_eq!(never_zero(u64::MAX), u64::MAX);
+        assert_eq!(boot_nonce(), boot_nonce());
+        assert_eq!(boot_nonce() >> 63, 1);
+    }
+
+    #[test]
+    fn a_tag_on_the_wire_is_the_random_half_then_the_counter() {
+        let tag = CallTag {
+            boot: 0x8000_0000_0000_00aa,
+            seq: 7,
+        };
+        assert_eq!(tag.wire(), 0x8000_0000_0000_00aa_0000_0000_0000_0007);
+        assert!(tag.is_echoed_by(EchoedTag::from_wire(tag.wire())));
+        for other in [
+            0,
+            7,
+            tag.wire() ^ 1,
+            tag.wire() ^ (1 << 64),
+            tag.wire() ^ (1 << 127),
+        ] {
+            assert!(!tag.is_echoed_by(EchoedTag::from_wire(other)), "{other:#x}");
+        }
+    }
 }

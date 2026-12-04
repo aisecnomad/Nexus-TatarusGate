@@ -9,8 +9,9 @@
 //! It opens no socket, verifies no signature and reads no clock. A data-plane
 //! adapter does the I/O and reports each result; this crate decides what the
 //! result means. It depends only on `tatarus-core`, and the only state it
-//! keeps is two process-wide counters: the next [`CallTag`] and the number of
-//! calls [`abandoned`].
+//! keeps is process-wide: a random number chosen at first use and a counter,
+//! which together make each [`CallTag`], and the number of calls
+//! [`abandoned`].
 //!
 //! # The path of a call
 //!
@@ -21,7 +22,7 @@
 //! | 2 | [`TokenChecked::revocation`] | the node's revocation copy and its freshness | 401, or 503 when stale |
 //! | 3 | [`Verified::admit`] | limits and the budget reservation | 429, or 503 |
 //! | 3 | [`Reserved::route_rules`] | the route's require rules | 403, or 503 |
-//! | 4 to 7 | [`Admitted::engine`] | the Engine's reply, with the call's tag | the Engine's own |
+//! | 4 to 7 | [`Admitted::engine`] | the Engine's reply, with the call's tag, and the node's freshness now | the Engine's own |
 //! | 7 | [`Forward::dispatch`], then [`Dispatched`] | whether the backend was reached and answered | 503 or 504 |
 //! | 8 | [`Answered::record`] | the Engine's reply on the response | response withheld |
 //!
@@ -42,21 +43,32 @@
 //!    be computed is a deny. A dependency that is down or late is an outage,
 //!    which the caller may retry. The two are never exchanged: see the table
 //!    on [`PortFailure`].
-//! 4. **An allow is an allow of this call.** The Engine's reply must carry
-//!    the [`CallTag`] minted for the call, and its reply on a response must
-//!    name the call's operation. A reply about another call is refused. The
-//!    freshness ladder is applied a second time to the target the Engine
-//!    resolved, so a target the adapter misread before the body was
-//!    validated cannot carry a call past a stale node.
-//! 5. **Nothing is sent or returned around a gate.** The payload leaves a
+//! 4. **An allow is an allow of this call.** The Engine's reply on the
+//!    request and its reply on the response must each carry back the
+//!    [`CallTag`] minted for the call, as an [`EchoedTag`], and the second
+//!    must also name the call's operation. A reply about another call is
+//!    refused. This holds as long as the adapter reads the echoed tag from
+//!    the Engine's reply; the two tag types differ so that it cannot pass
+//!    the call's own tag back by accident. The freshness ladder is applied
+//!    a second time to the target the Engine resolved, in the staler of the
+//!    state gate 2 saw and the state when the reply arrived. A target the
+//!    adapter misread before the body was validated, or a copy that went
+//!    stale while the Engine worked, cannot carry a call past a stale node.
+//! 5. **This crate hands nothing over around a gate.** The payload leaves a
 //!    [`Forward`] only through [`Forward::dispatch`], with a [`Dispatched`]
-//!    value that must say how the send went. The response that reaches the
-//!    caller is the one inside a [`Delivery`], which only an explicit release
-//!    at gate 8 creates.
+//!    value that must say how the send went. A [`Delivery`] is created only
+//!    by an explicit release at gate 8. The adapter itself built the payload
+//!    from the Engine's reply and holds the backend's raw response, so it
+//!    can still send or return either without this crate. What the types
+//!    make hard is doing so by mistake.
 //! 6. **Nothing reserved is forgotten silently.** Once gate 3 has reserved
 //!    budget, every result says what to do with it: see [`Budget`] and
-//!    [`Paused::release`]. A step that is dropped instead of finished is
-//!    counted by [`abandoned`].
+//!    [`Paused::release`]. Once the Engine has opened an operation, every
+//!    ending that the Engine did not decide names it and how it ended: see
+//!    [`Refused::operation`]. A step, a forward, a refusal or a pause that
+//!    is dropped while it still holds a reservation nobody has read is
+//!    counted by [`abandoned`]. A value passed to [`std::mem::forget`]
+//!    escapes the count.
 //!
 //! # Where the specification leaves a choice
 //!
@@ -74,17 +86,29 @@
 //!   need a live tree while restricted, keeps new conversations running for
 //!   longer and is what the "every new tree" entry of the contained row
 //!   suggests. See [`Freshness::permits`].
+//! - **A live tree.** A tree is live to a node if it began before the last
+//!   heartbeat the node verified. A token for a tree that began later
+//!   verifies, and the stale copy still cannot say whether that tree should
+//!   exist. See [`RevocationView::tree_predates_heartbeat`].
 //! - **A node that has never verified a heartbeat.** The ladder has no row
 //!   for it. Nothing runs: see [`Freshness::Unverified`].
-//! - **No answer from a backend.** Only a call that can change state gets
-//!   `outcome_unknown`, as the 504 row says. Any other call gets
-//!   `backend_unavailable`. The reservation is held in both cases.
+//! - **No answer from a backend.** The 504 row speaks of a state-changing
+//!   call. A high-impact call that only reads gets `outcome_unknown` too,
+//!   because the Token Service holds its mint open either way and a retry
+//!   would meet that hold. Any other call gets `backend_unavailable`, which
+//!   here also covers "sent, and no answer came" for a call that changes
+//!   nothing. The reservation is held in every case. See
+//!   [`Target::outcome_must_be_resolved`].
 //! - **No usable reply from the Engine at gate 8.** The specification names
-//!   only "response withheld". A state-changing call gets `outcome_unknown`,
-//!   because the backend acted and nothing recorded it; see
-//!   [`Answered::record`].
+//!   only "response withheld". A call whose outcome must be resolved gets
+//!   `outcome_unknown`, because the backend acted and nothing recorded it;
+//!   see [`Answered::record`].
 //! - **An allow the ladder refuses.** It is reported at the dispatch gate as
 //!   `stale_freshness`, with nothing sent.
+//! - **Which gate can give which reason.** A reason is accepted from the
+//!   Engine at the gate that checks it and at any later gate, and a pause
+//!   from gate 5 onward. Anything else is `policy_error`.
+//! - **A retry delay from the Engine.** It is passed on up to five minutes.
 //!
 //! # What this crate does not do
 //!
@@ -106,7 +130,7 @@ mod pipeline;
 mod ports;
 mod verdict;
 
-pub use call::{Call, CallTag, Caller, PresentedToken, Target, TargetKind};
+pub use call::{Call, CallTag, Caller, EchoedTag, PresentedToken, Target, TargetKind};
 pub use freshness::Freshness;
 pub use obligation::abandoned;
 pub use pipeline::{
