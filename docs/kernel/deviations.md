@@ -6,13 +6,14 @@ specification asks for that this release does not build. Each deviation
 links to the decision record that argues for it. If something here is wrong,
 the code is what runs. Read the code and fix this page.
 
-**What exists on this branch.** Only the eleven foundation crates under
-`crates/` are built here: no gateway, no Engine process, no Token Service, no
-Revocation service, and no `tatarusctl` or any other binary
-(`docs/kernel/status.md` has the list and the test counts). The table records
-the decisions of the architecture decision records for the whole product, so
-in the "This release does" column read the rows below as "the decision record
-decides" unless the row is in the next list.
+**What exists on this branch.** The eleven foundation crates under
+`crates/`, and `tatarus-pep`, the decision-path library that another session
+built and that came in with `main`. There is no gateway, no Engine process, no
+Token Service, no Revocation service, and no `tatarusctl` or any other binary
+(`docs/kernel/status.md` has the list and the test counts of the eleven). The
+table records the decisions of the architecture decision records for the whole
+product, so in the "This release does" column read the rows below as "the
+decision record decides" unless the row is in the next list.
 
 - In code on this branch: D5 (`tatarus-schema` refuses `pattern` and the other
   keywords outside the subset), D9 in part (the software key store in
