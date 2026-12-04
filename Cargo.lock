@@ -2087,6 +2087,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-trust",

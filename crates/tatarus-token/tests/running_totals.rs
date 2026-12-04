@@ -27,17 +27,19 @@ use std::sync::{Barrier, Mutex, OnceLock};
 use std::time::Duration;
 
 use proptest::prelude::*;
+use tatarus_canon::{Limits, parse, to_canonical_bytes};
 use tatarus_core::{
-    BackendName, Jti, KeyId, OperationId, Outcome, PodUid, Reason, ReasonKind, ResourceUri,
-    Sha256Digest, SpiffeId, Subject, TaintFlags, TaintView, Txn, UnixMillis, UserHandle,
+    BackendName, Jti, KeyId, Namespace, OperationId, Outcome, PodUid, Reason, ReasonKind,
+    ResourceUri, Sha256Digest, SpiffeId, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis,
+    UserHandle,
 };
 use tatarus_crypto::{PublicKey, SignError, SignatureAlgorithm, Signer, SigningKey};
 use tatarus_token::{
     ActorProof, CalleeKind, Caller, Commit, Committed, Confirmation, Counter, DelegationClaims,
-    ExchangeRequest, Holder, Issued, IssuerKeys, Limit, LimitError, LimitId, Lineage, MAX_LIMITS,
-    MintEntry, MintError, MintInputs, MintPorts, Reservation, Scope, Snapshot, Spend, Standing,
-    Step, Stored, Target, Total, TotalKey, TotalsRead, TreeRecord, TreeSpec, Unavailable,
-    VerifiedToken, Version, WorkingKey, mint, sign, verify,
+    ExchangeRequest, Holder, Issued, IssuerKeys, Limit, LimitError, LimitId, Lineage,
+    MAX_LIMIT_ID_LEN, MAX_LIMITS, MintEntry, MintError, MintInputs, MintPorts, Reservation, Scope,
+    Snapshot, Spend, Standing, Step, Stored, Target, ToolLimit, Total, TotalKey, TotalsRead,
+    TreeRecord, TreeSpec, Unavailable, VerifiedToken, Version, WorkingKey, mint, sign, verify,
 };
 
 const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
@@ -1515,12 +1517,16 @@ fn a_sum_that_does_not_fit_is_over_any_ceiling() {
 
 #[test]
 fn a_limit_needs_a_name_and_a_window() {
-    for bad in ["", "acme payments", "acme/\u{e9}", &"a".repeat(129)] {
+    let too_long = "a".repeat(MAX_LIMIT_ID_LEN + 1);
+    for bad in ["", "acme payments", "acme/\u{e9}", &too_long] {
         assert_eq!(LimitId::parse(bad), Err(LimitError::InvalidId), "{bad:?}");
     }
     assert_eq!(
-        LimitId::parse(&"a".repeat(128)).unwrap().as_str().len(),
-        128
+        LimitId::parse(&"a".repeat(MAX_LIMIT_ID_LEN))
+            .unwrap()
+            .as_str()
+            .len(),
+        MAX_LIMIT_ID_LEN
     );
     assert_eq!(
         Limit::new(
@@ -1547,6 +1553,74 @@ fn a_limit_needs_a_name_and_a_window() {
         ),
         ("acme/pay", Counter::Agent, 7, Duration::from_millis(1))
     );
+}
+
+// ---------------------------------------------------------------------------
+// The Registry's limit on a tool.
+
+#[test]
+fn the_registrys_limit_on_a_tool_reserves_the_amount_in_the_request_under_the_users_and_the_agents_totals()
+ {
+    use Agent::{Coordinator, Reconciler};
+
+    // The Registry of tenant `acme` limits `pay` to 1,000 over 30 seconds.
+    let namespace = Namespace::parse("acme").unwrap();
+    let backend = BackendName::parse("erp-billing").unwrap();
+    let tool = ToolName::parse("pay").unwrap();
+    let registry = ToolLimit {
+        namespace: &namespace,
+        backend: &backend,
+        tool: &tool,
+        argument: "amount_minor",
+        ceiling: 1_000,
+        window: Duration::from_secs(30),
+    };
+    let limits = registry.limits().unwrap();
+    // The amount each call spends is read from the canonical bytes of its
+    // request, not given by the test.
+    let spends = |amount: &str| {
+        let text = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"pay","arguments":{{"amount_minor":{amount},"currency":"EUR"}}}}}}"#
+        );
+        let canonical = to_canonical_bytes(&parse(text.as_bytes(), &Limits::DEFAULT).unwrap());
+        registry.amount(&canonical).unwrap()
+    };
+    let user = |subject: Subject| key(&limits[0], Holder::User(subject));
+    let agent = |name: BackendName| key(&limits[1], Holder::Agent(name));
+    let window = limits[0].window();
+    let world = World::new();
+
+    // Alice pays 600 through the coordinator: it counts under her total and
+    // the coordinator's.
+    world
+        .pay(ALICE_1, Coordinator, &limits, &op(1), spends("6e2"), NOW)
+        .unwrap();
+    let state = world.state();
+    assert_eq!(state.counted(&user(alice()), window, NOW), 600);
+    assert_eq!(state.counted(&agent(coordinator_name()), window, NOW), 600);
+
+    // Bob's 600 through the coordinator fits his total but not the
+    // coordinator's, and Alice's through the reconciler fits the
+    // reconciler's but not hers.
+    let before = world.state();
+    over(
+        world.pay(BOB_1, Coordinator, &limits, &op(2), spends("600"), NOW),
+        Counter::Agent,
+    );
+    over(
+        world.pay(ALICE_2, Reconciler, &limits, &op(3), spends("600"), NOW),
+        Counter::User,
+    );
+    assert_eq!(world.state(), before);
+
+    // Bob's 600 through the reconciler fits both.
+    world
+        .pay(BOB_1, Reconciler, &limits, &op(4), spends("600.0"), NOW)
+        .unwrap();
+    let state = world.state();
+    assert_eq!(state.counted(&user(bob()), window, NOW), 600);
+    assert_eq!(state.counted(&agent(reconciler_name()), window, NOW), 600);
+    assert_eq!(state.counted(&user(alice()), window, NOW), 600);
 }
 
 // ---------------------------------------------------------------------------

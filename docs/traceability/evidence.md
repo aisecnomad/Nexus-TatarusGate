@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 83 of 3,889 requirements have an entry (71 of 2,757 security-critical): 5 full and 78 partial, over 211 named tests.
+Branch `claude/confident-mayer-zdjd86`. 84 of 3,889 requirements have an entry (72 of 2,757 security-critical): 5 full and 79 partial, over 215 named tests.
 
 ## By section
 
@@ -22,7 +22,7 @@ Branch `claude/confident-mayer-zdjd86`. 83 of 3,889 requirements have an entry (
 | Request lifecycle | LIFE | 236 | 0 | 17 |
 | Identity and trust | IDN | 152 | 0 | 0 |
 | Delegation | DEL | 124 | 4 | 40 |
-| Authorization and policy | POL | 142 | 0 | 3 |
+| Authorization and policy | POL | 142 | 0 | 4 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
 | Inspection | INS | 248 | 0 | 0 |
@@ -1014,9 +1014,9 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** A limit is kept per user, per agent or overall, each over its own sliding window. For each of the three, calls that each fit pass until the next would take the running total over its ceiling; that call is refused as `budget_exhausted` and reserves nothing. A reservation stops counting once its window has passed. Only a `rejected` or `not_sent` outcome releases a reservation; `outcome_unknown` and `committed` keep it counting. A sum that does not fit in 64 bits is over any ceiling. Over generated sequences of calls, outcomes and clock steps, the mint admits exactly the calls an independent model admits, and no total passes its ceiling.
+**Shows.** A limit is kept per user, per agent or overall, each over its own sliding window. For each of the three, calls that each fit pass until the next would take the running total over its ceiling; that call is refused as `budget_exhausted` and reserves nothing. A reservation stops counting once its window has passed. Only a `rejected` or `not_sent` outcome releases a reservation; `outcome_unknown` and `committed` keep it counting. A sum that does not fit in 64 bits is over any ceiling. Over generated sequences of calls, outcomes and clock steps, the mint admits exactly the calls an independent model admits, and no total passes its ceiling. The Registry's limit on a tool puts each call under its user's and its agent's running totals, with the Registry's ceiling and window, kept under a name that includes the tenant, backend and tool. The amount is read from the canonical bytes of the request: an integer from 1 to 2^53 - 1, and anything else is refused, as is a call whose arguments hold another member that a backend ignoring case could read as the amount (`amountminor` beside `amountMinor`, or the Kelvin sign for `k`). With a ceiling of 1,000, Alice's 600 through the coordinator stops Bob's 600 through the coordinator (the agent's total) and Alice's 600 through the reconciler (hers), and Bob's 600 through the reconciler passes.
 
-**Does not show.** Which calls are financial transactions, and their limits: the Registry records one ceiling per tool, and policy's limits are not mapped to `Limit`s, so `mint` takes the limits and the amount as inputs (question Q1 on the ledger). The per-call limit is policy's, at gate 5, and is not here. The store that keeps the totals is the test's; the PostgreSQL adapter and the receipt path that settles outcomes through `Standing::after` are not built.
+**Does not show.** Which tools are financial transactions is the Registry's: a tool with a `cumulative_limit`. Looking the tool's entry up, and binding the bytes the amount is read from to the call's dispatch intent, are the Token Service's and are not built. Policy's own limits are not mapped to `Limit`s. Two readings of text that does not settle them, agreed on the ledger (Q1 and Q2, comment 7424151701) and open to an `Item:`: the Registry's one ceiling applies to the user's and the agent's totals, with no total over every user; and a breach is `budget_exhausted`, never `approval_required`, since a cumulative ceiling is a hard limit. "Needs approval when the call is above the limit" (Financial transaction row) is read as the per-call limit, which is policy's, at gate 5, and is not here. The store that keeps the totals is the test's; the PostgreSQL adapter and the receipt path that settles outcomes through `Standing::after` are not built.
 
 Tests:
 - `tatarus-token::running_totals::each_of_the_three_counters_stops_the_call_that_would_take_it_over_its_ceiling`
@@ -1024,6 +1024,23 @@ Tests:
 - `tatarus-token::running_totals::a_reservation_counts_until_its_calls_outcome_releases_it`
 - `tatarus-token::running_totals::a_sum_that_does_not_fit_is_over_any_ceiling`
 - `tatarus-token::running_totals::no_sequence_of_calls_takes_a_total_over_its_ceiling`
+- `tatarus-token::running_totals::the_registrys_limit_on_a_tool_reserves_the_amount_in_the_request_under_the_users_and_the_agents_totals`
+- `tatarus-token::tool_limits::the_registrys_limit_puts_each_call_under_its_users_and_its_agents_running_totals`
+- `tatarus-token::tool_limits::an_amount_that_is_not_a_whole_positive_number_of_minor_units_is_refused`
+- `tatarus-token::tool_limits::an_amount_that_a_reader_ignoring_case_could_take_from_another_member_is_refused`
+
+### POL-125: The running total is reserved in the same transaction as the mint
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The reservation is part of the mint's one commit, with the tree's record and the child's lineage record, and that commit holds only if no running total it read has changed. A call that is admitted has its reservation under every total it is under before its token leaves. When the key manager fails after the limits are checked, nothing is committed and every total is as it was. When the commit itself does not answer, no token leaves. A call whose commit loses a race reads the totals again and decides on what the winner left.
+
+**Does not show.** A database transaction. The store is the test's reference, whose commit is atomic because it takes one lock; the Token Service's PostgreSQL adapter is not built, so rolling a real transaction back and killing a node mid-transaction are not tested. There is no cache and no node to lose or restart.
+
+Tests:
+- `tatarus-token::running_totals::a_failure_after_the_check_and_before_the_commit_reserves_nothing`
+- `tatarus-token::running_totals::a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves`
+- `tatarus-token::running_totals::a_call_that_loses_the_race_through_another_tree_decides_again_on_what_the_winner_left`
 
 ### APR-079: A preview-class tool's Registry entry names previewTool, x-tatarus-preview or previewSupported: false
 

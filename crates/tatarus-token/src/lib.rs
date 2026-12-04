@@ -88,10 +88,13 @@
 //!
 //! These are left to another control until they are built here:
 //!
-//! - **Which limits a call is under, and its amount.** The Token Service maps
-//!   the Registry's limit on the tool and policy's limits to [`Limit`]s, and
-//!   reads the amount from the canonical request. Every limit a call is under
-//!   sums the same amount, in the same minor units.
+//! - **Which limits a call is under, and its amount.** [`ToolLimit`] turns
+//!   the Registry's limit on a tool into the running totals of the call's user
+//!   and agent, and reads the amount from the canonical bytes of the request.
+//!   Looking the tool's entry up in the Registry, binding those bytes to the
+//!   call's dispatch intent, and policy's own limits are the Token Service's
+//!   and are not built. Every limit a call is under sums the same amount, in
+//!   the same minor units.
 //! - **Running totals across clusters.** A store that is not the tenant's
 //!   home for its totals, or has not rebuilt them from receipts, answers
 //!   [`TotalsRead::NotServing`] and the call is answered with 503. Serving a
@@ -139,6 +142,7 @@ mod lineage;
 mod mint;
 mod scope;
 mod signed;
+mod spend;
 mod tree;
 mod wire;
 
@@ -162,5 +166,6 @@ pub use signed::{
     IssuerKeys, MAX_CLOCK_SKEW, MAX_PINNED_KEYS, MAX_TOKEN_LEN, PinError, SigningError, TOKEN_TYPE,
     TokenError, VerifiedToken, WorkingKey, sign, verify,
 };
+pub use spend::{SpendError, ToolLimit};
 pub use tree::{MAX_TARGETS, TreeError, TreeRecord, TreeSpec};
 pub use wire::ClaimsError;

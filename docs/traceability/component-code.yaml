@@ -48,9 +48,11 @@ components:
       under a `jti` no record holds, the mint log records the mint, and only then does the token leave.
       A call under cumulative limits is reserved in the same commit against each running total it is
       under (one user's, one agent's or the overall, over a sliding window), on the condition that no
-      total it read has changed; a call that would take a total over its ceiling is refused. Which
-      limits a call is under, and its amount, are inputs: the mapping from the Registry and policy is
-      not built, and only the tenant's home cluster serves the totals. It reaches the stores through
+      total it read has changed; a call that would take a total over its ceiling is refused.
+      `ToolLimit` turns the Registry's limit on a tool into its user's and its agent's running totals,
+      and reads the amount from the canonical bytes of the request. Looking the tool's entry up,
+      binding those bytes to the dispatch intent, and policy's own limits are not built, and only the
+      tenant's home cluster serves the totals. It reaches the stores through
       ports; the database and the Receipt WAL adapter are not built. It
       refuses every mint that needs an approval, because approvals at the mint are not built. Nor are
       typed grants (rule 12), RS256, linked roots (rule 10), renewal without a live parent, the root

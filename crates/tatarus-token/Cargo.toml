@@ -12,6 +12,7 @@ categories.workspace = true
 
 [dependencies]
 tatarus-core.workspace = true
+tatarus-canon.workspace = true
 tatarus-crypto.workspace = true
 tatarus-trust.workspace = true
 serde.workspace = true

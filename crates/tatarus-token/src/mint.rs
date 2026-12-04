@@ -316,6 +316,13 @@ pub enum MintError {
     Refused(ExchangeError),
     /// The call would take a running total of this counter over its
     /// ceiling. A decision; the total falls as the window passes.
+    ///
+    /// No approval lifts it: a cumulative ceiling is a hard limit, and the
+    /// approver has already answered by the time the mint finds the breach.
+    /// A retry hint given to the caller is taken from the user's own total
+    /// only. When the moment an agent's or the overall total fits again
+    /// depends on other users' reservations, the hint is the limit's window,
+    /// so that it tells the caller nothing about when others spent.
     #[error("the call would exceed a cumulative limit per {0:?}")]
     OverLimit(Counter),
     /// The call is under cumulative limits and cannot be reserved: it names

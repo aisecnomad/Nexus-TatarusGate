@@ -49,8 +49,10 @@ use crate::Version;
 /// condition of the commit, so the work one call can cause stays bounded.
 pub const MAX_LIMITS: usize = 8;
 
-/// The longest name a limit may have, in bytes.
-pub const MAX_LIMIT_ID_LEN: usize = 128;
+/// The longest name a limit may have, in bytes. The longest name of a
+/// tool's limit, `tool:` with the longest namespace, backend and tool names,
+/// is 261 bytes.
+pub const MAX_LIMIT_ID_LEN: usize = 320;
 
 /// The name of a cumulative limit: which calls it covers.
 ///
@@ -94,6 +96,11 @@ pub enum Counter {
     /// whichever user.
     Agent,
     /// Every call under the limit, whoever makes it.
+    ///
+    /// The Registry's limit on a tool never sets one ([`ToolLimit`](crate::ToolLimit)):
+    /// under one ceiling it would bind before the user's and the agent's
+    /// totals, and one user could spend every user's share. A limit of this
+    /// counter is set only on purpose, with a ceiling of its own.
     Overall,
 }
 
