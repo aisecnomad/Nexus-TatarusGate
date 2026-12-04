@@ -9,7 +9,9 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    # Session branches run too, so a branch carries CI evidence before it is
+    # proposed. The token stays read-only whatever branch triggers the run.
+    branches: [main, "claude/**"]
   merge_group:
 
 permissions:
