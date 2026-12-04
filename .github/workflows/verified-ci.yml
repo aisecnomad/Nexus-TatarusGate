@@ -139,12 +139,18 @@ jobs:
           "$verifier/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"
           "$verifier/bin/python" -I tests/verify_symbiote.py "$rig/receipts.jsonl" "$rig/audit.pub"
       - name: Replay the shared tool-pin contract with the pinned verifier
-        # Active once reference/tests/verify_pin_contract.py lands (PR 12).
-        if: hashFiles('reference/tests/verify_pin_contract.py') != ''
         run: |
           fixture_dir="$GITHUB_WORKSPACE/tests/fixtures/contracts/symbiote-tool-pins"
+          checker=tests/verify_pin_contract.py
+          if [ ! -e "$fixture_dir" ] && [ ! -e "$checker" ]; then
+            exit 0
+          fi
+          for required in "$fixture_dir/vectors.json" "$fixture_dir/SHA256SUMS" "$checker"; do
+            test -f "$required" || { echo "Missing pin contract file: $required" >&2; exit 1; }
+          done
+          (cd "$fixture_dir" && sha256sum vectors.json | cmp - SHA256SUMS)
           revision=$(git -C "$GITHUB_WORKSPACE/.ci/symbiote" rev-parse HEAD)
-          "$RUNNER_TEMP/symbiote-venv/bin/python" -I tests/verify_pin_contract.py "$fixture_dir/vectors.json" --source-commit "$revision"
+          "$RUNNER_TEMP/symbiote-venv/bin/python" -I "$checker" "$fixture_dir/vectors.json" --source-commit "$revision"
 
   rust:
     name: Rust (fmt, clippy, test, build, licences)

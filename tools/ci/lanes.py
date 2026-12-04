@@ -20,7 +20,7 @@ LANES = {
     # Go control plane module (ADR-0001 / amended D6).
     "controller": ["controller/go.mod"],
     # Python reference gateway, the differential oracle (PR 2).
-    "reference": ["reference/tests"],
+    "reference": ["reference/tests", "tests/fixtures/contracts/symbiote-tool-pins"],
     # Cross-tool contract fixtures and their replay script (item C).
     "contracts": ["tests/fixtures/contracts", "tests/check_contracts.py"],
     # TypeScript conformance vectors (Grok lane).
