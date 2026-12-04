@@ -43,6 +43,21 @@ fn refused_as_grant_on_missing(policies: &str) -> bool {
     }
 }
 
+/// Whether the team bundle loads.
+fn loads(policies: &str) -> bool {
+    let schema = schema();
+    TeamPolicy::load(namespace("finance"), &source(&schema, policies, 2)).is_ok()
+}
+
+/// A forbid with this `when` condition.
+fn forbid_when(condition: &str) -> String {
+    format!(
+        r#"@id("x")
+           forbid (principal, action == Tatarus::Action::"tools/call", resource)
+           when {{ {condition} }};"#
+    )
+}
+
 /// A refund call with the given arguments, in the given mode.
 fn call(arguments: serde_json::Value, mode: EnforcementMode) -> DecisionInput {
     let mut call = input();
@@ -260,6 +275,41 @@ fn a_permit_that_a_missing_argument_can_widen_is_refused_in_every_spelling() {
         let permit = refund_permit(conditions);
         assert!(refused_as_grant_on_missing(&permit), "{conditions}");
     }
+}
+
+#[test]
+fn a_negation_loads_over_the_guard_that_stops_a_missing_argument_and_not_over_the_one_that_lets_it_pass()
+ {
+    // The guide says which uses of `!` the loader accepts. `!` over a guard
+    // whose `else` is `true` is false for a call that leaves the argument out,
+    // so the rule does not stop it. `!` over a guard whose `else` is `false`
+    // is true for that call. A `!` in a condition that is joined to the guard
+    // does not change what the guard does.
+    let over = r#"context.input.amount_usd.greaterThan(decimal("500.0000"))"#;
+    let guard =
+        |otherwise: &str| format!("if context.input has amount_usd then {over} else {otherwise}");
+    let negated_open = forbid_when(&format!("!({})", guard("true")));
+    assert!(refused_as_fail_open(&negated_open));
+    let negated_closed = forbid_when(&format!("!({})", guard("false")));
+    assert!(loads(&negated_closed));
+    let joined = forbid_when(&format!("({}) && !context.boundary", guard("true")));
+    assert!(loads(&joined));
+}
+
+#[test]
+fn a_correct_permit_with_the_has_test_inside_an_extension_call_is_refused() {
+    // A cost of the check, pinned (P3). With no amount the receiver is
+    // 999999.0000, which is not within 100.0000, so this permit never grants a
+    // call that leaves the amount out. The check does not follow a `has` test
+    // that is the receiver of an extension call, so it refuses the permit.
+    let permit = refund_permit(
+        r#"when {
+             (if context.input has amount_usd
+              then context.input.amount_usd
+              else decimal("999999.0000")).lessThanOrEqual(decimal("100.0000"))
+           }"#,
+    );
+    assert!(refused_as_grant_on_missing(&permit));
 }
 
 // ---- Names the schema does not declare ----------------------------------------
