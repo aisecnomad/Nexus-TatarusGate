@@ -263,7 +263,11 @@ async fn one_acknowledgement_and_two_failures_is_no_quorum_and_does_not_wait_for
 
 #[tokio::test]
 async fn three_slow_replicas_are_no_quorum_at_the_deadline() {
-    let slow = Script::Ack { delay_ms: 600 };
+    // The replicas answer far later than the deadline. The upper bound sits
+    // well above the deadline and well below that answer, so a busy test
+    // runtime can be late without the test mistaking a deadline for a wait
+    // on the replicas.
+    let slow = Script::Ack { delay_ms: 5_000 };
     let (client, _) = quorum_client(vec![slow, slow, slow], 100);
     let started = std::time::Instant::now();
     let error = client.append(&a_record()).await.unwrap_err();
@@ -277,7 +281,7 @@ async fn three_slow_replicas_are_no_quorum_at_the_deadline() {
         }
     );
     assert!(elapsed >= Duration::from_millis(90), "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(2_000), "{elapsed:?}");
 }
 
 #[tokio::test]
