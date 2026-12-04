@@ -1,0 +1,46 @@
+{
+  "repository": "aisecnomad/Nexus-Symbiote",
+  "commit": "76c28bebd417f8ea55000740bf7dd1e762b40a1a",
+  "profile": "rfc8785-jcs-v2",
+  "vectors": [
+    {
+      "descriptor": {
+        "name": "lookup"
+      },
+      "pin": "sha256:73995212fc6bd61659d350a3c15cb94c9292d8ada0ceb7514c2af4735e6a1c2c"
+    },
+    {
+      "descriptor": {
+        "name": "lookup",
+        "annotations": {}
+      },
+      "pin": "sha256:73995212fc6bd61659d350a3c15cb94c9292d8ada0ceb7514c2af4735e6a1c2c"
+    },
+    {
+      "descriptor": {
+        "name": "lookup",
+        "description": null
+      },
+      "pin": "sha256:ea47630d39f6d8e2b2e12e418ba4819351bb94f5a966df125520ce3b0f77c323"
+    },
+    {
+      "descriptor": {
+        "name": "lookup",
+        "title": "R\u00e9sum\u00e9",
+        "inputSchema": {
+          "type": "object"
+        },
+        "_meta": {
+          "order": [
+            2,
+            1
+          ]
+        },
+        "outputSchema": {
+          "type": "integer"
+        }
+      },
+      "pin": "sha256:b8d463d7696e1761dc505709ee8c754d7c37fd2754327ced01eea3401afe22ae"
+    }
+  ]
+}
