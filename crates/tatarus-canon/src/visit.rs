@@ -20,6 +20,14 @@ use crate::value::Value;
 /// spelling of a number can no longer change how it is treated.
 const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
 
+/// The longest spelling, in characters, that a number of 2^53 or more in
+/// magnitude may have. The canonical spelling of such a double has at most 25
+/// characters, so a longer literal that still means the same is padded (a
+/// mantissa with dozens of zeros, say), which no sender needs. Refusing it
+/// bounds the work done per number, and it is what the Go implementation of
+/// the same rule does, so that both refuse the same documents.
+const MAX_LARGE_SPELLING: usize = 64;
+
 /// The member name under which `serde_json` hands a number to a visitor when
 /// its `arbitrary_precision` feature is on.
 ///
@@ -207,6 +215,9 @@ impl<'a> Session<'a> {
         let Some(token) = last_number_token(input, consumed.get()) else {
             return Err(self.fail(Failure::TokenMismatch));
         };
+        if token.len() > MAX_LARGE_SPELLING {
+            return Err(self.fail(Failure::NumberOutOfRange));
+        }
         // The text is trusted only if the tokenizer itself reads it as the
         // very number it has just reported.
         let as_double = serde_json::from_str::<f64>(token).ok();

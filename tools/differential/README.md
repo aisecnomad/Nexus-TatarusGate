@@ -49,7 +49,7 @@ README next to each directory):
   nesting at 63, 64 and 65 levels;
 - 300,000 generated documents (random 64-bit floats in several spellings, escaped and astral characters,
   shuffled key order), from a fixed seed.
-- the 39 documents of `crates/tatarus-canon/tests/fixtures/numbers/vectors.json`, the shared contract for
+- the 41 documents of `crates/tatarus-canon/tests/fixtures/numbers/vectors.json`, the shared contract for
   numbers of 2^53 or more, and 8 hand-written literals around it (long mantissas, leading zeros in an
   exponent, exponents beyond 64 bits);
 - 341,764 documents with 30,000 random doubles of 2^53 or more in magnitude, each written five or six ways
@@ -157,48 +157,45 @@ Where both accept they agree on every byte, including the ES2015 number form and
 
 ### Result of `canon-go` on 2026-12-04, after the rule for large numbers
 
-This branch at `8d3c0b0` plus the change below, against the Go package `jcs` of
-`feat/tatarusgate-architecture-v1` at `753fc09`, 645,386 inputs.
+This branch at its commit "canon: read numbers of 2^53 or more by what their spelling means" and the commit
+after it (the 64-character bound), against the Go package `jcs` of `feat/tatarusgate-architecture-v1` at
+`753fc09`, 645,388 inputs.
 
 | Outcome | Inputs |
 |---|---:|
-| Both accept, identical bytes | 426,765 |
-| Both refuse | 218,619 |
-| Only the Go package accepts | 0 |
-| Both accept with different bytes, or the Go package panics | 0 |
-| Only this branch accepts | 2 |
-
-The 2 are hand-written: `[1.00000000000000000000000000000000000000000000000000000000000000000000e30]` and
-`[0.00000000000000000000000000000000000000000000000000000000000000000001e100]`. Each means exactly what its
-canonical form (`1e+30`, `1e+32`) says, and has 70 characters. The Go package refuses a literal of 2^53 or
-more that is longer than 64 characters, to bound its decimal arithmetic. This crate has no such bound, because
-the number is bounded by the size limit of the whole document. The difference fails closed on the Go side.
+| Both accept, identical bytes | 426,766 |
+| Both refuse | 218,622 |
+| Only one accepts, or both accept with different bytes, or the Go package panics | 0 |
 
 Both implementations apply one rule, implemented separately in Rust and in Go: below 2^53 in magnitude a number
 is read as the nearest double; from 2^53 up it is accepted only when the canonical spelling of its double has
-exactly the value that was written, and a number written as plain digits must be that spelling. The 39
-vectors and the 341,764 generated documents are the part of the run that exercises the rule.
+exactly the value that was written, a number written as plain digits must be that spelling, and no such
+spelling is longer than 64 characters. The 41 vectors and the 341,764 generated documents are the part of the
+run that exercises the rule. Before the Rust crate adopted the 64-character bound, the same run had 2
+differences, both hand-written padded literals (`1.`, 69 zeros and `e30`, which is 73 characters, and a
+74-character one for `e100`), which the Go package refused and this crate accepted.
 
 ### Result of `canon` against the other Rust crate on 2026-12-04
 
-This branch at `8d3c0b0` plus the same change, against `claude/zealous-bardeen-biriqv` at `2531328`, whose
+This branch at the same two commits, against `claude/zealous-bardeen-biriqv` at `2531328`, whose
 `crates/tatarus-canon` still applies the earlier rule (plain digits from 2^53 up are refused; a fraction or an
-exponent is read as a double and rounded). 645,386 inputs.
+exponent is read as a double and rounded). 645,388 inputs.
 
 | Outcome | Inputs |
 |---|---:|
-| Both accept, identical bytes | 376,272 |
+| Both accept, identical bytes | 376,271 |
 | Both refuse | 166,464 |
 | Only this branch accepts | 50,495 |
-| Only the other crate accepts | 52,155 |
+| Only the other crate accepts | 52,158 |
 | Both accept with different bytes | 0 |
 
-Each of the 102,650 differences comes down to the rule. A script written for this check
+Each of the 102,653 differences comes down to the rule. A script written for this check
 (`DIFF_ALL=1` output; it finds the numbers of each differing input outside strings and judges them with its
 own code for both rules) puts each difference in one class: this branch accepts and the other crate refuses
 because a plain-digit number from 2^53 up is the canonical spelling of its double (50,495 inputs); the other
 crate accepts and this branch refuses because a number written with a fraction or an exponent means more
-than its double (`9007199254740993.0`, `9.007199254740993e15`, `1.23456789012345678e30`; 52,155 inputs).
+than its double (`9007199254740993.0`, `9.007199254740993e15`, `1.23456789012345678e30`; 52,155 inputs), or
+is a padded literal of more than 64 characters (3 inputs).
 No difference is left over. The check shows that each difference has a number the two rules judge differently
 and does not prove that the crates are otherwise identical. The first run, of 303,575 inputs that also held
 such numbers, agreed in full while both crates applied the earlier rule.

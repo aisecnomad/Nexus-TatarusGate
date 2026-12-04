@@ -48,7 +48,7 @@ fn the_vectors_are_decided_as_recorded() {
     let vectors = vectors();
     assert_eq!(
         vectors.len(),
-        39,
+        41,
         "a vector was added or removed: update this count"
     );
     for vector in &vectors {

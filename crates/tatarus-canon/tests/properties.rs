@@ -349,11 +349,13 @@ proptest! {
             // shortest-digits formatter and the comparison below, not this
             // crate's.
             let canonical = format!("{reference:e}");
-            let expected = if plain {
+            let faithful = if plain {
                 text == plain_digits_of(&canonical)
             } else {
                 same_decimal(&text, &canonical)
             };
+            // A spelling of a large number is at most 64 characters.
+            let expected = faithful && text.len() <= 64;
             prop_assert_eq!(result.is_ok(), expected, "{} with canonical form {}", text, canonical);
         }
     }

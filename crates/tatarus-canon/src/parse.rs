@@ -136,6 +136,10 @@ pub enum ParseError {
 ///     exact and prints its digits would otherwise sign `…846976` where this
 ///     crate signs `…847000`, for one and the same document.
 ///
+///   A spelling of 2^53 or more in magnitude is also at most 64 characters
+///   long. A longer one is padded (`1.` and sixty zeros before `e30`), and
+///   is refused whatever it means.
+///
 ///   So every number this function accepts is written in canonical form
 ///   by [`to_canonical_bytes`](crate::to_canonical_bytes) in a way this
 ///   function accepts again, and the bytes of that second reading are the
@@ -405,6 +409,29 @@ mod tests {
                 strict(text)
             );
         }
+    }
+
+    #[test]
+    fn a_large_spelling_is_at_most_64_characters() {
+        // `1.` then zeros then `e30` means 1e30 however many zeros there are.
+        // At 64 characters it is read; at 65 it is refused.
+        let spelled = |zeros: usize| format!("[1.{}e30]", "0".repeat(zeros));
+        let at_the_limit = spelled(59);
+        assert_eq!(at_the_limit.len(), 64 + 2);
+        assert_eq!(canonical(&at_the_limit), "[1e+30]");
+        let over = spelled(60);
+        assert!(
+            matches!(strict(&over), Err(ParseError::NumberOutOfRange { .. })),
+            "{over}: {:?}",
+            strict(&over)
+        );
+        // The same bound applies to a negative number, with its sign counted,
+        // and to an integer spelled with a long exponent.
+        assert!(strict(&format!("[-1.{}e30]", "0".repeat(58))).is_ok());
+        assert!(strict(&format!("[-1.{}e30]", "0".repeat(59))).is_err());
+        // Below 2^53 there is no bound: such a number is read as the nearest
+        // double, and its length is limited by the size of the document.
+        assert_eq!(canonical(&format!("[0.{}1]", "0".repeat(200))), "[1e-201]");
     }
 
     #[test]
