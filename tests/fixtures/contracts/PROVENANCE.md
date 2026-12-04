@@ -1,0 +1,11 @@
+# Phase 0 contract fixture provenance
+
+`SHA256SUMS` records the exact bytes of each checked-in sample below. Run `sha256sum --check --strict SHA256SUMS` from this directory. These samples use synthetic inputs and a disposable Ed25519 fixture key.
+
+| Fixture | Producer and pinned source |
+| --- | --- |
+| `symbiote-agentbom.json`, `symbiote-agentbom.dsse.json`, `symbiote-cyclonedx.json`, `symbiote-cyclonedx.dsse.json`, `symbiote-fixture.pub.pem` | Nexus-Symbiote v0.2.0 at `5be645f2baef2f300ad983ce45992b2dd164b434`. The native inventory was generated from `input/.mcp.json` in a synthetic target directory. The exporter produced the CycloneDX 1.7 projection. The fixture key signed each file's exact bytes with purpose `generated`. [Pinned source](https://github.com/aisecnomad/Nexus-Symbiote/tree/5be645f2baef2f300ad983ce45992b2dd164b434) |
+| `shadow-clean.json`, `shadow-invalid.stderr`, `shadow-finding.json`, `shadow-incomplete.json`, `shadow-card-stub.yaml` | Nexus-ShadowScan v0.1.4 at `cecf6775edf99b39a03ad60da7eb59be4fe35889`. The four scan cases use the inputs below. The stub was generated from the complete unmatched finding. [Pinned source](https://github.com/aisecnomad/Nexus-ShadowScan/tree/cecf6775edf99b39a03ad60da7eb59be4fe35889) |
+| `input/.mcp.json`, `input/clean.md`, `input/invalid-inventory.yaml`, `input/unrelated-card.yaml` | Locally authored synthetic fixture inputs recorded in `8bf6f71564bed2673357749b172d82d2893bf24d`. The MCP and unrelated-card samples use reserved domains. [Fixture capture commit](https://github.com/aisecnomad/Nexus-TatarusGate/commit/8bf6f71564bed2673357749b172d82d2893bf24d) |
+
+The original captures contain timestamps and synthetic paths. A fresh capture will produce different bytes. Update the associated signatures and digests together when adopting fresh captures.

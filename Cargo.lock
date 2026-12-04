@@ -1920,6 +1920,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-revocation"
+version = "0.1.0"
+
+[[package]]
 name = "tatarus-schema"
 version = "0.1.0"
 dependencies = [

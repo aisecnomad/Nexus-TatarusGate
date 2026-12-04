@@ -1,0 +1,11 @@
+[package]
+name = "tatarus-revocation"
+description = "Gateway revocation freshness and the capability degradation ladder"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.92"
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

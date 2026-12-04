@@ -169,23 +169,51 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Use fresh Rust build outputs
+        run: |
+          target_dir="$(mktemp -d "$RUNNER_TEMP/tatarus-rust.XXXXXX")"
+          printf 'CARGO_TARGET_DIR=%s\n' "$target_dir" >> "$GITHUB_ENV"
       # rustup reads rust-toolchain.toml and installs the pinned toolchain.
       - run: rustup show active-toolchain && cargo --version
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
+      - name: Build and test the Phase 0 local revocation CLI
+        working-directory: labs/phase0
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+          cargo build --locked
       - name: Dependency licence declarations are reviewed
         if: hashFiles('tests/check_licenses.py') != ''
-        run: cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu | python3 tests/check_licenses.py
+        run: cargo metadata --manifest-path labs/phase0/Cargo.toml --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu | python3 tests/check_licenses.py
       - name: cargo-deny (advisories, licences, bans, sources)
         if: hashFiles('deny.toml') != ''
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories licenses bans sources
+      - name: Audit the locked Phase 0 dependencies
+        run: |
+          audit_dir="$(mktemp -d "$RUNNER_TEMP/tatarus-audit.XXXXXX")"
+          audit_package="cargo-audit-x86_64-unknown-linux-gnu-v0.23.0"
+          archive="$audit_dir/$audit_package.tgz"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$audit_package.tgz" \
+            --output "$archive"
+          printf '%s  %s\n' b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59 "$archive" | sha256sum --check
+          tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$audit_dir"
+          "$audit_dir/$audit_package/cargo-audit" audit --db "$audit_dir/advisory-db" --file labs/phase0/Cargo.lock
       - name: Local drill
         if: hashFiles('examples/local_drill.py') != ''
-        run: python3 examples/local_drill.py
+        run: python3 -B examples/local_drill.py "$CARGO_TARGET_DIR/debug/tatarusctl"
+      - name: Durable commit to first denial drill
+        if: hashFiles('examples/revocation_latency.py') != ''
+        run: |
+          test -f tests/test_revocation_latency.py
+          python3 -B -m unittest discover -s tests -p test_revocation_latency.py
+          python3 -B examples/revocation_latency.py "$CARGO_TARGET_DIR/debug/tatarusctl" --rounds 3 --interval 0
 
   controller:
     name: Go differential verifiers (vet, race tests, package boundary)
