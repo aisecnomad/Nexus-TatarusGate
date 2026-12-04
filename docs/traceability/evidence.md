@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (27 of 2,757 security-critical): 1 full and 32 partial, over 105 named tests.
+Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (27 of 2,757 security-critical): 1 full and 32 partial, over 109 named tests.
 
 ## By section
 
@@ -46,7 +46,7 @@ Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (
 
 Partial; security-critical; components at level primitives.
 
-**Shows.** At a gateway the state of the enforcement point's revocation copy is a function of the age of its newest timestamp, and the edges are pinned on both sides: 2,499 ms is fresh, 2,500 and 4,999 ms are a warning, 5,000 and 29,999 ms are restricted, 30,000 and 899,999 ms are a sustained partition, 900,000 ms is contained, and a node that has never had a timestamp is unverified. Fresh and warning permit every call. From restricted on, the ladder permits only model routes that read or add, and read-only tools and additive writes of tools whose only class is the internal record, and only on a tree that is already live; once contained it permits only model routes that read and read-only tools of that kind. A call to an agent (a new delegation), a read-only payment tool and a destructive tool are refused. The crate's rule is compared with a second copy of the table, written out separately, over 6 states, 36 targets and a live or new tree (432 cases); a staler state never permits what a fresher one refuses; a target the registry does not know runs only while the copy is fresh or a warning. In the pipeline, a restricted copy refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`, before admission is asked and with the budget untouched, and still forwards a read-only tool of the internal record on a live tree. A call whose token began after the copy went quiet is refused in every state from restricted on, even a harmless read, and so is a user at the edge, who has no tree yet, when the copy is restricted. The state is asked again when the Engine's reply arrives: for every pair of states in which gate 2 lets the call through, and each of the 36 targets the Engine can resolve, the call is forwarded only if the ladder lets the resolved target run in both, and otherwise it is refused as `StaleFreshness` with the Engine's operation closed as not sent; a copy that was a warning at gate 2 and is restricted at dispatch stops a destructive high-impact tool. What counts as high-impact is pinned as well: a target that is not a model route and is in a high-impact class, and a target the registry does not know.
+**Shows.** At a gateway the state of the enforcement point's revocation copy is a function of the age of its newest timestamp, and the edges are pinned on both sides: 2,499 ms is fresh, 2,500 and 4,999 ms are a warning, 5,000 and 29,999 ms are restricted, 30,000 and 899,999 ms are a sustained partition, 900,000 ms is contained, and a node that has never had a timestamp is unverified. Fresh and warning permit every call. From restricted on, the ladder permits only model routes that read or add, and read-only tools and additive writes of tools whose only class is the internal record, and only on a tree that is already live; once contained it permits only model routes that read and read-only tools of that kind. A call to an agent (a new delegation), a read-only payment tool and a destructive tool are refused. The crate's rule is compared with a second copy of the table, written out separately, over 6 states, 36 targets and a live or new tree (432 cases); a staler state never permits what a fresher one refuses; a target the registry does not know runs only while the copy is fresh or a warning. In the pipeline, a restricted copy refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`, before admission is asked and with the budget untouched, and still forwards a read-only tool of the internal record on a live tree. A call whose token began after the copy went quiet is refused in every state from restricted on, even a harmless read, and so is a user at the edge, who has no tree yet, when the copy is restricted. The state is asked again when the Engine's reply arrives: for every pair of states in which gate 2 lets the call through, and each of the 36 targets the Engine can resolve, the call is forwarded only if the ladder lets the resolved target run in both, and otherwise it is refused as `StaleFreshness` with the Engine's operation closed as not sent; a copy that was a warning at gate 2 and is restricted at dispatch stops a destructive high-impact tool. A copy that now says the tree began after its last heartbeat refuses even a harmless read at dispatch from restricted on, although gate 2 let the call through, and a copy that is fresh at dispatch does not undo a restricted state seen at gate 2. What counts as high-impact is pinned as well: a target that is not a model route and is in a high-impact class, and a target the registry does not know.
 
 **Does not show.** Any real timestamp. The tests hand the crate an age as a duration and the revocation copy as a scripted answer: nothing is received, signed, verified or aged, no clock is read and no stream is cut or restored, so "until it holds a fresh timestamp again" is shown only as the fresh state permitting what the restricted state refuses. The status 503 is asserted for `StaleFreshness` when the copy cannot be read; the ladder tests assert the reason, and the status is that of the reason. "The target receives nothing" is shown as "not forwarded" by an in-process pipeline, not against a backend. A model route is not high-impact on the ladder in this crate, whatever its classes: it runs on a live tree while restricted or in a sustained partition if it reads or adds, and while contained if it reads. Whether that is what the register means is the open vote V17 on the ledger, and these tests take no side. Only the gateway's thresholds exist: the sidecar's 60 s and the limit of 15 minutes for middleware and hook daemons are not in the crate.
 
@@ -62,6 +62,8 @@ Tests:
 - `tatarus-pep::fail_closed::a_tree_that_began_after_the_copy_went_quiet_is_a_new_tree`
 - `tatarus-pep::fail_closed::an_allow_for_a_target_the_ladder_refuses_is_not_forwarded`
 - `tatarus-pep::fail_closed::a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_refuses`
+- `tatarus-pep::fail_closed::a_newly_revoked_or_unverified_dispatch_closes_the_intent`
+- `tatarus-pep::steps::the_second_look_judges_the_engines_target_and_the_tree_as_it_is_now`
 
 ### PRIN-085: A refusal is never reported as a dependency failure, nor a dependency failure as a refusal
 
@@ -98,12 +100,13 @@ Tests:
 
 Partial; security-critical; components at level primitives.
 
-**Shows.** `Freshness::at_gateway` maps a staleness of 4,999 ms to the warning state and 5,000 ms to the restricted state (and 2,499 ms and 2,500 ms to fresh and warning, the alert of the register's note). The warning state permits every call; the restricted state refuses a destructive tool in every high-impact class and a read-only payment tool.
+**Shows.** `Freshness::at_gateway` maps a staleness of 4,999 ms to the warning state and 5,000 ms to the restricted state (and 2,499 ms and 2,500 ms to fresh and warning, the alert of the register's note). The warning state permits every call (each of the 36 targets, on a live tree and on a new one, against a second copy of the table); the restricted state refuses a destructive tool in every high-impact class and a read-only payment tool.
 
 **Does not show.** The test puts exactly 5,000 ms in the restricted state. The statement says "older than 5 seconds" and the procedure says calls are served "while the newest timestamp is under 5 seconds old" and refused "once it is older": a staleness of exactly 5 s is outside both phrases, and the crate refuses it. No clock is read, so the 500 ms cadence of the procedure is not run, and the two halves (age to state, state to calls) are tested separately: no test sends a call at a given age.
 
 Tests:
 - `tatarus-pep::fail_closed::the_gateway_thresholds_are_the_specifications`
+- `tatarus-pep::fail_closed::the_ladder_permits_exactly_what_the_specification_lists`
 - `tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them`
 - `tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage`
 
@@ -111,12 +114,13 @@ Tests:
 
 Partial; security-critical; components at level primitives.
 
-**Shows.** A gateway whose newest timestamp is 4,999 ms old is in the warning state, which permits every call, and one 5,000 ms old is restricted: it refuses a destructive tool in every high-impact class as `StaleFreshness` without asking the Engine, and a call to an agent (MODE-163's new delegation), and it runs read-only tools of the internal record on live trees, as the ladder's rows say.
+**Shows.** A gateway whose newest timestamp is 4,999 ms old is in the warning state, which permits every call (each of the 36 targets, on a live tree and on a new one, against a second copy of the table), and one 5,000 ms old is restricted: it refuses a destructive tool in every high-impact class as `StaleFreshness` without asking the Engine, and a call to an agent (MODE-163's new delegation), and it runs read-only tools of the internal record on live trees, as the ladder's rows say.
 
 **Does not show.** As ARCH-261: a staleness of exactly 5 s counts as stale where the statement says "older than 5 s"; there is no clock, and the 4 s and 6 s calls of the procedure are not sent (the nearest ages pinned are 4,999 ms and 5,000 ms). That the refusal is a 503 with a `Retry-After` header: the reason is an outage and the crate gives a delay, and the header is the adapter's, which is not built. "No dispatch intent is written" (MODE-163) is shown only as the Engine not being asked.
 
 Tests:
 - `tatarus-pep::fail_closed::the_gateway_thresholds_are_the_specifications`
+- `tatarus-pep::fail_closed::the_ladder_permits_exactly_what_the_specification_lists`
 - `tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them`
 - `tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage`
 
@@ -124,20 +128,21 @@ Tests:
 
 Partial; security-critical; components at level primitives.
 
-**Shows.** A call for which the transport proved no caller is refused at gate 1 as `Unauthenticated`, whether or not it carries a token. Nothing is asked of the token verifier, the revocation copy, admission, the route rules or the Engine, no budget is touched, and the refusal carries the call's own trace.
+**Shows.** A call for which the transport proved no caller is refused at gate 1 as `Unauthenticated`, whether or not it carries a token. Nothing is asked of the token verifier, the revocation copy, admission, the route rules or the Engine, no budget is touched, and the refusal carries the call's own trace. `Unauthenticated` is a 401: its text, kind, status and JSON-RPC code are written out for every reason in the table of `reason_statuses`, and the pipeline test reaches the status through the reason.
 
-**Does not show.** The connection. The crate takes the proved caller as an input and terminates no connection, so "refuses the connection", a mutual-TLS listener without a client certificate and an invalid OIDC token at an edge route are not run. No test asserts the status of `Unauthenticated`: it is 401 in `Reason::http_status` (read, not tested), and the core tests pin the status by kind only. No span is produced, so "no gate 2 span appears" is shown only as "no later dependency was asked".
+**Does not show.** The connection. The crate takes the proved caller as an input and terminates no connection, so "refuses the connection", a mutual-TLS listener without a client certificate and an invalid OIDC token at an edge route are not run. No span is produced, so "no gate 2 span appears" is shown only as "no later dependency was asked".
 
 Tests:
 - `tatarus-pep::fail_closed::a_call_with_no_proved_caller_is_refused_before_anything_is_asked`
+- `tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says`
 
 ### LIFE-027: A gate 2 failure returns 401
 
 Partial; security-critical; components at level primitives.
 
-**Shows.** A token that the verifier answers as invalid, as needing a proof or as belonging to an expired tree, and an answer the crate cannot read, are refused at gate 2 with status 401 (`invalid_token`, `proof_required`, `tree_expired`), with the budget untouched and only the verifier asked. A workload with no token is refused as `invalid_token` without asking the verifier, whatever an adapter says the verifier answered; a workload whose token nobody verified is refused; a user at the edge who presents a token, or for whom a verifier answer is supplied, is refused. A call that the node's revocation copy lists is refused as `revoked` at gate 2 in each of the six freshness states, and admission is not asked.
+**Shows.** A token that the verifier answers as invalid, as needing a proof or as belonging to an expired tree, and an answer the crate cannot read, are refused at gate 2 with status 401 (`invalid_token`, `proof_required`, `tree_expired`), with the budget untouched and only the verifier asked. A workload with no token is refused as `invalid_token` without asking the verifier, whatever an adapter says the verifier answered; a workload whose token nobody verified is refused; a user at the edge who presents a token, or for whom a verifier answer is supplied, is refused. A call that the node's revocation copy lists is refused as `revoked` at gate 2 in each of the six freshness states, and admission is not asked. `revoked` is a 401, as are `invalid_token`, `proof_required` and `tree_expired`: the table of `reason_statuses` writes out the status of each, and the pipeline tests reach it through the reason.
 
-**Does not show.** The checks themselves. Token type, signature, issuer, audience, expiry, key binding and the request-bound proof belong to the token verifier, which is not built; the tests script its answer. The revocation lookup is one boolean from a scripted copy, so which identifiers are looked up (the txn, the workload, the pod instance, the user, the tool, the backend) is not shown. The status 401 is asserted for the token answers above; no test asserts the status of `revoked`. A verifier that is down is a 503 (an outage) and not a 401, so the statement is read here as being about tokens that fail a check. Resetting an open stream is not shown.
+**Does not show.** The checks themselves. Token type, signature, issuer, audience, expiry, key binding and the request-bound proof belong to the token verifier, which is not built; the tests script its answer. The revocation lookup is one boolean from a scripted copy, so which identifiers are looked up (the txn, the workload, the pod instance, the user, the tool, the backend) is not shown. A verifier that is down is a 503 (an outage) and not a 401, so the statement is read here as being about tokens that fail a check. Resetting an open stream is not shown.
 
 Tests:
 - `tatarus-pep::fail_closed::a_bad_token_is_a_401_and_a_verifier_that_is_down_is_an_outage`
@@ -147,6 +152,7 @@ Tests:
 - `tatarus-pep::steps::a_workload_whose_token_nobody_verified_is_refused`
 - `tatarus-pep::steps::a_workload_without_a_token_is_refused_whatever_the_adapter_reports`
 - `tatarus-pep::steps::a_user_at_the_edge_is_refused_if_a_token_or_a_verifier_answer_is_present`
+- `tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says`
 
 ### LIFE-031: Gate 3 reserves budget for the call
 
@@ -207,9 +213,9 @@ Tests:
 
 Partial; security-critical; components at level primitives.
 
-**Shows.** The enforcement point hands a backend's response to the caller only on the Engine's explicit release for this call (the tag the call was minted with comes back on the reply) and this operation. A reply that withholds it becomes a `ResponseWithheld` refusal at gate 8 with the call's trace, decided by the Engine, with the reservation settled and no response in it. An Engine that is down or late, a reply the crate cannot read, a release or a withhold about another operation or about another send of the operation, and a reply whose tag was never filled in all deliver nothing. Over 20,000 generated replies for every kind of target, a response is delivered exactly when the reply is a release for this call and operation.
+**Shows.** The enforcement point hands a backend's response to the caller only on the Engine's explicit release for this call (the tag the call was minted with comes back on the reply) and this operation. A reply that withholds it becomes a `ResponseWithheld` refusal at gate 8 with the call's trace, decided by the Engine, with the reservation settled and no response in it. An Engine that is down or late, a reply the crate cannot read, a release or a withhold about another operation or about another send of the operation, and a reply whose tag was never filled in all deliver nothing. Over 20,000 generated replies for every kind of target, a response is delivered exactly when the reply is a release for this call and operation. A withheld response is a 403 refusal: the table of `reason_statuses` writes out `response_withheld` as built, since the specification gives gate 8 no status.
 
-**Does not show.** Gate 8. The scan that decides to withhold belongs to the Engine and does not exist; the tests script its reply. "None of the response body" is shown by the refusal having no field for one, not by inspecting what a transport sends. No test asserts the status of `response_withheld` (403 in `Reason::http_status`, read), and whether it is in "the fixed list" is the open question LIFE-Q19. The requirement is Phase 3b: this is the response side of the enforcement point, built ahead of the scan.
+**Does not show.** Gate 8. The scan that decides to withhold belongs to the Engine and does not exist; the tests script its reply. "None of the response body" is shown by the refusal having no field for one, not by inspecting what a transport sends. Whether `response_withheld` is in "the fixed list" is the open question LIFE-Q19. The requirement is Phase 3b: this is the response side of the enforcement point, built ahead of the scan.
 
 Tests:
 - `tatarus-pep::fail_closed::a_response_is_delivered_only_on_an_explicit_release_for_this_call_and_operation`
@@ -217,6 +223,7 @@ Tests:
 - `tatarus-pep::fail_closed::a_response_the_engine_withholds_is_recorded_and_settled_by_the_engine`
 - `tatarus-pep::fail_closed::without_a_usable_reply_at_gate_8_nothing_is_delivered`
 - `tatarus-pep::fail_closed::a_response_is_delivered_exactly_on_a_release_for_this_call_and_operation`
+- `tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says`
 
 ### LIFE-117: A dependency that is down or late is reported as 503 with Retry-After
 
@@ -275,9 +282,9 @@ Tests:
 
 Partial; not security-critical; components at level primitives.
 
-**Shows.** The four answers of admission that mean "not now" (a rate limit, a call cap, a budget, an overload that sheds) each refuse the call at gate 3 with a reason of their own, with the budget untouched and nothing after admission asked. Each reason has a default retry delay, and a delay that admission gives is passed on: none, or 0, gives the default; 1, 7 and 300 s are kept; 301 s and more are cut to 300 s. Every reason of the throttled kind has status 429 and carries a delay, and only outage and throttled reasons can carry one.
+**Shows.** The four answers of admission that mean "not now" (a rate limit, a call cap, a budget, an overload that sheds) each refuse the call at gate 3 with a reason of their own, with the budget untouched and nothing after admission asked. Each reason has a default retry delay, and a delay that admission gives is passed on: none, 0 and 1 give 1 s, which is the default, so the test cannot tell a kept 1 from the default; 7 and 300 s are kept; 301 s and more are cut to 300 s. Every reason of the throttled kind has status 429 and carries a delay, and only outage and throttled reasons can carry one. The four reasons above are each written out at 429 in the table of `reason_statuses`, with their text, kind and JSON-RPC code, and a status of 429 belongs to the throttled kind alone.
 
-**Does not show.** The status of these four reasons. No test names the status of `rate_limited`, `call_budget_exhausted`, `budget_exhausted` or `overloaded`: the core test pins 429 for the throttled kind, that each of the four is of that kind is shown only through the default delay each carries (the crate gives a default only to outage and throttled reasons), and `Reason::http_status`, a match with no catch-all arm, has them at 429 (read, not tested). Nothing is counted and nothing is shed under load: admission is scripted. The `Retry-After` header is the adapter's. The register's procedure (exceed each limit and overload a node) is not run.
+**Does not show.** Nothing is counted and nothing is shed under load: admission is scripted. The `Retry-After` header is the adapter's. The register's procedure (exceed each limit and overload a node) is not run.
 
 Tests:
 - `tatarus-pep::fail_closed::every_answer_of_admission_but_admitted_refuses_and_reserves_nothing`
@@ -285,6 +292,8 @@ Tests:
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
 - `tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage`
 - `tatarus-core::lib::refusal::tests::only_retryable_reasons_carry_a_retry_delay`
+- `tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says`
+- `tatarus-core::reason_statuses::a_status_says_what_kind_of_answer_it_is`
 
 ### LIFE-200: A stale freshness timestamp returns 503 with Retry-After
 
