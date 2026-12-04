@@ -3,9 +3,10 @@
 # a shell variable. A lock file is data and is never sourced, so nothing in it
 # can run. Each line is blank, a comment (a `#` after spaces and tabs only, as
 # bash reads one), or PREFIX_NAME=value with no blank around `=` and a value
-# made of letters, digits and . _ / : @ + = -. Any other line, a name without
-# the prefix (so a lock cannot set PATH or BASH_ENV) or a name set twice fails
-# the read. Release_gate.py's read_lock reads release.lock by the same rules.
+# made of letters, digits and . _ / : @ + = -. Any other line, a NUL byte
+# anywhere in the file, a name without the prefix (so a lock cannot set PATH or
+# BASH_ENV) or a name set twice fails the read. Release_gate.py's read_lock
+# reads release.lock by the same rules.
 read_lock() {
   # Ranges such as [A-Z] and the blanks trimmed below are read byte by byte,
   # whatever the caller's locale.
@@ -15,6 +16,12 @@ read_lock() {
   if [[ ! "$prefix" =~ ^[A-Z][A-Z0-9_]*_$ ]]; then
     echo "read_lock: bad prefix: $prefix" >&2
     return 2
+  fi
+  # `read` drops a NUL byte, so a line with one would be read as the line without it, and git
+  # shows a file that has one as binary, with no diff for a reviewer to read.
+  if IFS= read -r -d '' _ < "$file"; then
+    echo "$file: refused: the file has a NUL byte" >&2
+    return 1
   fi
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line#"${line%%[!$' \t']*}"}"
