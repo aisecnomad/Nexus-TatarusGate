@@ -79,3 +79,15 @@ jobs:
         run: |
           python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y --no-install-recommends python3-yaml
           python3 tools/traceability/validate.py
+
+      # The coverage page and the evidence page are generated; a stale one fails. The unit tests
+      # include a check that every test named in evidence.yaml still has a function of that name.
+      - name: Traceability pages are current and their tests pass
+        run: |
+          python3 tools/traceability/coverage.py --check
+          python3 -m unittest discover -s tools/traceability
+
+      # Asks cargo to list every test named in evidence.yaml. It does not run them: the Test step
+      # above did. `--run` is for a person who wants to see the named tests pass by themselves.
+      - name: Every test named as evidence exists
+        run: python3 tools/traceability/evidence.py --check
