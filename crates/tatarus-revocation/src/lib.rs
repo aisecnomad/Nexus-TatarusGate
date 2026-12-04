@@ -4,8 +4,6 @@
 //! from authenticated context and the signed Registry. This crate evaluates
 //! the revocation gate alone. Dispatch still requires the other policy gates.
 
-#![forbid(unsafe_code)]
-
 use std::time::Duration;
 
 const WARNING_AT: Duration = Duration::from_millis(2_500);

@@ -342,8 +342,8 @@ fn freshness_view_uses_the_verified_heartbeat_for_tree_liveness() -> Result<()> 
         Err(Block::Unavailable)
     );
 
-    let kill = authority.kill(kill(selector("finance", Kind::Tenant, "finance")))?;
-    replica.apply_entry(&kill)?;
+    let entry = authority.kill(kill(selector("finance", Kind::Tenant, "finance")))?;
+    replica.apply_entry(&entry)?;
     let newer_head = replica.view(&target, tree_start, restricted_at)?;
     assert!(newer_head.listed);
     assert_eq!(newer_head.freshness, Freshness::Unverified);
