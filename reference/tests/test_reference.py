@@ -1,4 +1,6 @@
 import concurrent.futures
+import hashlib
+import hmac
 import http.client
 import json
 import ssl
@@ -9,16 +11,20 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import jwt
+import rfc8785
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from tatarusgate import evidence, lab
 from tatarusgate.gateway import Node, Server
 from tatarusgate.backend import CatalogServer
 from tatarusgate.identity import AUDIENCE
 from tatarusgate.policy import Policy
-from tatarusgate.protocol import MAX_BODY, TOOL, Refusal, descriptor_pin, parse
+from tatarusgate.protocol import MAX_BODY, TOOL, Refusal, descriptor_pin, digest, parse
 
 CALL = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": TOOL["name"], "arguments": {"protocol": "MCP"}}}
@@ -26,7 +32,8 @@ CALL = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 
 class Contracts(unittest.TestCase):
     def test_upstream_pins(self):
-        for vector in json.loads(Path("fixtures/symbiote-pins.json").read_text())["vectors"]:
+        fixture = Path(__file__).resolve().parents[1] / "fixtures/symbiote-pins.json"
+        for vector in json.loads(fixture.read_bytes())["vectors"]:
             self.assertEqual(descriptor_pin(vector["descriptor"]), vector["pin"])
 
     def test_descriptor_extensions(self):
@@ -70,6 +77,16 @@ class Gateway(unittest.TestCase):
     def post(self, *, token=None, body=None, headers=None):
         return lab.post(self.client, self.port, token if token is not None else lab.issue(self.client, "tree"),
                         body if body is not None else json.dumps(CALL).encode(), headers=headers)
+
+    def last_receipt(self, receipt):
+        with evidence.transaction(self.server.node.db) as conn:
+            body, signature, wire = conn.execute(
+                "SELECT body,signature,wire FROM receipt ORDER BY seq DESC LIMIT 1").fetchone()
+        self.server.node.signer.public_key().verify(signature, body)
+        event = parse(body)
+        self.assertEqual(receipt, digest(event))
+        self.assertEqual(event["wire_digest"], digest(parse(wire)))
+        return event, parse(wire)
 
     def test_mtls(self):
         tls = ssl.create_default_context(cafile=str(self.client / "ca.pem"))
@@ -125,18 +142,94 @@ class Gateway(unittest.TestCase):
         old = self.server.node.pin
         self.addCleanup(setattr, self.server.node, "pin", old)
         self.server.node.pin = "unknown"
-        self.assertEqual(self.post()[1], {"error": "tool_pin_mismatch"})
+        status, response, receipt = self.post()
+        self.assertEqual((status, response), (403, {"error": "tool_pin_mismatch"}))
+        event, wire = self.last_receipt(receipt)
+        self.assertEqual((wire["action"], wire["tool_name"], wire["admitted"]),
+                         ("tools/call", TOOL["name"], False))
+        self.assertIn("arguments_mac", event)
+
+    def test_evaluator_exception_records_denial_without_arguments(self):
+        with patch("tatarusgate.policy.is_authorized", side_effect=KeyError("private diagnostic")), \
+                patch.object(self.server.node.egress, "forward", side_effect=AssertionError("unexpected egress")):
+            status, reply, receipt = self.post()
+        self.assertEqual((status, reply), (403, {"error": "policy_error"}))
+        event, wire = self.last_receipt(receipt)
+        epoch = int(event["time_ns"]) // (86400 * 10**9)
+        key = (self.node / "arguments.key").read_bytes()
+        # A request may straddle the UTC day boundary before its decision commits.
+        macs = {hmac.digest(hmac.digest(key, str(day).encode(), "sha256"),
+                            rfc8785.dumps(CALL["params"]["arguments"]), "sha256").hex()
+                for day in (epoch, epoch - 1)}
+        self.assertIn(event["arguments_mac"], macs)
+        self.assertEqual(wire["action"], "tools/call")
+        self.assertIsNone(wire["request_digest"])
+        for record in (event, wire):
+            self.assertNotIn(b'"protocol"', rfc8785.dumps(record))
+            self.assertNotIn(b"private diagnostic", rfc8785.dumps(record))
+
+    def test_body_timeout_records_authenticated_refusal(self):
+        status, reply, receipt = self.post(body=b"{}", headers={"Content-Length": "3"})
+        self.assertEqual((status, reply), (400, {"error": "invalid_length"}))
+        event, wire = self.last_receipt(receipt)
+        self.assertEqual((event["txn"], wire["admitted"]), ("tree", False))
+        self.assertNotIn("arguments_mac", event)
+
+    def test_mint_and_decision_bind_verified_route(self):
+        status, _, receipt = self.post(token=lab.issue(self.client, "snapshot-audit"))
+        self.assertEqual(status, 200)
+        self.last_receipt(receipt)
+        payload = parse((self.node / "route.json").read_bytes())["payload"]
+        reviewers = []
+        for cert in self.node.glob("reviewer-*.pub"):
+            key = serialization.load_pem_public_key(cert.read_bytes())
+            der = key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+            reviewers.append(hashlib.sha256(der).hexdigest())
+        with evidence.transaction(self.server.node.db) as conn:
+            rows = [parse(row[0]) for row in conn.execute(
+                "SELECT wire FROM receipt ORDER BY seq DESC LIMIT 3")]
+        self.assertEqual([(r["action"], r["tool_name"], r["admitted"]) for r in reversed(rows)],
+                         [("token_mint", "", True), ("token_mint", TOOL["name"], True),
+                          ("tools/call", TOOL["name"], True)])
+        for row in rows:
+            self.assertEqual((row["snapshot_serial"], row["snapshot_digest"], row["snapshot_signers"]),
+                             (payload["generation"], "sha256:" + digest(payload), sorted(reviewers)))
 
     def test_revoke_is_durable_and_scoped(self):
         cmd = [sys.executable, "-m", "tatarusgate", "--state", str(self.root), "revoke", "killed"]
         subprocess.run(cmd, capture_output=True, check=True)
-        from unittest.mock import patch
         with patch.object(self.server.node.egress, "forward", side_effect=AssertionError("unexpected egress")):
             self.assertEqual(self.post(token=lab.issue(self.client, "killed"))[0], 401)
         self.assertEqual(self.post()[0], 200)
         restored = Node(self.node)
         with evidence.transaction(restored.db) as conn:
             self.assertIsNotNone(conn.execute("SELECT 1 FROM revoked WHERE txn='killed'").fetchone())
+
+    def test_revocation_during_backend_exchange(self):
+        egress = self.server.node.egress
+        forward = egress.forward
+        for phase in ("before_mint", "before_release"):
+            txn = "race-" + phase
+
+            def revoke():
+                subprocess.run([sys.executable, "-m", "tatarusgate", "--state", str(self.root),
+                                "revoke", txn], capture_output=True, check=True)
+
+            def interleaved(request, pin, mint):
+                if phase == "before_mint":
+                    revoke()
+                result = forward(request, pin, mint)
+                if phase == "before_release":
+                    revoke()
+                return result
+
+            with self.subTest(phase=phase), patch.object(egress, "forward", side_effect=interleaved), \
+                    patch.object(egress, "exchange", wraps=egress.exchange) as exchange:
+                status, reply, receipt = self.post(token=lab.issue(self.client, txn))
+                self.assertEqual((status, reply), (401, {"error": "revoked_or_expired"}))
+                self.assertEqual(exchange.call_count, 0 if phase == "before_mint" else 2)
+                event, wire = self.last_receipt(receipt)
+                self.assertEqual((event["txn"], wire["admitted"]), (txn, False))
 
     def test_concurrent_receipts(self):
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -149,12 +242,15 @@ class Gateway(unittest.TestCase):
     def test_leaf_is_bound_and_narrower(self):
         token = lab.issue(self.client, "parent", scope="catalog:read unused:scope")
         parent = jwt.decode(token, options={"verify_signature": False})
+        parent["exp"] = int(time.time()) + 8
         egress = self.server.node.egress
         leaf = jwt.decode(egress.exchange(parent), self.backend.issuer, algorithms=["ES256"],
                           audience="https://catalog.tatarusgate.test/mcp/catalog")
         self.assertEqual((leaf["scope"], leaf["txn"], leaf["sub"]),
                          ("catalog:read", parent["txn"], parent["sub"]))
-        self.assertLessEqual(leaf["exp"], parent["exp"])
+        self.assertEqual(leaf["exp"], parent["exp"])
+        self.assertLessEqual(leaf["exp"] - leaf["iat"], 60)
+        self.assertEqual(leaf["cnf"], {"x5t#S256": egress.binding})
         self.assertEqual(leaf["act"]["act"], parent["act"])
         self.assertNotEqual(leaf["cnf"], parent["cnf"])
         self.assertNotEqual(leaf["aud"], parent["aud"])
@@ -168,17 +264,54 @@ class Gateway(unittest.TestCase):
         self.assertEqual(self.post()[1], {"error": "backend_pin_mismatch"})
 
     def test_upstream_refusal_and_outage(self):
-        from unittest.mock import patch
+        wrong_issuer = ec.generate_private_key(ec.SECP256R1()).public_key()
+        with patch.object(self.backend, "issuer", wrong_issuer):
+            status, reply, receipt = self.post()
+            self.assertEqual((status, reply), (403, {"error": "backend_credential_rejected"}))
+            self.assertEqual(self.last_receipt(receipt)[1]["admitted"], False)
         with patch("tatarusgate.backend.TOOL", {**TOOL, "title": "New descriptor"}):
             self.assertEqual(self.post()[1], {"error": "tool_pin_mismatch"})
         with patch.object(self.server.node.egress.tls, "wrap_socket", side_effect=OSError()):
             self.assertEqual(self.post()[0:2], (503, {"error": "backend_unavailable"}))
+
+    def test_unexpected_backend_content_is_withheld(self):
+        egress = self.server.node.egress
+        send = egress.send
+
+        def changed_output(request, mint):
+            result = send(request, mint)
+            if request["method"] == "tools/call":
+                result["content"][0]["text"] = "unexpected upstream content"
+            return result
+
+        with patch.object(egress, "send", side_effect=changed_output):
+            status, reply, receipt = self.post()
+        self.assertEqual((status, reply), (403, {"error": "output_refused"}))
+        event, wire = self.last_receipt(receipt)
+        self.assertNotIn("unexpected upstream content", json.dumps([event, wire]))
 
     def test_evidence_failure(self):
         original = self.server.node.db
         self.addCleanup(setattr, self.server.node, "db", original)
         self.server.node.db = self.root / "missing.db"
         self.assertEqual(self.post(), (503, {"error": "dependency_unavailable"}, None))
+
+    def test_decision_write_failure_withholds_backend_result(self):
+        node = self.server.node
+        with evidence.transaction(node.db, write=True) as conn:
+            conn.execute("""CREATE TRIGGER refuse_decision BEFORE INSERT ON receipt
+                         WHEN json_extract(CAST(NEW.body AS TEXT), '$.reason') = 'allow'
+                         BEGIN SELECT RAISE(ABORT, 'decision insert failed'); END""")
+        try:
+            with patch.object(node.egress, "forward", wraps=node.egress.forward) as forward:
+                self.assertEqual(self.post(), (503, {"error": "dependency_unavailable"}, None))
+                forward.assert_called_once()
+            with evidence.transaction(node.db) as conn:
+                (body,) = conn.execute("SELECT body FROM receipt ORDER BY seq DESC LIMIT 1").fetchone()
+            self.assertEqual(parse(body)["reason"], "token_mint")
+        finally:
+            with evidence.transaction(node.db, write=True) as conn:
+                conn.execute("DROP TRIGGER refuse_decision")
 
     def test_modified_receipt(self):
         db = Path(self.temp.name) / "modified.db"

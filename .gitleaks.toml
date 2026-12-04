@@ -1,0 +1,13 @@
+# Keep the default rules active for every file, including the conformance tests.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "The expected, public JWT ID in the token-exchange conformance fixture"
+condition = "AND"
+paths = ['''(^|/)conformance/test/kernel\.test\.ts$''']
+regexTarget = "match"
+regexes = ['''^token\.jti, "7f4b7d20-9a11-4e82-c019-b3f2a1c0d5e6"$''']

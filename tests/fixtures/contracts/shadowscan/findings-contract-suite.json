@@ -1,0 +1,133 @@
+{
+  "cases": [
+    {
+      "name": "exit_0_clean",
+      "expect_holds": 0,
+      "expect_frozen": false,
+      "report": {
+        "tenant": "finance",
+        "scope": "cluster:us-east-1",
+        "inventory_generation": 2,
+        "exit_code": 0,
+        "findings": []
+      }
+    },
+    {
+      "name": "exit_1_setup_error",
+      "expect_holds": 0,
+      "expect_frozen": false,
+      "report": {
+        "tenant": "finance",
+        "scope": "cluster:us-east-1",
+        "inventory_generation": 2,
+        "exit_code": 1,
+        "findings": []
+      }
+    },
+    {
+      "name": "exit_2_unclassified_must_not_hold",
+      "expect_holds": 0,
+      "expect_frozen": false,
+      "report": {
+        "tenant": "finance",
+        "scope": "cluster:us-east-1",
+        "inventory_generation": 2,
+        "exit_code": 2,
+        "findings": [
+          {
+            "finding_id": "f-unclass",
+            "in_inventory": false,
+            "inside_mesh": true,
+            "classified": false,
+            "mesh_attested_id": "spiffe://prod.corp/ns/finance/sa/unknown",
+            "description": "Unclassified finding must hold nothing"
+          }
+        ]
+      }
+    },
+    {
+      "name": "exit_2_stale_inventory_must_not_hold",
+      "expect_holds": 0,
+      "expect_frozen": false,
+      "report": {
+        "tenant": "finance",
+        "scope": "cluster:us-east-1",
+        "inventory_generation": 1,
+        "exit_code": 2,
+        "findings": [
+          {
+            "finding_id": "f-stale",
+            "in_inventory": false,
+            "inside_mesh": true,
+            "classified": true,
+            "mesh_attested_id": "spiffe://prod.corp/ns/finance/sa/unknown",
+            "description": "Stale inventory generation must hold nothing"
+          }
+        ]
+      }
+    },
+    {
+      "name": "exit_2_unattested_runtime_identity_must_not_hold",
+      "expect_holds": 0,
+      "expect_frozen": false,
+      "report": {
+        "tenant": "finance",
+        "scope": "cluster:us-east-1",
+        "inventory_generation": 2,
+        "exit_code": 2,
+        "findings": [
+          {
+            "finding_id": "f-unattested",
+            "in_inventory": false,
+            "inside_mesh": true,
+            "classified": true,
+            "mesh_attested_id": "",
+            "description": "Unattested runtime identity must hold nothing"
+          }
+        ]
+      }
+    },
+    {
+      "name": "exit_2_valid_unregistered_mesh_workload_holds",
+      "expect_holds": 1,
+      "expect_frozen": false,
+      "report": {
+        "tenant": "finance",
+        "scope": "cluster:us-east-1",
+        "inventory_generation": 2,
+        "exit_code": 2,
+        "findings": [
+          {
+            "finding_id": "f-shadow-mesh",
+            "in_inventory": false,
+            "inside_mesh": true,
+            "classified": true,
+            "mesh_attested_id": "spiffe://prod.corp/ns/finance/sa/shadow-bot",
+            "description": "Unapproved mesh workload attested by SPIRE"
+          }
+        ]
+      }
+    },
+    {
+      "name": "exit_3_incomplete_scan_freezes_but_holds_nothing",
+      "expect_holds": 0,
+      "expect_frozen": true,
+      "report": {
+        "tenant": "finance",
+        "scope": "cluster:us-east-1",
+        "inventory_generation": 2,
+        "exit_code": 3,
+        "findings": [
+          {
+            "finding_id": "f-incomplete",
+            "in_inventory": false,
+            "inside_mesh": true,
+            "classified": true,
+            "mesh_attested_id": "spiffe://prod.corp/ns/finance/sa/shadow-bot-2",
+            "description": "Incomplete scan must freeze promotions and hold nothing"
+          }
+        ]
+      }
+    }
+  ]
+}

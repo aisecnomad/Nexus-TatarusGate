@@ -1,4 +1,4 @@
-# Build output
+# Build output. A Rust target directory must never be committed.
 /target/
 **/target/
 
@@ -20,6 +20,7 @@
 # Python tooling under tools/
 __pycache__/
 *.pyc
+.pytest_cache/
 .venv/
 
 # Coverage and fuzzing artefacts
@@ -33,3 +34,13 @@ __pycache__/
 *.mutbak
 *.orig
 *.rej
+
+# Build and distribution artefacts from the CI helper scripts.
+bin/
+dist/
+*.out
+*.prof
+*.test
+*.sock
+*.wal
+*.spool
