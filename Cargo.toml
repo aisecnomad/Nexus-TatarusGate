@@ -27,6 +27,8 @@ tatarus-crypto = { path = "crates/tatarus-crypto", version = "0.1.0" }
 tatarus-trust = { path = "crates/tatarus-trust", version = "0.1.0" }
 tatarus-net = { path = "crates/tatarus-net", version = "0.1.0" }
 tatarus-devpki = { path = "crates/tatarus-devpki", version = "0.1.0" }
+tatarus-revocation = { path = "crates/tatarus-revocation", version = "0.1.0" }
+tatarus-revocation-state = { path = "crates/tatarus-revocation-state", version = "0.1.0" }
 
 # Third-party crates: serialisation.
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
@@ -57,6 +59,11 @@ http-body-util = { version = "=0.1.5", default-features = false }
 http = { version = "=1.6.0", default-features = false, features = ["std"] }
 bytes = { version = "=1.12.2", default-features = false, features = ["std"] }
 tracing = { version = "=0.1.44", default-features = false, features = ["std", "attributes"] }
+
+# Operator CLI and local journal file handling.
+anyhow = { version = "=1.0.105", default-features = false, features = ["std"] }
+clap = { version = "=4.6.10", default-features = false, features = ["std", "derive", "color", "help", "usage", "error-context", "suggestions"] }
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs", "process", "time"] }
 
 # Third-party crates: policy.
 cedar-policy = { version = "=4.15.0", default-features = false, features = ["decimal"] }

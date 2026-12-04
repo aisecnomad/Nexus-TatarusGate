@@ -12,6 +12,7 @@ categories.workspace = true
 
 [dependencies]
 tatarus-core.workspace = true
+tatarus-revocation.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

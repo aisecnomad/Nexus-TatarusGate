@@ -91,3 +91,74 @@ The owner of `tatarus-policy` read `evaluate.rs`, `input.rs` and the authorizer 
 ### What the gate should say
 
 The owner of `tatarus-policy` and the author of this page agree on a wording: the 99th percentile for the `typical` bundle, with its rule counts stated, and the `large` bundle kept as a growth figure. The specification names neither, and restating its figure is the maintainer's decision. No specification text is changed here.
+
+## Enforcement hook
+
+**These figures are not the reference deployment's unit cost for enforcement and policy** (CPU-seconds per call, requirement DEP-295), and they are not by themselves evidence that the roadmap row "Deterministic path unit costs: published" is met. They are one component's share of that cost: what `tatarus-pep` does for one call when every dependency answers from memory. The row needs the whole deterministic path, with the token mints and the receipts, measured on the reference deployment. That record belongs to the Phase 2 exit.
+
+**Target:** none. Neither the specification nor the roadmap states a figure for the hook alone, so this section reports a cost and gates nothing.
+
+### What is timed
+
+One call, as an adapter drives it. For a call that is forwarded, that is `decide` (gates 1 to 7, with the second look at revocation after the Engine allows), then `Forward::dispatch`, `Dispatched::answered` and `Answered::record` (gate 8). For a refusal or a pause, it is the same up to the point where the debt of the refusal has been taken. Settling that debt with the limiter and the Engine is the adapter's work.
+
+Every dependency is a stand-in that answers from memory and keeps no record. The stand-ins are in the time, because a token answer, an Engine reply and a response reply are built by value for every call, and building them clones strings. Two rows at the end of the table say what does not belong to the hook: the stand-ins alone for the first call, and two clock reads around nothing.
+
+Not in the time: parsing the request, TLS and the network, the token verifier's signature check, a lookup in a real revocation copy, the limiter, the Engine itself (policy evaluation, taint, the inspections), the WAL and the receipt, and the token mints.
+
+### How to run it
+
+```bash
+cargo test --release -p tatarus-pep --test cost -- --ignored --nocapture
+```
+
+- `TATARUS_PEP_ITERATIONS` sets the calls timed one by one per line (default 100000).
+- `TATARUS_PEP_BATCH_MS` sets how long the batch for the mean runs, in milliseconds (default 2000). The process CPU clock ticks every 10 ms, so a batch must run for a second or more.
+- The test is ignored in an ordinary `cargo test`, because a debug build or a busy runner gives a meaningless time. Two other tests in the same file do run every time. One checks that each timed call still ends as its line says and that no call is dropped with a debt. The other checks the reader of the CPU clock.
+
+### The run
+
+| | |
+|---|---|
+| Date | 2026-12-04 |
+| Commit | `c7ed40c` on `claude/sharp-carson-v78c1e`, which added the test. This section was written after the runs and changes no code. A squash merge gives the test a new hash |
+| Machine | cloud container, 4 virtual CPUs, Intel Xeon at 2.30 GHz under KVM, Linux 6.18 |
+| Toolchain | rustc 1.100.0, release profile of the workspace (thin LTO, overflow checks on) |
+| Per line | 100,000 calls timed one by one after 10,000 untimed, then a batch that ran for 2 s |
+| Runs | five in a row. Each cell is the median of the five |
+
+Times are microseconds per call. "p50", "p99" and "p99.9" are calls timed one by one, and each includes two clock reads (0.02, the last row). "Mean wall" is the batch's elapsed time divided by its calls. "Mean CPU" is the process's CPU time over the batch, from `/proc/self/stat`, divided by its calls.
+
+| Call | p50 | p99 | p99.9 | Mean wall | Mean CPU |
+|---|---|---|---|---|---|
+| read, allowed | 0.27 | 0.35 | 1.33 | 0.25 | 0.25 |
+| high-impact call, allowed | 0.26 | 0.30 | 1.29 | 0.25 | 0.25 |
+| model route, allowed | 0.26 | 0.35 | 1.34 | 0.25 | 0.25 |
+| no caller, refused at gate 1 | 0.05 | 0.08 | 0.28 | 0.02 | 0.02 |
+| workload on the revocation list, refused at gate 2 | 0.15 | 0.22 | 1.04 | 0.14 | 0.14 |
+| admission unavailable, refused at gate 3 | 0.17 | 0.25 | 1.10 | 0.16 | 0.16 |
+| a route rule fails, refused at gate 3 with a reservation | 0.20 | 0.24 | 1.15 | 0.20 | 0.20 |
+| Engine denies, refused at gate 5 | 0.22 | 0.31 | 1.22 | 0.21 | 0.21 |
+| Engine holds the call for approval | 0.22 | 0.30 | 1.24 | 0.21 | 0.21 |
+| revoked while the Engine worked, refused at dispatch | 0.26 | 0.36 | 1.32 | 0.26 | 0.26 |
+| backend answers, Engine withholds the response | 0.28 | 0.36 | 1.34 | 0.27 | 0.27 |
+| (the stand-in dependencies alone, for the first call) | 0.07 | 0.12 | 0.28 | 0.05 | 0.05 |
+| (two clock reads around nothing) | 0.02 | 0.02 | 0.02 | 0.00 | 0.00 |
+
+### What the numbers say
+
+These are readings of the table, not profiles. Nothing inside the hook was instrumented.
+
+- **An allowed call costs about 0.25 µs of CPU,** or 2.5e-7 CPU-seconds per call. A high-impact call and a model route cost the same as a read, to the two decimals shown.
+- **About 0.05 µs of that is the stand-ins.** The hook's own part of an allowed call is therefore about 0.20 µs. That is the difference of two means, not a measurement of the hook alone.
+- **A refusal costs less the earlier it comes.** No caller: 0.02 µs. On the revocation list at gate 2: 0.14. Refused at gate 3: 0.16, and 0.20 for the line that holds a reservation. An Engine denial or a pause: 0.21 each. A refusal at dispatch or at gate 8 costs about as much as an allowed call (0.26 and 0.27), because the call has been through every earlier step.
+- **The mean CPU time equals the mean wall time on every line, to the two decimals shown.** The loop runs on one thread and waits for nothing, so the wall-clock percentiles are a fair reading of CPU time here.
+- **At 10,000 calls per second** the whole path in the first row, stand-ins included, uses about 2.5 ms of CPU per second, which is 0.25% of one core. One policy decision costs about 55 µs before any rule counts (the first section of this page, from another run on the same kind of container). The hook's own part of a call, 0.20 µs, is under 1% of that.
+- **The runs agree on the means** to within 0.02 µs on every line. The percentiles are single calls on a shared machine and move more: the largest spread of any p50 across the five runs is 0.15 µs, on "Engine holds the call for approval". The median of five rejects such a run.
+- **The 99.9th percentile is 1.04 to 1.34 µs on every line that gets past gate 1,** against 0.28 for the refusal at gate 1 and 0.28 for the stand-ins alone. The shorter the call, the lower the tail. The cause was not looked for, so read this column as a property of this container until it is repeated on the reference rig.
+
+### What would change these numbers
+
+- Real dependencies. All seven stand-in answers together take about 0.05 µs here. A real revocation copy, limiter or token verifier adds its own time, and the adapter adds parsing, TLS and serialisation. The hook's share of a call then falls further.
+- The reference rig. This is a shared cloud container, slower and noisier than that rig will be.
+- A change to the crate. The two guard tests keep the calls of the table honest after a change, but they do not measure anything. Take the numbers again before the Phase 2 exit.
