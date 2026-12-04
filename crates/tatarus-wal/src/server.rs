@@ -356,6 +356,9 @@ async fn append(
                     // operator find both statements.
                     tracing::warn!(%kind, digest = %verified.digest().to_hex(), "refused a statement that contradicts one already stored");
                 }
+                StoreError::OtherWriter { kind } => {
+                    tracing::warn!(%kind, digest = %verified.digest().to_hex(), "refused a statement signed by another key than the operation's other dispatch statement");
+                }
                 StoreError::Log(_)
                 | StoreError::NoChain
                 | StoreError::TooLarge

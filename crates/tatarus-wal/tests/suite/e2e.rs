@@ -16,7 +16,7 @@ use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::Full;
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{KeyCustody, PodUid, Reason, Refusal, Sha256Digest, SpiffeId};
+use tatarus_core::{KeyCustody, Outcome, PodUid, Reason, Refusal, Sha256Digest, SpiffeId};
 use tatarus_crypto::{Signer, SigningKey, dsse};
 use tatarus_devpki::DevCa;
 use tatarus_net::{
@@ -1036,6 +1036,64 @@ async fn a_statement_that_contradicts_a_stored_one_is_refused_and_a_repeat_is_no
         .await
         .unwrap();
     assert!(health.conflicts_refused >= 1);
+}
+
+#[tokio::test]
+async fn another_pod_of_the_engine_cannot_record_the_outcome_of_a_call_it_did_not_dispatch() {
+    // Two pods of one deployment have one workload identity and a key each,
+    // certified for their own pod. Pod B is the compromised one.
+    let cluster = Cluster::new(3).await;
+    let window = (NOW.minus(HOUR), NOW.plus(HOUR));
+    let pod_a = cluster
+        .pki
+        .node_with(&engine(), Some(pod(1)), window.0, window.1);
+    let pod_b = cluster
+        .pki
+        .node_with(&engine(), Some(pod(2)), window.0, window.1);
+    let from_a = cluster.transport(&engine(), Some(&pod(1)));
+    let from_b = cluster.transport(&engine(), Some(&pod(2)));
+
+    let intent = cluster
+        .pki
+        .sign(&pod_a, &Statement::Intent(intent(&engine(), 1, NOW)));
+    for spec in cluster.specs() {
+        from_a.append(&spec, &intent, soon()).await.unwrap();
+    }
+
+    // Pod B learned the operation's ID and writes `not_sent` first. Every
+    // replica holds the intent, so every replica refuses it.
+    let forged = cluster.pki.sign(
+        &pod_b,
+        &Statement::Outcome(outcome(&engine(), 1, NOW, Outcome::NotSent)),
+    );
+    for spec in cluster.specs() {
+        assert_eq!(
+            refused(from_b.append(&spec, &forged, soon()).await),
+            Reason::PolicyDenied
+        );
+    }
+
+    // The outcome that pod A reports is recorded on every replica.
+    let committed = cluster.pki.sign(
+        &pod_a,
+        &Statement::Outcome(outcome(&engine(), 1, NOW, Outcome::Committed)),
+    );
+    for spec in cluster.specs() {
+        from_a.append(&spec, &committed, soon()).await.unwrap();
+    }
+    for n in 0..3 {
+        assert_eq!(
+            cluster.held(n).await,
+            vec![intent.digest(), committed.digest()],
+            "replica {n}"
+        );
+    }
+    let reader = cluster.transport(&auditor(), None);
+    let health = reader
+        .health(&cluster.replicas[0].spec(), soon())
+        .await
+        .unwrap();
+    assert_eq!(health.conflicts_refused, 1);
 }
 
 // ---- Who may read -----------------------------------------------------------------------------

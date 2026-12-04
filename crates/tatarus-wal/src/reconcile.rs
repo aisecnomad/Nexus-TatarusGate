@@ -18,6 +18,11 @@
 //! The input is the union of what the replicas hold. A record that two
 //! replicas hold appears twice; it is counted once, by its digest.
 //!
+//! Each statement carries the key that signed it, because a replica cannot
+//! check what it was never sent: a replica that has not received an
+//! operation's intent accepts an outcome from any node, and only the union
+//! shows that the outcome and the intent were written by different keys.
+//!
 //! # What comes out
 //!
 //! Findings, each naming the operation and the records it concerns. A finding
@@ -29,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use tatarus_core::limits::audit::INTENT_WITHOUT_OUTCOME_AFTER;
-use tatarus_core::{OperationId, Outcome, Sha256Digest, UnixMillis};
+use tatarus_core::{KeyId, OperationId, Outcome, Sha256Digest, UnixMillis};
 
 use crate::record::{RecordError, VerifiedRecord, WalRecord};
 use crate::statement::{
@@ -50,6 +55,7 @@ pub const RECEIPT_GRACE: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attested<T> {
     digest: Sha256Digest,
+    signer: KeyId,
     statement: T,
 }
 
@@ -58,6 +64,13 @@ impl<T> Attested<T> {
     #[must_use]
     pub fn digest(&self) -> Sha256Digest {
         self.digest
+    }
+
+    /// The node key that signed the record, which was checked when the
+    /// record was verified.
+    #[must_use]
+    pub fn signer_key_id(&self) -> &KeyId {
+        &self.signer
     }
 
     /// The statement.
@@ -90,18 +103,33 @@ impl VerifiedRecords {
         let mut sorted = Self::default();
         for record in records {
             let digest = record.digest();
+            let signer = record.signer_key_id().clone();
             match record.into_statement() {
-                Statement::Intent(statement) => sorted.intents.push(Attested { digest, statement }),
-                Statement::Outcome(statement) => {
-                    sorted.outcomes.push(Attested { digest, statement });
-                }
-                Statement::Mint(statement) => sorted.mints.push(Attested { digest, statement }),
-                Statement::ApprovalUse(statement) => {
-                    sorted.approval_uses.push(Attested { digest, statement });
-                }
-                Statement::RevocationAccepted(statement) => {
-                    sorted.revocations.push(Attested { digest, statement });
-                }
+                Statement::Intent(statement) => sorted.intents.push(Attested {
+                    digest,
+                    signer,
+                    statement,
+                }),
+                Statement::Outcome(statement) => sorted.outcomes.push(Attested {
+                    digest,
+                    signer,
+                    statement,
+                }),
+                Statement::Mint(statement) => sorted.mints.push(Attested {
+                    digest,
+                    signer,
+                    statement,
+                }),
+                Statement::ApprovalUse(statement) => sorted.approval_uses.push(Attested {
+                    digest,
+                    signer,
+                    statement,
+                }),
+                Statement::RevocationAccepted(statement) => sorted.revocations.push(Attested {
+                    digest,
+                    signer,
+                    statement,
+                }),
             }
         }
         sorted
@@ -197,6 +225,13 @@ pub enum FindingKind {
     /// An outcome has no intent. Nothing that was written first says what the
     /// call was.
     OutcomeWithoutIntent,
+    /// A first outcome was signed by a key that signed none of the
+    /// operation's intents. Only the node that dispatched a call records how
+    /// it ended, so this is another node's claim about a call it did not
+    /// make. A replica that holds the intent refuses such an outcome; one
+    /// that never received the intent cannot, and it may have refused the
+    /// true outcome after it.
+    OutcomeFromAnotherKey,
     /// A mint names an operation that has no intent: a token with no
     /// matching request.
     MintWithoutIntent,
@@ -217,9 +252,10 @@ pub enum FindingKind {
 
 impl FindingKind {
     /// Every kind.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::IntentWithoutOutcome,
         Self::OutcomeWithoutIntent,
+        Self::OutcomeFromAnotherKey,
         Self::MintWithoutIntent,
         Self::HighImpactWithoutMint,
         Self::ApprovalUseWithoutOutcome,
@@ -239,6 +275,9 @@ impl FindingKind {
             }
             Self::OutcomeWithoutIntent => {
                 "An outcome was recorded for an operation with no intent."
+            }
+            Self::OutcomeFromAnotherKey => {
+                "An outcome was signed by another key than the intent of its operation."
             }
             Self::MintWithoutIntent => "A token was minted for an operation with no intent.",
             Self::HighImpactWithoutMint => {
@@ -262,6 +301,7 @@ impl FindingKind {
         match self {
             Self::IntentWithoutOutcome | Self::ApprovalUseWithoutOutcome => Some(Outcome::Unknown),
             Self::OutcomeWithoutIntent
+            | Self::OutcomeFromAnotherKey
             | Self::MintWithoutIntent
             | Self::HighImpactWithoutMint
             | Self::ConflictingIntents
@@ -288,14 +328,14 @@ pub struct Finding {
 fn by_operation<T>(
     records: &[Attested<T>],
     operation_of: impl Fn(&T) -> Option<&OperationId>,
-) -> BTreeMap<OperationId, BTreeMap<Sha256Digest, &T>> {
-    let mut grouped: BTreeMap<OperationId, BTreeMap<Sha256Digest, &T>> = BTreeMap::new();
+) -> BTreeMap<OperationId, BTreeMap<Sha256Digest, &Attested<T>>> {
+    let mut grouped: BTreeMap<OperationId, BTreeMap<Sha256Digest, &Attested<T>>> = BTreeMap::new();
     for record in records {
         if let Some(operation_id) = operation_of(&record.statement) {
             grouped
                 .entry(operation_id.clone())
                 .or_default()
-                .insert(record.digest, &record.statement);
+                .insert(record.digest, record);
         }
     }
     grouped
@@ -317,6 +357,11 @@ fn digests<T>(records: &BTreeMap<Sha256Digest, T>) -> impl Iterator<Item = Sha25
 ///   and `now` is at or after `deadline` plus
 ///   [`INTENT_WITHOUT_OUTCOME_AFTER`].
 /// - **Outcome without intent**: an outcome for an operation with no intent.
+/// - **Outcome from another key**: an outcome that does not resolve an earlier
+///   one, for an operation with an intent, signed by a key that signed none
+///   of the operation's intents. An outcome that resolves an earlier
+///   `unknown` is written by a re-send, a status call or a person, and is not
+///   held to the intent's key.
 /// - **Mint without intent**: a mint record that names an operation with no
 ///   intent. A mint with no operation ID is not for a dispatch and is not
 ///   joined.
@@ -372,7 +417,7 @@ pub fn reconcile(
         let operation_mints = mints.get(operation_id);
         let due = operation_intents
             .values()
-            .map(|intent| intent.call_deadline)
+            .map(|intent| intent.statement.call_deadline)
             .max()
             .map(|deadline| deadline.plus(INTENT_WITHOUT_OUTCOME_AFTER));
         let overdue = due.is_some_and(|due| now >= due);
@@ -383,13 +428,15 @@ pub fn reconcile(
                 digests(operation_intents).collect(),
             );
         }
-        let high_impact = operation_intents.values().any(|intent| intent.high_impact);
+        let high_impact = operation_intents
+            .values()
+            .any(|intent| intent.statement.high_impact);
         if let Some(operation_outcomes) = operation_outcomes
             && high_impact
             && operation_mints.is_none()
             && operation_outcomes
                 .values()
-                .any(|outcome| outcome.outcome != Outcome::NotSent)
+                .any(|outcome| outcome.statement.outcome != Outcome::NotSent)
         {
             push(
                 FindingKind::HighImpactWithoutMint,
@@ -402,15 +449,42 @@ pub fn reconcile(
     }
 
     for (operation_id, operation_outcomes) in &outcomes {
-        if !intents.contains_key(operation_id) {
-            push(
+        match intents.get(operation_id) {
+            None => push(
                 FindingKind::OutcomeWithoutIntent,
                 Some(operation_id),
                 digests(operation_outcomes).collect(),
-            );
+            ),
+            Some(operation_intents) => {
+                // An outcome is from another key only if no intent of the
+                // operation was signed by its key: two intents that conflict
+                // are a finding of their own, and an outcome of either's key
+                // is not a second one.
+                let foreign: Vec<Sha256Digest> = operation_outcomes
+                    .iter()
+                    .filter(|(_, outcome)| {
+                        !outcome.statement.is_resolution()
+                            && operation_intents
+                                .values()
+                                .all(|intent| intent.signer != outcome.signer)
+                    })
+                    .map(|(digest, _)| *digest)
+                    .collect();
+                if !foreign.is_empty() {
+                    push(
+                        FindingKind::OutcomeFromAnotherKey,
+                        Some(operation_id),
+                        foreign
+                            .into_iter()
+                            .chain(digests(operation_intents))
+                            .collect(),
+                    );
+                }
+            }
         }
         if !receipts.contains(operation_id) {
             for (digest, outcome) in operation_outcomes {
+                let outcome = &outcome.statement;
                 let settled = now >= outcome.time.plus(RECEIPT_GRACE);
                 if outcome.outcome == Outcome::Committed && settled {
                     push(
@@ -440,11 +514,11 @@ pub fn reconcile(
         let reference = match intents.get(operation_id) {
             Some(operation_intents) => operation_intents
                 .values()
-                .map(|intent| intent.call_deadline)
+                .map(|intent| intent.statement.call_deadline)
                 .max(),
             None => operation_approvals
                 .values()
-                .map(|approval| approval.time)
+                .map(|approval| approval.statement.time)
                 .max(),
         };
         let overdue =

@@ -16,12 +16,12 @@ use tatarus_wal::statement::{
     DispatchOutcome, MintRecord, Resolution, RevocationAccepted, Statement,
 };
 use tatarus_wal::store::{MAX_PAGE_RECORDS, StoreOpenReport, default_log_options};
-use tatarus_wal::{StoreError, VerifiedRecord, WalRecord, WalStore};
+use tatarus_wal::{StatementKind, StoreError, VerifiedRecord, WalRecord, WalStore};
 use tempfile::TempDir;
 
 use crate::common::{
-    NOW, Pki, approval_use, digest, engine, intent, jti, key_id, mint, op, outcome, revocation,
-    token_service,
+    HOUR, NOW, Pki, approval_use, digest, engine, intent, jti, key_id, mint, op, outcome, pod,
+    revocation, token_service,
 };
 
 fn open(dir: &Path) -> (WalStore, StoreOpenReport) {
@@ -521,6 +521,178 @@ async fn two_outcomes_conflict_but_a_resolution_is_a_second_statement() {
     ));
 }
 
+// ---- One writer for an operation's intent and first outcome -----------------
+
+/// Another pod of the Engine deployment: the same workload identity as
+/// [`World::engine`], and a key of its own that is certified for its own pod.
+fn another_pod(w: &World) -> crate::common::Node {
+    w.pki.node_with(
+        &engine(),
+        Some(pod(2)),
+        NOW.minus(HOUR),
+        NOW.plus(HOUR.saturating_mul(9)),
+    )
+}
+
+fn outcome_by(w: &World, node: &crate::common::Node, n: u8, result: Outcome) -> VerifiedRecord {
+    w.pki.verified(
+        node,
+        &Statement::Outcome(outcome(&engine(), n, NOW, result)),
+    )
+}
+
+#[tokio::test]
+async fn another_pod_cannot_record_the_first_outcome_of_a_call_it_did_not_dispatch() {
+    let w = world();
+    let pod_b = another_pod(&w);
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open(&dir.path().join("wal"));
+    store.append(&w.intent(1)).await.unwrap();
+
+    // Pod B holds a valid key for the Engine's workload, and it has learned
+    // the ID of an operation that pod A is dispatching. `not_sent` tells the
+    // caller that it may retry.
+    let forged = outcome_by(&w, &pod_b, 1, Outcome::NotSent);
+    let error = store.append(&forged).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StoreError::OtherWriter {
+                kind: StatementKind::DispatchOutcome
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.reason(), Reason::PolicyDenied);
+    assert_eq!(store.last_position(), 1, "nothing was written");
+    assert_eq!(store.conflicts_refused(), 1);
+    assert_eq!(store.position_of(&forged.digest()), None);
+
+    // Pod A's true outcome is recorded, and sending it again is a duplicate.
+    let committed = w.outcome(1, Outcome::Committed);
+    assert_eq!(store.append(&committed).await.unwrap().position, 2);
+    assert!(store.append(&committed).await.unwrap().duplicate);
+}
+
+#[tokio::test]
+async fn whichever_of_the_intent_and_the_first_outcome_comes_first_names_the_writer() {
+    let w = world();
+    let pod_b = another_pod(&w);
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open(&dir.path().join("wal"));
+
+    // This replica never received pod A's intent. Pod B's outcome is stored,
+    // and then A's intent is refused: the call is not dispatched on a record
+    // that the true outcome could not follow.
+    store
+        .append(&outcome_by(&w, &pod_b, 1, Outcome::NotSent))
+        .await
+        .unwrap();
+    let error = store.append(&w.intent(1)).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StoreError::OtherWriter {
+                kind: StatementKind::DispatchIntent
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.reason(), Reason::PolicyDenied);
+    assert_eq!(store.conflicts_refused(), 1);
+    // Pod B's own intent for the operation agrees with its outcome, and
+    // another operation is not affected.
+    let by_b = w
+        .pki
+        .verified(&pod_b, &Statement::Intent(intent(&engine(), 1, NOW)));
+    store.append(&by_b).await.unwrap();
+    store.append(&w.intent(2)).await.unwrap();
+    store
+        .append(&w.outcome(2, Outcome::Committed))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_resolution_is_the_one_outcome_that_another_key_may_write() {
+    let w = world();
+    let resolver = another_pod(&w);
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open(&dir.path().join("wal"));
+    store.append(&w.intent(1)).await.unwrap();
+    store.append(&w.outcome(1, Outcome::Unknown)).await.unwrap();
+
+    // A re-send, a status call or a person closes an unknown outcome, and
+    // the dispatching node may be gone by then.
+    let resolution = w.pki.verified(
+        &resolver,
+        &Statement::Outcome(DispatchOutcome {
+            resolved_by: Some(Resolution::Person),
+            ..outcome(&engine(), 1, NOW, Outcome::Committed)
+        }),
+    );
+    assert!(!store.append(&resolution).await.unwrap().duplicate);
+}
+
+#[tokio::test]
+async fn the_writer_of_an_operation_is_known_again_after_a_restart() {
+    let w = world();
+    let pod_b = another_pod(&w);
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wal");
+    let (store, _) = open(&path);
+    // Operation 1 begins with its intent, operation 2 with an outcome.
+    store.append(&w.intent(1)).await.unwrap();
+    store
+        .append(&outcome_by(&w, &pod_b, 2, Outcome::Rejected))
+        .await
+        .unwrap();
+    drop(store);
+
+    let (store, report) = open(&path);
+    assert_eq!(report.conflicting_entries, 0);
+    assert!(matches!(
+        store
+            .append(&outcome_by(&w, &pod_b, 1, Outcome::NotSent))
+            .await
+            .unwrap_err(),
+        StoreError::OtherWriter { .. }
+    ));
+    let by_a = w
+        .pki
+        .verified(&w.engine, &Statement::Intent(intent(&engine(), 2, NOW)));
+    assert!(matches!(
+        store.append(&by_a).await.unwrap_err(),
+        StoreError::OtherWriter { .. }
+    ));
+    // Each operation's own writer is still accepted.
+    store
+        .append(&w.outcome(1, Outcome::Committed))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn entries_of_two_keys_for_one_operation_already_on_the_log_are_counted_and_kept() {
+    let w = world();
+    let pod_b = another_pod(&w);
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wal");
+    let intent = w.intent(1);
+    let foreign = outcome_by(&w, &pod_b, 1, Outcome::NotSent);
+    write_raw_entries(&path, vec![entry_bytes(&intent), entry_bytes(&foreign)]).await;
+
+    let (store, report) = open(&path);
+    assert_eq!(report.log.records, 2);
+    assert_eq!(report.conflicting_entries, 1);
+    // Both are indexed under the operation, so reconciliation sees both.
+    assert_eq!(store.positions_for_operation(&op(1)), vec![1, 2]);
+    // Both are durable, so a writer that missed the acknowledgement of
+    // either is told that it is held and not refused.
+    assert!(store.append(&intent).await.unwrap().duplicate);
+    assert!(store.append(&foreign).await.unwrap().duplicate);
+}
+
 #[tokio::test]
 async fn mints_conflict_by_token_and_not_by_operation() {
     let w = world();
@@ -628,6 +800,20 @@ fn every_store_error_maps_to_a_reason() {
     );
     assert_eq!(StoreError::TooLarge.reason(), Reason::TooLarge);
     assert_eq!(StoreError::Encode.reason(), Reason::RecordUnavailable);
+    assert_eq!(
+        StoreError::Conflict {
+            kind: StatementKind::DispatchOutcome
+        }
+        .reason(),
+        Reason::PolicyDenied
+    );
+    assert_eq!(
+        StoreError::OtherWriter {
+            kind: StatementKind::DispatchOutcome
+        }
+        .reason(),
+        Reason::PolicyDenied
+    );
     assert_eq!(
         StoreError::Damaged { position: 1 }.reason(),
         Reason::RecordUnavailable

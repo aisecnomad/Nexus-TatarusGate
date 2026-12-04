@@ -1,6 +1,8 @@
 # 0010. The write-ahead log stores signed statements keyed by operation
 
-Status: Accepted
+Status: Accepted. The rule on contradicting statements is refined by
+[0021](0021-one-key-writes-an-operations-intent-and-outcome.md): the intent and
+the first outcome of an operation must be signed by one node key.
 
 ## Context
 

@@ -425,6 +425,15 @@ pub struct DispatchOutcome {
     pub resolved_by: Option<Resolution>,
 }
 
+impl DispatchOutcome {
+    /// Whether this outcome resolves an earlier `unknown` one, as against
+    /// being the first outcome of the operation.
+    #[must_use]
+    pub const fn is_resolution(&self) -> bool {
+        self.resolved_by.is_some()
+    }
+}
+
 /// The kind of mint a [`MintRecord`] records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -572,6 +581,36 @@ pub enum StatementKey {
     },
 }
 
+impl StatementKey {
+    /// The key of the other statement that only the node that dispatched an
+    /// operation writes: the first outcome for an intent, and the intent for
+    /// a first outcome. A replica holds the two signed by one key.
+    ///
+    /// A resolution is not one of the two. A re-send, a status call or a
+    /// person closes an `unknown` outcome, and the node that dispatched the
+    /// call may be gone by then (Architecture specification, "Resolving an
+    /// unknown outcome").
+    #[must_use]
+    pub fn dispatch_counterpart(&self) -> Option<Self> {
+        match self {
+            Self::Intent(operation_id) => Some(Self::Outcome {
+                operation_id: operation_id.clone(),
+                resolution: false,
+            }),
+            Self::Outcome {
+                operation_id,
+                resolution: false,
+            } => Some(Self::Intent(operation_id.clone())),
+            Self::Outcome {
+                resolution: true, ..
+            }
+            | Self::Mint(_)
+            | Self::ApprovalUse(_)
+            | Self::Revocation { .. } => None,
+        }
+    }
+}
+
 // ---- The typed union -----------------------------------------------------
 
 /// Why a statement payload could not be read.
@@ -684,7 +723,7 @@ impl Statement {
             Self::Intent(s) => StatementKey::Intent(s.operation_id.clone()),
             Self::Outcome(s) => StatementKey::Outcome {
                 operation_id: s.operation_id.clone(),
-                resolution: s.resolved_by.is_some(),
+                resolution: s.is_resolution(),
             },
             Self::Mint(s) => StatementKey::Mint(s.jti.clone()),
             Self::ApprovalUse(s) => StatementKey::ApprovalUse(s.operation_id.clone()),

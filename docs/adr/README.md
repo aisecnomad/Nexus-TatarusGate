@@ -20,7 +20,7 @@ that supersedes the old one and link the two.
 | [0007](0007-typed-grants.md) | Authority is a set of typed grants, and the scope claim is only its rendering | Accepted |
 | [0008](0008-policy-evaluation.md) | Cedar decides, errors deny, and a permit cannot be forged in code | Accepted |
 | [0009](0009-receipts.md) | Receipts are runtime-receipt/v1 records that commit to a TatarusGate detail record | Accepted |
-| [0010](0010-write-ahead-log.md) | The write-ahead log stores signed statements keyed by operation | Accepted |
+| [0010](0010-write-ahead-log.md) | The write-ahead log stores signed statements keyed by operation | Accepted; refined by 0021 |
 | [0011](0011-revocation-and-freshness.md) | A signed, numbered revocation list and a freshness ladder on the monotonic clock | Accepted |
 | [0012](0012-human-approval.md) | Approval is a WebAuthn signature over a digest every component recomputes | Accepted |
 | [0013](0013-mcp-mediation.md) | MCP is mediated in two eras that are never translated, tools only | Accepted; item 7 superseded in part by 0019 |
@@ -31,6 +31,7 @@ that supersedes the old one and link the two.
 | [0018](0018-the-decision-path-is-a-library.md) | The decision path is a library, and proxies call it | Accepted, deviation |
 | [0019](0019-unsupported-tool-members.md) | A tool definition with a member the pin does not cover is refused | Accepted |
 | [0020](0020-rust-workspace-and-lints.md) | One Rust workspace with deny-by-default lints | Accepted; numbered 0001 before the branches met |
+| [0021](0021-one-key-writes-an-operations-intent-and-outcome.md) | One node key writes an operation's intent and first outcome | Accepted |
 
 ## ADR-M001 — Language follows the plane
 

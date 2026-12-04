@@ -7,7 +7,7 @@ use tatarus_core::limits::audit::INTENT_WITHOUT_OUTCOME_AFTER;
 use tatarus_core::{KeyCustody, OperationId, Outcome, Sha256Digest, UnixMillis};
 use tatarus_crypto::{Signer, dsse};
 use tatarus_wal::reconcile::RECEIPT_GRACE;
-use tatarus_wal::statement::{DispatchIntent, payload_type};
+use tatarus_wal::statement::{DispatchIntent, DispatchOutcome, Resolution, payload_type};
 use tatarus_wal::{
     Finding, FindingKind, ReceiptSummary, Statement, UnverifiedRecord, VerifiedRecord, WalRecord,
     reconcile,
@@ -67,6 +67,12 @@ impl World {
             &self.tokens,
             &Statement::Mint(mint(&token_service(), token, operation, NOW)),
         )
+    }
+
+    /// Another pod of the Engine deployment: the same workload identity as
+    /// [`World::engine`], and a key of its own that is certified for it.
+    fn another_engine_pod(&self) -> Node {
+        self.pki.node(&engine())
     }
 
     fn approval(&self, n: u8, at: UnixMillis) -> VerifiedRecord {
@@ -230,6 +236,101 @@ fn an_intent_for_another_operation_does_not_explain_an_outcome() {
     );
     assert_eq!(kinds(&findings), vec![FindingKind::OutcomeWithoutIntent]);
     assert_eq!(findings[0].operation_id, Some(op(2)));
+}
+
+// ---- Outcome from another key ---------------------------------------------
+
+#[test]
+fn an_outcome_signed_by_another_key_than_its_intent_is_reported() {
+    let w = world();
+    let pod_b = w.another_engine_pod();
+    let intent = w.intent(1);
+    // Nothing is wrong with the record itself: it names the Engine's
+    // workload, and its key is certified for it. It is not the key of the
+    // pod that dispatched the call. `not_sent` tells the caller to retry.
+    let forged = w.pki.verified(
+        &pod_b,
+        &Statement::Outcome(outcome(&engine(), 1, NOW, Outcome::NotSent)),
+    );
+    let findings = run(
+        vec![intent.clone(), forged.clone()],
+        &no_receipts(),
+        &[],
+        NOW,
+    );
+    assert_eq!(
+        findings,
+        vec![Finding {
+            kind: FindingKind::OutcomeFromAnotherKey,
+            operation_id: Some(op(1)),
+            records: digests(&[&intent, &forged]),
+        }]
+    );
+}
+
+#[test]
+fn only_the_outcomes_of_another_key_are_named() {
+    // Replicas that never exchanged records can hold two outcomes for one
+    // operation. The one the dispatching node wrote is not the finding.
+    let w = world();
+    let pod_b = w.another_engine_pod();
+    let intent = w.intent(1);
+    let committed = w.outcome(1, Outcome::Committed, NOW);
+    let forged = w.pki.verified(
+        &pod_b,
+        &Statement::Outcome(outcome(&engine(), 1, NOW, Outcome::NotSent)),
+    );
+    let findings = run(
+        vec![intent.clone(), committed, forged.clone()],
+        &receipts(&[1]),
+        &[],
+        NOW,
+    );
+    assert_eq!(
+        findings,
+        vec![Finding {
+            kind: FindingKind::OutcomeFromAnotherKey,
+            operation_id: Some(op(1)),
+            records: digests(&[&intent, &forged]),
+        }]
+    );
+}
+
+#[test]
+fn a_resolution_may_be_signed_by_another_key() {
+    let w = world();
+    let resolver = w.another_engine_pod();
+    let records = vec![
+        w.intent(1),
+        w.outcome(1, Outcome::Unknown, NOW),
+        w.pki.verified(
+            &resolver,
+            &Statement::Outcome(DispatchOutcome {
+                resolved_by: Some(Resolution::Person),
+                ..outcome(&engine(), 1, NOW, Outcome::Committed)
+            }),
+        ),
+    ];
+    assert_eq!(run(records, &receipts(&[1]), &[], NOW), Vec::new());
+}
+
+#[test]
+fn an_outcome_that_matches_one_of_two_conflicting_intents_is_not_from_another_key() {
+    // The two intents are the finding. An outcome of the key of either is not
+    // a second one.
+    let w = world();
+    let pod_b = w.another_engine_pod();
+    let first = w.intent(1);
+    let second = w.pki.verified(
+        &pod_b,
+        &Statement::Intent(DispatchIntent {
+            registry_version: 99,
+            ..intent(&engine(), 1, NOW)
+        }),
+    );
+    let outcome = w.outcome(1, Outcome::Rejected, NOW);
+    let findings = run(vec![first, second, outcome], &no_receipts(), &[], NOW);
+    assert_eq!(kinds(&findings), vec![FindingKind::ConflictingIntents]);
 }
 
 // ---- Mint without intent --------------------------------------------------

@@ -15,6 +15,24 @@
 //! acknowledgement sends the same bytes again, and the replica answers the
 //! same position.
 //!
+//! # One writer for an operation's intent and first outcome
+//!
+//! A replica holds the intent of an operation and its first outcome signed by
+//! one node key, and refuses whichever of the two comes second under another
+//! key ([`StoreError::OtherWriter`]). Only the enforcement point that
+//! dispatched a call records how it ended. Without the rule, another pod of
+//! the same deployment, which has the same workload identity and a key of its
+//! own, could write `not_sent` for an operation it did not dispatch before
+//! the true outcome, and the replica would then refuse the true one as a
+//! contradiction. An outcome that resolves an earlier `unknown` is not
+//! bound: a re-send, a status call or a person writes it, and the node that
+//! dispatched the call may be gone.
+//!
+//! The rule is about keys and not about workload identities, because the pods
+//! of one deployment share an identity. A node that rotates its key between
+//! an intent and its outcome has to finish the operation under the key that
+//! wrote the intent, which stays valid for as long as its certificate says.
+//!
 //! # What the indexes are
 //!
 //! The indexes live in memory and are rebuilt by reading the log when the
@@ -28,7 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{Jti, OperationId, Reason, Sha256Digest};
+use tatarus_core::{Jti, KeyId, OperationId, Reason, Sha256Digest};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_trust::NodeChain;
 use tokio::sync::OnceCell;
@@ -79,6 +97,15 @@ pub enum StoreError {
         /// The kind of statement that was refused.
         kind: StatementKind,
     },
+    /// The statement is an intent or a first outcome, and the store holds the
+    /// other of the two for the same operation under another node key. Only
+    /// the node that dispatched a call records how it ended. The replica
+    /// refuses the second of the two.
+    #[error("the {kind} is signed by another key than the operation's other dispatch statement")]
+    OtherWriter {
+        /// The kind of statement that was refused.
+        kind: StatementKind,
+    },
     /// An entry on the log cannot be read as a record. It passed its
     /// checksum, so this is not a torn write.
     #[error("the entry at position {position} cannot be read as a record")]
@@ -102,7 +129,7 @@ impl StoreError {
             Self::NoChain => Reason::MalformedRequest,
             // The list of reasons has none for a contradiction. A rule of the
             // log forbids the statement, which is what `PolicyDenied` says.
-            Self::Conflict { .. } => Reason::PolicyDenied,
+            Self::Conflict { .. } | Self::OtherWriter { .. } => Reason::PolicyDenied,
             Self::Log(_) | Self::Encode | Self::Damaged { .. } => Reason::RecordUnavailable,
         }
     }
@@ -133,8 +160,10 @@ pub struct StoreOpenReport {
     /// else wrote to.
     pub repeated_entries: u64,
     /// How many entries contradicted an earlier entry: a different statement
-    /// for the same subject. A store never writes one. Both are kept and
-    /// both are indexed, so that reconciliation reports the contradiction.
+    /// for the same subject, or an intent and a first outcome of one
+    /// operation signed by two keys. A store never writes one. Both are kept
+    /// and both are indexed, so that reconciliation reports the
+    /// contradiction.
     pub conflicting_entries: u64,
 }
 
@@ -168,15 +197,32 @@ impl Page {
     }
 }
 
+/// The statement a replica holds, or is writing, for one subject.
+#[derive(Clone)]
+struct Claim {
+    digest: Sha256Digest,
+    /// The node key that signed the statement.
+    signer: KeyId,
+}
+
 #[derive(Default)]
 struct Index {
     slots: HashMap<Sha256Digest, Arc<OnceCell<u64>>>,
-    claims: HashMap<StatementKey, Sha256Digest>,
+    claims: HashMap<StatementKey, Claim>,
     by_operation: HashMap<OperationId, Vec<u64>>,
     by_jti: HashMap<Jti, Vec<u64>>,
 }
 
 impl Index {
+    /// Whether the statement under `key` would be the intent or the first
+    /// outcome of an operation whose other one is held under a key other than
+    /// `signer`.
+    fn other_dispatcher(&self, key: &StatementKey, signer: &KeyId) -> bool {
+        key.dispatch_counterpart()
+            .and_then(|other| self.claims.get(&other))
+            .is_some_and(|held| held.signer != *signer)
+    }
+
     fn note(&mut self, position: u64, statement: &Statement) {
         if let Some(operation_id) = statement.operation_id() {
             self.by_operation
@@ -278,12 +324,26 @@ impl WalStore {
             }
             match decode_entry(position, bytes) {
                 Ok((record, statement)) => {
+                    // The key the record names is the key it was verified
+                    // under when it was written.
+                    let Some(signer) = record.claimed_key_id().cloned() else {
+                        failure = Some(StoreError::Damaged { position });
+                        return;
+                    };
                     let digest = record.digest();
                     let cell = index.slots.entry(digest).or_default().clone();
                     if cell.set(position).is_ok() {
                         index.note(position, &statement);
-                        let first = *index.claims.entry(statement.key()).or_insert(digest);
-                        if first != digest {
+                        let key = statement.key();
+                        let contradicts = match index.claims.get(&key) {
+                            Some(held) => held.digest != digest,
+                            None => {
+                                let other = index.other_dispatcher(&key, &signer);
+                                index.claims.insert(key, Claim { digest, signer });
+                                other
+                            }
+                        };
+                        if contradicts {
                             conflicting = conflicting.saturating_add(1);
                         }
                     } else {
@@ -344,17 +404,34 @@ impl WalStore {
             let mut index = lock(&self.index);
             // The claim is made before the write so that two different
             // statements for one subject cannot both be in flight. It is
-            // released below if the write fails.
+            // released below if the write fails. The signer is part of the
+            // claim, so that the intent and the first outcome of an operation
+            // can be held to one key whichever of them comes first.
             match index.claims.get(&key) {
-                Some(held) if *held != digest => {
+                Some(held) if held.digest != digest => {
                     self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
                     return Err(StoreError::Conflict {
                         kind: record.statement().kind(),
                     });
                 }
+                // A repeat of the statement held. It was held to the rule
+                // when it was claimed.
                 Some(_) => {}
                 None => {
-                    index.claims.insert(key.clone(), digest);
+                    let signer = record.signer_key_id();
+                    if index.other_dispatcher(&key, signer) {
+                        self.conflicts_refused.fetch_add(1, Ordering::SeqCst);
+                        return Err(StoreError::OtherWriter {
+                            kind: record.statement().kind(),
+                        });
+                    }
+                    index.claims.insert(
+                        key.clone(),
+                        Claim {
+                            digest,
+                            signer: signer.clone(),
+                        },
+                    );
                 }
             }
             index.slots.entry(digest).or_default().clone()
@@ -382,7 +459,7 @@ impl WalStore {
                 // one reference.
                 if Arc::strong_count(&cell) == 2 && !cell.initialized() {
                     index.slots.remove(&digest);
-                    if index.claims.get(&key) == Some(&digest) {
+                    if index.claims.get(&key).map(|held| held.digest) == Some(digest) {
                         index.claims.remove(&key);
                     }
                 }
