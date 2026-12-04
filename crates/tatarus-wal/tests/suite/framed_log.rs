@@ -585,6 +585,32 @@ async fn a_flipped_byte_in_a_frame_stops_the_scan_there() {
 }
 
 #[tokio::test]
+async fn after_a_flipped_byte_mid_segment_a_new_record_takes_a_position_an_old_one_held() {
+    // Known limit W10. Positions 2 to 4 were acknowledged to their writers.
+    // Damage inside the second frame cuts all three, and the log then gives
+    // position 2 to the next record, which is not the one acknowledged there.
+    // A reader that resumes with a cursor of 4 skips the new records, and a
+    // replica cannot tell the two records at position 2 apart by position.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("log");
+    let file = log_of_four(&path).await;
+    let frame = frame_len(50);
+    let mut bytes = fs::read(&file).unwrap();
+    let at = usize::try_from(frame)
+        .unwrap()
+        .saturating_add(FRAME_HEADER_LEN)
+        .saturating_add(5);
+    bytes[at] ^= 0x01;
+    fs::write(&file, &bytes).unwrap();
+
+    let (log, report, seen) = open(&path, small());
+    assert_eq!(report.records, 1);
+    assert_eq!(seen, vec![(1, record(1, 50))]);
+    assert_eq!(log.append(record(9, 50)).await.unwrap(), 2);
+    assert_eq!(log.append(record(10, 50)).await.unwrap(), 3);
+}
+
+#[tokio::test]
 async fn a_flipped_byte_in_a_length_field_is_detected_too() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("log");

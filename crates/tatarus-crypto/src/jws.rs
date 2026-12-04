@@ -715,6 +715,31 @@ mod tests {
     }
 
     #[test]
+    fn the_pinned_verifier_reads_only_alg_and_crit_so_a_consumer_must_check_the_rest() {
+        // Known limit C3: nothing here reads `typ`, `kid` or `b64`, and a
+        // member that is repeated is read by no one. A token minted for
+        // another purpose, or one that names another key, passes. A consumer
+        // checks `typ`, picks the key from its own records and checks the
+        // claims. If this verifier starts to read one of these, this test
+        // fails and the known-limits row is to be updated with it.
+        let key = es256();
+        for header in [
+            br#"{"alg":"ES256","typ":"at+jwt"}"#.as_slice(),
+            br#"{"alg":"ES256","typ":"not-an-access-token"}"#,
+            br#"{"alg":"ES256","typ":"at+jwt","typ":"JWT"}"#,
+            br#"{"alg":"ES256","kid":"a-key-this-verifier-never-saw"}"#,
+            br#"{"alg":"ES256","b64":false}"#,
+        ] {
+            assert_eq!(
+                pinned(&signed_with_header(&key, header), &key),
+                Ok(()),
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
+    }
+
+    #[test]
     fn the_pinned_verifier_checks_the_signature_before_it_reads_the_header() {
         // A forged header changes the signing input, so the signature is what
         // fails, and an unauthenticated header is never parsed for an answer.

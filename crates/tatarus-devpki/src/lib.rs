@@ -900,4 +900,71 @@ mod tests {
         assert!(!ca_debug.contains("serialized_der"));
         assert!(!ca_debug.contains("KeyPair"));
     }
+
+    /// The authority signs certificates that anything holding its bundle
+    /// will trust, so it must never be linked into a shipped binary. Only a
+    /// `[dev-dependencies]` entry may name it.
+    ///
+    /// This asks cargo for the dependents that are not dev-only, so a renamed
+    /// entry and one inherited from `[workspace.dependencies]` are seen. It
+    /// is the query the CI workflow runs; it is repeated here so that the
+    /// rule holds wherever `cargo test` runs, and after a workflow is
+    /// renamed or merged into another. Cargo answers for the host target
+    /// only, so an entry under `[target.'cfg(...)'.dependencies]` for another
+    /// platform is not seen.
+    #[test]
+    fn only_dev_dependencies_may_name_the_development_ca() {
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let output = std::process::Command::new(env!("CARGO"))
+            .args([
+                "tree",
+                "--locked",
+                "--workspace",
+                "-e",
+                "normal,build",
+                "-i",
+                "tatarus-devpki",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+                "--manifest-path",
+                manifest,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cargo tree failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        assert!(
+            lines
+                .next()
+                .is_some_and(|first| first.starts_with("tatarus-devpki v")),
+            "cargo tree did not start at this crate: {text:?}"
+        );
+        let dependents: Vec<&str> = lines.collect();
+        assert!(
+            dependents.is_empty(),
+            "tatarus-devpki may be a dev-dependency only; these depend on it:\n{}",
+            dependents.join("\n")
+        );
+    }
+
+    /// A release of the authority on a package index could be mistaken for
+    /// something to depend on. Any other spelling of `publish` fails this
+    /// test, including an allowlist of registries.
+    #[test]
+    fn the_development_ca_cannot_be_published() {
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            manifest
+                .lines()
+                .any(|line| line.trim() == "publish = false"),
+            "tatarus-devpki must say `publish = false` in its Cargo.toml"
+        );
+    }
 }
