@@ -29,7 +29,7 @@ From a third terminal in the same directory, list the pinned tool and call it.
 
 ```sh
 .venv/bin/python -m tatarusgate call --list
-.venv/bin/python -m tatarusgate call --protocol MCP --txn demo
+.venv/bin/python -m tatarusgate call --protocol MCP
 ```
 
 The second response contains HTTP 200, the text `Model Context Protocol`, and the digest of the decision receipt. The gateway accepts the `tools/list` and `tools/call` JSON-RPC methods on `POST /mcp/catalog` with protocol revision `2025-11-25`. It sends canonical JSON to the backend. The tool accepts only the two documented catalog keys. This fixture covers those two methods of the MCP protocol.
@@ -60,9 +60,12 @@ Recording is off by default. Enabling it writes JSON lines to standard error thr
 
 ## Kill a transaction and verify the evidence
 
+The commands above use the built-in demo transaction. Supply a lowercase UUID prefixed by `del-` to select a transaction explicitly. Use the same identifier to reproduce the refusal.
+
 ```sh
-.venv/bin/python -m tatarusgate revoke demo
-.venv/bin/python -m tatarusgate call --txn demo
+txn=del-99481a0c-3e12-4b77-88c1-0029a8f71c44
+.venv/bin/python -m tatarusgate revoke "$txn"
+.venv/bin/python -m tatarusgate call --txn "$txn"
 .venv/bin/python -m tatarusgate verify
 .venv/bin/python -m tatarusgate export > /tmp/tatarus-receipts.jsonl
 ```
@@ -125,7 +128,7 @@ printf '%s\n' 'permit(principal, action == Action::"read", resource == Tool::"ca
 .venv/bin/python -m tests.policy_rollout --team-policy "$rig_parent/team.cedar" "$rig_parent/candidate"
 ```
 
-The stable and canary listeners share a fixture gateway identity and a backend. Each listener group has its own audit key, evidence database and active generation. Two in-memory fixture reviewer keys sign each envelope. The qualifier pins the audit keys before starting the listeners. With generation 1 active, it establishes that the canary can read both public catalog entries, `MCP` and `A2A`, over mTLS. It then sends the same two reads through generation 2 with fresh transaction IDs. For each decision it checks the HTTP response against the signed receipt chain, the caller, the policy digest and the two reviewers. An allowed read must return the expected catalog value and have both token-mint receipts.
+The stable and canary listeners share a fixture gateway identity and a backend. Each listener group has its own audit key, evidence database and active generation. Two in-memory fixture reviewer keys sign each envelope. The qualifier pins the audit keys before starting the listeners. With generation 1 active, it establishes that the canary can read both public catalog entries, `MCP` and `A2A`, over mTLS. It then sends the same two reads through generation 2 with fresh transaction IDs. For each decision it checks the signed receipt chain against the transaction, the caller, the policy digest and the two reviewers. An allowed read must echo the JSON-RPC request ID, return the expected catalog value and have both token-mint receipts.
 
 | Candidate observation | What reaches stable |
 | --- | --- |

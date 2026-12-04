@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from tatarusgate import evidence, lab
 from tatarusgate.canary import ProbeNode
-from tatarusgate.identity import ACTOR
+from tatarusgate.identity import ACTOR, is_canonical_txn
 from tatarusgate.protocol import CATALOG, TOOL, admission_pin, digest, parse
 from tatarusgate.symbiote import envelope
 
@@ -38,8 +38,11 @@ class SignedProbe(unittest.TestCase):
         # Use the real receipt writer, signer and verifier. Only the transport and
         # the supplied fixture fields vary. The local record and wire projection
         # must each match the request, even when the other matches perfectly.
-        def post(client, port, token, request):
-            txn = parse(request)["id"]
+        def post(client, port, txn, request):
+            request_id = parse(request)["id"]
+            self.assertTrue(is_canonical_txn(txn))
+            self.assertTrue(request_id.startswith("qualification-"))
+            self.assertNotIn(txn, request_id)
             binding = {"txn": txn, "actor": ACTOR, "sub": lab.SUBJECT, "route_generation": payload["generation"],
                        "policy": digest(payload), "pin": payload["pin"], "route_reviewers": REVIEWERS}
             head = evidence.GENESIS
@@ -58,13 +61,16 @@ class SignedProbe(unittest.TestCase):
                     else:
                         head = evidence.append(conn, self.signer, expected)
             if status == 200:
-                expected_body = {"jsonrpc": "2.0", "id": txn,
+                expected_body = {"jsonrpc": "2.0", "id": request_id,
                                  "result": {"content": [{"type": "text", "text": CATALOG[protocol]}]}}
             else:
                 expected_body = {"error": rows[-1]["reason"]}
             return status, expected_body if body is None else body, head if receipt is None else receipt
 
-        with patch.object(lab, "issue", return_value="fixture"), patch.object(lab, "post", post):
+        def issue(client, txn):
+            return txn
+
+        with patch.object(lab, "issue", issue), patch.object(lab, "post", post):
             return node.probe(0, payload, protocol, "qualification")
 
     def refuses(self, message, rows=ADMISSION, **changes):
@@ -86,6 +92,9 @@ class SignedProbe(unittest.TestCase):
         self.refuses("different receipt", receipt=evidence.GENESIS)
         self.refuses("response or mint sequence", status=403)
         self.refuses("catalog response differs", body={"jsonrpc": "2.0", "result": {"content": []}})
+        wrong_id = {"jsonrpc": "2.0", "id": "qualification-other",
+                    "result": {"content": [{"type": "text", "text": CATALOG["MCP"]}]}}
+        self.refuses("catalog response differs", body=wrong_id)
         self.refuses("catalog response differs", (DENY,), status=403, body={"error": "another_refusal"})
 
     def test_receipt_count_is_bounded(self):
@@ -123,7 +132,8 @@ class SignedProbe(unittest.TestCase):
         self.assertEqual(self.probe(self.fresh_node(), (MINT_LIST, DENY), status=403), (403, "team_deny"))
 
     def test_each_local_record_binds_the_request_identity_and_route(self):
-        changes = {"txn": "other", "actor": "spiffe://fixture/other", "sub": "usr_1111111111111111",
+        changes = {"txn": "del-00000000-0000-4000-8000-000000000000",
+                   "actor": "spiffe://fixture/other", "sub": "usr_1111111111111111",
                    "pin": "sha256:" + "0" * 64, "route_generation": 3,
                    "policy": "0" * 64, "route_reviewers": REVIEWERS[:1]}
         for field, value in changes.items():

@@ -35,8 +35,9 @@ class ProbeNode:
             raise ValueError("qualification requires a fresh node")
 
     def probe(self, port, payload, protocol, label):
-        txn = f"{label}-{secrets.token_hex(16)}"
-        request = {"jsonrpc": "2.0", "id": txn, "method": "tools/call",
+        txn = lab.new_txn()
+        request_id = f"{label}-{secrets.token_hex(16)}"
+        request = {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                    "params": {"name": TOOL["name"], "arguments": {"protocol": protocol}}}
         status, response, receipt = lab.post(self.client, port, lab.issue(self.client, txn), rfc8785.dumps(request))
         # A single catalog call may mint at most two leaves before the final decision.
@@ -61,7 +62,7 @@ class ProbeNode:
 
         if head != receipt:
             raise ValueError("response refers to a different receipt")
-        reason = validate_response(events, status, response, txn, protocol)
+        reason = validate_response(events, status, response, request_id, protocol)
         self.count, self.head = self.count + len(rows), head
         return status, reason
 
@@ -95,7 +96,7 @@ class ProbeNode:
         return {"count": count, "head": head}
 
 
-def validate_response(events, status, response, txn, protocol):
+def validate_response(events, status, response, request_id, protocol):
     final = events[-1]
     reason = final.get("reason")
     mints = [(e["reason"], e.get("method"), e["status"]) for e in events[:-1]]
@@ -103,7 +104,7 @@ def validate_response(events, status, response, txn, protocol):
     if mints != expected_mints[:len(mints)] or final["status"] != status:
         raise ValueError("response or mint sequence differs from signed probe evidence")
     if status == 200:
-        expected = {"jsonrpc": "2.0", "id": txn,
+        expected = {"jsonrpc": "2.0", "id": request_id,
                     "result": {"content": [{"type": "text", "text": CATALOG[protocol]}]}}
         if mints != expected_mints or reason != "allow" or final.get("method") != "tools/call":
             raise ValueError("incomplete signed catalog admission")

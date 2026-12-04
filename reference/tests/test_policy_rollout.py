@@ -103,15 +103,21 @@ class PolicyQualification(unittest.TestCase):
 
     def test_one_signed_denial_in_the_window_triggers_recovery(self):
         post = lab.post
+        issue = lab.issue
+        transactions = {}
+
+        def issue_probe(client, txn):
+            token = issue(client, txn)
+            transactions[token] = txn
+            return token
 
         def narrow_one_probe(client, port, token, body):
             request = parse(body)
-            txn = request["id"]
-            if txn.startswith("candidate-") and request["params"]["arguments"]["protocol"] == "A2A":
-                token = lab.issue(client, txn, scope="profile")
+            if request["id"].startswith("candidate-") and request["params"]["arguments"]["protocol"] == "A2A":
+                token = issue(client, transactions[token], scope="profile")
             return post(client, port, token, body)
 
-        with patch.object(lab, "post", narrow_one_probe):
+        with patch.object(lab, "issue", issue_probe), patch.object(lab, "post", narrow_one_probe):
             report = policy_rollout.run(self.stable, HEALTHY)
         self.assertEqual(report["candidate_health"], {"allowed": 1, "denied": 1, "errors": 0})
         self.assertEqual(report["outcome"], "rolled_back")
