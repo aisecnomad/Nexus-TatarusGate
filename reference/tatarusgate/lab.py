@@ -26,6 +26,7 @@ from .policy import FLOOR, TEAM
 from .protocol import TOOL, VERSION, admission_pin, digest
 
 PEM = serialization.Encoding.PEM
+SUBJECT = "usr_0123456789abcdef"
 
 
 def write_secret(path, data):
@@ -114,7 +115,7 @@ def init(root, *, reviewers=None):
 def issue(client, txn, scope=CATALOG_SCOPE):
     cert = x509.load_pem_x509_certificate((client / "client.pem").read_bytes())
     now = int(time.time())
-    claims = {"iss": ISSUER, "sub": "usr_0123456789abcdef", "aud": AUDIENCE,
+    claims = {"iss": ISSUER, "sub": SUBJECT, "aud": AUDIENCE,
               "client_id": CLIENT, "iat": now, "exp": now + 60, "jti": secrets.token_hex(16),
               "txn": txn, "scope": scope, "hops_left": 0, "pod_uid": POD, "act": {"sub": ACTOR},
               "cnf": {"x5t#S256": thumbprint(cert.public_bytes(serialization.Encoding.DER))}}

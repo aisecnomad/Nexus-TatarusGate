@@ -143,8 +143,11 @@ jobs:
       - name: Local drill, exporting a receipt chain
         if: hashFiles('reference/tests/drill.py') != ''
         run: python tests/drill.py "$RUNNER_TEMP/tatarus-reference"
-      - name: Canary and roll back the signed MCP policy
-        run: python -m tests.policy_rollout "$RUNNER_TEMP/tatarus-policy-rollout"
+      - name: Qualify healthy and denied signed MCP policies
+        run: |
+          python -m tests.policy_rollout "$RUNNER_TEMP/tatarus-policy-rollout"
+          python -c 'from tatarusgate.policy import TEAM; print(TEAM)' > "$RUNNER_TEMP/catalog-team.cedar"
+          python -m tests.policy_rollout --team-policy "$RUNNER_TEMP/catalog-team.cedar" "$RUNNER_TEMP/tatarus-policy-healthy"
       # The receipts are checked by a verifier this repository does not write:
       # Nexus-Symbiote at a pinned commit, installed from its hash-locked
       # requirements with no index access. verify_symbiote.py has been on main
@@ -169,7 +172,10 @@ jobs:
           "$verifier/bin/python" -I tests/verify_symbiote.py "$rig/receipts.jsonl" "$rig/audit.pub"
           rollout="$RUNNER_TEMP/tatarus-policy-rollout"
           "$verifier/bin/python" -I tests/verify_symbiote.py "$rollout/receipts.jsonl" "$rollout/audit.pub" --expected-count 10
-          "$verifier/bin/python" -I tests/verify_symbiote.py "$rollout/canary/receipts.jsonl" "$rollout/canary/audit.pub" --expected-count 8
+          "$verifier/bin/python" -I tests/verify_symbiote.py "$rollout/canary/receipts.jsonl" "$rollout/canary/audit.pub" --expected-count 15
+          healthy="$RUNNER_TEMP/tatarus-policy-healthy"
+          "$verifier/bin/python" -I tests/verify_symbiote.py "$healthy/receipts.jsonl" "$healthy/audit.pub" --expected-count 10
+          "$verifier/bin/python" -I tests/verify_symbiote.py "$healthy/canary/receipts.jsonl" "$healthy/canary/audit.pub" --expected-count 13
       - name: Replay the shared tool-pin contract with the pinned verifier
         run: |
           fixture_dir="$GITHUB_WORKSPACE/tests/fixtures/contracts/symbiote-tool-pins"
