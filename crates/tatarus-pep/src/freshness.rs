@@ -76,32 +76,46 @@ impl Freshness {
     /// - A read-only call on a high-impact tool counts as a high-impact call.
     /// - A destructive write to an internal record is not an "additive
     ///   internal write".
+    /// - A model route keeps to the effect limits of its row. The table
+    ///   lists "model routes" among what runs, and its refusal column for
+    ///   the contained row says "every write". A model route whose recorded
+    ///   effect is destructive is refused past the budget, and one that
+    ///   writes at all is refused once contained. No ballot of ledger round
+    ///   6 (V17) kept the earlier reading, in which a model route ran
+    ///   whatever its effect.
+    ///
+    /// One reading is still open. A model route in a high-impact class runs
+    /// here, because [`Target::is_high_impact`] excepts model routes. Round
+    /// 6 split evenly on whether it should, and the question is with the
+    /// maintainer.
     #[must_use]
     pub fn permits(self, target: &Target, tree_live: bool) -> bool {
         match self {
             Self::Fresh | Self::Warning => true,
             Self::Restricted | Self::SustainedPartition => {
+                let effect_runs = match target.effect {
+                    Effect::ReadOnly | Effect::Additive => true,
+                    Effect::Destructive => false,
+                };
                 tree_live
+                    && effect_runs
                     && match target.kind {
                         TargetKind::Model => true,
                         TargetKind::Agent => false,
-                        TargetKind::Tool => {
-                            !target.is_high_impact()
-                                && match target.effect {
-                                    Effect::ReadOnly | Effect::Additive => true,
-                                    Effect::Destructive => false,
-                                }
-                        }
+                        TargetKind::Tool => !target.is_high_impact(),
                     }
             }
             Self::Contained => {
+                let effect_runs = match target.effect {
+                    Effect::ReadOnly => true,
+                    Effect::Additive | Effect::Destructive => false,
+                };
                 tree_live
+                    && effect_runs
                     && match target.kind {
                         TargetKind::Model => true,
                         TargetKind::Agent => false,
-                        TargetKind::Tool => {
-                            !target.is_high_impact() && matches!(target.effect, Effect::ReadOnly)
-                        }
+                        TargetKind::Tool => !target.is_high_impact(),
                     }
             }
             Self::Unverified => false,

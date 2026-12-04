@@ -1130,7 +1130,11 @@ fn the_payload_and_the_response_are_never_printed() {
 /// The specification's table, written out a second time and independently of
 /// `Freshness::permits`: for each state, the list of what still runs.
 fn the_table_says_it_runs(state: Freshness, target: &Target, tree_live: bool) -> bool {
+    // A model route runs whatever its class, and keeps to the effect limits
+    // of the row: "every write" is refused once contained.
     let model = target.kind == TargetKind::Model;
+    let model_reads = model && target.effect == Effect::ReadOnly;
+    let model_adds = model && target.effect == Effect::Additive;
     let plain_tool = target.kind == TargetKind::Tool
         && target
             .classes
@@ -1144,10 +1148,10 @@ fn the_table_says_it_runs(state: Freshness, target: &Target, tree_live: bool) ->
         // trees that are already live", with the live tree required of all
         // three.
         Freshness::Restricted | Freshness::SustainedPartition => {
-            tree_live && (model || read_only_tool || additive_internal_write)
+            tree_live && (model_reads || model_adds || read_only_tool || additive_internal_write)
         }
         // "Model routes and read-only tools on live trees."
-        Freshness::Contained => tree_live && (model || read_only_tool),
+        Freshness::Contained => tree_live && (model_reads || read_only_tool),
         // No row: a node that has no list it can trust runs nothing.
         Freshness::Unverified => false,
     }
@@ -1217,6 +1221,22 @@ fn the_ladder_rows_read_as_the_specification_words_them() {
     assert!(Freshness::Contained.permits(&lookup, true));
     assert!(Freshness::Contained.permits(&model(), true));
     assert!(!Freshness::Contained.permits(&model(), false));
+    // A model route keeps to the same effect limits: a destructive one is
+    // refused past the budget, and "every write" once contained.
+    let model_that = |effect: Effect| Target { effect, ..model() };
+    for state in [Freshness::Restricted, Freshness::SustainedPartition] {
+        assert!(
+            state.permits(&model_that(Effect::Additive), true),
+            "{state:?}"
+        );
+        assert!(
+            !state.permits(&model_that(Effect::Destructive), true),
+            "{state:?}"
+        );
+    }
+    assert!(!Freshness::Contained.permits(&model_that(Effect::Additive), true));
+    assert!(!Freshness::Contained.permits(&model_that(Effect::Destructive), true));
+    assert!(Freshness::Warning.permits(&model_that(Effect::Destructive), false));
     // Never verified: nothing, on any tree.
     assert!(!Freshness::Unverified.permits(&lookup, true));
     assert!(!Freshness::Unverified.permits(&model(), true));

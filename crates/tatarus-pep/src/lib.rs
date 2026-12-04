@@ -79,9 +79,12 @@
 //!
 //! - **A model route on the ladder.** The ladder lists model routes among
 //!   what still runs in every state, and the action-class table puts
-//!   external models in a high-impact class. Model routes run on a live
-//!   tree; this is the wider reading, taken because the ladder row is the
-//!   specific one. See [`Target::is_high_impact`].
+//!   external models in a high-impact class. A model route on a live tree
+//!   runs whatever its class; this is the wider reading, taken because the
+//!   ladder row is the specific one, and ledger round 6 left it to the
+//!   maintainer. Its effect is honoured like a tool's: no destructive
+//!   effect past the budget, and no write once contained. See
+//!   [`Target::is_high_impact`] and [`Freshness::permits`].
 //! - **The ladder's "on live trees".** It limits every entry of the
 //!   restricted row as well as the contained row, so a node past its budget
 //!   starts no new tree. The other reading, in which only additive writes
