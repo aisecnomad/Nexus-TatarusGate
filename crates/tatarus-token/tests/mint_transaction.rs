@@ -34,7 +34,8 @@ use tatarus_token::{
     ActorProof, CalleeKind, Caller, Commit, Committed, Confirmation, DelegationClaims,
     ExchangeError, ExchangeRequest, Issued, IssuerKeys, Lineage, MAX_ATTEMPTS, MintEntry,
     MintError, MintInputs, MintPorts, Scope, SigningError, Snapshot, Step, Stored, Target,
-    TreeRecord, TreeSpec, Unavailable, VerifiedToken, Version, WorkingKey, mint, sign, verify,
+    TotalKey, TotalsRead, TreeRecord, TreeSpec, Unavailable, VerifiedToken, Version, WorkingKey,
+    mint, sign, verify,
 };
 
 const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
@@ -148,6 +149,16 @@ impl MintPorts for Ports<'_> {
         }))
     }
 
+    fn read_totals(
+        &mut self,
+        _keys: &[TotalKey],
+        _since: UnixMillis,
+    ) -> Result<TotalsRead, Unavailable> {
+        // These calls are under no cumulative limit (tests/running_totals.rs
+        // has those), so the mint never reads a running total for them.
+        panic!("a call under no limit read a running total");
+    }
+
     fn fresh_jti(&mut self) -> Result<Jti, Unavailable> {
         if self.down == Some(Step::Jti) {
             return Err(Unavailable);
@@ -183,6 +194,7 @@ impl MintPorts for Ports<'_> {
         if store.lineages.contains_key(commit.lineage.jti()) {
             return Ok(Committed::JtiTaken);
         }
+        assert!(commit.reserve.is_none(), "a call under no limit reserved");
         store.tree = Some((commit.tree.clone(), commit.read.0 + 1));
         store
             .lineages
@@ -371,6 +383,8 @@ impl World {
             target: self.registry.get(&uri(resource)).map(|(_, target)| target),
             taint: TaintView::Known(TaintFlags::CLEAN),
             revoked: false,
+            limits: &[],
+            spend: None,
         };
         mint(parent, &request, &inputs, key, ports, now)
     }

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 80 of 3,889 requirements have an entry (68 of 2,757 security-critical): 5 full and 75 partial, over 199 named tests.
+Branch `claude/confident-mayer-zdjd86`. 83 of 3,889 requirements have an entry (71 of 2,757 security-critical): 5 full and 78 partial, over 211 named tests.
 
 ## By section
 
@@ -19,10 +19,10 @@ Branch `claude/confident-mayer-zdjd86`. 80 of 3,889 requirements have an entry (
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 2 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 3 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
-| Request lifecycle | LIFE | 236 | 0 | 15 |
+| Request lifecycle | LIFE | 236 | 0 | 17 |
 | Identity and trust | IDN | 152 | 0 | 0 |
 | Delegation | DEL | 124 | 4 | 40 |
-| Authorization and policy | POL | 142 | 0 | 2 |
+| Authorization and policy | POL | 142 | 0 | 3 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
 | Inspection | INS | 248 | 0 | 0 |
@@ -88,7 +88,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** An exchange through `mint` returns a token that verifies under the Token Service's pinned working key and carries the claims the rules allowed. Before the token is returned, the mint log holds one entry for it, with those claims, the signing key's identifier and the time of the mint. With eight threads minting from one tree, every token that leaves verifies and has its entry. A mint that the rules refuse, or that a store, the source of identifiers or the mint log stops, returns no token. In these tests only the mint log's failure, which comes after the commit, leaves the call charged.
 
-**Does not show.** An exchange at a hop of a running system: there is no Token Service and no enforcement point. `mint` is called directly, and the mint log is an in-memory list in the test, not the Receipt WAL. The entry carries no operation ID, which the Receipt WAL's `MintRecord` has and the Audit Ledger joins on.
+**Does not show.** An exchange at a hop of a running system: there is no Token Service and no enforcement point. `mint` is called directly, and the mint log is an in-memory list in the test, not the Receipt WAL. The entry carries an operation ID only for a call under a cumulative limit; the Receipt WAL's `MintRecord` has one for every call, and the Audit Ledger joins on it.
 
 Tests:
 - `tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves`
@@ -222,6 +222,33 @@ Tests:
 - `tatarus-canon::rfc8785::number_serialisation_samples_from_the_rfc_and_the_reference`
 - `tatarus-canon::rfc8785::members_sort_by_utf16_code_units_as_in_rfc_8785_section_3_2_3`
 - `tatarus-canon::rfc8785::strings_are_escaped_as_in_section_3_2_2_2`
+
+### LIFE-087: The Token Service reserves cumulative limits at gate 7
+
+Partial; security-critical; components at level library.
+
+**Shows.** With a ceiling of 1,000 on one user's running total, two threads mint calls of 600 at once against one shared store, for 64 rounds. In every round exactly one mint succeeds and the total holds 600. The two calls come through two of the user's trees, so the tree's own record does not order them; only the total's version does. A call that loses the race reads again and decides on what the winner left. With many threads under several limits, no total ever passes its ceiling. A call that is admitted is reserved under every running total it is under, in the same commit as the tree's record, before its token leaves.
+
+**Does not show.** Two nodes: the threads share one in-memory store, standing in for the Token Service's PostgreSQL database, which is not built, and there is no Token Service. Which limits a call is under, and its amount, are inputs to `mint`; the mapping from the Registry's and policy's limits, and reading the amount from the canonical request, are not built. One cluster only: a store that is not the tenant's home answers 503, and the share of a ceiling divided by `activeClusterCount` is not built.
+
+Tests:
+- `tatarus-token::running_totals::concurrent_calls_through_two_trees_never_both_mint_past_the_ceiling`
+- `tatarus-token::running_totals::a_call_that_loses_the_race_through_another_tree_decides_again_on_what_the_winner_left`
+- `tatarus-token::running_totals::many_concurrent_calls_never_take_a_total_over_its_ceiling`
+- `tatarus-token::running_totals::a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves`
+
+### LIFE-089: Verification, reservation and mint happen in one Token Service transaction
+
+Partial; security-critical; components at level library.
+
+**Shows.** The reservation and the mint are one commit. The store records the tree's charge, the child's lineage record and the reservation under every running total together, on the condition that none of what was read has changed, or it records nothing. When the key manager fails after the limits are checked and before the commit, no token leaves, nothing is committed, and the tree and every running total are as they were. A store that cannot answer for its totals (down, not serving, or answering with too few, too many or repeated totals) refuses the call before anything is written, and an operation that has reserved once cannot reserve again.
+
+**Does not show.** The approval half. `mint` refuses every call that needs an approval, because verifying the approval signatures and the taint watermark at the mint, and redeeming an approval, are not built. So "the approval is still unredeemed" and "redeem one approval concurrently from two nodes" are not tested. The transaction is the test's in-memory store; the PostgreSQL adapter is not built.
+
+Tests:
+- `tatarus-token::running_totals::a_failure_after_the_check_and_before_the_commit_reserves_nothing`
+- `tatarus-token::running_totals::a_store_that_cannot_answer_for_its_totals_reserves_nothing`
+- `tatarus-token::running_totals::an_operation_reserves_once`
 
 ### LIFE-114: A response that fails gate 8 is withheld
 
@@ -982,6 +1009,21 @@ Tests:
 - `tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three`
 - `tatarus-registry::suite::validation::an_agent_that_records_nothing_is_tier_three_level_one_and_shared_mutable`
 - `tatarus-registry::suite::lint::tier_two_is_warned_about_too_and_tier_one_is_not`
+
+### POL-084: Financial transactions have cumulative limits per user, agent and time window
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A limit is kept per user, per agent or overall, each over its own sliding window. For each of the three, calls that each fit pass until the next would take the running total over its ceiling; that call is refused as `budget_exhausted` and reserves nothing. A reservation stops counting once its window has passed. Only a `rejected` or `not_sent` outcome releases a reservation; `outcome_unknown` and `committed` keep it counting. A sum that does not fit in 64 bits is over any ceiling. Over generated sequences of calls, outcomes and clock steps, the mint admits exactly the calls an independent model admits, and no total passes its ceiling.
+
+**Does not show.** Which calls are financial transactions, and their limits: the Registry records one ceiling per tool, and policy's limits are not mapped to `Limit`s, so `mint` takes the limits and the amount as inputs (question Q1 on the ledger). The per-call limit is policy's, at gate 5, and is not here. The store that keeps the totals is the test's; the PostgreSQL adapter and the receipt path that settles outcomes through `Standing::after` are not built.
+
+Tests:
+- `tatarus-token::running_totals::each_of_the_three_counters_stops_the_call_that_would_take_it_over_its_ceiling`
+- `tatarus-token::running_totals::the_running_total_slides_with_the_window`
+- `tatarus-token::running_totals::a_reservation_counts_until_its_calls_outcome_releases_it`
+- `tatarus-token::running_totals::a_sum_that_does_not_fit_is_over_any_ceiling`
+- `tatarus-token::running_totals::no_sequence_of_calls_takes_a_total_over_its_ceiling`
 
 ### APR-079: A preview-class tool's Registry entry names previewTool, x-tatarus-preview or previewSupported: false
 

@@ -10,21 +10,28 @@
 //! 2. Read the tree's record, with its version, and the parent's lineage
 //!    record.
 //! 3. Draw a fresh `jti` and apply the exchange rules to what was read.
-//! 4. Sign the child's claims with the replica's working key. The token stays
+//! 4. Where the call is under cumulative limits ([`Limit`]), read the running
+//!    total each one keeps for the call, with its version, and refuse the
+//!    call if it would take any of them over its ceiling.
+//! 5. Sign the child's claims with the replica's working key. The token stays
 //!    here.
-//! 5. Commit, in one transaction: the tree's record with the call charged,
-//!    on the condition that it is still at the version read, and the child's
+//! 6. Commit, in one transaction: the tree's record with the call charged,
+//!    on the condition that it is still at the version read; the child's
 //!    lineage record under its `jti`, on the condition that no record is kept
-//!    under that `jti`. When another exchange of the same tree committed
-//!    first, the mint starts again from the read, at most [`MAX_ATTEMPTS`]
-//!    times in all.
-//! 6. Record the mint in the mint log, durably.
-//! 7. Release the token.
+//!    under that `jti`; and the call's reservation under each of its running
+//!    totals, on the condition that each is still at the version read and
+//!    that no reservation is kept for the call's operation. When another mint
+//!    changed the tree's record or one of the totals first, the mint starts
+//!    again from the read, at most [`MAX_ATTEMPTS`] times in all.
+//! 7. Record the mint in the mint log, durably.
+//! 8. Release the token.
 //!
-//! The token leaves only after both writes, so a token that exists has been
-//! charged to its tree and is in the mint log, and two exchanges never spend
-//! one call. The mint log records only mints that were charged: a mint that
-//! lost the race to another is never in it. While a replica's certificate
+//! The token leaves only after the commit and the mint log, so a token that
+//! exists has been charged to its tree, has reserved what it spends, and is
+//! in the mint log. Two exchanges never spend one call, and two calls that
+//! each fit under a limit alone and not together never both mint, through
+//! one tree or several. The mint log records only mints that were charged: a
+//! mint that lost the race to another is never in it. While a replica's certificate
 //! does not cover its tokens, its mints stop with 503 (specification, *When
 //! the key manager is unavailable*). The signature comes before the commit,
 //! so those mints also charge no tree and leave no mint log entry. A mint log
@@ -33,30 +40,36 @@
 //!
 //! # What the caller is told
 //!
-//! A refusal by the rules is [`MintError::Refused`], a decision. A store or a
-//! key that could not answer, or a record that could not be written, is an
-//! outage answered with 503, never a decision (`AGENTS.md`, invariant 1). The
-//! one exception is a signature refused for a reason that is not the
-//! signer's: the rules and the signer then disagree, which is a decision that
-//! could not be computed, and the caller is told `policy_error`.
+//! A refusal by the rules is [`MintError::Refused`], a decision, and so is a
+//! call over a cumulative limit ([`MintError::OverLimit`], told
+//! `budget_exhausted`). A store or a key that could not answer, or a record
+//! that could not be written, is an outage answered with 503, never a
+//! decision (`AGENTS.md`, invariant 1). Inputs that contradict each other or
+//! what is stored are a decision that could not be computed, and the caller
+//! is told `policy_error`: a signature refused for a reason that is not the
+//! signer's, a call under a limit with no amount, and an operation that has
+//! already reserved.
 //!
 //! # Not in this module
 //!
-//! The stores themselves. The tree's record and the lineage records are the
-//! Token Service's database (PostgreSQL in the specification); the mint log
-//! is the Receipt WAL's mint record, which `tatarus-wal` defines. The
-//! revocation list and the tree's taint are read by the caller before
-//! [`mint`] and passed in [`MintInputs`]: reading them inside the same
-//! transaction as the tree's record is not built.
+//! The stores themselves. The tree's record, the lineage records and the
+//! running totals are the Token Service's database (PostgreSQL in the
+//! specification); the mint log is the Receipt WAL's mint record, which
+//! `tatarus-wal` defines. The revocation list and the tree's taint are read
+//! by the caller before [`mint`] and passed in [`MintInputs`]: reading them
+//! inside the same transaction as the tree's record is not built. Releasing
+//! a reservation when its call's outcome is recorded is the store's own
+//! transaction, by [`Standing::after`](crate::Standing::after).
 
 use std::fmt;
 
 use tatarus_core::{
-    Jti, KeyId, Reason, ReasonKind, Refusal, ResourceUri, SpiffeId, Stage, TaintView, Txn,
-    UnixMillis,
+    BackendName, Jti, KeyId, OperationId, Reason, ReasonKind, Refusal, ResourceUri, SpiffeId,
+    Stage, Subject, TaintView, Txn, UnixMillis,
 };
 
 use crate::exchange::admit;
+use crate::limits::{Counter, Limit, MAX_LIMITS, Spend, TotalKey, TotalsRead};
 use crate::{
     Caller, DelegationClaims, ExchangeContext, ExchangeError, ExchangeRequest, Lineage,
     SigningError, Target, TreeRecord, VerifiedToken, WorkingKey, exchange, sign,
@@ -69,8 +82,9 @@ use crate::{
 /// and the caller retries later.
 pub const MAX_ATTEMPTS: u32 = 3;
 
-/// The version of a tree's stored record. The store gives it with every read
-/// and changes it on every write; a commit names the version it read.
+/// The version of a stored record: a tree's record or a running total. The
+/// store gives it with every read and changes it on every write; a commit
+/// names the version it read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version(pub u64);
 
@@ -102,7 +116,7 @@ pub enum Stored {
     NoLineage,
 }
 
-/// What a commit asks the store to write: both records, or neither.
+/// What a commit asks the store to write: every record, or none.
 #[derive(Debug, Clone, Copy)]
 pub struct Commit<'a> {
     /// The tree the records are for.
@@ -118,6 +132,26 @@ pub struct Commit<'a> {
     /// token's record under that token's `jti`, a root token's included, so a
     /// `jti` it holds is one that a token of the platform carries.
     pub lineage: &'a Lineage,
+    /// The call's reservation, where it is under cumulative limits.
+    pub reserve: Option<Reserve<'a>>,
+}
+
+/// The reservation a commit makes for a call under cumulative limits.
+#[derive(Debug, Clone, Copy)]
+pub struct Reserve<'a> {
+    /// The operation of the call's dispatch intent. The store writes nothing
+    /// if it already keeps a reservation for this operation, so one
+    /// operation reserves once.
+    pub operation: &'a OperationId,
+    /// What the call spends.
+    pub amount: u64,
+    /// When the mint made the reservation.
+    pub at: UnixMillis,
+    /// Each running total the reservation is under, with the version the mint
+    /// read. The store adds the reservation under every one of them, standing
+    /// [`Reserved`](crate::Standing::Reserved), and writes nothing if any of
+    /// them is at another version.
+    pub totals: &'a [(TotalKey, Version)],
 }
 
 /// What a commit did.
@@ -131,6 +165,9 @@ pub enum Committed {
     /// A lineage record is already kept under the child's `jti`. Nothing is
     /// stored.
     JtiTaken,
+    /// A reservation is already kept for the call's operation. Nothing is
+    /// stored.
+    OperationTaken,
 }
 
 /// One entry of the mint log, written before the token leaves.
@@ -145,6 +182,8 @@ pub struct MintEntry<'a> {
     pub key_id: &'a KeyId,
     /// When the token was minted.
     pub at: UnixMillis,
+    /// What the mint reserved, where the call is under cumulative limits.
+    pub spend: Option<Spend<'a>>,
 }
 
 /// A store, the mint log or the source of identifiers did not answer
@@ -167,13 +206,27 @@ pub trait MintPorts {
     /// [`Unavailable`] when the store cannot answer.
     fn read(&mut self, txn: &Txn, parent: &Jti) -> Result<Stored, Unavailable>;
 
+    /// Reads the running totals kept under `keys`: one [`Total`](crate::Total) for each,
+    /// with its key, its version and the reservations under it that may
+    /// count. A key the store has never written reads as an empty total at
+    /// the first version. The store may leave out a reservation made before
+    /// `since`, and a released one.
+    ///
+    /// # Errors
+    /// [`Unavailable`] when the store cannot answer.
+    fn read_totals(
+        &mut self,
+        keys: &[TotalKey],
+        since: UnixMillis,
+    ) -> Result<TotalsRead, Unavailable>;
+
     /// A fresh, random `jti`.
     ///
     /// # Errors
     /// [`Unavailable`] when no random value can be drawn.
     fn fresh_jti(&mut self) -> Result<Jti, Unavailable>;
 
-    /// Stores both records of `commit` in one transaction, or neither.
+    /// Stores every record of `commit` in one transaction, or none.
     ///
     /// # Errors
     /// [`Unavailable`] when the store cannot answer. Whether anything was
@@ -206,9 +259,16 @@ pub struct MintInputs<'a> {
     /// Whether the revocation list names the tree, its user, the caller or
     /// the target.
     pub revoked: bool,
+    /// The cumulative limits the call is under, as the Token Service maps
+    /// them from the Registry and policy. Empty for a call under none.
+    pub limits: &'a [Limit],
+    /// What the call spends. Required, and positive, when `limits` is not
+    /// empty.
+    pub spend: Option<Spend<'a>>,
 }
 
-/// A token that may leave: charged to its tree and in the mint log.
+/// A token that may leave: charged to its tree, reserved against its limits
+/// and in the mint log.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Issued {
     /// The signed token, for the caller and no one else.
@@ -235,6 +295,8 @@ impl fmt::Debug for Issued {
 pub enum Step {
     /// [`MintPorts::read`].
     Read,
+    /// [`MintPorts::read_totals`].
+    Totals,
     /// [`MintPorts::fresh_jti`].
     Jti,
     /// [`MintPorts::commit`].
@@ -252,6 +314,23 @@ pub enum MintError {
     /// The exchange rules refused the mint. A decision.
     #[error("the exchange rules refused the mint: {0}")]
     Refused(ExchangeError),
+    /// The call would take a running total of this counter over its
+    /// ceiling. A decision; the total falls as the window passes.
+    #[error("the call would exceed a cumulative limit per {0:?}")]
+    OverLimit(Counter),
+    /// The call is under cumulative limits and cannot be reserved: it names
+    /// no positive amount, or it is under more than [`MAX_LIMITS`] limits. A
+    /// decision that could not be computed; nothing was read.
+    #[error("the call cannot be reserved against its limits")]
+    Unreservable,
+    /// A reservation is already kept for the call's operation. A decision
+    /// that could not be computed: one operation reserves once, and a new
+    /// attempt at the call is a new operation.
+    #[error("the operation has already reserved")]
+    OperationReused,
+    /// The store does not serve the running totals now. An outage.
+    #[error("the running totals are not served")]
+    TotalsNotServing,
     /// A dependency did not answer at this step. An outage.
     #[error("a dependency did not answer at {0:?}")]
     Unavailable(Step),
@@ -291,14 +370,16 @@ impl MintError {
     pub const fn reason(self) -> Reason {
         match self {
             Self::Refused(error) => error.reason(),
-            Self::Unavailable(Step::Read | Step::Jti)
+            Self::OverLimit(_) => Reason::BudgetExhausted,
+            Self::Unavailable(Step::Read | Step::Totals | Step::Jti)
+            | Self::TotalsNotServing
             | Self::TreeMissing
             | Self::LineageMissing
             | Self::KeyUnavailable(_) => Reason::DependencyUnavailable,
             Self::Unavailable(Step::Commit | Step::Record) | Self::Contended | Self::JtiTaken => {
                 Reason::RecordUnavailable
             }
-            Self::Unsignable(_) => Reason::PolicyError,
+            Self::Unreservable | Self::OperationReused | Self::Unsignable(_) => Reason::PolicyError,
         }
     }
 
@@ -317,20 +398,22 @@ impl MintError {
     }
 }
 
-/// Mints one child token of `parent` for `request`, as the module
-/// documentation describes, and returns it once it may leave.
+/// Mints one child token of `parent`, as the module documentation describes,
+/// and returns it once it may leave.
 ///
 /// `parent` is verified against the Token Service's own keys. `now` is the
-/// Token Service's authenticated time; it is the time of every attempt and of
-/// the mint log's entry.
+/// Token Service's authenticated time; it is the time of every attempt, of
+/// the reservation and of the mint log's entry.
 ///
 /// # Errors
-/// [`MintError`]: the rules' refusal, or the first dependency that could not
-/// answer. No token leaves with an error. A refusal by the rules, a read that
-/// failed, a key that could not sign and a conflict on every attempt have
-/// charged nothing. A commit that could not answer may have stored both
-/// records, and a mint log that could not record follows a commit that did:
-/// either leaves the call charged to the tree and no token released.
+/// [`MintError`]: the refusal, or the first dependency that could not answer.
+/// No token leaves with an error. A refusal, a read that failed, a key that
+/// could not sign and a conflict on every attempt have charged and reserved
+/// nothing. A commit that could not answer may have stored every record, and
+/// a mint log that could not record follows a commit that did: either leaves
+/// the call charged to the tree, its spend reserved and no token released.
+/// The reservation then counts until the call's dispatch intent is closed as
+/// not sent.
 pub fn mint<P: MintPorts + ?Sized>(
     parent: &VerifiedToken,
     request: &ExchangeRequest,
@@ -340,7 +423,9 @@ pub fn mint<P: MintPorts + ?Sized>(
     now: UnixMillis,
 ) -> Result<Issued, MintError> {
     let claims = parent.claims();
-    admit(claims, inputs.caller, inputs.audience_identity, now).map_err(MintError::Refused)?;
+    let agent =
+        admit(claims, inputs.caller, inputs.audience_identity, now).map_err(MintError::Refused)?;
+    let plan = Plan::new(inputs, &claims.sub, agent, now)?;
     for attempt in 1..=MAX_ATTEMPTS {
         let snapshot = match ports
             .read(&claims.txn, &claims.jti)
@@ -365,6 +450,10 @@ pub fn mint<P: MintPorts + ?Sized>(
             revoked: inputs.revoked,
         };
         let minted = exchange(parent, request, &ctx, now).map_err(MintError::Refused)?;
+        let totals = match &plan {
+            Some(plan) => plan.check(inputs.limits, ports, now)?,
+            None => Vec::new(),
+        };
         let token = sign(&minted.claims, inputs.issuer, key).map_err(|error| {
             if error.is_dependency_failure() {
                 MintError::KeyUnavailable(error)
@@ -377,22 +466,30 @@ pub fn mint<P: MintPorts + ?Sized>(
             read: snapshot.version,
             tree: &minted.tree,
             lineage: &minted.lineage,
+            reserve: plan.as_ref().map(|plan| Reserve {
+                operation: plan.spend.operation,
+                amount: plan.spend.amount,
+                at: now,
+                totals: &totals,
+            }),
         };
         match ports
             .commit(&commit)
             .map_err(|Unavailable| MintError::Unavailable(Step::Commit))?
         {
             Committed::Stored => {}
-            // Another exchange of the tree committed first. The token signed
-            // here is dropped unreleased, and the next attempt decides again
-            // on what that exchange left.
+            // Another mint changed the tree's record or one of the running
+            // totals first. The token signed here is dropped unreleased, and
+            // the next attempt decides again on what that mint left.
             Committed::Conflict => continue,
             Committed::JtiTaken => return Err(MintError::JtiTaken),
+            Committed::OperationTaken => return Err(MintError::OperationReused),
         }
         let entry = MintEntry {
             claims: &minted.claims,
             key_id: key.key_id(),
             at: now,
+            spend: plan.as_ref().map(|plan| plan.spend),
         };
         ports
             .record(&entry)
@@ -404,4 +501,104 @@ pub fn mint<P: MintPorts + ?Sized>(
         });
     }
     Err(MintError::Contended)
+}
+
+/// What a call under cumulative limits reserves: its spend, and the running
+/// totals its limits keep for it, each once.
+struct Plan<'a> {
+    spend: Spend<'a>,
+    keys: Vec<TotalKey>,
+    user: &'a Subject,
+    agent: &'a BackendName,
+    /// The earliest time from which a reservation can still count under one
+    /// of the limits.
+    since: UnixMillis,
+}
+
+impl<'a> Plan<'a> {
+    /// The plan for a call by `agent` for `user`, or `None` for a call under
+    /// no limit. Needs nothing stored, so a call that cannot be reserved
+    /// causes no read.
+    fn new(
+        inputs: &MintInputs<'a>,
+        user: &'a Subject,
+        agent: &'a BackendName,
+        now: UnixMillis,
+    ) -> Result<Option<Self>, MintError> {
+        if inputs.limits.is_empty() {
+            return Ok(None);
+        }
+        if inputs.limits.len() > MAX_LIMITS {
+            return Err(MintError::Unreservable);
+        }
+        // An amount that could not be read must never pass as nothing.
+        let Some(spend) = inputs.spend.filter(|spend| spend.amount > 0) else {
+            return Err(MintError::Unreservable);
+        };
+        let mut keys: Vec<TotalKey> = Vec::with_capacity(inputs.limits.len());
+        for limit in inputs.limits {
+            let key = limit.key(user, agent);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        let longest = inputs
+            .limits
+            .iter()
+            .map(Limit::window)
+            .max()
+            .unwrap_or_default();
+        Ok(Some(Self {
+            spend,
+            keys,
+            user,
+            agent,
+            since: now.minus(longest),
+        }))
+    }
+
+    /// Reads the running totals and checks that the spend fits under every
+    /// limit. Gives each total's key, once, with the version read, for the
+    /// commit.
+    fn check<P: MintPorts + ?Sized>(
+        &self,
+        limits: &[Limit],
+        ports: &mut P,
+        now: UnixMillis,
+    ) -> Result<Vec<(TotalKey, Version)>, MintError> {
+        let totals = match ports
+            .read_totals(&self.keys, self.since)
+            .map_err(|Unavailable| MintError::Unavailable(Step::Totals))?
+        {
+            TotalsRead::Serving(totals) => totals,
+            TotalsRead::NotServing => return Err(MintError::TotalsNotServing),
+        };
+        // An answer must hold exactly one total for each key asked for, and
+        // nothing else: a total matched to the wrong limit could let a call
+        // through. The keys are distinct and every one is looked up below, so
+        // as many totals as keys, each key found, means each is there once.
+        if totals.len() != self.keys.len() {
+            return Err(MintError::Unavailable(Step::Totals));
+        }
+        let find = |key: &TotalKey| {
+            totals
+                .iter()
+                .find(|total| total.key == *key)
+                .ok_or(MintError::Unavailable(Step::Totals))
+        };
+        // The whole answer is checked before any limit decides, so an answer
+        // that is not one is always an outage, never a decision.
+        let read = self
+            .keys
+            .iter()
+            .map(|key| Ok((key.clone(), find(key)?.version)))
+            .collect::<Result<Vec<_>, MintError>>()?;
+        for limit in limits {
+            let total = find(&limit.key(self.user, self.agent))?;
+            if !limit.admits(total, self.spend.amount, now) {
+                return Err(MintError::OverLimit(limit.counter()));
+            }
+        }
+        Ok(read)
+    }
 }

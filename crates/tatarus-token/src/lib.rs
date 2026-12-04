@@ -21,6 +21,13 @@
 //! does not show, two exchanges never spend one call, and every token that
 //! leaves is in the mint log.
 //!
+//! A high-impact call can also be under cumulative limits ([`Limit`]): a
+//! ceiling on what one user, one agent, or every caller spends over a
+//! sliding window. [`mint`] reserves the call against each of them in the
+//! same commit, on the condition that none of the running totals it read has
+//! changed, and refuses a call that would take one over its ceiling. No
+//! approval lifts a ceiling.
+//!
 //! # Scope along a lineage
 //!
 //! A scope is compared only at one audience (exchange rule 12), and a child
@@ -81,6 +88,15 @@
 //!
 //! These are left to another control until they are built here:
 //!
+//! - **Which limits a call is under, and its amount.** The Token Service maps
+//!   the Registry's limit on the tool and policy's limits to [`Limit`]s, and
+//!   reads the amount from the canonical request. Every limit a call is under
+//!   sums the same amount, in the same minor units.
+//! - **Running totals across clusters.** A store that is not the tenant's
+//!   home for its totals, or has not rebuilt them from receipts, answers
+//!   [`TotalsRead::NotServing`] and the call is answered with 503. Serving a
+//!   share of a ceiling divided by `activeClusterCount`, and the rebuild
+//!   itself, are not built.
 //! - **The stores.** [`mint`] reaches the tree's record, the lineage records
 //!   and the mint log through [`MintPorts`]. The database that holds the
 //!   records and the adapter that writes the mint log to the Receipt WAL are
@@ -118,6 +134,7 @@ mod binding;
 mod claims;
 mod error;
 mod exchange;
+mod limits;
 mod lineage;
 mod mint;
 mod scope;
@@ -131,10 +148,14 @@ pub use error::ExchangeError;
 pub use exchange::{
     ActorProof, CalleeKind, Caller, ExchangeContext, ExchangeRequest, Minted, Target, exchange,
 };
+pub use limits::{
+    Counter, Holder, Limit, LimitError, LimitId, MAX_LIMIT_ID_LEN, MAX_LIMITS, Reservation, Spend,
+    Standing, Total, TotalKey, TotalsRead,
+};
 pub use lineage::{Lineage, LineageError, MAX_LINEAGE_AUDIENCES};
 pub use mint::{
-    Commit, Committed, Issued, MAX_ATTEMPTS, MintEntry, MintError, MintInputs, MintPorts, Snapshot,
-    Step, Stored, Unavailable, Version, mint,
+    Commit, Committed, Issued, MAX_ATTEMPTS, MintEntry, MintError, MintInputs, MintPorts, Reserve,
+    Snapshot, Step, Stored, Unavailable, Version, mint,
 };
 pub use scope::{MAX_SCOPE_NAMES, Scope, ScopeError};
 pub use signed::{

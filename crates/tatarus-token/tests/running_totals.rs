@@ -1,0 +1,1657 @@
+//! Cumulative limits in the Token Service's mint transaction: a call is
+//! reserved against the running total of every limit it is under, in the same
+//! commit as the tree's record, and refused if it would take one over its
+//! ceiling (specification, *High-impact actions*, "Limits are cumulative";
+//! gate 7).
+//!
+//! The store here is the reference the Token Service's database must match:
+//! tree records and running totals with versions, lineage records, the
+//! reservations kept under each total, and a mint log. It sits behind a lock,
+//! so threads can race through different trees, as calls through two nodes
+//! do.
+
+// Integration tests assert with `unwrap` and indexing, which the workspace
+// allows in test code (clippy.toml) but cannot see as test code here, because
+// each file in tests/ is compiled as its own crate.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Barrier, Mutex, OnceLock};
+use std::time::Duration;
+
+use proptest::prelude::*;
+use tatarus_core::{
+    BackendName, Jti, KeyId, OperationId, Outcome, PodUid, Reason, ReasonKind, ResourceUri,
+    Sha256Digest, SpiffeId, Subject, TaintFlags, TaintView, Txn, UnixMillis, UserHandle,
+};
+use tatarus_crypto::{PublicKey, SignError, SignatureAlgorithm, Signer, SigningKey};
+use tatarus_token::{
+    ActorProof, CalleeKind, Caller, Commit, Committed, Confirmation, Counter, DelegationClaims,
+    ExchangeRequest, Holder, Issued, IssuerKeys, Limit, LimitError, LimitId, Lineage, MAX_LIMITS,
+    MintEntry, MintError, MintInputs, MintPorts, Reservation, Scope, Snapshot, Spend, Standing,
+    Step, Stored, Target, Total, TotalKey, TotalsRead, TreeRecord, TreeSpec, Unavailable,
+    VerifiedToken, Version, WorkingKey, mint, sign, verify,
+};
+
+const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
+const ISSUER: &str = "https://tokens.tatarusgate.example";
+const COORDINATOR: &str = "https://finops-coordinator.agents.corp.example/a2a";
+const RECONCILER: &str = "https://reconciliation.agents.corp.example/a2a";
+const ERP: &str = "https://erp-billing.tools.corp.example/mcp";
+
+/// The trees open in every world: two of Alice's, as two sessions on two
+/// nodes would hold, and one of Bob's.
+const ALICE_1: &str = "del-a1a1a1a1-3e12-4b77-88c1-0029a8f71c44";
+const ALICE_2: &str = "del-a2a2a2a2-3e12-4b77-88c1-0029a8f71c44";
+const BOB_1: &str = "del-b1b1b1b1-3e12-4b77-88c1-0029a8f71c44";
+const TREES: [(&str, &str); 3] = [
+    (ALICE_1, "usr_7c1f3a9e5b2d4f08"),
+    (ALICE_2, "usr_7c1f3a9e5b2d4f08"),
+    (BOB_1, "usr_2b8e6d4c1a9f0e37"),
+];
+
+fn uri(s: &str) -> ResourceUri {
+    ResourceUri::parse(s).unwrap()
+}
+
+fn scope(s: &str) -> Scope {
+    Scope::parse(s).unwrap()
+}
+
+fn subject(handle: &str) -> Subject {
+    Subject::User(UserHandle::parse(handle).unwrap())
+}
+
+fn alice() -> Subject {
+    subject(TREES[0].1)
+}
+
+fn bob() -> Subject {
+    subject(TREES[2].1)
+}
+
+fn txn(id: &str) -> Txn {
+    Txn::parse(id).unwrap()
+}
+
+fn jti(n: u64) -> Jti {
+    Jti::parse(&format!("{n:08x}-7c3d-4f18-9a2e-5d4c3b2a1f00")).unwrap()
+}
+
+fn op(n: u8) -> OperationId {
+    OperationId::from_random([n; 16])
+}
+
+fn at(millis_after_now: i64) -> UnixMillis {
+    UnixMillis(NOW.0 + millis_after_now)
+}
+
+fn signing_key() -> &'static SigningKey {
+    static KEY: OnceLock<SigningKey> = OnceLock::new();
+    KEY.get_or_init(|| SigningKey::generate(SignatureAlgorithm::Es256).unwrap())
+}
+
+fn working_key() -> WorkingKey<'static> {
+    WorkingKey::uncertified(signing_key()).unwrap()
+}
+
+fn pinned() -> IssuerKeys {
+    let key = signing_key();
+    IssuerKeys::uncertified(uri(ISSUER), [(key.key_id(), key.public_key())]).unwrap()
+}
+
+/// A limit named `name` on `counter`, with a window in seconds.
+fn limit(name: &str, counter: Counter, ceiling: u64, window_secs: u64) -> Limit {
+    Limit::new(
+        LimitId::parse(name).unwrap(),
+        counter,
+        ceiling,
+        Duration::from_secs(window_secs),
+    )
+    .unwrap()
+}
+
+/// A per-user limit on payments: 1,000 over 30 seconds.
+fn per_user() -> Limit {
+    limit("acme/erp-billing/pay", Counter::User, 1_000, 30)
+}
+
+fn key(limit: &Limit, holder: Holder) -> TotalKey {
+    TotalKey {
+        limit: limit.id().clone(),
+        holder,
+    }
+}
+
+fn coordinator_name() -> BackendName {
+    BackendName::parse("finops-coordinator").unwrap()
+}
+
+fn reconciler_name() -> BackendName {
+    BackendName::parse("reconciliation-agent").unwrap()
+}
+
+/// A reservation as the store keeps it, with the totals it is under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    keys: Vec<TotalKey>,
+    reservation: Reservation,
+}
+
+/// What the Token Service's database and its mint log hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Store {
+    trees: HashMap<Txn, (TreeRecord, u64)>,
+    lineages: HashMap<Jti, Lineage>,
+    /// The version of each running total that has been written.
+    versions: HashMap<TotalKey, u64>,
+    /// The reservations, under the operation each is for.
+    held: BTreeMap<OperationId, Held>,
+    /// The mint log: the claims, and the operation and amount reserved.
+    log: Vec<(DelegationClaims, Option<(OperationId, u64)>)>,
+    /// Whether the store serves the running totals.
+    serving: bool,
+}
+
+impl Store {
+    fn total(&self, key: &TotalKey) -> Total {
+        Total {
+            key: key.clone(),
+            version: Version(self.versions.get(key).copied().unwrap_or(0)),
+            reservations: self
+                .held
+                .values()
+                .filter(|held| held.keys.contains(key))
+                .map(|held| held.reservation.clone())
+                .collect(),
+        }
+    }
+
+    /// Closes the call of `operation` with `outcome`, as the store does when
+    /// the dispatch intent's outcome is recorded.
+    fn settle(&mut self, operation: &OperationId, outcome: Outcome) -> Option<()> {
+        let held = self.held.get_mut(operation)?;
+        held.reservation.standing = held.reservation.standing.after(outcome)?;
+        Some(())
+    }
+
+    /// The running total under `key` at `now`, worked out independently of
+    /// the crate: every reservation that is not released and was made less
+    /// than `window` before `now`, or after it.
+    fn counted(&self, key: &TotalKey, window: Duration, now: UnixMillis) -> u128 {
+        let window = i64::try_from(window.as_millis()).unwrap();
+        self.held
+            .values()
+            .filter(|held| held.keys.contains(key))
+            .map(|held| &held.reservation)
+            .filter(|r| r.standing != Standing::Released && now.0 - r.at.0 < window)
+            .map(|r| u128::from(r.amount))
+            .sum()
+    }
+
+    fn calls_made(&self, tree: &str) -> u32 {
+        self.trees[&txn(tree)].0.calls_made()
+    }
+}
+
+/// How the store answers a read of running totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// One total for each key, in the order asked.
+    AsAsked,
+    /// One total for each key, in another order.
+    Reordered,
+    /// A total missing.
+    Short,
+    /// A total no key asked for.
+    Long,
+    /// One key answered twice and another not at all.
+    Twice,
+}
+
+/// Another mint, which commits just before a commit of the mint under test.
+type Rival<'w> = Box<dyn FnOnce() + 'w>;
+
+/// One mint's access to the store, with the faults a test injects.
+struct Ports<'w> {
+    store: &'w Mutex<Store>,
+    jtis: &'w AtomicU64,
+    down: Option<Step>,
+    rivals: Vec<Rival<'w>>,
+    /// Leave out what the read may leave out: released reservations and
+    /// those made before `since`.
+    prune: bool,
+    /// Answer in a way that does not match the keys asked for.
+    answer: Answer,
+    yield_between: bool,
+    reads: u32,
+    totals_reads: u32,
+    commits: u32,
+}
+
+impl MintPorts for Ports<'_> {
+    fn read(&mut self, txn: &Txn, parent: &Jti) -> Result<Stored, Unavailable> {
+        if self.down == Some(Step::Read) {
+            return Err(Unavailable);
+        }
+        self.reads += 1;
+        let store = self.store.lock().unwrap();
+        let Some((tree, version)) = store.trees.get(txn) else {
+            return Ok(Stored::NoTree);
+        };
+        let Some(lineage) = store.lineages.get(parent) else {
+            return Ok(Stored::NoLineage);
+        };
+        Ok(Stored::Found(Snapshot {
+            tree: tree.clone(),
+            version: Version(*version),
+            lineage: lineage.clone(),
+        }))
+    }
+
+    fn read_totals(
+        &mut self,
+        keys: &[TotalKey],
+        since: UnixMillis,
+    ) -> Result<TotalsRead, Unavailable> {
+        if self.down == Some(Step::Totals) {
+            return Err(Unavailable);
+        }
+        self.totals_reads += 1;
+        let store = self.store.lock().unwrap();
+        if !store.serving {
+            return Ok(TotalsRead::NotServing);
+        }
+        let mut totals: Vec<Total> = keys.iter().map(|key| store.total(key)).collect();
+        if self.prune {
+            for total in &mut totals {
+                total
+                    .reservations
+                    .retain(|r| r.standing != Standing::Released && r.at >= since);
+            }
+        }
+        match self.answer {
+            Answer::AsAsked => {}
+            Answer::Reordered => totals.reverse(),
+            Answer::Short => {
+                totals.pop();
+            }
+            Answer::Long => totals.push(Total {
+                key: TotalKey {
+                    limit: LimitId::parse("acme/other").unwrap(),
+                    holder: Holder::Overall,
+                },
+                version: Version(0),
+                reservations: Vec::new(),
+            }),
+            Answer::Twice => {
+                let first = totals[0].clone();
+                totals.pop();
+                totals.push(first);
+            }
+        }
+        Ok(TotalsRead::Serving(totals))
+    }
+
+    fn fresh_jti(&mut self) -> Result<Jti, Unavailable> {
+        if self.down == Some(Step::Jti) {
+            return Err(Unavailable);
+        }
+        if self.yield_between {
+            std::thread::yield_now();
+        }
+        Ok(jti(self.jtis.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    fn commit(&mut self, commit: &Commit<'_>) -> Result<Committed, Unavailable> {
+        if self.down == Some(Step::Commit) {
+            return Err(Unavailable);
+        }
+        self.commits += 1;
+        if !self.rivals.is_empty() {
+            let rival = self.rivals.remove(0);
+            rival();
+        }
+        let mut store = self.store.lock().unwrap();
+        let version = store.trees.get(commit.txn).map(|(_, version)| *version);
+        if version != Some(commit.read.0) {
+            return Ok(Committed::Conflict);
+        }
+        if let Some(reserve) = &commit.reserve {
+            for (key, read) in reserve.totals {
+                if store.versions.get(key).copied().unwrap_or(0) != read.0 {
+                    return Ok(Committed::Conflict);
+                }
+            }
+        }
+        if store.lineages.contains_key(commit.lineage.jti()) {
+            return Ok(Committed::JtiTaken);
+        }
+        if let Some(reserve) = &commit.reserve
+            && store.held.contains_key(reserve.operation)
+        {
+            return Ok(Committed::OperationTaken);
+        }
+        store
+            .trees
+            .insert(commit.txn.clone(), (commit.tree.clone(), commit.read.0 + 1));
+        store
+            .lineages
+            .insert(commit.lineage.jti().clone(), commit.lineage.clone());
+        if let Some(reserve) = &commit.reserve {
+            let keys: Vec<TotalKey> = reserve.totals.iter().map(|(key, _)| key.clone()).collect();
+            let unique: BTreeSet<&TotalKey> = keys.iter().collect();
+            assert_eq!(
+                unique.len(),
+                keys.len(),
+                "a total named twice in one commit"
+            );
+            for key in &keys {
+                *store.versions.entry(key.clone()).or_insert(0) += 1;
+            }
+            store.held.insert(
+                reserve.operation.clone(),
+                Held {
+                    keys,
+                    reservation: Reservation {
+                        operation: reserve.operation.clone(),
+                        amount: reserve.amount,
+                        at: reserve.at,
+                        standing: Standing::Reserved,
+                    },
+                },
+            );
+        }
+        Ok(Committed::Stored)
+    }
+
+    fn record(&mut self, entry: &MintEntry<'_>) -> Result<(), Unavailable> {
+        if self.down == Some(Step::Record) {
+            return Err(Unavailable);
+        }
+        self.store.lock().unwrap().log.push((
+            entry.claims.clone(),
+            entry
+                .spend
+                .map(|spend| (spend.operation.clone(), spend.amount)),
+        ));
+        Ok(())
+    }
+}
+
+/// Which agent makes the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Agent {
+    /// Holds each tree's root token.
+    Coordinator,
+    /// Holds a token the coordinator delegated to it in each tree.
+    Reconciler,
+}
+
+struct Tree {
+    root: VerifiedToken,
+    delegated: VerifiedToken,
+}
+
+/// The Token Service with three trees open, in each of which the coordinator
+/// has delegated to the reconciler. Every call here is a payment through the
+/// ERP tool.
+struct World {
+    issuer: ResourceUri,
+    registry: BTreeMap<ResourceUri, (Caller, Target)>,
+    trees: HashMap<&'static str, Tree>,
+    store: Mutex<Store>,
+    jtis: AtomicU64,
+}
+
+impl World {
+    fn new() -> Self {
+        let rows = [
+            (
+                COORDINATOR,
+                "agents",
+                "finops-coordinator",
+                CalleeKind::Agent,
+                "agent:invoke",
+            ),
+            (
+                RECONCILER,
+                "agents",
+                "reconciliation-agent",
+                CalleeKind::Agent,
+                "agent:invoke",
+            ),
+            (
+                ERP,
+                "tools",
+                "erp-billing",
+                CalleeKind::ToolServer,
+                "ledger:read ledger:write",
+            ),
+        ];
+        let mut registry = BTreeMap::new();
+        let mut targets = BTreeMap::new();
+        for (i, (resource, ns, sa, kind, max)) in rows.into_iter().enumerate() {
+            let byte = u8::try_from(i).unwrap() + 1;
+            let caller = Caller {
+                spiffe_id: SpiffeId::parse(&format!("spiffe://prod.corp.example/ns/{ns}/sa/{sa}"))
+                    .unwrap(),
+                entry: Some(BackendName::parse(sa).unwrap()),
+                pod_uid: PodUid::parse(&format!("{sa}-7d9f")).unwrap(),
+                key: Some(Confirmation::SvidThumbprint(Sha256Digest::from_bytes(
+                    [byte; 32],
+                ))),
+                proof: ActorProof::AgentProven,
+            };
+            let target = Target {
+                resource: uri(resource),
+                kind,
+                policy_max: scope(max),
+                destructive: BTreeSet::new(),
+                high_assurance: false,
+                external_sink: false,
+            };
+            targets.insert(uri(resource), scope(max));
+            registry.insert(uri(resource), (caller, target));
+        }
+        let mut store = Store {
+            trees: HashMap::new(),
+            lineages: HashMap::new(),
+            versions: HashMap::new(),
+            held: BTreeMap::new(),
+            log: Vec::new(),
+            serving: true,
+        };
+        let mut roots = Vec::new();
+        for (n, (id, handle)) in TREES.into_iter().enumerate() {
+            let spec = TreeSpec {
+                txn: txn(id),
+                sub: subject(handle),
+                session_ends_at: Some(NOW.plus(Duration::from_secs(8 * 3600))),
+                lifetime: None,
+                targets: targets.clone(),
+                hop_budget: None,
+                call_budget: None,
+            };
+            let tree = TreeRecord::open(spec, NOW).unwrap();
+            let root = DelegationClaims {
+                iss: uri(ISSUER),
+                sub: subject(handle),
+                client_id: BackendName::parse("edge-gateway").unwrap(),
+                aud: uri(COORDINATOR),
+                iat: NOW.as_secs(),
+                exp: NOW.as_secs() + 60,
+                jti: Jti::parse(&format!("5a0c9e1{n}-2b7f-4d63-8e1a-3f6b2c9d8e70")).unwrap(),
+                txn: txn(id),
+                scope: scope("agent:invoke"),
+                hops_left: tree.hop_budget(),
+                pod_uid: PodUid::parse("edge-gateway-4c2a").unwrap(),
+                cnf: Confirmation::SvidThumbprint(Sha256Digest::from_bytes([0xE0; 32])),
+                act: None,
+                approval: None,
+            };
+            store
+                .lineages
+                .insert(root.jti.clone(), Lineage::root(&root).unwrap());
+            store.trees.insert(txn(id), (tree, 0));
+            let token = sign(&root, &uri(ISSUER), &working_key()).unwrap();
+            roots.push((id, verify(&token, &pinned(), NOW).unwrap()));
+        }
+        let mut world = Self {
+            issuer: uri(ISSUER),
+            registry,
+            trees: HashMap::new(),
+            store: Mutex::new(store),
+            jtis: AtomicU64::new(0x0b6e_2a51),
+        };
+        // The coordinator delegates to the reconciler in each tree. That call
+        // is under no limit.
+        for (id, root) in roots {
+            let coordinator = world.caller(COORDINATOR);
+            let issued = world
+                .exchange(
+                    &root,
+                    &coordinator,
+                    RECONCILER,
+                    "agent:invoke",
+                    &[],
+                    None,
+                    NOW,
+                )
+                .unwrap();
+            let delegated = verify(&issued.token, &pinned(), NOW).unwrap();
+            world.trees.insert(id, Tree { root, delegated });
+        }
+        world
+    }
+
+    fn ports(&self) -> Ports<'_> {
+        Ports {
+            store: &self.store,
+            jtis: &self.jtis,
+            down: None,
+            rivals: Vec::new(),
+            prune: false,
+            answer: Answer::AsAsked,
+            yield_between: false,
+            reads: 0,
+            totals_reads: 0,
+            commits: 0,
+        }
+    }
+
+    fn caller(&self, resource: &str) -> Caller {
+        self.registry[&uri(resource)].0.clone()
+    }
+
+    fn state(&self) -> Store {
+        self.store.lock().unwrap().clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exchange(
+        &self,
+        parent: &VerifiedToken,
+        caller: &Caller,
+        resource: &str,
+        scope: &str,
+        limits: &[Limit],
+        spend: Option<Spend<'_>>,
+        now: UnixMillis,
+    ) -> Result<Issued, MintError> {
+        self.exchange_with(
+            parent,
+            caller,
+            resource,
+            scope,
+            limits,
+            spend,
+            &mut self.ports(),
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exchange_with(
+        &self,
+        parent: &VerifiedToken,
+        caller: &Caller,
+        resource: &str,
+        scope: &str,
+        limits: &[Limit],
+        spend: Option<Spend<'_>>,
+        ports: &mut Ports<'_>,
+        now: UnixMillis,
+    ) -> Result<Issued, MintError> {
+        let request = ExchangeRequest {
+            resources: vec![resource.to_owned()],
+            scope: Some(scope.to_owned()),
+            lifetime: None,
+        };
+        let inputs = MintInputs {
+            issuer: &self.issuer,
+            caller,
+            audience_identity: self
+                .registry
+                .get(&parent.claims().aud)
+                .map(|(caller, _)| &caller.spiffe_id),
+            target: self.registry.get(&uri(resource)).map(|(_, target)| target),
+            taint: TaintView::Known(TaintFlags::CLEAN),
+            revoked: false,
+            limits,
+            spend,
+        };
+        mint(parent, &request, &inputs, &working_key(), ports, now)
+    }
+
+    /// A payment of `amount` through the ERP tool, by `agent` in `tree`, for
+    /// `operation`, under `limits`.
+    #[allow(clippy::too_many_arguments)]
+    fn pay_with(
+        &self,
+        tree: &str,
+        agent: Agent,
+        limits: &[Limit],
+        operation: &OperationId,
+        amount: u64,
+        ports: &mut Ports<'_>,
+        now: UnixMillis,
+    ) -> Result<Issued, MintError> {
+        let tree = &self.trees[tree];
+        let (parent, caller) = match agent {
+            Agent::Coordinator => (&tree.root, self.caller(COORDINATOR)),
+            Agent::Reconciler => (&tree.delegated, self.caller(RECONCILER)),
+        };
+        let spend = Spend { operation, amount };
+        self.exchange_with(
+            parent,
+            &caller,
+            ERP,
+            "ledger:write",
+            limits,
+            Some(spend),
+            ports,
+            now,
+        )
+    }
+
+    fn pay(
+        &self,
+        tree: &str,
+        agent: Agent,
+        limits: &[Limit],
+        operation: &OperationId,
+        amount: u64,
+        now: UnixMillis,
+    ) -> Result<Issued, MintError> {
+        self.pay_with(
+            tree,
+            agent,
+            limits,
+            operation,
+            amount,
+            &mut self.ports(),
+            now,
+        )
+    }
+
+    /// A payment by `rival` that wins the race it is put in.
+    fn rival<'w>(
+        &'w self,
+        tree: &'static str,
+        limits: &'w [Limit],
+        operation: OperationId,
+        amount: u64,
+    ) -> Rival<'w> {
+        Box::new(move || {
+            self.pay(tree, Agent::Coordinator, limits, &operation, amount, NOW)
+                .unwrap();
+        })
+    }
+}
+
+/// A signer whose key manager does not answer.
+struct Down(&'static SigningKey);
+
+impl Signer for Down {
+    fn algorithm(&self) -> SignatureAlgorithm {
+        self.0.algorithm()
+    }
+
+    fn key_id(&self) -> KeyId {
+        self.0.key_id()
+    }
+
+    fn public_key(&self) -> PublicKey {
+        self.0.public_key()
+    }
+
+    fn sign(&self, _message: &[u8]) -> Result<Vec<u8>, SignError> {
+        Err(SignError::Unavailable)
+    }
+}
+
+/// Asserts that `result` is a refusal for being over a limit of `counter`,
+/// which the caller is told as a throttle.
+fn over(result: Result<Issued, MintError>, counter: Counter) {
+    let error = result.unwrap_err();
+    assert_eq!(error, MintError::OverLimit(counter));
+    assert_eq!(error.reason(), Reason::BudgetExhausted);
+    assert_eq!(error.reason().kind(), ReasonKind::Throttled);
+    assert!(!error.is_outage());
+}
+
+// ---------------------------------------------------------------------------
+// A call under limits that fits.
+
+#[test]
+fn a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves() {
+    let world = World::new();
+    let limits = [
+        per_user(),
+        limit("acme/erp-billing/pay", Counter::Agent, 1_000, 30),
+        limit("acme/payments", Counter::Overall, 5_000, 30),
+    ];
+    let before = world.state();
+    let mut ports = world.ports();
+    let issued = world
+        .pay_with(
+            ALICE_1,
+            Agent::Coordinator,
+            &limits,
+            &op(1),
+            600,
+            &mut ports,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(issued.attempts, 1);
+    assert_eq!((ports.reads, ports.totals_reads, ports.commits), (1, 1, 1));
+    assert!(verify(&issued.token, &pinned(), NOW).is_ok());
+
+    // One reservation, under the three totals the limits keep for the call,
+    // each now at its next version.
+    let store = world.state();
+    let keys = vec![
+        key(&limits[0], Holder::User(alice())),
+        key(&limits[1], Holder::Agent(coordinator_name())),
+        key(&limits[2], Holder::Overall),
+    ];
+    assert_eq!(
+        store.held,
+        BTreeMap::from([(
+            op(1),
+            Held {
+                keys: keys.clone(),
+                reservation: Reservation {
+                    operation: op(1),
+                    amount: 600,
+                    at: NOW,
+                    standing: Standing::Reserved,
+                },
+            },
+        )])
+    );
+    for key in &keys {
+        assert_eq!(store.versions[key], 1);
+    }
+
+    // The same commit charged the tree, and the mint log names what was
+    // reserved.
+    assert_eq!(store.calls_made(ALICE_1), before.calls_made(ALICE_1) + 1);
+    assert_eq!(
+        store.log.last(),
+        Some(&(issued.claims.clone(), Some((op(1), 600))))
+    );
+
+    // The running total an approver's page shows.
+    assert_eq!(
+        limits[0].running_total(&store.total(&keys[0]), NOW),
+        Some(600)
+    );
+}
+
+#[test]
+fn each_of_the_three_counters_stops_the_call_that_would_take_it_over_its_ceiling() {
+    use Agent::{Coordinator, Reconciler};
+
+    // Per user: Alice's total spans her agents and her trees; Bob's is his
+    // own.
+    let world = World::new();
+    let limits = [per_user()];
+    world
+        .pay(ALICE_1, Coordinator, &limits, &op(1), 600, NOW)
+        .unwrap();
+    let before = world.state();
+    over(
+        world.pay(ALICE_2, Reconciler, &limits, &op(2), 600, NOW),
+        Counter::User,
+    );
+    assert_eq!(world.state(), before, "a refused call writes nothing");
+    world
+        .pay(BOB_1, Coordinator, &limits, &op(3), 600, NOW)
+        .unwrap();
+
+    // Per agent: the coordinator's total spans the users it pays for; the
+    // reconciler's is its own.
+    let world = World::new();
+    let limits = [limit("acme/erp-billing/pay", Counter::Agent, 1_000, 30)];
+    world
+        .pay(ALICE_1, Coordinator, &limits, &op(1), 600, NOW)
+        .unwrap();
+    let before = world.state();
+    over(
+        world.pay(BOB_1, Coordinator, &limits, &op(2), 600, NOW),
+        Counter::Agent,
+    );
+    assert_eq!(world.state(), before);
+    world
+        .pay(ALICE_2, Reconciler, &limits, &op(3), 600, NOW)
+        .unwrap();
+
+    // Overall: every call under the limit, whoever makes it. A call that
+    // brings the total exactly to the ceiling fits.
+    let world = World::new();
+    let limits = [limit("acme/payments", Counter::Overall, 1_000, 30)];
+    world
+        .pay(ALICE_1, Coordinator, &limits, &op(1), 600, NOW)
+        .unwrap();
+    let before = world.state();
+    over(
+        world.pay(BOB_1, Reconciler, &limits, &op(2), 600, NOW),
+        Counter::Overall,
+    );
+    assert_eq!(world.state(), before);
+    world
+        .pay(BOB_1, Reconciler, &limits, &op(3), 400, NOW)
+        .unwrap();
+    over(
+        world.pay(ALICE_2, Coordinator, &limits, &op(4), 1, NOW),
+        Counter::Overall,
+    );
+}
+
+#[test]
+fn a_ceiling_of_zero_refuses_every_call_under_it() {
+    let world = World::new();
+    let limits = [limit("acme/frozen", Counter::User, 0, 30)];
+    over(
+        world.pay(ALICE_1, Agent::Coordinator, &limits, &op(1), 1, NOW),
+        Counter::User,
+    );
+    assert!(world.state().held.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// What counts, and for how long.
+
+#[test]
+fn the_running_total_slides_with_the_window() {
+    let world = World::new();
+    let limits = [per_user()];
+    world
+        .pay(ALICE_1, Agent::Coordinator, &limits, &op(1), 600, NOW)
+        .unwrap();
+
+    // Just inside the 30 seconds the first payment still counts; at 30
+    // seconds it no longer does.
+    over(
+        world.pay(
+            ALICE_2,
+            Agent::Coordinator,
+            &limits,
+            &op(2),
+            600,
+            at(29_999),
+        ),
+        Counter::User,
+    );
+    world
+        .pay(
+            ALICE_2,
+            Agent::Coordinator,
+            &limits,
+            &op(3),
+            600,
+            at(30_000),
+        )
+        .unwrap();
+    let store = world.state();
+    let alice = key(&limits[0], Holder::User(alice()));
+    assert_eq!(
+        limits[0].running_total(&store.total(&alice), at(30_000)),
+        Some(600)
+    );
+    assert_eq!(
+        limits[0].running_total(&store.total(&alice), at(29_999)),
+        Some(1_200)
+    );
+}
+
+#[test]
+fn a_reservation_stamped_after_the_check_still_counts() {
+    // A clock set back makes a later check see an earlier reservation in its
+    // future. It counts.
+    let world = World::new();
+    let limits = [per_user()];
+    world
+        .pay(
+            ALICE_1,
+            Agent::Coordinator,
+            &limits,
+            &op(1),
+            600,
+            at(20_000),
+        )
+        .unwrap();
+    over(
+        world.pay(
+            ALICE_2,
+            Agent::Coordinator,
+            &limits,
+            &op(2),
+            600,
+            at(10_000),
+        ),
+        Counter::User,
+    );
+}
+
+#[test]
+fn a_store_that_leaves_out_what_it_may_still_gives_the_whole_total() {
+    // The read names the earliest time any of the limits reaches back to.
+    // A store that drops every reservation made before it still returns
+    // the one the longer window counts.
+    let world = World::new();
+    let limits = [
+        per_user(),
+        limit("acme/erp-billing/pay", Counter::Agent, 1_000, 10),
+    ];
+    world
+        .pay(ALICE_1, Agent::Coordinator, &limits, &op(1), 600, NOW)
+        .unwrap();
+    let mut ports = world.ports();
+    ports.prune = true;
+    let result = world.pay_with(
+        ALICE_2,
+        Agent::Reconciler,
+        &limits,
+        &op(2),
+        600,
+        &mut ports,
+        at(20_000),
+    );
+    over(result, Counter::User);
+}
+
+#[test]
+fn a_reservation_counts_until_its_calls_outcome_releases_it() {
+    let cases = [
+        (Outcome::Committed, false),
+        (Outcome::Unknown, false),
+        (Outcome::Rejected, true),
+        (Outcome::NotSent, true),
+    ];
+    for prune in [false, true] {
+        for (outcome, released) in cases {
+            let world = World::new();
+            let limits = [per_user()];
+            world
+                .pay(ALICE_1, Agent::Coordinator, &limits, &op(1), 600, NOW)
+                .unwrap();
+            world.store.lock().unwrap().settle(&op(1), outcome).unwrap();
+            let mut ports = world.ports();
+            ports.prune = prune;
+            let result = world.pay_with(
+                ALICE_2,
+                Agent::Coordinator,
+                &limits,
+                &op(2),
+                600,
+                &mut ports,
+                NOW,
+            );
+            if released {
+                assert!(result.is_ok(), "{outcome:?}: {result:?}");
+            } else {
+                over(result, Counter::User);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_outcome_that_contradicts_the_record_changes_nothing() {
+    use Outcome::{Committed, NotSent, Rejected, Unknown};
+    let expected = [
+        (
+            Standing::Reserved,
+            [
+                Some(Standing::Committed),
+                Some(Standing::Released),
+                Some(Standing::Released),
+                Some(Standing::Unknown),
+            ],
+        ),
+        (
+            Standing::Unknown,
+            [
+                Some(Standing::Committed),
+                Some(Standing::Released),
+                None,
+                Some(Standing::Unknown),
+            ],
+        ),
+        (
+            Standing::Committed,
+            [Some(Standing::Committed), None, None, None],
+        ),
+        (
+            Standing::Released,
+            [
+                None,
+                Some(Standing::Released),
+                Some(Standing::Released),
+                None,
+            ],
+        ),
+    ];
+    for (standing, after) in expected {
+        assert_eq!(
+            [Committed, Rejected, NotSent, Unknown].map(|outcome| standing.after(outcome)),
+            after,
+            "{standing:?}"
+        );
+    }
+    assert_eq!(
+        [
+            Standing::Reserved,
+            Standing::Unknown,
+            Standing::Committed,
+            Standing::Released
+        ]
+        .map(Standing::counts),
+        [true, true, true, false]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Two calls that each fit alone and not together.
+
+#[test]
+fn a_call_that_loses_the_race_through_another_tree_decides_again_on_what_the_winner_left() {
+    // Alice pays 600 in one tree while another 600 commits in her other
+    // tree between this mint's read and its commit. The two trees' records
+    // do not conflict; her running total does, so the mint reads again and
+    // is refused.
+    let world = World::new();
+    let limits = [per_user()];
+    let mut ports = world.ports();
+    ports.rivals.push(world.rival(ALICE_2, &limits, op(2), 600));
+    let result = world.pay_with(
+        ALICE_1,
+        Agent::Coordinator,
+        &limits,
+        &op(1),
+        600,
+        &mut ports,
+        NOW,
+    );
+    over(result, Counter::User);
+    assert_eq!((ports.reads, ports.totals_reads, ports.commits), (2, 2, 1));
+
+    let store = world.state();
+    assert_eq!(store.held.keys().collect::<Vec<_>>(), vec![&op(2)]);
+    let alice = key(&limits[0], Holder::User(alice()));
+    assert_eq!(store.counted(&alice, limits[0].window(), NOW), 600);
+    assert_eq!(store.calls_made(ALICE_1), 1, "only the delegation");
+}
+
+#[test]
+fn concurrent_calls_through_two_trees_never_both_mint_past_the_ceiling() {
+    // The specification's case: a limit of 1,000 and two concurrent calls of
+    // 600 through two nodes. Exactly one mints.
+    for round in 0..64 {
+        let world = World::new();
+        let limits = [per_user()];
+        let barrier = Barrier::new(2);
+        let results: Vec<Result<Issued, MintError>> = std::thread::scope(|s| {
+            let handles: Vec<_> = [(ALICE_1, 1), (ALICE_2, 2)]
+                .into_iter()
+                .map(|(tree, n)| {
+                    let (world, limits, barrier) = (&world, &limits, &barrier);
+                    s.spawn(move || {
+                        let mut ports = world.ports();
+                        ports.yield_between = true;
+                        barrier.wait();
+                        world.pay_with(
+                            tree,
+                            Agent::Coordinator,
+                            limits,
+                            &op(n),
+                            600,
+                            &mut ports,
+                            NOW,
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let minted = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(minted, 1, "round {round}: {results:?}");
+        for result in results {
+            if let Err(error) = result {
+                assert_eq!(error, MintError::OverLimit(Counter::User), "round {round}");
+            }
+        }
+        let alice = key(&limits[0], Holder::User(alice()));
+        assert_eq!(world.state().counted(&alice, limits[0].window(), NOW), 600);
+    }
+}
+
+#[test]
+fn many_concurrent_calls_never_take_a_total_over_its_ceiling() {
+    let world = World::new();
+    let limits = [per_user()];
+    let barrier = Barrier::new(8);
+    let results: Vec<Result<Issued, MintError>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8_u8)
+            .map(|n| {
+                let tree = if n % 2 == 0 { ALICE_1 } else { ALICE_2 };
+                let (world, limits, barrier) = (&world, &limits, &barrier);
+                s.spawn(move || {
+                    let mut ports = world.ports();
+                    ports.yield_between = true;
+                    barrier.wait();
+                    world.pay_with(
+                        tree,
+                        Agent::Coordinator,
+                        limits,
+                        &op(n),
+                        300,
+                        &mut ports,
+                        NOW,
+                    )
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let minted = results.iter().filter(|r| r.is_ok()).count();
+    assert!((1..=3).contains(&minted), "{results:?}");
+    for error in results.iter().filter_map(|r| r.as_ref().err()) {
+        assert!(
+            matches!(
+                error,
+                MintError::OverLimit(Counter::User) | MintError::Contended
+            ),
+            "{error:?}"
+        );
+    }
+    let store = world.state();
+    let alice = key(&limits[0], Holder::User(alice()));
+    assert_eq!(
+        store.counted(&alice, limits[0].window(), NOW),
+        300 * minted as u128
+    );
+    assert_eq!(store.held.len(), minted);
+}
+
+// ---------------------------------------------------------------------------
+// A call that is refused, or cannot finish, reserves nothing.
+
+#[test]
+fn a_failure_after_the_check_and_before_the_commit_reserves_nothing() {
+    let limits = [per_user()];
+
+    // The key manager does not answer once the totals have been read.
+    let world = World::new();
+    let before = world.state();
+    let down = Down(signing_key());
+    let key = WorkingKey::uncertified(&down).unwrap();
+    let tree = &world.trees[ALICE_1];
+    let mut ports = world.ports();
+    let request = ExchangeRequest {
+        resources: vec![ERP.to_owned()],
+        scope: Some("ledger:write".to_owned()),
+        lifetime: None,
+    };
+    let coordinator = world.caller(COORDINATOR);
+    let inputs = MintInputs {
+        issuer: &world.issuer,
+        caller: &coordinator,
+        audience_identity: Some(&coordinator.spiffe_id),
+        target: Some(&world.registry[&uri(ERP)].1),
+        taint: TaintView::Known(TaintFlags::CLEAN),
+        revoked: false,
+        limits: &limits,
+        spend: Some(Spend {
+            operation: &op(1),
+            amount: 600,
+        }),
+    };
+    let error = mint(&tree.root, &request, &inputs, &key, &mut ports, NOW).unwrap_err();
+    assert!(matches!(error, MintError::KeyUnavailable(_)), "{error:?}");
+    assert_eq!(ports.totals_reads, 1);
+    assert_eq!(ports.commits, 0);
+    assert_eq!(world.state(), before);
+
+    // The commit does not answer. This store stored nothing; a real one may
+    // have stored all of it, and the reservation then counts until the
+    // dispatch intent is closed as not sent.
+    let world = World::new();
+    let before = world.state();
+    let mut ports = world.ports();
+    ports.down = Some(Step::Commit);
+    let result = world.pay_with(
+        ALICE_1,
+        Agent::Coordinator,
+        &limits,
+        &op(1),
+        600,
+        &mut ports,
+        NOW,
+    );
+    assert_eq!(result.unwrap_err(), MintError::Unavailable(Step::Commit));
+    assert_eq!(world.state(), before);
+
+    // Every attempt loses its race: nothing of this call is reserved.
+    let world = World::new();
+    let big = [limit("acme/erp-billing/pay", Counter::User, 1_000_000, 30)];
+    let mut ports = world.ports();
+    for n in 0..3 {
+        ports.rivals.push(world.rival(ALICE_2, &big, op(10 + n), 1));
+    }
+    let result = world.pay_with(
+        ALICE_1,
+        Agent::Coordinator,
+        &big,
+        &op(1),
+        600,
+        &mut ports,
+        NOW,
+    );
+    assert_eq!(result.unwrap_err(), MintError::Contended);
+    let store = world.state();
+    assert!(!store.held.contains_key(&op(1)));
+    assert_eq!(store.held.len(), 3);
+
+    // The mint log does not answer after the commit: the reservation is
+    // made and no token leaves. It counts until the call is closed as not
+    // sent, which fails closed.
+    let world = World::new();
+    let mut ports = world.ports();
+    ports.down = Some(Step::Record);
+    let result = world.pay_with(
+        ALICE_1,
+        Agent::Coordinator,
+        &limits,
+        &op(1),
+        600,
+        &mut ports,
+        NOW,
+    );
+    assert_eq!(result.unwrap_err(), MintError::Unavailable(Step::Record));
+    over(
+        world.pay(ALICE_2, Agent::Coordinator, &limits, &op(2), 600, NOW),
+        Counter::User,
+    );
+    world
+        .store
+        .lock()
+        .unwrap()
+        .settle(&op(1), Outcome::NotSent)
+        .unwrap();
+    world
+        .pay(ALICE_2, Agent::Coordinator, &limits, &op(3), 600, NOW)
+        .unwrap();
+}
+
+#[test]
+fn a_call_that_cannot_be_reserved_is_refused_before_any_read() {
+    let world = World::new();
+    let before = world.state();
+    let tree = &world.trees[ALICE_1];
+    let coordinator = world.caller(COORDINATOR);
+    let limits = [per_user()];
+    let operation = op(1);
+    let many: Vec<Limit> = (0..=MAX_LIMITS)
+        .map(|n| limit(&format!("acme/limit-{n}"), Counter::User, 1_000, 30))
+        .collect();
+    let cases: [(&[Limit], Option<Spend<'_>>); 3] = [
+        // No amount for a call under a limit.
+        (&limits, None),
+        // An amount of nothing, which is how an unreadable one would look.
+        (
+            &limits,
+            Some(Spend {
+                operation: &operation,
+                amount: 0,
+            }),
+        ),
+        // More limits than one call may be under.
+        (
+            &many,
+            Some(Spend {
+                operation: &operation,
+                amount: 1,
+            }),
+        ),
+    ];
+    for (limits, spend) in cases {
+        let mut ports = world.ports();
+        let result = world.exchange_with(
+            &tree.root,
+            &coordinator,
+            ERP,
+            "ledger:write",
+            limits,
+            spend,
+            &mut ports,
+            NOW,
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error, MintError::Unreservable);
+        assert_eq!(error.reason(), Reason::PolicyError);
+        assert_eq!((ports.reads, ports.totals_reads, ports.commits), (0, 0, 0));
+    }
+    assert_eq!(world.state(), before);
+
+    // As many limits as one call may be under is fine.
+    let most = &many[..MAX_LIMITS];
+    world
+        .pay(ALICE_1, Agent::Coordinator, most, &operation, 1, NOW)
+        .unwrap();
+}
+
+#[test]
+fn an_operation_reserves_once() {
+    let world = World::new();
+    let limits = [per_user()];
+    world
+        .pay(ALICE_1, Agent::Coordinator, &limits, &op(1), 600, NOW)
+        .unwrap();
+    let before = world.state();
+    let error = world
+        .pay(ALICE_2, Agent::Coordinator, &limits, &op(1), 100, NOW)
+        .unwrap_err();
+    assert_eq!(error, MintError::OperationReused);
+    assert_eq!(error.reason(), Reason::PolicyError);
+    assert_eq!(world.state(), before);
+}
+
+#[test]
+fn a_store_that_cannot_answer_for_its_totals_reserves_nothing() {
+    let limits = [
+        per_user(),
+        limit("acme/erp-billing/pay", Counter::Agent, 1_000, 30),
+    ];
+    let faults = [
+        ("not serving", None, Answer::AsAsked),
+        ("down", Some(Step::Totals), Answer::AsAsked),
+        ("short", None, Answer::Short),
+        ("long", None, Answer::Long),
+        ("twice", None, Answer::Twice),
+    ];
+    for (fault, down, answer) in faults {
+        // Alice has spent 900 already, so a call of 600 would be over her
+        // limit. An answer that is not one is still an outage, never that
+        // refusal.
+        let world = World::new();
+        world
+            .pay(ALICE_2, Agent::Coordinator, &limits, &op(9), 900, NOW)
+            .unwrap();
+        world.store.lock().unwrap().serving = fault != "not serving";
+        let before = world.state();
+        let mut ports = world.ports();
+        ports.down = down;
+        ports.answer = answer;
+        let result = world.pay_with(
+            ALICE_1,
+            Agent::Coordinator,
+            &limits,
+            &op(1),
+            600,
+            &mut ports,
+            NOW,
+        );
+        let error = result.unwrap_err();
+        let expected = if fault == "not serving" {
+            MintError::TotalsNotServing
+        } else {
+            MintError::Unavailable(Step::Totals)
+        };
+        assert_eq!(error, expected, "{fault}");
+        assert_eq!(error.reason(), Reason::DependencyUnavailable, "{fault}");
+        assert!(error.is_outage(), "{fault}");
+        assert_eq!(ports.commits, 0, "{fault}");
+        assert_eq!(world.state(), before, "{fault}");
+    }
+}
+
+#[test]
+fn each_total_is_matched_to_its_limit_by_key_and_not_by_place() {
+    // Bob has spent 900 through the reconciler; the coordinator has spent
+    // nothing. Read in the other order, Bob's total must still meet the
+    // per-user limit, not the per-agent one.
+    let limits = [
+        per_user(),
+        limit("acme/erp-billing/pay", Counter::Agent, 1_000, 30),
+    ];
+    let world = World::new();
+    world
+        .pay(BOB_1, Agent::Reconciler, &limits, &op(1), 900, NOW)
+        .unwrap();
+    let mut ports = world.ports();
+    ports.answer = Answer::Reordered;
+    let result = world.pay_with(
+        BOB_1,
+        Agent::Coordinator,
+        &limits,
+        &op(2),
+        200,
+        &mut ports,
+        NOW,
+    );
+    over(result, Counter::User);
+    let mut ports = world.ports();
+    ports.answer = Answer::Reordered;
+    world
+        .pay_with(
+            BOB_1,
+            Agent::Coordinator,
+            &limits,
+            &op(3),
+            100,
+            &mut ports,
+            NOW,
+        )
+        .unwrap();
+}
+
+#[test]
+fn limits_with_one_name_and_counter_share_one_total_and_the_lowest_ceiling_binds() {
+    let world = World::new();
+    let limits = [
+        per_user(),
+        limit("acme/erp-billing/pay", Counter::User, 500, 30),
+    ];
+    over(
+        world.pay(ALICE_1, Agent::Coordinator, &limits, &op(1), 600, NOW),
+        Counter::User,
+    );
+    world
+        .pay(ALICE_1, Agent::Coordinator, &limits, &op(2), 400, NOW)
+        .unwrap();
+    let store = world.state();
+    assert_eq!(
+        store.held[&op(2)].keys,
+        vec![key(&limits[0], Holder::User(alice()))]
+    );
+}
+
+#[test]
+fn a_sum_that_does_not_fit_is_over_any_ceiling() {
+    let limits = [limit("acme/erp-billing/pay", Counter::User, u64::MAX, 30)];
+
+    // The call's own amount does not fit on top of the total.
+    let world = World::new();
+    world
+        .pay(
+            ALICE_1,
+            Agent::Coordinator,
+            &limits,
+            &op(1),
+            u64::MAX - 10,
+            NOW,
+        )
+        .unwrap();
+    over(
+        world.pay(ALICE_2, Agent::Coordinator, &limits, &op(2), 100, NOW),
+        Counter::User,
+    );
+    world
+        .pay(ALICE_2, Agent::Coordinator, &limits, &op(3), 10, NOW)
+        .unwrap();
+
+    // The reservations already kept do not fit together, as in a store
+    // that was rebuilt wrongly.
+    let world = World::new();
+    let alice = key(&limits[0], Holder::User(alice()));
+    {
+        let mut store = world.store.lock().unwrap();
+        for n in 1..=2 {
+            store.held.insert(
+                op(n),
+                Held {
+                    keys: vec![alice.clone()],
+                    reservation: Reservation {
+                        operation: op(n),
+                        amount: u64::MAX / 2 + 1,
+                        at: NOW,
+                        standing: Standing::Committed,
+                    },
+                },
+            );
+        }
+    }
+    assert_eq!(
+        limits[0].running_total(&world.state().total(&alice), NOW),
+        None
+    );
+    over(
+        world.pay(ALICE_1, Agent::Coordinator, &limits, &op(3), 1, NOW),
+        Counter::User,
+    );
+}
+
+#[test]
+fn a_limit_needs_a_name_and_a_window() {
+    for bad in ["", "acme payments", "acme/\u{e9}", &"a".repeat(129)] {
+        assert_eq!(LimitId::parse(bad), Err(LimitError::InvalidId), "{bad:?}");
+    }
+    assert_eq!(
+        LimitId::parse(&"a".repeat(128)).unwrap().as_str().len(),
+        128
+    );
+    assert_eq!(
+        Limit::new(
+            LimitId::parse("acme/pay").unwrap(),
+            Counter::User,
+            1_000,
+            Duration::ZERO
+        ),
+        Err(LimitError::EmptyWindow)
+    );
+    let one = Limit::new(
+        LimitId::parse("acme/pay").unwrap(),
+        Counter::Agent,
+        7,
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            one.id().as_str(),
+            one.counter(),
+            one.ceiling(),
+            one.window()
+        ),
+        ("acme/pay", Counter::Agent, 7, Duration::from_millis(1))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Any sequence of calls and outcomes.
+
+#[derive(Debug, Clone)]
+enum Action {
+    Pay {
+        tree: usize,
+        reconciler: bool,
+        amount: u64,
+        later_ms: u16,
+    },
+    Settle {
+        which: usize,
+        outcome: usize,
+    },
+}
+
+fn action() -> impl Strategy<Value = Action> {
+    prop_oneof![
+        3 => (0..3_usize, any::<bool>(), 1..700_u64, 0..1_500_u16).prop_map(
+            |(tree, reconciler, amount, later_ms)| Action::Pay { tree, reconciler, amount, later_ms }
+        ),
+        1 => (0..32_usize, 0..4_usize).prop_map(|(which, outcome)| Action::Settle { which, outcome }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Whatever the sequence, the mint admits a call exactly when an
+    /// independent sum says it fits under every limit, a refused call writes
+    /// nothing, and no running total is ever over its ceiling.
+    #[test]
+    fn no_sequence_of_calls_takes_a_total_over_its_ceiling(
+        actions in proptest::collection::vec(action(), 1..28)
+    ) {
+        let world = World::new();
+        let limits = [
+            limit("acme/erp-billing/pay", Counter::User, 1_000, 12),
+            limit("acme/erp-billing/pay", Counter::Agent, 1_500, 12),
+            limit("acme/payments", Counter::Overall, 2_500, 12),
+        ];
+        let trees = [ALICE_1, ALICE_2, BOB_1];
+        let outcomes = [Outcome::Committed, Outcome::Rejected, Outcome::NotSent, Outcome::Unknown];
+        let mut now = NOW;
+        let mut made: Vec<OperationId> = Vec::new();
+        for (n, action) in actions.into_iter().enumerate() {
+            match action {
+                Action::Pay { tree, reconciler, amount, later_ms } => {
+                    now = UnixMillis(now.0 + i64::from(later_ms));
+                    let operation = op(u8::try_from(n).unwrap() + 1);
+                    let (agent, agent_name) = if reconciler {
+                        (Agent::Reconciler, reconciler_name())
+                    } else {
+                        (Agent::Coordinator, coordinator_name())
+                    };
+                    let user = if trees[tree] == BOB_1 { bob() } else { alice() };
+                    let before = world.state();
+                    let fits = limits.iter().all(|limit| {
+                        let holder = match limit.counter() {
+                            Counter::User => Holder::User(user.clone()),
+                            Counter::Agent => Holder::Agent(agent_name.clone()),
+                            Counter::Overall => Holder::Overall,
+                        };
+                        before.counted(&key(limit, holder), limit.window(), now)
+                            + u128::from(amount)
+                            <= u128::from(limit.ceiling())
+                    });
+                    let result = world.pay(trees[tree], agent, &limits, &operation, amount, now);
+                    prop_assert_eq!(result.is_ok(), fits, "{:?}", result);
+                    if result.is_ok() {
+                        made.push(operation);
+                    } else {
+                        prop_assert!(matches!(result, Err(MintError::OverLimit(_))));
+                        prop_assert_eq!(world.state(), before);
+                    }
+                }
+                Action::Settle { which, outcome } => {
+                    if let Some(operation) = made.get(which) {
+                        let mut store = world.store.lock().unwrap();
+                        let standing = store.held[operation].reservation.standing;
+                        let settled = store.settle(operation, outcomes[outcome]);
+                        prop_assert_eq!(settled.is_some(), standing.after(outcomes[outcome]).is_some());
+                    }
+                }
+            }
+            let store = world.state();
+            for limit in &limits {
+                let holders = match limit.counter() {
+                    Counter::User => vec![Holder::User(alice()), Holder::User(bob())],
+                    Counter::Agent => vec![
+                        Holder::Agent(coordinator_name()),
+                        Holder::Agent(reconciler_name()),
+                    ],
+                    Counter::Overall => vec![Holder::Overall],
+                };
+                for holder in holders {
+                    prop_assert!(
+                        store.counted(&key(limit, holder), limit.window(), now)
+                            <= u128::from(limit.ceiling())
+                    );
+                }
+            }
+        }
+    }
+}

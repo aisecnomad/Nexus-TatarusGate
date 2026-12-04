@@ -123,8 +123,8 @@ evidence:
     not_shown: >
       An exchange at a hop of a running system: there is no Token Service and no enforcement point.
       `mint` is called directly, and the mint log is an in-memory list in the test, not the Receipt
-      WAL. The entry carries no operation ID, which the Receipt WAL's `MintRecord` has and the
-      Audit Ledger joins on.
+      WAL. The entry carries an operation ID only for a call under a cumulative limit; the Receipt
+      WAL's `MintRecord` has one for every call, and the Audit Ledger joins on it.
 
   - requirement: ARCH-259
     covers: partial
@@ -309,6 +309,49 @@ evidence:
       by it; this is the function it would call. The differential run of 645,388 inputs against the Go
       package is a script run by hand (`tools/differential`), not a named test, so it is not listed.
       The fixtures were not re-fetched from the source in this session.
+
+  - requirement: LIFE-087
+    covers: partial
+    tests:
+      - tatarus-token::running_totals::concurrent_calls_through_two_trees_never_both_mint_past_the_ceiling
+      - tatarus-token::running_totals::a_call_that_loses_the_race_through_another_tree_decides_again_on_what_the_winner_left
+      - tatarus-token::running_totals::many_concurrent_calls_never_take_a_total_over_its_ceiling
+      - tatarus-token::running_totals::a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves
+    shows: >
+      With a ceiling of 1,000 on one user's running total, two threads mint calls of 600 at once against
+      one shared store, for 64 rounds. In every round exactly one mint succeeds and the total holds 600.
+      The two calls come through two of the user's trees, so the tree's own record does not order them;
+      only the total's version does. A call that loses the race reads again and decides on what the
+      winner left. With many threads under several limits, no total ever passes its ceiling. A call
+      that is admitted is reserved under every running total it is under, in the same commit as the
+      tree's record, before its token leaves.
+    not_shown: >
+      Two nodes: the threads share one in-memory store, standing in for the Token Service's PostgreSQL
+      database, which is not built, and there is no Token Service. Which limits a call is under, and
+      its amount, are inputs to `mint`; the mapping from the Registry's and policy's limits, and reading
+      the amount from the canonical request, are not built. One cluster only: a store that is not the
+      tenant's home answers 503, and the share of a ceiling divided by `activeClusterCount` is not built.
+
+  - requirement: LIFE-089
+    covers: partial
+    tests:
+      - tatarus-token::running_totals::a_failure_after_the_check_and_before_the_commit_reserves_nothing
+      - tatarus-token::running_totals::a_store_that_cannot_answer_for_its_totals_reserves_nothing
+      - tatarus-token::running_totals::an_operation_reserves_once
+    shows: >
+      The reservation and the mint are one commit. The store records the tree's charge, the child's
+      lineage record and the reservation under every running total together, on the condition that none
+      of what was read has changed, or it records nothing. When the key manager fails after the limits
+      are checked and before the commit, no token leaves, nothing is committed, and the tree and every
+      running total are as they were. A store that cannot answer for its totals (down, not serving, or
+      answering with too few, too many or repeated totals) refuses the call before anything is written,
+      and an operation that has reserved once cannot reserve again.
+    not_shown: >
+      The approval half. `mint` refuses every call that needs an approval, because verifying the
+      approval signatures and the taint watermark at the mint, and redeeming an approval, are not
+      built. So "the approval is still unredeemed" and "redeem one approval concurrently from two
+      nodes" are not tested. The transaction is the test's in-memory store; the PostgreSQL adapter is
+      not built.
 
   - requirement: LIFE-114
     covers: partial
@@ -1357,6 +1400,29 @@ evidence:
       That tier 2 means a partner: nothing in the code distinguishes tier 2 from tier 3 beyond the
       lint, which (read, not tested here) treats them alike; the names are in a doc comment. What a policy does with a tier is
       not shown here (the policy crate's use of it was not read for this entry).
+
+  - requirement: POL-084
+    covers: partial
+    tests:
+      - tatarus-token::running_totals::each_of_the_three_counters_stops_the_call_that_would_take_it_over_its_ceiling
+      - tatarus-token::running_totals::the_running_total_slides_with_the_window
+      - tatarus-token::running_totals::a_reservation_counts_until_its_calls_outcome_releases_it
+      - tatarus-token::running_totals::a_sum_that_does_not_fit_is_over_any_ceiling
+      - tatarus-token::running_totals::no_sequence_of_calls_takes_a_total_over_its_ceiling
+    shows: >
+      A limit is kept per user, per agent or overall, each over its own sliding window. For each of the
+      three, calls that each fit pass until the next would take the running total over its ceiling; that
+      call is refused as `budget_exhausted` and reserves nothing. A reservation stops counting once its
+      window has passed. Only a `rejected` or `not_sent` outcome releases a reservation;
+      `outcome_unknown` and `committed` keep it counting. A sum that does not fit in 64 bits is over any
+      ceiling. Over generated sequences of calls, outcomes and clock steps, the mint admits exactly the
+      calls an independent model admits, and no total passes its ceiling.
+    not_shown: >
+      Which calls are financial transactions, and their limits: the Registry records one ceiling per
+      tool, and policy's limits are not mapped to `Limit`s, so `mint` takes the limits and the amount as
+      inputs (question Q1 on the ledger). The per-call limit is policy's, at gate 5, and is not here.
+      The store that keeps the totals is the test's; the PostgreSQL adapter and the receipt path that
+      settles outcomes through `Standing::after` are not built.
 
   - requirement: APR-079
     covers: full
