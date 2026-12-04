@@ -304,9 +304,11 @@ mod tests {
         let inner =
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a","name":"b"}}"#;
         assert_eq!(refused(inner), RequestError::NotStrictJson);
-        // A duplicate hidden behind an escape is still a duplicate.
-        let escaped = r#"{"jsonrpc":"2.0","id":1,"method":"a","method":"b"}"#;
+        // A duplicate hidden behind an escape is still a duplicate: `\u006d` is `m`.
+        let escaped = r#"{"jsonrpc":"2.0","id":1,"method":"a","\u006dethod":"b"}"#;
         assert_eq!(refused(escaped), RequestError::NotStrictJson);
+        let escaped_inner = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a","\u006eame":"b"}}"#;
+        assert_eq!(refused(escaped_inner), RequestError::NotStrictJson);
     }
 
     #[test]
