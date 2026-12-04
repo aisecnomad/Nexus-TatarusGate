@@ -29,7 +29,7 @@ class SecurityPolicy(unittest.TestCase):
             if rule["type"] == "required_status_checks"
             for check in rule["parameters"]["required_status_checks"]
         ]
-        self.assertIn("Verified CI", contexts)
+        self.assertIn("verified", contexts)
 
 
 if __name__ == "__main__":
