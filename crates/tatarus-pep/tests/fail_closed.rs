@@ -21,8 +21,9 @@ use std::time::Duration;
 
 use common::{
     ALL_STATES, FAILURES, ORDER, OTHER_TRACE, PAYLOAD, RESERVATION, Script, TOKEN, allow, call,
-    copy_in, dangerous_tool, echo, edge_user, every_target, facts, forward_to, harmless_tool,
-    not_echo, operation, ordinary_call, other_operation, run, ticket, trace, workload,
+    copy_in, dangerous_tool, echo, edge_user, engine_then, every_target, facts, forward_to,
+    harmless_tool, not_echo, operation, ordinary_call, other_operation, run, ticket, trace,
+    workload,
 };
 use proptest::prelude::*;
 use tatarus_core::{
@@ -976,7 +977,7 @@ fn the_response_side_carries_the_tag_the_request_side_minted() {
     let step = common::admitted(&call);
     let tag = step.tag();
     let reply = tatarus_pep::Ports::engine(&mut script, &call, &step);
-    let Verdict::Forward(forward) = step.engine(reply, |_, _, _| copy_in(Freshness::Fresh)) else {
+    let Verdict::Forward(forward) = engine_then(step, reply, copy_in(Freshness::Fresh)) else {
         panic!("not forwarded");
     };
     assert_eq!(forward.dispatch().1.answered().tag(), tag);

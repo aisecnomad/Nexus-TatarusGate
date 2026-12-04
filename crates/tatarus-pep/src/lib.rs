@@ -22,7 +22,8 @@
 //! | 2 | [`TokenChecked::revocation`] | the node's revocation copy and its freshness | 401, or 503 when stale |
 //! | 3 | [`Verified::admit`] | limits and the budget reservation | 429, or 503 |
 //! | 3 | [`Reserved::route_rules`] | the route's require rules | 403, or 503 |
-//! | 4 to 7 | [`Admitted::engine`] | the Engine's reply, with the call's tag, and the node's freshness now | the Engine's own |
+//! | 4 to 7 | [`Admitted::engine`] | the Engine's reply, with the call's tag | the Engine's own |
+//! | 7 | [`Cleared::revocation`] | the node's revocation copy as it is after the reply | 401, or 503 when stale |
 //! | 7 | [`Forward::dispatch`], then [`Dispatched`] | whether the backend was reached and answered | 503 or 504 |
 //! | 8 | [`Answered::record`] | the Engine's reply on the response | response withheld |
 //!
@@ -34,8 +35,12 @@
 //!
 //! 1. **The gates run in order.** Each step consumes the value the step
 //!    before it returned. There is no other way to obtain an [`Admitted`]
-//!    than to pass gates 1 to 3, and no other way to obtain a [`Forward`]
-//!    than [`Admitted::engine`] receiving [`EngineAnswer::Allow`].
+//!    than to pass gates 1 to 3, no other way to obtain a [`Cleared`] than
+//!    [`Admitted::engine`] receiving [`EngineAnswer::Allow`], and no other
+//!    way to obtain a [`Forward`] than [`Cleared::revocation`]. A call is
+//!    never forwarded on an allow alone: the node's revocation copy is read
+//!    again after the Engine answered, and the step that asks for it cannot
+//!    be skipped.
 //! 2. **A failure is never a forward.** Every dependency answer arrives as a
 //!    [`Port`], whose error side is a [`PortFailure`]. Each step maps every
 //!    failure to a refusal. No step has a default branch that allows.
@@ -50,8 +55,9 @@
 //!    refused. This holds as long as the adapter reads the echoed tag from
 //!    the Engine's reply; the two tag types differ so that it cannot pass
 //!    the call's own tag back by accident. The freshness ladder is applied
-//!    a second time to the target the Engine resolved, in the staler of the
-//!    state gate 2 saw and the state when the reply arrived. A target the
+//!    a second time, at [`Cleared::revocation`], to the target the Engine
+//!    resolved, in the staler of the state gate 2 saw and the state after
+//!    the reply arrived. A target the
 //!    adapter misread before the body was validated, or a copy that went
 //!    stale while the Engine worked, cannot carry a call past a stale node.
 //! 5. **This crate hands nothing over around a gate.** The payload leaves a
@@ -139,7 +145,8 @@ pub use call::{Call, CallTag, Caller, EchoedTag, PresentedToken, Target, TargetK
 pub use freshness::Freshness;
 pub use obligation::{Orphan, OrphanSink, abandoned};
 pub use pipeline::{
-    Admitted, Authenticated, Reserved, TokenChecked, Verified, authenticate, decide,
+    Admitted, Authenticated, Cleared, Reserved, Ruling, TokenChecked, Verified, authenticate,
+    decide,
 };
 pub use ports::{
     AdmissionAnswer, Allowed, EngineAnswer, EngineReply, Pending, Port, PortFailure, Ports,

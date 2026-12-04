@@ -250,8 +250,9 @@ impl InFlight {
 /// adapter send anything to a model, a tool or an agent.
 ///
 /// It has no public constructor. The one place that builds it is
-/// [`Admitted::engine`](crate::Admitted::engine), on an explicit allow from
-/// the Engine. The payload cannot be read while it is inside: the one way to
+/// [`Cleared::revocation`](crate::Cleared::revocation): after an explicit
+/// allow from the Engine, and after the node's revocation copy was read
+/// again. The payload cannot be read while it is inside: the one way to
 /// it is [`Forward::dispatch`], which hands it over together with the
 /// [`Dispatched`] value that must then say how the send went.
 ///

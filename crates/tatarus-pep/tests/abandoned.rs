@@ -14,14 +14,14 @@
 mod common;
 
 use common::{
-    RESERVATION, Script, admitted, allow, copy_in, echo, facts, forward_to, harmless_tool,
-    not_echo, ordinary_call, run, ticket,
+    RESERVATION, Script, admitted, allow, cleared, copy_in, echo, engine_then, facts, forward_to,
+    harmless_tool, not_echo, operation, ordinary_call, run, ticket,
 };
 use tatarus_core::{Reason, Refusal, Stage};
 use tatarus_pep::{
     AdmissionAnswer, Answered, Budget, Call, Completion, EngineAnswer, EngineReply, Freshness,
-    Paused, Pending, PortFailure, Refused, Reserved, ResponseAnswer, ResponseReply, RouteRules,
-    TokenAnswer, Verdict, abandoned, authenticate,
+    Paused, Pending, PortFailure, Refused, Reserved, ResponseAnswer, ResponseReply, RevocationView,
+    RouteRules, TokenAnswer, Verdict, abandoned, authenticate,
 };
 
 fn reserved<'c>(call: &'c Call<'c>) -> Reserved<'c> {
@@ -71,7 +71,7 @@ fn refusals_that_owe(call: &Call<'_>) -> Vec<(&'static str, Refused, Budget)> {
             tag: not_echo(step.tag()),
             answer: allow(harmless_tool()),
         });
-        match step.engine(reply, |_, _, _| copy_in(Freshness::Fresh)) {
+        match engine_then(step, reply, copy_in(Freshness::Fresh)) {
             Verdict::Refuse(refused) => refused,
             other @ (Verdict::Forward(_) | Verdict::Pause(_)) => panic!("not refused: {other:?}"),
         }
@@ -104,6 +104,24 @@ fn refusals_that_owe(call: &Call<'_>) -> Vec<(&'static str, Refused, Budget)> {
             release,
         ),
         ("crossed reply", crossed, release),
+        (
+            "killed while the Engine worked",
+            cleared(admitted(call), harmless_tool())
+                .revocation(Ok(RevocationView {
+                    listed: true,
+                    freshness: Freshness::Fresh,
+                    tree_predates_heartbeat: true,
+                }))
+                .unwrap_err(),
+            release,
+        ),
+        (
+            "copy unreadable after the allow",
+            cleared(admitted(call), harmless_tool())
+                .revocation(Err(PortFailure::Unavailable))
+                .unwrap_err(),
+            release,
+        ),
         (
             "not sent",
             forward_to(harmless_tool()).dispatch().1.not_sent(),
@@ -139,6 +157,10 @@ fn only_a_value_dropped_with_an_unread_reservation_is_counted() {
     // reading what it owes.
     assert_eq!(reserved(&call).abandon(), RESERVATION);
     assert_eq!(admitted(&call).abandon(), RESERVATION);
+    assert_eq!(
+        cleared(admitted(&call), harmless_tool()).abandon(),
+        (RESERVATION, operation())
+    );
     for (name, refused, budget) in refusals_that_owe(&call) {
         assert_eq!(refused.budget(), budget, "{name}");
         drop(refused);
@@ -181,6 +203,8 @@ fn only_a_value_dropped_with_an_unread_reservation_is_counted() {
     dropped("a reserved step");
     drop(admitted(&call));
     dropped("an admitted step");
+    drop(cleared(admitted(&call), harmless_tool()));
+    dropped("an allowed call the node had not looked up again");
     drop(forward_to(harmless_tool()));
     dropped("a forward");
     let (_payload, dispatched) = forward_to(harmless_tool()).dispatch();

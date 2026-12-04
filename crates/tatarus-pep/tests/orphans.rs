@@ -16,8 +16,8 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{
-    RESERVATION, allow, copy_in, dangerous_tool, echo, facts, forward_to, harmless_tool, not_echo,
-    operation, ordinary_call, ticket, trace,
+    RESERVATION, allow, cleared, copy_in, dangerous_tool, echo, engine_then, facts, forward_to,
+    harmless_tool, not_echo, operation, ordinary_call, ticket, trace,
 };
 use tatarus_core::{Outcome, Reason, Refusal, Stage};
 use tatarus_pep::{
@@ -76,7 +76,7 @@ fn forward(call: &Call<'_>, sink: &OrphanSink) -> (CallTag, Forward<&'static str
     let step = admitted(call, sink);
     let tag = step.tag();
     let reply = reply(&step, allow(harmless_tool()));
-    match step.engine(reply, |_, _, _| copy_in(Freshness::Fresh)) {
+    match engine_then(step, reply, copy_in(Freshness::Fresh)) {
         Verdict::Forward(forward) => (tag, forward),
         other @ (Verdict::Refuse(_) | Verdict::Pause(_)) => panic!("not forwarded: {other:?}"),
     }
@@ -147,6 +147,12 @@ fn a_dropped_call_tells_its_sink_once_and_a_finished_call_tells_it_nothing() {
         false,
     );
 
+    // Allowed, and the node never looked at its revocation copy again.
+    let step = admitted(&call, &sink);
+    let tag = step.tag();
+    drop(cleared(step, harmless_tool()));
+    assert_told(&told, "cleared", tag, release, Some(Outcome::NotSent), true);
+
     // Allowed, and the payload never left the forward.
     let (tag, step) = forward(&call, &sink);
     drop(step);
@@ -185,6 +191,10 @@ fn a_dropped_call_tells_its_sink_once_and_a_finished_call_tells_it_nothing() {
     // nothing: the result carries the debt, and the adapter reads it.
     assert_eq!(reserved(&call, &sink).abandon(), RESERVATION);
     assert_eq!(admitted(&call, &sink).abandon(), RESERVATION);
+    assert_eq!(
+        cleared(admitted(&call, &sink), harmless_tool()).abandon(),
+        (RESERVATION, operation())
+    );
 
     let failed_rules = reserved(&call, &sink)
         .route_rules(Ok(RouteRules::Fail))
@@ -215,7 +225,7 @@ fn a_dropped_call_tells_its_sink_once_and_a_finished_call_tells_it_nothing() {
             tag: echo(step.tag()),
             answer,
         });
-        match step.engine(reply, |_, _, _| copy_in(Freshness::Fresh)) {
+        match engine_then(step, reply, copy_in(Freshness::Fresh)) {
             Verdict::Refuse(refused) => assert_eq!(refused.budget(), release, "{name}"),
             Verdict::Pause(paused) => assert_eq!(paused.release(), RESERVATION, "{name}"),
             Verdict::Forward(forward) => panic!("{name}: forwarded {forward:?}"),
@@ -228,13 +238,13 @@ fn a_dropped_call_tells_its_sink_once_and_a_finished_call_tells_it_nothing() {
         tag: not_echo(step.tag()),
         answer: allow(harmless_tool()),
     });
-    match step.engine(crossed, |_, _, _| copy_in(Freshness::Fresh)) {
+    match engine_then(step, crossed, copy_in(Freshness::Fresh)) {
         Verdict::Refuse(refused) => assert_eq!(refused.budget(), release),
         other @ (Verdict::Forward(_) | Verdict::Pause(_)) => panic!("crossed: {other:?}"),
     }
     let step = admitted(&call, &sink);
     let allowed = reply(&step, allow(dangerous_tool()));
-    match step.engine(allowed, |_, _, _| Err(PortFailure::Unavailable)) {
+    match engine_then(step, allowed, Err(PortFailure::Unavailable)) {
         Verdict::Refuse(refused) => {
             assert_eq!(refused.refusal().reason, Reason::StaleFreshness);
             assert_eq!(refused.budget(), release);
