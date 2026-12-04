@@ -126,7 +126,10 @@
 //! - **Which gate can give which reason.** A reason is accepted from the
 //!   Engine at the gate that checks it and at any later gate, and a pause
 //!   from gate 5 onward. Anything else is `policy_error`.
-//! - **A retry delay from the Engine.** It is passed on up to five minutes.
+//! - **A retry delay from the Engine or from admission.** It is passed on up
+//!   to five minutes. Admission may give one with each limit it refuses; a
+//!   limiter that does not leaves the default of one second, which is wrong
+//!   for a limit that lifts only when a delegation tree ends.
 //!
 //! # What this crate does not do
 //!

@@ -16,7 +16,7 @@ use crate::ports::{
     AdmissionAnswer, Allowed, EngineAnswer, EngineReply, Port, PortFailure, Ports, Reservation,
     RevocationView, RouteRules, TokenAnswer, TokenFacts,
 };
-use crate::verdict::{Forward, Paused, Refused, Verdict};
+use crate::verdict::{Forward, Paused, Refused, Verdict, with_given_delay};
 
 /// Gate 1: the caller must be someone the transport proved.
 ///
@@ -208,6 +208,14 @@ impl<'c> Verified<'c> {
             tree_live,
         } = self;
         let refuse = |reason: Reason| Err(Refused::local(reason, Stage::Admit, &call.trace_id));
+        let limited = |reason: Reason, given: Option<u32>| {
+            Err(Refused::local_after(
+                reason,
+                Stage::Admit,
+                &call.trace_id,
+                given,
+            ))
+        };
         match answer {
             Ok(AdmissionAnswer::Admitted(reservation)) => Ok(Reserved {
                 call,
@@ -218,10 +226,18 @@ impl<'c> Verified<'c> {
                 reservation,
                 obligation: Duty::open(),
             }),
-            Ok(AdmissionAnswer::RateLimited) => refuse(Reason::RateLimited),
-            Ok(AdmissionAnswer::CallBudgetExhausted) => refuse(Reason::CallBudgetExhausted),
-            Ok(AdmissionAnswer::BudgetExhausted) => refuse(Reason::BudgetExhausted),
-            Ok(AdmissionAnswer::Overloaded) => refuse(Reason::Overloaded),
+            Ok(AdmissionAnswer::RateLimited { retry_after_secs }) => {
+                limited(Reason::RateLimited, retry_after_secs)
+            }
+            Ok(AdmissionAnswer::CallBudgetExhausted { retry_after_secs }) => {
+                limited(Reason::CallBudgetExhausted, retry_after_secs)
+            }
+            Ok(AdmissionAnswer::BudgetExhausted { retry_after_secs }) => {
+                limited(Reason::BudgetExhausted, retry_after_secs)
+            }
+            Ok(AdmissionAnswer::Overloaded { retry_after_secs }) => {
+                limited(Reason::Overloaded, retry_after_secs)
+            }
             Err(_) => refuse(Reason::DependencyUnavailable),
         }
     }
@@ -642,12 +658,6 @@ impl<P> Cleared<'_, P> {
     }
 }
 
-/// The longest retry delay passed on from the Engine, in seconds. A longer
-/// one is cut to this. The specification sets no upper bound; five minutes
-/// is this crate's choice, so that one bad reply cannot park a caller for
-/// years.
-const ENGINE_RETRY_AFTER_CAP_SECS: u32 = 300;
-
 /// Whether the Engine runs this gate on the request side.
 ///
 /// Every stage is listed, so a new one forces a decision here.
@@ -749,12 +759,9 @@ fn engine_refusal(given: Refusal, trace_id: &TraceId) -> Option<Refusal> {
     let rebuilt = Refusal::new(given.reason, given.stage).with_trace(trace_id.clone());
     match given.reason.kind() {
         ReasonKind::Refusal => Some(rebuilt),
-        ReasonKind::Throttled | ReasonKind::Outage => Some(match given.retry_after_secs {
-            Some(secs) if secs > 0 => {
-                rebuilt.with_retry_after_secs(secs.min(ENGINE_RETRY_AFTER_CAP_SECS))
-            }
-            Some(_) | None => rebuilt,
-        }),
+        ReasonKind::Throttled | ReasonKind::Outage => {
+            Some(with_given_delay(rebuilt, given.retry_after_secs))
+        }
         ReasonKind::OutcomeUnknown => given
             .operation_id
             .map(|operation| rebuilt.with_operation(operation)),

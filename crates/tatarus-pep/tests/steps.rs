@@ -122,6 +122,64 @@ fn every_call_gets_its_own_tag_and_no_tag_is_zero() {
     assert_eq!(second.abandon().tag(), second_tag);
 }
 
+/// An answer of admission that names a limit, as a function of the delay the
+/// limiter gave.
+type LimitAnswer = fn(Option<u32>) -> AdmissionAnswer;
+
+/// The four limits admission can hit, each with the answer that names it.
+const LIMITS: [(LimitAnswer, Reason); 4] = [
+    (
+        |retry_after_secs| AdmissionAnswer::RateLimited { retry_after_secs },
+        Reason::RateLimited,
+    ),
+    (
+        |retry_after_secs| AdmissionAnswer::CallBudgetExhausted { retry_after_secs },
+        Reason::CallBudgetExhausted,
+    ),
+    (
+        |retry_after_secs| AdmissionAnswer::BudgetExhausted { retry_after_secs },
+        Reason::BudgetExhausted,
+    ),
+    (
+        |retry_after_secs| AdmissionAnswer::Overloaded { retry_after_secs },
+        Reason::Overloaded,
+    ),
+];
+
+#[test]
+fn a_limit_that_says_when_it_lifts_is_passed_on_up_to_five_minutes() {
+    let call = ordinary_call();
+    for (limit, reason) in LIMITS {
+        let default = Refusal::new(reason, Stage::Admit).retry_after_secs;
+        assert!(default.is_some(), "{reason}");
+        for (sent, kept) in [
+            (None, default),
+            (Some(0), default),
+            (Some(1), Some(1)),
+            (Some(7), Some(7)),
+            (Some(300), Some(300)),
+            (Some(301), Some(300)),
+            (Some(u32::MAX), Some(300)),
+        ] {
+            let refused = authenticate(&call)
+                .unwrap()
+                .token(Some(Ok(TokenAnswer::Valid(facts()))))
+                .unwrap()
+                .revocation(copy_in(Freshness::Fresh))
+                .unwrap()
+                .admit(Ok(limit(sent)))
+                .unwrap_err();
+            let mut told = Refusal::new(reason, Stage::Admit).with_trace(trace());
+            told.retry_after_secs = kept;
+            assert_eq!(refused.refusal(), &told, "{reason} {sent:?}");
+            // The delay changes what the caller is told and nothing else.
+            assert_eq!(refused.decider(), Decider::EnforcementPoint);
+            assert_eq!(refused.budget(), Budget::Untouched);
+            assert_eq!(refused.outcome(), None);
+        }
+    }
+}
+
 fn policy_error(refused: &Refused) {
     assert_eq!(
         refused.refusal(),
