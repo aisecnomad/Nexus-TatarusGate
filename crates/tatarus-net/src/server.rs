@@ -837,12 +837,26 @@ pub(crate) fn http1_builder(limits: &ServerLimits) -> http1::Builder {
     builder
 }
 
+/// How many streams the peer may reset before this server has accepted them, before the
+/// connection is closed with `GOAWAY` (`ENHANCE_YOUR_CALM`). A peer that opens a stream and
+/// cancels it at once ("rapid reset") never holds a stream open, so the concurrent-stream
+/// limit does not bound it; this does. 20 is the `h2` default today. It is set here so that a
+/// change of a dependency's default cannot raise it.
+const HTTP2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
+
+/// How many streams this server may reset because of the peer's own errors, such as a request
+/// with no `:path`, before the connection is closed. Each costs the server a frame and the peer
+/// nothing. 1,024 is the `hyper` and `h2` default today, set here for the same reason.
+const HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
+
 fn http2_builder(limits: &ServerLimits) -> http2::Builder<TokioExecutor> {
     let mut builder = http2::Builder::new(TokioExecutor::new());
     builder
         .timer(TokioTimer::new())
         .max_header_list_size(u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX))
         .max_concurrent_streams(limits.max_concurrent_streams)
+        .max_pending_accept_reset_streams(HTTP2_MAX_PENDING_ACCEPT_RESET_STREAMS)
+        .max_local_error_reset_streams(HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS)
         .keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
         .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
     builder

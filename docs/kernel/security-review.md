@@ -14,8 +14,9 @@ code that exists. The conditions are about what surrounds the code. First, a
 dependency gate must run in CI, because today nothing fails when a dependency
 is yanked, a licence changes or a second cryptography provider is switched on
 (finding 1). Second, the HTTP/2 flood limits must be set in this code and
-tested, not inherited from a library default (finding 3). Neither blocks
-merging the crates; both should be done before a service is built on them.
+tested, not inherited from a library default (finding 3: done on this branch
+after the first version of this page, see below). Neither blocks merging the
+crates; both should be done before a service is built on them.
 
 How the evidence is labelled: **verified** means a command was run in this
 container and its output read; **read** means the source was read and nothing
@@ -94,28 +95,37 @@ reason = "brings its own TLS, proxy and redirect behaviour; use tatarus-net"
 - Verify: as for finding 1.
 - Maps to: CWE-1104.
 
-**[Low | Medium] 3. The HTTP/2 reset-flood limits are library defaults**
-- Where: `crates/tatarus-net/src/server.rs`, `http2_builder`. It sets the
-  header list size, the concurrent stream count and the keep-alive; it does
+**[Low | Medium] 3. The HTTP/2 reset-flood limits were library defaults (closed here)**
+- Where: `crates/tatarus-net/src/server.rs`, `http2_builder`. It set the
+  header list size, the concurrent stream count and the keep-alive; it did
   not set `max_pending_accept_reset_streams` or `max_local_error_reset_streams`.
 - Attack: a client opens streams and resets them faster than the server
   accepts them (the "rapid reset" pattern), or provokes protocol errors that
   each cost the server a reset, to hold CPU and memory without ever holding
   100 streams open.
-- Evidence (read): the locked `h2` is 0.4.21. In its source the defaults are 20
+- Evidence: the locked `h2` is 0.4.21. In its source the defaults are 20
   streams reset by the peer and not yet accepted, and 1,024 resets the server
-  sent because of the peer's errors, so the pattern is bounded today. Nothing
-  in this repository fixes those numbers, and no test sends a flood (not
-  verified). The RustSec database holds no advisory against `h2` 0.4.21
-  (verified, finding 1).
-- Fix now: set both explicitly on the builder; hyper 1.13.0 has both methods
-  (`max_pending_accept_reset_streams`, `max_local_error_reset_streams`; read).
-  Structural: a test in `tatarus-net` that drives a raw HTTP/2 client through
-  a reset flood and asserts that the connection is closed with the stream
-  count capped. That needs `h2` as a development dependency, which is already
-  in the lockfile at the same version and is a decision for the workspace
-  manifest, so it is not made here.
-- Verify: the flood test above, which fails if either limit is removed.
+  sent because of the peer's errors (`hyper` 1.13.0 sets the same 1,024 itself;
+  read), so the pattern was bounded. Nothing in this repository fixed those
+  numbers and no test sent a flood. The RustSec database holds no advisory
+  against `h2` 0.4.21 (verified, finding 1).
+- Fix (done): both are now constants in `server.rs`, set on the builder, at the
+  values that were already in force (20 and 1,024), so behaviour does not
+  change and a later change of a library default cannot raise them. Two tests in
+  `tests/loopback/adversarial.rs` speak HTTP/2 by hand over the mutual-TLS
+  connection, with no new dependency:
+  `an_http2_peer_that_cancels_streams_faster_than_they_are_accepted_is_closed`
+  writes 1,000 `HEADERS` + `RST_STREAM` pairs in one write, and
+  `an_http2_peer_that_provokes_a_reset_for_every_request_is_closed` writes 3,000
+  requests with no `:path`. Both pass (verified). Observed on the current limits:
+  the first ends in a `GOAWAY` with error `ENHANCE_YOUR_CALM` (11) with no
+  handler call; the second receives exactly 1,024 `RST_STREAM` frames, then the
+  same `GOAWAY`.
+- Verify: raising either constant to 1,000,000 makes exactly the matching test
+  fail (verified, one mutant each). What the tests do not detect: deleting the
+  two builder calls, because the library defaults are the same numbers. They
+  detect a limit that is too high, not a limit that is unset today. Whether 20 and
+  1,024 are the right numbers for this service was not measured.
 - Maps to: OWASP LLM10 (unbounded consumption), CWE-770.
 
 **[Low | High] 4. The identity parsers had no property tests (closed here)**
@@ -196,8 +206,9 @@ Each line says how far the check went. None is a proof.
 - No coverage-guided fuzzing. The parsers have property tests and, for
   `tatarus-canon`, a differential run of 645,388 inputs against the Go
   package; none of that is a fuzzer.
-- No network attack was run against a listener. Finding 3 is a gap because of
-  that.
+- No network attack other than the two reset floods of finding 3 was run
+  against a listener: no slow-read, no oversized `SETTINGS`, no `CONTINUATION`
+  flood.
 - The advisory check is a snapshot: the database at `7a3b44c` and the lockfile
   at this commit. It says nothing about tomorrow, and it does not find an
   undisclosed flaw. The code of the 192 third-party packages was not read.

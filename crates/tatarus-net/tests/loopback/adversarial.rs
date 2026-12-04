@@ -639,3 +639,156 @@ async fn an_http2_peer_that_starts_a_request_and_never_finishes_its_headers_is_c
     assert_eq!(server.calls(), 0);
     server.stop().await;
 }
+
+// ---- Streams that are reset faster than they are served -------------------
+
+/// A client of the server that speaks HTTP/2 by hand, past the preface and an
+/// empty `SETTINGS` frame, so that a test can write the frames it wants.
+async fn raw_http2(
+    addr: std::net::SocketAddr,
+    tls: &ClientTls,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut config = (*tls.rustls_config()).clone();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let name = ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into());
+    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    let mut preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    preface.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    stream.write_all(&preface).await.unwrap();
+    stream
+}
+
+/// What the server sent, read until it closed the connection or `PATIENCE`
+/// passed: the error code of every `GOAWAY` and the count of `RST_STREAM`.
+#[derive(Debug, Default)]
+struct Frames {
+    goaway_codes: Vec<u32>,
+    resets: usize,
+    closed: bool,
+}
+
+async fn frames_until_close(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) -> Frames {
+    use tokio::io::AsyncReadExt;
+
+    let mut seen = Frames::default();
+    let mut pending: Vec<u8> = Vec::new();
+    let read = tokio::time::timeout(PATIENCE, async {
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => pending.extend_from_slice(chunk.get(..n).unwrap_or(&[])),
+            }
+        }
+    })
+    .await;
+    seen.closed = read.is_ok();
+    let mut rest = pending.as_slice();
+    while let Some((head, after)) = rest.split_first_chunk::<9>() {
+        let length = usize::try_from(u32::from_be_bytes([0, head[0], head[1], head[2]]))
+            .unwrap_or(usize::MAX);
+        let Some((payload, next)) = after.split_at_checked(length) else {
+            break;
+        };
+        match head[3] {
+            3 => seen.resets = seen.resets.saturating_add(1),
+            7 => {
+                if let Some(code) = payload.get(4..8) {
+                    seen.goaway_codes
+                        .push(u32::from_be_bytes([code[0], code[1], code[2], code[3]]));
+                }
+            }
+            _ => {}
+        }
+        rest = next;
+    }
+    seen
+}
+
+const ENHANCE_YOUR_CALM: u32 = 0xb;
+
+/// HTTP/2 "rapid reset": the peer opens a stream and cancels it at once, over
+/// and over, so the server does the work of accepting streams that nobody
+/// will wait for. The streams are not open long enough to reach the
+/// concurrent-stream limit. The server must close the connection.
+#[tokio::test]
+async fn an_http2_peer_that_cancels_streams_faster_than_they_are_accepted_is_closed() {
+    use tokio::io::AsyncWriteExt;
+
+    let pki = Pki::new();
+    let server = TestServer::start(
+        server_tls(&pki.workload("backend", None), false),
+        ServerLimits::default(),
+        describe,
+    )
+    .await;
+    let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+    let mut stream = raw_http2(server.addr, &client).await;
+
+    // One write, so the server reads every frame before it can serve one:
+    // HEADERS (END_STREAM and END_HEADERS) for `GET /`, then RST_STREAM CANCEL.
+    let mut burst = Vec::new();
+    for n in 0_u32..1000 {
+        let id = (2 * n + 1).to_be_bytes();
+        burst.extend_from_slice(&[0, 0, 3, 1, 5, id[0], id[1], id[2], id[3], 0x82, 0x87, 0x84]);
+        burst.extend_from_slice(&[0, 0, 4, 3, 0, id[0], id[1], id[2], id[3], 0, 0, 0, 8]);
+    }
+    stream.write_all(&burst).await.unwrap();
+
+    let seen = frames_until_close(&mut stream).await;
+    assert!(seen.closed, "the connection stayed open: {seen:?}");
+    assert!(
+        seen.goaway_codes.contains(&ENHANCE_YOUR_CALM),
+        "no GOAWAY ENHANCE_YOUR_CALM: {seen:?}"
+    );
+    assert!(
+        server.calls() < 100,
+        "the handler ran {} times for streams that were cancelled",
+        server.calls()
+    );
+    server.stop().await;
+}
+
+/// The other half of the same exposure: each malformed request costs the
+/// server a `RST_STREAM` of its own, and the peer holds no stream open. Here a
+/// request has no `:path`.
+#[tokio::test]
+async fn an_http2_peer_that_provokes_a_reset_for_every_request_is_closed() {
+    use tokio::io::AsyncWriteExt;
+
+    let pki = Pki::new();
+    let server = TestServer::start(
+        server_tls(&pki.workload("backend", None), false),
+        ServerLimits::default(),
+        describe,
+    )
+    .await;
+    let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+    let mut stream = raw_http2(server.addr, &client).await;
+
+    let mut burst = Vec::new();
+    for n in 0_u32..3000 {
+        let id = (2 * n + 1).to_be_bytes();
+        burst.extend_from_slice(&[0, 0, 2, 1, 5, id[0], id[1], id[2], id[3], 0x82, 0x87]);
+    }
+    stream.write_all(&burst).await.unwrap();
+
+    let seen = frames_until_close(&mut stream).await;
+    assert!(seen.closed, "the connection stayed open: {seen:?}");
+    assert!(
+        seen.goaway_codes.contains(&ENHANCE_YOUR_CALM),
+        "no GOAWAY ENHANCE_YOUR_CALM: {seen:?}"
+    );
+    assert!(
+        seen.resets > 0,
+        "the requests were not answered with resets: {seen:?}"
+    );
+    assert_eq!(server.calls(), 0);
+    server.stop().await;
+}
