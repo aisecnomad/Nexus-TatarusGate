@@ -287,6 +287,14 @@ mod tests {
             value(json!(1)),
             value(json!(1.0)),
             value(json!(1.5)),
+            // Numbers that differ only in the fraction or in the last place:
+            // a name that dropped any of it would give two of these one id.
+            value(json!(1.25)),
+            value(json!(0.1)),
+            value(json!(0.100_000_000_000_000_02)),
+            value(json!(1.000_000_000_000_000_2)),
+            value(json!(9_007_199_254_740_992.0)),
+            value(json!(9_007_199_254_740_994.0)),
             value(json!(1e300)),
             value(json!("")),
             value(json!("1")),
@@ -320,7 +328,7 @@ mod tests {
             Just(Json::Null),
             any::<bool>().prop_map(Json::Bool),
             (-3_i64..3).prop_map(|n| json!(n)),
-            (-6_i32..6).prop_map(|n| json!(f64::from(n) / 2.0)),
+            (-12_i32..12).prop_map(|n| json!(f64::from(n) / 4.0)),
             prop::sample::select(["", "a", "A", "ab"].as_slice()).prop_map(|s| json!(s)),
         );
         leaf.prop_recursive(4, 24, 4, |inner| {
