@@ -118,8 +118,8 @@ jobs:
         run: python tests/drill.py "$RUNNER_TEMP/tatarus-reference"
       # The receipts are checked by a verifier this repository does not write:
       # Nexus-Symbiote at a pinned commit, installed from its hash-locked
-      # requirements with no index access. Active once reference/tests ships
-      # verify_symbiote.py (PR 9).
+      # requirements with no index access. verify_symbiote.py has been on main
+      # since PR 2; PR 9 makes it require every receipt to carry a verified signature.
       - name: Check out the independent receipt verifier
         if: hashFiles('reference/tests/verify_symbiote.py') != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
