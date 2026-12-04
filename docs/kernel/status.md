@@ -6,13 +6,13 @@ check it yourself. Numbers come from runs in one container (4 CPUs, Rust
 hardware key store. If this page and the code disagree, the code is right: fix
 the page.
 
-**Verified on commit 25afb4d, on Rust 1.97.0 (the workspace minimum) and on
+**Verified on commit 6a14391, on Rust 1.97.0 (the workspace minimum) and on
 Rust 1.100.0 (the version pinned by the `rust-toolchain.toml` of upstream
 agentgateway at its commit `b22a72a`):** `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets --locked -- -D warnings` and
-`cargo test --workspace --locked` pass on both, with 1,684 tests on each, none
-ignored and no failures. (The 41 tests since 10c4062 are the large-number rule
-below, 17 in `tatarus-canon` (14 for the rule and 3 for the contract vectors)
+`cargo test --workspace --locked` pass on both, with 1,688 tests on each, none
+ignored and no failures. (The 45 tests since 10c4062 are the large-number rule
+below, 21 in `tatarus-canon` (18 for the rule and 3 for the contract vectors)
 and 1 in `tatarus-policy`, the 7 identifier properties and the trust-tier test
 of `tatarus-core`, the 7 HTTP/2 flood tests of `tatarus-net`, and the 8 tests of the pinned JWS
 verifier in `tatarus-crypto`; the flood tests and the JWS verifier are
@@ -22,14 +22,14 @@ described in the [security review](security-review.md).) On the same tree
 report current, `evidence.py --check` finds the 14 evidence entries and their
 tests, the 29 unit tests of the traceability tools pass, and
 `sha256sum -c SHA256SUMS` passes in `tests/fixtures/contracts/tatarus-canon`.
-The commits after 25afb4d change documents only.
+The commits after 6a14391 change documents only.
 
 `cargo-deny` 0.22.3 passed at 7b4b075 (`advisories ok, bans ok, licenses ok,
 sources ok`) with `deny.toml`. No commit since changes `Cargo.lock`,
 `deny.toml` or a `Cargo.toml` (`git diff 7b4b075 HEAD` over those files is
 empty), and the `cargo-deny` check of the `Supply chain` workflow finished
 `success` on GitHub for a19059a. It was not run again in the container that
-ran the tests at 25afb4d, which does not have it installed. On GitHub, for
+ran the tests at 6a14391, which does not have it installed. On GitHub, for
 commit 3bf191e (which differs from 7b4b075 only in this page), the `Supply
 chain` workflow and the `Rust workspace` workflow both finished `success`, each
 of their steps included; the weekly schedule of `supply-chain.yml` starts only
@@ -118,50 +118,69 @@ adopted in Go in
 [7396231178](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7396231178)):
 
 - below 2^53 in magnitude a number is read as the nearest double, as before;
-- from 2^53 up it is accepted only when the canonical spelling of its double
-  has exactly the value that was written, and a number written as plain digits
-  must be that spelling;
+- from 2^53 up to, but not including, 10^21 it is refused however it is
+  written (decision V9, `Range`; see the note after the list);
+- from 10^21 up it is accepted only when the canonical spelling of its double
+  has exactly the value that was written, so a number written as plain digits,
+  whose canonical spelling has an exponent, is refused;
 - a spelling of such a number is at most 64 characters.
 
-`9007199254740992`, `1e17`, `1e+21`, `1e23`, `1E30` and
-`1.1805916207174113e+21` are accepted; `9007199254740993`,
-`9007199254740993.0`, `1152921504606846976` and `1000000000000000000000`
-(canonically `1e+21`) are refused. Every accepted number is written in a form
-that is accepted again and written the same way, so a verifier that re-reads
-the bytes it hashed hashes the same bytes. Typed integers
-(`Number::from_i64`, `to_value`) are still refused beyond 2^53 - 1: they carry
-no spelling.
+`1e+21`, `1e23`, `1E30` and `1.1805916207174113e+21` are accepted;
+`9007199254740992`, `9007199254740992.0`, `1e17`, `100000000000000000` and
+`1e20` (all in the refused band), `1.23456789012345678e30` and
+`1000000000000000000000` (canonically `1e+21`) are refused. Every accepted
+number is written in a form that is accepted again and written the same way,
+so a verifier that re-reads the bytes it hashed hashes the same bytes. The one
+exception is a `Value` built in code from a double in the refused band:
+`to_canonical_bytes` writes it as plain digits, as RFC 8785 says, and `parse`
+refuses what it wrote. Typed integers (`Number::from_i64`, `to_value`) are
+still refused beyond 2^53 - 1: they carry no spelling.
+
+The band was added by the V9 vote on the ledger so that this crate accepts
+no document that the Nexus-Symbiote reader refuses on its number rule; the
+earlier rule of this section accepted plain digits that are their own canonical
+form, such as `9007199254740992` and `100000000000000000`.
 
 What backs it, all in `tatarus-canon` unless said otherwise:
 
-- 41 shared vectors (`tests/fixtures/numbers/vectors.json`), replayed by
+- 46 shared vectors (`tests/fixtures/numbers/vectors.json`), replayed by
   `tests/number_vectors.rs`, which also checks that the canonical form of each
   accepted vector is accepted and unchanged;
 - property tests against an oracle that is not the crate's own (Rust's exact
-  and shortest float formatting and a separate decimal comparison): the exact
-  digits of a large double are accepted exactly when they are its canonical
-  spelling, the shortest digits with an exponent are always accepted, and
-  every accepted number is a fixed point;
-- a mutation check of the judgement: 19 single-edit mutants of `visit.rs` and
+  and shortest float formatting and a separate decimal comparison): every
+  double from 2^53 up to 10^21 is refused as its exact digits, with `.0`, and
+  as its shortest digits with an exponent; from 10^21 up the exact digits are
+  refused and the shortest digits with an exponent are accepted; and every
+  accepted number is a fixed point;
+- a mutation check of the judgement, made before V9 and not repeated for the
+  whole list since: 19 single-edit mutants of `visit.rs` and
   `spelling.rs` (drop the judgement, compare by value where text is needed and
   the reverse, skip the confirmation of the token, move the threshold or the
   length bound, refuse or accept a typed number, and seven slips in the decimal
   comparison) are each killed by at least one test;
-- the cross-implementation run (`tools/differential`, 645,388 inputs): against
+- a mutation check of the band added by V9: four single-edit mutants of the
+  check in `visit.rs` (drop it, move its edge from `<` to `<=`, widen it to
+  10^22, narrow it to 10^20) are each killed by at least six named tests;
+- the cross-implementation run, made before V9 and not repeated for it
+  (`tools/differential`, 645,388 inputs): against
   the Go package at `753fc09` all 645,388 agree (426,766 accepted with
   identical bytes, 218,622 refused by both). The other Rust crate
   (`zealous-bardeen` at `2531328`) still has the earlier rule and differs on
   102,653 inputs; a script written for the check, with its own statement of
   both rules, finds each difference to be a number that the two rules judge
   differently;
-- `tatarus-policy`: a number written at 2^53 reaches policy as a float and is
-  denied (`permit_binding.rs`).
+- `tatarus-policy`: a number from 2^53 up to 10^21 never reaches policy, and
+  one of 10^21 or more reaches it as a float and is denied
+  (`permit_binding.rs`).
 
-What is not established. The rule is implemented in this crate and in Go, and
-checked against each other. The other Rust crate has not adopted it, and
-the Nexus-Symbiote verifier is reported (by the Go session, not checked here)
-to refuse every plain-digit number from 2^53 up, so it also refuses some
-documents this crate accepts. Both differences fail closed. No claim of
+What is not established. The rule before V9 was implemented in this crate and
+in Go and checked against each other. The V9 band has been implemented here
+only: the Go package and the other Rust crate (`zealous-bardeen`) have not
+adopted it, so they accept plain-digit numbers from 2^53 up to 10^21 that this
+crate refuses, and the differential run above would now report those as
+differences. The Nexus-Symbiote verifier is reported (by the Go session, not
+checked here) to refuse every plain-digit number from 2^53 up. A document
+refused here and accepted elsewhere fails closed at this crate. No claim of
 support for a requirement rests on the rule until the other implementations
 adopt it or the ledger records the differences as accepted.
 
@@ -184,7 +203,7 @@ reviewer found and nobody fixed is in [known limits](known-limits.md).
 | Crate | Purpose | Tests | Source lines |
 | --- | --- | ---: | ---: |
 | `tatarus-core` | Shared vocabulary: identifiers, outcomes, reasons, limits, the clock | 53 | 3,629 |
-| `tatarus-canon` | Strict JSON parser and RFC 8785 canonical form | 159 | 4,448 |
+| `tatarus-canon` | Strict JSON parser and RFC 8785 canonical form | 163 | 4,448 |
 | `tatarus-crypto` | Signing, verification, hashing and key custody classes over aws-lc-rs | 205 | 6,944 |
 | `tatarus-trust` | Signed statements (DSSE), pinned roots, thresholds of distinct people, rollback protection | 109 | 5,230 |
 | `tatarus-net` | Mutual TLS 1.3 with SPIFFE identities, bounded HTTP server and client, Unix sockets | 197 | 6,896 |
@@ -195,7 +214,7 @@ reviewer found and nobody fixed is in [known limits](known-limits.md).
 | `tatarus-wal` | Framed log, signed statements, replica server, quorum client, reconciliation | 211 | 5,311 |
 | `tatarus-registry` | The signed Registry: entries, two-reviewer load, drift verdicts | 203 | 3,335 |
 
-The test counts are what `cargo test -p <crate>` reports at 25afb4d (`tatarus-net` recounted there at 197; `tatarus-core`, `tatarus-canon` and `tatarus-crypto` at 7b4b075; the other rows at d21e80c or 7c3f23f, which later commits did not change), unit, integration and documentation tests together; they add up to the 1,684 above. The source-line counts were taken before the large-number rule and are not recounted. `tatarus-canon` has since gained `src/spelling.rs`, and `tatarus-crypto` gained the pinned JWS verifier: by `cat crates/<crate>/src/*.rs crates/<crate>/src/*/*.rs | wc -l` they are now 4,835 and 7,282 lines, a method that counts more than the column does.
+The test counts are what `cargo test -p <crate>` reports at 6a14391 (`tatarus-canon` recounted there at 163, and `tatarus-policy` at 209; `tatarus-net` at 25afb4d, 197; `tatarus-core` and `tatarus-crypto` at 7b4b075; the other rows at d21e80c or 7c3f23f, which later commits did not change), unit, integration and documentation tests together; they add up to the 1,688 above. The source-line counts were taken before the large-number rule and are not recounted. `tatarus-canon` has since gained `src/spelling.rs`, and `tatarus-crypto` gained the pinned JWS verifier: by `cat crates/<crate>/src/*.rs crates/<crate>/src/*/*.rs | wc -l` they are now 4,835 and 7,282 lines, a method that counts more than the column does.
 
 ## What is not on this branch
 

@@ -42,10 +42,15 @@ mismatch is correct: MCP defines it with the same meaning. Record:
 
 The pin covers `name`, `title`, `description`, `inputSchema`,
 `outputSchema`, `annotations` and `_meta`. MCP 2025-11-25 and 2026-07-28 also
-define `icons` (and 2025-11-25 `execution`) as top-level tool fields. A
-strict allowlist makes such tools unregistrable; this release drops the
-members from what a client sees and does not pin them. **Recommendation:**
-decide whether `icons` is pinned, dropped or refused, and say so.
+define `icons` (and 2025-11-25 `execution`) as top-level tool fields. The
+specification, and the reference release the scheme comes from, refuse a
+definition with a member the pin does not cover, so a tool that carries one
+cannot be registered. An earlier version of this release dropped the members
+instead. The ledger decided on 4 December 2026 (V11, `Refuse`) that they are
+refused: [0019](../adr/0019-unsupported-tool-members.md). **Recommendation:**
+decide whether a later profile covers `icons` and `execution`, under a scheme
+name of its own, or whether tools that carry them are out of scope. Until then
+the cost falls on a tool server that sends them.
 
 ## S6. "Mint-time revocation check in the same transaction" assumes a database
 

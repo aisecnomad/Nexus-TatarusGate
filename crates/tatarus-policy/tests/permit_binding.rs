@@ -227,19 +227,25 @@ fn an_allow_for_an_input_that_has_no_canonical_form_is_a_deny() {
 }
 
 #[test]
-fn a_number_written_at_2_to_the_53_reaches_policy_as_a_float_and_is_denied() {
-    // The canonical JSON reader accepts `9007199254740992`: its digits are the
-    // canonical spelling of that double, so every reader prints them the same
-    // way. It holds the number as a double, not as an integer, and policy has
-    // no Cedar value for a double. If a conversion ever handed Cedar this as
-    // a Long, an amount could be compared exactly here and as a rounded
-    // double in the backend.
+fn a_number_from_2_to_the_53_reaches_policy_as_a_float_or_not_at_all() {
+    // The canonical JSON reader refuses every number from 2^53 up to 10^21
+    // however it is written (V9, `Range`), so `9007199254740992` never gets
+    // as far as policy.
+    assert!(
+        tatarus_canon::parse(
+            br#"{"note": 9007199254740992}"#,
+            &tatarus_canon::Limits::DEFAULT,
+        )
+        .is_err()
+    );
+    // From 10^21 up the reader accepts a number written with an exponent. It
+    // holds that as a double, not as an integer, and policy has no Cedar value
+    // for a double. If a conversion ever handed Cedar this as a Long, an
+    // amount could be compared exactly here and as a rounded double in the
+    // backend.
     let store = store("", &[("finance", PERMIT_REFUNDS)]);
-    let parsed = tatarus_canon::parse(
-        br#"{"note": 9007199254740992}"#,
-        &tatarus_canon::Limits::DEFAULT,
-    )
-    .unwrap();
+    let parsed =
+        tatarus_canon::parse(br#"{"note": 1e21}"#, &tatarus_canon::Limits::DEFAULT).unwrap();
     let mut call = input();
     call.context.arg_zones = tatarus_canon::to_serde_json(&parsed).unwrap();
     let denial = expect_deny(evaluate(&store, &call));

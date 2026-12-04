@@ -57,12 +57,13 @@ pub enum ParseError {
         /// The column the parser had reached, counted from 1.
         column: usize,
     },
-    /// A number is too large for a double, or is 2^53 or more in magnitude
-    /// and written so that its meaning is not the meaning of its canonical
-    /// form. `9007199254740993` is refused because the double it reads as
-    /// prints as `9007199254740992`: two different digit strings would name
-    /// one double and so one canonical form. `9007199254740992` is accepted,
-    /// because the canonical form says exactly what it says.
+    /// A number is too large for a double, is from 2^53 up to 10^21 in
+    /// magnitude (refused however it is written), or is 10^21 or more and
+    /// written so that its meaning is not the meaning of its canonical form.
+    /// `9007199254740992` is refused because a reader that keeps integers
+    /// exact and one that reads doubles take such a number differently.
+    /// `1.23456789012345678e30` is refused because the double it reads as is
+    /// not the number that was written.
     #[error("a number cannot be read without loss as a double, near line {line} column {column}")]
     NumberOutOfRange {
         /// The line the parser had reached, counted from 1.
@@ -119,24 +120,27 @@ pub enum ParseError {
 ///   zero, as every double-based parser reads it; one too large, such as
 ///   `1e400`, is refused.
 /// - From 2^53 in magnitude a double no longer tells neighbouring integers
-///   apart, so the spelling decides, and a number is accepted only if what
-///   was written means exactly what its canonical form says (RFC 8785
-///   writes the shortest digits that read back as the same double):
+///   apart. Every number from 2^53 up to, but not including, 10^21 is
+///   refused however it is written (decision V9, `Range`): `9007199254740992`,
+///   `9007199254740992.0`, `1e17`, `100000000000000000`,
+///   `1152921504606847000` and `1e20` are all refused. Their canonical form is
+///   plain digits, and a reader that keeps such an integer exact and prints its
+///   digits would sign `…846976` where this crate signs `…847000`, for one and
+///   the same document. From 10^21 up the canonical form has an exponent and
+///   the spelling decides: a number is accepted only if what was written means
+///   exactly what its canonical form says (RFC 8785 writes the shortest
+///   digits that read back as the same double):
 ///   - Written with a fraction or an exponent, it is accepted when the
 ///     canonical form has the very value that was written. `1e30`, `1E30`,
-///     `1e+21`, `1e23`, `1e300`, `9007199254740992.0` and
-///     `1.1805916207174113e+21` are accepted. `9007199254740993.0`,
-///     `9.007199254740993e15` and `1.23456789012345678e30` are refused,
-///     because the double they read as is a different number.
-///   - Written as plain digits, it is accepted only when those digits are
-///     the canonical form. `9007199254740992`, `100000000000000000` and
-///     `1152921504606847000` are accepted. `9007199254740993`,
-///     `1152921504606846976` (2^60) and `1000000000000000000000`
-///     (canonically `1e+21`) are refused. A reader that keeps such an integer
-///     exact and prints its digits would otherwise sign `…846976` where this
-///     crate signs `…847000`, for one and the same document.
+///     `1e+21`, `1e23`, `1e300` and `1.1805916207174113e+21` are accepted.
+///     `1.23456789012345678e30` is refused, because the double it reads as is a
+///     different number.
+///   - Written as plain digits, it is refused: the canonical form has an
+///     exponent, so no plain-digit number is that form.
+///     `1000000000000000000000` (canonically `1e+21`) and
+///     `1180591620717411303424` (2^70) are refused.
 ///
-///   A spelling of 2^53 or more in magnitude is also at most 64 characters
+///   A spelling of 10^21 or more in magnitude is also at most 64 characters
 ///   long. A longer one is padded (`1.` and sixty zeros before `e30`), and
 ///   is refused whatever it means.
 ///
@@ -349,18 +353,21 @@ mod tests {
             ("1e23", "1e+23"),
             ("1e300", "1e+300"),
             ("-1.5e300", "-1.5e+300"),
-            ("1e17", "100000000000000000"),
-            ("9007199254740992.0", "9007199254740992"),
-            ("9.007199254740992e15", "9007199254740992"),
             ("1000000000000000000000.0", "1e+21"),
             ("1.1805916207174113e+21", "1.1805916207174113e+21"),
-            ("1152921504606847000.0", "1152921504606847000"),
-            ("1.152921504606847e18", "1152921504606847000"),
+            ("-1e21", "-1e+21"),
         ] {
             assert_eq!(canonical(written), canonical_form, "{written}");
         }
-        // Written as plain digits: they are the canonical form, in each of the
-        // three ways the tokenizer can report such a number.
+    }
+
+    #[test]
+    fn a_number_from_2_pow_53_up_to_1e21_is_refused_however_it_is_written() {
+        // V9, `Range`. The canonical form of such a number is plain digits,
+        // which the pinned Nexus-Symbiote reader refuses, so a document that
+        // held one could not be read back by both. Each spelling below was
+        // accepted under rule R alone. The three ways the tokenizer reports a
+        // plain-digit number are all here: u64, i64 and double.
         for text in [
             "9007199254740992",       // u64: 2^53
             "-9007199254740992",      // i64
@@ -368,11 +375,32 @@ mod tests {
             "1152921504606847000",    // u64, canonical form of 2^60
             "295147905179352830000",  // double: canonical form of 2^68
             "100000000000000000000",  // double: 10^20
-            "999999999999999900000",  // double: canonical form
+            "999999999999999900000",  // double: the largest below 10^21
             "-295147905179352830000", // double, negative
+            "1e17",
+            "1e20",
+            "9007199254740992.0",
+            "9.007199254740992e15",
+            "1152921504606847000.0",
+            "1.152921504606847e18",
+            "9.999999999999999e20",
         ] {
-            assert_eq!(canonical(text), text);
+            for document in [
+                text.to_owned(),
+                format!("[{text}]"),
+                format!("{{\"a\":{text}}}"),
+            ] {
+                assert!(
+                    matches!(strict(&document), Err(ParseError::NumberOutOfRange { .. })),
+                    "{document}: {:?}",
+                    strict(&document)
+                );
+            }
         }
+        // The edges: 2^53 - 1 is below the band, 10^21 is above it.
+        assert_eq!(canonical("9007199254740991"), "9007199254740991");
+        assert_eq!(canonical("[1e21]"), "[1e+21]");
+        assert_eq!(canonical("[1e+21]"), "[1e+21]");
     }
 
     #[test]
@@ -448,12 +476,12 @@ mod tests {
             "{\"a\":1e30}",
             "{\"a\":1e30,\"b\":2}",
             "{\"a\" : 1e30\n}",
-            "[1e30,100000000000000000000.0,-1e30]",
+            "[1e30,1000000000000000000000.0,-1e30]",
             "[\"1e999\",1e30]",
-            "\t100000000000000000000e0\r\n",
-            "[1e30,100000000000000000000]",
-            "\t100000000000000000000\r\n",
-            "{\"a\":9007199254740992}",
+            "\t1000000000000000000000e0\r\n",
+            "[1e30,1e21]",
+            "\t1e21\r\n",
+            "{\"a\":1e21}",
         ] {
             assert!(
                 strict(accepted).is_ok(),
@@ -471,6 +499,9 @@ mod tests {
             "[1e30,1000000000000000000000]",
             "\t1000000000000000000000\r\n",
             "{\"a\":9007199254740993}",
+            "[1e30,100000000000000000000.0,-1e30]",
+            "\t100000000000000000000e0\r\n",
+            "{\"a\":9007199254740992}",
         ] {
             assert!(
                 matches!(strict(refused), Err(ParseError::NumberOutOfRange { .. })),
@@ -486,11 +517,6 @@ mod tests {
         // written, read again and written again, and the two writings are
         // the same bytes.
         for text in [
-            "[1e17]",
-            "[100000000000000000]",
-            "[9007199254740992]",
-            "[9007199254740992.0]",
-            "[1152921504606847000]",
             "[1e+21]",
             "[1.1805916207174113e+21]",
             "[1e23]",

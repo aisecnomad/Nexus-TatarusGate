@@ -30,12 +30,17 @@
 //! a `null`. `description: null` is refused: the reference tool would hash a
 //! JSON `null` there, and MCP defines `description` as a string.
 //!
-//! Every other top-level member of a definition (`icons`, `execution` and
-//! whatever a later protocol revision adds) is not in the digest and is not in
-//! [`pinned_members`]. The gateway serves the reduced form, so an unpinned
-//! member never reaches a client. This differs from the architecture
-//! specification, which says such a definition is refused, and follows the
-//! brief and `docs/kernel/spec-issues.md` (S5).
+//! A definition with any other top-level member (`icons`, `execution` and
+//! whatever a later protocol revision adds) is refused:
+//! [`PinError::UnsupportedMember`]. The members the digest covers are the
+//! [`COVERED_MEMBERS`] and no others. A member outside the digest could change
+//! without a pin moving, and a definition that is trimmed to the covered
+//! members is not the one a reviewer approved. This follows the architecture
+//! specification and the reference runtime, which both refuse such a definition
+//! (`docs/adr/0019-unsupported-tool-members.md`). A later profile covers a new
+//! member by adding it to [`COVERED_MEMBERS`] explicitly; until then a tool that
+//! carries one is not registered, and a server that shows one has the tool
+//! hidden.
 //!
 //! # What this module does not do
 //!
@@ -52,6 +57,23 @@ use tatarus_crypto::sha256;
 /// The name of the current pin scheme. The Registry stores it beside every
 /// digest, and a pin with another scheme is not compared with a current one.
 pub const SCHEME: &str = "rfc8785-jcs-v2";
+
+/// The top-level members of a tool definition that the scheme covers, and the
+/// only ones a definition may carry. A definition with another member cannot
+/// be pinned.
+///
+/// The gateway's `tools/list` filter keeps the same seven and refuses any
+/// other; the two lists have to change together, and a test in this crate
+/// checks that they agree.
+pub const COVERED_MEMBERS: [&str; 7] = [
+    "name",
+    "title",
+    "description",
+    "inputSchema",
+    "outputSchema",
+    "annotations",
+    "_meta",
+];
 
 /// The largest canonical form of a tool definition that is pinned, in bytes.
 /// The limit bounds the work one definition can cause: a signed Registry file
@@ -102,6 +124,10 @@ pub enum PinError {
         /// The member's name in the definition.
         member: &'static str,
     },
+    /// The definition has a top-level member outside [`COVERED_MEMBERS`]. The
+    /// error does not name it: the name comes from the tool server.
+    #[error("the tool definition has a member that the pin scheme does not cover")]
+    UnsupportedMember,
     /// The covered members are larger than [`MAX_DEFINITION_BYTES`] in
     /// canonical form.
     #[error("the tool definition is larger than {max} bytes")]
@@ -140,6 +166,17 @@ fn put_object(
 /// The members the digest covers, and the canonical text that is hashed.
 fn covered_members(definition: &Value) -> Result<(Value, String), PinError> {
     let definition = definition.as_object().ok_or(PinError::NotAnObject)?;
+
+    // A member the digest does not cover is refused, before anything is read
+    // from the definition, whatever else is wrong with it. Trimming it would
+    // pin and serve a definition that is not the one a reviewer saw.
+    if definition
+        .iter()
+        .any(|(member, _)| !COVERED_MEMBERS.contains(&member))
+    {
+        return Err(PinError::UnsupportedMember);
+    }
+
     let mut covered = Object::new();
 
     match definition.get("name") {
@@ -210,13 +247,14 @@ pub fn canonical_preimage(definition: &Value) -> Result<String, PinError> {
     covered_members(definition).map(|(_, text)| text)
 }
 
-/// The definition reduced to the members the digest covers, in the form that
-/// is hashed: `description` and `annotations` are filled in when the
-/// definition has none, and `icons` and every other unpinned member are gone.
+/// The definition in the form that is hashed: `description` and `annotations`
+/// are filled in when the definition has none, and a `null` that stands for
+/// an absent member is gone. Every member of the result is one of the
+/// [`COVERED_MEMBERS`], because a definition with another member has no pin.
 ///
-/// The gateway serves this form, so that nothing the pin does not cover
-/// reaches a client. Pinning the reduced form gives the same pin as pinning
-/// the definition: `pin_tool_definition(&pinned_members(d)?)` equals
+/// The gateway serves this form, so that what a client is shown is what the
+/// pin covers. Pinning the reduced form gives the same pin as pinning the
+/// definition: `pin_tool_definition(&pinned_members(d)?)` equals
 /// `pin_tool_definition(d)`.
 ///
 /// # Errors
@@ -229,8 +267,9 @@ pub fn pinned_members(definition: &Value) -> Result<Value, PinError> {
 /// The pin of a tool definition, as `tools/list` serves it.
 ///
 /// # Errors
-/// Returns [`PinError`] when the definition is not an object, when `name` is
-/// not a non-empty string, when `description` or `title` is present and not a
+/// Returns [`PinError`] when the definition is not an object, when it has a
+/// top-level member outside [`COVERED_MEMBERS`], when `name` is not a
+/// non-empty string, when `description` or `title` is present and not a
 /// string, when `inputSchema`, `outputSchema`, `annotations` or `_meta` is
 /// present and not an object, or when the covered members are larger than
 /// [`MAX_DEFINITION_BYTES`]. A definition that cannot be pinned has no pin;

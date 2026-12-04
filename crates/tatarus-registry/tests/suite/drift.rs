@@ -118,15 +118,35 @@ fn a_tool_that_changed_any_covered_member_is_hidden() {
 }
 
 #[test]
-fn a_member_the_pin_does_not_cover_does_not_hide_a_tool() {
-    let mut served = ledger_definitions();
-    served[0] = with_member(
-        &served[0],
-        "icons",
-        Value::Array(vec![Value::from("https://x.example/i.png")]),
-    );
-    let verdict = registry().check_tools_list(&backend_name("ledger"), &served);
-    assert_eq!(verdict.verdict(0), Some(ToolVerdict::Visible));
+fn a_member_the_pin_does_not_cover_hides_that_tool_and_only_that_tool() {
+    // Ledger V11: the live observation of a tool with a member outside the
+    // covered set is refused, as its registration is. The other tools of the
+    // list are served.
+    for (member, value) in [
+        (
+            "icons",
+            Value::Array(vec![Value::from("https://x.example/i.png")]),
+        ),
+        ("execution", Value::Object(Object::new())),
+        ("x-vendor", Value::from("1")),
+        ("icons", Value::Null),
+    ] {
+        let mut served = ledger_definitions();
+        served[0] = with_member(&served[0], member, value);
+        let verdict = registry().check_tools_list(&backend_name("ledger"), &served);
+        assert_eq!(
+            verdict.verdict(0),
+            Some(ToolVerdict::HiddenInvalid(InvalidReason::NotPinnable(
+                PinError::UnsupportedMember
+            ))),
+            "{member}"
+        );
+        assert_eq!(
+            verdict.visible().collect::<Vec<_>>(),
+            [1, 2, 3, 4],
+            "{member}"
+        );
+    }
 }
 
 #[test]
@@ -260,6 +280,37 @@ fn a_definition_with_no_usable_name_is_hidden() {
     }
     // The valid definitions after them are still visible: only the changed item is hidden.
     assert_eq!(verdict.visible().count(), 5);
+}
+
+#[test]
+fn a_present_description_that_is_not_a_string_hides_the_tool_at_live_observation() {
+    // Ledger V10, live boundary: a server that shows `description: null` (or
+    // any other non-string) has that tool hidden, and only that tool.
+    for description in [
+        Value::Null,
+        Value::from(7_i32),
+        Value::Bool(true),
+        Value::Array(Vec::new()),
+        Value::Object(Object::new()),
+    ] {
+        let mut served = ledger_definitions();
+        served[2] = with_member(&served[2], "description", description.clone());
+        let verdict = registry().check_tools_list(&backend_name("ledger"), &served);
+        assert_eq!(
+            verdict.verdict(2),
+            Some(ToolVerdict::HiddenInvalid(InvalidReason::NotPinnable(
+                PinError::WrongType {
+                    member: "description"
+                }
+            ))),
+            "{description:?}"
+        );
+        assert_eq!(
+            verdict.visible().collect::<Vec<_>>(),
+            [0, 1, 3, 4],
+            "{description:?}"
+        );
+    }
 }
 
 #[test]

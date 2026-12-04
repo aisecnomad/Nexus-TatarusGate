@@ -7,9 +7,13 @@
 #[cfg(test)]
 mod common;
 #[cfg(test)]
+mod contract_replay;
+#[cfg(test)]
 mod defaults;
 #[cfg(test)]
 mod drift;
+#[cfg(test)]
+mod gateway_agreement;
 #[cfg(test)]
 mod lint;
 #[cfg(test)]

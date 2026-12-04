@@ -6,8 +6,9 @@
 //! policy engine would decide on one request and the backend would run another.
 //! So [`parse`] refuses everything on which parsers are known to differ
 //! (duplicate member names, a byte order mark, a second value after the first,
-//! invalid UTF-8, lone surrogates, numbers from 2^53 up that mean more than
-//! the double they read as, numbers a double cannot hold at all) and enforces
+//! invalid UTF-8, lone surrogates, every number from 2^53 up to 10^21, numbers
+//! of 10^21 or more that mean more than the double they read as, numbers a
+//! double cannot hold at all) and enforces
 //! size, depth and value-count limits while it reads.
 //!
 //! - [`parse`] and [`Limits`] read untrusted text into a [`Value`].
@@ -19,12 +20,18 @@
 //!
 //! The crate does not hash: hashing is in `tatarus-crypto`.
 //!
-//! Canonical bytes can be read back. RFC 8785 writes an integral double from
-//! 2^53 up to 10^21 as plain digits, and [`parse`] accepts plain digits from
-//! 2^53 up only when they are the canonical spelling of their double, so every
-//! number written by [`to_canonical_bytes`] is accepted by [`parse`], and
-//! writing what was read gives the same bytes again. A verifier that re-reads
-//! the bytes it hashed therefore hashes the same bytes.
+//! Canonical bytes of an accepted document can be read back. [`parse`] refuses
+//! every number from 2^53 up to 10^21 in magnitude however it is written
+//! (decision V9, `Range`), because RFC 8785 writes such a number as plain
+//! digits, and plain digits at that size are the spelling on which readers
+//! differ. From 10^21 up the canonical spelling has an exponent, and [`parse`]
+//! accepts a number there only when the canonical spelling says exactly what
+//! was written. So every number [`parse`] accepts is written by
+//! [`to_canonical_bytes`] in a form [`parse`] accepts again, and writing what
+//! was read gives the same bytes. A verifier that re-reads the bytes it hashed
+//! therefore hashes the same bytes. The one exception is a [`Value`] built in
+//! code from a double in that range: [`to_canonical_bytes`] writes it as the
+//! RFC says, and [`parse`] refuses what it wrote.
 //!
 //! ```
 //! use tatarus_canon::{Limits, parse, to_canonical_string};

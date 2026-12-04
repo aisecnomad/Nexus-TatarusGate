@@ -1,9 +1,11 @@
 //! The large-number vectors shared with the other implementations.
 //!
 //! `fixtures/numbers/vectors.json` is the contract for how a number of 2^53
-//! or more in magnitude is read. A reader in another language replays the same
-//! file, and the two agree when they accept the same documents and write the
-//! same bytes for them.
+//! or more in magnitude is read: refused below 10^21 (decision V9, `Range`),
+//! and above that accepted only where its canonical spelling says what was
+//! written. A reader in another language replays the same file, and the two
+//! agree when they accept the same documents and write the same bytes for
+//! them.
 
 // Integration tests assert with `unwrap` and indexing, which the workspace
 // allows in test code (clippy.toml) but cannot see as test code here, because
@@ -48,7 +50,7 @@ fn the_vectors_are_decided_as_recorded() {
     let vectors = vectors();
     assert_eq!(
         vectors.len(),
-        41,
+        46,
         "a vector was added or removed: update this count"
     );
     for vector in &vectors {

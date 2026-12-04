@@ -3,10 +3,10 @@
 
 use std::time::Duration;
 
-use tatarus_canon::{Value, from_value, to_value};
+use tatarus_canon::{Object, Value, from_value, to_canonical_string, to_value};
 use tatarus_core::limits::delegation::{HOPS_CEILING, TAINT_WINDOW};
 use tatarus_core::{ActionClass, AutonomyLevel, Effect, TrustTier};
-use tatarus_crypto::b64url_encode;
+use tatarus_crypto::{b64url_encode, sha256};
 use tatarus_registry::pin::{Pin, PinError, pin_instructions, pin_tool_definition};
 use tatarus_registry::{
     CredentialId, CredentialIdError, CumulativeLimit, EntryKind, Grant, Helper, RotaEntry,
@@ -366,6 +366,73 @@ fn a_definition_with_another_name_than_the_entry_is_refused() {
 }
 
 #[test]
+fn a_present_description_that_is_not_a_string_is_refused_at_registration() {
+    // Ledger V10, registration boundary. MCP types `description` as a string,
+    // so a present `null`, number, boolean, array or object is refused here.
+    // The digest the reference tool computes for `description: null` is for
+    // the inventory fingerprint to reproduce; it never admits a tool.
+    for description in [
+        Value::Null,
+        Value::from(7_i32),
+        Value::Bool(true),
+        Value::Array(Vec::new()),
+        Value::Object(Object::new()),
+    ] {
+        let error = refused(|f| {
+            let tool = tool_mut(f, "ledger", "get_balance");
+            let mut object = tool.definition.as_object().unwrap().clone();
+            object.remove("description");
+            object.insert("description", description.clone()).unwrap();
+            tool.definition = Value::Object(object);
+        });
+        assert_eq!(
+            error,
+            ValidationError::DefinitionNotPinnable {
+                backend: s("ledger"),
+                tool: s("get_balance"),
+                source: PinError::WrongType {
+                    member: "description"
+                }
+            },
+            "{description:?}"
+        );
+    }
+}
+
+#[test]
+fn the_reference_digest_of_a_null_description_cannot_register_the_tool() {
+    // Ledger V10: an inventory digest alone cannot authorize a call. Give the
+    // tool a null description and the digest the reference tool computes for
+    // it, which is the SHA-256 of the canonical text with a JSON null in the
+    // description's place. The pin is the reference's and the file is refused
+    // all the same, because the definition is checked before the pin is read.
+    let error = refused(|f| {
+        let tool = tool_mut(f, "ledger", "get_balance");
+        let mut object = tool.definition.as_object().unwrap().clone();
+        object.remove("description");
+        object.insert("description", Value::Null).unwrap();
+        if object.get("annotations").is_none() {
+            object
+                .insert("annotations", Value::Object(Object::new()))
+                .unwrap();
+        }
+        let text = to_canonical_string(&Value::Object(object.clone()));
+        tool.pin = Pin::current(sha256(text.as_bytes()));
+        tool.definition = Value::Object(object);
+    });
+    assert_eq!(
+        error,
+        ValidationError::DefinitionNotPinnable {
+            backend: s("ledger"),
+            tool: s("get_balance"),
+            source: PinError::WrongType {
+                member: "description"
+            }
+        }
+    );
+}
+
+#[test]
 fn a_definition_that_cannot_be_pinned_is_refused() {
     let error = refused(|f| {
         let tool = tool_mut(f, "ledger", "get_balance");
@@ -395,19 +462,33 @@ fn a_definition_that_cannot_be_pinned_is_refused() {
 }
 
 #[test]
-fn members_the_pin_does_not_cover_do_not_make_a_definition_invalid() {
-    // The gateway serves the reduced form, so an unpinned member never reaches a client.
-    assert!(accepted(|f| {
-        let tool = tool_mut(f, "ledger", "get_balance");
-        let mut object = tool.definition.as_object().unwrap().clone();
-        object
-            .insert(
-                "icons",
-                Value::Array(vec![Value::from("https://x.example/i.png")]),
-            )
-            .unwrap();
-        tool.definition = Value::Object(object);
-    }));
+fn a_definition_with_a_member_the_pin_does_not_cover_is_refused_at_registration() {
+    // Ledger V11: registration and live observation both refuse it. A later
+    // profile that covers the member makes it valid again.
+    for (member, value) in [
+        (
+            "icons",
+            Value::Array(vec![Value::from("https://x.example/i.png")]),
+        ),
+        ("execution", Value::Object(Object::new())),
+        ("x-vendor", Value::from("1")),
+    ] {
+        let error = refused(|f| {
+            let tool = tool_mut(f, "ledger", "get_balance");
+            let mut object = tool.definition.as_object().unwrap().clone();
+            object.insert(member, value.clone()).unwrap();
+            tool.definition = Value::Object(object);
+        });
+        assert_eq!(
+            error,
+            ValidationError::DefinitionNotPinnable {
+                backend: s("ledger"),
+                tool: s("get_balance"),
+                source: PinError::UnsupportedMember
+            },
+            "{member}"
+        );
+    }
 }
 
 #[test]
