@@ -53,6 +53,29 @@ In a fresh rig, the two successful requests, revocation and refused call above p
 
 Keys, pins and the SQLite database live in `.state/`, which Git ignores. Create a fresh rig under a new path after certificate expiry. Pass `--state PATH` before the command in every terminal. Stop either service with Ctrl-C.
 
+## Discover the OAuth resource
+
+A POST without a bearer token returns HTTP 401. Its `WWW-Authenticate` header gives the absolute URL of the protected resource metadata. Follow that URL with the same client certificate. The reference maps the gateway's configured HTTPS origin to a loopback listener on port 9443. With a newly initialized rig and both services running, the following commands exercise the exchange with hostname verification enabled.
+
+```sh
+gateway_curl() {
+  curl --silent --show-error --noproxy '*' \
+    --cacert .state/client/ca.pem --cert .state/client/client.pem --key .state/client/client.key \
+    --connect-to gateway.tatarusgate.test:443:127.0.0.1:9443 "$@"
+}
+gateway_curl --include --request POST https://gateway.tatarusgate.test/mcp/catalog
+gateway_curl https://gateway.tatarusgate.test/.well-known/oauth-protected-resource/mcp/catalog
+```
+
+| Listener | Token audience and metadata `resource` | Advertised authorization server |
+| --- | --- | --- |
+| Gateway | `https://gateway.tatarusgate.test/mcp/catalog` | `https://issuer.tatarusgate.test` |
+| Catalog backend | `https://catalog.tatarusgate.test/mcp/catalog` | `https://exchange.tatarusgate.test` |
+
+Both documents advertise the `catalog:read` scope and the HTTP Authorization header for bearer tokens. A valid token missing that scope receives HTTP 403 with `error="insufficient_scope"` and `scope="catalog:read"` in the challenge. The issuer URLs identify local fixture signers. The rig issues tokens in-process. Existing rigs with IP-only server certificates can read the same metadata path over their verified loopback IP, or initialize a fresh rig to use the DNS names. [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html)
+
+The reference CI also follows the challenge on an unmodified Rust agentgateway v1.8.1 listener and checks the four discovery fields above. To repeat this compatibility test on Linux AMD64, pass the release executable to `.venv/bin/python -m tests.verify_agentgateway_discovery /path/to/agentgateway` from `reference/`. The test verifies the binary's SHA-256 digest before starting it and uses a temporary mTLS identity and a local JWKS file. [Pinned agentgateway release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1)
+
 ## Decision and failure behavior
 
 | Check | Behavior on the reference route |

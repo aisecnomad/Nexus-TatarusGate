@@ -8,6 +8,7 @@ import secrets
 import ssl
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import jwt
 from cryptography import x509
@@ -19,7 +20,8 @@ import rfc8785
 
 from . import evidence
 from .config import sign
-from .identity import ACTOR, AUDIENCE, CLIENT, EGRESS, ISSUER, POD, thumbprint
+from .identity import ACTOR, AUDIENCE, CLIENT, EGRESS, ISSUER, LEAF_AUDIENCE, POD, thumbprint
+from .oauth import CATALOG_SCOPE
 from .policy import FLOOR, TEAM
 from .protocol import TOOL, VERSION, descriptor_pin, digest
 
@@ -68,9 +70,10 @@ def init(root):
     backend.mkdir(mode=0o700)
     ca_key = ec.generate_private_key(ec.SECP256R1())
     ca = certificate("TatarusGate reference CA", ca_key, None, ca_key, ca=True)
+    loopback = x509.IPAddress(ipaddress.ip_address("127.0.0.1"))
     for directory, role, sans, usage in [
-        (node, "server", [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))], ExtendedKeyUsageOID.SERVER_AUTH),
-        (backend, "server", [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))], ExtendedKeyUsageOID.SERVER_AUTH),
+        (node, "server", [loopback, x509.DNSName(urlsplit(AUDIENCE).hostname)], ExtendedKeyUsageOID.SERVER_AUTH),
+        (backend, "server", [loopback, x509.DNSName(urlsplit(LEAF_AUDIENCE).hostname)], ExtendedKeyUsageOID.SERVER_AUTH),
         (node, "egress", [x509.UniformResourceIdentifier(EGRESS)], ExtendedKeyUsageOID.CLIENT_AUTH),
         (client, "client", [x509.UniformResourceIdentifier(ACTOR)], ExtendedKeyUsageOID.CLIENT_AUTH),
     ]:
@@ -102,7 +105,7 @@ def init(root):
     evidence.initialize(node / "evidence.db")
 
 
-def issue(client, txn, scope="catalog:read"):
+def issue(client, txn, scope=CATALOG_SCOPE):
     cert = x509.load_pem_x509_certificate((client / "client.pem").read_bytes())
     now = int(time.time())
     claims = {"iss": ISSUER, "sub": "usr_0123456789abcdef", "aud": AUDIENCE,

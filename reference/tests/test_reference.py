@@ -121,7 +121,7 @@ class Gateway(unittest.TestCase):
 
     def test_cedar_layers(self):
         self.assertEqual(self.post(token=lab.issue(self.client, "tree", scope="other"))[1],
-                         {"error": "floor_deny"})
+                         {"error": "insufficient_scope"})
         old = self.server.node.policy
         self.addCleanup(setattr, self.server.node, "policy", old)
         self.server.node.policy = Policy("forbid(principal,action,resource);")
