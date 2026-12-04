@@ -56,9 +56,10 @@ evidence:
       resolved target run in both, and otherwise it is refused as
       `StaleFreshness` with the Engine's operation closed as not sent; a copy that was a warning at gate
       2 and is restricted at dispatch stops a destructive high-impact tool. A copy that now says the
-      tree began after its last heartbeat refuses even a harmless read at dispatch from restricted on,
-      although gate 2 let the call through, and a copy that is fresh at dispatch does not undo a
-      restricted state seen at gate 2. What counts as high-impact
+      tree began after its last heartbeat refuses even a harmless read at dispatch in each state from
+      restricted on (restricted, sustained partition, contained and unverified), although gate 2 let
+      the call through, and forwards it in a fresh copy or a warning. A copy that is fresh at dispatch
+      does not undo a restricted state seen at gate 2. What counts as high-impact
       is pinned as well: a target that is not a model route and is in a high-impact class, and a target
       the registry does not know.
     not_shown: >
@@ -174,8 +175,8 @@ evidence:
       whether or not it carries a token. Nothing is asked of the token verifier, the revocation copy,
       admission, the route rules or the Engine, no budget is touched, and the refusal carries the call's
       own trace. `Unauthenticated` is a 401: its text, kind, status and JSON-RPC code are written out
-      for every reason in the table of `reason_statuses`, and the pipeline test reaches the status
-      through the reason.
+      for every reason in the table of `reason_statuses`. The pipeline test pins the reason, and the
+      table pins the status of that reason.
     not_shown: >
       The connection. The crate takes the proved caller as an input and terminates no connection, so
       "refuses the connection", a mutual-TLS listener without a client certificate and an invalid OIDC
@@ -202,8 +203,8 @@ evidence:
       the edge who presents a token, or for whom a verifier answer is supplied, is refused. A call that
       the node's revocation copy lists is refused as `revoked` at gate 2 in each of the six freshness
       states, and admission is not asked. `revoked` is a 401, as are `invalid_token`, `proof_required`
-      and `tree_expired`: the table of `reason_statuses` writes out the status of each, and the pipeline
-      tests reach it through the reason.
+      and `tree_expired`: the table of `reason_statuses` writes out the status of each. The pipeline
+      tests pin the reason, and the table pins the status of that reason.
     not_shown: >
       The checks themselves. Token type, signature, issuer, audience, expiry, key binding and the
       request-bound proof belong to the token verifier, which is not built; the tests script its answer.

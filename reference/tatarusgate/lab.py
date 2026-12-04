@@ -4,9 +4,9 @@ import http.client
 import ipaddress
 import json
 import os
-import secrets
 import ssl
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
@@ -20,7 +20,8 @@ import rfc8785
 
 from . import evidence
 from .config import sign
-from .identity import ACTOR, AUDIENCE, CLIENT, EGRESS, ISSUER, LEAF_AUDIENCE, POD, thumbprint
+from .identity import (ACTOR, AUDIENCE, CLIENT, EGRESS, ISSUER, LEAF_AUDIENCE, POD,
+                       is_canonical_txn, thumbprint)
 from .oauth import CATALOG_SCOPE
 from .policy import FLOOR, TEAM
 from .protocol import TOOL, VERSION, admission_pin, digest
@@ -112,11 +113,17 @@ def init(root, *, reviewers=None):
     evidence.initialize(node / "evidence.db")
 
 
+def new_txn() -> str:
+    return f"del-{uuid.uuid4()}"
+
+
 def issue(client, txn, scope=CATALOG_SCOPE):
+    if not is_canonical_txn(txn):
+        raise ValueError("invalid transaction identifier")
     cert = x509.load_pem_x509_certificate((client / "client.pem").read_bytes())
     now = int(time.time())
     claims = {"iss": ISSUER, "sub": SUBJECT, "aud": AUDIENCE,
-              "client_id": CLIENT, "iat": now, "exp": now + 60, "jti": secrets.token_hex(16),
+              "client_id": CLIENT, "iat": now, "exp": now + 60, "jti": str(uuid.uuid4()),
               "txn": txn, "scope": scope, "hops_left": 0, "pod_uid": POD, "act": {"sub": ACTOR},
               "cnf": {"x5t#S256": thumbprint(cert.public_bytes(serialization.Encoding.DER))}}
     return jwt.encode(claims, (client / "issuer.key").read_bytes(), algorithm="ES256",

@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from pathlib import Path
+from uuid import uuid4
 
 
 def wait_for_listener(process, port):
@@ -63,7 +64,8 @@ def main(root):
     with ExitStack() as stack:
         backend = start_listener(stack, cmd + ["backend"])
         gateway = start_listener(stack, cmd + ["serve", "--backend-port", str(backend)])
-        call = cmd + ["call", "--port", str(gateway)]
+        txn = f"del-{uuid4()}"
+        call = cmd + ["call", "--port", str(gateway), "--txn", txn]
 
         def invoke(args, code):
             reply = subprocess.run(args, capture_output=True, text=True)
@@ -75,7 +77,7 @@ def main(root):
         assert listed["response"]["result"]["tools"][0]["name"] == "catalog_lookup"
         read = invoke(call, 0)
         assert read["response"]["result"]["content"][0]["text"] == "Model Context Protocol"
-        subprocess.run(cmd + ["revoke", "demo"], check=True)
+        subprocess.run(cmd + ["revoke", txn], check=True)
         denied = invoke(call, 1)
         assert denied["status"] == 401 and denied["response"]["error"] == "revoked_or_expired"
         head = invoke(cmd + ["verify", "--head", denied["receipt"]], 0)

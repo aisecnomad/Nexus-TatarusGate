@@ -35,7 +35,18 @@ Two statements in the coordination ledger disagree on merge method. One says to 
 
 The recommended check names the GitHub Actions app (`integration_id` 15368, read from the check runs of this repository). Without it, a commit status called `Verified CI` posted by any other app or token would satisfy the rule.
 
-`tools/ci/tests/test_governance.py` keeps this file honest: the required check must be the `name:` of the aggregate job, and the workflow must have no path filter. It also keeps the gates behind that check from being weakened without a test change: no job or step may carry `continue-on-error`, every step runs under `shell: bash` (so a pipeline fails when any of its commands fails), every `pip install` is hash-locked and binary-only or offline, the `deny` job runs cargo-deny exactly as pinned, every lane a job waits for is reported by `tools/ci/lanes.py`, and no lock file is sourced.
+`tools/ci/tests/test_governance.py` keeps this file honest: the required check must be the `name:` of the aggregate job, and the workflow must have no path filter. It also keeps the gates behind that check from being weakened without a test change:
+
+- each lane job runs exactly when `inventory` reports its lane, and the three repository-wide jobs always run;
+- the gates are pinned as they run, job header and steps: the Rust lane's gates come first and whole, and so do the contract digests; the `deny`, `msrv` and `traceability` jobs are pinned whole. An action's SHA is left out, so a Dependabot bump is not a gate change;
+- only `deny` and `msrv` change `RUSTFLAGS`, and no job sets `RUSTC`, a compiler wrapper or `CARGO_ENCODED_RUSTFLAGS`; no `.cargo/config.toml` is tracked, since one could run every test binary through `true`;
+- no job or step may carry `continue-on-error`;
+- every step runs under `shell: bash`, so a pipeline fails when any of its commands fails. A job with its own `defaults:` says it again, because a job's `defaults.run` replaces the workflow's;
+- every `pip install` is hash-locked and binary-only, or offline;
+- every lane a job waits for is reported by `tools/ci/lanes.py`;
+- no lock file is sourced.
+
+`tools/ci/tests/test_aggregate_gate.py` runs the aggregate's script, as GitHub runs it, against each combination of job results.
 
 Required approving reviews stay at zero until there is a second maintainer who can review. Requiring a signature on every commit is not in this ruleset. The history is not signed, and turning that rule on now would reject the current contributors. Signed commits and tags belong in the ruleset after the maintainers have published the keys they will sign with.
 

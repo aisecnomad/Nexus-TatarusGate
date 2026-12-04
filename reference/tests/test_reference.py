@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -86,6 +87,14 @@ class Contracts(unittest.TestCase):
             self.assertEqual(exc.exception.status, status)
         self.assertEqual(parse(b'{"text":"[[["}'), {"text": "[[["})
 
+    def test_cli_refuses_noncanonical_transaction_arguments(self):
+        for args in (("call", "--txn", "demo"), ("revoke", "demo")):
+            with self.subTest(command=args[0]):
+                completed = subprocess.run([sys.executable, "-m", "tatarusgate", *args],
+                                           capture_output=True, text=True)
+                self.assertEqual(completed.returncode, 2)
+                self.assertIn("expected del- followed by a canonical lowercase UUID", completed.stderr)
+
 
 class Gateway(unittest.TestCase):
     @classmethod
@@ -96,6 +105,7 @@ class Gateway(unittest.TestCase):
         lab.init(cls.root)
         cls.client = cls.root / "client"
         cls.node = cls.root / "node"
+        cls.txn = lab.new_txn()
         cls.backend = CatalogServer(cls.root / "backend", 0)
         backend_thread = threading.Thread(target=cls.backend.serve_forever)
         backend_thread.start()
@@ -111,7 +121,7 @@ class Gateway(unittest.TestCase):
         cls.addClassCleanup(cls.server.shutdown)
 
     def post(self, *, token=None, body=None, headers=None):
-        return lab.post(self.client, self.port, token if token is not None else lab.issue(self.client, "tree"),
+        return lab.post(self.client, self.port, token if token is not None else lab.issue(self.client, self.txn),
                         body if body is not None else json.dumps(CALL).encode(), headers=headers)
 
     def last_receipt(self, receipt):
@@ -140,10 +150,12 @@ class Gateway(unittest.TestCase):
                          ["result"]["tools"], [TOOL])
 
     def test_signed_token_profile(self):
-        original = lab.issue(self.client, "tree")
+        original = lab.issue(self.client, self.txn)
         claims = jwt.decode(original, options={"verify_signature": False})
         for change in ({"aud": [AUDIENCE]}, {"aud": "https://other.test"}, {"iss": "https://other.test"},
                        {"cnf": {}}, {"cnf": {"x5t#S256": "other"}}, {"sub": "alice@example.org"},
+                       {"jti": "legacy-token-id"}, {"txn": "99481a0c-3e12-4b77-88c1-0029a8f71c44"},
+                       {"sub": "usr_" + "a" * 17},
                        {"exp": claims["iat"] + 61}, {"iat": int(time.time()) - 100, "exp": int(time.time()) - 40},
                        {"client_id": None}, {"act": {"sub": "unregistered"}}, {"pod_uid": "other"},
                        {"hops_left": True}, {"exp": str(claims["exp"])}):
@@ -156,7 +168,7 @@ class Gateway(unittest.TestCase):
             self.assertEqual(self.post(token=token)[0], 401)
 
     def test_cedar_layers(self):
-        self.assertEqual(self.post(token=lab.issue(self.client, "tree", scope="other"))[1],
+        self.assertEqual(self.post(token=lab.issue(self.client, self.txn, scope="other"))[1],
                          {"error": "insufficient_scope"})
         old = self.server.node.policy
         self.addCleanup(setattr, self.server.node, "policy", old)
@@ -208,11 +220,11 @@ class Gateway(unittest.TestCase):
         status, reply, receipt = self.post(body=b"{}", headers={"Content-Length": "3"})
         self.assertEqual((status, reply), (400, {"error": "invalid_length"}))
         event, wire = self.last_receipt(receipt)
-        self.assertEqual((event["txn"], wire["admitted"]), ("tree", False))
+        self.assertEqual((event["txn"], wire["admitted"]), (self.txn, False))
         self.assertNotIn("arguments_mac", event)
 
     def test_mint_and_decision_bind_verified_route(self):
-        status, _, receipt = self.post(token=lab.issue(self.client, "snapshot-audit"))
+        status, _, receipt = self.post(token=lab.issue(self.client, lab.new_txn()))
         self.assertEqual(status, 200)
         self.last_receipt(receipt)
         payload = parse((self.node / "route.json").read_bytes())["payload"]
@@ -232,20 +244,21 @@ class Gateway(unittest.TestCase):
                              (payload["generation"], "sha256:" + digest(payload), sorted(reviewers)))
 
     def test_revoke_is_durable_and_scoped(self):
-        cmd = [sys.executable, "-m", "tatarusgate", "--state", str(self.root), "revoke", "killed"]
+        txn = lab.new_txn()
+        cmd = [sys.executable, "-m", "tatarusgate", "--state", str(self.root), "revoke", txn]
         subprocess.run(cmd, capture_output=True, check=True)
         with patch.object(self.server.node.egress, "forward", side_effect=AssertionError("unexpected egress")):
-            self.assertEqual(self.post(token=lab.issue(self.client, "killed"))[0], 401)
+            self.assertEqual(self.post(token=lab.issue(self.client, txn))[0], 401)
         self.assertEqual(self.post()[0], 200)
         restored = Node(self.node)
         with evidence.transaction(restored.db) as conn:
-            self.assertIsNotNone(conn.execute("SELECT 1 FROM revoked WHERE txn='killed'").fetchone())
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM revoked WHERE txn=?", (txn,)).fetchone())
 
     def test_revocation_during_backend_exchange(self):
         egress = self.server.node.egress
         forward = egress.forward
         for phase in ("before_mint", "before_release"):
-            txn = "race-" + phase
+            txn = lab.new_txn()
 
             def revoke():
                 subprocess.run([sys.executable, "-m", "tatarusgate", "--state", str(self.root),
@@ -276,7 +289,7 @@ class Gateway(unittest.TestCase):
         self.assertGreaterEqual(count, 8)
 
     def test_leaf_is_bound_and_narrower(self):
-        token = lab.issue(self.client, "parent", scope="catalog:read unused:scope")
+        token = lab.issue(self.client, lab.new_txn(), scope="catalog:read unused:scope")
         parent = jwt.decode(token, options={"verify_signature": False})
         parent["exp"] = int(time.time()) + 8
         egress = self.server.node.egress
@@ -284,6 +297,9 @@ class Gateway(unittest.TestCase):
                           audience="https://catalog.tatarusgate.test/mcp/catalog")
         self.assertEqual((leaf["scope"], leaf["txn"], leaf["sub"]),
                          ("catalog:read", parent["txn"], parent["sub"]))
+        self.assertEqual(str(uuid.UUID(parent["jti"])), parent["jti"])
+        self.assertEqual(str(uuid.UUID(leaf["jti"])), leaf["jti"])
+        self.assertNotEqual(leaf["jti"], parent["jti"])
         self.assertEqual(leaf["exp"], parent["exp"])
         self.assertLessEqual(leaf["exp"] - leaf["iat"], 60)
         self.assertEqual(leaf["cnf"], {"x5t#S256": egress.binding})

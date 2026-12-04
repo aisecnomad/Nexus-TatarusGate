@@ -36,6 +36,34 @@ def job_lines(code, name):
     return lines
 
 
+def job_names(code):
+    """The names of a workflow's jobs, in order."""
+    jobs = code[code.index("jobs:") + 1:]
+    return [m.group(1) for line in jobs if (m := re.fullmatch(r"  ([a-z][a-z0-9_-]*):", line))]
+
+
+def unpinned(line):
+    """The line with an action's commit SHA and tag replaced, so that a Dependabot bump is not an
+    edit to a gate. check_action_pins.py holds every `uses:` to a full commit SHA."""
+    return re.sub(r"@[0-9a-f]{40} # \S+$", "@<pinned>", line)
+
+
+def job_parts(code, name):
+    """(header, steps) of one job: its lines before `steps:`, and each step as a list of lines.
+    A job key after the steps, or any line the step list does not explain, fails the read."""
+    lines = [unpinned(line) for line in job_lines(code, name)]
+    start = lines.index("    steps:")
+    steps = []
+    for line in lines[start + 1:]:
+        if line.startswith("      - "):
+            steps.append([line])
+        elif steps and line.startswith("        "):
+            steps[-1].append(line)
+        else:
+            raise AssertionError(f"{name}: a line outside any step: {line!r}")
+    return lines[:start], steps
+
+
 def rule(ruleset, kind):
     found = [r for r in ruleset["rules"] if r["type"] == kind]
     if len(found) != 1:
@@ -242,6 +270,238 @@ class TheGatesCannotBeWeakenedQuietly(unittest.TestCase):
             with self.subTest(script=script):
                 code = code_lines((ROOT / "tools" / "ci" / script).read_text(encoding="utf-8"))
                 self.assertIn(f'read_lock "$here/{lock}" {prefix}', code)
+
+
+CHECKOUT = ["      - uses: actions/checkout@<pinned>", "        with:", "          persist-credentials: false"]
+SETUP_PYTHON = ["      - uses: actions/setup-python@<pinned>", "        with:", '          python-version: "3.12"']
+
+RUST_HEADER = [
+    "    name: Rust (fmt, clippy, test, build, licences)",
+    "    needs: inventory",
+    "    if: needs.inventory.outputs.has_cargo == 'true'",
+    "    runs-on: ubuntu-24.04",
+    "    timeout-minutes: 45",
+]
+# The gates the rust job runs before anything else may run in it.
+RUST_GATES = [
+    CHECKOUT,
+    ["      - run: rustup show active-toolchain && cargo --version"],
+    ["      - run: cargo fmt --all --check"],
+    ["      - run: cargo clippy --workspace --all-targets --locked -- -D warnings"],
+    ["      - run: cargo test --workspace --locked"],
+    ["      - run: cargo build --workspace --locked"],
+    [
+        "      - name: The development CA is a dev-dependency only",
+        "        if: hashFiles('crates/tatarus-devpki/Cargo.toml') != ''",
+        "        run: |",
+        """          dependents="$(cargo tree --locked --workspace -e normal,build -i tatarus-devpki --prefix none --format '{p}' | tail -n +2)\"""",
+        '          if [ -n "$dependents" ]; then',
+        """            printf 'tatarus-devpki may be a dev-dependency only. These depend on it:\\n%s\\n' "$dependents" >&2""",
+        "            exit 1",
+        "          fi",
+    ],
+    [
+        "      - uses: actions/setup-python@<pinned>",
+        "        if: needs.inventory.outputs.has_traceability == 'true'",
+        "        with:",
+        '          python-version: "3.12"',
+    ],
+    [
+        "      - name: Every test named as evidence exists and the evidence page is current",
+        "        if: needs.inventory.outputs.has_traceability == 'true'",
+        "        run: |",
+        '          test -f tools/traceability/evidence.py || { echo "::error::tools/traceability/evidence.py is missing"; exit 1; }',
+        '          python -m venv "$RUNNER_TEMP/traceability"',
+        """          "$RUNNER_TEMP/traceability/bin/python" -m pip install --require-hashes --only-binary=':all:' -r tools/ci/requirements-traceability.txt""",
+        '          "$RUNNER_TEMP/traceability/bin/python" tools/traceability/evidence.py --check',
+    ],
+    [
+        "      - name: Documentation builds with warnings denied",
+        "        env:",
+        "          RUSTDOCFLAGS: -D warnings",
+        "        run: cargo doc --workspace --no-deps --locked",
+    ],
+]
+
+MSRV = (
+    [
+        "    name: Builds on the declared rust-version",
+        "    needs: inventory",
+        "    if: needs.inventory.outputs.has_cargo == 'true'",
+        "    runs-on: ubuntu-24.04",
+        "    timeout-minutes: 30",
+        "    env:",
+        '      RUSTFLAGS: ""',
+    ],
+    [
+        CHECKOUT,
+        [
+            "      - name: Check on the declared rust-version",
+            "        run: |",
+            "          set -euo pipefail",
+            """          msrv="$(sed -n 's/^rust-version = "\\([0-9][0-9.]*\\)"$/\\1/p' Cargo.toml)\"""",
+            '          if [ -z "$msrv" ]; then echo "::error::no rust-version in the root Cargo.toml"; exit 1; fi',
+            '          case "$msrv" in *.*.*) ;; *) msrv="$msrv.0" ;; esac',
+            '          rustup toolchain install "$msrv" --profile minimal --no-self-update',
+            '          cargo "+$msrv" check --workspace --all-targets --locked',
+        ],
+    ],
+)
+
+TRACEABILITY = (
+    [
+        "    name: Traceability (register, component map, tools)",
+        "    needs: inventory",
+        "    if: needs.inventory.outputs.has_traceability == 'true'",
+        "    runs-on: ubuntu-24.04",
+        "    timeout-minutes: 10",
+    ],
+    [
+        CHECKOUT,
+        SETUP_PYTHON,
+        [
+            "      - name: Install PyYAML from hash-locked requirements",
+            "        run: python -m pip install --require-hashes --only-binary=':all:' -r tools/ci/requirements-traceability.txt",
+        ],
+        ["      - name: Requirements register is well formed", "        run: python tools/traceability/validate.py"],
+        [
+            "      - name: Coverage page is current and the component map names real crates",
+            "        run: python tools/traceability/coverage.py --check",
+        ],
+        ["      - name: The tools' own tests", "        run: python -m unittest discover -s tools/traceability"],
+    ],
+)
+
+DENY = (
+    [
+        "    name: Dependency policy (cargo-deny from crates.io, locked)",
+        "    needs: inventory",
+        "    if: needs.inventory.outputs.has_cargo == 'true'",
+        "    runs-on: ubuntu-24.04",
+        "    timeout-minutes: 30",
+        "    env:",
+        '      RUSTFLAGS: ""',
+    ],
+    [
+        CHECKOUT,
+        [
+            "      - name: deny.toml is present",
+            '        run: test -f deny.toml || { echo "::error::deny.toml is missing; the Rust workspace needs its dependency policy"; exit 1; }',
+        ],
+        ["      - name: Install cargo-deny 0.22.3", "        run: cargo install --locked --version 0.22.3 cargo-deny"],
+        [
+            "      - name: Advisories, bans, licences and sources against deny.toml",
+            "        run: cargo deny --locked --all-features check advisories bans licenses sources",
+        ],
+    ],
+)
+
+CONTRACTS_HEADER = [
+    "    name: Contract fixtures replay",
+    "    needs: inventory",
+    "    if: needs.inventory.outputs.has_contracts == 'true'",
+    "    runs-on: ubuntu-24.04",
+    "    timeout-minutes: 10",
+]
+CONTRACTS_GATES = [
+    CHECKOUT,
+    [
+        "      - name: Every fixture manifest matches its files",
+        "        run: |",
+        '          test -f tests/fixtures/contracts/tatarus-canon/SHA256SUMS || { echo "::error::tests/fixtures/contracts/tatarus-canon/SHA256SUMS is missing; the canon vectors need their digests"; exit 1; }',
+        "          found=0",
+        "          while IFS= read -r -d '' manifest; do",
+        "            found=1",
+        '            echo "checking $manifest"',
+        '            (cd "$(dirname "$manifest")" && sha256sum --check --strict "$(basename "$manifest")")',
+        "          done < <(find tests/fixtures/contracts -type f -name SHA256SUMS -print0)",
+        '          [ "$found" = 1 ] || echo "::notice::no SHA256SUMS manifest under tests/fixtures/contracts"',
+    ],
+]
+
+# The lane each job runs for. The aggregate accepts a skipped job, so a lane job runs exactly
+# when inventory reports its lane, and the three repository-wide jobs always run.
+LANE_OF_JOB = {
+    "reference": "reference", "rust": "cargo", "deny": "cargo", "msrv": "cargo", "controller": "controller",
+    "contracts": "contracts", "conformance": "conformance", "traceability": "traceability",
+}
+
+
+class TheGatesRunWhole(unittest.TestCase):
+    """Each gate pinned as it runs: the job's header, and its steps up to the last gate. Review
+    6195012306 (01JYWyP1) found eleven edits to the gates that #72 moved which kept a step and took
+    its teeth out, and passed every other check: a warning allowed, a step dropped, a guard made
+    harmless, a step replaced by `true`, `--locked` dropped, `|| true` added. A whole job can be
+    switched off by its `if:` too, or pointed somewhere else by a job-level `env:`, `defaults:` or
+    `container:`, and the aggregate accepts a skipped job. An action's SHA is left out of the
+    comparison; check_action_pins.py pins it."""
+
+    def setUp(self):
+        self.code = code_lines(VERIFIED_CI.read_text(encoding="utf-8"))
+
+    def test_each_job_runs_exactly_when_its_lane_exists(self):
+        conditions = {
+            name: [line.strip() for line in job_lines(self.code, name) if line.startswith("    if:")]
+            for name in job_names(self.code)
+        }
+        expected = {name: [f"if: needs.inventory.outputs.has_{lane} == 'true'"] for name, lane in LANE_OF_JOB.items()}
+        expected.update({"inventory": [], "workflows": [], "secrets": [], "verified-ci": ["if: always()"]})
+        self.assertEqual(conditions, expected)
+
+    def test_the_workflow_environment_is_exactly_this(self):
+        top = self.code[: self.code.index("jobs:")]
+        start = top.index("env:")
+        env = []
+        for line in top[start + 1:]:
+            if not line.startswith("  "):
+                break
+            env.append(line)
+        self.assertEqual(env, [
+            "  CARGO_TERM_COLOR: always",
+            '  CARGO_INCREMENTAL: "0"',
+            "  RUSTFLAGS: -D warnings",
+            '  PIP_DISABLE_PIP_VERSION_CHECK: "1"',
+        ])
+
+    def test_only_the_two_tool_jobs_change_the_compiler_flags(self):
+        # CARGO_ENCODED_RUSTFLAGS overrides RUSTFLAGS, and RUSTC, RUSTC_WRAPPER and
+        # RUSTC_WORKSPACE_WRAPPER replace or wrap the compiler. deny builds cargo-deny and msrv
+        # checks with an older compiler, so neither holds this repository's lints.
+        for name in job_names(self.code):
+            with self.subTest(job=name):
+                found = [line.strip() for line in job_lines(self.code, name) if "RUSTFLAGS" in line or "RUSTC" in line]
+                self.assertEqual(found, ['RUSTFLAGS: ""'] if name in ("deny", "msrv") else [])
+
+    def test_the_rust_lane_runs_its_gates_first_and_whole(self):
+        header, steps = job_parts(self.code, "rust")
+        self.assertEqual(header, RUST_HEADER)
+        self.assertEqual(steps[: len(RUST_GATES)], RUST_GATES)
+
+    def test_the_msrv_job_runs_whole(self):
+        self.assertEqual(job_parts(self.code, "msrv"), MSRV)
+
+    def test_the_traceability_lane_runs_whole(self):
+        self.assertEqual(job_parts(self.code, "traceability"), TRACEABILITY)
+
+    def test_the_dependency_policy_job_runs_whole(self):
+        self.assertEqual(job_parts(self.code, "deny"), DENY)
+
+    def test_the_contract_digests_are_checked_first_and_whole(self):
+        header, steps = job_parts(self.code, "contracts")
+        self.assertEqual(header, CONTRACTS_HEADER)
+        self.assertEqual(steps[: len(CONTRACTS_GATES)], CONTRACTS_GATES)
+
+    def test_no_cargo_configuration_changes_how_the_gates_build_or_run(self):
+        # A tracked .cargo/config.toml could set `[target.<triple>] runner = "true"`, and `cargo
+        # test` would pass without running a test binary; or a `rustc-wrapper` that drops
+        # `-D warnings`. Cargo reads one from the directory it runs in and every parent.
+        # Untracked files count too, so that a local run sees what a commit would add.
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=ROOT, capture_output=True, check=True,
+        ).stdout.decode("utf-8").split("\0")
+        configs = [path for path in listed if re.search(r"(^|/)\.cargo/config(\.toml)?$", path)]
+        self.assertEqual(configs, [])
 
 
 class TagRuleset(unittest.TestCase):
