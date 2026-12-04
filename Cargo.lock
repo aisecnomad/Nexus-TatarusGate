@@ -1500,8 +1500,10 @@ name = "tatarus-token"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "tatarus-approval",
  "tatarus-canon",
  "tatarus-crypto",
+ "tatarus-receipt",
  "thiserror",
 ]
 

@@ -34,6 +34,7 @@
 
 use std::collections::BTreeMap;
 
+use tatarus_receipt::Outcome;
 use thiserror::Error;
 
 /// Longest window a ceiling may use: 31 days.
@@ -150,20 +151,6 @@ pub struct Reservation<'a> {
     pub currency: &'a str,
 }
 
-/// The outcome that closes a dispatch intent (spec: *Dispatch intents and
-/// outcomes*), as it affects a reservation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Settlement {
-    /// The backend confirmed the action: the amount stays counted.
-    Committed,
-    /// The backend refused and nothing changed: the reservation is released.
-    Rejected,
-    /// Nothing left the enforcement point: the reservation is released.
-    NotSent,
-    /// Sent with no answer: the amount stays counted until resolved.
-    Unknown,
-}
-
 /// What a successful [`RunningTotals::reserve`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reserved {
@@ -194,7 +181,7 @@ pub struct RebuiltEntry {
     pub at_ms: u64,
     /// The recorded outcome. `None` (an intent with no outcome yet) counts
     /// as reserved.
-    pub settlement: Option<Settlement>,
+    pub outcome: Option<Outcome>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,24 +197,24 @@ impl State {
         !matches!(self, Self::Released)
     }
 
-    fn after(self, settlement: Settlement) -> Option<Self> {
-        let next = match settlement {
-            Settlement::Committed => Self::Committed,
-            Settlement::Rejected | Settlement::NotSent => Self::Released,
-            Settlement::Unknown => Self::Unknown,
+    fn after(self, outcome: Outcome) -> Option<Self> {
+        let next = match outcome {
+            Outcome::Committed => Self::Committed,
+            Outcome::Rejected | Outcome::NotSent => Self::Released,
+            Outcome::Unknown => Self::Unknown,
         };
-        match (self, settlement) {
+        match (self, outcome) {
             (Self::Reserved, _) => Some(next),
             // A sent call is resolved by a person or a status call: it
             // happened, or the backend confirms nothing changed. It cannot
             // become "not sent".
-            (Self::Unknown, Settlement::Committed | Settlement::Rejected | Settlement::Unknown) => {
+            (Self::Unknown, Outcome::Committed | Outcome::Rejected | Outcome::Unknown) => {
                 Some(next)
             }
             // A committed action is never reported as failed, and a released
             // one is never counted again. Repeating the same outcome is fine.
-            (Self::Committed, Settlement::Committed) => Some(Self::Committed),
-            (Self::Released, Settlement::Rejected | Settlement::NotSent) => Some(Self::Released),
+            (Self::Committed, Outcome::Committed) => Some(Self::Committed),
+            (Self::Released, Outcome::Rejected | Outcome::NotSent) => Some(Self::Released),
             _ => None,
         }
     }
@@ -326,7 +313,7 @@ impl RunningTotals {
             if !valid {
                 return Err(LimitError::InvalidReservation);
             }
-            let state = match r.settlement {
+            let state = match r.outcome {
                 None => State::Reserved,
                 Some(s) => State::Reserved
                     .after(s)
@@ -429,14 +416,14 @@ impl RunningTotals {
     ///
     /// # Errors
     /// [`LimitError::UnknownOp`] when nothing was reserved under the id.
-    /// [`LimitError::SettlementConflict`] when the outcome contradicts the
+    /// [`LimitError::OutcomeConflict`] when the outcome contradicts the
     /// recorded one, such as a committed action reported as failed.
-    pub fn settle(&mut self, op_id: &str, settlement: Settlement) -> Result<(), LimitError> {
+    pub fn settle(&mut self, op_id: &str, outcome: Outcome) -> Result<(), LimitError> {
         let entry = self.entries.get_mut(op_id).ok_or(LimitError::UnknownOp)?;
         entry.state = entry
             .state
-            .after(settlement)
-            .ok_or(LimitError::SettlementConflict)?;
+            .after(outcome)
+            .ok_or(LimitError::OutcomeConflict)?;
         Ok(())
     }
 
@@ -527,7 +514,7 @@ pub enum LimitError {
     UnknownOp,
     /// The outcome contradicts the one recorded.
     #[error("outcome conflicts with the recorded outcome")]
-    SettlementConflict,
+    OutcomeConflict,
     /// The store has not rebuilt its totals since the home cluster was lost.
     #[error("running totals not rebuilt")]
     NotRebuilt,

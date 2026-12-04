@@ -30,6 +30,7 @@ mod error;
 pub mod exchange;
 pub mod jws;
 pub mod limits;
+pub mod mint_txn;
 pub mod revocation_keys;
 pub mod scope;
 pub mod txn;
@@ -41,7 +42,11 @@ pub use exchange::{ActorProof, CalleeKind, ExchangeContext, ExchangeRequest, exc
 pub use jws::{Alg, IssuerKeys, PinnedKey, VerifiedToken, VerifyPolicy, mint, verify};
 pub use limits::{
     Ceiling, ClusterRole, Counter, LimitError, LimitRule, RebuiltEntry, Reservation, Reserved,
-    RunningTotals, Settlement,
+    RunningTotals,
+};
+pub use mint_txn::{
+    IntentLog, IntentLogUnavailable, MintCall, MintGrant, MintLedger, MintRefusal,
+    PresentedApproval, SettleError, Spend,
 };
 pub use revocation_keys::{RevocationKeys, RevocationSubject};
 pub use scope::{Scope, ScopeError};

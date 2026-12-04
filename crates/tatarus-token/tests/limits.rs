@@ -7,9 +7,10 @@
     clippy::panic
 )]
 
+use tatarus_receipt::Outcome;
 use tatarus_token::{
     Ceiling, ClusterRole, Counter, LimitError, LimitRule, RebuiltEntry, Reservation, Reserved,
-    RunningTotals, Settlement,
+    RunningTotals,
 };
 
 const T0: u64 = 1_800_000_000_000;
@@ -59,7 +60,7 @@ fn a_hundred_payments_just_under_the_threshold_do_not_pass() {
         let op = format!("op-{i}");
         match t.reserve(&r, HOME, &res(&op, "usr_1", "agent:a", 9_999), T0 + i) {
             Ok(Reserved::New) => {
-                t.settle(&op, Settlement::Committed).unwrap();
+                t.settle(&op, Outcome::Committed).unwrap();
                 passed += 1;
             }
             Err(LimitError::CeilingExceeded) => {}
@@ -108,24 +109,24 @@ fn the_agent_counter_holds_across_users_and_nothing_is_half_reserved() {
 #[test]
 fn only_rejected_and_not_sent_release_a_reservation() {
     let r = rule();
-    for (settlement, released) in [
-        (Settlement::Rejected, true),
-        (Settlement::NotSent, true),
-        (Settlement::Committed, false),
+    for (outcome, released) in [
+        (Outcome::Rejected, true),
+        (Outcome::NotSent, true),
+        (Outcome::Committed, false),
         // Sent with no answer: the money may have moved.
-        (Settlement::Unknown, false),
+        (Outcome::Unknown, false),
     ] {
         let mut t = RunningTotals::new();
         t.reserve(&r, HOME, &res("op-1", "usr_1", "agent:a", 100_000), T0)
             .unwrap();
-        t.settle("op-1", settlement).unwrap();
+        t.settle("op-1", outcome).unwrap();
         let want = if released { 0 } else { 100_000 };
-        assert_eq!(user_total(&t, "usr_1", T0), want, "{settlement:?}");
+        assert_eq!(user_total(&t, "usr_1", T0), want, "{outcome:?}");
         assert_eq!(
             t.reserve(&r, HOME, &res("op-2", "usr_1", "agent:a", 1), T0)
                 .is_ok(),
             released,
-            "{settlement:?}"
+            "{outcome:?}"
         );
     }
 }
@@ -142,35 +143,31 @@ fn outcomes_move_one_way() {
     // An unknown outcome is resolved to committed or rejected, never to
     // "not sent", because it was sent.
     let mut t = reserved();
-    t.settle("op-1", Settlement::Unknown).unwrap();
+    t.settle("op-1", Outcome::Unknown).unwrap();
     assert_eq!(
-        t.settle("op-1", Settlement::NotSent),
-        Err(LimitError::SettlementConflict)
+        t.settle("op-1", Outcome::NotSent),
+        Err(LimitError::OutcomeConflict)
     );
-    t.settle("op-1", Settlement::Rejected).unwrap();
+    t.settle("op-1", Outcome::Rejected).unwrap();
     assert_eq!(user_total(&t, "usr_1", T0), 0);
 
     // A committed action is never reported as failed.
     let mut t = reserved();
-    t.settle("op-1", Settlement::Committed).unwrap();
-    for s in [
-        Settlement::Rejected,
-        Settlement::NotSent,
-        Settlement::Unknown,
-    ] {
-        assert_eq!(t.settle("op-1", s), Err(LimitError::SettlementConflict));
+    t.settle("op-1", Outcome::Committed).unwrap();
+    for s in [Outcome::Rejected, Outcome::NotSent, Outcome::Unknown] {
+        assert_eq!(t.settle("op-1", s), Err(LimitError::OutcomeConflict));
     }
-    t.settle("op-1", Settlement::Committed).unwrap();
+    t.settle("op-1", Outcome::Committed).unwrap();
     assert_eq!(user_total(&t, "usr_1", T0), 500);
 
     // A released reservation is never counted again.
     let mut t = reserved();
-    t.settle("op-1", Settlement::NotSent).unwrap();
-    for s in [Settlement::Committed, Settlement::Unknown] {
-        assert_eq!(t.settle("op-1", s), Err(LimitError::SettlementConflict));
+    t.settle("op-1", Outcome::NotSent).unwrap();
+    for s in [Outcome::Committed, Outcome::Unknown] {
+        assert_eq!(t.settle("op-1", s), Err(LimitError::OutcomeConflict));
     }
     assert_eq!(
-        t.settle("op-2", Settlement::Committed),
+        t.settle("op-2", Outcome::Committed),
         Err(LimitError::UnknownOp)
     );
 }
@@ -193,7 +190,7 @@ fn an_operation_reserves_once() {
         assert_eq!(t.reserve(&r, HOME, &other, T0), Err(LimitError::OpConflict));
     }
     // Once sent or released, the id does not reserve again.
-    t.settle("op-1", Settlement::NotSent).unwrap();
+    t.settle("op-1", Outcome::NotSent).unwrap();
     assert_eq!(t.reserve(&r, HOME, &a, T0), Err(LimitError::OpConflict));
 }
 
@@ -251,7 +248,7 @@ fn a_cluster_share_is_divided_never_multiplied() {
     }
 }
 
-fn entry(op: &str, amount: u64, at_ms: u64, settlement: Option<Settlement>) -> RebuiltEntry {
+fn entry(op: &str, amount: u64, at_ms: u64, outcome: Option<Outcome>) -> RebuiltEntry {
     RebuiltEntry {
         op_id: op.into(),
         tenant: "acme".into(),
@@ -261,7 +258,7 @@ fn entry(op: &str, amount: u64, at_ms: u64, settlement: Option<Settlement>) -> R
         currency: "EUR".into(),
         amount,
         at_ms,
-        settlement,
+        outcome,
     }
 }
 
@@ -291,11 +288,11 @@ fn nothing_is_reserved_until_the_totals_are_rebuilt() {
     // Committed, unknown and intents with no outcome count; released ones
     // do not.
     t.rebuild([
-        entry("op-1", 40_000, T0, Some(Settlement::Committed)),
-        entry("op-2", 30_000, T0, Some(Settlement::Unknown)),
+        entry("op-1", 40_000, T0, Some(Outcome::Committed)),
+        entry("op-2", 30_000, T0, Some(Outcome::Unknown)),
         entry("op-3", 20_000, T0, None),
-        entry("op-4", 90_000, T0, Some(Settlement::Rejected)),
-        entry("op-5", 90_000, T0, Some(Settlement::NotSent)),
+        entry("op-4", 90_000, T0, Some(Outcome::Rejected)),
+        entry("op-5", 90_000, T0, Some(Outcome::NotSent)),
     ])
     .unwrap();
     assert!(t.is_serving());
@@ -423,14 +420,14 @@ fn no_sequence_of_calls_crosses_a_ceiling() {
             });
             // Settle about half of them at once.
             let s = match next(4) {
-                0 => Some(Settlement::Committed),
-                1 => Some(Settlement::NotSent),
-                2 => Some(Settlement::Unknown),
+                0 => Some(Outcome::Committed),
+                1 => Some(Outcome::NotSent),
+                2 => Some(Outcome::Unknown),
                 _ => None,
             };
             if let Some(s) = s {
                 t.settle(&op, s).unwrap();
-                if s == Settlement::NotSent {
+                if s == Outcome::NotSent {
                     model.last_mut().unwrap().counts = false;
                 }
             }
