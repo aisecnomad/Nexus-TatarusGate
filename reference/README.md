@@ -34,6 +34,8 @@ From a third terminal in the same directory, list the pinned tool and call it.
 
 The second response contains HTTP 200, the text `Model Context Protocol`, and the digest of the decision receipt. The gateway accepts the `tools/list` and `tools/call` JSON-RPC methods on `POST /mcp/catalog` with protocol revision `2025-11-25`. It sends canonical JSON to the backend. The tool accepts only the two documented catalog keys. This fixture covers those two methods of the MCP protocol.
 
+The inventory fingerprint reproduces the pinned Nexus-Symbiote result for both a missing description and an explicit JSON null. Live registration and serving use a separate check. An omitted description is allowed. A present description must be a string. Registration and every observed backend listing reject an unknown top-level field. [Descriptor profile decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
+
 ## Kill a transaction and verify the evidence
 
 ```sh

@@ -68,6 +68,7 @@ def digest(value):
 
 
 def descriptor_pin(descriptor):
+    """Fingerprint inventory using the pinned Nexus-Symbiote descriptor profile."""
     allowed = {"name", "description", "inputSchema", "annotations", "outputSchema", "title", "_meta"}
     if not isinstance(descriptor, dict) or descriptor.keys() - allowed:
         raise Refusal(403, "invalid_descriptor")
@@ -82,6 +83,13 @@ def descriptor_pin(descriptor):
     normalized["description"] = descriptor.get("description", "")
     normalized["annotations"] = descriptor.get("annotations") or {}
     return "sha256:" + digest(normalized)
+
+
+def admission_pin(descriptor):
+    """Validate the live MCP profile before returning the pin to compare."""
+    if isinstance(descriptor, dict) and not isinstance(descriptor.get("description", ""), str):
+        raise Refusal(403, "invalid_descriptor")
+    return descriptor_pin(descriptor)
 
 
 def rpc(data, headers):
