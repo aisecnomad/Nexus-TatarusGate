@@ -83,7 +83,7 @@ when {
 Four rules follow from the specification:
 
 - **A missing value restricts.** The `else` branch of a restricting rule is `true`. A rule that reads a value it cannot find must hold or deny, not pass.
-- **No `&&` or `||` guards in a restricting rule.** `context.input has x && <condition on x>` passes strict validation, and it does not match a call that leaves `x` out. The loader refuses a `forbid` or an approval rule written that way, and the validator rejects `!(context.input has x) || <condition on x>`. Use `if … then … else true`.
+- **Guard with `if … then … else true`, and with nothing else.** `context.input has x && <condition on x>` passes strict validation, and it does not match a call that leaves `x` out. Neither does `(context.input has x && <condition on x>) || <other>`, nor `if context.input has x then <condition on x> else <other>`: a call without `x` is stopped only when `<other>` holds. The loader refuses a `forbid` or an approval rule that tests an argument with `has` in any form except the condition of an `if` whose `else` is `true` (`false` in an `unless` clause). You may join that `if` to other conditions with `&&` and `||`. The loader also refuses some correct rules, such as `(context.input has x && <condition on x>) || !(context.input has x)`, which means what the `if` means: telling that it is correct takes a solver. The validator rejects `!(context.input has x) || <condition on x>`.
 - **Guards cover absence, not type.** A value of the wrong type never reaches a condition. The request is checked against the schema before any policy runs, and a mismatch is a deny with the reason `policy_error`.
 - **Check the spelling of a guarded name.** The loader refuses a rule that tests a name the schema does not declare with `has`, and the finding names the path, such as `context.input.amuont_usd`. (A plain read of such a name is a validation error already.) Cedar's validator accepts the `has` test and reads it as false for every call, so a restricting rule written `if context.input has amuont_usd then … else true` would apply to every call, and a rule that holds a call for approval would ask an approver about each one. Fix the spelling, or declare the argument in the schema.
 
@@ -245,7 +245,7 @@ permit (
 when { resource.effect == "read_only" };
 ```
 
-The effect is the one the Registry records, and a tool with no recorded effect is read as destructive. The loader refuses a team permit that constrains neither principal, action nor resource and has no condition that restricts it.
+The effect is the one the Registry records, and a tool with no recorded effect is read as destructive. The loader refuses a team permit that constrains neither principal, action nor resource and has no condition, or only conditions that fold to the constant `true`. It does not see through a tautology such as `context.boundary || !context.boundary`: the check catches a condition that was forgotten, and it is not a boundary.
 
 ### Require Approval for Every Financial Tool Call
 
@@ -269,7 +269,7 @@ A tool that the Registry gives no class is in every high-impact class, so this r
 
 ### Deny an External Sink When the Tree Carries Sensitive Data
 
-The floor holds an external-sink call for approval when the tree holds Zone 3 content **and** sensitive data. A team may go further and deny outright on sensitive data alone:
+From Phase 3a the platform floor holds an external-sink call for approval when the tree holds Zone 3 content **and** sensitive data (requirement POL-102). Until then nothing holds such a call unless your team writes a rule, such as the Zone 3 hold below. A team may also deny outright on sensitive data alone:
 
 ```cedar
 // Team bundle, namespace support.

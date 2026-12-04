@@ -108,30 +108,28 @@ fn the_fail_closed_form_of_the_same_rule_loads_and_stops_each_request() {
 // ---- Limits, pinned -------------------------------------------------------------
 
 #[test]
-fn known_limit_a_forbid_with_an_unrelated_alternative_does_not_stop_a_request_without_the_argument()
-{
+fn a_forbid_with_an_unrelated_alternative_is_refused_so_the_argument_cannot_be_left_out() {
     // `(has a && a > 500) || context.boundary` is true whenever `boundary` is,
-    // so it is not guaranteed to be inert and it loads. In a mode that is not
-    // a boundary, a request that leaves out the amount is not stopped by it.
-    // The analysis cannot know that `boundary` is false for the requests that
-    // matter, and it does not prove a rule fails closed. If this rule starts
-    // to be refused, this test fails, and the documentation of
-    // `FindingKind::FailsOpenOnMissingValue` must change with it.
-    let rule = r#"
-        @id("over-500-or-boundary")
-        forbid (principal, action == Tatarus::Action::"tools/call", resource)
-        when {
-          (context.input has amount_usd &&
-           context.input.amount_usd.greaterThan(decimal("500.0000"))) ||
-          context.boundary
-        };
-    "#;
-    assert!(!refused_as_fail_open(rule));
-    let store = store("", &[("finance", &format!("{PERMIT_REFUNDS}{rule}"))]);
-    let middleware = EnforcementMode::Middleware;
-    let over = json!({ "amount_usd": decimal("900.0000") });
-    expect_deny(evaluate(&store, &call(over, middleware)));
-    expect_allow(evaluate(&store, &call(json!({}), middleware)));
+    // so it is not certainly inert. Until the loader also checked the shape of
+    // a rule, it loaded, and in a mode that is not a boundary a request that
+    // left out the amount was not stopped by it: this test recorded that as a
+    // limit. The shape check refuses it, and so it refuses the
+    // `if ... then ... else context.boundary` spelling of the same rule.
+    for when in [
+        r#"(context.input has amount_usd &&
+            context.input.amount_usd.greaterThan(decimal("500.0000"))) ||
+           context.boundary"#,
+        r#"if context.input has amount_usd
+           then context.input.amount_usd.greaterThan(decimal("500.0000"))
+           else context.boundary"#,
+    ] {
+        let rule = format!(
+            r#"@id("over-500-or-boundary")
+               forbid (principal, action == Tatarus::Action::"tools/call", resource)
+               when {{ {when} }};"#
+        );
+        assert!(refused_as_fail_open(&rule), "{when}");
+    }
 }
 
 #[test]
