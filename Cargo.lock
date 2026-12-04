@@ -1891,6 +1891,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-pep"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "tatarus-core",
+]
+
+[[package]]
 name = "tatarus-policy"
 version = "0.1.0"
 dependencies = [
