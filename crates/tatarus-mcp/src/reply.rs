@@ -245,8 +245,9 @@ impl Pause {
 const APPROVAL_PROMPT: &str =
     "Approval is needed before this call can run. Open the link to review and decide.";
 
-/// The key of the gateway's own entry in `inputRequests`.
-const APPROVAL_INPUT_KEY: &str = "tatarus_approval";
+/// The key of the gateway's own entry in `inputRequests`, and so of the
+/// client's answer in `inputResponses`.
+pub(crate) const APPROVAL_INPUT_KEY: &str = "tatarus_approval";
 
 // ---------------------------------------------------------------------------
 // Refusals

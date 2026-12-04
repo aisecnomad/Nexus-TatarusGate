@@ -10,7 +10,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use tatarus_canon::{Limits, Value, parse};
 use tatarus_core::{Reason, Refusal, Stage, TicketId, ToolName};
 use tatarus_crypto::b64_encode;
-use tatarus_mcp::limits::{MAX_HEADER_VALUE_BYTES, MAX_PASSTHROUGH_PARAM_HEADERS};
+use tatarus_mcp::limits::MAX_HEADER_VALUE_BYTES;
 use tatarus_mcp::{
     ApprovalLink, Era, HeaderBindings, HeaderFault, Implementation, Method, MirroredHeader, Pause,
     Request, RequestError, RequestId, Revision, SessionId, SseParser, Upstream,
@@ -129,6 +129,10 @@ fn the_forwarded_request_contains_exactly_the_parsed_values() {
 
 #[test]
 fn nothing_the_gateway_did_not_read_reaches_the_tool_server() {
+    // On a retry the client adds one thing the gateway asked for: its answer
+    // to the gateway's own approval prompt. The gateway reads that for itself
+    // and does not send it on, so a tool server never sees a "yes" that it
+    // could mistake for a person's confirmation.
     let body = r#"{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{
         "name":"get_weather","arguments":{"location":"x"},
         "_meta":{
@@ -139,7 +143,7 @@ fn nothing_the_gateway_did_not_read_reaches_the_tool_server() {
           "unknown/key":"v",
           "progressToken":5,
           "tatarus":{"approvalTicketId":"apr-123e4567-e89b-42d3-a456-426614174000"}},
-        "inputResponses":{"k":{"action":"accept"}},"requestState":"opaque=="}}"#;
+        "inputResponses":{"tatarus_approval":{"action":"accept"}}}}"#;
     let headers = headers(&[
         ("mcp-protocol-version", PROTOCOL),
         ("mcp-method", "tools/call"),
@@ -149,7 +153,7 @@ fn nothing_the_gateway_did_not_read_reaches_the_tool_server() {
             "apr-123e4567-e89b-42d3-a456-426614174000",
         ),
         ("authorization", "Bearer client-token"),
-        ("mcp-param-undeclared", "v1"),
+        ("accept", "text/x-client-choice"),
     ]);
     let Request::ToolsCall(call) = classify(&headers, body.as_bytes()).unwrap().into_request()
     else {
@@ -161,6 +165,9 @@ fn nothing_the_gateway_did_not_read_reaches_the_tool_server() {
         ticket,
         Some(TicketId::parse("apr-123e4567-e89b-42d3-a456-426614174000").unwrap())
     );
+    // The gateway can read the answer.
+    let answer = call.continuation().unwrap().approval_response();
+    assert_eq!(answer.get("action").and_then(Value::as_str), Some("accept"));
     let verified = call
         .verify_headers(&headers, &HeaderBindings::none())
         .unwrap();
@@ -180,22 +187,163 @@ fn nothing_the_gateway_did_not_read_reaches_the_tool_server() {
         "debug",
         "unknown/key",
         "progressToken",
+        "inputResponses",
+        "tatarus_approval",
+        "accept",
+        "requestState",
     ] {
         assert!(!text.contains(absent), "{absent} reached the tool server");
     }
     for kept in [
-        r#""inputResponses":{"k":{"action":"accept"}}"#,
-        r#""requestState":"opaque==""#,
         r#""traceparent":"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01""#,
         r#""id":"a""#,
     ] {
         assert!(text.contains(kept), "{kept} is missing: {text}");
     }
-    let out = forwarded.headers();
-    assert!(out.get("x-tatarus-approval-ticket").is_none());
-    assert!(out.get("authorization").is_none());
-    // An undeclared `Mcp-Param-*` header is passed on unchanged.
-    assert_eq!(out.get("mcp-param-undeclared").unwrap(), "v1");
+    // Only the headers the gateway sets itself leave the gateway, with its own
+    // values: none of the client's (its credential, the approval ticket, what
+    // it accepts) is among them.
+    let mut names: Vec<&str> = forwarded.headers().keys().map(HeaderName::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "accept",
+            "content-type",
+            "mcp-method",
+            "mcp-name",
+            "mcp-protocol-version"
+        ]
+    );
+    assert_eq!(
+        forwarded.headers().get("accept").unwrap(),
+        "application/json, text/event-stream"
+    );
+}
+
+// ---- What a client may send back after "input required" ----------------------
+
+fn modern_call_with_params_tail(tail: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"get_weather",
+        "arguments":{{}},
+        "_meta":{{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{{}}}}{tail}}}}}"#
+    )
+}
+
+#[test]
+fn a_continuation_other_than_the_gateways_own_answer_is_refused() {
+    // The gateway keeps the state of an approval and gives the client none to
+    // send back, and it refuses every request for input that a tool server
+    // makes. So `requestState`, and an answer to any prompt but the gateway's,
+    // answer something nobody asked: a tool server that took one for a
+    // person's confirmation would act as if the person had given it.
+    let headers = spec_headers();
+    for tail in [
+        r#","requestState":"opaque==""#,
+        r#","requestState":5"#,
+        r#","requestState":null"#,
+        r#","requestState":"""#,
+        r#","inputResponses":null"#,
+        r#","inputResponses":[]"#,
+        r#","inputResponses":"x""#,
+        r#","inputResponses":5"#,
+        r#","inputResponses":{"k":{"action":"accept"}}"#,
+        r#","inputResponses":{"":{"action":"accept"}}"#,
+        // The name is exact: a second spelling of the gateway's key is another key.
+        r#","inputResponses":{"Tatarus_Approval":{"action":"accept"}}"#,
+        r#","inputResponses":{"tatarus_approval ":{"action":"accept"}}"#,
+        // The gateway's answer with another beside it.
+        r#","inputResponses":{"tatarus_approval":{"action":"accept"},"k":{"action":"accept"}}"#,
+        // The gateway's answer with a `requestState`.
+        r#","inputResponses":{"tatarus_approval":{"action":"accept"}},"requestState":"x""#,
+        // The gateway's key with an answer that is not an object.
+        r#","inputResponses":{"tatarus_approval":"accept"}"#,
+        r#","inputResponses":{"tatarus_approval":null}"#,
+        r#","inputResponses":{"tatarus_approval":[]}"#,
+        r#","inputResponses":{"tatarus_approval":true}"#,
+    ] {
+        assert_eq!(
+            refused(&headers, &modern_call_with_params_tail(tail)),
+            RequestError::BadParams,
+            "{tail}"
+        );
+    }
+}
+
+#[test]
+fn the_gateways_own_answer_is_read_and_nothing_else_is() {
+    let headers = spec_headers();
+    let action_of = |tail: &str| -> Option<Option<String>> {
+        let Request::ToolsCall(call) =
+            classify(&headers, modern_call_with_params_tail(tail).as_bytes())
+                .unwrap()
+                .into_request()
+        else {
+            panic!();
+        };
+        call.continuation().map(|continuation| {
+            continuation
+                .approval_response()
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+    };
+    // No continuation, or one that answers nothing.
+    assert_eq!(action_of(""), None);
+    assert_eq!(action_of(r#","inputResponses":{}"#), None);
+    // The gateway's own prompt, answered.
+    for action in ["accept", "decline", "cancel"] {
+        let tail = format!(r#","inputResponses":{{"tatarus_approval":{{"action":"{action}"}}}}"#);
+        assert_eq!(action_of(&tail), Some(Some(action.to_owned())), "{action}");
+    }
+    // What the client chose is not read as a decision: an answer that is empty
+    // or says something else is still only an answer.
+    assert_eq!(
+        action_of(r#","inputResponses":{"tatarus_approval":{}}"#),
+        Some(None)
+    );
+}
+
+#[test]
+fn a_continuation_is_not_sent_to_the_tool_server_in_any_form() {
+    let headers = spec_headers();
+    for tail in [
+        "",
+        r#","inputResponses":{}"#,
+        r#","inputResponses":{"tatarus_approval":{"action":"accept"}}"#,
+    ] {
+        let Request::ToolsCall(call) =
+            classify(&headers, modern_call_with_params_tail(tail).as_bytes())
+                .unwrap()
+                .into_request()
+        else {
+            panic!();
+        };
+        let verified = call
+            .verify_headers(&headers, &HeaderBindings::none())
+            .unwrap();
+        let gateway = gateway();
+        let forwarded = forward_tools_call(
+            &verified,
+            &Upstream::new(Revision::V2026_07_28, None, &gateway),
+        )
+        .unwrap();
+        // The same rebuilt request whether the client sent an answer or not.
+        assert_eq!(
+            std::str::from_utf8(forwarded.body()).unwrap(),
+            concat!(
+                r#"{"id":3,"jsonrpc":"2.0","method":"tools/call","params":{"#,
+                r#""_meta":{"io.modelcontextprotocol/clientCapabilities":{},"#,
+                r#""io.modelcontextprotocol/clientInfo":{"name":"tatarus-gateway","version":"1.0.0"},"#,
+                r#""io.modelcontextprotocol/protocolVersion":"2026-07-28"},"#,
+                r#""arguments":{},"name":"get_weather"}}"#,
+            ),
+            "{tail}"
+        );
+    }
 }
 
 // ---- Header and body must agree --------------------------------------------
@@ -445,6 +593,15 @@ fn the_param_headers_sent_on_are_made_from_the_arguments() {
     assert_eq!(
         forwarded.headers().get("mcp-param-region").unwrap(),
         "us-west"
+    );
+    // One value, the gateway's own rendering of the argument it read.
+    assert_eq!(
+        forwarded
+            .headers()
+            .get_all("mcp-param-region")
+            .iter()
+            .count(),
+        1
     );
 }
 
@@ -1104,16 +1261,22 @@ fn the_debug_form_of_a_verified_call_prints_no_argument_or_header_value() {
         ("mcp-method", "tools/call"),
         ("mcp-name", "get_weather"),
         ("mcp-param-region", "hunter2-mirrored"),
-        ("mcp-param-undeclared", "hunter2-passed-on"),
     ]);
-    let Request::ToolsCall(call) = classify(
-        &map,
-        call_with(r#"{"region":"hunter2-mirrored"}"#).as_bytes(),
-    )
-    .unwrap()
-    .into_request() else {
+    // A retry that carries the client's answer to the approval prompt: the
+    // answer is the client's text, so it is not printed either.
+    let body = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_weather",
+        "arguments":{"region":"hunter2-mirrored"},
+        "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{}},
+        "inputResponses":{"tatarus_approval":{"action":"hunter2-answer"}}}}"#;
+    let Request::ToolsCall(call) = classify(&map, body.as_bytes()).unwrap().into_request() else {
         panic!();
     };
+    assert!(call.continuation().is_some());
+    let printed = format!("{call:?}");
+    assert!(!printed.contains("hunter2"), "{printed}");
+    let printed = format!("{:?}", call.continuation());
+    assert!(!printed.contains("hunter2"), "{printed}");
     let verified = call.verify_headers(&map, &weather_schema()).unwrap();
     let printed = format!("{verified:?}");
     assert!(!printed.contains("hunter2"), "{printed}");
@@ -1215,23 +1378,62 @@ fn verifying_the_headers_of_a_call_also_checks_its_approval_ticket_header() {
 }
 
 #[test]
-fn undeclared_param_headers_are_capped_in_number_and_in_size() {
-    let names: Vec<String> = (0..=MAX_PASSTHROUGH_PARAM_HEADERS)
-        .map(|n| format!("mcp-param-x{n}"))
-        .collect();
-    let pairs = |count: usize| -> Vec<(&str, &str)> {
-        names[..count].iter().map(|n| (n.as_str(), "v")).collect()
-    };
-    assert_eq!(verify("{}", &pairs(MAX_PASSTHROUGH_PARAM_HEADERS)), Ok(()));
+fn a_param_header_the_schema_does_not_declare_is_refused_not_passed_on() {
+    // `Mcp-Param-*` headers mirror arguments. One that the pinned schema does
+    // not declare mirrors nothing the gateway read, so the tool server must
+    // not receive it, and a client that sends one is not following the schema
+    // it was shown. `note` is a schema property that is not mirrored.
+    let undeclared = [
+        ("mcp-param-undeclared", "v"),
+        ("mcp-param-note", "v"),
+        ("mcp-param-x", ""),
+        // Header names are case-insensitive.
+        ("Mcp-Param-Undeclared", "v"),
+    ];
+    for extra in undeclared {
+        assert_eq!(
+            verify("{}", &[extra]),
+            Err(param_fault(HeaderFault::Unexpected)),
+            "{extra:?}"
+        );
+        // Beside a declared header that agrees with its argument.
+        assert_eq!(
+            verify(
+                r#"{"region":"us-west"}"#,
+                &[("mcp-param-region", "us-west"), extra]
+            ),
+            Err(param_fault(HeaderFault::Unexpected)),
+            "{extra:?} beside a declared header"
+        );
+    }
+    // The same name sent twice is still one refusal, not a way past the check.
     assert_eq!(
-        verify("{}", &pairs(MAX_PASSTHROUGH_PARAM_HEADERS + 1)),
-        Err(param_fault(HeaderFault::TooLong))
+        verify(
+            "{}",
+            &[("mcp-param-undeclared", "a"), ("mcp-param-undeclared", "b")]
+        ),
+        Err(param_fault(HeaderFault::Unexpected))
     );
+}
+
+#[test]
+fn a_declared_param_header_is_bounded_in_size() {
+    // The bound used to be enforced on undeclared headers too. It stays on the
+    // declared ones: an argument whose mirrored value is longer is refused.
     let at_limit = "a".repeat(MAX_HEADER_VALUE_BYTES);
     let over_limit = "a".repeat(MAX_HEADER_VALUE_BYTES + 1);
-    assert_eq!(verify("{}", &[("mcp-param-x", &at_limit)]), Ok(()));
     assert_eq!(
-        verify("{}", &[("mcp-param-x", &over_limit)]),
+        verify(
+            &format!(r#"{{"region":"{at_limit}"}}"#),
+            &[("mcp-param-region", &at_limit)]
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        verify(
+            &format!(r#"{{"region":"{over_limit}"}}"#),
+            &[("mcp-param-region", &over_limit)]
+        ),
         Err(param_fault(HeaderFault::TooLong))
     );
 }

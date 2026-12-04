@@ -10,10 +10,12 @@
 //!
 //! - `initialize`: the gateway's own identity and no capabilities.
 //! - `tools/list`: the cursor.
-//! - `tools/call`: the name and the arguments. In the modern era also
-//!   `inputResponses` and `requestState` as the client sent them, because a
-//!   tool server may protect `requestState` with a MAC and any change breaks
-//!   it.
+//! - `tools/call`: the name and the arguments, and nothing else of the
+//!   client's `params`. The client's answer to the gateway's own approval
+//!   prompt (`inputResponses`) is for the gateway and is never sent, and
+//!   there is no `requestState` to send: the gateway refuses every request
+//!   for input that a tool server makes, so a tool server never issued one
+//!   that a client could return.
 //! - Modern `_meta`: the protocol version, empty client capabilities, the
 //!   gateway as client, and the client's validated trace keys. Nothing else
 //!   from the client's `_meta` is sent, and `_meta.tatarus` never is: the
@@ -21,10 +23,10 @@
 //!
 //! The headers are rebuilt too. The tool server gets the protocol version,
 //! the session it issued to the gateway, `Mcp-Method` and `Mcp-Name`, the
-//! `Mcp-Param-*` headers made from the arguments, and the undeclared
-//! `Mcp-Param-*` headers the client sent. It never gets
-//! `X-Tatarus-Approval-Ticket`, the client's session, or any credential:
-//! credentials are attached at the tool boundary, by the broker.
+//! `Mcp-Param-*` headers made from the arguments, and no other header of the
+//! client's. It never gets `X-Tatarus-Approval-Ticket`, the client's session,
+//! or any credential: credentials are attached at the tool boundary, by the
+//! broker.
 
 use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue};
@@ -338,24 +340,9 @@ pub fn forward_tools_call(
             "_meta",
             Value::Object(modern_meta(call.revision(), upstream.gateway, trace)),
         );
-        if let Some(continuation) = call.continuation() {
-            if let Some(responses) = continuation.input_responses() {
-                put(
-                    &mut params,
-                    "inputResponses",
-                    Value::Object(responses.clone()),
-                );
-            }
-            if let Some(state) = continuation.request_state() {
-                put(&mut params, "requestState", text(state));
-            }
-        }
         add_modern_headers(&mut headers, Method::ToolsCall, Some(call.name().as_str()))?;
         for (name, value) in &verified.mirrored {
             headers.insert(name.clone(), value.clone());
-        }
-        for (name, value) in &verified.passthrough {
-            headers.append(name.clone(), value.clone());
         }
     }
     Ok(ForwardRequest::new(

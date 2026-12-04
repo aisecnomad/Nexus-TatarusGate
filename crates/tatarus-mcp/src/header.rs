@@ -216,7 +216,8 @@ fn is_token_char(b: u8) -> bool {
 }
 
 impl HeaderBindings {
-    /// A tool with no annotations: no `Mcp-Param-*` header is expected.
+    /// A tool with no annotations: no `Mcp-Param-*` header is expected, and
+    /// one that a client sends is refused.
     #[must_use]
     pub const fn none() -> Self {
         Self {

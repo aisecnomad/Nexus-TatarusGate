@@ -22,9 +22,6 @@ pub const MAX_SESSION_ID_BYTES: usize = 1024;
 /// Longest value of a mirrored header, in bytes, before decoding.
 pub const MAX_HEADER_VALUE_BYTES: usize = 8 * 1024;
 
-/// Most `Mcp-Param-*` headers that are passed on without being recognised.
-pub const MAX_PASSTHROUGH_PARAM_HEADERS: usize = 32;
-
 /// Most `x-mcp-header` annotations one tool schema may carry.
 pub const MAX_HEADER_BINDINGS: usize = 64;
 
