@@ -338,6 +338,21 @@ async fn append(
         }
     };
 
+    // A record this replica holds is acknowledged whatever its age. The skew
+    // check keeps the replica from admitting a statement whose time is far
+    // from its clock, and a held record was admitted when it was near. The
+    // writer that sends the same bytes again has not seen the acknowledgement,
+    // and without this a record that two of three replicas hold could never
+    // become durable once it is a minute old. Only the age is waived: the
+    // signature, the chain, the key and the caller were checked above.
+    if let Some(position) = state.store.position_of(&verified.digest()) {
+        return ok_response(&AppendAck {
+            digest: verified.digest(),
+            replica: state.config.identity.clone(),
+            position,
+        });
+    }
+
     if skewed(verified.statement().time(), now) {
         tracing::debug!("refused a statement whose time is far from the replica's clock");
         return refuse(Reason::MalformedRequest, Stage::Validate);

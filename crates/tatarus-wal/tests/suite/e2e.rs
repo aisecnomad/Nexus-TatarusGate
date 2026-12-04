@@ -16,7 +16,9 @@ use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::Full;
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{KeyCustody, Outcome, PodUid, Reason, Refusal, Sha256Digest, SpiffeId};
+use tatarus_core::{
+    KeyCustody, ManualClock, Outcome, PodUid, Reason, Refusal, Sha256Digest, SpiffeId,
+};
 use tatarus_crypto::{Signer, SigningKey, dsse};
 use tatarus_devpki::DevCa;
 use tatarus_net::{
@@ -997,6 +999,39 @@ async fn a_statement_far_from_the_replicas_clock_is_refused() {
         on_the_edge.digest()
     );
     assert_eq!(cluster.held(0).await, vec![on_the_edge.digest()]);
+}
+
+#[tokio::test]
+async fn a_record_a_replica_holds_is_acknowledged_again_whatever_its_age() {
+    // A record that two of three replicas hold, whose acknowledgements the
+    // writer did not see, has to become durable when the writer sends it
+    // again, however long that takes. A replica refuses a statement whose
+    // time is far from its clock, but a record it holds was admitted when it
+    // was near, and the same bytes sent again add nothing.
+    let mut cluster = Cluster::new(3).await;
+    let spec = cluster.replicas[0].spec();
+    let transport = cluster.transport(&engine(), None);
+    let record = cluster.intent(1);
+    let first = transport.append(&spec, &record, soon()).await.unwrap();
+
+    // The replica's clock moves past the skew it takes.
+    let later = NOW.plus(MAX_STATEMENT_SKEW + Duration::from_secs(1));
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].config.clock = Arc::new(ManualClock::new(later));
+    cluster.replicas[0].restart().await;
+
+    let again = transport.append(&spec, &record, soon()).await.unwrap();
+    assert_eq!(again.digest, record.digest());
+    assert_eq!(again.position, first.position);
+
+    // Only a record the replica holds is waved through: another statement
+    // of the same age is refused as before, and nothing was written for it.
+    let stale = cluster.intent(2);
+    assert_eq!(
+        refused(transport.append(&spec, &stale, soon()).await),
+        Reason::MalformedRequest
+    );
+    assert_eq!(cluster.held(0).await, vec![record.digest()]);
 }
 
 #[tokio::test]
