@@ -564,9 +564,9 @@ var allowedToolDescriptorFields = map[string]struct{}{
 	"_meta":        {},
 }
 
-// HashToolDefinition computes the canonical JSON and sha256 digest of an MCP tool
-// descriptor under profile rfc8785-jcs-v2 (byte-for-byte compatible with Nexus-Symbiote).
-// Any unknown top-level field is rejected (never hashed around).
+// HashToolDefinition computes the canonical JSON and SHA-256 pin of an MCP
+// descriptor in the verifier's rfc8785-jcs-v2 profile. It checks the covered
+// field types and rejects unknown top-level fields before producing a digest.
 func HashToolDefinition(descriptor map[string]any) (canonical []byte, digest string, err error) {
 	if descriptor == nil {
 		return nil, "", fmt.Errorf("%w: nil tool descriptor", ErrMalformedJSON)
@@ -593,16 +593,25 @@ func HashToolDefinition(descriptor map[string]any) (canonical []byte, digest str
 		}
 		norm["description"] = str
 	}
-	// Omitted or nil annotations are normalized to an empty object {}.
-	if ann, exists := descriptor["annotations"]; exists && ann != nil {
-		norm["annotations"] = ann
-	} else {
-		norm["annotations"] = map[string]any{}
-	}
-	for _, opt := range []string{"inputSchema", "title", "outputSchema", "_meta"} {
-		if val, exists := descriptor[opt]; exists && val != nil {
-			norm[opt] = val
+	if value := descriptor["title"]; value != nil {
+		title, ok := value.(string)
+		if !ok {
+			return nil, "", fmt.Errorf("%w: title must be a string", ErrMalformedJSON)
 		}
+		norm["title"] = title
+	}
+	// Absent and null annotations have the same pin as an empty object.
+	norm["annotations"] = map[string]any{}
+	for _, field := range []string{"annotations", "inputSchema", "outputSchema", "_meta"} {
+		value := descriptor[field]
+		if value == nil {
+			continue
+		}
+		object, ok := value.(map[string]any)
+		if !ok {
+			return nil, "", fmt.Errorf("%w: %s must be an object", ErrMalformedJSON, field)
+		}
+		norm[field] = object
 	}
 	canonical, err = Canonicalize(norm)
 	if err != nil {
