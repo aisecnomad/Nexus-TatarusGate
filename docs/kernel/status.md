@@ -6,34 +6,29 @@ check it yourself. Numbers come from runs in one container (4 CPUs, Rust
 hardware key store. If this page and the code disagree, the code is right: fix
 the page.
 
-**Verified on commit 6a14391, on Rust 1.97.0 (the workspace minimum) and on
-Rust 1.100.0 (the version pinned by the `rust-toolchain.toml` of upstream
-agentgateway at its commit `b22a72a`):** `cargo fmt --all --check`,
+**Verified on commit `6f9e7d9`, on Rust 1.100.0 (the pinned toolchain: ledger
+V5 makes it follow agentgateway's, whose `rust-toolchain.toml` at its commit
+`b22a72a` names 1.100.0) and on Rust 1.97.0 (the workspace minimum,
+`rust-version`):** `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets --locked -- -D warnings` and
-`cargo test --workspace --locked` pass on both, with 1,688 tests on each, none
-ignored and no failures. (The 45 tests since 10c4062 are the large-number rule
-below, 21 in `tatarus-canon` (18 for the rule and 3 for the contract vectors)
-and 1 in `tatarus-policy`, the 7 identifier properties and the trust-tier test
-of `tatarus-core`, the 7 HTTP/2 flood tests of `tatarus-net`, and the 8 tests of the pinned JWS
-verifier in `tatarus-crypto`; the flood tests and the JWS verifier are
-described in the [security review](security-review.md).) On the same tree
-`python3 tools/traceability/validate.py` accepts the requirements register
-(3,889 requirements in 23 files), `coverage.py --check` finds the coverage
-report current, `evidence.py --check` finds the 14 evidence entries and their
-tests, the 29 unit tests of the traceability tools pass, and
+`cargo test --workspace --locked` pass on both, with 1,710 tests in 50 test
+binaries on each, none ignored and no failures (commit 6a14391 had 1,688). On
+the same tree `python3 tools/traceability/validate.py` accepts the requirements
+register (3,889 requirements in 23 files), `coverage.py --check` finds the
+coverage report current, `evidence.py --check` finds the 14 evidence entries
+and their tests, the 29 unit tests of the traceability tools pass, and
 `sha256sum -c SHA256SUMS` passes in `tests/fixtures/contracts/tatarus-canon`.
-The commits after 6a14391 change documents only.
+The large-number rule, the HTTP/2 flood tests of `tatarus-net` and the pinned
+JWS verifier of `tatarus-crypto` are described in the
+[security review](security-review.md).
 
-`cargo-deny` 0.22.3 passed at 7b4b075 (`advisories ok, bans ok, licenses ok,
-sources ok`) with `deny.toml`. No commit since changes `Cargo.lock`,
-`deny.toml` or a `Cargo.toml` (`git diff 7b4b075 HEAD` over those files is
-empty), and the `cargo-deny` check of the `Supply chain` workflow finished
-`success` on GitHub for a19059a. It was not run again in the container that
-ran the tests at 6a14391, which does not have it installed. On GitHub, for
-commit 3bf191e (which differs from 7b4b075 only in this page), the `Supply
-chain` workflow and the `Rust workspace` workflow both finished `success`, each
-of their steps included; the weekly schedule of `supply-chain.yml` starts only
-once the file is on `main`.
+`cargo-deny` 0.22.3 passes at `6f9e7d9` with `deny.toml` (`advisories ok, bans
+ok, licenses ok, sources ok`). It ran with `--offline` against the advisory
+database cached in the container, whose newest commit is from 3 December 2026;
+the `cargo-deny` step of the `Supply chain` workflow fetches the current
+database on GitHub. Since 7b4b075, `Cargo.lock` has gained one line and
+`crates/tatarus-registry/Cargo.toml` four: the `tatarus-mcp` dev-dependency
+that the member-list test needs (ADR 0019).
 
 ## Reproduce
 
@@ -46,15 +41,16 @@ python3 tools/traceability/coverage.py --check
 python3 -m unittest discover -s tools/traceability
 ```
 
-The same three Rust gates on the newer toolchain, in a build directory of its
-own so that the two do not overwrite each other:
+The pinned toolchain is 1.100.0, so the three Rust gates above already run on
+it. To run the workspace minimum as well, in a build directory of its own so
+that the two do not overwrite each other:
 
 ```bash
-rustup toolchain install 1.100.0 --profile minimal --component clippy --component rustfmt
-export CARGO_TARGET_DIR=/tmp/tatarus-target-1100
-cargo +1.100.0 fmt --all --check
-cargo +1.100.0 clippy --workspace --all-targets --locked -- -D warnings
-cargo +1.100.0 test --workspace --locked
+rustup toolchain install 1.97.0 --profile minimal --component clippy --component rustfmt
+export CARGO_TARGET_DIR=/tmp/tatarus-target-197
+cargo +1.97.0 fmt --all --check
+cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings
+cargo +1.97.0 test --workspace --locked
 ```
 
 Run the workspace form, not one crate at a time. Building the whole workspace
