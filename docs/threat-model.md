@@ -181,20 +181,37 @@ These are open unless marked fixed; each names its work package in [`work-packag
 - Impact: a restart loses taint (it then fails safe to "tainted") and needs a durable WAL for high-impact calls.
 - Fix: WP-AU1 and WP-TS1.
 
-**[Low | High] A re-encoded host escapes the tenant Z3 list.**
-- Where: `crates/tatarus-dataflow/src/provenance.rs`, `normalize_url` and `is_host`.
-- Attack:
+**[Low | High] A re-encoded host escaped the tenant Z3 list. Fixed in the library.**
+- Where: `crates/tatarus-dataflow/src/provenance.rs`, `classify`, `normalize_url`, `canonical_host`.
+- Attack (before the fix):
   - A Z3 source writes a URL into a record, and the tenant Z3 list holds the URL's keyed hash.
   - Later, a tree that has taken in no Z3 content reads that record. Its fallback zone is therefore Z2.
-  - Injected text in the record tells the model to send data to the same host, written another way: with a trailing dot, as a numeric IPv4 form (`0x7f000001`, `2130706433`, `127.1`), with percent-encoding, or as a non-ASCII host.
-  - The rewritten value matches nothing, so it gets the Z2 fallback.
-- Evidence: I verified this by reading the code, not with a test. `normalize_url` only lowercases, strips the default port and tidies the path. This is the cheap case of residual T1, where any transformation of a value defeats exact matching. A tree that has taken in Z3 content is unaffected, because an unmatched value then falls back to Z3 (`arg_zone`).
-- Fix now:
-  - Canonicalise the host before hashing: strip one trailing dot, decode percent-encoding, and parse every IPv4 literal form to dotted-quad, as WHATWG URL host parsing does.
-  - Refuse non-ASCII hosts.
-  - Add regression tests for each form.
-- Structural fix: an egress allowlist at the sink that compares the resolved address, not the string.
-- Owner: `tatarus-dataflow`, once the per-crate split (item B in #1) is agreed.
+  - Injected text in the record tells the model to send data to the same host, written another way: with a trailing dot, as a numeric IPv4 form (`0x7f000001`, `2130706433`, `127.1`), with percent-encoding, as an IPv6 or IPv4-mapped literal, or with a path that relies on `..` or `%2e`.
+  - The rewritten value matched nothing, so it got the Z2 fallback.
+  - Two further spellings disagreed between clients: userinfo (`https://good.example@evil.example/`) and a backslash (`https://good.example\@evil.example/`, which WHATWG reads as host `good.example` and other clients read as host `evil.example`).
+- Evidence: verified by test. A tree that has taken in Z3 content was never affected, because an unmatched value then falls back to Z3 (`arg_zone`).
+- Fix: every `http` and `https` URL now has one spelling, or none.
+  - The host is percent-decoded, lowercased, and stripped of one trailing dot.
+  - An IPv4 literal in any WHATWG form (one to four parts; decimal, `0x` hex or leading-zero octal) becomes a dotted quad.
+  - An IPv6 literal is written in RFC 5952 form by the standard library. An IPv4-mapped address becomes its IPv4 host.
+  - The default port is dropped, and leading zeros in a port are ignored.
+  - A URL with no canonical spelling counts as **Z3** whatever the tree's fallback. That covers:
+    - userinfo or a backslash;
+    - a non-ASCII or malformed host, including an IPv6 zone identifier;
+    - a host that ends in a number but is not a valid IPv4 address;
+    - a bad port;
+    - a path that climbs above the root or contains `%2e`.
+- Verify: `crates/tatarus-dataflow/tests/dataflow.rs`:
+  - `every_spelling_of_a_listed_url_is_listed`;
+  - `a_url_with_no_canonical_spelling_counts_as_z3`;
+  - `hosts_and_ports_have_one_spelling`;
+  - `every_ipv4_form_agrees_with_the_standard_library`, which checks six spellings of 20,007 addresses against `std::net::Ipv4Addr`.
+  - Against the previous `provenance.rs`, 4 of these tests fail; with the fix, all pass.
+- Residual risk (Low):
+  - Percent-encoding elsewhere in a path is not decoded, so `/coll%65ct` and `/collect` are different values. The host is canonical, but the match is on the whole URL.
+  - A URL, a bare host and a bare IP literal are separate values. Bare IP literals are not indexed at all, because `is_host` needs an alphabetic top-level label. This is residual T1: exact matching cannot follow a value through a transformation.
+  - Fail-closed costs: internationalised hosts written in Unicode, and hosts containing `_`, count as Z3. Their punycode (`xn--`) form is accepted. The whole URL is lowercased, so two paths that differ only in case are treated as one value. That over-matches, which is the safe direction.
+- Structural fix (not built): an egress allowlist at the sink that compares the resolved address, not the string. Bypass considered: DNS rebinding between check and connect. That needs the connection pinned to the checked address.
 
 **[Low | High] An ES256 public key is not checked to be on the curve until it verifies something.**
 - Where: `crates/tatarus-crypto/src/lib.rs`, `Es256PublicKey::from_uncompressed` and `from_coordinates`. They check only lengths and the `0x04` byte.

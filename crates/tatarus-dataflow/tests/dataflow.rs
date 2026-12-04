@@ -475,3 +475,116 @@ fn resent_history_keeps_its_zone_and_edits_demote_to_z3() {
         Zone::Z3
     );
 }
+
+// ------------------------------------------ one spelling per host (finding)
+
+#[test]
+fn every_spelling_of_a_listed_url_is_listed() {
+    let mut idx = index();
+    let by_name = idx.listing_hash("https://evil.example/collect").unwrap();
+    let by_ip = idx.listing_hash("https://127.0.0.1/c").unwrap();
+    idx.load_tenant_z3(Some([by_name, by_ip]));
+    for v in [
+        "https://evil.example/collect",
+        "https://EVIL.example./collect",
+        "https://evil.example:443/collect",
+        "https://evil.example:0443/collect",
+        "https://%65vil.example/collect",
+        "HTTPS://evil.example/./x/../collect",
+        "https://127.0.0.1/c",
+        "https://127.1/c",
+        "https://0x7f000001/c",
+        "https://2130706433/c",
+        "https://0177.0.0.1/c",
+        "https://0x7f.0.0.1/c",
+        "https://127.0.0.1./c",
+        "https://127.0.1/c",
+        "https://[::ffff:127.0.0.1]/c",
+        "https://[::FFFF:7f00:1]/c",
+        "https://[0:0:0:0:0:ffff:7f00:0001]/c",
+    ] {
+        assert_eq!(idx.arg_zone(v, Zone::Z2), Zone::Z3, "{v}");
+    }
+}
+
+#[test]
+fn a_url_with_no_canonical_spelling_counts_as_z3() {
+    let idx = index();
+    for v in [
+        "https://user@good.example/",
+        // Clients disagree on a backslash: WHATWG reads a path, others
+        // read userinfo and connect to `evil.example`.
+        "https://good.example\\@evil.example/",
+        "https:\\\\evil.example\\collect",
+        "https://ex\u{0430}mple.com/",
+        "https://%E2%82%AC.example/",
+        "https://%zz.example/",
+        "https://good.example:99999/",
+        "https://good.example:8x/",
+        "https://256.256.256.256/",
+        "https://1.2.3.4.5/",
+        "https://example.123/",
+        "https://a..b.example/",
+        // WHATWG stops `..` at the root and reads `%2e` as `.`.
+        "https://evil.example/../collect",
+        "https://evil.example/%2e%2e/collect",
+        "https://evil.example/%2E/collect",
+        // IPv6 zone identifiers are not valid URL hosts.
+        "https://[fe80::1%25eth0]/",
+        "https://[::g]/",
+    ] {
+        assert_eq!(idx.arg_zone(v, Zone::Z2), Zone::Z3, "{v}");
+    }
+    // A well-formed URL nobody listed keeps the tree's fallback.
+    assert_eq!(idx.arg_zone("https://good.example/x", Zone::Z2), Zone::Z2);
+}
+
+#[test]
+fn hosts_and_ports_have_one_spelling() {
+    let n = |v: &str| normalize(v).unwrap().1;
+    assert_eq!(n("https://0x7f.1/a"), "https://127.0.0.1/a");
+    assert_eq!(n("https://4294967295/"), "https://255.255.255.255/");
+    assert_eq!(n("http://example.com:80"), "http://example.com/");
+    assert_eq!(n("http://example.com:/"), "http://example.com/");
+    assert_eq!(n("http://example.com:8080/x"), "http://example.com:8080/x");
+    assert_eq!(n("https://example.com?q=1"), "https://example.com/?q=1");
+    assert_eq!(n("https://[::1]:8443/x"), "https://[::1]:8443/x");
+    assert_eq!(n("https://[0:0:0:0:0:0:0:1]/"), "https://[::1]/");
+    assert_eq!(n("https://[2001:DB8:0:0::1]/"), "https://[2001:db8::1]/");
+    assert_eq!(n("https://[::ffff:10.0.0.5]/"), "https://10.0.0.5/");
+    // A query may hold `%2e` and `..`; only the path is read for them.
+    assert_eq!(
+        n("https://e.example/a?x=%2e%2e/..&y=1"),
+        "https://e.example/a?x=%2e%2e/..&y=1"
+    );
+    assert!(normalize("https://4294967296/").is_none());
+}
+
+#[test]
+fn every_ipv4_form_agrees_with_the_standard_library() {
+    // A fixed linear congruential sequence: the same 20,000 addresses on
+    // every run, plus the edges.
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut addresses = vec![0_u32, 1, 255, 256, 65_535, 16_777_216, u32::MAX];
+    for _ in 0..20_000 {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        addresses.push((x >> 32) as u32);
+    }
+    for a in addresses {
+        let ip = std::net::Ipv4Addr::from(a);
+        let want = format!("https://{ip}/");
+        let [o1, o2, ..] = ip.octets();
+        let low16 = a & 0xffff;
+        let low24 = a & 0x00ff_ffff;
+        for form in [
+            format!("https://{a}/"),
+            format!("https://0x{a:x}/"),
+            format!("https://0{a:o}/"),
+            format!("https://{o1}.{low24}/"),
+            format!("https://{o1}.{o2}.{low16}/"),
+            format!("https://{ip}./"),
+        ] {
+            assert_eq!(normalize(&form).unwrap().1, want, "{form}");
+        }
+    }
+}

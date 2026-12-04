@@ -45,10 +45,36 @@ pub enum IdentifierKind {
     Host,
 }
 
+/// What a token is, for provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    /// An identifier, in its one canonical spelling.
+    Id(IdentifierKind, String),
+    /// A URL that cannot be put in one canonical spelling: userinfo, a host
+    /// that is not ASCII after percent-decoding, a malformed IPv4 literal or
+    /// port. It could name any host, so it counts as Z3.
+    UnparseableUrl,
+    /// Not an identifier.
+    Other,
+}
+
 /// Normalises a candidate identifier and says what it is, or `None` when the
 /// token is not an identifier worth indexing.
+///
+/// URL hosts are put in one canonical spelling, as WHATWG URL host parsing
+/// does: percent-decoded, lowercased, one trailing dot removed, and every
+/// IPv4 form (`127.1`, `0x7f000001`, `2130706433`, `0177.0.0.1`) written as
+/// a dotted quad. A default port is dropped. A URL with a backslash has no
+/// canonical spelling.
 #[must_use]
 pub fn normalize(token: &str) -> Option<(IdentifierKind, String)> {
+    match classify(token) {
+        Token::Id(kind, n) => Some((kind, n)),
+        Token::UnparseableUrl | Token::Other => None,
+    }
+}
+
+fn classify(token: &str) -> Token {
     let t = token.trim_matches(|c: char| {
         matches!(
             c,
@@ -57,20 +83,39 @@ pub fn normalize(token: &str) -> Option<(IdentifierKind, String)> {
     });
     let t = t.trim_end_matches(['.', ':', '!', '?']);
     if t.is_empty() {
-        return None;
+        return Token::Other;
     }
     let lower = t.to_ascii_lowercase();
-    if let Some(rest) = lower
+    // WHATWG URL parsing reads `\` as `/` in an `http` or `https` URL, but
+    // other clients read `good\@evil` as userinfo and connect to `evil`. A
+    // URL with a backslash therefore has no one spelling, and counts as Z3.
+    let slashed = lower.replace('\\', "/");
+    if let Some((scheme, rest)) = slashed
         .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
+        .map(|r| ("https", r))
+        .or_else(|| slashed.strip_prefix("http://").map(|r| ("http", r)))
     {
-        return normalize_url(&lower, rest).map(|u| (IdentifierKind::Url, u));
+        if lower.contains('\\') {
+            return Token::UnparseableUrl;
+        }
+        return normalize_url(scheme, rest)
+            .map_or(Token::UnparseableUrl, |u| Token::Id(IdentifierKind::Url, u));
     }
+    Token::from(classify_plain(t, &lower))
+}
+
+impl From<Option<(IdentifierKind, String)>> for Token {
+    fn from(id: Option<(IdentifierKind, String)>) -> Self {
+        id.map_or(Self::Other, |(kind, n)| Self::Id(kind, n))
+    }
+}
+
+fn classify_plain(t: &str, lower: &str) -> Option<(IdentifierKind, String)> {
     if is_email(t) {
-        return Some((IdentifierKind::Email, lower));
+        return Some((IdentifierKind::Email, lower.to_owned()));
     }
-    if is_uuid(&lower) {
-        return Some((IdentifierKind::Uuid, lower));
+    if is_uuid(lower) {
+        return Some((IdentifierKind::Uuid, lower.to_owned()));
     }
     let compact: String = t
         .chars()
@@ -85,8 +130,8 @@ pub fn normalize(token: &str) -> Option<(IdentifierKind, String)> {
     if t.starts_with('/') && t.len() > 1 {
         return canonical_path(t).map(|p| (IdentifierKind::Path, p));
     }
-    if is_host(&lower) {
-        return Some((IdentifierKind::Host, lower));
+    if is_host(lower) {
+        return Some((IdentifierKind::Host, lower.to_owned()));
     }
     let has_alpha = t.bytes().any(|b| b.is_ascii_alphabetic());
     let has_digit = t.bytes().any(|b| b.is_ascii_digit());
@@ -100,20 +145,179 @@ pub fn normalize(token: &str) -> Option<(IdentifierKind, String)> {
     None
 }
 
-fn normalize_url(lower: &str, rest: &str) -> Option<String> {
-    let scheme = if lower.starts_with("https://") {
-        "https"
-    } else {
-        "http"
-    };
-    let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+/// The canonical spelling of an `http` or `https` URL, or `None` when it
+/// has none. `rest` is the lowercased URL after `scheme://`, with no `\`.
+fn normalize_url(scheme: &str, rest: &str) -> Option<String> {
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at_checked(end)?;
+    // Userinfo is a classic confusion vector (`https://good@evil/`), and it
+    // can carry data out by itself. Such a URL has no canonical form here.
     if authority.is_empty() || authority.contains('@') {
-        return None; // userinfo is a classic confusion vector; never index it
+        return None;
     }
-    let default_port = if scheme == "https" { ":443" } else { ":80" };
-    let host = authority.strip_suffix(default_port).unwrap_or(authority);
-    let path = canonical_path(&format!("/{path}")).unwrap_or_else(|| "/".to_owned());
-    Some(format!("{scheme}://{host}{path}"))
+    let (host, port) = split_port(authority)?;
+    let host = canonical_host(host)?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = match port {
+        Some(p) if p != default_port => format!(":{p}"),
+        _ => String::new(),
+    };
+    let path = if tail.starts_with('/') {
+        // WHATWG reads `%2e` as `.`, and stops `..` at the root. Rather than
+        // re-implement both, a path that relies on either has no canonical
+        // form, so it counts as Z3 instead of silently becoming `/`.
+        let path_only = tail.split(['?', '#']).next().unwrap_or(tail);
+        if path_only.contains("%2e") {
+            return None;
+        }
+        canonical_path(tail)?
+    } else {
+        format!("/{tail}")
+    };
+    Some(format!("{scheme}://{host}{port}{path}"))
+}
+
+/// Splits `host[:port]`. An empty port means none; a port that is not a
+/// number up to 65535 has no canonical form.
+fn split_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    // An IPv6 literal carries colons inside its brackets.
+    let split_at = match authority.rfind(']') {
+        Some(close) => authority
+            .get(close..)?
+            .find(':')
+            .map(|i| close.saturating_add(i)),
+        None => authority.rfind(':'),
+    };
+    let Some(colon) = split_at else {
+        return Some((authority, None));
+    };
+    let host = authority.get(..colon)?;
+    let digits = authority.get(colon.saturating_add(1)..)?;
+    if digits.is_empty() {
+        return Some((host, None));
+    }
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = digits.trim_start_matches('0');
+    let port = if trimmed.is_empty() {
+        0
+    } else {
+        trimmed.parse::<u16>().ok()?
+    };
+    Some((host, Some(port)))
+}
+
+/// One canonical spelling of a URL host, or `None` when there is none:
+/// percent-decoded, ASCII only, one trailing dot removed, and an IPv4
+/// literal in any WHATWG form written as a dotted quad. A host that ends in
+/// a number but is not a valid IPv4 address has no canonical form, as in
+/// WHATWG URL parsing.
+fn canonical_host(host: &str) -> Option<String> {
+    if let Some(inner) = host.strip_prefix('[') {
+        // IPv6: one spelling per address (RFC 5952, via the standard
+        // library). An IPv4-mapped address reaches the IPv4 host on a
+        // dual-stack client, so it is written as that host.
+        let address: std::net::Ipv6Addr = inner.strip_suffix(']')?.parse().ok()?;
+        return Some(
+            address
+                .to_ipv4_mapped()
+                .map_or_else(|| format!("[{address}]"), |v4| v4.to_string()),
+        );
+    }
+    let decoded = percent_decode(host)?;
+    let lower = decoded.to_ascii_lowercase();
+    let host = lower.strip_suffix('.').unwrap_or(&lower);
+    if host.is_empty()
+        || host.split('.').any(str::is_empty)
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    let last = host.rsplit('.').next().unwrap_or(host);
+    let ends_in_number = !last.is_empty()
+        && (last.bytes().all(|b| b.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit())));
+    if ends_in_number {
+        return ipv4(host).map(|a| {
+            let [o1, o2, o3, o4] = a.to_be_bytes();
+            format!("{o1}.{o2}.{o3}.{o4}")
+        });
+    }
+    Some(host.to_owned())
+}
+
+/// Percent-decodes, refusing a malformed escape and any non-ASCII result.
+fn percent_decode(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hi = char::from(bytes.next()?).to_digit(16)?;
+            let lo = char::from(bytes.next()?).to_digit(16)?;
+            out.push(u8::try_from(hi.checked_mul(16)?.checked_add(lo)?).ok()?);
+        } else {
+            out.push(b);
+        }
+    }
+    if !out.is_ascii() {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// WHATWG IPv4 parsing: 1 to 4 parts, each decimal, `0x` hex or
+/// leading-zero octal; every part but the last at most 255, and the last
+/// filling the remaining bytes.
+fn ipv4(host: &str) -> Option<u32> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut numbers = Vec::with_capacity(parts.len());
+    for part in &parts {
+        numbers.push(ipv4_number(part)?);
+    }
+    let (last, init) = numbers.split_last()?;
+    let mut address: u64 = 0;
+    for (i, n) in init.iter().enumerate() {
+        if *n > 255 {
+            return None;
+        }
+        let shift = 8_u32.checked_mul(3_u32.checked_sub(u32::try_from(i).ok()?)?)?;
+        address = address.checked_add(n.checked_shl(shift)?)?;
+    }
+    let remaining = 5_u32.checked_sub(u32::try_from(numbers.len()).ok()?)?;
+    if *last >= 256_u64.checked_pow(remaining)? {
+        return None;
+    }
+    u32::try_from(address.checked_add(*last)?).ok()
+}
+
+fn ipv4_number(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    let (digits, radix) = if let Some(h) = part.strip_prefix("0x") {
+        (h, 16)
+    } else if part.len() > 1 && part.starts_with('0') {
+        (part.get(1..)?, 8)
+    } else {
+        (part, 10)
+    };
+    if digits.is_empty() {
+        // `0x` alone is zero in WHATWG.
+        return (radix == 16).then_some(0);
+    }
+    // Over 2^32 is invalid anyway; bound the parse.
+    if digits.len() > 12 {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
 }
 
 /// Resolves `.` and `..` segments and collapses repeated slashes. A path that
@@ -295,8 +499,11 @@ impl ProvenanceIndex {
     /// `single_user` and `shared_mutable` workloads.
     #[must_use]
     pub fn arg_zone(&self, value: &str, tree_fallback: Zone) -> Zone {
-        let Some((_, n)) = normalize(value) else {
-            return tree_fallback;
+        let n = match classify(value) {
+            Token::Id(_, n) => n,
+            // It could name any host, so it cannot be shown to be trusted.
+            Token::UnparseableUrl => return Zone::Z3,
+            Token::Other => return tree_fallback,
         };
         let k = self.key(&n);
         if !self.tenant_list_readable || self.tenant_z3.contains(&k) {
