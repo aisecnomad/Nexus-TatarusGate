@@ -1,0 +1,414 @@
+// Package jcs canonicalises one JSON document under RFC 8785 and rule R.
+//
+// Below 2^53 in magnitude a number is the nearest IEEE-754 double, written in
+// the ECMAScript form RFC 8785 requires. At or above 2^53 a number is accepted
+// only when the canonical spelling of that double means exactly the decimal
+// that was written, and a number written as plain digits must be that spelling.
+// A large-number literal longer than 64 characters is refused. Every accepted
+// document is a fixed point.
+//
+// The package is a contract oracle for differential tests. It does not define
+// canonical bytes for any other component: those bytes are the shared vectors.
+package jcs
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/big"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+)
+
+const (
+	twoPow53          = 1 << 53
+	maxLargeSpelling  = 64
+	maxNumberSpelling = 4096
+	maxDepth          = 64
+	maxInputBytes     = 1_000_000
+)
+
+// Error is a refusal. The input is not accepted.
+type Error struct{ Reason string }
+
+func (e *Error) Error() string { return e.Reason }
+
+func refuse(reason string) error { return &Error{Reason: reason} }
+
+type number struct{ spelling string }
+
+type pair struct {
+	key   string
+	value any
+}
+
+// Canonicalize returns the canonical bytes of one JSON document.
+func Canonicalize(raw []byte) ([]byte, error) {
+	if len(raw) > maxInputBytes {
+		return nil, refuse("input exceeds the size limit")
+	}
+	if err := rejectLoneSurrogates(raw); err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	value, err := parseValue(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	if dec.More() {
+		return nil, refuse("trailing data after the JSON value")
+	}
+	var buf bytes.Buffer
+	if err := writeValue(&buf, value); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func parseValue(dec *json.Decoder, depth int) (any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, refuse("invalid JSON")
+	}
+	switch t := tok.(type) {
+	case json.Delim:
+		switch t {
+		case '{':
+			return parseObject(dec, depth)
+		case '[':
+			return parseArray(dec, depth)
+		default:
+			return nil, refuse("unexpected delimiter")
+		}
+	case json.Number:
+		if len(t.String()) > maxNumberSpelling {
+			return nil, refuse("number literal is too long")
+		}
+		spelled, err := canonicalNumber(t.String())
+		if err != nil {
+			return nil, err
+		}
+		return number{spelling: spelled}, nil
+	case string:
+		return t, nil
+	case bool:
+		return t, nil
+	case nil:
+		return nil, nil
+	default:
+		return nil, refuse("unexpected JSON token")
+	}
+}
+
+func parseObject(dec *json.Decoder, depth int) ([]pair, error) {
+	if depth >= maxDepth {
+		return nil, refuse("JSON nesting exceeds the depth limit")
+	}
+	pairs := []pair{}
+	seen := map[string]struct{}{}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, refuse("invalid JSON")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, refuse("object key must be a string")
+		}
+		if _, dup := seen[key]; dup {
+			return nil, refuse("duplicate object key")
+		}
+		seen[key] = struct{}{}
+		value, err := parseValue(dec, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		pairs = append(pairs, pair{key: key, value: value})
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return nil, refuse("invalid JSON")
+	}
+	if end != json.Delim('}') {
+		return nil, refuse("expected the end of an object")
+	}
+	return pairs, nil
+}
+
+func parseArray(dec *json.Decoder, depth int) ([]any, error) {
+	if depth >= maxDepth {
+		return nil, refuse("JSON nesting exceeds the depth limit")
+	}
+	items := []any{}
+	for dec.More() {
+		item, err := parseValue(dec, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return nil, refuse("invalid JSON")
+	}
+	if end != json.Delim(']') {
+		return nil, refuse("expected the end of an array")
+	}
+	return items, nil
+}
+
+func canonicalNumber(token string) (string, error) {
+	value, err := strconv.ParseFloat(token, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return "", refuse("number is not a finite double")
+	}
+	if math.Abs(value) < twoPow53 {
+		return esNumber(value), nil
+	}
+	if len(token) > maxLargeSpelling {
+		return "", refuse("large number literal exceeds 64 characters")
+	}
+	spelled := esNumber(value)
+	if !strings.ContainsAny(token, ".eE") {
+		if token != spelled {
+			return "", refuse("plain integer is not its canonical spelling")
+		}
+	} else if !sameDecimal(token, spelled) {
+		return "", refuse("number does not mean its canonical spelling")
+	}
+	return spelled, nil
+}
+
+func sameDecimal(left, right string) bool {
+	a, okA := new(big.Rat).SetString(left)
+	b, okB := new(big.Rat).SetString(right)
+	return okA && okB && a.Cmp(b) == 0
+}
+
+// esNumber is ECMAScript Number.toString for a finite double.
+func esNumber(value float64) string {
+	if value == 0 {
+		return "0"
+	}
+	sign := ""
+	if value < 0 {
+		sign = "-"
+		value = -value
+	}
+	scientific := strconv.FormatFloat(value, 'e', -1, 64)
+	marker := strings.IndexByte(scientific, 'e')
+	mantissa := scientific[:marker]
+	exponent, _ := strconv.Atoi(scientific[marker+1:])
+	digits := strings.TrimRight(strings.ReplaceAll(mantissa, ".", ""), "0")
+	if digits == "" {
+		return "0"
+	}
+	position := exponent + 1
+	var buf strings.Builder
+	buf.WriteString(sign)
+	switch {
+	case len(digits) <= position && position <= 21:
+		buf.WriteString(digits)
+		for i := 0; i < position-len(digits); i++ {
+			buf.WriteByte('0')
+		}
+	case 0 < position && position <= 21:
+		buf.WriteString(digits[:position])
+		buf.WriteByte('.')
+		buf.WriteString(digits[position:])
+	case -6 < position && position <= 0:
+		buf.WriteString("0.")
+		for i := 0; i < -position; i++ {
+			buf.WriteByte('0')
+		}
+		buf.WriteString(digits)
+	default:
+		buf.WriteByte(digits[0])
+		if len(digits) > 1 {
+			buf.WriteByte('.')
+			buf.WriteString(digits[1:])
+		}
+		power := position - 1
+		buf.WriteByte('e')
+		if power >= 0 {
+			buf.WriteByte('+')
+		}
+		buf.WriteString(strconv.Itoa(power))
+	}
+	return buf.String()
+}
+
+func writeValue(buf *bytes.Buffer, value any) error {
+	switch v := value.(type) {
+	case nil:
+		buf.WriteString("null")
+	case bool:
+		if v {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case number:
+		buf.WriteString(v.spelling)
+	case string:
+		writeString(buf, v)
+	case []any:
+		buf.WriteByte('[')
+		for i, item := range v {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeValue(buf, item); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+	case []pair:
+		ordered := append([]pair(nil), v...)
+		sortPairs(ordered)
+		buf.WriteByte('{')
+		for i, item := range ordered {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeString(buf, item.key)
+			buf.WriteByte(':')
+			if err := writeValue(buf, item.value); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	default:
+		return refuse(fmt.Sprintf("internal: unexpected %T", value))
+	}
+	return nil
+}
+
+func sortPairs(pairs []pair) {
+	// Insertion sort keeps the implementation free of an extra import and the
+	// inputs are policy documents, not large maps.
+	for i := 1; i < len(pairs); i++ {
+		item := pairs[i]
+		j := i
+		for j > 0 && lessUTF16(item.key, pairs[j-1].key) {
+			pairs[j] = pairs[j-1]
+			j--
+		}
+		pairs[j] = item
+	}
+}
+
+func lessUTF16(a, b string) bool {
+	ua := utf16.Encode([]rune(a))
+	ub := utf16.Encode([]rune(b))
+	n := len(ua)
+	if len(ub) < n {
+		n = len(ub)
+	}
+	for i := 0; i < n; i++ {
+		if ua[i] != ub[i] {
+			return ua[i] < ub[i]
+		}
+	}
+	return len(ua) < len(ub)
+}
+
+func writeString(buf *bytes.Buffer, text string) {
+	buf.WriteByte('"')
+	for _, r := range text {
+		switch r {
+		case '"':
+			buf.WriteString(`\"`)
+		case '\\':
+			buf.WriteString(`\\`)
+		case '\b':
+			buf.WriteString(`\b`)
+		case '\f':
+			buf.WriteString(`\f`)
+		case '\n':
+			buf.WriteString(`\n`)
+		case '\r':
+			buf.WriteString(`\r`)
+		case '\t':
+			buf.WriteString(`\t`)
+		default:
+			if r < 0x20 {
+				fmt.Fprintf(buf, `\u%04x`, r)
+			} else {
+				buf.WriteRune(r)
+			}
+		}
+	}
+	buf.WriteByte('"')
+}
+
+// rejectLoneSurrogates refuses a \u surrogate that is not one half of a pair.
+// An escaped backslash is not the start of a \u escape. A malformed \u is left
+// for the JSON decoder.
+func rejectLoneSurrogates(data []byte) error {
+	inString := false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		if i+1 >= len(data) {
+			return nil
+		}
+		if data[i+1] != 'u' {
+			i++
+			continue
+		}
+		unit, ok := hex4(data, i+2)
+		if !ok {
+			return nil
+		}
+		if unit >= 0xD800 && unit <= 0xDBFF {
+			if i+11 < len(data) && data[i+6] == '\\' && data[i+7] == 'u' {
+				if low, ok := hex4(data, i+8); ok && low >= 0xDC00 && low <= 0xDFFF {
+					i += 11
+					continue
+				}
+			}
+			return refuse("high surrogate without its low pair")
+		}
+		if unit >= 0xDC00 && unit <= 0xDFFF {
+			return refuse("low surrogate without its high pair")
+		}
+		i += 5
+	}
+	return nil
+}
+
+func hex4(data []byte, at int) (rune, bool) {
+	if at+4 > len(data) {
+		return 0, false
+	}
+	var value rune
+	for _, c := range data[at : at+4] {
+		switch {
+		case c >= '0' && c <= '9':
+			value = value<<4 | rune(c-'0')
+		case c >= 'a' && c <= 'f':
+			value = value<<4 | rune(c-'a'+10)
+		case c >= 'A' && c <= 'F':
+			value = value<<4 | rune(c-'A'+10)
+		default:
+			return 0, false
+		}
+	}
+	return value, true
+}
