@@ -11,6 +11,13 @@
 //! double cannot hold at all) and enforces
 //! size, depth and value-count limits while it reads.
 //!
+//! What a parser cannot refuse is what a reader does with names after the
+//! parse. Member names are compared exactly here, so `PATH` and `path` are two
+//! members, and a reader that matches names ignoring case (Go's
+//! `encoding/json` into a struct is one) binds both to one field. The crate
+//! that knows which names matter, `tatarus-schema`, refuses a member that such
+//! a reader would take for a declared name.
+//!
 //! - [`parse`] and [`Limits`] read untrusted text into a [`Value`].
 //! - [`to_canonical_bytes`] writes the RFC 8785 form of a [`Value`].
 //! - [`to_value`], [`from_value`], [`canonical_bytes_of`] and [`parse_as`]

@@ -99,7 +99,11 @@ pub enum ParseError {
 /// This is the only reading of a request that the rest of the product acts
 /// on. A second parser downstream, more lenient or merely different, must
 /// never see a document that this one read another way, so everything on
-/// which JSON parsers are known to differ is refused here:
+/// which JSON parsers are known to differ is refused here. A reader that goes
+/// on to match member names ignoring case, as Go's `encoding/json` does when
+/// it fills a struct, is not a parser difference and is not caught here:
+/// names are compared exactly, and `tatarus-schema` refuses the members that
+/// such a reader would take for a declared name.
 ///
 /// - The input is at most [`Limits::max_bytes`] long, is valid UTF-8, and
 ///   does not start with a byte order mark.

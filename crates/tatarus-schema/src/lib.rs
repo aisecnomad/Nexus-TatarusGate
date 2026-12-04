@@ -113,6 +113,32 @@
 //! is held exactly. A number that does not convert exactly is an error, and
 //! the caller refuses the call.
 //!
+//! # Names that a reader which ignores case would merge
+//!
+//! Policy reads an argument by its exact name. A tool server may not: Go's
+//! `encoding/json` binds a member to a struct field with `bytes.EqualFold`, so
+//! `PATH`, `Path` and `path` all reach a field tagged `path`, the Kelvin sign
+//! (U+212A) reaches `k`, the long s (U+017F) reaches `s`, and where two members
+//! bind to one field the later one wins. A member that only such a reader
+//! takes for a declared name is an argument that the tool server acts on and
+//! policy never reads, whatever `additionalProperties` says.
+//!
+//! So [`compile`] refuses an object schema that declares two names which fold
+//! to one key ([`SchemaError::AmbiguousPropertyNames`]), and [`validate`]
+//! refuses a member that is not exactly a declared name and has a declared
+//! name's key ([`Keyword::AliasedName`]), in an open object as in a closed one.
+//! A declared name is one that `properties` or `required` gives. The key is as
+//! coarse as Go's folding, which a test checks against every simple-fold
+//! orbit that Go knows, and coarser where other readers fold (`ß`, the
+//! ligatures, `ı`), so a refusal can be a false alarm and never a miss.
+//!
+//! Not covered: a member that no `properties` or `required` entry names, which
+//! policy cannot read either way, and a reader that equates names by something
+//! other than case (Unicode normalisation, or ignoring `_` and `-`). The
+//! structural answer to both is a closed object (`additionalProperties:
+//! false`) wherever policy reads properties. ADR 0014 and `known-limits.md`
+//! (S7) record the choice, which is the Registry's.
+//!
 //! # Failing closed
 //!
 //! Each function says what it returns when it cannot decide, and that is a

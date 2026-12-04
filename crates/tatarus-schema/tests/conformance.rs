@@ -211,7 +211,8 @@ fn error_kind(error: &SchemaError) -> String {
         | SchemaError::Draft07RefSiblings { .. }
         | SchemaError::ReferenceCycle { .. }
         | SchemaError::ReferenceChainTooLong { .. }
-        | SchemaError::ChainTooDeep { .. }) => format!("{other:?}"),
+        | SchemaError::ChainTooDeep { .. }
+        | SchemaError::AmbiguousPropertyNames { .. }) => format!("{other:?}"),
     }
 }
 

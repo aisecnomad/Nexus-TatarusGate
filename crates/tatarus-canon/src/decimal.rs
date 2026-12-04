@@ -18,6 +18,14 @@ use crate::number::Number;
 /// digits several decimals share one double, the digits printed are only the
 /// shortest of them, and the sender's intent cannot be recovered. That case
 /// is refused, and a refusal is a deny.
+///
+/// The count is of the digits of the double that reached this type, not of the
+/// digits that the sender wrote. [`parse`](crate::parse) reads a spelling as
+/// the nearest double, as ECMAScript does (decision V9), so `500.00000000000001`
+/// arrives as `500` and is accepted as 500. Policy and a backend that reads
+/// doubles see the same value; a backend that keeps the written digits does
+/// not, and for amounts that must be exact the schema should say so with a
+/// string, not a number.
 const MAX_SIGNIFICANT_DIGITS: usize = 15;
 
 /// The number of fractional digits a [`Decimal4`] holds.

@@ -1,6 +1,7 @@
 //! Compiling a schema: the subset check, the arena, and the termination
 //! guarantees.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use tatarus_canon::{Limits as CanonLimits, Number, Object, Value, to_canonical_bytes};
@@ -11,7 +12,7 @@ use crate::model::{
     CompiledSchema, DeclaredFormat, Dialect, Node, NodeId, Rules, TypeSet, is_integral,
 };
 use crate::policy;
-use crate::text::{Seg, excerpt, pointer_for_message};
+use crate::text::{Seg, excerpt, fold_key, pointer_for_message};
 
 /// Keywords of JSON Schema that this validator knows by name and refuses.
 ///
@@ -499,6 +500,7 @@ impl Compiler {
                 pointer: pointer_for_message(path),
             });
         }
+        rules.declared_by_fold = declared_by_fold(&rules, path)?;
         Ok(rules)
     }
 
@@ -697,6 +699,36 @@ fn parse_types(value: &Value) -> Option<TypeSet> {
             None
         }
     }
+}
+
+/// The names that an object schema declares, by their fold key.
+///
+/// A reader that ignores case binds `Path` and `path` to one field, and policy
+/// reads them as two arguments. A schema that declares both has no one
+/// meaning, so it is refused here, when the tool is registered, and not when a
+/// call arrives. A name that `properties` and `required` both give is one
+/// name.
+fn declared_by_fold(
+    rules: &Rules,
+    path: &[Seg<'_>],
+) -> Result<BTreeMap<String, String>, SchemaError> {
+    let mut declared = BTreeMap::new();
+    for name in rules.properties.keys().chain(&rules.required) {
+        match declared.entry(fold_key(name)) {
+            Entry::Vacant(slot) => {
+                slot.insert(name.clone());
+            }
+            Entry::Occupied(slot) if slot.get() == name => {}
+            Entry::Occupied(slot) => {
+                return Err(SchemaError::AmbiguousPropertyNames {
+                    pointer: pointer_for_message(path),
+                    first: excerpt(slot.get()),
+                    second: excerpt(name),
+                });
+            }
+        }
+    }
+    Ok(declared)
 }
 
 /// `required`: an array of distinct strings. A set, so that checking for a
