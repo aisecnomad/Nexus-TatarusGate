@@ -14,6 +14,7 @@ import tempfile
 import unittest
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "release_on_main.sh"
+WORKFLOW = pathlib.Path(__file__).resolve().parents[3] / ".github" / "workflows" / "slsa-provenance.yml"
 NOWHERE = "0" * 40
 
 
@@ -112,6 +113,52 @@ class ReleaseOnMain(unittest.TestCase):
                 code, out = self.run_script(arg, "true", "main")
                 self.assertEqual(code, 2, out)
                 self.assertIn("not a 40-hex commit SHA", out)
+
+
+def workflow_step(name):
+    """The text of one step of the release workflow, from its `- name:` line
+    to the next step's. A plain text search, so no YAML library is needed."""
+    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+    header = f"      - name: {name}"
+    starts = [i for i, line in enumerate(lines) if line == header]
+    if len(starts) != 1:
+        raise AssertionError(f"expected one step named {name!r} in {WORKFLOW}, found {len(starts)}")
+    body = []
+    for line in lines[starts[0] + 1:]:
+        if line.startswith("      - ") or (line and not line.startswith("        ")):
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+class TheWorkflowCallsTheScript(unittest.TestCase):
+    """The offline tests above prove the script; these pin the workflow's
+    calls to it, which no test above runs. A change here is a change to the
+    release path, and it must come with a change to this test."""
+
+    def test_the_release_condition_step_passes_the_real_tag_flag(self):
+        step = workflow_step("Release condition — the commit is on main")
+        self.assertIn("IS_TAG: ${{ github.ref_type == 'tag' }}", step)
+        calls = [line.strip() for line in step.splitlines() if "release_on_main.sh" in line]
+        self.assertEqual(calls, ['tools/ci/release_on_main.sh "$GITHUB_SHA" "$IS_TAG"'])
+        # The step runs on every run, and its failure fails the job.
+        for weakening in ("\n        if:", "continue-on-error", "|| true", "set +e"):
+            self.assertNotIn(weakening, "\n" + step, weakening)
+        self.assertIn("set -euo pipefail", step)
+
+    def test_the_drill_puts_an_off_main_commit_through_the_script_as_a_release(self):
+        step = workflow_step("Drill — a release on a commit that is not on main is refused")
+        self.assertIn('tools/ci/release_on_main.sh "$fake" true', step)
+        self.assertIn('if [ "$status" != 1 ]; then', step)
+        self.assertIn('grep -q "REFUSED"', step)
+        for weakening in ("\n        if:", "continue-on-error", "set +e"):
+            self.assertNotIn(weakening, "\n" + step, weakening)
+
+    def test_the_condition_runs_before_anything_is_checked_or_verified(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        condition = text.index("      - name: Release condition — the commit is on main")
+        for later in ("      - name: Install the pinned slsa-verifier", "      - name: Gate, first check"):
+            self.assertLess(condition, text.index(later), later)
 
 
 if __name__ == "__main__":
