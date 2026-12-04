@@ -86,15 +86,26 @@ impl Refused {
     /// The call of `debtor` was not sent, and its reservation goes back.
     pub(crate) fn releasing(mut self, reservation: Reservation, debtor: Debtor<'_>) -> Self {
         self.budget = Budget::Release(reservation);
-        self.debt = Debt::owing(debtor, self.budget);
-        self
+        self.owing(debtor)
     }
 
     /// The call of `debtor` may have been sent, and its reservation stays
     /// counted.
     pub(crate) fn holding(mut self, reservation: Reservation, debtor: Debtor<'_>) -> Self {
         self.budget = Budget::Hold(reservation);
+        self.owing(debtor)
+    }
+
+    /// The debt for `self.budget`, with the outcome and the operation known
+    /// so far, so that the order of the builder calls does not matter.
+    fn owing(mut self, debtor: Debtor<'_>) -> Self {
         self.debt = Debt::owing(debtor, self.budget);
+        if let Some(outcome) = self.outcome {
+            self.debt.closing(outcome);
+        }
+        if let Some(operation) = &self.operation {
+            self.debt.for_operation(operation);
+        }
         self
     }
 
@@ -700,5 +711,45 @@ impl<P> fmt::Debug for Verdict<P> {
             Self::Refuse(refused) => f.debug_tuple("Refuse").field(refused).finish(),
             Self::Pause(paused) => f.debug_tuple("Pause").field(paused).finish(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trace() -> TraceId {
+        TraceId::parse("0af7651916cd43dd8448eb211c80319c").unwrap()
+    }
+
+    fn operation() -> OperationId {
+        OperationId::parse("op-123e4567-e89b-42d3-a456-426614174001").unwrap()
+    }
+
+    /// A refusal owes the same debt whatever order its builder calls come in.
+    #[test]
+    fn a_refusal_owes_the_same_debt_in_any_builder_order() {
+        let trace = trace();
+        let debtor = || Debtor {
+            tag: CallTag::mint(),
+            trace_id: &trace,
+            watch: None,
+        };
+        let refused = || Refused::local(Reason::DependencyUnavailable, Stage::Dispatch, &trace);
+        let mut first = refused()
+            .releasing(Reservation(41), debtor())
+            .closing(Outcome::NotSent)
+            .for_operation(operation());
+        let mut last = refused()
+            .closing(Outcome::NotSent)
+            .for_operation(operation())
+            .releasing(Reservation(41), debtor());
+        let first = first.take_debt().unwrap();
+        let last = last.take_debt().unwrap();
+        assert_eq!(first.outcome(), Some(Outcome::NotSent));
+        assert_eq!(first.operation(), Some(&operation()));
+        assert_eq!(last.outcome(), first.outcome(), "outcome");
+        assert_eq!(last.operation(), first.operation(), "operation");
+        assert_eq!(last.budget(), first.budget(), "budget");
     }
 }
