@@ -48,6 +48,21 @@ class CheckActionPins(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("not a 40-hex commit SHA", errors[0])
 
+    def test_slsa_builder_is_called_by_release_tag_only(self):
+        builder = "slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml"
+        head = "permissions: {}\njobs:\n  a:\n"
+        errors, warnings = self.check(f"{head}    uses: {builder}@v2.1.0\n")
+        self.assertEqual((errors, warnings), ([], []))
+        for bad in (SHA, "main", "v2", "v2.1"):
+            with self.subTest(ref=bad):
+                errors, _ = self.check(f"{head}    uses: {builder}@{bad}\n")
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("must be called by its release tag", errors[0])
+        # The exception is for the builders only, not the rest of that repository.
+        errors, _ = self.check(f"{head}    steps:\n      - uses: slsa-framework/slsa-github-generator/actions/generator/generic/create-base64-subjects-from-file@v2.1.0\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("not a 40-hex commit SHA", errors[0])
+
     def test_missing_version_is_an_error(self):
         errors, _ = self.check("permissions: {}\njobs:\n  a:\n    steps:\n      - uses: some/action\n")
         self.assertTrue(any("has no version" in e for e in errors))

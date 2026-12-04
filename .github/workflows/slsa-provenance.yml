@@ -8,7 +8,11 @@
 # builder) and tools/ci/release_gate.py (every value in tools/ci/release.lock).
 # The wrong-source drill the specification asks for runs on every run of this
 # workflow: the same attestation is checked against the wrong repository, a
-# tampered archive and a branch ref, and the job fails unless each is refused.
+# tampered archive, a branch ref and a commit that main does not contain, and
+# the job fails unless each is refused. Note the trust root: the lock, the
+# gate and the verifier pin are read from the commit under release, so the
+# gate is a check on the release path, not a substitute for a tag ruleset and
+# a second, human-held identity at publication.
 name: SLSA provenance
 on:
   workflow_dispatch:
@@ -55,7 +59,13 @@ jobs:
       actions: read # the generator reads the build job's artifact
       id-token: write # Sigstore keyless signing of the attestation
       contents: read # the generator checks out nothing else
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@f7dd8c54c2067bafc12ca7a55595d5ee9b75204a # v2.1.0
+    # Called by release tag, not by SHA, on purpose: the generator derives the
+    # builder id in the attestation from the ref it is called by, and the SLSA
+    # project documents that any other ref fails or mislabels the build. The
+    # pin is enforced downstream instead: slsa-verifier and release_gate.py
+    # both refuse a builder id other than this tag (tools/ci/release.lock), and
+    # tools/ci/check_action_pins.py allows exactly this form for the builders.
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0 # zizmor: ignore[unpinned-uses]
     with:
       base64-subjects: ${{ needs.build.outputs.hashes }}
       provenance-name: source.tar.gz.intoto.jsonl
@@ -76,6 +86,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Full history, so the commit's ancestry against main can be checked.
+          fetch-depth: 0
+      - name: Release condition — the commit is on main
+        # A tag can be pushed on any commit, so where a build came from is not
+        # enough: a release is a commit that main already contains. This is the
+        # release path's condition; a dispatch is not a release and is only
+        # reported (the drill below checks the refusal itself).
+        env:
+          IS_TAG: ${{ github.ref_type == 'tag' }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --quiet origin main
+          if git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "$GITHUB_SHA is on main"
+          elif [ "$IS_TAG" = "true" ]; then
+            echo "::error::$GITHUB_SHA is not on main; a release is a commit that main contains"; exit 1
+          else
+            echo "$GITHUB_SHA is not on main; as a release it would be refused (this run is a dispatch, not a release)"
+          fi
+      - name: Drill — a commit that is not on main is refused
+        run: |
+          set -euo pipefail
+          # A synthetic commit on top of HEAD that main cannot contain.
+          fake=$(git -c user.name=drill -c user.email=drill@invalid commit-tree "HEAD^{tree}" -p HEAD -m "drill: not on main")
+          if git merge-base --is-ancestor "$fake" origin/main; then
+            echo "::error::the ancestry check accepted a commit that main does not contain"; exit 1
+          fi
+          echo "off-main commit $fake refused"
       - name: Fetch the archive the attestation is about
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -133,9 +171,12 @@ jobs:
           if "$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/subject/$ARTIFACT" \
                --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE" \
                --source-uri "github.com/$REPOSITORY" \
-               --source-tag v0.0.0 --builder-id "$BUILDER" >/dev/null 2>&1; then
+               --source-tag v0.0.0 --builder-id "$BUILDER" >"$RUNNER_TEMP/verifier.out" 2>&1; then
             echo "::error::slsa-verifier accepted a dispatched branch build as tag v0.0.0"; exit 1
           fi
+          # Any exit code is not a refusal: an outage or a crash must not pass as one.
+          grep -q "FAILED" "$RUNNER_TEMP/verifier.out"
+          echo "slsa-verifier refused:"; sed 's/^/  /' "$RUNNER_TEMP/verifier.out"
           if python3 -I tools/ci/release_gate.py \
                --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \
                --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \
@@ -149,14 +190,20 @@ jobs:
         env:
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}
           BUILDER: ${{ steps.pins.outputs.builder }}
+          IS_TAG: ${{ github.ref_type == 'tag' }}
         run: |
           set -euo pipefail
           if "$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/subject/$ARTIFACT" \
                --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE" \
                --source-uri github.com/aisecnomad/not-tatarusgate \
-               --source-tag "$TAG" --builder-id "$BUILDER" >/dev/null 2>&1; then
+               --source-tag "$TAG" --builder-id "$BUILDER" >"$RUNNER_TEMP/verifier.out" 2>&1; then
             echo "::error::slsa-verifier accepted a provenance for another repository"; exit 1
           fi
+          # A refusal, not an outage or a crash; on a tag run the one wrong
+          # value is the source, so the message must be about it.
+          grep -q "FAILED" "$RUNNER_TEMP/verifier.out"
+          if [ "$IS_TAG" = "true" ]; then grep -q "not-tatarusgate" "$RUNNER_TEMP/verifier.out"; fi
+          echo "slsa-verifier refused:"; sed 's/^/  /' "$RUNNER_TEMP/verifier.out"
           sed 's#^RELEASE_SOURCE_REPOSITORY=.*#RELEASE_SOURCE_REPOSITORY=aisecnomad/not-tatarusgate#' \
             tools/ci/release.lock > "$RUNNER_TEMP/wrong-source.lock"
           grep -q 'RELEASE_SOURCE_REPOSITORY=aisecnomad/not-tatarusgate' "$RUNNER_TEMP/wrong-source.lock"
@@ -173,6 +220,7 @@ jobs:
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}
           REPOSITORY: ${{ steps.pins.outputs.repository }}
           BUILDER: ${{ steps.pins.outputs.builder }}
+          IS_TAG: ${{ github.ref_type == 'tag' }}
         run: |
           set -euo pipefail
           cp "$RUNNER_TEMP/subject/$ARTIFACT" "$RUNNER_TEMP/tampered.tar.gz"
@@ -180,9 +228,13 @@ jobs:
           if "$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/tampered.tar.gz" \
                --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE" \
                --source-uri "github.com/$REPOSITORY" \
-               --source-tag "$TAG" --builder-id "$BUILDER" >/dev/null 2>&1; then
+               --source-tag "$TAG" --builder-id "$BUILDER" >"$RUNNER_TEMP/verifier.out" 2>&1; then
             echo "::error::slsa-verifier accepted an archive whose digest the attestation does not name"; exit 1
           fi
+          # A refusal about the digest: the verifier names the hash it computed.
+          grep -q "FAILED" "$RUNNER_TEMP/verifier.out"
+          if [ "$IS_TAG" = "true" ]; then grep -q "$(sha256sum "$RUNNER_TEMP/tampered.tar.gz" | cut -d' ' -f1)" "$RUNNER_TEMP/verifier.out"; fi
+          echo "slsa-verifier refused:"; sed 's/^/  /' "$RUNNER_TEMP/verifier.out"
           if python3 -I tools/ci/release_gate.py \
                --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \
                --artifact "$RUNNER_TEMP/tampered.tar.gz" \

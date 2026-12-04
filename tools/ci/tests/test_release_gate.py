@@ -179,7 +179,14 @@ class RefusedSource(GateHarness):
         self.assert_refused(envelope(statement), "materials")
         statement = good_statement()
         statement["predicate"]["invocation"]["configSource"]["digest"] = {"sha1": "not-hex"}
-        self.assert_refused(envelope(statement), "source commit")
+        self.assert_refused(envelope(statement), "configSource.digest.sha1")
+
+    def test_environment_ref_alone_is_checked(self) -> None:
+        statement = good_statement()
+        statement["predicate"]["invocation"]["environment"]["github_ref"] = "refs/tags/v1.2.4"
+        refusals, _ = self.run_gate(envelope(statement))
+        self.assertEqual(len(refusals), 1, refusals)
+        self.assertIn("github_ref is 'refs/tags/v1.2.4'", refusals[0])
 
 
 class RefusedBuilderAndSubject(GateHarness):
@@ -264,6 +271,9 @@ class LockFile(GateHarness):
         not_int = self.write_lock({**LOCK, "RELEASE_SOURCE_REPOSITORY_ID": "abc"}, "d.lock")
         with self.assertRaises(release_gate.LockError):
             release_gate.read_lock(not_int)
+        not_owner_name = self.write_lock({**LOCK, "RELEASE_SOURCE_REPOSITORY": "Nexus-TatarusGate"}, "e.lock")
+        with self.assertRaises(release_gate.LockError):
+            release_gate.read_lock(not_owner_name)
 
     def test_the_repository_lock_parses(self) -> None:
         lock = release_gate.read_lock(Path(__file__).resolve().parents[1] / "release.lock")
