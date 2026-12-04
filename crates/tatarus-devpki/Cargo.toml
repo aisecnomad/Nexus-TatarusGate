@@ -1,6 +1,9 @@
 [package]
 name = "tatarus-devpki"
 description = "Development-only certificate authority that issues SPIFFE-style workload certificates for evaluation and tests."
+# A certificate authority for tests. It must never reach a package index, where a
+# release could be mistaken for something to depend on.
+publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

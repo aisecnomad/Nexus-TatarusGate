@@ -14,6 +14,22 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    # A release waits three days before it is proposed: the quarantine the
+    # specification asks for, so a compromised release is caught before it is pulled.
+    # Every dependency is pinned with `=`, so nothing moves unless a pull request
+    # moves it, and cargo-deny alone only reports an advisory.
+    cooldown:
+      default-days: 3
+    # Minor and patch updates share one pull request. A major update stands alone,
+    # so a breaking change is reviewed by itself.
+    groups:
+      cargo-minor-and-patch:
+        update-types: ['minor', 'patch']
   - package-ecosystem: pip
     directory: /reference
     schedule:

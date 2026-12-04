@@ -44,9 +44,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      # actions/checkout v6.1.0, pinned by commit. A tag can be moved; a
-      # commit cannot.
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      # actions/checkout v7.0.1, pinned by commit. A tag can be moved; a
+      # commit cannot. This is the pin every other workflow uses, compared
+      # with the upstream tag in ledger comment 7406045830.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

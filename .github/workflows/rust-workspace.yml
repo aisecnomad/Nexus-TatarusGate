@@ -54,9 +54,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      # actions/checkout v6.1.0, pinned by commit. A tag can be moved; a
-      # commit cannot.
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      # actions/checkout v7.0.1, pinned by commit. A tag can be moved; a
+      # commit cannot. This is the pin every other workflow uses, compared
+      # with the upstream tag in ledger comment 7406045830.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -83,6 +84,18 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
 
+      # tatarus-devpki mints certificates that nothing may trust outside a test. A normal or
+      # build dependency on it would put a test CA into a shipped binary, so only
+      # [dev-dependencies] may name it. `cargo tree -i` prints the crate and then its
+      # dependents; with dev edges left out, anything after the first line is a violation.
+      - name: The development CA is a dev-dependency only
+        run: |
+          dependents="$(cargo tree --locked --workspace -e normal,build -i tatarus-devpki --prefix none --format '{p}' | tail -n +2)"
+          if [ -n "$dependents" ]; then
+            printf 'tatarus-devpki may be a dev-dependency only. These depend on it:\n%s\n' "$dependents" >&2
+            exit 1
+          fi
+
       # The contract vectors that Go and TypeScript replay: a file cannot
       # change without its digest changing in the same commit.
       - name: Contract vector digests
@@ -107,3 +120,28 @@ jobs:
       # above did. `--run` is for a person who wants to see the named tests pass by themselves.
       - name: Every test named as evidence exists
         run: python3 tools/traceability/evidence.py --check
+
+  # rust-version in Cargo.toml is the oldest compiler the workspace claims to build on.
+  # rust-toolchain.toml pins a newer one, so nothing above exercises the claim, and a
+  # claim that is only checked by hand drifts. The version is read from Cargo.toml so the
+  # two cannot disagree.
+  msrv:
+    name: Builds on the declared rust-version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # An older compiler may warn about code the pinned one does not. The question here
+      # is whether the workspace builds; the job above already denies warnings.
+      RUSTFLAGS: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check on the declared rust-version
+        run: |
+          msrv="$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"$/\1/p' Cargo.toml)"
+          test -n "$msrv"
+          case "$msrv" in *.*.*) ;; *) msrv="$msrv.0" ;; esac
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          cargo "+$msrv" check --workspace --all-targets --locked
