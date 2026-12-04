@@ -65,6 +65,27 @@ pub struct Body<T> {
     pub payload: T,
 }
 
+impl<T: Serialize> Record<T> {
+    pub(crate) fn verify_signed(
+        &self,
+        domain: &str,
+        stream: &str,
+        key: &VerifyingKey,
+    ) -> Result<()> {
+        ensure!(
+            self.body.domain == domain && self.body.stream == stream,
+            "wrong record domain or stream"
+        );
+        ensure!(
+            (1..=MAX_SAFE_INTEGER).contains(&self.body.sequence),
+            "invalid record sequence"
+        );
+        let encoded = canonical(&self.body)?;
+        ensure!(sha256(&encoded) == self.hash, "record hash mismatch");
+        verify_signature(key, &encoded, &self.signature)
+    }
+}
+
 impl Head {
     pub(crate) fn is_checkpoint(&self, limit: usize) -> bool {
         (1..=limit as u64).contains(&self.sequence)
@@ -85,21 +106,14 @@ impl Head {
     ) -> Result<()> {
         let body = &record.body;
         ensure!(
-            body.domain == domain && body.stream == stream,
-            "wrong record domain or stream"
-        );
-        ensure!(
-            body.sequence <= MAX_SAFE_INTEGER
-                && self.sequence.checked_add(1) == Some(body.sequence),
+            self.sequence.checked_add(1) == Some(body.sequence),
             "record sequence gap or replay"
         );
         ensure!(
             body.previous_hash == self.hash,
             "record predecessor mismatch"
         );
-        let encoded = canonical(body)?;
-        ensure!(sha256(&encoded) == record.hash, "record hash mismatch");
-        verify_signature(key, &encoded, &record.signature)?;
+        record.verify_signed(domain, stream, key)?;
         self.sequence = body.sequence;
         self.hash = Some(record.hash.clone());
         Ok(())

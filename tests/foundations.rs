@@ -6,7 +6,8 @@ use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use nexus_tatarusgate::receipt::{self, Decision, DecisionReceipt, Spool};
 use nexus_tatarusgate::revocation::{
-    Authority, Block, Freshness, Head, Kill, Kind, Operation, Replica, Selector,
+    Authority, Block, Freshness, Head, Kill, KillAcknowledgment, KillRequest, Kind, Operation,
+    Replica, Selector,
 };
 
 const TIME: u64 = 1_796_309_511_000;
@@ -25,6 +26,62 @@ fn kill(selector: Selector) -> Kill {
         owner: "operator-1".into(),
         reason_code: "drill".into(),
     }
+}
+
+#[test]
+fn kill_acknowledgment_authenticates_the_request_and_the_durable_record() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("kills");
+    let key = SigningKey::from_bytes(&[47; 32]);
+    let public = key.verifying_key();
+    let other_key = SigningKey::from_bytes(&[48; 32]).verifying_key();
+    Authority::initialize(&path)?;
+    let mut authority = Authority::open(&path, "cluster-a", key.clone())?;
+    let request = KillRequest {
+        cluster: "cluster-a".into(),
+        authority_key: public.to_bytes(),
+        kill: kill(selector("finance", Kind::Transaction, "txn-1")),
+        challenge: [1; 32],
+    };
+    let mut wrong_target = request.clone();
+    wrong_target.cluster = "cluster-b".into();
+    assert!(authority.commit(wrong_target).is_err());
+    let mut wrong_key = request.clone();
+    wrong_key.authority_key = other_key.to_bytes();
+    assert!(authority.commit(wrong_key).is_err());
+    assert!(fs::read(&path)?.is_empty());
+
+    let first = authority.commit(request.clone())?;
+    let committed = first.clone().verify(&request, &public)?;
+    assert_eq!(committed.body.sequence, 1);
+    assert!(first.clone().verify(&request, &other_key).is_err());
+    let mut changed = request.clone();
+    changed.kill.reason_code = "different-reason".into();
+    assert!(first.clone().verify(&changed, &public).is_err());
+
+    let mut forged = serde_json::to_value(&first)?;
+    forged["signature"] = "00".repeat(64).into();
+    let forged: KillAcknowledgment = serde_json::from_value(forged)?;
+    assert!(forged.verify(&request, &public).is_err());
+
+    let mut serialized = serde_json::to_value(&first)?;
+    serialized["record"]["signature"] = "00".repeat(64).into();
+    let altered_record: KillAcknowledgment = serde_json::from_value(serialized)?;
+    assert!(altered_record.verify(&request, &public).is_err());
+
+    // A retry uses a fresh challenge even when it returns the original kill record.
+    let retry = KillRequest {
+        challenge: [2; 32],
+        ..changed
+    };
+    assert!(first.verify(&retry, &public).is_err());
+    drop(authority);
+    let mut recovered = Authority::open(&path, "cluster-a", key)?;
+    let repeated = recovered.commit(retry.clone())?.verify(&retry, &public)?;
+    assert_eq!(repeated.hash, committed.hash);
+    assert_eq!(repeated.body.payload.reason_code, "drill");
+    assert!(recovered.entry_after(1)?.is_none());
+    Ok(())
 }
 
 #[test]

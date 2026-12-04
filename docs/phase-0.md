@@ -21,7 +21,7 @@ The drill generates disposable keys and launches a private Unix-socket authority
 
 | Control | Implementation | Verification |
 | --- | --- | --- |
-| Signed kill journal | Tenant-scoped entries, sequence and predecessor digest, RFC 8785 canonical JSON, and Ed25519 signatures. The authority acknowledges only after local sync. Repeated submission of the same selector returns its original commit. An independently retained checkpoint detects a restored prefix or a rewritten entry at the checkpoint position. | Rust regression tests and the two-subscriber local drill |
+| Signed kill journal | Tenant-scoped entries, sequence and predecessor digest, RFC 8785 canonical JSON, and Ed25519 signatures. The authority signs a request-bound acknowledgment after local sync. Repeated submission of the same selector returns its original commit with a fresh acknowledgment. An independently retained checkpoint detects a restored prefix or a rewritten entry at the checkpoint position. | Rust regression tests and the two-subscriber local drill |
 | Revocation distribution | A local push subscriber replays entries from a sequence and hash and receives a signed, head-bound heartbeat every second. The replica validates the pinned key, cluster, sequence, predecessor, and time before admitting the revocation gate. A reconnect preserves known kills and requires a fresh heartbeat from the same history. | Wrong key and cluster, corrupted entry, skipped sequence, replayed heartbeat, clock skew, and live reconnect to a rolled-back authority |
 | Degradation ladder | Unverified state blocks requests. From 5 seconds, only read-only calls and additive internal writes on already live trees can pass. From 15 minutes, only read-only calls on live trees can pass. Known kills take precedence throughout. | Time-controlled tests at 2.5 seconds, 5 seconds, 30 seconds, and 15 minutes |
 | Local receipt spool | Per-node Ed25519 signatures and SHA-256 chain over canonical JSON, synchronized local appends, optional argument HMAC, and streaming verification against an externally retained head. Writers can require the retained checkpoint on reopen. | Bad signature, suffix loss, torn tail, wrong node, and writer rejection of shorter and divergent histories |
@@ -31,6 +31,16 @@ The drill generates disposable keys and launches a private Unix-socket authority
 ### Local trust boundary
 
 The reference service uses private Unix sockets under a directory accessible to one OS account. That account controls both the subscribers and the operator socket. The CLI's watch command evaluates the revocation gate for a synthetic transaction. Passing the gate grants no downstream permission. A future enforcement point must supply tenant, selectors, tree liveness, and operation class from authenticated context.
+
+Use the same release of the authority and CLI for the signed operator protocol.
+
+```bash
+tatarusctl kill --dir RUN_DIR --cluster CLUSTER --key REVOCATION_PUBLIC_KEY \
+  --tenant TENANT --kind transaction --value TRANSACTION_ID \
+  --owner OPERATOR_ID --reason-code REASON_CODE
+```
+
+An authority checks the requested cluster and its public key before changing the journal. The client requires a signed acknowledgment that binds its fresh 32-byte challenge, the exact request, and the original commit. It also verifies the commit signature before printing the record. If a reply is lost, retry with the same selector. The authority keeps the original record, including its owner and reason, and signs a new acknowledgment for the retry.
 
 On disconnect, timeout, or an invalid frame, `watch` withdraws the high-impact clearance and retries once per second. Its resume request carries the last verified sequence in `after` and the digest in `after_hash`. The authority rejects an unknown sequence or a mismatched digest. The replica retains known kills and its last signed timestamp across retries. It accepts fresh state only from a later valid heartbeat over the verified head. After a watcher process restart, use an independently retained checkpoint to anchor replay.
 

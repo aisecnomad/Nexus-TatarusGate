@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use nexus_tatarusgate::revocation::{Authority, Head, Heartbeat, Kill, Record, unix_ms};
+use nexus_tatarusgate::revocation::{
+    Authority, Head, Heartbeat, Kill, KillAcknowledgment, KillRequest, Record, unix_ms,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -43,7 +45,7 @@ impl From<&Head> for Subscribe {
 pub enum Frame {
     Entry(Record<Kill>),
     Heartbeat(Heartbeat),
-    Committed(Record<Kill>),
+    Committed(KillAcknowledgment),
     Rejected,
 }
 
@@ -153,12 +155,12 @@ async fn submit(
     updates: watch::Sender<()>,
 ) -> Result<()> {
     let mut io = BufReader::new(stream);
-    let kill: Kill = read(&mut io).await?;
+    let request: KillRequest = read(&mut io).await?;
     let result = tokio::task::spawn_blocking(move || {
         let committed = state
             .lock()
             .map_err(|_| anyhow::anyhow!("authority state unavailable"))?
-            .kill(kill)?;
+            .commit(request)?;
         updates.send_replace(());
         Ok::<_, anyhow::Error>(committed)
     })

@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use nexus_tatarusgate::receipt::{self, DecisionReceipt, Spool};
 use nexus_tatarusgate::revocation::{
-    Authority, Block, Head, Kill, Kind, Operation, Replica, Selector, unix_ms,
+    Authority, Block, Head, Kill, KillRequest, Kind, Operation, Replica, Selector, unix_ms,
 };
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
@@ -59,6 +59,11 @@ enum Command {
     Kill {
         #[arg(long)]
         dir: PathBuf,
+        #[arg(long)]
+        cluster: String,
+        /// Pinned public key of the revocation authority.
+        #[arg(long)]
+        key: PathBuf,
         #[command(flatten)]
         selector: SelectorArgs,
         #[arg(long)]
@@ -319,23 +324,33 @@ async fn main() -> Result<()> {
         }
         Command::Kill {
             dir,
+            cluster,
+            key,
             selector,
             owner,
             reason_code,
         } => {
-            let mut io = BufReader::new(transport::connect(&dir, true).await?);
-            transport::write(
-                io.get_mut(),
-                &Kill {
+            let key = verifying_key(&key)?;
+            ensure!(!key.is_weak(), "weak revocation verification key");
+            let mut challenge = [0; 32];
+            getrandom::fill(&mut challenge)
+                .map_err(|error| anyhow::anyhow!("OS entropy unavailable: {error}"))?;
+            let request = KillRequest {
+                cluster,
+                authority_key: key.to_bytes(),
+                kill: Kill {
                     selector: selector.into(),
                     owner,
                     reason_code,
                 },
-            )
-            .await?;
-            let Frame::Committed(record) = transport::read(&mut io).await? else {
+                challenge,
+            };
+            let mut io = BufReader::new(transport::connect(&dir, true).await?);
+            transport::write(io.get_mut(), &request).await?;
+            let Frame::Committed(acknowledgment) = transport::read(&mut io).await? else {
                 bail!("authority did not acknowledge a commit");
             };
+            let record = acknowledgment.verify(&request, &key)?;
             println!("{}", serde_json::to_string(&record)?);
         }
         Command::Watch {

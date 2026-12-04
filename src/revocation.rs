@@ -11,10 +11,11 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 pub use crate::signed::{Head, Record};
-use crate::signed::{Journal, MAX_SAFE_INTEGER, canonical, validate_id, verify_signature};
+use crate::signed::{Journal, MAX_SAFE_INTEGER, canonical, sha256, validate_id, verify_signature};
 
 const RECORD_DOMAIN: &str = "nexus-tatarusgate/revocation-entry/v1";
 const HEARTBEAT_DOMAIN: &str = "nexus-tatarusgate/revocation-heartbeat/v1";
+const ACK_DOMAIN: &str = "nexus-tatarusgate/revocation-ack/v1";
 const MAX_ENTRIES: usize = 10_000;
 const MAX_CLOCK_SKEW_MS: u64 = 500;
 
@@ -64,6 +65,64 @@ impl Kill {
         self.selector.validate()?;
         validate_id(&self.owner)?;
         validate_id(&self.reason_code)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillRequest {
+    pub cluster: String,
+    pub authority_key: [u8; 32],
+    pub kill: Kill,
+    /// Generate a new unpredictable challenge for each request.
+    pub challenge: [u8; 32],
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillAcknowledgment {
+    body: AcknowledgmentBody,
+    signature: String,
+    record: Record<Kill>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AcknowledgmentBody {
+    domain: String,
+    cluster: String,
+    challenge: [u8; 32],
+    request_hash: String,
+    committed_sequence: u64,
+    committed_hash: String,
+}
+
+impl KillAcknowledgment {
+    /// Authenticate the reply to this request before returning the durable kill record.
+    pub fn verify(self, request: &KillRequest, key: &VerifyingKey) -> Result<Record<Kill>> {
+        request.kill.validate()?;
+        ensure!(
+            self.body.domain == ACK_DOMAIN
+                && self.body.cluster == request.cluster
+                && request.authority_key == key.to_bytes(),
+            "wrong revocation acknowledgment scope"
+        );
+        ensure!(
+            self.body.challenge == request.challenge
+                && self.body.request_hash == sha256(&canonical(&request.kill)?),
+            "revocation acknowledgment does not match the request"
+        );
+        verify_signature(key, &canonical(&self.body)?, &self.signature)?;
+        ensure!(
+            self.body.committed_sequence == self.record.body.sequence
+                && self.body.committed_hash == self.record.hash
+                && self.record.body.payload.selector == request.kill.selector,
+            "revocation acknowledgment does not match the commit"
+        );
+        self.record.body.payload.validate()?;
+        self.record
+            .verify_signed(RECORD_DOMAIN, &request.cluster, key)?;
+        Ok(self.record)
     }
 }
 
@@ -191,6 +250,37 @@ impl Authority {
         self.revoked.insert(record.body.payload.selector.clone());
         self.entries.push(record.clone());
         Ok(record)
+    }
+
+    /// Sign a request-bound reply after the kill has been durably appended or found.
+    pub fn commit(&mut self, request: KillRequest) -> Result<KillAcknowledgment> {
+        ensure!(
+            self.cluster == request.cluster
+                && self.journal.signing_key()?.verifying_key().to_bytes() == request.authority_key,
+            "kill request does not target this authority"
+        );
+        request.kill.validate()?;
+        let request_hash = sha256(&canonical(&request.kill)?);
+        let record = self.kill(request.kill)?;
+        let body = AcknowledgmentBody {
+            domain: ACK_DOMAIN.into(),
+            cluster: self.cluster.clone(),
+            challenge: request.challenge,
+            request_hash,
+            committed_sequence: record.body.sequence,
+            committed_hash: record.hash.clone(),
+        };
+        let signature = hex::encode(
+            self.journal
+                .signing_key()?
+                .sign(&canonical(&body)?)
+                .to_bytes(),
+        );
+        Ok(KillAcknowledgment {
+            body,
+            signature,
+            record,
+        })
     }
 
     /// A subscriber can resume only from the same verified journal history.

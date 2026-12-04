@@ -20,6 +20,7 @@ def run_drill(binary, directory):
     target = ["--tenant", "drill", "--kind", "transaction", "--value", "txn-1"]
     next_target = [*target[:-1], "txn-2"]
     socket_dir = ["--dir", str(directory)]
+    authority_pin = ["--cluster", "local", "--key", str(public)]
     checkpoint = directory / "revocation-checkpoint.json"
 
     def run(*args):
@@ -85,9 +86,16 @@ def run_drill(binary, directory):
     with authority(), watch() as first, watch() as second:
         expect(first, "clear")
         expect(second, "clear")
+        wrong_cluster = subprocess.run([
+            binary, "kill", *socket_dir, "--cluster", "wrong", "--key", str(public),
+            *target, "--owner", "local-drill", "--reason-code", "drill",
+        ], capture_output=True, text=True, timeout=5)
+        assert wrong_cluster.returncode != 0 and not wrong_cluster.stdout
+        assert journal.read_bytes() == b""
         started = time.monotonic()
         committed = json.loads(run(
-            "kill", *socket_dir, *target, "--owner", "local-drill", "--reason-code", "drill"
+            "kill", *socket_dir, *authority_pin, *target,
+            "--owner", "local-drill", "--reason-code", "drill"
         ))
         observations = [expect(events, "revoked") for events in (first, second)]
         expected = {"sequence": committed["body"]["sequence"], "hash": committed["hash"]}
@@ -146,7 +154,8 @@ def run_drill(binary, directory):
             _, head = expect(observer, "clear")
             assert head == expected
             second_kill = json.loads(run(
-                "kill", *socket_dir, *next_target, "--owner", "local-drill", "--reason-code", "drill"
+                "kill", *socket_dir, *authority_pin, *next_target,
+                "--owner", "local-drill", "--reason-code", "drill"
             ))
             _, head = expect(observer, "revoked")
             assert head == {"sequence": expected["sequence"] + 1, "hash": second_kill["hash"]}
