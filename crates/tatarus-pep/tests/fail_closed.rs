@@ -792,8 +792,9 @@ fn what_counts_as_high_impact_as_needing_resolution_and_as_a_new_delegation() {
         let in_a_high_impact_class = target.classes.iter().any(ActionClass::is_high_impact);
         // A model route is not high-impact on the ladder, whatever its classes.
         let high_impact = target.kind != TargetKind::Model && in_a_high_impact_class;
-        // Anything that can change state, and anything high-impact.
-        let must_resolve = target.effect != Effect::ReadOnly || high_impact;
+        // Anything that can change state, and anything in a high-impact
+        // class. The ladder's exception for model routes does not apply.
+        let must_resolve = target.effect != Effect::ReadOnly || in_a_high_impact_class;
         assert_eq!(target.is_high_impact(), high_impact, "{target:?}");
         assert_eq!(
             target.outcome_must_be_resolved(),
@@ -867,6 +868,13 @@ fn model() -> Target {
     target
 }
 
+/// A model route that only reads and is in no high-impact class.
+fn internal_model() -> Target {
+    let mut target = harmless_tool();
+    target.kind = TargetKind::Model;
+    target
+}
+
 /// A tool that only reads, in a high-impact class.
 fn sensitive_read() -> Target {
     let mut target = dangerous_tool();
@@ -896,7 +904,9 @@ fn a_backend_that_was_not_reached_may_be_retried_and_releases_the_reservation() 
 
 #[test]
 fn a_call_whose_outcome_matters_and_got_no_answer_names_its_operation_and_must_not_be_retried() {
-    for target in [writing(), sensitive_read(), dangerous_tool()] {
+    // A model route in a high-impact class is one of them: its prompt left
+    // the node, and a retry could send it again or to another provider.
+    for target in [writing(), sensitive_read(), dangerous_tool(), model()] {
         let refused = forward_to(target).dispatch().1.no_answer();
         assert_eq!(
             refused.refusal(),
@@ -915,7 +925,7 @@ fn a_call_whose_outcome_matters_and_got_no_answer_names_its_operation_and_must_n
 
 #[test]
 fn a_call_that_changes_nothing_and_got_no_answer_may_be_retried() {
-    for target in [read_only(), model()] {
+    for target in [read_only(), internal_model()] {
         let refused = forward_to(target).dispatch().1.no_answer();
         assert_eq!(
             refused.refusal(),
@@ -1072,7 +1082,7 @@ fn without_a_usable_reply_at_gate_8_nothing_is_delivered() {
         // A call that may have changed state, and a high-impact read: the
         // caller is told the outcome is unknown and which operation to
         // resolve.
-        for target in [writing(), sensitive_read()] {
+        for target in [writing(), sensitive_read(), model()] {
             let risky = answered(target);
             let (reply, _) = unusable_replies(&risky).swap_remove(case);
             let Completion::Withhold(unknown) = risky.record(reply.clone()) else {
@@ -1596,8 +1606,7 @@ proptest! {
     ) {
         let answered = answered(case.target.clone());
         let must_resolve = case.target.effect != Effect::ReadOnly
-            || (case.target.kind != TargetKind::Model
-                && case.target.classes.iter().any(ActionClass::is_high_impact));
+            || case.target.classes.iter().any(ActionClass::is_high_impact);
         let reply = case.reply.map(|(this_call, this_operation, release)| ResponseReply {
             tag: if this_call { echo(answered.tag()) } else { not_echo(answered.tag()) },
             operation: if this_operation { operation() } else { other_operation() },

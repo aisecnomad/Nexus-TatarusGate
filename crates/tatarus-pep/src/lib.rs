@@ -104,9 +104,11 @@
 //! - **A node that has never verified a heartbeat.** The ladder has no row
 //!   for it. Nothing runs: see [`Freshness::Unverified`].
 //! - **No answer from a backend.** The 504 row speaks of a state-changing
-//!   call. A high-impact call that only reads gets `outcome_unknown` too,
-//!   because the Token Service holds its mint open either way and a retry
-//!   would meet that hold. Any other call gets `backend_unavailable`, which
+//!   call. A call in a high-impact class that only reads gets
+//!   `outcome_unknown` too, because the Token Service holds its mint open
+//!   either way and a retry would meet that hold. That includes a model
+//!   route in such a class: the ladder's exception for model routes does
+//!   not reach this rule. Any other call gets `backend_unavailable`, which
 //!   here also covers "sent, and no answer came" for a call that changes
 //!   nothing. The reservation is held in every case. See
 //!   [`Target::outcome_must_be_resolved`].

@@ -203,18 +203,24 @@ impl Target {
 
     /// Whether the outcome of a call to the target has to be established
     /// before the call is tried again: the call can change state, or it is
-    /// high-impact.
+    /// in a high-impact action class.
     ///
     /// The Token Service keeps the mint of a high-impact call open until its
     /// outcome is reported and holds the tree's further calls to the target
     /// while that outcome is unknown. A caller told to retry such a call
     /// would only meet that hold, so it is told the outcome is unknown.
+    ///
+    /// The class is read from the Registry's record for every kind of
+    /// target, a model route included. [`Target::is_high_impact`] excepts
+    /// model routes for the freshness ladder only: a prompt that went to an
+    /// external model and got no answer must not be sent again, to the same
+    /// provider or another, on a "try again".
     #[must_use]
     pub fn outcome_must_be_resolved(&self) -> bool {
-        !matches!(self.effect, Effect::ReadOnly) || self.is_high_impact()
+        !matches!(self.effect, Effect::ReadOnly) || self.classes.is_high_impact()
     }
 
-    /// Whether the target is in a high-impact action class.
+    /// Whether the freshness ladder treats the target as high-impact.
     ///
     /// A model route is not high-impact by this test, whatever classes the
     /// Registry records for it. The specification's ladder lists "model
@@ -222,6 +228,10 @@ impl Target {
     /// models under the external-sink class; this crate reads the ladder row
     /// as the more specific of the two. The Engine applies the route's own
     /// rules to a model call.
+    ///
+    /// The exception is the ladder's and nothing else's. What a caller is
+    /// told when a sent call got no answer follows the recorded classes: see
+    /// [`Target::outcome_must_be_resolved`].
     #[must_use]
     pub fn is_high_impact(&self) -> bool {
         match self.kind {
