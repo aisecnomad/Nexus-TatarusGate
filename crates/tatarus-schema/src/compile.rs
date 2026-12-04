@@ -95,10 +95,15 @@ pub fn compile(schema: &Value, limits: &Limits) -> Result<CompiledSchema, Schema
         limits.ref_depth(),
         limits.schema_nodes(),
     )?;
+    let literal_weight = compiler.nodes.iter().fold(0_usize, |sum, node| match node {
+        Node::Schema(rules) => sum.saturating_add(rules.literal_weight()),
+        Node::True | Node::False => sum,
+    });
     Ok(CompiledSchema {
         nodes: compiler.nodes,
         dialect,
         max_errors: limits.errors(),
+        literal_weight,
         formats: compiler.formats,
         policy,
         opaque,

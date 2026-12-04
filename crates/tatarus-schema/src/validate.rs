@@ -3,9 +3,10 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use tatarus_canon::{Limits as CanonLimits, Number, Object, Value, to_canonical_string};
+use tatarus_canon::{Limits as CanonLimits, Number, Object, Value};
 
 use crate::error::{Keyword, Violation, Violations};
+use crate::intern::{Interner, ValueId, weight};
 use crate::model::{CompiledSchema, Node, NodeId, Rules};
 use crate::text::{MAX_POINTER_BYTES, Seg, fold_key, pointer};
 
@@ -38,17 +39,29 @@ use crate::text::{MAX_POINTER_BYTES, Seg, fold_key, pointer};
 /// against a value, however `anyOf`, `oneOf`, `allOf` and `$ref` are nested,
 /// and a schema cannot make it exponential. Each evaluation costs time
 /// proportional to the keywords of one subschema and the members of one
-/// value, plus the size of the value for `enum`, `const` and `uniqueItems`
-/// (and for `enum`, the number of members it lists).
+/// value.
 ///
-/// The bound is enforced and not only argued. The memory of verdicts holds at
+/// `enum`, `const` and `uniqueItems` compare values, and a direct comparison
+/// costs time in proportion to their size. So a run names each value it
+/// compares once, by its structure, and keeps the name: an array that many
+/// subschemas check for `uniqueItems` is checked once, and the members of an
+/// `enum` go into a set once. After that a comparison costs the same whatever
+/// the size of the values. Let `W` be the weight of the instance and `L` that
+/// of the values the schema lists under `enum` and `const`, where the weight
+/// of a value is one unit for each value in it and for each member of an
+/// object, plus the bytes of its strings and member names. The naming, the
+/// `uniqueItems` checks and the sets together cost at most `3 * (W + L)`
+/// units, however often the schema asks for a comparison.
+///
+/// Both bounds are enforced and not only argued. The memory of verdicts holds at
 /// most 2^20 entries, which keeps its size independent of the schema and the
 /// instance: a schema with a thousand definitions that are each used once, on
 /// an array of a hundred thousand elements, would otherwise fill it with a
 /// hundred million entries and take gigabytes. When it is full a verdict is not
 /// remembered, which can cost time and never changes an answer. If the number
-/// of evaluations would pass the bound all the same, validation stops and the
-/// result is a refusal with the keyword [`Keyword::WorkLimit`].
+/// of evaluations would pass the bound all the same, or the units of
+/// comparison would pass theirs, validation stops and the result is a refusal
+/// with the keyword [`Keyword::WorkLimit`].
 ///
 /// The depth of the recursion is at most the longest chain of subschemas
 /// that apply to one value, which [`compile`](crate::compile) limits, for
@@ -64,32 +77,38 @@ pub fn validate(schema: &CompiledSchema, instance: &Value) -> Result<(), Violati
 
 /// What a run did, for the tests that compare it with the bounds: how many
 /// times a subschema was evaluated and, in tests, how many verdicts were
-/// remembered.
+/// remembered and how many units of comparison were spent.
 struct Effort {
     steps: usize,
     #[cfg(test)]
     remembered: usize,
+    #[cfg(test)]
+    compared: usize,
 }
 
 /// Validates and also returns how many times a subschema was evaluated, which
 /// tests compare with the bound.
 pub(crate) fn run(schema: &CompiledSchema, instance: &Value) -> (Result<(), Violations>, usize) {
-    let (result, effort) = run_with(schema, instance, None);
+    let (result, effort) = run_with(schema, instance, None, None);
     (result, effort.steps)
 }
 
-/// [`run`], with the bound on evaluations replaced by `limit` where one is
-/// given, so that the refusal at the bound can be tested without an instance
-/// big enough to reach it.
+/// [`run`], with the bound on evaluations replaced by `limit` and the bound on
+/// units of comparison replaced by `budget` where they are given, so that the
+/// refusal at a bound can be tested without an instance big enough to reach
+/// it.
 fn run_with(
     schema: &CompiledSchema,
     instance: &Value,
     limit: Option<usize>,
+    budget: Option<usize>,
 ) -> (Result<(), Violations>, Effort) {
     let none = Effort {
         steps: 0,
         #[cfg(test)]
         remembered: 0,
+        #[cfg(test)]
+        compared: 0,
     };
     let Some(values) = count_values(instance) else {
         let violations = Violations {
@@ -118,12 +137,24 @@ fn run_with(
                 .saturating_mul(schema.nodes.len())
                 .saturating_mul(values)
         }),
+        // The other bound of that documentation. It is a theorem, and the
+        // limit is there so that a mistake in the argument is a refusal and
+        // not a request that runs for minutes.
+        same: Interner::new(budget.unwrap_or_else(|| {
+            weight(instance)
+                .saturating_add(schema.literal_weight)
+                .saturating_mul(3)
+        })),
+        distinct: HashMap::new(),
+        enums: HashMap::new(),
     };
     let valid = run.check(CompiledSchema::ROOT, instance);
     let effort = Effort {
         steps: run.steps,
         #[cfg(test)]
         remembered: run.memo.len(),
+        #[cfg(test)]
+        compared: run.same.work(),
     };
     if valid && run.violations.is_empty() {
         return (Ok(()), effort);
@@ -176,7 +207,9 @@ fn count_values(instance: &Value) -> Option<usize> {
 /// bytes, so this is about 30 MiB.
 const MEMO_CAPACITY: usize = 1 << 20;
 
-struct Run<'s, 'i> {
+// The schema outlives the instance's borrow so that one interner can name the
+// values of both.
+struct Run<'s: 'i, 'i> {
     schema: &'s CompiledSchema,
     violations: Vec<Violation>,
     /// Where the value being checked is in the instance.
@@ -192,9 +225,17 @@ struct Run<'s, 'i> {
     steps: usize,
     /// The most evaluations of a subschema against a value that one run makes.
     limit: usize,
+    /// Names values up to equality, for `enum`, `const` and `uniqueItems`.
+    same: Interner<'i>,
+    /// Whether the items of each array checked for `uniqueItems` are
+    /// pairwise different, by the address of the items.
+    distinct: HashMap<usize, bool>,
+    /// The ids of the members of each `enum` list, by the address of the
+    /// list.
+    enums: HashMap<usize, HashSet<ValueId>>,
 }
 
-impl<'s, 'i> Run<'s, 'i> {
+impl<'s: 'i, 'i> Run<'s, 'i> {
     /// Records a broken rule, unless only a verdict is wanted, and says
     /// whether to stop evaluating this subschema.
     fn fail(&mut self, keyword: Keyword) -> bool {
@@ -288,7 +329,7 @@ impl<'s, 'i> Run<'s, 'i> {
     }
 
     /// `type`, `enum` and `const`, which apply to every kind of value.
-    fn any_type(&mut self, rules: &Rules, value: &Value) -> bool {
+    fn any_type(&mut self, rules: &'s Rules, value: &'i Value) -> bool {
         let mut ok = true;
         if rules.types.is_some_and(|types| !types.matches(value)) {
             ok = false;
@@ -296,23 +337,87 @@ impl<'s, 'i> Run<'s, 'i> {
                 return false;
             }
         }
-        if let Some(members) = &rules.enumeration
-            && !members.iter().any(|member| member == value)
-        {
-            ok = false;
-            if self.fail(Keyword::Enum) {
+        if let Some(members) = &rules.enumeration {
+            let Some(listed) = self.in_enum(members, value) else {
+                self.give_up();
                 return false;
+            };
+            if !listed {
+                ok = false;
+                if self.fail(Keyword::Enum) {
+                    return false;
+                }
             }
         }
-        if let Some(constant) = &rules.constant
-            && constant != value
-        {
-            ok = false;
-            if self.fail(Keyword::Const) {
+        if let Some(constant) = &rules.constant {
+            let Some(equal) = self.equal(constant, value) else {
+                self.give_up();
                 return false;
+            };
+            if !equal {
+                ok = false;
+                if self.fail(Keyword::Const) {
+                    return false;
+                }
             }
         }
         ok
+    }
+
+    // The three comparisons below are kept out of line so that their locals
+    // do not enlarge the frame of `check`, which recurses: the stack that
+    // validation needs is what `Limits` documents.
+
+    /// Whether `value` equals a member of `members`. `None` when the units of
+    /// comparison are spent.
+    #[inline(never)]
+    fn in_enum(&mut self, members: &'s [Value], value: &'i Value) -> Option<bool> {
+        let list = std::ptr::from_ref(members).addr();
+        if !self.enums.contains_key(&list) {
+            self.same.charge(members.len())?;
+            let mut ids = HashSet::with_capacity(members.len());
+            for member in members {
+                ids.insert(self.same.id(member)?);
+            }
+            self.enums.insert(list, ids);
+        }
+        let id = self.same.id(value)?;
+        Some(self.enums.get(&list).is_some_and(|ids| ids.contains(&id)))
+    }
+
+    /// Whether `value` equals `constant`. `None` when the units of comparison
+    /// are spent.
+    #[inline(never)]
+    fn equal(&mut self, constant: &'s Value, value: &'i Value) -> Option<bool> {
+        let constant = self.same.id(constant)?;
+        Some(self.same.id(value)? == constant)
+    }
+
+    /// Whether the items are pairwise different. `None` when the units of
+    /// comparison are spent. The answer is kept for the array, so an array
+    /// that many subschemas check is checked once.
+    #[inline(never)]
+    fn pairwise_different(&mut self, items: &'i [Value]) -> Option<bool> {
+        // Fewer than two items have no pair. This also keeps the empty array,
+        // whose address is not its own, out of the memory.
+        if items.len() < 2 {
+            return Some(true);
+        }
+        let array = items.as_ptr().addr();
+        if let Some(known) = self.distinct.get(&array) {
+            return Some(*known);
+        }
+        self.same.charge(items.len())?;
+        let mut seen = HashSet::with_capacity(items.len());
+        let mut different = true;
+        for item in items {
+            if !seen.insert(self.same.id(item)?) {
+                different = false;
+                break;
+            }
+        }
+        self.distinct.insert(array, different);
+        Some(different)
     }
 
     fn number(&mut self, rules: &Rules, number: Number) -> bool {
@@ -398,10 +503,16 @@ impl<'s, 'i> Run<'s, 'i> {
                 return false;
             }
         }
-        if rules.unique_items && has_duplicates(items) {
-            ok = false;
-            if self.fail(Keyword::UniqueItems) {
+        if rules.unique_items {
+            let Some(different) = self.pairwise_different(items) else {
+                self.give_up();
                 return false;
+            };
+            if !different {
+                ok = false;
+                if self.fail(Keyword::UniqueItems) {
+                    return false;
+                }
             }
         }
         let prefix = &rules.prefix_items;
@@ -662,17 +773,6 @@ fn is_multiple(number: Number, divisor: Number) -> bool {
     }
 }
 
-/// Whether two elements are equal. Equal values have equal canonical forms
-/// and different values have different ones (`tatarus_canon::Value`), which
-/// is the equality the standard asks for: `1` and `1.0` are equal, and the
-/// order of members does not matter.
-fn has_duplicates(items: &[Value]) -> bool {
-    let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
-    items
-        .iter()
-        .any(|item| !seen.insert(to_canonical_string(item)))
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::{Map, Value as Json, json};
@@ -795,7 +895,7 @@ mod tests {
         }
         let schema = compiled(&json!({ "$defs": defs, "items": { "allOf": refs } }));
         let elements: Vec<Json> = (0..8_000).map(|n| json!(n % 7)).collect();
-        let (verdict, effort) = run_with(&schema, &instance(json!(elements)), None);
+        let (verdict, effort) = run_with(&schema, &instance(json!(elements)), None, None);
         assert!(verdict.is_ok());
         assert_eq!(effort.remembered, MEMO_CAPACITY);
         assert!(effort.steps <= bound(&schema, 8_001), "{}", effort.steps);
@@ -816,9 +916,9 @@ mod tests {
             let schema = compiled(&schema);
             let all = instance(json!(elements));
             // Without the small bound the instance is valid.
-            assert!(run_with(&schema, &all, None).0.is_ok());
+            assert!(run_with(&schema, &all, None, None).0.is_ok());
             for limit in [1, 2, 10, 60] {
-                let (verdict, effort) = run_with(&schema, &all, Some(limit));
+                let (verdict, effort) = run_with(&schema, &all, Some(limit), None);
                 let violations = verdict.unwrap_err();
                 assert!(violations.truncated(), "limit {limit}");
                 assert!(
@@ -831,6 +931,200 @@ mod tests {
                 assert_eq!(effort.steps, limit.saturating_add(1));
             }
         }
+    }
+
+    /// The bound on units of comparison in the documentation of [`validate`].
+    fn comparison_bound(schema: &CompiledSchema, instance: &Value) -> usize {
+        crate::intern::weight(instance)
+            .saturating_add(schema.literal_weight)
+            .saturating_mul(3)
+    }
+
+    /// Runs with the default bounds and checks that the run was not cut short
+    /// and spent no more on comparing than its bound.
+    fn compared(schema: &CompiledSchema, instance: &Value) -> (bool, usize) {
+        let (verdict, effort) = run_with(schema, instance, None, None);
+        if let Err(violations) = &verdict {
+            assert!(
+                violations.iter().all(|v| v.keyword != Keyword::WorkLimit),
+                "{violations}"
+            );
+        }
+        assert!(effort.compared <= comparison_bound(schema, instance));
+        (verdict.is_ok(), effort.compared)
+    }
+
+    #[test]
+    fn an_array_that_many_subschemas_check_for_unique_items_is_checked_once() {
+        // 3,000 copies, which is about as many as the 64 KiB default allows.
+        let copies: Vec<Json> = std::iter::repeat_n(json!({"uniqueItems": true}), 3_000).collect();
+        let schema = compiled(&json!({ "allOf": copies }));
+        let items: Vec<Json> = (0..30_000).map(|n| json!(n)).collect();
+        let distinct = instance(json!(items));
+        let (valid, spent) = compared(&schema, &distinct);
+        assert!(valid);
+        // One check for all 3,000 copies: each item takes one place in it and
+        // is named once, one unit each, and the array itself is not named.
+        // Comparing once per copy was 3,000 times this.
+        assert_eq!(spent, 2 * 30_000);
+        // A duplicate is found once, and listed for every copy up to the
+        // error limit. It is the last item, so every item is named.
+        let mut items = items;
+        items.push(json!(29_999.0));
+        let (verdict, effort) = run_with(&schema, &instance(json!(items)), None, None);
+        let violations = verdict.unwrap_err();
+        assert!(violations.iter().all(|v| v.keyword == Keyword::UniqueItems));
+        assert_eq!(effort.compared, 2 * 30_001);
+    }
+
+    #[test]
+    fn unique_items_at_every_level_of_a_deep_array_names_each_value_once() {
+        // The 41-byte recursive schema of the review of PR 20.
+        let schema = compiled(&json!({"items": {"$ref": "#"}, "uniqueItems": true}));
+        // 62 levels; the innermost holds 2,000 numbers, and each level adds
+        // a string beside the level below it.
+        let mut value = json!((0..2_000).collect::<Vec<i64>>());
+        for level in 0..62 {
+            value = json!([value, format!("level {level}")]);
+        }
+        let deep = instance(value);
+        let (valid, spent) = compared(&schema, &deep);
+        assert!(valid);
+        // Checking each level against the whole of the level below, as
+        // comparing by canonical form did, costs 62 times the innermost
+        // array. Here a value costs at most three units for each unit of its
+        // weight: it is named inside its array, named again on its own, and
+        // takes one place in a check.
+        let weight = crate::intern::weight(&deep);
+        assert!(spent <= weight.saturating_mul(3), "{spent} {weight}");
+        assert!(spent >= weight, "{spent} {weight}");
+    }
+
+    #[test]
+    fn an_enum_of_ten_thousand_members_is_a_set() {
+        let members: Vec<Json> = (0..10_000).map(|n| json!(n)).collect();
+        let schema = compiled(&json!({"items": {"enum": members}}));
+        // Every element is listed, most of them near the end of the list.
+        let elements: Vec<Json> = (0..190_000).map(|n| json!(9_999 - n % 1_000)).collect();
+        let listed = instance(json!(elements));
+        let (valid, spent) = compared(&schema, &listed);
+        assert!(valid);
+        // Each member takes one place in the set and is named once, and each
+        // element is named once, one unit each. A scan of the list cost up to
+        // 10,000 comparisons for each element.
+        assert_eq!(spent, 2 * 10_000 + 190_000);
+        // An element that is not listed is refused.
+        let (verdict, _) = run_with(&schema, &instance(json!([1, 10_000])), None, None);
+        let violations = verdict.unwrap_err();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations.as_slice()[0].keyword, Keyword::Enum);
+        assert_eq!(violations.as_slice()[0].pointer, "/1");
+    }
+
+    #[test]
+    fn a_const_is_compared_by_name_at_every_level_of_a_deep_value() {
+        // Every level of the instance is compared with a constant that it
+        // matches except in its last number.
+        let mut constant = json!((0..500).collect::<Vec<i64>>());
+        let mut value = json!((0..499).chain([-1]).collect::<Vec<i64>>());
+        for _ in 0..40 {
+            constant = json!([constant]);
+            value = json!([value]);
+        }
+        let schema = compiled(&json!({
+            "$defs": {"r": {"anyOf": [
+                {"const": constant},
+                {"type": "array", "items": {"$ref": "#/$defs/r"}}
+            ]}},
+            "$ref": "#/$defs/r"
+        }));
+        let near_miss = instance(value);
+        let (valid, spent) = compared(&schema, &near_miss);
+        // No level is the constant, and the numbers at the bottom are not
+        // arrays.
+        assert!(!valid);
+        let bound = comparison_bound(&schema, &near_miss);
+        assert!(spent <= bound, "{spent} {bound}");
+        // An equal value is accepted, however its numbers are spelled.
+        let mut exact = json!((0..500).map(f64::from).collect::<Vec<f64>>());
+        for _ in 0..40 {
+            exact = json!([exact]);
+        }
+        assert!(compared(&schema, &instance(exact)).0);
+    }
+
+    #[test]
+    fn a_run_whose_comparisons_reach_their_bound_is_refused_and_never_accepted() {
+        // The bound is replaced by a small one. Each schema compares in a
+        // place where only a verdict is wanted (`not`, `anyOf`) or where a
+        // violation is listed, and would accept the instance with the real
+        // bound.
+        let elements: Vec<Json> = (0..50).map(|n| json!(n)).collect();
+        for schema in [
+            json!({ "uniqueItems": true }),
+            json!({ "items": { "enum": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49] } }),
+            json!({ "items": { "not": { "const": "x" } } }),
+            json!({ "items": { "anyOf": [{ "const": "x" }, { "type": "integer" }] } }),
+            // `uniqueItems` holds and `items` does not, so `not` holds.
+            json!({ "not": { "uniqueItems": true, "items": { "type": "string" } } }),
+        ] {
+            let compiled = compiled(&schema);
+            let all = instance(json!(elements));
+            let (verdict, effort) = run_with(&compiled, &all, None, None);
+            assert!(verdict.is_ok(), "{schema}");
+            // Each of these spends more than the largest budget below.
+            assert!(effort.compared > 40, "{schema}: {}", effort.compared);
+            for budget in [0, 1, 10, 40] {
+                let (verdict, effort) = run_with(&compiled, &all, None, Some(budget));
+                let violations = verdict.unwrap_err();
+                assert!(violations.truncated(), "{schema} {budget}");
+                assert!(
+                    violations
+                        .iter()
+                        .any(|violation| violation.keyword == Keyword::WorkLimit),
+                    "{schema} {budget}: {violations}"
+                );
+                assert!(effort.compared > budget, "{schema} {budget}");
+            }
+        }
+    }
+
+    #[test]
+    fn values_are_compared_as_the_standard_says() {
+        let schema = compiled(&json!({
+            "properties": {
+                "set": {"uniqueItems": true},
+                "one": {"const": {"a": [1, {"b": null}], "c": "d"}},
+                "any": {"enum": [[1, 2], {"x": 1.5}, "s", null]}
+            }
+        }));
+        let accepts = |value: Json| validate(&schema, &instance(value)).is_ok();
+        // `1` and `1.0` are one value, and the order of members does not
+        // matter; the order of items does.
+        assert!(!accepts(json!({"set": [1, 1.0]})));
+        assert!(!accepts(
+            json!({"set": [{"a": 1, "b": 2}, {"b": 2.0, "a": 1}]})
+        ));
+        assert!(accepts(
+            json!({"set": [[1, 2], [2, 1], [1], 1, "1", true, null, {}]})
+        ));
+        assert!(accepts(json!({"one": {"c": "d", "a": [1.0, {"b": null}]}})));
+        assert!(!accepts(json!({"one": {"c": "d", "a": [{"b": null}, 1]}})));
+        assert!(!accepts(json!({"one": {"c": "D", "a": [1, {"b": null}]}})));
+        assert!(accepts(json!({"any": [1.0, 2]})));
+        assert!(accepts(json!({"any": {"x": 1.5}})));
+        assert!(!accepts(json!({"any": [2, 1]})));
+        assert!(!accepts(json!({"any": "S"})));
+        assert!(!accepts(json!({"any": false})));
+        // The same array is checked for several schemas, and the same members
+        // are compared from several places, with the same answers.
+        let shared = compiled(&json!({
+            "allOf": [{"uniqueItems": true}, {"items": {"enum": ["a", "b"]}}],
+            "anyOf": [{"uniqueItems": true}, {"const": ["a", "a"]}]
+        }));
+        assert!(validate(&shared, &instance(json!(["a", "b"]))).is_ok());
+        assert!(validate(&shared, &instance(json!(["a", "a"]))).is_err());
+        assert!(validate(&shared, &instance(json!(["b", "c"]))).is_err());
     }
 
     #[test]

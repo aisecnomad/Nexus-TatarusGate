@@ -5,6 +5,7 @@ use std::fmt;
 
 use tatarus_canon::{Number, Value};
 
+use crate::intern::weight;
 use crate::policy::{OpaqueProperty, PolicyType};
 
 /// The place of a subschema in [`CompiledSchema`]'s arena.
@@ -82,6 +83,13 @@ impl Rules {
             .map(|id| (*id, false));
         let reference = self.reference.iter().map(|id| (*id, true));
         applicators.chain(reference)
+    }
+
+    /// The weight of the values that `enum` and `const` list here (see
+    /// [`weight`]).
+    pub(crate) fn literal_weight(&self) -> usize {
+        let listed = self.enumeration.iter().flatten().chain(&self.constant);
+        listed.fold(0, |sum, value| sum.saturating_add(weight(value)))
     }
 }
 
@@ -188,6 +196,10 @@ pub struct CompiledSchema {
     pub(crate) nodes: Vec<Node>,
     pub(crate) dialect: Dialect,
     pub(crate) max_errors: usize,
+    /// The weight of every value that an `enum` or a `const` lists, which
+    /// bounds what validation spends on comparing (see
+    /// [`validate`](crate::validate)).
+    pub(crate) literal_weight: usize,
     pub(crate) formats: Vec<DeclaredFormat>,
     pub(crate) policy: PolicyType,
     pub(crate) opaque: Vec<OpaqueProperty>,

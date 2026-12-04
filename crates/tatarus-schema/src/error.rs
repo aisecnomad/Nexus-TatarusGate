@@ -244,8 +244,9 @@ pub enum Keyword {
     /// crate evaluates, which only a value built by hand can be.
     InstanceTooDeep,
     /// Not a JSON Schema keyword: validation made as many evaluations of a
-    /// subschema against a value as its bound allows and stopped. The answer
-    /// is a refusal, because nothing was decided.
+    /// subschema against a value, or spent as much on comparing values for
+    /// `enum`, `const` and `uniqueItems`, as its bounds allow and stopped. The
+    /// answer is a refusal, because nothing was decided.
     WorkLimit,
 }
 

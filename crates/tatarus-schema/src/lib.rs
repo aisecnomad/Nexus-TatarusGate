@@ -98,6 +98,12 @@
 //! it is refused with [`Keyword::WorkLimit`], and the memory that the run
 //! keeps for it is capped. See [`validate`].
 //!
+//! `enum`, `const` and `uniqueItems` compare values, which costs time in
+//! proportion to their size. A run names each value it compares once, by its
+//! structure, so the comparisons together cost time in proportion to the size
+//! of the instance and of the values the schema lists, however many
+//! subschemas ask for them. That bound is enforced in the same way.
+//!
 //! The record that policy reads is bounded too. A definition that many
 //! properties refer to counts at each of them, so [`compile`] refuses a
 //! schema whose record would list more properties than
@@ -162,6 +168,7 @@
 
 mod compile;
 mod error;
+mod intern;
 mod limits;
 mod model;
 mod policy;
