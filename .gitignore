@@ -12,3 +12,7 @@ __pycache__/
 *.sock
 *.wal
 *.spool
+
+# Rust build output. Never commit it.
+/target/
+**/target/
