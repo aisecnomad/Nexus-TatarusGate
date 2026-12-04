@@ -11,7 +11,7 @@ that supersedes the old one and link the two.
 
 | No. | Title | Status |
 | --- | --- | --- |
-| [0001](0001-rust-workspace-and-lints.md) | One Rust workspace with deny-by-default lints | Accepted |
+| [0001](0001-language-follows-the-plane.md) | Language follows the plane | Accepted by ledger ballot; see the section below |
 | [0002](0002-scope-of-the-first-release.md) | The first release is the deterministic security kernel | Accepted |
 | [0003](0003-native-reference-enforcement-point.md) | A native reference enforcement point with the Engine in process | Accepted, deviation; superseded in part by 0018 |
 | [0004](0004-cryptography-and-key-custody.md) | One cryptography crate, key classes and custody that is reported honestly | Accepted |
@@ -30,6 +30,7 @@ that supersedes the old one and link the two.
 | [0017](0017-trust-service-state.md) | Trust services keep their state in a local journal, one instance each | Accepted, deviation |
 | [0018](0018-the-decision-path-is-a-library.md) | The decision path is a library, and proxies call it | Accepted, deviation |
 | [0019](0019-unsupported-tool-members.md) | A tool definition with a member the pin does not cover is refused | Accepted |
+| [0020](0020-rust-workspace-and-lints.md) | One Rust workspace with deny-by-default lints | Accepted; numbered 0001 before the branches met |
 
 ## ADR-M001 — Language follows the plane
 

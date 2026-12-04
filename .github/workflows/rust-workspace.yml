@@ -75,6 +75,14 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # rustdoc over the whole workspace with warnings as errors. An intra-doc link that is
+      # ambiguous or dead tells a reader about a control and points at nothing; PR 53 fixed
+      # one that no gate had caught. --no-deps documents only this workspace.
+      - name: Documentation builds without warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
       # The contract vectors that Go and TypeScript replay: a file cannot
       # change without its digest changing in the same commit.
       - name: Contract vector digests

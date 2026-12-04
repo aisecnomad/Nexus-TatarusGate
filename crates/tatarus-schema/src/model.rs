@@ -35,6 +35,10 @@ pub(crate) struct Rules {
     pub(crate) constant: Option<Value>,
     pub(crate) required: BTreeSet<String>,
     pub(crate) properties: BTreeMap<String, NodeId>,
+    /// The names that `properties` and `required` declare, by their
+    /// [`fold_key`](crate::text::fold_key). The compiler refuses a schema in
+    /// which two different names share a key, so each key has one name.
+    pub(crate) declared_by_fold: BTreeMap<String, String>,
     pub(crate) additional_properties: Option<NodeId>,
     pub(crate) min_properties: Option<u64>,
     pub(crate) max_properties: Option<u64>,

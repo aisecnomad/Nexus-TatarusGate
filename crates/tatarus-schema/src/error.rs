@@ -128,6 +128,21 @@ pub enum SchemaError {
         /// The limit that applied.
         max: usize,
     },
+    /// An object schema declares two names that differ only by case, or by
+    /// characters that fold to the same letters, such as `ſ` and the Kelvin
+    /// sign. A reader that ignores case takes them for one name, so policy
+    /// would read two arguments where the tool server binds one.
+    #[error(
+        "the object schema at `{pointer}` declares `{first}` and `{second}`, which a reader that ignores case takes for one name"
+    )]
+    AmbiguousPropertyNames {
+        /// The JSON Pointer of the object schema.
+        pointer: String,
+        /// One of the two names, escaped and cut to a fixed length.
+        first: String,
+        /// The other, escaped and cut to a fixed length.
+        second: String,
+    },
     /// A chain of subschemas that apply to one value leads back to itself. A
     /// schema that is only a `$ref` to itself, or `allOf` through itself, is
     /// the simplest case. Validation would not end.
@@ -215,6 +230,13 @@ pub enum Keyword {
     Not,
     /// The schema `false`, which no value satisfies.
     FalseSchema,
+    /// Not a JSON Schema keyword: a member whose name no `properties` or
+    /// `required` entry gives exactly, and that a reader which ignores case
+    /// would take for a declared name. Go's `encoding/json` is one such reader.
+    /// Policy reads a declared argument by its exact name, so the member would
+    /// reach the tool server and never policy. `additionalProperties` does not
+    /// matter: the member is refused whether the schema is open or closed.
+    AliasedName,
     /// Not a JSON Schema keyword: the instance is nested deeper than this
     /// crate evaluates, which only a value built by hand can be.
     InstanceTooDeep,
@@ -250,6 +272,7 @@ impl Keyword {
             Self::OneOf => "oneOf",
             Self::Not => "not",
             Self::FalseSchema => "false",
+            Self::AliasedName => "aliasedName",
             Self::InstanceTooDeep => "depth",
             Self::WorkLimit => "work",
         }
