@@ -12,7 +12,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from .identity import EGRESS, LEAF_AUDIENCE, LEAF_ISSUER, authenticate, thumbprint
-from .protocol import CATALOG, MAX_BODY, TOOL, VERSION, Refusal, admission_pin, parse, rpc
+from .protocol import (CATALOG, MAX_BODY, TOOL, VERSION, Refusal, admission_pin,
+                       check_request_headers, parse, read_rpc)
 from .transport import TLSServer
 from .oauth import CATALOG_SCOPE, ProtectedResourceHandler
 
@@ -102,17 +103,14 @@ class CatalogHandler(ProtectedResourceHandler):
         try:
             if self.path != "/mcp/catalog":
                 raise Refusal(404, "unknown_route")
+            check_request_headers(self.headers)
             claims = authenticate(self.headers.get("Authorization", ""),
                                   self.connection.getpeercert(binary_form=True), self.server.issuer, leaf=True)
             if CATALOG_SCOPE not in claims["scope"].split():
                 raise Refusal(403, "insufficient_scope")
             if claims["scope"] != CATALOG_SCOPE:
                 raise Refusal(403, "leaf_scope_mismatch")
-            length = self.headers.get("Content-Length", "")
-            if (not length.isascii() or not length.isdecimal() or len(length) > 10
-                    or int(length) > MAX_BODY or "Transfer-Encoding" in self.headers):
-                raise Refusal(400, "invalid_length")
-            request = rpc(self.rfile.read(int(length)), self.headers)
+            request = read_rpc(self.rfile.read, self.headers)
             if request["method"] == "tools/list":
                 result = {"tools": [TOOL]}
             else:

@@ -76,6 +76,24 @@ class Discovery(unittest.TestCase):
         claims = authenticate("Bearer " + parent, cert, self.server.node.issuer)
         return parent, self.server.node.egress.exchange(claims)
 
+    def test_authenticated_listeners_enforce_the_same_request_framing(self):
+        parent, leaf = self.parent_and_leaf()
+        for resource, port, cert, token in (
+            (AUDIENCE, self.server.server_port, self.client / "client", parent),
+            (LEAF_AUDIENCE, self.backend.server_port, self.node / "egress", leaf),
+        ):
+            headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                       "MCP-Protocol-Version": VERSION}
+            for change, status, reason in (
+                ({"Origin": "null"}, 403, "origin_refused"),
+                ({"MCP-Protocol-Version": "unknown"}, 400, "protocol_version"),
+                ({"Content-Type": "text/plain"}, 400, "invalid_framing"),
+            ):
+                with self.subTest(resource=resource, change=change):
+                    code, _, body = self.oauth_request(resource, port, cert, "POST",
+                                                       headers={**headers, **change}, body=LIST)
+                    self.assertEqual((code, json.loads(body)), (status, {"error": reason}))
+
     def test_follow_resource_challenge_on_both_listeners(self):
         parent, leaf = self.parent_and_leaf()
         for resource, issuer, port, cert, token in (
