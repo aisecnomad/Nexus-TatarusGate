@@ -104,25 +104,34 @@ TatarusGate uses [Cedar](https://www.cedarpolicy.com/) for policy. A policy bund
 ### A simple team policy
 
 ```cedar
-// Allow the assistant agent to call read-only tools
+// tg:scenario read-only-permit
+// Allow the assistant agent to call read-only tools.
+// The action class is the Registry grant in context, not the tool's own metadata.
 permit(
   principal == Agent::"assistant-v1",
   action == Action::"tool_call",
   resource
 )
 when {
-  resource.actionClass == "read_only"
+  context has action_class &&
+  context.action_class == "read_only"
 };
 
-// Require approval for any financial action
+// tg:scenario financial-requires-approval
+// Require approval for any financial action.
+// Stock Cedar skips a forbid whose condition errors, so a missing approval
+// record must make this condition true. It must not be an attribute error.
 forbid(
   principal,
   action == Action::"tool_call",
   resource
 )
 when {
-  resource.actionClass == "financial" &&
-  !context.approval.present
+  context has action_class &&
+  context.action_class == "financial" &&
+  (if context has approval && context.approval has status
+   then context.approval.status != "approved"
+   else true)
 };
 ```
 
