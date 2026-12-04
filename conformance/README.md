@@ -36,6 +36,11 @@ parses `input`, runs its own decision function, and compares `result`. The
 parser refuses unknown keys. This decision fixture accepts safe integers. The shared wire-number contract
 is covered by the V9 vectors in `tests/fixtures/contracts/jcs/`.
 
+[`vectors/policy-rule-rejections.json`](vectors/policy-rule-rejections.json) contains
+rules that the policy fixture decoder and the published policy rule schema must
+reject before evaluation. Each entry includes an `id` and the unmodified `rule`
+to pass to the decoder.
+
 The conformance package follows the repository's MIT licence.
 
 The architecture's Control matrix and Configuration reference were not in the

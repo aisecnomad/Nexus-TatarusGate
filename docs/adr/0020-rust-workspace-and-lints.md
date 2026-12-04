@@ -1,6 +1,10 @@
-# 0001. One Rust workspace with deny-by-default lints
+# 0020. One Rust workspace with deny-by-default lints
 
 Status: Accepted
+
+Numbered 0001 while this record lived only on the kernel branch. `main` already
+had `0001-language-follows-the-plane.md`, so the record took the next free number
+when the branches met. Nothing else cited it by number.
 
 ## Context
 
