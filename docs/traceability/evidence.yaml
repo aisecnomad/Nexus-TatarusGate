@@ -105,6 +105,27 @@ evidence:
       Whether an unreadable answer is a "dependency failure" in the sense of this sentence is a reading
       these tests do not settle; they pin the crate's choice.
 
+  - requirement: ARCH-155
+    covers: partial
+    tests:
+      - tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves
+      - tatarus-token::mint_transaction::concurrent_mints_never_spend_one_call_twice
+      - tatarus-token::mint_transaction::a_refused_mint_writes_nothing
+      - tatarus-token::mint_transaction::a_dependency_that_cannot_answer_is_an_outage_and_no_token_leaves
+    shows: >
+      An exchange through `mint` returns a token that verifies under the Token Service's pinned
+      working key and carries the claims the rules allowed. Before the token is returned, the mint log
+      holds one entry for it, with those claims, the signing key's identifier and the time of the
+      mint. With eight threads minting from one tree, every token that leaves verifies and has its
+      entry. A mint that the rules refuse, or that a store, the source of identifiers or the mint log
+      stops, returns no token. In these tests only the mint log's failure, which comes after the
+      commit, leaves the call charged.
+    not_shown: >
+      An exchange at a hop of a running system: there is no Token Service and no enforcement point.
+      `mint` is called directly, and the mint log is an in-memory list in the test, not the Receipt
+      WAL. The entry carries no operation ID, which the Receipt WAL's `MintRecord` has and the
+      Audit Ledger joins on.
+
   - requirement: ARCH-259
     covers: partial
     tests:

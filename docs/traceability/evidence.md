@@ -10,14 +10,14 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 79 of 3,889 requirements have an entry (67 of 2,757 security-critical): 5 full and 74 partial, over 197 named tests.
+Branch `claude/confident-mayer-zdjd86`. 80 of 3,889 requirements have an entry (68 of 2,757 security-critical): 5 full and 75 partial, over 199 named tests.
 
 ## By section
 
 | Section | Prefix | Requirements | Full | Partial |
 | --- | --- | ---: | ---: | ---: |
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 2 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 2 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 3 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
 | Request lifecycle | LIFE | 236 | 0 | 15 |
 | Identity and trust | IDN | 152 | 0 | 0 |
@@ -81,6 +81,20 @@ Tests:
 - `tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage`
 - `tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny`
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
+
+### ARCH-155: The Token Service mints delegation tokens
+
+Partial; security-critical; components at level library.
+
+**Shows.** An exchange through `mint` returns a token that verifies under the Token Service's pinned working key and carries the claims the rules allowed. Before the token is returned, the mint log holds one entry for it, with those claims, the signing key's identifier and the time of the mint. With eight threads minting from one tree, every token that leaves verifies and has its entry. A mint that the rules refuse, or that a store, the source of identifiers or the mint log stops, returns no token. In these tests only the mint log's failure, which comes after the commit, leaves the call charged.
+
+**Does not show.** An exchange at a hop of a running system: there is no Token Service and no enforcement point. `mint` is called directly, and the mint log is an in-memory list in the test, not the Receipt WAL. The entry carries no operation ID, which the Receipt WAL's `MintRecord` has and the Audit Ledger joins on.
+
+Tests:
+- `tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves`
+- `tatarus-token::mint_transaction::concurrent_mints_never_spend_one_call_twice`
+- `tatarus-token::mint_transaction::a_refused_mint_writes_nothing`
+- `tatarus-token::mint_transaction::a_dependency_that_cannot_answer_is_an_outage_and_no_token_leaves`
 
 ### ARCH-259: A node with a stale freshness timestamp refuses high-impact calls
 
