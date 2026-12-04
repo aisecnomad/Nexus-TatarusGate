@@ -71,7 +71,7 @@ class Discovery(unittest.TestCase):
         return tls_request(uri, port, self.client / "ca.pem", cert, method, **kwargs)
 
     def parent_and_leaf(self):
-        parent = lab.issue(self.client, "discovery")
+        parent = lab.issue(self.client, lab.new_txn())
         cert = ssl.PEM_cert_to_DER_cert((self.client / "client.pem").read_text())
         claims = authenticate("Bearer " + parent, cert, self.server.node.issuer)
         return parent, self.server.node.egress.exchange(claims)
@@ -134,20 +134,21 @@ class Discovery(unittest.TestCase):
                 "Authorization": "Bearer " + token, "Content-Type": "application/json",
                 "MCP-Protocol-Version": VERSION}, body=LIST)
 
-        status, headers, _ = post(lab.issue(self.client, "scope-challenge", scope="different"))
+        status, headers, _ = post(lab.issue(self.client, lab.new_txn(), scope="different"))
         self.assertEqual(status, 403)
         params = bearer_params(headers)
         self.assertEqual((params["error"], params["scope"]), ("insufficient_scope", "catalog:read"))
         self.assertTrue(params["resource_metadata"].startswith("https://gateway.tatarusgate.test/"))
 
         with patch.object(self.server.node, "policy", Policy("forbid(principal,action,resource);")):
-            status, headers, _ = post(lab.issue(self.client, "policy-challenge"))
+            status, headers, _ = post(lab.issue(self.client, lab.new_txn()))
             self.assertEqual(status, 403)
             self.assertNotIn("WWW-Authenticate", headers)
 
+        revoked_txn = lab.new_txn()
         with evidence.transaction(self.server.node.db, write=True) as conn:
-            conn.execute("INSERT INTO revoked VALUES (?)", ("revocation-challenge",))
-        status, headers, _ = post(lab.issue(self.client, "revocation-challenge"))
+            conn.execute("INSERT INTO revoked VALUES (?)", (revoked_txn,))
+        status, headers, _ = post(lab.issue(self.client, revoked_txn))
         self.assertEqual(status, 401)
         params = bearer_params(headers)
         self.assertEqual(params["error"], "invalid_token")

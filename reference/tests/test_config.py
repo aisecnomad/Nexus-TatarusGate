@@ -94,7 +94,7 @@ class SignedConfiguration(unittest.TestCase):
 
             def list_tools(port):
                 client = root / "client"
-                return lab.post(client, port, lab.issue(client, "rollout"),
+                return lab.post(client, port, lab.issue(client, lab.new_txn()),
                                 b'{"jsonrpc":"2.0","method":"tools/list","id":1}')
 
             backend = serve(CatalogServer(root / "backend", 0))

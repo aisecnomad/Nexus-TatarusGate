@@ -21,10 +21,18 @@ LEAF_AUDIENCE = "https://catalog.tatarusgate.test/mcp/catalog"
 EGRESS = "spiffe://tatarusgate.test/ns/reference/sa/gateway"
 REQUIRED = ["iss", "aud", "exp", "iat", "sub", "jti", "txn", "scope", "client_id",
             "hops_left", "pod_uid", "cnf", "act"]
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_JTI = re.compile(_UUID)
+_TXN = re.compile("del-" + _UUID)
+_USER_SUBJECT = re.compile(r"usr_[0-9a-f]{16}")
 
 
 def thumbprint(der):
     return base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip("=")
+
+
+def is_canonical_txn(value: object) -> bool:
+    return isinstance(value, str) and _TXN.fullmatch(value) is not None
 
 
 def authenticate(authorization, der, issuer_key, *, leaf=False):
@@ -60,9 +68,9 @@ def authenticate(authorization, der, issuer_key, *, leaf=False):
             raise ValueError()
         if not 0 < claims["exp"] - claims["iat"] <= 60 or claims["hops_left"] != 0:
             raise ValueError()
-        if not re.fullmatch("usr_[a-f0-9]{16,64}", claims["sub"]):
+        if not _USER_SUBJECT.fullmatch(claims["sub"]):
             raise ValueError()
-        if any(not re.fullmatch("[a-zA-Z0-9_-]{1,96}", claims[k]) for k in ("jti", "txn")):
+        if not _JTI.fullmatch(claims["jti"]) or not is_canonical_txn(claims["txn"]):
             raise ValueError()
         if not isinstance(claims["scope"], str):
             raise ValueError()
