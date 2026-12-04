@@ -1,0 +1,3 @@
+# Python bytecode caches from running the CI helper scripts locally.
+__pycache__/
+*.pyc
