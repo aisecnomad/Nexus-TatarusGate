@@ -241,8 +241,11 @@ async fn one_acknowledgement_and_two_failures_is_no_quorum_and_does_not_wait_for
         ],
         GENEROUS_MS,
     );
+    // The record is built before the clock starts: a PKI takes about 100 ms to
+    // build, and the bound below is a fraction of the deadline.
+    let record = a_record();
     let started = std::time::Instant::now();
-    let error = client.append(&a_record()).await.unwrap_err();
+    let error = client.append(&record).await.unwrap_err();
     assert_eq!(
         error,
         WalError::NoQuorum {
@@ -265,8 +268,9 @@ async fn three_slow_replicas_are_no_quorum_at_the_deadline() {
     // on the replicas.
     let slow = Script::Ack { delay_ms: 5_000 };
     let (client, _) = quorum_client(vec![slow, slow, slow], 100);
+    let record = a_record();
     let started = std::time::Instant::now();
-    let error = client.append(&a_record()).await.unwrap_err();
+    let error = client.append(&record).await.unwrap_err();
     let elapsed = started.elapsed();
     assert_eq!(
         error,
@@ -460,8 +464,9 @@ async fn a_replica_task_that_panics_is_a_failure_and_not_a_hang() {
         ],
         GENEROUS_MS,
     );
+    let record = a_record();
     let started = std::time::Instant::now();
-    assert!(client.append(&a_record()).await.is_err());
+    assert!(client.append(&record).await.is_err());
     assert!(started.elapsed() < Duration::from_millis(GENEROUS_MS / 2));
 }
 
@@ -479,8 +484,9 @@ async fn a_replica_task_that_panics_fails_its_own_slot_and_no_other() {
         ],
         GENEROUS_MS,
     );
+    let record = a_record();
     let started = std::time::Instant::now();
-    let durable = client.append(&a_record()).await.unwrap();
+    let durable = client.append(&record).await.unwrap();
     assert!(started.elapsed() < Duration::from_millis(GENEROUS_MS / 2));
     assert_eq!(
         acked(&durable),
