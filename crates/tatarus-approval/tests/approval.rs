@@ -6,6 +6,10 @@
     clippy::panic
 )]
 
+use tatarus_approval::webauthn::{
+    ApproverKey, AssertionResponse, Ceremony, RegisteredCredential, RelyingParty,
+    encoded_challenge, verify_assertion,
+};
 use tatarus_approval::{
     ActionClass, Admission, ApprovalError, ApprovalRequest, ApprovalSubject, ApproverSpec,
     ApproverStanding, EntryCodeKey, HoldingRule, Lane, PrincipalKind, Refusal, Resolution,
@@ -14,7 +18,7 @@ use tatarus_approval::{
 };
 use tatarus_approval::{MintRequest, shape_digest};
 use tatarus_canon::{Limits, parse};
-use tatarus_crypto::{MasterKey, Sha256Digest, sha256};
+use tatarus_crypto::{Ed25519Signer, MasterKey, Sha256Digest, sha256};
 
 fn subject() -> ApprovalSubject {
     ApprovalSubject {
@@ -237,15 +241,63 @@ fn spec(rules: Vec<HoldingRule>) -> TicketSpec {
     }
 }
 
-fn assertion(t: &Ticket, challenge: [u8; 32], approver: &str, rule: &str) -> VerifiedAssertion {
-    VerifiedAssertion {
-        challenge_id: challenge,
-        h: t.h(),
+/// What the approver's browser and authenticator return, checked as the
+/// Token Service checks it, with a throwaway Ed25519 key in place of the
+/// approver's enrolled one. Deliberately not a library function: one that
+/// hands out an assertion for any approver would be the bypass that sealing
+/// `VerifiedAssertion` removed.
+fn signed(
+    challenge: [u8; 32],
+    h: &Sha256Digest,
+    approver: &str,
+    kind: PrincipalKind,
+    rule: &str,
+    code: Option<&str>,
+) -> VerifiedAssertion {
+    const RP_ID: &str = "approve.tatarus.test";
+    const ORIGIN: &str = "https://approve.tatarus.test";
+    let signer = Ed25519Signer::generate().unwrap();
+    let credential = RegisteredCredential {
         approver: approver.to_owned(),
-        approver_kind: PrincipalKind::Human,
-        rule_id: rule.to_owned(),
-        entry_code: None,
-    }
+        kind,
+        credential_id: b"credential".to_vec(),
+        key: ApproverKey::Ed25519(signer.public_key()),
+        sign_count: 0,
+    };
+    let client = format!(
+        r#"{{"type":"webauthn.get","challenge":"{}","origin":"{ORIGIN}"}}"#,
+        encoded_challenge(&challenge, h)
+    );
+    // The RP ID hash, the UP and UV flags, and a counter of 1.
+    let auth = [&sha256(RP_ID.as_bytes()).0[..], &[0x05, 0, 0, 0, 1]].concat();
+    let signature = signer.sign(&[&auth[..], &sha256(client.as_bytes()).0].concat());
+    let response = AssertionResponse {
+        credential_id: b"credential",
+        client_data_json: client.as_bytes(),
+        authenticator_data: &auth,
+        signature: &signature,
+    };
+    let ceremony = Ceremony {
+        challenge_id: challenge,
+        h,
+        rule_id: rule,
+        entry_code: code,
+    };
+    let rp = RelyingParty::new(RP_ID, ORIGIN).unwrap();
+    verify_assertion(&rp, &credential, &ceremony, &response)
+        .unwrap()
+        .assertion
+}
+
+fn assertion(t: &Ticket, challenge: [u8; 32], approver: &str, rule: &str) -> VerifiedAssertion {
+    signed(
+        challenge,
+        &t.h(),
+        approver,
+        PrincipalKind::Human,
+        rule,
+        None,
+    )
 }
 
 fn member(groups: &[&str]) -> ApproverStanding {
@@ -298,8 +350,15 @@ fn challenge_is_single_use_and_valid_for_five_minutes() {
     let mut t = Ticket::new(spec(vec![group_rule("r", "dba", 2)])).unwrap();
     let c = t.issue_challenge(T0).unwrap();
     // Entry mode applies (second approver), so supply the code.
-    let mut a = assertion(&t, c, "usr_dba1", "r");
-    a.entry_code = Some(code_key().code(&t.h()).to_string());
+    let code = code_key().code(&t.h()).to_string();
+    let a = signed(
+        c,
+        &t.h(),
+        "usr_dba1",
+        PrincipalKind::Human,
+        "r",
+        Some(&code),
+    );
     // 5 min + 1 s after page load: refused.
     assert_eq!(
         t.record_approval(&a, &member(&["dba"]), &code_key(), T0 + 5 * MIN + 1_000),
@@ -307,14 +366,26 @@ fn challenge_is_single_use_and_valid_for_five_minutes() {
     );
     // A fresh challenge at exactly 5 min is accepted, and cannot be reused.
     let c2 = t.issue_challenge(T0 + MIN).unwrap();
-    let mut a2 = a.clone();
-    a2.challenge_id = c2;
+    let a2 = signed(
+        c2,
+        &t.h(),
+        "usr_dba1",
+        PrincipalKind::Human,
+        "r",
+        Some(&code),
+    );
     assert!(
         t.record_approval(&a2, &member(&["dba"]), &code_key(), T0 + 6 * MIN)
             .is_ok()
     );
-    let mut a3 = a2.clone();
-    a3.approver = "usr_dba2".to_owned();
+    let a3 = signed(
+        c2,
+        &t.h(),
+        "usr_dba2",
+        PrincipalKind::Human,
+        "r",
+        Some(&code),
+    );
     assert_eq!(
         t.record_approval(&a3, &member(&["dba"]), &code_key(), T0 + 6 * MIN),
         Err(ApprovalError::ChallengeInvalid)
@@ -342,8 +413,7 @@ fn approval_for_rule_a_does_not_satisfy_rule_b() {
     let key = code_key();
     let code = key.code(&t.h()).to_string();
     let c = t.issue_challenge(T0).unwrap();
-    let mut a = assertion(&t, c, "usr_fin", "a");
-    a.entry_code = Some(code.clone());
+    let a = signed(c, &t.h(), "usr_fin", PrincipalKind::Human, "a", Some(&code));
     let p = t.record_approval(&a, &member(&["fin"]), &key, T0).unwrap();
     assert_eq!(
         (p.approved, p.remaining_rules),
@@ -356,15 +426,20 @@ fn approval_for_rule_a_does_not_satisfy_rule_b() {
     );
     // The fin approver cannot approve rule b (not in risk group).
     let c = t.issue_challenge(T0).unwrap();
-    let mut a = assertion(&t, c, "usr_fin", "b");
-    a.entry_code = Some(code.clone());
+    let a = signed(c, &t.h(), "usr_fin", PrincipalKind::Human, "b", Some(&code));
     assert!(matches!(
         t.record_approval(&a, &member(&["fin"]), &key, T0),
         Err(ApprovalError::NotEligible(_))
     ));
     let c = t.issue_challenge(T0).unwrap();
-    let mut a = assertion(&t, c, "usr_risk", "b");
-    a.entry_code = Some(code);
+    let a = signed(
+        c,
+        &t.h(),
+        "usr_risk",
+        PrincipalKind::Human,
+        "b",
+        Some(&code),
+    );
     assert!(
         t.record_approval(&a, &member(&["risk"]), &key, T0)
             .unwrap()
@@ -392,8 +467,14 @@ fn eligibility_rules() {
     ));
     // A workload never approves.
     let c = t.issue_challenge(T0).unwrap();
-    let mut a = assertion(&t, c, "spiffe://prod/ns/a/sa/bot", "r");
-    a.approver_kind = PrincipalKind::Workload;
+    let a = signed(
+        c,
+        &t.h(),
+        "spiffe://prod/ns/a/sa/bot",
+        PrincipalKind::Workload,
+        "r",
+        None,
+    );
     assert!(matches!(
         t.record_approval(&a, &member(&["dba"]), &code_key(), T0),
         Err(ApprovalError::NotEligible(_))
@@ -415,8 +496,14 @@ fn eligibility_rules() {
     ));
     // Assertion over a different H.
     let c = t.issue_challenge(T0).unwrap();
-    let mut a = assertion(&t, c, "usr_dba", "r");
-    a.h = sha256(b"something else");
+    let a = signed(
+        c,
+        &sha256(b"something else"),
+        "usr_dba",
+        PrincipalKind::Human,
+        "r",
+        None,
+    );
     assert_eq!(
         t.record_approval(&a, &member(&["dba"]), &code_key(), T0),
         Err(ApprovalError::DigestMismatch)
@@ -450,8 +537,7 @@ fn two_person_rule_needs_two_distinct_people_and_entry_mode() {
     let code = key.code(&t.h()).to_string();
     let rec = |t: &mut Ticket, who: &str, code: Option<&str>| {
         let c = t.issue_challenge(T0).unwrap();
-        let mut a = assertion(t, c, who, "r");
-        a.entry_code = code.map(str::to_owned);
+        let a = signed(c, &t.h(), who, PrincipalKind::Human, "r", code);
         t.record_approval(&a, &member(&["fin"]), &key, T0)
     };
     assert_eq!(rec(&mut t, "usr_f1", None), Err(ApprovalError::EntryCode));

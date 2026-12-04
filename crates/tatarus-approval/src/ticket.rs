@@ -133,23 +133,68 @@ pub enum PrincipalKind {
 /// verification, origin and RP ID of the Approval Verifier, and a challenge
 /// derived from fresh randomness and `H`.
 ///
-/// Build it only with [`crate::webauthn::verify_assertion`]. The ticket
-/// trusts what this value states, and the fields are still public, so code
-/// that builds one by hand bypasses every check (see the threat model).
+/// Only [`crate::webauthn::verify_assertion`] builds one, because the ticket
+/// trusts what this value states. Code outside this crate cannot write one
+/// by hand:
+///
+/// ```compile_fail,E0451
+/// use tatarus_approval::{PrincipalKind, VerifiedAssertion};
+///
+/// let forged = VerifiedAssertion {
+///     challenge_id: [0; 32],
+///     h: tatarus_crypto::sha256(b"request B"),
+///     approver: "usr_cfo".to_owned(),
+///     approver_kind: PrincipalKind::Human,
+///     rule_id: "fin::over-limit".to_owned(),
+///     entry_code: None,
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAssertion {
+    pub(crate) challenge_id: [u8; 32],
+    pub(crate) h: Sha256Digest,
+    pub(crate) approver: String,
+    pub(crate) approver_kind: PrincipalKind,
+    pub(crate) rule_id: String,
+    pub(crate) entry_code: Option<String>,
+}
+
+impl VerifiedAssertion {
     /// The challenge the assertion answered.
-    pub challenge_id: [u8; 32],
+    #[must_use]
+    pub fn challenge_id(&self) -> &[u8; 32] {
+        &self.challenge_id
+    }
+
     /// The `H` the challenge was derived from.
-    pub h: Sha256Digest,
-    /// Approver identity (opaque IdP subject).
-    pub approver: String,
-    /// Human or workload.
-    pub approver_kind: PrincipalKind,
+    #[must_use]
+    pub fn h(&self) -> &Sha256Digest {
+        &self.h
+    }
+
+    /// Approver identity (opaque IdP subject), from the Registry's record.
+    #[must_use]
+    pub fn approver(&self) -> &str {
+        &self.approver
+    }
+
+    /// Human or workload, from the Registry's record.
+    #[must_use]
+    pub fn approver_kind(&self) -> PrincipalKind {
+        self.approver_kind
+    }
+
     /// The holding rule this approval is for.
-    pub rule_id: String,
+    #[must_use]
+    pub fn rule_id(&self) -> &str {
+        &self.rule_id
+    }
+
     /// Entry code the approver typed, if any.
-    pub entry_code: Option<String>,
+    #[must_use]
+    pub fn entry_code(&self) -> Option<&str> {
+        self.entry_code.as_deref()
+    }
 }
 
 /// The approver's standing at the IdP right now.

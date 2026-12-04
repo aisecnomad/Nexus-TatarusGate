@@ -13,11 +13,13 @@
 //!   approvals and approver eligibility.
 //! * [`throughput`]: pending and hourly limits, lanes and duplicate
 //!   suppression, which keep approvers from being flooded into rubber-stamping.
+//! * [`webauthn`]: the Token Service's check of an approver's WebAuthn
+//!   assertion. It is the only way to build the [`ticket::VerifiedAssertion`]
+//!   that a ticket records.
 //!
-//! Out of scope here: the WebAuthn ceremony and its signature check (Approval
-//! Verifier page and Token Service). This crate receives the result of that
-//! check as a [`ticket::VerifiedAssertion`] and trusts only what it states.
-//! Routing, rota, reminders and notices belong to the Approval Broker.
+//! Out of scope here: the Approval Verifier page, enrolment of approvers'
+//! credentials in the Registry, and the Approval Broker's routing, rota,
+//! reminders and notices.
 
 pub mod code;
 pub mod digest;

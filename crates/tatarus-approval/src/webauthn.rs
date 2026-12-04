@@ -61,6 +61,13 @@ pub fn webauthn_challenge(challenge_id: &[u8; 32], h: &Sha256Digest) -> [u8; 32]
     sha256_parts(&[CHALLENGE_LABEL, challenge_id, &h.0]).0
 }
 
+/// [`webauthn_challenge`] as it appears in client data: base64url without
+/// padding. The Token Service sends it to the signing page.
+#[must_use]
+pub fn encoded_challenge(challenge_id: &[u8; 32], h: &Sha256Digest) -> String {
+    URL_SAFE_NO_PAD.encode(webauthn_challenge(challenge_id, h))
+}
+
 /// Why an assertion was refused. None of these is shown to the approver's
 /// page in detail; the Token Service records it with the ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -340,7 +347,7 @@ fn check_client_data(
     if text("type") != Some("webauthn.get") {
         return Err(AssertionError::Type);
     }
-    let expected = URL_SAFE_NO_PAD.encode(webauthn_challenge(&ceremony.challenge_id, ceremony.h));
+    let expected = encoded_challenge(&ceremony.challenge_id, ceremony.h);
     if text("challenge") != Some(expected.as_str()) {
         return Err(AssertionError::Challenge);
     }

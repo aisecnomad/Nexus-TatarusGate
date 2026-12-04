@@ -96,8 +96,8 @@ These are open unless marked fixed; each names its work package in [`work-packag
   - `engine.rs::an_approval_is_not_spent_when_no_token_was_minted` checks that a Token Service outage does not use up the approval.
 - Maps to: CWE-294 (authentication bypass by capture-replay); OWASP Agentic: identity and privilege abuse.
 
-**[High | High] Nothing verified an approver's WebAuthn assertion, and anything could build the `VerifiedAssertion` that a ticket records. Verifier added; the open constructor remains.**
-- Where: `crates/tatarus-approval/src/ticket.rs`. `VerifiedAssertion` has public fields, and its documentation said "This crate does not perform that verification". `Ticket::record_approval` trusts whatever built it. The new check is `crates/tatarus-approval/src/webauthn.rs`, `verify_assertion`.
+**[High | High] Nothing verified an approver's WebAuthn assertion, and anything could build the `VerifiedAssertion` that a ticket records. Fixed in the library: the verifier is now the only constructor.**
+- Where: `crates/tatarus-approval/src/ticket.rs`. `VerifiedAssertion` had public fields, and its documentation said "This crate does not perform that verification". `Ticket::record_approval` trusts whatever built it. The new check is `crates/tatarus-approval/src/webauthn.rs`, `verify_assertion`.
 - Attack: a Token Service built on these crates would have to write its own WebAuthn checks or take the signing page's word for them. If it got either wrong, a phishing page, a sibling origin, or a page that never asked the authenticator at all could record an approval for any `H`. That breaks T3 at its root: the approval would no longer come from the approver. Precondition: a Token Service process, which does not exist yet, so nothing is exploitable today. Rated for the deployment the library is for.
 - Evidence:
   - ✔ I read every construction of `VerifiedAssertion`. There are three, all in tests (`tatarus-approval/tests/approval.rs`, `tatarus-token/tests/mint_txn.rs`, `tatarus-engine/tests/engine.rs`). No library code verified an assertion.
@@ -111,8 +111,11 @@ These are open unless marked fixed; each names its work package in [`work-packag
   - Stricter choice 1: the RP ID must equal the Verifier's host. A parent domain would let every sibling origin request assertions for the Verifier's credentials.
   - Stricter choice 2: the counter is checked after the signature, so only the key holder can raise the cloned-authenticator signal.
   - Stricter choice 3: ES256 signatures must be strict DER: one SEQUENCE, short lengths, minimal positive INTEGERs and nothing trailing.
+- Fix (done, second commit): `VerifiedAssertion`'s fields are private to the crate, with read-only accessors, so `verify_assertion` is its only constructor.
+  - The tests in three crates no longer write the struct. They run a real ceremony with a throwaway key.
+  - Deliberately, no constructor for tests exists. Any helper that hands out an assertion for any approver would be the same bypass.
 - Structural fix (not done):
-  - Make `VerifiedAssertion` constructible only by `verify_assertion`: private fields, with a constructor for tests whose name says it is unchecked, and a CI check that the name appears only under `tests/`.
+  - `RegisteredCredential` is still whatever the caller passes, so the caller decides which key speaks for which approver. Once the Registry exists, its record of the credential, signed by two administrators, should be the only way to build one.
   - Move the DER handling to ring's `ECDSA_P256_SHA256_ASN1` behind `tatarus-crypto`, a request posted to the crate's owner in #1.
 - Residual:
   - A compromised page on the Verifier's own origin can still show request A and have the authenticator sign B's challenge. Entry mode stops that where it applies, because the ticket checks B's code. Secure Payment Confirmation, which would put the payee and amount in the browser's own dialog, is not built, so `payment.get` is refused.
@@ -121,6 +124,7 @@ These are open unless marked fixed; each names its work package in [`work-packag
   - `backed_up` is reported, not enforced. Whether a synced passkey may approve a high-assurance call is an open question below.
   - An Ed25519 approver key that is a small-order point verifies forged signatures (finding below).
 - Verify: ✔ 26 tests pass. ✔ 40 mutants, one per check, each fail a test and are reverted. Among them: the counter checked before the signature, the challenge without `H` or without its label, `crossOrigin` read leniently, size caps off by one, every DER strictness rule, and every origin and RP ID rule. A known-answer test pins the challenge derivation, so the Verifier and the Token Service cannot drift apart.
+  - ✔ A `compile_fail` doctest on `VerifiedAssertion` builds one by hand. It failed before the fields were made private ("Test compiled successfully") and passes after. Stable rustdoc does not check the expected error code, so I compiled the snippet as an ordinary test: its only error is E0451, private fields.
 - Maps to: CWE-347, CWE-346.
 
 **[High | High] "No record, no action" covered only Registry high-impact tools, not every approved action. Fixed.**

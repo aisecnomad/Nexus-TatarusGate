@@ -11,6 +11,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
+use tatarus_approval::webauthn::{
+    ApproverKey, AssertionResponse, Ceremony, RegisteredCredential, RelyingParty,
+    encoded_challenge, verify_assertion,
+};
 use tatarus_approval::{
     ApprovalError, ApproverStanding, EntryCodeKey, HoldingRule, MintRequest, PrincipalKind, Ticket,
     TicketSpec, TicketState, VerifiedAssertion,
@@ -656,6 +660,53 @@ fn pass_tainted_never_applies_to_high_impact_calls() {
 
 // ---------------------------------------------------------------- gate 7
 
+/// What the approver's browser and authenticator return, checked as the
+/// Token Service checks it, with a throwaway Ed25519 key in place of the
+/// approver's enrolled one. Deliberately not a library function: one that
+/// hands out an assertion for any approver would be the bypass that sealing
+/// `VerifiedAssertion` removed.
+fn signed(
+    challenge: [u8; 32],
+    h: &Sha256Digest,
+    approver: &str,
+    rule: &str,
+    code: Option<&str>,
+) -> VerifiedAssertion {
+    const RP_ID: &str = "approve.tatarus.test";
+    const ORIGIN: &str = "https://approve.tatarus.test";
+    let signer = Ed25519Signer::generate().unwrap();
+    let credential = RegisteredCredential {
+        approver: approver.to_owned(),
+        kind: PrincipalKind::Human,
+        credential_id: b"credential".to_vec(),
+        key: ApproverKey::Ed25519(signer.public_key()),
+        sign_count: 0,
+    };
+    let client = format!(
+        r#"{{"type":"webauthn.get","challenge":"{}","origin":"{ORIGIN}"}}"#,
+        encoded_challenge(&challenge, h)
+    );
+    // The RP ID hash, the UP and UV flags, and a counter of 1.
+    let auth = [&sha256(RP_ID.as_bytes()).0[..], &[0x05, 0, 0, 0, 1]].concat();
+    let signature = signer.sign(&[&auth[..], &sha256(client.as_bytes()).0].concat());
+    let response = AssertionResponse {
+        credential_id: b"credential",
+        client_data_json: client.as_bytes(),
+        authenticator_data: &auth,
+        signature: &signature,
+    };
+    let ceremony = Ceremony {
+        challenge_id: challenge,
+        h,
+        rule_id: rule,
+        entry_code: code,
+    };
+    let rp = RelyingParty::new(RP_ID, ORIGIN).unwrap();
+    verify_assertion(&rp, &credential, &ceremony, &response)
+        .unwrap()
+        .assertion
+}
+
 /// Registers the held request's ticket at the Token Service, has the user
 /// approve every holding rule, and returns the evidence a retry carries.
 fn approve(tokens: &mut Tokens, h: &Handled, nonce: [u8; 32], expires: u64) -> ApprovalEvidence {
@@ -690,16 +741,10 @@ fn approve(tokens: &mut Tokens, h: &Handled, nonce: [u8; 32], expires: u64) -> A
     let key = EntryCodeKey::derive(&MasterKey::from_ikm(&[3; 32]).unwrap(), "acme", 1).unwrap();
     for rule in &rules {
         let challenge = ticket.issue_challenge(T0 - 30_000).unwrap();
-        let assertion = VerifiedAssertion {
-            challenge_id: challenge,
-            h: ticket.h(),
-            approver: caller().sub,
-            approver_kind: PrincipalKind::Human,
-            rule_id: rule.clone(),
-            // Typed from the independent notice. Entry mode applies to two
-            // approvals and to destructive and financial calls.
-            entry_code: Some(key.code(&ticket.h()).to_string()),
-        };
+        // Typed from the independent notice. Entry mode applies to two
+        // approvals and to destructive and financial calls.
+        let code = key.code(&ticket.h()).to_string();
+        let assertion = signed(challenge, &ticket.h(), &caller().sub, rule, Some(&code));
         let standing = ApproverStanding {
             active: true,
             groups: Vec::new(),

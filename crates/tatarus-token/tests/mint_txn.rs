@@ -11,12 +11,16 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
+use tatarus_approval::webauthn::{
+    ApproverKey, AssertionResponse, Ceremony, RegisteredCredential, RelyingParty,
+    encoded_challenge, verify_assertion,
+};
 use tatarus_approval::{
     ActionClass, ApprovalError, ApprovalSubject, ApproverSpec, ApproverStanding, EntryCodeKey,
     HoldingRule, PrincipalKind, Ticket, TicketSpec, TicketState, VerifiedAssertion, shape_digest,
 };
 use tatarus_canon::{Limits, parse};
-use tatarus_crypto::{MasterKey, Sha256Digest, sha256};
+use tatarus_crypto::{Ed25519Signer, MasterKey, Sha256Digest, sha256};
 use tatarus_receipt::{DispatchIntent, EnforcementMode, Event, MintHold, Outcome, ReceiptFields};
 use tatarus_token::{
     Ceiling, ClusterRole, DurableIntent, IntentLog, IntentLogUnavailable, LimitError, LimitRule,
@@ -74,15 +78,9 @@ fn approved_ticket() -> Ticket {
     .unwrap();
     let key = EntryCodeKey::derive(&MasterKey::from_ikm(&[3; 32]).unwrap(), "acme", 1).unwrap();
     let challenge = t.issue_challenge(T0 + MIN).unwrap();
-    let assertion = VerifiedAssertion {
-        challenge_id: challenge,
-        h: t.h(),
-        approver: "usr_cfo".to_owned(),
-        approver_kind: PrincipalKind::Human,
-        rule_id: "fin::over-limit".to_owned(),
-        // Financial tickets are approved in entry mode.
-        entry_code: Some(key.code(&t.h()).to_string()),
-    };
+    // Financial tickets are approved in entry mode.
+    let code = key.code(&t.h()).to_string();
+    let assertion = signed(challenge, &t.h(), "usr_cfo", "fin::over-limit", Some(&code));
     let standing = ApproverStanding {
         active: true,
         groups: vec!["finance".to_owned()],
@@ -93,6 +91,53 @@ fn approved_ticket() -> Ticket {
             .approved
     );
     t
+}
+
+/// What the approver's browser and authenticator return, checked as the
+/// Token Service checks it, with a throwaway Ed25519 key in place of the
+/// approver's enrolled one. Deliberately not a library function: one that
+/// hands out an assertion for any approver would be the bypass that sealing
+/// `VerifiedAssertion` removed.
+fn signed(
+    challenge: [u8; 32],
+    h: &Sha256Digest,
+    approver: &str,
+    rule: &str,
+    code: Option<&str>,
+) -> VerifiedAssertion {
+    const RP_ID: &str = "approve.tatarus.test";
+    const ORIGIN: &str = "https://approve.tatarus.test";
+    let signer = Ed25519Signer::generate().unwrap();
+    let credential = RegisteredCredential {
+        approver: approver.to_owned(),
+        kind: PrincipalKind::Human,
+        credential_id: b"credential".to_vec(),
+        key: ApproverKey::Ed25519(signer.public_key()),
+        sign_count: 0,
+    };
+    let client = format!(
+        r#"{{"type":"webauthn.get","challenge":"{}","origin":"{ORIGIN}"}}"#,
+        encoded_challenge(&challenge, h)
+    );
+    // The RP ID hash, the UP and UV flags, and a counter of 1.
+    let auth = [&sha256(RP_ID.as_bytes()).0[..], &[0x05, 0, 0, 0, 1]].concat();
+    let signature = signer.sign(&[&auth[..], &sha256(client.as_bytes()).0].concat());
+    let response = AssertionResponse {
+        credential_id: b"credential",
+        client_data_json: client.as_bytes(),
+        authenticator_data: &auth,
+        signature: &signature,
+    };
+    let ceremony = Ceremony {
+        challenge_id: challenge,
+        h,
+        rule_id: rule,
+        entry_code: code,
+    };
+    let rp = RelyingParty::new(RP_ID, ORIGIN).unwrap();
+    verify_assertion(&rp, &credential, &ceremony, &response)
+        .unwrap()
+        .assertion
 }
 
 /// 1,000.00 per user and per agent over a day.

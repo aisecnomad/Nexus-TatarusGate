@@ -12,7 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tatarus_approval::webauthn::{
     ApproverKey, AssertionError, AssertionResponse, Ceremony, MAX_AUTHENTICATOR_DATA_BYTES,
     MAX_CLIENT_DATA_BYTES, RegisteredCredential, RelyingParty, Verified, der_signature_to_fixed,
-    verify_assertion, webauthn_challenge,
+    encoded_challenge, verify_assertion, webauthn_challenge,
 };
 use tatarus_approval::{
     ActionClass, ApprovalSubject, ApproverSpec, ApproverStanding, EntryCodeKey, HoldingRule,
@@ -212,12 +212,12 @@ fn an_es256_and_an_ed25519_assertion_verify() {
     for make in makers() {
         let case = make();
         let v = case.verify().unwrap();
-        assert_eq!(v.assertion.challenge_id, case.challenge_id);
-        assert_eq!(v.assertion.h, case.h);
-        assert_eq!(v.assertion.approver, "usr_dba1");
-        assert_eq!(v.assertion.approver_kind, PrincipalKind::Human);
-        assert_eq!(v.assertion.rule_id, "dba::write");
-        assert_eq!(v.assertion.entry_code, None);
+        assert_eq!(*v.assertion.challenge_id(), case.challenge_id);
+        assert_eq!(*v.assertion.h(), case.h);
+        assert_eq!(v.assertion.approver(), "usr_dba1");
+        assert_eq!(v.assertion.approver_kind(), PrincipalKind::Human);
+        assert_eq!(v.assertion.rule_id(), "dba::write");
+        assert_eq!(v.assertion.entry_code(), None);
         assert_eq!(v.sign_count, 1);
         assert!(!v.backed_up);
     }
@@ -236,10 +236,10 @@ fn the_identity_comes_from_the_registry_and_the_rest_from_the_ceremony() {
     };
     let v = verify_assertion(&rp(), &case.credential, &ceremony, &case.response()).unwrap();
     // The ticket refuses a workload; this function only reports it.
-    assert_eq!(v.assertion.approver, "svc_batch");
-    assert_eq!(v.assertion.approver_kind, PrincipalKind::Workload);
-    assert_eq!(v.assertion.rule_id, "fin::over-limit");
-    assert_eq!(v.assertion.entry_code.as_deref(), Some("K7Q2M9XD"));
+    assert_eq!(v.assertion.approver(), "svc_batch");
+    assert_eq!(v.assertion.approver_kind(), PrincipalKind::Workload);
+    assert_eq!(v.assertion.rule_id(), "fin::over-limit");
+    assert_eq!(v.assertion.entry_code(), Some("K7Q2M9XD"));
 }
 
 #[test]
@@ -247,6 +247,10 @@ fn the_challenge_is_derived_from_the_challenge_id_and_h() {
     let h = sha256(b"the request");
     assert_eq!(
         URL_SAFE_NO_PAD.encode(webauthn_challenge(&[9; 32], &h)),
+        "oGpBKcp8zU5k1NVbai9VzbTjCyQGYSha7oc5edciM48"
+    );
+    assert_eq!(
+        encoded_challenge(&[9; 32], &h),
         "oGpBKcp8zU5k1NVbai9VzbTjCyQGYSha7oc5edciM48"
     );
     let base = webauthn_challenge(&[9; 32], &h);
