@@ -1,3 +1,4 @@
+# Python bytecode caches from running the CI helper scripts locally.
 bin/
 dist/
 *.out
