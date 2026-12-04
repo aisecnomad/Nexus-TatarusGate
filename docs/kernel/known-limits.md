@@ -89,6 +89,12 @@ development CA signs any pod UID, so the cap is not a security control there.
 | --- | --- | --- | --- | --- |
 | C1 | Low | An ES256 token has a second spelling that verifies: `(r, s)` and `(r, n - s)` both do, and `verify_compact_pinned` accepts both, for a token that the product mints as well as for a third party's. A replay cache, a one-use check or a revocation list keyed on the token text, on its signature, or on a hash of either does not see the second spelling. Nothing keys on token text yet. Pinned by `an_es256_token_has_a_second_spelling_that_also_verifies`. | Key such a list on `VerifiedCompact::token_digest()` (the signed bytes) or on `jti`, never on the text. Review rule for the Token Service and for every consumer of a token. | The Token Service mints low-S signatures, and the product's own verifier refuses high-S for tokens whose issuer is the product. Third-party tokens stay lenient. |
 
+## tatarus-trust
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| T1 | Medium | A node audit certificate is dated by its signer, and nothing that the signer does not control says when the enrolment key signed it. The holder of a stolen enrolment working key (certified for 12 hours) can sign node certificates after the key expired, dated into its window, for any workload of the trust domain. They verify for up to 30 days from the date the thief chose (about 60 before the rule `ValidTooLongAfterIssue`). The reader path, `WalRecord::verify_with_chain`, has no peer binding; the replica's write path also needs the matching mTLS identity, which narrows it. `CertifiedKey` does not carry the enrolment certificate's serial or key identifier, so a revocation list cannot cut the middle link. Pinned, down to 30 days, by `a_node_certificate_cannot_stay_valid_for_longer_than_a_lifetime_after_its_date`. | Keep the enrolment working key in a key manager that signs without exporting it, and treat the theft of one as an incident. Inferred, not tested: the chains under an enrolment root stop verifying only when that root is removed from the pinned roots, which also ends every honest chain under it. | The list of enrolled node keys that the Revocation service distributes (specification line 1744), so that a key that was never enrolled fails however it is dated. Put the enrolment certificate's serial and key identifier in `CertifiedKey`, so that revocation can cut the middle link. |
+
 ## The workspace as a whole
 
 From the [security review](security-review.md), which has the evidence and the

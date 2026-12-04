@@ -311,6 +311,11 @@ pub enum CertificateError {
     /// class allows a window to last.
     #[error("the certificate was issued too long before its window opens")]
     IssuedTooEarly,
+    /// A node audit certificate stays valid for longer after the moment it
+    /// says it was issued than the class allows. The window and the lead
+    /// time are each within the limit; together they are not.
+    #[error("the certificate stays valid for longer after it was issued than its class allows")]
+    ValidTooLongAfterIssue,
     /// The certificate claims to have been issued after the time it is being
     /// checked at.
     #[error("the certificate was issued in the future")]
@@ -444,6 +449,19 @@ fn check_shape(cert: &KeyCertificate) -> Result<(), CertificateError> {
     }
     if cert.not_before.since(cert.issued_at) > longest {
         return Err(CertificateError::IssuedTooEarly);
+    }
+    // `issued_at` is a time the signer wrote. For a node audit key the signer
+    // is the enrolment key, whose certificate lasts hours and is checked only
+    // at that time, so a thief of that key can write certificates long after
+    // it expired, dated into its window. Without this rule such a certificate
+    // could open a month after its date and last another month: about 60 days
+    // from a time the thief chose. With it, a class lifetime at most.
+    //
+    // For this class only. A root-certified key lives for hours, so the same
+    // stretch there is at most a day, and those keys are published ahead of
+    // use on purpose, which this rule would refuse.
+    if cert.class == WorkingKeyClass::NodeAudit && cert.not_after.since(cert.issued_at) > longest {
+        return Err(CertificateError::ValidTooLongAfterIssue);
     }
     Ok(())
 }
@@ -1738,6 +1756,102 @@ mod tests {
             issue_node_certificate(&world.enrolment_key, &world.enrolment_cert, req).unwrap_err(),
             CertificateError::LifetimeTooLong
         );
+    }
+
+    #[test]
+    fn a_node_certificate_cannot_stay_valid_for_longer_than_a_lifetime_after_its_date() {
+        // The holder of an enrolment key that has expired dates a node
+        // certificate into the key's window, lets its own window open a month
+        // later and end a month after that. The window is within the limit,
+        // and so is the lead time, and the enrolment key was in force on the
+        // date. Together the certificate verified for about 60 days.
+        let world = chain_world();
+        let issued_at = T0.plus(HOUR);
+        let thirty = thirty_days();
+        let node = certificate(
+            WorkingKeyClass::NodeAudit,
+            &world.node_key.public_key(),
+            issued_at,
+            issued_at.plus(thirty),
+            issued_at.plus(thirty).plus(thirty),
+        );
+        let chain = forged_chain(&world, &node);
+        for as_of in [issued_at.plus(thirty), issued_at.plus(days(59))] {
+            assert_eq!(
+                verify_node_chain(&chain, &world.roots, as_of).unwrap_err(),
+                CertificateError::ValidTooLongAfterIssue,
+                "{as_of:?}"
+            );
+        }
+
+        // The limit is one lifetime from the date, whatever the lead time:
+        // exactly that is accepted, one millisecond more is not.
+        let opens = issued_at.plus(days(10));
+        let at_limit = certificate(
+            WorkingKeyClass::NodeAudit,
+            &world.node_key.public_key(),
+            issued_at,
+            opens,
+            issued_at.plus(thirty),
+        );
+        assert!(verify_node_chain(&forged_chain(&world, &at_limit), &world.roots, opens).is_ok());
+        let over = certificate(
+            WorkingKeyClass::NodeAudit,
+            &world.node_key.public_key(),
+            issued_at,
+            opens,
+            issued_at.plus(thirty).plus(millisecond()),
+        );
+        assert_eq!(
+            verify_node_chain(&forged_chain(&world, &over), &world.roots, opens).unwrap_err(),
+            CertificateError::ValidTooLongAfterIssue
+        );
+        // The issuing function holds itself to the same rule.
+        let mut request = node_request(&world, issued_at);
+        request.not_before = opens;
+        request.not_after = issued_at.plus(thirty).plus(millisecond());
+        assert_eq!(
+            issue_node_certificate(&world.enrolment_key, &world.enrolment_cert, request)
+                .unwrap_err(),
+            CertificateError::ValidTooLongAfterIssue
+        );
+    }
+
+    #[test]
+    fn a_node_that_enrols_at_start_up_still_gets_the_whole_thirty_days() {
+        // The window opens when the certificate is issued, the normal case.
+        let world = chain_world();
+        let issued_at = T0.plus(HOUR);
+        let chain = issue_node_certificate(
+            &world.enrolment_key,
+            &world.enrolment_cert,
+            node_request(&world, issued_at),
+        )
+        .unwrap();
+        let last = issued_at.plus(thirty_days()).minus(millisecond());
+        assert!(verify_node_chain(&chain, &world.roots, issued_at).is_ok());
+        assert!(verify_node_chain(&chain, &world.roots, last).is_ok());
+    }
+
+    #[test]
+    fn a_root_certified_key_may_still_be_published_ahead_of_its_use() {
+        // The rule above is for node audit keys. A key that a root certifies
+        // lives for hours, and it is issued ahead of its window on purpose:
+        // twelve hours of lead and twelve of window is 24 hours from its date.
+        let store = Store::new();
+        let roots = pinned(&store, KeyCustody::Evaluation);
+        let key = working_key();
+        let class = WorkingKeyClass::TokenSigning;
+        let opens = T0.plus(twelve_hours());
+        let ahead = certificate(
+            class,
+            &key.public_key(),
+            T0,
+            opens,
+            opens.plus(twelve_hours()),
+        );
+        let envelope = store.forge(RootKeyClass::Issuer, &ahead);
+        assert!(verify_key_certificate(&envelope, &roots, class, opens).is_ok());
     }
 
     #[test]
