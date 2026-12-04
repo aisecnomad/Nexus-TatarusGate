@@ -792,3 +792,55 @@ async fn an_http2_peer_that_provokes_a_reset_for_every_request_is_closed() {
     assert_eq!(server.calls(), 0);
     server.stop().await;
 }
+
+/// HTTP/2 "CONTINUATION flood": a header block that never ends. `HEADERS`
+/// without `END_HEADERS` is followed by `CONTINUATION` frames without end, so
+/// no request ever exists for a per-request limit to apply to, while the server
+/// is made to buffer what arrives. The bound is the header limit of the server.
+#[tokio::test]
+async fn an_http2_peer_that_never_ends_a_header_block_is_closed() {
+    use tokio::io::AsyncWriteExt;
+
+    let pki = Pki::new();
+    let server = TestServer::start(
+        server_tls(&pki.workload("backend", None), false),
+        ServerLimits::default(),
+        describe,
+    )
+    .await;
+    let client = client_tls(&pki.workload("agent", None), &spiffe("backend"));
+    let mut stream = raw_http2(server.addr, &client).await;
+
+    // HEADERS for stream 1 (`:method GET`, `:scheme https`, `:path /`), no
+    // END_HEADERS, then 16 KiB CONTINUATION frames of padding-like bytes. The
+    // server has to stop long before 4 MiB, which is 128 times its header limit.
+    let mut headers = vec![0, 0, 3, 1, 0, 0, 0, 0, 1, 0x82, 0x87, 0x84];
+    stream.write_all(&headers).await.unwrap();
+    headers.clear();
+    let mut continuation = vec![0, 0x40, 0, 9, 0, 0, 0, 0, 1];
+    continuation.extend(std::iter::repeat_n(0_u8, 16 * 1024));
+    // The server may close while the peer is still writing: a failed write is
+    // the expected end of the flood, not a failure of the test.
+    for _ in 0..256 {
+        if stream.write_all(&continuation).await.is_err() {
+            break;
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let seen = frames_until_close(&mut stream).await;
+    assert!(seen.closed, "the connection stayed open: {seen:?}");
+    // Not the first-request timeout (10 s by default), which would also end this
+    // connection but only after the server had buffered whatever arrived until then.
+    assert!(
+        seen.goaway_codes.contains(&ENHANCE_YOUR_CALM),
+        "no GOAWAY ENHANCE_YOUR_CALM: {seen:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "closed after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(server.calls(), 0);
+    server.stop().await;
+}

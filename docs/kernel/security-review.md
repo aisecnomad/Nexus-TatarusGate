@@ -120,9 +120,14 @@ reason = "brings its own TLS, proxy and redirect behaviour; use tatarus-net"
   requests with no `:path`. Both pass (verified). Observed on the current limits:
   the first ends in a `GOAWAY` with error `ENHANCE_YOUR_CALM` (11) with no
   handler call; the second receives exactly 1,024 `RST_STREAM` frames, then the
-  same `GOAWAY`.
+  same `GOAWAY`. A third test,
+  `an_http2_peer_that_never_ends_a_header_block_is_closed`, sends `HEADERS`
+  with no `END_HEADERS` and then up to 4 MiB of `CONTINUATION` frames: the
+  server answers `GOAWAY ENHANCE_YOUR_CALM` in about 0.03 s with no handler call.
 - Verify: raising either constant to 1,000,000 makes exactly the matching test
-  fail (verified, one mutant each). What the tests do not detect: deleting the
+  fail (verified, one mutant each). Setting the builder's header list size to
+  `u32::MAX` makes the third test fail: the connection then ends only at the
+  10-second first-request timeout, with `GOAWAY NO_ERROR` (verified). What the tests do not detect: deleting the
   two builder calls, because the library defaults are the same numbers. They
   detect a limit that is too high, not a limit that is unset today. Whether 20 and
   1,024 are the right numbers for this service was not measured.
@@ -223,9 +228,9 @@ Each line says how far the check went. None is a proof.
 - No coverage-guided fuzzing. The parsers have property tests and, for
   `tatarus-canon`, a differential run of 645,388 inputs against the Go
   package; none of that is a fuzzer.
-- No network attack other than the two reset floods of finding 3 was run
-  against a listener: no slow-read, no oversized `SETTINGS`, no `CONTINUATION`
-  flood.
+- No network attack other than the reset floods and the endless header block
+  of finding 3 was run against a listener: no slow-read, no oversized
+  `SETTINGS`, no `PING` or empty-frame flood.
 - The advisory check is a snapshot: the database at `7a3b44c` and the lockfile
   at this commit. It says nothing about tomorrow, and it does not find an
   undisclosed flaw. The code of the 192 third-party packages was not read.
@@ -241,6 +246,7 @@ cargo install cargo-deny --locked          # 0.22.3 was used
 cargo deny --locked check                  # with the policy of finding 1
 cargo tree -i ring --target all -e all     # prints "nothing to print"
 cargo test -p tatarus-core --test identifier_properties
-cargo test -p tatarus-net --test loopback http2_peer     # the two reset-flood tests
+cargo test -p tatarus-net --test loopback http2_peer             # the two reset-flood tests
+cargo test -p tatarus-net --test loopback never_ends_a_header_block
 cargo test -p tatarus-mcp duplicate_members_are_refused_at_every_depth
 ```
