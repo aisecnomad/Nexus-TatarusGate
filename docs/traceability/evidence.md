@@ -397,7 +397,7 @@ Tests:
 - `tatarus-token::token_profile::a_verified_token_names_its_key_by_the_thumbprint`
 - `tatarus-token::token_profile::a_signer_whose_kid_is_not_its_keys_thumbprint_signs_nothing`
 - `tatarus-token::token_profile::rotation_keeps_the_old_key_until_it_is_unpinned`
-- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check`
+- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check`
 
 ### DEL-013: A token whose header does not give type at+jwt is refused
 
@@ -410,7 +410,7 @@ Partial; security-critical; components at level library, primitives.
 Tests:
 - `tatarus-token::token_profile::the_header_is_exactly_alg_kid_and_typ`
 - `tatarus-token::token_profile::a_signed_token_verifies_to_the_same_claims`
-- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check`
+- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check`
 
 ### DEL-015: sub is the originating principal and never changes down the tree
 
@@ -435,22 +435,22 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
-- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check`
-- `tatarus-token::token_profile::the_corpus_claims_decode_once_their_ids_have_the_kernels_shape`
+- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check`
+- `tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration`
 
 ### DEL-018: client_id is the Registry entry of the current actor
 
 Partial; not security-critical; components at level library.
 
-**Shows.** The child's `client_id` is the Registry entry of the caller that asked for it: `reconciliation-agent` on the example's third token, while its `act` names the same workload by SPIFFE ID. A caller with no Registry entry is refused (`CallerNotRegistered`, OAuth `invalid_client`). On the wire, the Phase 0 corpus's `missing-client-id` and `empty-client-id` cases are refused at `client_id` by `verify`, and its valid case carries the registered client.
+**Shows.** The child's `client_id` is the Registry entry of the caller that asked for it: `reconciliation-agent` on the example's third token, while its `act` names the same workload by SPIFFE ID. A caller with no Registry entry is refused (`CallerNotRegistered`, OAuth `invalid_client`). On the wire, the Phase 0 corpus's `missing-client-id` and `empty-client-id` cases are refused at `client_id` by `verify`, and its valid case is accepted and carries the registered client.
 
-**Does not show.** The lookup from the caller's verified SPIFFE ID to its entry is an input (`Caller::entry`), not a call into `tatarus-registry`. `verify` does not check that a token's `client_id` is registered: the corpus's `unregistered-client-id` case is refused here at `jti`, because the corpus's `jti` is not a UUID (ledger finding 7419328664).
+**Does not show.** The lookup from the caller's verified SPIFFE ID to its entry is an input (`Caller::entry`), not a call into `tatarus-registry`. `verify` does not check that a token's `client_id` is registered: it accepts the corpus's `unregistered-client-id` case, a well-formed token signed by the pinned key, and the 401 the corpus expects for it belongs to the resource's registration check, which is not built.
 
 Tests:
 - `tatarus-token::exchange_rules::the_specifications_example_chain_is_minted`
 - `tatarus-token::exchange_rules::an_unregistered_caller_is_refused_first`
-- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check`
-- `tatarus-token::token_profile::the_corpus_claims_decode_once_their_ids_have_the_kernels_shape`
+- `tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check`
+- `tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration`
 
 ### DEL-019: act is the verified SPIFFE ID of the immediate caller with earlier actors nested inside
 
@@ -490,7 +490,7 @@ Tests:
 - `tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling`
 - `tatarus-token::token_profile::absent_claims_are_left_out_and_the_rest_round_trip`
 - `tatarus-token::token_profile::the_decoder_refuses_every_other_shape`
-- `tatarus-token::token_profile::the_corpus_claims_decode_once_their_ids_have_the_kernels_shape`
+- `tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration`
 
 ### DEL-029: Tokens also carry the standard claims iss, iat, exp and jti
 

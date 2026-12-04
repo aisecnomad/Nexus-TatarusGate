@@ -900,23 +900,17 @@ fn compact(vector: &Value) -> String {
         .join(".")
 }
 
-/// What the corpus expects of each case, and what this verifier does with it
-/// today.
+/// What the corpus expects of each case, and what this verifier does with it.
 ///
-/// The corpus writes `jti` as `profile-example` and `txn` as `profile-tree`.
-/// The kernel's `Jti` is a UUID and its `Txn` is `del-` and a UUID, the shapes
-/// of the specification's example token, so every case whose signature and
-/// header pass is refused at its first malformed claim. The cases that change
-/// a claim before `jti` are refused for that claim; the accepted case and the
-/// unregistered client reach `jti`. Ledger #1 has the finding (7419328664).
-/// When the corpus is re-signed with the kernel's shapes, this table fails and
-/// the two `jti` rows become an acceptance and a registration refusal.
+/// The corpus carries the kernel's identifier shapes (PR 73 re-signed it with
+/// them), so `verify` accepts the valid case, and refuses each other case at
+/// the check that case exists for. `unregistered-client-id` is the exception
+/// by design: its token is well formed and signed by the pinned key, so
+/// `verify` accepts it. The corpus expects 401 for it because the client is
+/// not registered, and that check is the resource's, after `verify`; this
+/// crate does not make it.
 const CORPUS: [(&str, u16, Result<(), TokenError>); 10] = [
-    (
-        "valid-es256-opaque-subject",
-        200,
-        Err(TokenError::Claims(ClaimsError::Malformed("jti"))),
-    ),
+    ("valid-es256-opaque-subject", 200, Ok(())),
     (
         "missing-client-id",
         401,
@@ -927,11 +921,8 @@ const CORPUS: [(&str, u16, Result<(), TokenError>); 10] = [
         401,
         Err(TokenError::Claims(ClaimsError::Malformed("client_id"))),
     ),
-    (
-        "unregistered-client-id",
-        401,
-        Err(TokenError::Claims(ClaimsError::Malformed("jti"))),
-    ),
+    // Accepted here: registration is checked after `verify`.
+    ("unregistered-client-id", 401, Ok(())),
     (
         "email-subject",
         401,
@@ -953,7 +944,7 @@ const CORPUS: [(&str, u16, Result<(), TokenError>); 10] = [
 ];
 
 #[test]
-fn the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check() {
+fn the_corpus_is_replayed_and_each_case_meets_its_own_check() {
     let corpus = corpus();
     assert_eq!(corpus["profile"], "tatarusgate-reference-ingress-token-v1");
     let keys = corpus_keys(&corpus);
@@ -969,21 +960,11 @@ fn the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check() {
 }
 
 /// The corpus's payloads with the kernel's shapes of `jti` and `txn`.
-fn with_kernel_ids(payload: &str) -> String {
-    let payload = replace_once(
-        payload,
-        r#""jti":"profile-example""#,
-        r#""jti":"0c7a9e31-5b2d-4f08-9a1e-6d3c2b7f4e10""#,
-    );
-    replace_once(
-        &payload,
-        r#""txn":"profile-tree""#,
-        r#""txn":"del-4b9f2c61-7e3a-4d58-8c0b-1a2e3f4d5c6b""#,
-    )
-}
-
+/// The corpus's claims, decoded on their own, are its registration's, and
+/// each changed case differs from the valid one only in the claim it is
+/// about.
 #[test]
-fn the_corpus_claims_decode_once_their_ids_have_the_kernels_shape() {
+fn the_corpus_claims_decode_to_its_registration() {
     let corpus = corpus();
     let registration = &corpus["registration"];
     let registered_client = registration["client_id"].as_str().unwrap();
@@ -991,7 +972,7 @@ fn the_corpus_claims_decode_once_their_ids_have_the_kernels_shape() {
     let decoded = |id: &str| {
         let vector = vectors.iter().find(|v| v["id"] == id).unwrap();
         let payload = b64url_decode_strict(vector["jws"]["payload"].as_str().unwrap()).unwrap();
-        let payload = with_kernel_ids(std::str::from_utf8(&payload).unwrap());
+        let payload = String::from_utf8(payload).unwrap();
         (
             payload.clone(),
             DelegationClaims::from_json(payload.as_bytes()),

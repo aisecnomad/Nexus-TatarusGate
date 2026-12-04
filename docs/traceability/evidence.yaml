@@ -572,7 +572,7 @@ evidence:
       - tatarus-token::token_profile::a_verified_token_names_its_key_by_the_thumbprint
       - tatarus-token::token_profile::a_signer_whose_kid_is_not_its_keys_thumbprint_signs_nothing
       - tatarus-token::token_profile::rotation_keeps_the_old_key_until_it_is_unpinned
-      - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check
+      - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check
     shows: >
       A token whose header says `alg: none` has no signature segment and is refused when it is split
       (`EmptySegment`, or `SegmentCount` with two segments). A token that claims HS256 and carries an
@@ -611,7 +611,7 @@ evidence:
     tests:
       - tatarus-token::token_profile::the_header_is_exactly_alg_kid_and_typ
       - tatarus-token::token_profile::a_signed_token_verifies_to_the_same_claims
-      - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check
+      - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check
     shows: >
       `verify` refuses a correctly signed token (`Header`) whose `typ` is `JWT`, `id_token+jwt`,
       `application/at+jwt`, `AT+JWT` or null, is given twice, or is absent, and the same claims as
@@ -643,8 +643,8 @@ evidence:
     covers: partial
     tests:
       - tatarus-token::token_profile::the_decoder_refuses_every_other_shape
-      - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check
-      - tatarus-token::token_profile::the_corpus_claims_decode_once_their_ids_have_the_kernels_shape
+      - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check
+      - tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration
     shows: >
       A payload whose `sub` is an e-mail address is refused (`Malformed("sub")`). The Phase 0 corpus's
       `email-subject` and `named-subject` cases are refused at `sub`, by the decoder and through
@@ -659,19 +659,21 @@ evidence:
     tests:
       - tatarus-token::exchange_rules::the_specifications_example_chain_is_minted
       - tatarus-token::exchange_rules::an_unregistered_caller_is_refused_first
-      - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_is_refused_at_its_own_check
-      - tatarus-token::token_profile::the_corpus_claims_decode_once_their_ids_have_the_kernels_shape
+      - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check
+      - tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration
     shows: >
       The child's `client_id` is the Registry entry of the caller that asked for it:
       `reconciliation-agent` on the example's third token, while its `act` names the same workload by
       SPIFFE ID. A caller with no Registry entry is refused (`CallerNotRegistered`, OAuth
       `invalid_client`). On the wire, the Phase 0 corpus's `missing-client-id` and `empty-client-id`
-      cases are refused at `client_id` by `verify`, and its valid case carries the registered client.
+      cases are refused at `client_id` by `verify`, and its valid case is accepted and carries the
+      registered client.
     not_shown: >
       The lookup from the caller's verified SPIFFE ID to its entry is an input (`Caller::entry`), not a
       call into `tatarus-registry`. `verify` does not check that a token's `client_id` is registered:
-      the corpus's `unregistered-client-id` case is refused here at `jti`, because the corpus's `jti`
-      is not a UUID (ledger finding 7419328664).
+      it accepts the corpus's `unregistered-client-id` case, a well-formed token signed by the pinned
+      key, and the 401 the corpus expects for it belongs to the resource's registration check, which
+      is not built.
 
   - requirement: DEL-019
     covers: partial
@@ -710,7 +712,7 @@ evidence:
       - tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling
       - tatarus-token::token_profile::absent_claims_are_left_out_and_the_rest_round_trip
       - tatarus-token::token_profile::the_decoder_refuses_every_other_shape
-      - tatarus-token::token_profile::the_corpus_claims_decode_once_their_ids_have_the_kernels_shape
+      - tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration
     shows: >
       `cnf` is written as `{"x5t#S256":…}` for an SVID thumbprint (RFC 8705) and `{"jkt":…}` for a DPoP
       key (RFC 9449), each 32 bytes in unpadded base64url, and decodes back to the same method and
