@@ -7,7 +7,7 @@ import os
 import sqlite3
 import sys
 import tempfile
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 import rfc8785
@@ -177,6 +177,8 @@ def main():
     args = parser.parse_args()
     result = None
     try:
+        if sys.stdout is None:
+            raise OSError("standard output is unavailable")
         with ExitStack() as stack:
             policy = None
             if args.team_policy is not None:
@@ -189,12 +191,7 @@ def main():
             if root is None:
                 root = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "rig"
             result = run(root, policy)
-        # Close the CLI's own buffer inside this handler. A pending write on
-        # sys.stdout would be retried at shutdown, replacing exit 2 with 120.
-        report = (open(sys.stdout.fileno(), "w", encoding="utf-8", closefd=False)
-                  if sys.stdout is sys.__stdout__ else nullcontext(sys.stdout))
-        with report as stream:
-            print(json.dumps(result, sort_keys=True), file=stream, flush=True)
+        print(json.dumps(result, sort_keys=True), flush=True)
         return 1 if policy is not None and result["outcome"] == "rolled_back" else 0
     except Exception as error:
         detail = failure_reason(error)
@@ -205,4 +202,16 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        # A pipeline can close either the report or its diagnostics. Close a
+        # failed buffer before interpreter shutdown can replace our status with 120.
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None and not stream.closed:
+                try:
+                    stream.flush()
+                except OSError:
+                    with suppress(OSError):
+                        stream.close()
+        raise
