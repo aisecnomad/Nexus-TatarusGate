@@ -25,6 +25,14 @@ pub enum ExchangeError {
     /// look at.
     #[error("the lineage record is not the parent token's")]
     LineageMismatch,
+    /// The `jti` the Token Service chose for the child is the parent's, so
+    /// the child's lineage record would be stored in place of the parent's.
+    /// The service's source of identifiers is at fault, which an operator
+    /// must look at. The caller is told `policy_error`, as for any decision
+    /// that could not be computed. A `jti` equal to an earlier token's other
+    /// than the parent is not visible here: refusing it is the mint log's.
+    #[error("the child's jti is the parent token's")]
+    JtiReused,
     /// The tree's lifetime or the user's session has ended, or less than a
     /// second of it remains.
     #[error("the tree has ended")]
@@ -123,6 +131,7 @@ impl ExchangeError {
             Self::ApprovalRequired => Reason::ApprovalRequired,
             Self::HopBudgetExhausted => Reason::HopBudgetExhausted,
             Self::ChainTooDeep | Self::TokenTooLong => Reason::PolicyDenied,
+            Self::JtiReused => Reason::PolicyError,
         }
     }
 
@@ -142,6 +151,7 @@ impl ExchangeError {
             Self::Revoked
             | Self::WrongTree
             | Self::LineageMismatch
+            | Self::JtiReused
             | Self::TreeEnded
             | Self::TreeSuspended
             | Self::ParentExpired

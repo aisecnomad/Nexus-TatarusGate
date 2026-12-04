@@ -551,6 +551,8 @@ evidence:
       - tatarus-token::token_profile::every_signed_token_fits_and_verifies
       - tatarus-token::token_profile::a_token_longer_than_any_reader_accepts_is_never_signed
       - tatarus-token::exchange_rules::a_token_too_long_for_any_reader_is_never_minted
+      - tatarus-token::exchange_rules::exchange_and_sign_stop_at_the_same_byte
+      - tatarus-token::token_profile::verify_reads_exactly_the_limit
     shows: >
       `sign` writes a compact JWS whose header is exactly `{"alg":"ES256","kid":…,"typ":"at+jwt"}`, with
       the signing key's id, and whose payload is the claims' one encoding. `verify` with the issuer's
@@ -567,7 +569,12 @@ evidence:
       is at most 8,192 bytes and verifies to its claims, and every refusal is of claims whose token
       would be longer. `exchange` refuses a child whose token would be too long (`TokenTooLong`); it
       returns the tree's charged record only with a mint, so the refusal charges nothing. The same
-      chain toward a short URI is minted, signed and verified.
+      chain toward a short URI is minted, signed and verified. `exchange` and `sign` stop at the same
+      byte: from the deepest chain, toward a resource whose path grows one byte at a time, no mint
+      follows a refusal, every minted token signs, the last is 8,191 or 8,192 bytes long, and at every
+      longer path the last minted claims are refused by `sign` (`OutOfBounds`). `verify` reads exactly
+      8,192 bytes: a correctly signed token of that length verifies and one of 8,193 bytes is refused
+      (`Malformed`).
     not_shown: >
       That the Token Service signs what it mints: no endpoint calls `exchange` and then `sign`. The
       tests check the members and the header this profile defines, not every sentence of RFC 9068.
@@ -1033,6 +1040,9 @@ evidence:
       - tatarus-token::exchange_rules::a_round_trip_through_another_audience_never_widens_scope
       - tatarus-token::exchange_rules::sibling_branches_do_not_narrow_each_other
       - tatarus-token::exchange_rules::the_lineage_record_must_be_the_parents
+      - tatarus-token::exchange_rules::only_a_root_token_starts_a_lineage
+      - tatarus-token::exchange_rules::the_deepest_lineage_is_stored_and_read_back_whole
+      - tatarus-token::exchange_rules::a_child_never_takes_its_parents_jti
       - tatarus-token::lib::lineage::tests::a_child_replaces_the_scope_at_its_audience_and_keeps_the_rest
       - tatarus-token::lib::lineage::tests::a_stored_record_is_one_scope_for_each_audience_and_never_too_many
     shows: >
@@ -1048,14 +1058,24 @@ evidence:
       the tree's ceiling is unchanged. A lineage record kept for another `jti`, naming another scope or
       none at the parent's audience, or naming more audiences than the parent's actor chain allows, is
       refused (`LineageMismatch`); a caller that is not the audience is refused for that first. A scope
-      the parent holds at one audience gains nothing at another. Removing any one of these checks, or
-      the child's own entry in its record, makes at least one of these tests fail.
+      the parent holds at one audience gains nothing at another. `Lineage::root` makes a record only
+      for a token with no actor chain, and every token `exchange` mints has one, so a child is never
+      given a new lineage in place of its record. Eight tool servers, each a new audience, reach the
+      deepest chain with nine audiences in its record; each record the last seven mints return is
+      read back unchanged through `Lineage::new`, and from the end of the chain a wider scope at the
+      first audience is `ScopeTooWide` and the same scope is `ChainTooDeep`. A child is refused its parent's
+      `jti` (`JtiReused`, told `policy_error`), under which its record would replace the parent's.
+      Removing any one of these checks, or the child's own entry in its record, makes at least one of
+      these tests fail.
     not_shown: >
       That the Token Service stores each child's lineage record under its `jti` in the mint
-      transaction, and answers 503 when it cannot read the parent's: the store is not built. The record
-      is the only memory of what earlier tokens held, so a lost record treated as a new lineage would
-      allow the widening again; the test shows that it does. Lifetime is not compared with the parent's
-      (DEL-074 records why that cap was rejected). Typed grants (DEL-071) are not built.
+      transaction, refuses a `jti` it already holds, and answers 503 when it cannot read the parent's:
+      the store is not built. The record is the only memory of what earlier tokens held. A record that
+      leaves out an audience passes every check `exchange` can make, since a self-exchange adds an
+      actor and no audience, and the round-trip test shows that a record which forgot the reconciler
+      allows the widening again: the record's integrity is the mint log's. Lifetime is not compared
+      with the parent's (DEL-074 records why that cap was rejected). Typed grants (DEL-071) are not
+      built.
 
   - requirement: DEL-068
     covers: partial

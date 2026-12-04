@@ -47,8 +47,17 @@ pub enum LineageError {
 /// The Token Service stores a token's record under its `jti` in the same
 /// transaction as the mint, and reads the parent's record back for each
 /// exchange. A record it cannot read is an outage, answered with 503, and
-/// never a new lineage: [`Lineage::root`] in its place would forget what the
-/// earlier tokens held, which is the widening this record exists to stop.
+/// never a new lineage: a record that forgot what the earlier tokens held
+/// would let the widening this record exists to stop through. For that
+/// reason [`Lineage::root`] makes no record for a token that carries an
+/// actor chain.
+///
+/// The record's integrity is the mint log's. [`crate::exchange`] checks that
+/// a record is kept under the parent's `jti`, names the parent's own scope at
+/// its audience and is no longer than the parent's chain allows. It cannot
+/// see an entry left out, since a self-exchange adds an actor and no
+/// audience: an audience missing from a record is compared with the tree's
+/// ceiling and the policy maximum alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lineage {
     jti: Jti,
@@ -59,14 +68,20 @@ impl Lineage {
     /// The record of a token that starts a lineage: the root token of a
     /// tree, whose own audience and scope are all its lineage holds.
     ///
-    /// Only for a token minted as a root. A child's record is the one
-    /// [`crate::exchange`] returns with it in [`crate::Minted`].
+    /// `None` for a token that carries an actor chain. A root token has
+    /// none, and every token [`crate::exchange`] mints has one, so no child
+    /// can be given a new lineage in place of the record its parent's lineage
+    /// built. A child's record is the one [`crate::exchange`] returns with it
+    /// in [`crate::Minted`].
     #[must_use]
-    pub fn root(claims: &DelegationClaims) -> Self {
-        Self {
+    pub fn root(claims: &DelegationClaims) -> Option<Self> {
+        if claims.act.is_some() {
+            return None;
+        }
+        Some(Self {
             jti: claims.jti.clone(),
             scopes: BTreeMap::from([(claims.aud.clone(), claims.scope.clone())]),
-        }
+        })
     }
 
     /// A record read back from storage.

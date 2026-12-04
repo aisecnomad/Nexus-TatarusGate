@@ -136,7 +136,9 @@ pub struct Target {
 pub struct ExchangeContext<'a> {
     /// The Token Service's own issuer URI.
     pub issuer: &'a ResourceUri,
-    /// A fresh, random `jti` for the child.
+    /// A fresh, random `jti` for the child. The mint log refuses one it
+    /// already holds; [`exchange`] refuses the parent's, the one reuse it can
+    /// see ([`ExchangeError::JtiReused`]).
     pub jti: &'a Jti,
     /// The verified caller.
     pub caller: &'a Caller,
@@ -150,9 +152,9 @@ pub struct ExchangeContext<'a> {
     /// The tree's record, read under the parent's `txn`.
     pub tree: &'a TreeRecord,
     /// The parent's lineage record, read from the mint log under the parent's
-    /// `jti`. A record that could not be read is an outage, and never
-    /// [`Lineage::root`] in its place: a new lineage would forget what the
-    /// earlier tokens held.
+    /// `jti`. A record that could not be read is an outage, and never a new
+    /// lineage in its place, which would forget what the earlier tokens held.
+    /// [`Lineage::root`] makes one only for a root token.
     pub lineage: &'a Lineage,
     /// The tree's authoritative taint record. Missing, unsigned or stale is
     /// [`TaintView::Unknown`], which counts as fully tainted.
@@ -251,6 +253,11 @@ pub fn exchange(
         || ctx.lineage.len() > depth.saturating_add(1)
     {
         return Err(ExchangeError::LineageMismatch);
+    }
+    // The child's record is stored under the child's `jti`, and the parent's
+    // under the parent's: one `jti` for both would replace the parent's.
+    if ctx.jti == &parent.jti {
+        return Err(ExchangeError::JtiReused);
     }
 
     // The tree's state (rule 7, live lineage, and the call budget).

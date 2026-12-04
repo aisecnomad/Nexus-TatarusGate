@@ -1187,3 +1187,44 @@ proptest! {
         }
     }
 }
+
+/// `verify` reads exactly `MAX_TOKEN_LEN` bytes: a correctly signed token of
+/// that length is accepted and one of a byte more is not. The payload is
+/// padded with trailing spaces, which `verify` accepts, so the claims stay
+/// the same. Base64 skips every fourth length for one payload, so a few
+/// scopes are tried until both lengths are reached.
+#[test]
+fn verify_reads_exactly_the_limit() {
+    let key = issuer_key();
+    let header = header_for(key);
+    let mut at_limit = None;
+    let mut over = None;
+    for scope_text in [
+        "ledger:read",
+        "ledger:read ledger:write",
+        "ledger:admin",
+        "a:b",
+    ] {
+        let mut claims = example();
+        claims.scope = Scope::parse(scope_text).unwrap();
+        let base = payload_text(&claims);
+        for pad in 0..6500 {
+            let payload = format!("{base}{}", " ".repeat(pad));
+            let token = sign_compact(header.as_bytes(), payload.as_bytes(), key).unwrap();
+            if token.len() == MAX_TOKEN_LEN {
+                at_limit.get_or_insert(token);
+            } else if token.len() == MAX_TOKEN_LEN + 1 {
+                over.get_or_insert(token);
+            }
+        }
+        if at_limit.is_some() && over.is_some() {
+            break;
+        }
+    }
+    let (at_limit, over) = (at_limit.unwrap(), over.unwrap());
+    assert!(verify(&at_limit, &pinned(&[key]), NOW).is_ok());
+    assert_eq!(
+        verify(&over, &pinned(&[key]), NOW).err(),
+        Some(TokenError::Malformed)
+    );
+}

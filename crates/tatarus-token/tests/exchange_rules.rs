@@ -105,6 +105,28 @@ fn verified(claims: &DelegationClaims) -> VerifiedToken {
     .unwrap()
 }
 
+/// The lineage record of a parent written out by hand as the first token of
+/// its lineage: its own audience and scope, named entry by entry. A parent
+/// that carries an actor chain has no record from `Lineage::root`, which
+/// makes one only for a root token.
+fn own_record(parent: &DelegationClaims) -> Lineage {
+    Lineage::new(
+        parent.jti.clone(),
+        [(parent.aud.clone(), parent.scope.clone())],
+    )
+    .unwrap()
+}
+
+/// The `jti` the Token Service would choose for a child of `parent`. It is
+/// fresh, so never the parent's: each depth of a chain has its own, and a
+/// chain grows one actor at every exchange. A child of a root token gets the
+/// world's `jti`.
+fn child_jti(parent: &DelegationClaims) -> Jti {
+    let depth = parent.act.as_ref().map_or(0, ActorChain::depth);
+    let first = 0x0b6e_2a51_usize + depth;
+    Jti::parse(&format!("{first:08x}-7c3d-4f18-9a2e-5d4c3b2a1f00")).unwrap()
+}
+
 /// A workload the Registry knows: its resource, identity and pod.
 #[derive(Clone)]
 struct Workload {
@@ -294,7 +316,8 @@ impl World {
     }
 
     /// Runs one exchange from `parent` as the first token of its lineage,
-    /// which every parent written out by hand in these tests is.
+    /// which every parent written out by hand in these tests is, with
+    /// [`own_record`] as the record read for it.
     fn run(
         &self,
         caller: &Caller,
@@ -302,7 +325,7 @@ impl World {
         request: &ExchangeRequest,
         now: UnixMillis,
     ) -> Result<Minted, ExchangeError> {
-        self.run_in(caller, parent, &Lineage::root(parent), request, now)
+        self.run_in(caller, parent, &own_record(parent), request, now)
     }
 
     /// Runs one exchange from a token this world minted, with the lineage
@@ -334,9 +357,10 @@ impl World {
                 .map(|(_, t)| t),
             _ => None,
         };
+        let jti = child_jti(parent);
         let ctx = ExchangeContext {
             issuer: &self.issuer,
-            jti: &self.jti,
+            jti: &jti,
             caller,
             audience_identity: self.registry.get(&parent.aud).map(|(w, _)| &w.spiffe),
             target,
@@ -797,7 +821,7 @@ fn a_token_too_long_for_any_reader_is_never_minted() {
     parent.aud = uri(RECONCILER);
     parent.act = ActorChain::from_actors((1..MAX_ACTOR_DEPTH).map(long).collect());
     parent.hops_left = 1;
-    let lineage = Lineage::root(&parent);
+    let lineage = own_record(&parent);
     let parent = verified(&parent);
     let mut caller = world.caller(RECONCILER, ActorProof::AgentProven);
     caller.spiffe_id = long(0);
@@ -900,7 +924,7 @@ fn exactly_one_canonical_resource_the_tree_may_reach() {
 fn the_registry_record_must_be_for_the_resource_asked_for() {
     let world = World::new();
     let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
-    let lineage = Lineage::root(&world.root());
+    let lineage = Lineage::root(&world.root()).unwrap();
     let ctx = ExchangeContext {
         issuer: &world.issuer,
         jti: &world.jti,
@@ -1141,9 +1165,11 @@ fn a_round_trip_through_another_audience_never_widens_scope() {
     assert_eq!(c.claims.scope, scope("agent:invoke"));
     assert_eq!(c.claims.hops_left, 0);
 
-    // The record is what refuses: the same parent as the first token of a new
-    // lineage gets the wider scope. That is why a record the Token Service
-    // cannot read is an outage and never a new lineage.
+    // The record is what refuses: the same parent with a record that forgot
+    // the reconciler gets the wider scope. That is why a record the Token
+    // Service cannot read is an outage and never a new lineage, and why
+    // `Lineage::root` makes none for a child.
+    assert_eq!(Lineage::root(&b.claims), None);
     assert!(
         world
             .run(
@@ -1194,6 +1220,77 @@ fn sibling_branches_do_not_narrow_each_other() {
         ExchangeError::ScopeTooWide
     );
     assert!(world.run_from(&erp, &wide, &both, NOW).is_ok());
+}
+
+/// Finding 8 of the read in ledger comment 7421906992. Only a root token,
+/// which carries no actor chain, starts a lineage. Every token `exchange`
+/// mints carries one, so a child can never be given a new lineage in place
+/// of the record its mint built.
+#[test]
+fn only_a_root_token_starts_a_lineage() {
+    let mut world = World::new();
+    let root = world.root();
+    let record = Lineage::root(&root).unwrap();
+    assert_eq!(record.jti(), &root.jti);
+    assert_eq!(
+        record.entries().collect::<Vec<_>>(),
+        vec![(&root.aud, &root.scope)]
+    );
+
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let reconciler = world.caller(RECONCILER, ActorProof::AgentProven);
+    let erp = world.caller(ERP, ActorProof::AgentProven);
+    let a = world
+        .run(&coordinator, &root, &ask(RECONCILER, "agent:invoke"), NOW)
+        .unwrap();
+    world.tree = a.tree.clone();
+    let b = world
+        .run_from(&reconciler, &a, &ask(ERP, "ledger:read"), NOW)
+        .unwrap();
+    world.tree = b.tree.clone();
+    let c = world
+        .run_from(&erp, &b, &ask(ERP, "ledger:read"), NOW)
+        .unwrap();
+    for minted in [&a, &b, &c] {
+        assert!(minted.claims.act.is_some());
+        assert_eq!(Lineage::root(&minted.claims), None);
+    }
+}
+
+/// Finding 9 of the read in ledger comment 7421906992. The child's record is
+/// stored under the child's `jti`, so the parent's `jti` for the child would
+/// replace the parent's record. That reuse is refused as a decision that
+/// could not be computed; any other `jti` is minted.
+#[test]
+fn a_child_never_takes_its_parents_jti() {
+    let world = World::new();
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let root = world.root();
+    let lineage = Lineage::root(&root).unwrap();
+    let ctx = ExchangeContext {
+        issuer: &world.issuer,
+        jti: &root.jti,
+        caller: &coordinator,
+        audience_identity: Some(&world.workload(COORDINATOR).spiffe),
+        target: Some(world.target(RECONCILER)),
+        tree: &world.tree,
+        lineage: &lineage,
+        taint: world.taint,
+        revoked: false,
+    };
+    let request = ask(RECONCILER, "agent:invoke");
+    let error = exchange(&verified(&root), &request, &ctx, NOW).unwrap_err();
+    assert_eq!(error, ExchangeError::JtiReused);
+    assert_eq!(error.reason(), Reason::PolicyError);
+
+    let ctx = ExchangeContext {
+        jti: &world.jti,
+        ..ctx
+    };
+    let minted = exchange(&verified(&root), &request, &ctx, NOW).unwrap();
+    assert_eq!(minted.claims.jti, world.jti);
+    assert_eq!(minted.lineage.jti(), &world.jti);
+    assert_eq!(minted.lineage.scope_at(&root.aud), Some(&root.scope));
 }
 
 #[test]
@@ -1468,10 +1565,11 @@ fn the_call_budget_is_spent_one_mint_at_a_time() {
 // ---------------------------------------------------------------------------
 // What a caller is told.
 
-const ALL_ERRORS: [ExchangeError; 21] = [
+const ALL_ERRORS: [ExchangeError; 22] = [
     ExchangeError::Revoked,
     ExchangeError::WrongTree,
     ExchangeError::LineageMismatch,
+    ExchangeError::JtiReused,
     ExchangeError::TreeEnded,
     ExchangeError::TreeSuspended,
     ExchangeError::ParentExpired,
@@ -1500,6 +1598,7 @@ fn every_refusal_maps_to_one_reason_and_one_oauth_code() {
             E::Revoked => (Reason::Revoked, "invalid_request"),
             E::WrongTree => (Reason::InvalidToken, "invalid_request"),
             E::LineageMismatch => (Reason::InvalidToken, "invalid_request"),
+            E::JtiReused => (Reason::PolicyError, "invalid_request"),
             E::TreeEnded => (Reason::TreeExpired, "invalid_request"),
             E::TreeSuspended => (Reason::TreeSuspended, "invalid_request"),
             E::ParentExpired => (Reason::InvalidToken, "invalid_request"),
@@ -1667,7 +1766,7 @@ proptest! {
         world.taint = TaintView::Known(TaintFlags { untrusted_content, sensitive_data });
         let root = world.root();
         let mut parent = root.clone();
-        let mut lineage = Lineage::root(&root);
+        let mut lineage = Lineage::root(&root).unwrap();
         let mut history = vec![root.clone()];
         let mut now = NOW;
 
@@ -1750,4 +1849,167 @@ proptest! {
             world.tree = minted.tree;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The edges of the lineage record and of the token length.
+
+/// Tool servers spend no hop, so a chain of them reaches `MAX_ACTOR_DEPTH`
+/// with a new audience at every exchange. Each record the mint returns is
+/// stored and read back as the Token Service reads it, and the last one holds
+/// `MAX_LINEAGE_AUDIENCES` entries.
+#[test]
+fn the_deepest_lineage_is_stored_and_read_back_whole() {
+    let tools: Vec<String> = (0..MAX_ACTOR_DEPTH)
+        .map(|i| format!("https://tool-{i}.tools.corp.example/mcp"))
+        .collect();
+    let mut world = World::with_spec(|spec| {
+        spec.lifetime = Some(secs(8 * 3600));
+        for tool in &tools {
+            spec.targets
+                .insert(uri(tool), scope("ledger:read ledger:write"));
+        }
+    });
+    for (i, tool) in tools.iter().enumerate() {
+        let sa = format!("tool-{i}");
+        let workload = Workload {
+            spiffe: spiffe("tools", &sa),
+            entry: BackendName::parse(&sa).unwrap(),
+            pod: PodUid::parse(&format!("{sa}-7d9f")).unwrap(),
+            key: Confirmation::SvidThumbprint(Sha256Digest::from_bytes(
+                [100 + u8::try_from(i).unwrap(); 32],
+            )),
+        };
+        let target = Target {
+            resource: uri(tool),
+            kind: CalleeKind::ToolServer,
+            policy_max: scope("ledger:read ledger:write"),
+            destructive: BTreeSet::new(),
+            high_assurance: false,
+            external_sink: false,
+        };
+        world.registry.insert(uri(tool), (workload, target));
+    }
+
+    let coordinator = world.caller(COORDINATOR, ActorProof::EndpointVouched);
+    let mut token = world
+        .run(
+            &coordinator,
+            &world.root(),
+            &ask(&tools[0], "ledger:read"),
+            NOW,
+        )
+        .unwrap();
+    world.tree = token.tree.clone();
+    for i in 1..MAX_ACTOR_DEPTH {
+        let caller = world.caller(&tools[i - 1], ActorProof::AgentProven);
+        let request = ask(&tools[i], "ledger:read ledger:write");
+        token = world.run_from(&caller, &token, &request, NOW).unwrap();
+        world.tree = token.tree.clone();
+        let stored: Vec<_> = token
+            .lineage
+            .entries()
+            .map(|(audience, scope)| (audience.clone(), scope.clone()))
+            .collect();
+        let read_back = Lineage::new(token.claims.jti.clone(), stored).unwrap();
+        assert_eq!(read_back, token.lineage, "depth {}", i + 1);
+    }
+    assert_eq!(token.claims.act.as_ref().unwrap().depth(), MAX_ACTOR_DEPTH);
+    assert_eq!(token.lineage.len(), MAX_ACTOR_DEPTH + 1);
+
+    // From the end of the chain, the first audience again: wider is a scope
+    // refusal, and the same scope runs into the chain's own limit.
+    let last = world.caller(&tools[MAX_ACTOR_DEPTH - 1], ActorProof::AgentProven);
+    assert_eq!(
+        refused(world.run_from(
+            &last,
+            &token,
+            &ask(&tools[0], "ledger:read ledger:write"),
+            NOW
+        )),
+        ExchangeError::ScopeTooWide
+    );
+    assert_eq!(
+        refused(world.run_from(&last, &token, &ask(&tools[0], "ledger:read"), NOW)),
+        ExchangeError::ChainTooDeep
+    );
+}
+
+/// `exchange` checks the length of the token before it charges the call, and
+/// `sign` checks it again. They must stop at the same byte: a check that is
+/// one byte looser mints claims that `sign` then refuses, after the charge,
+/// and one that is one byte stricter refuses a token every reader accepts.
+/// The chain is the one of `a_token_too_long_for_any_reader_is_never_minted`,
+/// and the resource's path grows a byte at a time.
+#[test]
+fn exchange_and_sign_stop_at_the_same_byte() {
+    let long = |i: usize| {
+        let head = format!("spiffe://prod.corp.example/ns/agents/sa/a{i}-");
+        SpiffeId::parse(&format!("{head}{}", "x".repeat(588 - head.len()))).unwrap()
+    };
+    let far = |n: usize| {
+        uri(&format!(
+            "https://erp-billing.tools.corp.example/{}",
+            "p".repeat(n)
+        ))
+    };
+    let mut last_mint: Option<(usize, DelegationClaims)> = None;
+    let mut first_refusal = None;
+    for n in 1..=1961 {
+        let world = World::with_spec(|spec| {
+            spec.targets.insert(far(n), scope("ledger:read"));
+        });
+        let mut parent = world.root();
+        parent.aud = uri(RECONCILER);
+        parent.act = ActorChain::from_actors((1..MAX_ACTOR_DEPTH).map(long).collect());
+        parent.hops_left = 1;
+        let lineage = own_record(&parent);
+        let parent = verified(&parent);
+        let mut caller = world.caller(RECONCILER, ActorProof::AgentProven);
+        caller.spiffe_id = long(0);
+        let target = Target {
+            resource: far(n),
+            kind: CalleeKind::ToolServer,
+            policy_max: scope("ledger:read"),
+            destructive: BTreeSet::new(),
+            high_assurance: false,
+            external_sink: false,
+        };
+        let ctx = ExchangeContext {
+            issuer: &world.issuer,
+            jti: &world.jti,
+            caller: &caller,
+            audience_identity: Some(&caller.spiffe_id),
+            target: Some(&target),
+            tree: &world.tree,
+            lineage: &lineage,
+            taint: world.taint,
+            revoked: false,
+        };
+        match exchange(&parent, &ask(far(n).as_str(), "ledger:read"), &ctx, NOW) {
+            Ok(minted) => {
+                assert!(first_refusal.is_none(), "a mint after a refusal, at {n}");
+                let token = sign(&minted.claims, &world.issuer, signing_key()).unwrap();
+                assert!(token.len() <= MAX_TOKEN_LEN, "{n}");
+                last_mint = Some((n, minted.claims));
+            }
+            Err(ExchangeError::TokenTooLong) => {
+                first_refusal.get_or_insert(n);
+                // The claims of the last mint, toward this longer resource.
+                let (_, mut claims) = last_mint.clone().unwrap();
+                claims.aud = far(n);
+                assert_eq!(
+                    sign(&claims, &world.issuer, signing_key()),
+                    Err(SigningError::OutOfBounds),
+                    "exchange refused a path of {n} bytes, and sign signs it"
+                );
+            }
+            Err(other) => panic!("a path of {n} bytes: {other:?}"),
+        }
+    }
+    // The last mint is at the limit, to the byte.
+    let (_, claims) = last_mint.unwrap();
+    let token = sign(&claims, &uri(ISSUER), signing_key()).unwrap();
+    assert!(token.len() == MAX_TOKEN_LEN || token.len() == MAX_TOKEN_LEN - 1);
+    assert!(first_refusal.is_some());
 }
