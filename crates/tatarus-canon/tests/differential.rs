@@ -101,10 +101,11 @@ fn integers_beyond_two_to_the_53_are_refused_unless_they_are_the_canonical_spell
             "{text}"
         );
     }
-    // 2^53 itself, and the plain-digit integers that are what the canonical
-    // form of their double says, are one number to every reader: the digits
-    // printed are the digits written, whether the reader keeps integers
-    // exact or reads doubles.
+    // From 2^53 up to 10^21 a number is refused however it is written (V9,
+    // `Range`), including the plain-digit integers that are the canonical
+    // form of their double: the pinned Nexus-Symbiote reader refuses the
+    // canonical form of every number in that band, so a document that held
+    // one could not be read by both.
     for text in [
         "9007199254740992",
         "-9007199254740992",
@@ -112,9 +113,11 @@ fn integers_beyond_two_to_the_53_are_refused_unless_they_are_the_canonical_spell
         "1152921504606847000",
         "100000000000000000000",
     ] {
-        assert_eq!(
-            to_canonical_string(&read(text.as_bytes()).unwrap()),
-            text,
+        assert!(
+            matches!(
+                read(text.as_bytes()),
+                Err(ParseError::NumberOutOfRange { .. })
+            ),
             "{text}"
         );
     }
@@ -150,16 +153,24 @@ fn a_fraction_or_an_exponent_does_not_make_a_different_integer_acceptable() {
             "{text}"
         );
     }
-    // These say exactly what the canonical form of their double says.
+    // These say exactly what the canonical form of their double says, and
+    // are at or above 10^21. The ones that were accepted below it before V9
+    // are refused: `9007199254740992.0`, `1e17`, `1152921504606847000.0`.
+    for text in ["9007199254740992.0", "1e17", "1152921504606847000.0"] {
+        assert!(
+            matches!(
+                read(text.as_bytes()),
+                Err(ParseError::NumberOutOfRange { .. })
+            ),
+            "{text}"
+        );
+    }
     for (text, canonical) in [
-        ("9007199254740992.0", "9007199254740992"),
-        ("1e17", "100000000000000000"),
         ("1E30", "1e+30"),
         ("1e+21", "1e+21"),
         ("1e23", "1e+23"),
         ("1e300", "1e+300"),
         ("1.1805916207174113e+21", "1.1805916207174113e+21"),
-        ("1152921504606847000.0", "1152921504606847000"),
     ] {
         assert_eq!(
             to_canonical_string(&read(text.as_bytes()).unwrap()),
@@ -176,11 +187,6 @@ fn what_is_accepted_is_written_in_a_form_that_is_accepted_and_written_again() {
     // document would have two digests, one for the signer and one for the
     // verifier.
     for text in [
-        "[1e17]",
-        "[100000000000000000]",
-        "[9007199254740992]",
-        "[9007199254740992.0]",
-        "[1152921504606847000]",
         "[1e+21]",
         "[1.1805916207174113e+21]",
         "[1e23]",

@@ -1,12 +1,14 @@
 //! Rebuilding a `tools/list` result for the client.
 //!
 //! The tool server's list is not forwarded. A new result is built from it:
-//! only the tools the caller may see are in it, and only the members of each
-//! tool that the Registry pins are copied (`name`, `title`, `description`,
-//! `inputSchema`, `outputSchema`, `annotations` and `_meta`). `icons`,
-//! `execution` and any member this crate does not know are dropped and
-//! counted, so a tool server cannot add a field to a tool that a pin did not
-//! cover, and a tool that is hidden from a caller is absent and not marked.
+//! only the tools the caller may see are in it, and each of those carries only
+//! the members the Registry pins (`name`, `title`, `description`,
+//! `inputSchema`, `outputSchema`, `annotations` and `_meta`). A visible tool
+//! with any other member (`icons`, `execution` or one this crate does not
+//! know) is refused and the list is not served: the Registry does not register
+//! such a tool and hides it when a server shows it, so one that gets here means
+//! the two disagree. A tool that is hidden from a caller is absent and not
+//! marked, whatever members it carries.
 //!
 //! In the modern era the result carries `ttlMs` and `cacheScope`. The scope
 //! is always `private`: the list depends on who asks. The freshness is the
@@ -25,8 +27,12 @@ use crate::reply::{HttpReply, private, result_reply};
 use crate::revision::Era;
 use crate::wire::{object, put, text, uint};
 
-/// The members of a tool that are copied, in the order they are checked.
-const KEPT_MEMBERS: [&str; 7] = [
+/// The top-level members a served tool may carry, in the order they are
+/// checked. A visible tool with any other member is refused. They are the
+/// members the Registry's pin covers (`COVERED_MEMBERS` in
+/// `tatarus-registry`). The list is public so that a test which links both
+/// crates can compare the two; the gateway does not depend on the Registry.
+pub const SERVED_TOOL_MEMBERS: [&str; 7] = [
     "name",
     "title",
     "description",
@@ -81,7 +87,6 @@ pub struct FilteredToolsList {
     era: Era,
     kept: usize,
     hidden: usize,
-    members_dropped: usize,
 }
 
 impl std::fmt::Debug for FilteredToolsList {
@@ -90,7 +95,6 @@ impl std::fmt::Debug for FilteredToolsList {
             .field("era", &self.era)
             .field("kept", &self.kept)
             .field("hidden", &self.hidden)
-            .field("members_dropped", &self.members_dropped)
             .finish_non_exhaustive()
     }
 }
@@ -112,13 +116,6 @@ impl FilteredToolsList {
     #[must_use]
     pub const fn hidden(&self) -> usize {
         self.hidden
-    }
-
-    /// How many members of the tools that were kept were dropped (`icons`,
-    /// `execution` and unknown members).
-    #[must_use]
-    pub const fn members_dropped(&self) -> usize {
-        self.members_dropped
     }
 
     /// Whether the HTTP reply needs `Cache-Control: private`. True in the
@@ -172,7 +169,6 @@ pub fn filter_tools_list(
     let mut kept = Vec::new();
     let mut seen = BTreeSet::new();
     let mut hidden = 0usize;
-    let mut members_dropped = 0usize;
     for tool in tools {
         let Value::Object(tool) = tool else {
             // A page entry that is not an object cannot be a tool the caller
@@ -191,9 +187,7 @@ pub fn filter_tools_list(
         if !seen.insert(name) {
             return Err(ToolsListError::DuplicateTool);
         }
-        let (rebuilt, dropped) = rebuild_tool(tool)?;
-        members_dropped = members_dropped.saturating_add(dropped);
-        kept.push(Value::Object(rebuilt));
+        kept.push(Value::Object(rebuild_tool(tool)?));
     }
 
     let mut result = Object::new();
@@ -216,7 +210,6 @@ pub fn filter_tools_list(
         era,
         kept: count,
         hidden,
-        members_dropped,
     })
 }
 
@@ -234,10 +227,11 @@ fn ttl_ms(served: &Object) -> Result<u32, ToolsListError> {
     }
 }
 
-/// Copies the pinned members of one tool and counts the ones that are not.
-fn rebuild_tool(tool: &Object) -> Result<(Object, usize), ToolsListError> {
+/// Copies the members of one visible tool, and refuses a tool that has a member
+/// outside [`SERVED_TOOL_MEMBERS`] or a kept member of the wrong type.
+fn rebuild_tool(tool: &Object) -> Result<Object, ToolsListError> {
     let mut rebuilt = Object::new();
-    for member in KEPT_MEMBERS {
+    for member in SERVED_TOOL_MEMBERS {
         let Some(value) = tool.get(member) else {
             continue;
         };
@@ -257,8 +251,12 @@ fn rebuild_tool(tool: &Object) -> Result<(Object, usize), ToolsListError> {
     if !rebuilt.contains_key("name") || !rebuilt.contains_key("inputSchema") {
         return Err(ToolsListError::BadTool);
     }
-    let dropped = tool.len().saturating_sub(rebuilt.len());
-    Ok((rebuilt, dropped))
+    // Every member of the tool was copied, or the tool has one the pin does not
+    // cover, and what a client would see is not what was pinned.
+    if rebuilt.len() != tool.len() {
+        return Err(ToolsListError::BadTool);
+    }
+    Ok(rebuilt)
 }
 
 /// Builds the one-member object `{"tools": []}`, the empty list.
@@ -296,12 +294,17 @@ mod tests {
                 "tools":[
                   {"name":"get_weather","title":"Weather","description":"d",
                    "inputSchema":{"type":"object"},"outputSchema":{"type":"object"},
-                   "annotations":{"readOnlyHint":true},"_meta":{"k":1},
-                   "icons":[{"src":"https://x/i.png"}],"execution":{"taskSupport":"optional"},
-                   "extra":1},
+                   "annotations":{"readOnlyHint":true},"_meta":{"k":1}},
                   {"name":"delete_all","inputSchema":{"type":"object"}}
                 ]}"#,
         )
+    }
+
+    /// A page whose one tool carries `extra` besides a name and a schema.
+    fn served_with(extra: &str) -> Value {
+        value(&format!(
+            r#"{{"tools":[{{"name":"get_weather","inputSchema":{{"type":"object"}},{extra}}}]}}"#
+        ))
     }
 
     fn names(result: &Value) -> Vec<String> {
@@ -330,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn icons_execution_and_unknown_members_are_dropped_and_counted() {
+    fn a_visible_tool_is_served_with_exactly_the_members_the_pin_covers() {
         let list = filter_tools_list(&served(), &visible(&["get_weather"]), Era::Legacy).unwrap();
         let Value::Object(result) = list.result() else {
             panic!()
@@ -354,7 +357,69 @@ mod tests {
                 "title"
             ]
         );
-        assert_eq!(list.members_dropped(), 3);
+    }
+
+    #[test]
+    fn a_visible_tool_with_a_member_the_pin_does_not_cover_is_refused() {
+        // Ledger V11: the member is not trimmed away. A client would see a
+        // definition other than the one that was pinned, so the list is not
+        // served at all.
+        for extra in [
+            r#""icons":[{"src":"https://x/i.png"}]"#,
+            r#""execution":{"taskSupport":"optional"}"#,
+            r#""extra":1"#,
+            r#""icons":null"#,
+            r#""Title":"near miss of a covered name""#,
+        ] {
+            for era in [Era::Legacy, Era::Modern] {
+                assert_eq!(
+                    filter_tools_list(&served_with(extra), &visible(&["get_weather"]), era)
+                        .unwrap_err(),
+                    ToolsListError::BadTool,
+                    "{extra}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_tool_is_not_read_beyond_its_name() {
+        // What a caller may not see is left out whole, whatever it carries, so
+        // one hidden tool with an unsupported member does not fail the page.
+        let page = value(
+            r#"{"tools":[{"name":"a","inputSchema":{}},
+                         {"name":"b","inputSchema":{},"icons":[],"description":null}]}"#,
+        );
+        let list = filter_tools_list(&page, &visible(&["a"]), Era::Legacy).unwrap();
+        assert_eq!(names(list.result()), ["a"]);
+        assert_eq!(list.hidden(), 1);
+    }
+
+    #[test]
+    fn a_present_description_that_is_not_a_string_is_refused() {
+        // Ledger V10, serving boundary: only the inventory fingerprint
+        // reproduces the reference tool's digest for `description: null`. Live
+        // serving refuses a present description that is not a string.
+        for description in ["null", "1", "true", "[]", "{}"] {
+            assert_eq!(
+                filter_tools_list(
+                    &served_with(&format!(r#""description":{description}"#)),
+                    &visible(&["get_weather"]),
+                    Era::Legacy
+                )
+                .unwrap_err(),
+                ToolsListError::BadTool,
+                "{description}"
+            );
+        }
+        assert!(
+            filter_tools_list(
+                &served_with(r#""description":"a string""#),
+                &visible(&["get_weather"]),
+                Era::Legacy
+            )
+            .is_ok()
+        );
     }
 
     #[test]

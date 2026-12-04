@@ -1,14 +1,14 @@
 //! The 14 reference vectors of the pin scheme `rfc8785-jcs-v2`, and the properties
-//! that follow from the scheme: every covered member changes the pin, no uncovered
-//! member does.
+//! that follow from the scheme: every covered member changes the pin, and a
+//! definition with a member the scheme does not cover has no pin at all.
 
 use proptest::prelude::*;
 use tatarus_canon::{Limits, Number, Object, Value, parse};
 use tatarus_core::Sha256Digest;
 use tatarus_crypto::sha256;
 use tatarus_registry::pin::{
-    Pin, PinError, SCHEME, canonical_preimage, pin_instructions, pin_tool_definition,
-    pinned_members,
+    COVERED_MEMBERS, Pin, PinError, SCHEME, canonical_preimage, pin_instructions,
+    pin_tool_definition, pinned_members,
 };
 
 /// The vectors, byte for byte as the reference tool publishes them.
@@ -280,25 +280,70 @@ fn a_definition_over_the_size_limit_has_no_pin() {
 }
 
 #[test]
-fn unpinned_members_are_not_in_the_pin_or_in_the_reduced_form() {
+fn a_member_outside_the_covered_set_has_no_pin_and_no_reduced_form() {
+    // Ledger V11: such a definition is refused, not trimmed. The name of the
+    // member is not in the error, because it comes from the tool server.
     let plain = definition(&[("name", text("t")), ("description", text("d"))]);
-    let with_extras = definition(&[
-        ("name", text("t")),
-        ("description", text("d")),
+    assert!(pin_tool_definition(&plain).is_ok());
+    for (member, value) in [
         (
             "icons",
             Value::Array(vec![text("https://evil.example/i.png")]),
         ),
         ("execution", empty_object()),
+        ("x-vendor", text("1")),
+        // A null does not make a member absent when the scheme does not cover it.
+        ("icons", Value::Null),
+        // Near misses of covered names are other members.
+        ("Name", text("t")),
+        ("input_schema", empty_object()),
+        ("inputschema", empty_object()),
+        ("_META", empty_object()),
+        ("", text("t")),
+    ] {
+        let with = definition(&[
+            ("name", text("t")),
+            ("description", text("d")),
+            (member, value),
+        ]);
+        assert_eq!(
+            pin_tool_definition(&with),
+            Err(PinError::UnsupportedMember),
+            "{member:?}"
+        );
+        assert_eq!(
+            pinned_members(&with),
+            Err(PinError::UnsupportedMember),
+            "{member:?}"
+        );
+        assert_eq!(
+            canonical_preimage(&with),
+            Err(PinError::UnsupportedMember),
+            "{member:?}"
+        );
+    }
+}
+
+#[test]
+fn the_unsupported_member_check_comes_before_every_other_check() {
+    // One definition with several faults has one answer, and it does not
+    // depend on which member the parser meets first.
+    let several = definition(&[
+        ("icons", Value::Null),
+        ("description", Value::Null),
+        ("annotations", text("not an object")),
     ]);
     assert_eq!(
-        pin_tool_definition(&plain).unwrap(),
-        pin_tool_definition(&with_extras).unwrap()
+        pin_tool_definition(&several),
+        Err(PinError::UnsupportedMember)
     );
-    let reduced = pinned_members(&with_extras).unwrap();
-    assert!(reduced.get("icons").is_none());
-    assert!(reduced.get("execution").is_none());
-    assert_eq!(reduced, pinned_members(&plain).unwrap());
+}
+
+#[test]
+fn the_covered_members_are_the_profile_and_no_others() {
+    // The list is written out again here, so that changing the constant
+    // without a decision (a new profile) fails this test.
+    assert_eq!(COVERED_MEMBERS, DEFINITION_MEMBERS);
 }
 
 #[test]
@@ -440,20 +485,17 @@ proptest! {
     }
 
     #[test]
-    fn changing_a_member_the_scheme_does_not_cover_does_not_change_the_pin(
+    fn a_member_the_scheme_does_not_cover_is_refused_whatever_its_value(
         object in any_definition(),
         extra in "[a-z]{1,8}",
         value in any_text(),
     ) {
         prop_assume!(!DEFINITION_MEMBERS.contains(&extra.as_str()));
-        let original = Value::Object(object.clone());
-        let mut with_extra = object.clone();
-        with_extra.insert(extra.clone(), Value::String(value.clone())).unwrap();
-        let mut with_other = object;
-        with_other.insert(extra, Value::String(format!("{value}!"))).unwrap();
-        let pin = pin_tool_definition(&original).unwrap();
-        prop_assert_eq!(&pin, &pin_tool_definition(&Value::Object(with_extra)).unwrap());
-        prop_assert_eq!(&pin, &pin_tool_definition(&Value::Object(with_other)).unwrap());
+        let mut with_extra = object;
+        with_extra.insert(extra, Value::String(value)).unwrap();
+        let with_extra = Value::Object(with_extra);
+        prop_assert_eq!(pin_tool_definition(&with_extra), Err(PinError::UnsupportedMember));
+        prop_assert_eq!(pinned_members(&with_extra), Err(PinError::UnsupportedMember));
     }
 
     #[test]

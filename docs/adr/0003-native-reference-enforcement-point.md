@@ -1,6 +1,9 @@
 # 0003. A native reference enforcement point with the Engine in process
 
-Status: Accepted. **Deviation** from the specification.
+Status: Accepted. **Deviation** from the specification. Superseded in part by
+[0018](0018-the-decision-path-is-a-library.md): the native reverse proxy is no
+longer the decision; the Engine as a library with a request-in, decision-out
+interface is.
 
 ## Context
 

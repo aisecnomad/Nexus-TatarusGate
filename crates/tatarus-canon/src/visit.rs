@@ -20,6 +20,15 @@ use crate::value::Value;
 /// spelling of a number can no longer change how it is treated.
 const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
 
+/// 10^21. A number of 2^53 or more in magnitude and below this is refused
+/// whatever its spelling (V9, `Range`). The canonical form of such a number
+/// is plain digits, and the ledger reports that the Nexus-Symbiote reader
+/// refuses plain digits from 2^53 up (not checked against its code here).
+/// Refusing the whole band here means that no document this crate accepts
+/// depends on how a reader treats those digits, and that the canonical
+/// output of an accepted document reads back unchanged.
+const TEN_POW_21: f64 = 1e21;
+
 /// The longest spelling, in characters, that a number of 2^53 or more in
 /// magnitude may have. The canonical spelling of such a double has at most 24
 /// characters, so a longer literal that still means the same is padded (a
@@ -229,6 +238,9 @@ impl<'a> Session<'a> {
         let Some(x) = as_double.filter(|_| confirmed) else {
             return Err(self.fail(Failure::TokenMismatch));
         };
+        if x.abs() < TEN_POW_21 {
+            return Err(self.fail(Failure::NumberOutOfRange));
+        }
         let number = self.finite(x)?;
         let mut buffer = ryu_js::Buffer::new();
         let canonical = number.canonical_text(&mut buffer);

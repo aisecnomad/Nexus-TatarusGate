@@ -21,6 +21,10 @@ thiserror.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+# The gateway's tools/list filter keeps its own list of the members a tool may
+# carry. tests/suite/gateway_agreement.rs links both crates to check the two
+# lists agree. Nothing outside tests depends on it.
+tatarus-mcp = { path = "../tatarus-mcp" }
 
 [lints]
 workspace = true
