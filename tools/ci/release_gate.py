@@ -72,15 +72,14 @@ class LockError(ValueError):
 def read_lock(path: Path) -> dict[str, str]:
     """Parse ``KEY=VALUE`` lines; comments and blank lines are ignored.
 
-    The workflow also ``source``s this file, so bash reads it as code while this
-    reads it as data. A blank is therefore a space or a tab and a line break is
-    a line feed, as for bash: str.strip() and str.splitlines() also count
-    U+00A0, U+2028 and other Unicode characters, so a line that starts with one
-    and then ``#`` would be a comment here and a command there. For the same
-    reason every other line must be an assignment that bash cannot read
-    differently (``LOCK_LINE_RE``), and only the pinned names may be set, so
-    the file cannot set PATH, BASH_ENV or any other variable a later command
-    reads.
+    The workflow reads this file with ``read_lock.sh``, and a reader of the diff
+    reads it as bash would, so the rules are bash's: a blank is a space or a
+    tab and a line break is a line feed. str.strip() and str.splitlines() also
+    count U+00A0, U+2028 and other Unicode characters, so a line that starts
+    with one and then ``#`` would be a comment here and not to bash. Every
+    other line must be an assignment that bash cannot read differently
+    (``LOCK_LINE_RE``), and only the pinned names may be set. The two readers
+    are checked against each other in ``tests/test_read_lock.py``.
     """
     values: dict[str, str] = {}
     try:

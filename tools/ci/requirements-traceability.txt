@@ -1,0 +1,12 @@
+# Installed by the `traceability` lane of Verified CI.
+# Every line carries the sha256 of the exact distribution files that may be
+# installed (pip --require-hashes --only-binary=:all:). Update the hashes
+# together with the version. The two hashes are the CPython 3.12 and 3.13
+# manylinux x86_64 wheels, computed with `pip hash` on the downloaded files;
+# the lane pins Python 3.12, and the second hash lets a 3.13 interpreter run
+# the same checks locally.
+#
+# PyYAML: the register, the component map and evidence.yaml are YAML.
+pyyaml==6.0.3 \
+    --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc \
+    --hash=sha256:0f29edc409a6392443abf94b9cf89ce99889a1dd5376d94316ae5145dfedd5d6

@@ -54,6 +54,11 @@ through the ingress verifier. The untrusted signer case supplies
 `fixture_signer_public_key_pem` for fixture signature verification. The ingress
 verifier uses the issuer pin.
 
+The Rust workspace also verifies each accepted token against the pinned issuer
+and decodes its signed `jti`, `txn` and `sub` with the kernel's identifier types.
+The reference corpus uses a canonical lowercase UUID for `jti` and a `del-`
+prefix followed by a canonical lowercase UUID for `txn`.
+
 The conformance package follows the repository's MIT licence.
 
 The architecture's Control matrix and Configuration reference were not in the
