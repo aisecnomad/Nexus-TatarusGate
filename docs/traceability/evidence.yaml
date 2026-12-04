@@ -1,0 +1,144 @@
+# Which named tests show something about which requirement of the register.
+#
+# Read docs/traceability/README.md before adding an entry. The rules:
+#
+#   * One entry per requirement. List every test for it in that one entry.
+#   * `covers: full` means the tests show the whole statement as written. `partial` means they show
+#     part of it, and `not_shown` says which part. When in doubt, it is partial.
+#   * `shows` and `not_shown` are written from reading the test bodies, not their names.
+#   * A test is `<package>::<target>::<path>`: `lib` for tests inside src/, otherwise the file (or the
+#     directory with a main.rs) under tests/; the path is what `cargo test -- --list` prints.
+#   * Entries are in register order. tools/traceability/evidence.py --check enforces the form and
+#     that every test exists; --run runs them.
+#   * No entry here is "qualified": the ledger reserves that word for a control that a second session
+#     has reproduced on the same commit.
+
+schema_version: 1
+branch: claude/confident-mayer-zdjd86
+
+evidence:
+  - requirement: LIFE-037
+    covers: partial
+    tests:
+      - tatarus-mcp::lib::jsonrpc::tests::duplicate_members_are_refused_at_every_depth
+    shows: >
+      The strict JSON-RPC parser of the MCP crate refuses a request in which an object has the same
+      member twice, at the top level and inside params, including when the second spelling hides behind
+      a \u escape (`"method"` is `method`). The error is `NotStrictJson`.
+    not_shown: >
+      Gate 4. The Engine is built to the level of its primitives only; there is no gate sequence that
+      calls this parser. The test shows the parser the Engine will call, not the Engine.
+
+  - requirement: DEL-084
+    covers: partial
+    tests:
+      - tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads
+      - tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count
+      - tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either
+    shows: >
+      A Registry file loads only when two signers who hold the registry-reviewer role have signed its
+      canonical bytes; one signer, or a second signer without the role, is refused with
+      `InsufficientSigners`. The agents of the test file carry a `stateIsolation` value and the digest of
+      the loaded registry is the SHA-256 of the file's canonical bytes, so the signature is over a
+      payload that contains the agent entries.
+    not_shown: >
+      That `stateIsolation` specifically is in the signed bytes: no test changes only that member and
+      sees the signature fail. The signing page that shows the two reviewers the declaration and the
+      entry's grants is not built.
+
+  - requirement: APR-079
+    covers: full
+    tests:
+      - tatarus-registry::suite::validation::a_tool_in_a_class_that_needs_a_preview_must_state_one
+      - tatarus-registry::suite::validation::a_preview_is_stated_by_a_preview_tool_or_by_a_declaration
+      - tatarus-registry::suite::validation::a_tool_that_records_no_class_is_in_every_class_and_must_state_a_preview
+      - tatarus-registry::suite::validation::the_other_classes_need_no_preview
+      - tatarus-registry::suite::validation::a_tool_that_names_a_preview_tool_and_declares_none_is_refused
+      - tatarus-registry::suite::validation::a_preview_or_status_tool_that_is_not_read_only_is_refused
+      - tatarus-registry::suite::load::a_file_that_fails_validation_does_not_advance_the_version
+    shows: >
+      For each of the production database, production filesystem and financial transaction classes, a
+      tool that states no preview is refused with `PreviewNotStated`, and it is accepted when it names a
+      read-only `previewTool`, or sets `previewSupported` to true (the server implements
+      x-tatarus-preview), or sets it to false. A tool that records no class counts as being in every
+      class, so it must state one. The three other classes need none. Naming a preview tool while
+      declaring none is a contradiction and is refused; a preview tool that is not read-only is refused,
+      including one that records no effect. A file that fails validation is not loaded.
+
+  - requirement: MED-052
+    covers: partial
+    tests:
+      - tatarus-mcp::lib::jsonrpc::tests::duplicate_members_are_refused_at_every_depth
+    shows: >
+      As LIFE-037: the parser refuses a body with a repeated member at every depth, including a repeat
+      hidden behind an escape.
+    not_shown: >
+      The Engine and the PEP, which are the components the requirement names, are built to the level of
+      primitives. No request reaches this parser through either of them.
+
+  - requirement: MED-068
+    covers: partial
+    tests:
+      - tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_canonical_string
+      - tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest
+      - tatarus-registry::suite::pin_vectors::changing_any_covered_member_changes_the_pin
+      - tatarus-registry::suite::pin_vectors::changing_a_member_the_scheme_does_not_cover_does_not_change_the_pin
+      - tatarus-registry::suite::pin_vectors::the_pin_does_not_depend_on_the_order_the_members_were_inserted_in
+    shows: >
+      `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from
+      `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It
+      reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one
+      of those seven members changes the pin; changing a member the scheme does not cover does not; the
+      order the members were inserted in does not.
+    not_shown: >
+      That the Engine computes the pin over the descriptor a model can actually see: the Engine and the
+      AgentBOM compiler are not built. The fourteen vectors are the reference tool's published file as
+      this repository holds it; no test runs the reference tool.
+
+  - requirement: MED-070
+    covers: partial
+    tests:
+      - tatarus-registry::suite::pin_vectors::there_are_fourteen_vectors_with_distinct_ids
+      - tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest
+      - tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current
+      - tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right
+    shows: >
+      The scheme is named `rfc8785-jcs-v2`, every pin the Registry produces carries that name, and the
+      digests equal the 14 vectors of the reference tool's file. A pin in any other scheme is never
+      current, and the Registry refuses it even when its digest is right.
+    not_shown: >
+      That one digest serves both the pin and an AgentBOM: the AgentBOM compiler is not built. The
+      match with the reference tool is a match with its published vectors, not with a run of the tool.
+
+  - requirement: SUP-022
+    covers: partial
+    tests:
+      - tatarus-registry::suite::load::a_lower_version_is_refused_and_the_same_file_again_is_accepted
+      - tatarus-registry::suite::load::another_file_with_the_same_version_is_refused
+      - tatarus-registry::suite::load::a_file_that_fails_validation_does_not_advance_the_version
+      - tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either
+    shows: >
+      The Registry file carries a version. A file with a lower version than the highest accepted is
+      refused (`Rollback`), a different file at the same version is refused (`ConflictingDigest`), a
+      higher one is accepted, and a file that fails validation, or has too few signatures, does not
+      advance the recorded version. Grants are members of the entries of the file (read in the source,
+      not tested), so a new set of grants arrives only in a file with a higher version.
+    not_shown: >
+      A version per entry: there is one version for the whole file, under one scope. The same file read
+      again at its own version is accepted, on purpose, so that a restart works; "never repeats" holds
+      for different content only.
+
+  - requirement: RMP-161
+    covers: partial
+    tests:
+      - tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads
+      - tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count
+      - tatarus-registry::suite::load::three_reviewers_are_accepted_too
+    shows: >
+      The code requires two signatures from signers who hold the registry-reviewer role before a
+      Registry file loads; a third is accepted.
+    not_shown: >
+      That no AgentBOM stands behind the entry: nothing in the loader asks for one (a search finds the
+      word only in `pin.rs`), but an absence is not a test. That the two signers are two different
+      people who each reviewed the entry: a signature is a key, and the test world assigns the roles. The process (who reviews, what they look at, the release it
+      ends in) is not something a test can show.

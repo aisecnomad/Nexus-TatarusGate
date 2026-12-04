@@ -151,12 +151,13 @@ adopt it or the ledger records the differences as accepted.
 
 ## Traceability
 
-No requirement is marked implemented or verified: no code or document refers to a requirement ID yet.
-What exists is an upper bound ([coverage](../traceability/coverage.md), generated from a hand-kept
+No requirement is marked implemented or verified. [Evidence](../traceability/evidence.md) exists for 8
+requirements, by name of test and with what the test does not show; none is qualified. What exists beyond
+that is an upper bound ([coverage](../traceability/coverage.md), generated from a hand-kept
 [component map](../traceability/component-code.yaml)). Of the 3,889 requirements, 2,290 (1,442 of the 2,757
 security-critical ones) name a component that has no code on any branch, so no branch can meet them yet.
 The other 1,599 could be met by code that exists, and they are the candidates for requirement-level
-evidence (a named, passing test), which is the next layer and is not built.
+evidence (a named, passing test), of which 8 have an entry so far.
 
 ## What is built
 
