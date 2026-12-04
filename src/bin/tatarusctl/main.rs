@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -198,14 +198,14 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-async fn subscribe(dir: &Path) -> Result<BufReader<UnixStream>> {
-    let mut io = BufReader::new(UnixStream::connect(transport::socket_path(dir, false)).await?);
-    transport::write(io.get_mut(), &Subscribe { after: 0 }).await?;
+async fn subscribe(dir: &Path, head: &Head) -> Result<BufReader<UnixStream>> {
+    let mut io = BufReader::new(transport::connect(dir, false).await?);
+    transport::write(io.get_mut(), &Subscribe::from(head)).await?;
     Ok(io)
 }
 
 async fn capture_checkpoint(dir: &Path, mut replica: Replica) -> Result<Head> {
-    let mut io = subscribe(dir).await?;
+    let mut io = subscribe(dir, replica.head()).await?;
     loop {
         match transport::read(&mut io).await? {
             Frame::Entry(entry) => replica.apply_entry(&entry)?,
@@ -230,37 +230,55 @@ async fn watch(
     checkpoint: Option<Head>,
 ) -> Result<()> {
     let mut replica = Replica::with_checkpoint(cluster, key, checkpoint)?;
-    let mut io = subscribe(dir).await?;
     let mut previous = None;
+    loop {
+        let error = watch_stream(dir, &mut replica, &selector, &mut previous).await;
+        replica.require_fresh_heartbeat();
+        report_status(&replica, &selector, &mut previous);
+        if let Err(error) = error {
+            eprintln!("revocation stream disconnected: {error}");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn watch_stream(
+    dir: &Path,
+    replica: &mut Replica,
+    selector: &Selector,
+    previous: &mut Option<&'static str>,
+) -> Result<()> {
+    let mut io = subscribe(dir, replica.head()).await?;
     loop {
         match transport::read(&mut io).await? {
             Frame::Entry(entry) => replica.apply_entry(&entry)?,
             Frame::Heartbeat(heartbeat) => {
-                // Keep the known kills and wait for a usable signed heartbeat.
-                if let Err(error) = replica.apply_heartbeat(&heartbeat, unix_ms()?, Instant::now())
-                {
-                    eprintln!("heartbeat rejected: {error}");
-                }
+                replica.apply_heartbeat(&heartbeat, unix_ms()?, Instant::now())?;
             }
+            Frame::Rejected => bail!("authority rejected the verified resume head"),
             _ => bail!("unexpected message on subscription"),
         }
-        let status = match replica.check(
-            std::slice::from_ref(&selector),
-            Operation::HighImpact,
-            true,
-            Instant::now(),
-        ) {
-            Ok(()) => "clear",
-            Err(Block::Revoked) => "revoked",
-            Err(Block::Unavailable) => "unavailable",
-        };
-        if previous != Some(status) {
-            println!(
-                "{}",
-                serde_json::json!({ "status": status, "head": replica.head() })
-            );
-            previous = Some(status);
-        }
+        report_status(replica, selector, previous);
+    }
+}
+
+fn report_status(replica: &Replica, selector: &Selector, previous: &mut Option<&'static str>) {
+    let status = match replica.check(
+        std::slice::from_ref(selector),
+        Operation::HighImpact,
+        true,
+        Instant::now(),
+    ) {
+        Ok(()) => "clear",
+        Err(Block::Revoked) => "revoked",
+        Err(Block::Unavailable) => "unavailable",
+    };
+    if *previous != Some(status) {
+        println!(
+            "{}",
+            serde_json::json!({ "status": status, "head": replica.head() })
+        );
+        *previous = Some(status);
     }
 }
 
@@ -302,8 +320,7 @@ async fn main() -> Result<()> {
             owner,
             reason_code,
         } => {
-            let mut io =
-                BufReader::new(UnixStream::connect(transport::socket_path(&dir, true)).await?);
+            let mut io = BufReader::new(transport::connect(&dir, true).await?);
             transport::write(
                 io.get_mut(),
                 &Kill {

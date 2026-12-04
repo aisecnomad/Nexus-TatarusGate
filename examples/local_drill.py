@@ -1,10 +1,11 @@
-"""Exercise live revocation, authority restart, and receipt verification."""
+"""Exercise live revocation, subscriber recovery, and receipt verification."""
 
 import argparse
 import contextlib
 import json
 import pathlib
 import queue
+import socket
 import subprocess
 import tempfile
 import threading
@@ -17,6 +18,7 @@ def run_drill(binary, directory):
     secret = directory / "revocation.key"
     public = directory / "revocation.pub"
     target = ["--tenant", "drill", "--kind", "transaction", "--value", "txn-1"]
+    next_target = [*target[:-1], "txn-2"]
     socket_dir = ["--dir", str(directory)]
     checkpoint = directory / "revocation-checkpoint.json"
 
@@ -41,8 +43,8 @@ def run_drill(binary, directory):
                     child.wait(timeout=3)
 
     @contextlib.contextmanager
-    def authority(*options):
-        with process("serve", *socket_dir, "--journal", journal, "--key", secret,
+    def authority(*options, journal_path=journal):
+        with process("serve", *socket_dir, "--journal", journal_path, "--key", secret,
                      "--cluster", "local", *options) as child:
             deadline = time.monotonic() + 5
             sockets = [directory / name for name in ("subscribe.sock", "operator.sock")]
@@ -55,9 +57,9 @@ def run_drill(binary, directory):
             path.unlink(missing_ok=True)
 
     @contextlib.contextmanager
-    def watch(*options):
+    def watch(*options, watched=target):
         with process("watch", *socket_dir, "--key", public, "--cluster", "local",
-                     *target, *options) as child:
+                     *watched, *options) as child:
             events = queue.Queue()
 
             def collect():
@@ -115,6 +117,40 @@ def run_drill(binary, directory):
     assert failed.returncode != 0 and "retained revocation checkpoint" in failed.stderr
     assert not (directory / "subscribe.sock").exists()
 
+    # Keep one subscriber alive across transport loss, rollback, and recovery.
+    with contextlib.ExitStack() as subscribers:
+        with authority("--checkpoint", checkpoint):
+            observer = subscribers.enter_context(watch(watched=next_target))
+            expect(observer, "unavailable")
+            _, head = expect(observer, "clear")
+            assert head == expected
+        _, head = expect(observer, "unavailable")
+        assert head == expected
+
+        with authority(journal_path=rolled_back):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(3)
+                client.connect(str(directory / "subscribe.sock"))
+                resume = {"after": expected["sequence"], "after_hash": expected["hash"]}
+                client.sendall((json.dumps(resume) + "\n").encode())
+                with client.makefile() as frames:
+                    assert json.loads(frames.readline())["type"] == "rejected"
+            try:
+                _, event = observer.get(timeout=1.5)
+            except queue.Empty:
+                pass
+            else:
+                raise AssertionError(f"subscriber changed status after rollback: {event}")
+
+        with authority("--checkpoint", checkpoint):
+            _, head = expect(observer, "clear")
+            assert head == expected
+            second_kill = json.loads(run(
+                "kill", *socket_dir, *next_target, "--owner", "local-drill", "--reason-code", "drill"
+            ))
+            _, head = expect(observer, "revoked")
+            assert head == {"sequence": expected["sequence"] + 1, "hash": second_kill["hash"]}
+
     audit_secret = directory / "audit.key"
     audit_public = directory / "audit.pub"
     run("init-key", "--secret", audit_secret, "--public", audit_public)
@@ -135,7 +171,7 @@ def run_drill(binary, directory):
     verified = run("receipt-verify", "--spool", spool, "--node", "node-1",
                    "--key", audit_public, "--expected-head", head_path)
     assert json.loads(verified) == json.loads(head_path.read_text())
-    print("Restart replay, rollback refusal, and signed receipt verification passed.")
+    print("Restart replay, rollback refusal, subscriber recovery, and receipt verification passed.")
 
 
 if __name__ == "__main__":

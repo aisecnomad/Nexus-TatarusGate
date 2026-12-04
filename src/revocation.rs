@@ -115,6 +115,16 @@ pub struct Authority {
     revoked: HashSet<Selector>,
 }
 
+fn contains_head(entries: &[Record<Kill>], head: &Head) -> bool {
+    if head.sequence == 0 {
+        return head.hash.is_none();
+    }
+    usize::try_from(head.sequence - 1)
+        .ok()
+        .and_then(|index| entries.get(index))
+        .is_some_and(|entry| head.hash.as_ref() == Some(&entry.hash))
+}
+
 impl Authority {
     /// Provision an empty journal once. Restart always requires an existing journal.
     pub fn initialize(path: &Path) -> Result<()> {
@@ -157,9 +167,8 @@ impl Authority {
             Kill::validate,
         )?;
         if let Some(checkpoint) = checkpoint {
-            let index = usize::try_from(checkpoint.sequence - 1)?;
             ensure!(
-                entries.get(index).map(|entry| entry.hash.as_str()) == checkpoint.hash.as_deref(),
+                contains_head(&entries, checkpoint),
                 "journal does not include the retained revocation checkpoint"
             );
         }
@@ -192,6 +201,11 @@ impl Authority {
         self.revoked.insert(record.body.payload.selector.clone());
         self.entries.push(record.clone());
         Ok(record)
+    }
+
+    /// A subscriber can resume only from the same verified journal history.
+    pub fn can_resume(&self, head: &Head) -> bool {
+        contains_head(&self.entries, head)
     }
 
     /// The cursor is the number of records already verified by the subscriber.
@@ -297,6 +311,11 @@ impl Replica {
 
     pub fn head(&self) -> &Head {
         &self.head
+    }
+
+    /// Suspend freshness on transport loss without discarding verified kills or replay state.
+    pub fn require_fresh_heartbeat(&mut self) {
+        self.accepted = None;
     }
 
     pub fn apply_entry(&mut self, record: &Record<Kill>) -> Result<()> {

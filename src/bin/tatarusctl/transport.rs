@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use nexus_tatarusgate::revocation::{Authority, Heartbeat, Kill, Record, unix_ms};
+use nexus_tatarusgate::revocation::{Authority, Head, Heartbeat, Kill, Record, unix_ms};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -21,6 +21,16 @@ const IO_TIMEOUT: Duration = Duration::from_secs(3);
 #[serde(deny_unknown_fields)]
 pub struct Subscribe {
     pub after: u64,
+    pub after_hash: Option<String>,
+}
+
+impl From<&Head> for Subscribe {
+    fn from(head: &Head) -> Self {
+        Self {
+            after: head.sequence,
+            after_hash: head.hash.clone(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,6 +53,13 @@ pub fn socket_path(dir: &Path, operator: bool) -> PathBuf {
     } else {
         "subscribe.sock"
     })
+}
+
+pub async fn connect(dir: &Path, operator: bool) -> Result<UnixStream> {
+    timeout(IO_TIMEOUT, UnixStream::connect(socket_path(dir, operator)))
+        .await
+        .context("socket connection timed out")?
+        .context("cannot connect to revocation authority")
 }
 
 struct Listener {
@@ -162,7 +179,26 @@ async fn subscribe(
     mut updates: watch::Receiver<()>,
 ) -> Result<()> {
     let mut io = BufReader::new(stream);
-    let Subscribe { after: mut cursor } = read(&mut io).await?;
+    let Subscribe {
+        after: mut cursor,
+        after_hash,
+    } = read(&mut io).await?;
+    let can_resume = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let state = state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("authority state unavailable"))?;
+            Ok::<_, anyhow::Error>(state.can_resume(&Head {
+                sequence: cursor,
+                hash: after_hash,
+            }))
+        })
+        .await??
+    };
+    if !can_resume {
+        return write(io.get_mut(), &Frame::Rejected).await;
+    }
     let mut timer = interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     timer.tick().await;

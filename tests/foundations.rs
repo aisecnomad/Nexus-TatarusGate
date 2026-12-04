@@ -97,6 +97,16 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
 
     let recovered =
         Authority::open_with_checkpoint(&journal, "cluster-a", key.clone(), Some(&checkpoint))?;
+    assert!(recovered.can_resume(&Head::default()));
+    assert!(recovered.can_resume(&checkpoint));
+    assert!(!recovered.can_resume(&Head {
+        sequence: checkpoint.sequence,
+        hash: None,
+    }));
+    assert!(!recovered.can_resume(&Head {
+        sequence: 0,
+        hash: checkpoint.hash.clone(),
+    }));
     let mut replica = Replica::with_checkpoint("cluster-a", public, Some(checkpoint.clone()))?;
     let now = Instant::now();
     for cursor in 0..3 {
@@ -113,6 +123,26 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
         ),
         Err(Block::Revoked)
     );
+    let known_head = replica.head().clone();
+    replica.require_fresh_heartbeat();
+    assert_eq!(replica.head(), &known_head);
+    assert_eq!(replica.freshness(now), Freshness::Unverified);
+    assert_eq!(
+        replica.check(
+            std::slice::from_ref(&target),
+            Operation::HighImpact,
+            true,
+            now
+        ),
+        Err(Block::Revoked)
+    );
+    assert!(
+        replica
+            .apply_heartbeat(&recovered.heartbeat(TIME)?, TIME, now)
+            .is_err()
+    );
+    replica.apply_heartbeat(&recovered.heartbeat(TIME + 1)?, TIME + 1, now)?;
+    assert_eq!(replica.freshness(now), Freshness::Fresh);
 
     // Restore a fully valid signed prefix and emulate an authority without the checkpoint.
     fs::write(&fork, prefix)?;
@@ -121,6 +151,7 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
             .is_err()
     );
     let mut rolled_back = Authority::open(&fork, "cluster-a", key.clone())?;
+    assert!(!rolled_back.can_resume(&checkpoint));
     let mut guarded = Replica::with_checkpoint("cluster-a", public, Some(checkpoint.clone()))?;
     guarded.apply_entry(&first)?;
     assert!(
@@ -150,6 +181,7 @@ fn checkpoint_refuses_signed_rollback_and_rewrite() -> Result<()> {
     // A competing entry made with the same key at the same sequence also fails.
     let replacement = rolled_back.kill(kill(selector("finance", Kind::User, "replacement")))?;
     assert_eq!(replacement.body.sequence, checkpoint.sequence);
+    assert!(!rolled_back.can_resume(&checkpoint));
     assert!(guarded.apply_entry(&replacement).is_err());
     assert_eq!(guarded.head().sequence, 1);
     assert!(

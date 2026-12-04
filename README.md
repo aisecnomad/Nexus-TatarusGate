@@ -6,7 +6,7 @@ Nexus TatarusGate is an open-source security gateway project for AI agents. Its 
 
 ## Run the local drill
 
-Install Rust with rustup and Python 3.11 or newer. The checkout pins Rust 1.92.0.
+Install Rust with rustup and Python 3.11 or newer. The checkout pins Rust 1.100.0, matching agentgateway v1.8.1.
 
 ```bash
 cargo build --locked
