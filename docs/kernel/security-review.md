@@ -8,15 +8,15 @@ not cover the services, the gateway or the control plane, because this branch
 does not contain them. Where this page and the code disagree, the code is
 right: fix the page.
 
-**Verdict for the kernel crates: ship with two conditions.** Nothing found
-lets untrusted input bypass a decision, leak a key or exhaust a process in the
-code that exists. The conditions are about what surrounds the code. First, a
-dependency gate must run in CI, because today nothing fails when a dependency
-is yanked, a licence changes or a second cryptography provider is switched on
-(finding 1). Second, the HTTP/2 flood limits must be set in this code and
-tested, not inherited from a library default (finding 3: done on this branch
-after the first version of this page, see below). Neither blocks merging the
-crates; both should be done before a service is built on them.
+**Verdict for the kernel crates: ship.** Nothing found lets untrusted input
+bypass a decision, leak a key or exhaust a process in the code that exists.
+The first version of this page set two conditions, and both are met on this
+branch: a dependency gate (finding 1, with its workflow, which has not yet run
+on GitHub) and HTTP/2 flood limits that are set in this code and tested
+(finding 3). A third finding, added later, is also closed: the JWS primitive
+did not check the header's `alg` (finding 8). What remains is outside the
+crates: nothing calls the new verifier yet, and the services and the gateway
+that would are not built here.
 
 How the evidence is labelled: **verified** means a command was run in this
 container and its output read; **read** means the source was read and nothing
@@ -25,7 +25,7 @@ was run; **inferred** means a conclusion drawn from the two. Dates are
 
 ## Findings, most important first
 
-**[Medium | High] 1. No dependency gate runs on this branch**
+**[Medium | High] 1. No dependency gate ran on this branch (closed here)**
 - Where: the workspace root. There is no `deny.toml` on this branch and no
   advisory, licence or source check in `.github/workflows/rust-workspace.yml`.
   The branch of `zealous-bardeen` carries a `deny.toml` and a `supply-chain`
@@ -51,6 +51,21 @@ was run; **inferred** means a conclusion drawn from the two. Dates are
   an unchanged lockfile breaks no pull request.
 - Verify: the second run above is the test. In CI, `cargo deny --locked check`
   must pass on `main` and fail on a branch that enables the feature.
+- Done: `deny.toml` is byte-identical to the one on `zealous-bardeen`'s branch
+  at `5615a39`, which already carries the ban list below, so the two merge
+  without a conflict. `.github/workflows/supply-chain.yml` runs
+  `cargo deny --locked --all-features check advisories bans licenses sources`
+  when a manifest, the lockfile or the policy changes, and every Monday. The
+  tool is built from crates.io at `--version 0.22.3 --locked`, and the job uses
+  no third-party action. Verified here with cargo-deny 0.22.3: on this tree,
+  `advisories ok, bans ok, licenses ok, sources ok`, with the same three
+  duplicate-version warnings; on a scratch copy in which `rustls-webpki` was
+  given its `ring` feature, `error[banned]: crate 'ring = 0.17.14' is
+  explicitly banned` and `bans FAILED`. Not verified: that the workflow runs
+  on GitHub. The weekly run starts only once the file is on the default
+  branch. cargo-deny is pinned by version, not by hash, so a yanked or
+  replaced release would change what runs; I judged that cheaper than an
+  action whose commit I cannot check from this session.
 - Maps to: OWASP LLM03 (supply chain), CWE-1104 (unmaintained components),
   CWE-829.
 
@@ -78,7 +93,7 @@ crate = "reqwest"
 reason = "brings its own TLS, proxy and redirect behaviour; use tatarus-net"
 ```
 
-**[Low | High] 2. `ring` is in `Cargo.lock` though nothing compiles it**
+**[Low | High] 2. `ring` is in `Cargo.lock` though nothing compiles it (guarded here)**
 - Where: `Cargo.lock`, as a dependency of `rustls-webpki`.
 - Attack: none today. `rustls-webpki` lists `ring` as an optional dependency,
   and Cargo records optional dependencies in the lockfile whether or not a
@@ -208,6 +223,41 @@ reason = "brings its own TLS, proxy and redirect behaviour; use tatarus-net"
 - Fix: whoever renders an approval must show the ASCII form.
 - Maps to: CWE-1007.
 
+**[Medium | High] 8. The JWS primitive did not check the header's `alg` (closed here)**
+- Where: `tatarus_crypto::jws::verify_compact`. Its documentation told the
+  caller to check that the header names the key's algorithm. Nothing on this
+  branch did, and `DEL-012` says a token whose header names another algorithm,
+  a symmetric algorithm or `none` is refused.
+- Attack: the algorithm cannot be confused. The key's own algorithm is the
+  only one tried, and the module has no MAC and no unsigned mode. What was
+  possible is a disagreement: a token that is genuinely signed and whose header
+  says `none`, `HS256` or another key's algorithm verified here, while any
+  verifier that honours the header refuses it, or the reverse. An outsider
+  cannot start this, because it takes a signing key; a signer that is
+  compromised or too trusting can. A header with a repeated `alg` is worse: a
+  parser that keeps the first member and one that keeps the last check
+  different algorithms.
+- Evidence (verified): a test signs a token with the header `{"alg":"none"}`
+  under an ES256 key; `verify_compact` accepts it. Six single-edit mutants of the
+  new verifier (no `alg` comparison, `crit` ignored, a repeated `alg` allowed,
+  a case-insensitive comparison, the header decided before the signature, and
+  Ed25519 accepting `ES256`) each fail a named test.
+- Fix (done): `verify_compact_pinned` checks the signature first, and only then
+  reads the authenticated header. It requires one `alg`, as a string, spelled
+  as JOSE spells the key's algorithm (`ES256`; `EdDSA` or `Ed25519`),
+  refuses a repeated `alg` or `crit` however it is written, including with a
+  `\u` escape, and refuses any `crit`, because this module understands no
+  extension (RFC 7515 section 4.1.11). `verify_compact` is unchanged, so no
+  other branch breaks.
+- Structural fix, not done: make `verify_compact` crate-private once its
+  callers have moved. `tatarus-token` on `zealous-bardeen`'s branch calls it
+  and makes its own check (`AlgNotPinned`, `AlgRefused`), so removing it now
+  would break that branch. Residual risk until then: a caller that picks the
+  unpinned function gets the gap back.
+- Verify: `cargo test -p tatarus-crypto --lib jws`; the seven tests are listed
+  under `DEL-012` in `docs/traceability/evidence.md`.
+- Maps to: CWE-347; RFC 8725 section 3.1.
+
 ## Examined, and nothing found
 
 Each line says how far the check went. None is a proof.
@@ -236,6 +286,8 @@ Each line says how far the check went. None is a proof.
   undisclosed flaw. The code of the 192 third-party packages was not read.
 - Nothing here is a reproducible-build check, a signature check on the
   dependencies or a check of the toolchain's own provenance.
+- The supply-chain workflow has not run on GitHub. It was run here as a
+  command, not as a job.
 - The scans in the table are heuristics over source text. They show where to
   look, and they do not prove that a pattern is absent.
 
@@ -243,10 +295,11 @@ Each line says how far the check went. None is a proof.
 
 ```bash
 cargo install cargo-deny --locked          # 0.22.3 was used
-cargo deny --locked check                  # with the policy of finding 1
+cargo deny --locked --all-features check advisories bans licenses sources   # deny.toml
 cargo tree -i ring --target all -e all     # prints "nothing to print"
 cargo test -p tatarus-core --test identifier_properties
 cargo test -p tatarus-net --test loopback http2_peer             # the two reset-flood tests
 cargo test -p tatarus-net --test loopback never_ends_a_header_block
 cargo test -p tatarus-mcp duplicate_members_are_refused_at_every_depth
+cargo test -p tatarus-crypto --lib jws                            # finding 8
 ```

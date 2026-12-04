@@ -1,19 +1,22 @@
 //! JWS compact serialisation (RFC 7515 section 7.1).
 //!
 //! This module moves bytes: it joins and splits the three segments, checks
-//! their encoding and checks the signature. It does not read the header or
-//! the payload. Which algorithm, which key, which issuer, what expiry: those
-//! are decisions for the caller, made on values this module has verified.
+//! their encoding and checks the signature. It reads the payload never, and
+//! the header only in [`verify_compact_pinned`], and then only the `alg` and
+//! `crit` members. Which key, which issuer, what expiry: those are decisions
+//! for the caller, made on values this module has verified.
 //!
 //! # Why the algorithm cannot be confused
 //!
 //! The classic JWS attacks let the token choose how it is checked: an `alg`
 //! of `none`, or `HS256` with the public key as the MAC key. Here the header
-//! is never consulted. [`verify_compact`] takes a [`PublicKey`], the key's
-//! own algorithm is the only one tried, and the module has no MAC and no
-//! unsigned mode. The caller must still check that the header's `alg` names
-//! the algorithm of the key it chose, because RFC 7515 says so and other
-//! verifiers of the same token will rely on it.
+//! never chooses. [`verify_compact`] takes a [`PublicKey`], the key's own
+//! algorithm is the only one tried, and the module has no MAC and no
+//! unsigned mode. That function does not read the header at all, so a token
+//! whose header lies about its algorithm still verifies under it, and other
+//! verifiers of the same token will then disagree. Call
+//! [`verify_compact_pinned`], which also requires the authenticated header to
+//! name the key's algorithm, unless the caller has its own header policy.
 //!
 //! # One spelling
 //!
@@ -24,12 +27,15 @@
 
 use std::fmt;
 
+use serde::Deserialize;
+use serde::de::{Deserializer, Error as _, IgnoredAny, MapAccess, Visitor};
+use serde_json::Value;
 use zeroize::Zeroize;
 
 pub use crate::b64::{
     Base64Error, b64_decode_strict, b64_encode, b64url_decode_strict, b64url_encode,
 };
-use crate::sig::{PublicKey, SignError, SignatureError, Signer};
+use crate::sig::{PublicKey, SignError, SignatureAlgorithm, SignatureError, Signer};
 
 /// Why a compact JWS could not be made, was malformed or did not verify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -51,6 +57,20 @@ pub enum JwsError {
     /// The signature does not verify under the key.
     #[error("the token signature was not accepted: {0}")]
     Signature(#[from] SignatureError),
+    /// The header is not one JSON object, or it repeats a member this module
+    /// reads. Two parsers that disagree about a repeated `alg` would check
+    /// two different algorithms.
+    #[error("the token header is not a JSON object with each checked member once")]
+    Header,
+    /// The header has no `alg`, it is not a string, or it does not name the
+    /// algorithm of the key the signature was checked with.
+    #[error("the token header does not name the algorithm of the key")]
+    AlgMismatch,
+    /// The header has a `crit` member. This module understands no header
+    /// extension, and RFC 7515 section 4.1.11 says to refuse a token whose
+    /// critical extensions the verifier does not understand.
+    #[error("the token header lists critical extensions this verifier does not understand")]
+    Critical,
     /// The signer failed.
     #[error("signing failed: {0}")]
     Sign(#[from] SignError),
@@ -238,6 +258,111 @@ pub fn verify_compact<'a>(
     Ok(VerifiedCompact { parts })
 }
 
+/// Checks the signature under `key`, and then that the authenticated header
+/// names that key's algorithm.
+///
+/// This is the function to call unless the caller applies its own header
+/// policy. [`verify_compact`] does not read the header, so a token whose
+/// header says `none`, `HS256` or another key's algorithm still verifies
+/// under it; other verifiers of the same token then disagree with this one.
+///
+/// After the signature checks out, the header must be a JSON object in which
+/// `alg` appears once, as a string, spelled exactly as the key's algorithm
+/// is spelled in JOSE (`ES256`; `EdDSA` or `Ed25519`), and which has no
+/// `crit` member. The header is read only after it is authenticated, and it
+/// never chooses the algorithm.
+///
+/// # Errors
+/// [`JwsError::Signature`] first. Then [`JwsError::Header`] for a header that
+/// is not an object or repeats `alg` or `crit`, [`JwsError::AlgMismatch`] for
+/// an `alg` that is missing, not a string or not this key's, and
+/// [`JwsError::Critical`] for a `crit` member.
+pub fn verify_compact_pinned<'a>(
+    parts: &'a CompactParts,
+    key: &PublicKey,
+) -> Result<VerifiedCompact<'a>, JwsError> {
+    let verified = verify_compact(parts, key)?;
+    let facts: HeaderFacts =
+        serde_json::from_slice(verified.header()).map_err(|_| JwsError::Header)?;
+    if facts.critical {
+        return Err(JwsError::Critical);
+    }
+    let names: &[&str] = match key.algorithm() {
+        SignatureAlgorithm::Es256 => &["ES256"],
+        // RFC 8037 registered "EdDSA"; the fully-specified "Ed25519" came
+        // later. The JWK reader accepts both, so this does too.
+        SignatureAlgorithm::Ed25519 => &["EdDSA", "Ed25519"],
+    };
+    match facts.alg {
+        Some(Alg::Text(name)) if names.contains(&name.as_str()) => Ok(verified),
+        _ => Err(JwsError::AlgMismatch),
+    }
+}
+
+/// What this module reads from a header: the `alg` and whether `crit` is
+/// there. A repeated `alg` or `crit` is an error, and a name written with a
+/// JSON escape (the first letter of `alg` as a six-character `u0061` escape)
+/// counts as the plain name, because the key is unescaped before it is
+/// compared.
+struct HeaderFacts {
+    alg: Option<Alg>,
+    critical: bool,
+}
+
+enum Alg {
+    Text(String),
+    NotText,
+}
+
+impl<'de> Deserialize<'de> for HeaderFacts {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Facts;
+
+        impl<'de> Visitor<'de> for Facts {
+            type Value = HeaderFacts;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<HeaderFacts, A::Error> {
+                let mut alg = None;
+                let mut critical = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "alg" => {
+                            if alg.is_some() {
+                                return Err(A::Error::duplicate_field("alg"));
+                            }
+                            alg = Some(match map.next_value::<Value>()? {
+                                Value::String(text) => Alg::Text(text),
+                                Value::Null
+                                | Value::Bool(_)
+                                | Value::Number(_)
+                                | Value::Array(_)
+                                | Value::Object(_) => Alg::NotText,
+                            });
+                        }
+                        "crit" => {
+                            if critical {
+                                return Err(A::Error::duplicate_field("crit"));
+                            }
+                            critical = true;
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(HeaderFacts { alg, critical })
+            }
+        }
+
+        deserializer.deserialize_map(Facts)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -301,6 +426,186 @@ mod tests {
             assert_eq!(verified.header(), header);
             assert_eq!(verified.payload(), br#"{"sub":"agent"}"#);
         }
+    }
+
+    // A token that is genuinely signed, with a header that is the only thing
+    // wrong with it. The signature check cannot be what refuses these.
+    fn signed_with_header(key: &SigningKey, header: &[u8]) -> String {
+        sign_compact(header, br#"{"sub":"agent"}"#, key).unwrap()
+    }
+
+    fn pinned(token: &str, key: &SigningKey) -> Result<(), JwsError> {
+        let parts = split_compact(token, MAX).unwrap();
+        verify_compact_pinned(&parts, &key.public_key()).map(|_| ())
+    }
+
+    #[test]
+    fn the_pinned_verifier_accepts_the_rfc_examples_and_both_ed25519_names() {
+        for (jwk, token) in [(RFC7515_JWK, RFC7515_TOKEN), (RFC8037_JWK, RFC8037_TOKEN)] {
+            let key = PublicKey::from_jwk(jwk.as_bytes()).unwrap();
+            let parts = split_compact(token, MAX).unwrap();
+            verify_compact_pinned(&parts, &key).unwrap();
+        }
+        let key = ed25519();
+        for header in [
+            br#"{"alg":"EdDSA"}"#.as_slice(),
+            br#"{"alg":"Ed25519","typ":"JWT"}"#,
+        ] {
+            pinned(&signed_with_header(&key, header), &key).unwrap();
+        }
+        let key = es256();
+        pinned(&signed_with_header(&key, ES256_HEADER), &key).unwrap();
+    }
+
+    #[test]
+    fn the_unpinned_verifier_accepts_a_header_that_lies_and_the_pinned_one_does_not() {
+        // This is the gap the pinned verifier closes: the signature is real,
+        // and the header says the token is something else.
+        let key = es256();
+        let token = signed_with_header(&key, br#"{"alg":"none"}"#);
+        let parts = split_compact(&token, MAX).unwrap();
+        verify_compact(&parts, &key.public_key()).unwrap();
+        assert_eq!(
+            verify_compact_pinned(&parts, &key.public_key()).unwrap_err(),
+            JwsError::AlgMismatch
+        );
+    }
+
+    #[test]
+    fn a_header_that_does_not_name_the_algorithm_of_the_key_is_refused() {
+        let es = es256();
+        let ed = ed25519();
+        let cases: [(&SigningKey, &[u8]); 15] = [
+            (&es, br#"{"alg":"none"}"#),
+            (&es, br#"{"alg":"HS256"}"#),
+            (&es, br#"{"alg":"RS256"}"#),
+            (&es, br#"{"alg":"ES384"}"#),
+            (&es, br#"{"alg":"es256"}"#),
+            (&es, br#"{"alg":"ES256 "}"#),
+            (&es, br#"{"alg":"EdDSA"}"#),
+            (&ed, br#"{"alg":"ES256"}"#),
+            (&ed, br#"{"alg":"eddsa"}"#),
+            (&es, br#"{"typ":"JWT"}"#),
+            (&es, br#"{"alg":null}"#),
+            (&es, br#"{"alg":256}"#),
+            (&es, br#"{"alg":["ES256"]}"#),
+            (&es, br#"{"alg":{"ES256":true}}"#),
+            (&es, br#"{"alg":""}"#),
+        ];
+        for (key, header) in cases {
+            assert_eq!(
+                pinned(&signed_with_header(key, header), key).unwrap_err(),
+                JwsError::AlgMismatch,
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
+    }
+
+    // The second `alg` is written as a JSON escape: the backslash is `\x5c`
+    // so that this file holds the six characters of the escape and not the
+    // letter they stand for. A test that sent plain `alg` twice would pass
+    // for the wrong reason, so the guard test below checks for the backslash.
+    const ESCAPED_ALG_SECOND: &[u8] = b"{\"alg\":\"ES256\",\"\x5cu0061lg\":\"none\"}";
+    const ESCAPED_ALG_FIRST: &[u8] = b"{\"\x5cu0061lg\":\"none\",\"alg\":\"ES256\"}";
+
+    #[test]
+    fn the_escaped_cases_really_contain_an_escape() {
+        for header in [ESCAPED_ALG_FIRST, ESCAPED_ALG_SECOND] {
+            assert!(
+                header.contains(&b'\\'),
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_alg_is_refused_whichever_comes_first_and_however_it_is_spelled() {
+        // A verifier that keeps the first member and one that keeps the last
+        // would check different algorithms, so neither order is accepted.
+        let key = es256();
+        for header in [
+            br#"{"alg":"ES256","alg":"none"}"#.as_slice(),
+            br#"{"alg":"none","alg":"ES256"}"#,
+            br#"{"alg":"ES256","alg":"ES256"}"#,
+            ESCAPED_ALG_SECOND,
+            ESCAPED_ALG_FIRST,
+        ] {
+            assert_eq!(
+                pinned(&signed_with_header(&key, header), &key).unwrap_err(),
+                JwsError::Header,
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_that_is_not_one_json_object_is_refused() {
+        let key = es256();
+        for header in [
+            br#"["ES256"]"#.as_slice(),
+            br#""ES256""#,
+            b"ES256",
+            b"null",
+            b"42",
+            br#"{"alg":"ES256"} {"alg":"ES256"}"#,
+            br#"{"alg":"ES256"}x"#,
+            br#"{"alg":"ES256""#,
+            b"{ }x",
+        ] {
+            assert_eq!(
+                pinned(&signed_with_header(&key, header), &key).unwrap_err(),
+                JwsError::Header,
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
+    }
+
+    #[test]
+    fn a_critical_extension_list_is_refused_even_when_it_is_empty_or_null() {
+        let key = es256();
+        for header in [
+            br#"{"alg":"ES256","crit":["exp"],"exp":1}"#.as_slice(),
+            br#"{"alg":"ES256","crit":[]}"#,
+            br#"{"alg":"ES256","crit":null}"#,
+            br#"{"crit":["b64"],"alg":"ES256","b64":false}"#,
+        ] {
+            assert_eq!(
+                pinned(&signed_with_header(&key, header), &key).unwrap_err(),
+                JwsError::Critical,
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
+        assert_eq!(
+            pinned(
+                &signed_with_header(&key, br#"{"alg":"ES256","crit":[],"crit":[]}"#),
+                &key
+            )
+            .unwrap_err(),
+            JwsError::Header
+        );
+    }
+
+    #[test]
+    fn the_pinned_verifier_checks_the_signature_before_it_reads_the_header() {
+        // A forged header changes the signing input, so the signature is what
+        // fails, and an unauthenticated header is never parsed for an answer.
+        let key = es256();
+        let token = signed_with_header(&key, ES256_HEADER);
+        let (_, rest) = token.split_once('.').unwrap();
+        let forged = format!("{}.{rest}", b64url_encode(br#"{"alg":"none"}"#));
+        assert_eq!(
+            pinned(&forged, &key).unwrap_err(),
+            JwsError::Signature(SignatureError::Invalid)
+        );
+        assert_eq!(
+            pinned(&token, &es256()).unwrap_err(),
+            JwsError::Signature(SignatureError::Invalid)
+        );
     }
 
     #[test]

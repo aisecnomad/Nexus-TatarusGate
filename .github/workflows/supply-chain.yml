@@ -1,0 +1,62 @@
+# Dependency policy for the Rust workspace: advisories, bans, licences and
+# sources, from deny.toml. It runs when a manifest, the lockfile or the policy
+# changes, and once a week, because a new advisory against an unchanged
+# lockfile breaks no pull request and would otherwise go unseen.
+name: Supply chain
+
+on:
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/*/Cargo.toml'
+      - 'deny.toml'
+      - '.github/workflows/supply-chain.yml'
+  push:
+    branches:
+      - main
+      - 'claude/**'
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/*/Cargo.toml'
+      - 'deny.toml'
+      - '.github/workflows/supply-chain.yml'
+  schedule:
+    - cron: '23 5 * * 1'
+
+# The job reads the repository and nothing else. It has no secrets and
+# publishes nothing.
+permissions:
+  contents: read
+
+concurrency:
+  group: supply-chain-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  cargo-deny:
+    name: cargo-deny (advisories, bans, licences, sources)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v6.1.0, pinned by commit. A tag can be moved; a
+      # commit cannot.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      # The tool is built from crates.io at an exact version, with its own
+      # lockfile (--locked), so no third-party action stands between this job
+      # and the policy. RUSTFLAGS is not set here: it would apply to the
+      # tool's dependencies as well.
+      - name: Install cargo-deny
+        run: cargo install --locked --version 0.22.3 cargo-deny
+
+      # --locked: the check fails if Cargo.lock would change.
+      - name: Check the policy
+        run: cargo deny --locked --all-features check advisories bans licenses sources

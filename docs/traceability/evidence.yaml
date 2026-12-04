@@ -55,23 +55,34 @@ evidence:
     tests:
       - tatarus-crypto::lib::jws::tests::an_unsigned_token_is_refused_whatever_its_header_says
       - tatarus-crypto::lib::jws::tests::the_algorithm_is_the_keys_and_the_header_cannot_change_it
+      - tatarus-crypto::lib::jws::tests::the_pinned_verifier_accepts_the_rfc_examples_and_both_ed25519_names
+      - tatarus-crypto::lib::jws::tests::the_unpinned_verifier_accepts_a_header_that_lies_and_the_pinned_one_does_not
+      - tatarus-crypto::lib::jws::tests::a_header_that_does_not_name_the_algorithm_of_the_key_is_refused
+      - tatarus-crypto::lib::jws::tests::a_repeated_alg_is_refused_whichever_comes_first_and_however_it_is_spelled
+      - tatarus-crypto::lib::jws::tests::the_pinned_verifier_checks_the_signature_before_it_reads_the_header
     shows: >
       A token whose header says `alg: none` has no signature segment and is refused when it is split
       (`EmptySegment`, or `SegmentCount` with two segments). A token that claims HS256 and carries an
       HMAC computed with the public key (raw bytes or SPKI) as the MAC key is refused under both the
       ES256 and the Ed25519 key (`InvalidLength`): verification uses the algorithm of the key the
       caller chose, never the header's, and the module has no MAC verification to be confused into.
+      `verify_compact_pinned` then requires the authenticated header to name the key's algorithm. A
+      token that is genuinely signed and whose header says `none`, `HS256`, `RS256`, `ES384`, the other
+      key's algorithm, another spelling (`es256`, `ES256 `), no `alg`, an empty `alg` or an `alg` that is
+      not a string is refused (`AlgMismatch`). A repeated `alg`, in either order or written with an
+      escape, is refused (`Header`). A forged header fails on the signature before the header is read.
+      The RFC 7515 and RFC 8037 examples and both JOSE spellings of Ed25519 are accepted. The same test
+      file shows that the unpinned `verify_compact` accepts the header that lies.
     not_shown: >
-      That a token whose header names a different algorithm is refused. The test shows the opposite
-      at this level: a token with an EdDSA header, signed by an ES256 key, verifies under that key,
-      because the primitive does not read the header (its module documentation says the caller must
-      check that `alg` names the algorithm of the key). No code on this branch makes that check,
-      because the Token Service and the PEP, which would, are built to the level of primitives only.
-      Nor is it shown that an issuer's keys are pinned: choosing the key is the caller's job too.
-      On `claude/zealous-bardeen-biriqv` at `d9b5bfa`, `tatarus-token` makes it (`AlgNotPinned`,
-      `AlgRefused`); its test `profile::refuses_alg_none_and_symmetric_confusion` is not on this branch
-      and so is not listed. I ran it there: it passes, and it fails when the pinned-algorithm check
-      is removed, which shows that a token with a lying header verifies without that check.
+      That anything calls the pinned verifier. Nothing else on this branch does, because the Token
+      Service and the PEP, which would, are built to the level of primitives only; and `verify_compact`
+      stays public and does not read the header, so a caller that picks it gets the gap back. Making it
+      crate-private is the structural fix and waits for the consumers to move. Nor is it shown that an
+      issuer's keys are pinned: choosing the key, and refusing "ES256 signed by an unpinned key", is
+      the caller's job. On `claude/zealous-bardeen-biriqv` at `d9b5bfa`, `tatarus-token` makes its own
+      header check (`AlgNotPinned`, `AlgRefused`); its test `profile::refuses_alg_none_and_symmetric_confusion`
+      is not on this branch and so is not listed. I ran it there: it passes, and it fails when the
+      pinned-algorithm check is removed.
 
   - requirement: DEL-084
     covers: partial

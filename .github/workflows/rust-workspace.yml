@@ -15,6 +15,7 @@ on:
       - 'rustfmt.toml'
       - 'docs/traceability/**'
       - 'tools/traceability/**'
+      - 'tests/fixtures/contracts/tatarus-canon/**'
       - '.github/workflows/rust-workspace.yml'
   push:
     branches:
@@ -29,6 +30,7 @@ on:
       - 'rustfmt.toml'
       - 'docs/traceability/**'
       - 'tools/traceability/**'
+      - 'tests/fixtures/contracts/tatarus-canon/**'
       - '.github/workflows/rust-workspace.yml'
 
 # The job reads the repository and nothing else. It has no secrets and
@@ -72,6 +74,12 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+      # The contract vectors that Go and TypeScript replay: a file cannot
+      # change without its digest changing in the same commit.
+      - name: Contract vector digests
+        working-directory: tests/fixtures/contracts/tatarus-canon
+        run: sha256sum -c SHA256SUMS
 
       # The validator needs PyYAML. The distribution package is used so that
       # nothing is fetched from a package index without a hash.
