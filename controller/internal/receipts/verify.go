@@ -3,6 +3,7 @@
 package receipts
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,10 +23,11 @@ import (
 )
 
 const (
-	schema     = "nexus-symbiote/runtime-receipt/v1"
-	maxLine    = 128 << 10
-	maxFile    = 64 << 20
-	maxRecords = 250_000
+	schema = "nexus-symbiote/runtime-receipt/v1"
+	// MaxLineBytes includes the terminating newline.
+	MaxLineBytes = 128 << 10
+	maxFile      = 64 << 20
+	maxRecords   = 250_000
 )
 
 var (
@@ -43,47 +46,25 @@ type Result struct {
 // Verify checks every record against a pinned public-key ring. A failure
 // returns no partial result. Limits and newline framing follow the v1 verifier.
 func Verify(data []byte, trusted map[string]ed25519.PublicKey) (Result, error) {
-	if len(data) == 0 || len(data) > maxFile || data[len(data)-1] != '\n' {
-		return Result{}, errors.New("invalid receipt file length or framing")
+	if len(data) > maxFile {
+		return Result{}, errors.New("receipt log exceeds the size limit")
 	}
 	if len(trusted) == 0 {
 		return Result{}, errors.New("no trusted public keys")
 	}
 	for id, key := range trusted {
-		if len(key) != ed25519.PublicKeySize {
-			return Result{}, errors.New("invalid Ed25519 public key size")
-		}
-		der, err := x509.MarshalPKIXPublicKey(key)
-		if err != nil || jcs.SHA256Digest(der) != "sha256:"+id {
+		actual, err := signingKeyID(key)
+		if err != nil || actual != id {
 			return Result{}, errors.New("public key does not match trusted key ID")
 		}
 	}
-
-	prev := "sha256:" + strings.Repeat("0", 64)
 	var level [][sha256.Size]byte
-	for len(data) > 0 {
-		line, rest, _ := bytes.Cut(data, []byte{'\n'})
-		data = rest
-		if len(line)+1 > maxLine {
-			return Result{}, errors.New("receipt exceeds line limit")
-		}
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		if len(level) >= maxRecords {
-			return Result{}, errors.New("receipt count exceeds limit")
-		}
-		hash, err := verifyRecord(line, len(level), prev, trusted)
-		if err != nil {
-			return Result{}, fmt.Errorf("receipt %d: %w", len(level), err)
-		}
-		prev = hash
+	head, err := verifyStream(bytes.NewReader(data), trusted, func(hash string) {
 		level = append(level, sha256.Sum256(append([]byte{0}, hash...)))
+	})
+	if err != nil {
+		return Result{}, err
 	}
-	if len(level) == 0 {
-		return Result{}, errors.New("empty receipt chain")
-	}
-	count := len(level)
 	for len(level) > 1 {
 		next := level[:0]
 		for i := 0; i < len(level); i += 2 {
@@ -99,11 +80,89 @@ func Verify(data []byte, trusted map[string]ed25519.PublicKey) (Result, error) {
 		}
 		level = next
 	}
-	return Result{Count: count, LastHash: prev, MerkleRoot: "sha256:" + hex.EncodeToString(level[0][:])}, nil
+	return Result{Count: head.Count, LastHash: head.Hash, MerkleRoot: "sha256:" + hex.EncodeToString(level[0][:])}, nil
+}
+
+// Head records the authenticated chain length and final receipt hash.
+type Head struct {
+	Count int
+	Hash  string
+}
+
+// VerifyChain authenticates a bounded JSONL stream against a pinned key.
+// A trusted expected head also detects removal of a valid suffix.
+func VerifyChain(input io.Reader, key ed25519.PublicKey, expected *Head) (Head, error) {
+	signer, err := signingKeyID(key)
+	if err != nil {
+		return Head{}, err
+	}
+	head, err := verifyStream(input, map[string]ed25519.PublicKey{signer: key}, nil)
+	if err != nil {
+		return Head{}, err
+	}
+	if expected != nil && head != *expected {
+		return Head{}, errors.New("receipt chain differs from the expected head")
+	}
+	return head, nil
+}
+
+func signingKeyID(key ed25519.PublicKey) (string, error) {
+	if len(key) != ed25519.PublicKeySize {
+		return "", errors.New("invalid Ed25519 public key size")
+	}
+	der, err := x509.MarshalPKIXPublicKey(key)
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.Sum256(der)
+	return hex.EncodeToString(hash[:]), nil
+}
+
+func verifyStream(input io.Reader, trusted map[string]ed25519.PublicKey, onVerified func(string)) (Head, error) {
+	if input == nil {
+		return Head{}, errors.New("missing receipt stream")
+	}
+	reader := bufio.NewReaderSize(input, MaxLineBytes)
+	head := Head{Hash: "sha256:" + strings.Repeat("0", 64)}
+	total := 0
+	for {
+		line, err := reader.ReadSlice('\n')
+		switch {
+		case errors.Is(err, io.EOF) && len(line) == 0:
+			if head.Count == 0 {
+				return Head{}, errors.New("empty receipt chain")
+			}
+			return head, nil
+		case errors.Is(err, io.EOF):
+			return Head{}, errors.New("receipt lacks its terminating newline")
+		case errors.Is(err, bufio.ErrBufferFull):
+			return Head{}, errors.New("receipt exceeds the line limit")
+		case err != nil:
+			return Head{}, fmt.Errorf("read receipt: %w", err)
+		}
+		total += len(line)
+		if total > maxFile {
+			return Head{}, errors.New("receipt log exceeds the size limit")
+		}
+		if len(bytes.Trim(line, " \t\r\n\v\f")) == 0 {
+			continue
+		}
+		if head.Count == maxRecords {
+			return Head{}, errors.New("receipt count exceeds limit")
+		}
+		hash, err := verifyRecord(line, head.Count, head.Hash, trusted)
+		if err != nil {
+			return Head{}, fmt.Errorf("receipt %d: %w", head.Count, err)
+		}
+		head = Head{Count: head.Count + 1, Hash: hash}
+		if onVerified != nil {
+			onVerified(hash)
+		}
+	}
 }
 
 func verifyRecord(line []byte, seq int, prev string, trusted map[string]ed25519.PublicKey) (string, error) {
-	value, err := jcs.ParseStrict(line, jcs.ParseOptions{MaxBytes: maxLine})
+	value, err := jcs.ParseStrict(line, jcs.ParseOptions{MaxBytes: MaxLineBytes, MaxDepth: 4})
 	if err != nil {
 		return "", err
 	}

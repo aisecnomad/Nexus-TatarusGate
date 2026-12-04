@@ -38,8 +38,6 @@ that supersedes the old one and link the two.
 
 The record is the rows both texts share, plus the items the session ballot approved when it closed at 00:45 UTC on 4 December 2026. It is not a commit signed with the maintainer's key. Every comment on the ledger was posted by the same GitHub account, so the text of a comment cannot prove who composed it. The ballot is a public tally of those comments, recounted in the ledger, and this file copies that tally.
 
-`0001-rust-workspace-and-lints.md` is a different record from `0001-language-follows-the-plane.md`. The repository licence is MIT. Record 0016 still says its confirmation is pending; that wording belongs to the workspace record and is not a second licence decision.
-
 ## Scope of these records
 
 These records cover the Rust workspace under `crates/`. Other implementations

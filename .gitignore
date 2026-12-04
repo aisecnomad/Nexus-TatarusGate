@@ -1,4 +1,4 @@
-# Build output. A Rust target directory must never be committed.
+# Build output
 /target/
 **/target/
 
@@ -35,7 +35,7 @@ __pycache__/
 *.orig
 *.rej
 
-# Build and distribution artefacts from the CI helper scripts.
+# Build and distribution artefacts
 bin/
 dist/
 *.out

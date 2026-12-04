@@ -108,6 +108,37 @@ def admission_pin(descriptor):
     return descriptor_pin(descriptor)
 
 
+def check_request_headers(headers):
+    """Reject ambiguous credentials and framing before choosing a header value."""
+    for name in ("Authorization", "Content-Length", "Content-Type", "Mcp-Method",
+                 "Mcp-Name", "MCP-Protocol-Version"):
+        if len(headers.get_all(name, [])) > 1:
+            raise Refusal(400, "ambiguous_header")
+
+
+def read_rpc(read_request, headers):
+    """Read exactly one bounded request after authenticating the caller."""
+    if "Origin" in headers:
+        raise Refusal(403, "origin_refused")
+    if headers.get("MCP-Protocol-Version") != VERSION:
+        raise Refusal(400, "protocol_version")
+    if headers.get_content_type() != "application/json" or "Transfer-Encoding" in headers:
+        raise Refusal(400, "invalid_framing")
+    length = headers.get("Content-Length", "")
+    if not length.isascii() or not length.isdecimal() or len(length) > 10:
+        raise Refusal(400, "invalid_length")
+    size = int(length)
+    if size > MAX_BODY:
+        raise Refusal(413, "size_limit")
+    try:
+        raw = read_request(size)
+    except OSError as err:
+        raise Refusal(400, "invalid_length") from err
+    if len(raw) != size:
+        raise Refusal(400, "invalid_length")
+    return rpc(raw, headers)
+
+
 def rpc(data, headers):
     body = parse(data)
     if not isinstance(body, dict) or body.keys() - {"jsonrpc", "id", "method", "params"}:
