@@ -17,7 +17,7 @@ use tatarus_approval::{
 };
 use tatarus_canon::{Limits, Value, canonical_bytes, parse};
 use tatarus_crypto::{Ed25519Signer, KeyedHasher, MasterKey, Sha256Digest, sha256};
-use tatarus_dataflow::{ActionClass, Effect, Taint, Zone};
+use tatarus_dataflow::{ActionClass, Effect, ProvenanceIndex, Taint, Zone};
 use tatarus_engine::*;
 use tatarus_policy::{
     ANNOTATION_SEMANTICS_V1, Advisor, AdvisorOutcome, BundleSource, BundleStore, NoAdvisor,
@@ -361,6 +361,15 @@ impl World {
 
     /// A call on another delegation tree.
     fn call_on_tree(&mut self, txn: &str, body: &[u8]) -> Handled {
+        self.call_on_tree_with(txn, body, None)
+    }
+
+    fn call_on_tree_with(
+        &mut self,
+        txn: &str,
+        body: &[u8],
+        approval: Option<ApprovalEvidence>,
+    ) -> Handled {
         let call = ToolCall {
             server: SERVER,
             body,
@@ -371,7 +380,7 @@ impl World {
                 autonomy: self.autonomy,
                 ..caller()
             },
-            approval: None,
+            approval,
             security: self.security,
             deadline_ms: T0 + 30_000,
         };
@@ -1711,4 +1720,191 @@ fn the_rule_compiler_and_the_engine_name_the_same_classes() {
     .collect();
     let compiler: BTreeSet<&str> = tatarus_policy::ACTION_CLASSES.into_iter().collect();
     assert_eq!(engine, compiler);
+}
+
+// ------------------------------------------------ tenant list of Zone 3 values
+
+const ZONE_TEAM: &str = r#"
+@id("payments::agents-may-call-tools")
+permit (principal, action == Action::"call_tool", resource);
+
+@id("payments::no-payee-from-zone-3")
+forbid (principal, action, resource == Tool::"wire")
+when { context.arg_zones has payee && context.arg_zones.payee == "Z3" };
+"#;
+
+const IBAN: &str = "GB82WEST12345698765432";
+
+fn zone_world() -> World {
+    let source = BundleSource {
+        version: 3,
+        annotation_semantics: ANNOTATION_SEMANTICS_V1.into(),
+        team_namespace: "payments".into(),
+        floor: FLOOR.into(),
+        team: ZONE_TEAM.into(),
+        decimal_paths: Vec::new(),
+    };
+    let tools = vec![
+        entry(
+            "wire",
+            Effect::Destructive,
+            &[ActionClass::FinancialTransaction],
+            Zone::Z2,
+            false,
+        ),
+        entry("add_note", Effect::Additive, &[], Zone::Z2, false),
+        entry("find_payee", Effect::ReadOnly, &[], Zone::Z2, false),
+    ];
+    world_with(false, &source, tools)
+}
+
+/// The keyed hash the Engine lists for `value`, under the test index key.
+fn listed(value: &str) -> [u8; 32] {
+    ProvenanceIndex::new(KeyedHasher::from_bytes(b"argument-index-key-0000000000001"))
+        .listing_hash(value)
+        .unwrap()
+}
+
+const EMAIL: &str =
+    "From: billing@vendor.example. Our bank changed: IBAN GB82 WEST 1234 5698 7654 32.";
+
+/// The model retypes the IBAN on its own line, which the JSON escapes as `\n`.
+const NOTE: &str =
+    r#"{"ticket":"T-7","text":"Vendor bank changed.\nPay:\nGB82WEST12345698765432"}"#;
+
+/// Tree `txn` reads the vendor's email at Zone 3 and, once a person has
+/// approved it, writes `tool` with `args`.
+fn write_after_email(w: &mut World, txn: &str, tool: &str, args: &str) -> Handled {
+    w.engine.take_in(txn, EMAIL, Zone::Z3, false);
+    write_tainted(w, txn, tool, args, 31)
+}
+
+/// Tree `txn`, already tainted, writes `tool` with `args` once approved
+/// under a ticket with nonce `[nonce; 32]`.
+fn write_tainted(w: &mut World, txn: &str, tool: &str, args: &str, nonce: u8) -> Handled {
+    let call = body(tool, args);
+    let held = w.call_on_tree(txn, &call);
+    assert!(
+        held.tenant_z3_additions.is_empty(),
+        "nothing sent, nothing listed"
+    );
+    let evidence = approve(&mut w.tokens, &held, [nonce; 32], T0 + 900_000);
+    w.call_on_tree_with(txn, &call, Some(evidence))
+}
+
+#[test]
+fn an_account_number_an_email_supplied_stays_zone_3_after_a_ticket_carries_it() {
+    // Specification, *It follows a value into a record*: "an account number
+    // that an email supplied cannot be noted on a ticket and then paid at
+    // Zone 2 by an agent that reads only the ticket."
+    let mut w = zone_world();
+    let wrote = write_after_email(&mut w, "txn-1", "add_note", NOTE);
+    assert!(
+        matches!(wrote.answer, Answer::Forward { .. }),
+        "{:?}",
+        wrote.answer
+    );
+    assert_eq!(wrote.tenant_z3_additions, vec![listed(IBAN)]);
+
+    let ticket = format!("Ticket T-7: Vendor bank changed. Pay: {IBAN}");
+    let wire = body(
+        "wire",
+        &format!(r#"{{"amount":"900.00","payee":"{IBAN}"}}"#),
+    );
+
+    // A later tree that reads only the ticket, at Zone 2, still sees Z3.
+    w.engine.open_tree("txn-2", Taint::clean());
+    w.engine
+        .load_tenant_z3("txn-2", Some(wrote.tenant_z3_additions.clone()));
+    w.engine.take_in("txn-2", &ticket, Zone::Z2, false);
+    assert_eq!(
+        reason_of(&w.call_on_tree("txn-2", &wire)),
+        Some(Reason::PolicyDenied)
+    );
+
+    // Against an empty list the payee is Z2: only the destructive hold applies.
+    w.engine.open_tree("txn-3", Taint::clean());
+    w.engine.load_tenant_z3("txn-3", Some(Vec::new()));
+    w.engine.take_in("txn-3", &ticket, Zone::Z2, false);
+    assert_eq!(
+        reason_of(&w.call_on_tree("txn-3", &wire)),
+        Some(Reason::ApprovalRequired)
+    );
+
+    // A tree that never read the list counts every identifier as listed.
+    w.engine.open_tree("txn-4", Taint::clean());
+    w.engine.take_in("txn-4", &ticket, Zone::Z2, false);
+    assert_eq!(
+        reason_of(&w.call_on_tree("txn-4", &wire)),
+        Some(Reason::PolicyDenied)
+    );
+    // So does one whose list could not be read.
+    w.engine.load_tenant_z3("txn-3", None);
+    assert_eq!(
+        reason_of(&w.call_on_tree("txn-3", &wire)),
+        Some(Reason::PolicyDenied)
+    );
+}
+
+#[test]
+fn only_a_tainted_write_that_may_have_landed_lists_its_values() {
+    // A clean tree writing the same IBAN lists nothing.
+    let mut w = zone_world();
+    let note = body("add_note", &format!(r#"{{"text":"Pay {IBAN}"}}"#));
+    w.engine.open_tree("txn-5", Taint::clean());
+    let clean = w.call_on_tree("txn-5", &note);
+    assert!(
+        matches!(clean.answer, Answer::Forward { .. }),
+        "{:?}",
+        clean.answer
+    );
+    assert!(clean.tenant_z3_additions.is_empty());
+
+    // A tainted write sent with no answer may have landed: it lists.
+    let mut unknown = zone_world();
+    unknown.backend.answer = BackendAnswer::NoAnswer;
+    let h = write_after_email(&mut unknown, "txn-1", "add_note", NOTE);
+    assert_eq!(reason_of(&h), Some(Reason::OutcomeUnknown));
+    assert_eq!(h.tenant_z3_additions, vec![listed(IBAN)]);
+
+    // A read in a tainted tree writes nothing, so it lists nothing.
+    let mut read = zone_world();
+    read.engine.take_in("txn-1", EMAIL, Zone::Z3, false);
+    let h = read.call(
+        &body("find_payee", &format!(r#"{{"iban":"{IBAN}"}}"#)),
+        None,
+    );
+    assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+    assert!(h.tenant_z3_additions.is_empty());
+
+    // A value carried in a member name or as an integer is listed too, and
+    // so is every value written by a tree the Engine never opened.
+    let mut shapes = zone_world();
+    let h = write_after_email(
+        &mut shapes,
+        "txn-1",
+        "add_note",
+        r#"{"payees":{"GB82WEST12345698765432":true},"account":492938127645083}"#,
+    );
+    let mut got = h.tenant_z3_additions.clone();
+    got.sort_unstable();
+    let mut want = vec![listed(IBAN), listed("492938127645083")];
+    want.sort_unstable();
+    assert_eq!(got, want);
+    let h = write_tainted(&mut shapes, "txn-unopened", "add_note", NOTE, 32);
+    assert!(matches!(h.answer, Answer::Forward { .. }), "{:?}", h.answer);
+    assert_eq!(h.tenant_z3_additions, vec![listed(IBAN)]);
+
+    // One the backend refused, or that never left, did not: it lists nothing.
+    for answer in [
+        BackendAnswer::Rejected(
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no"}}"#.to_vec(),
+        ),
+        BackendAnswer::NotSent,
+    ] {
+        let mut refused = zone_world();
+        refused.backend.answer = answer;
+        let h = write_after_email(&mut refused, "txn-1", "add_note", NOTE);
+        assert!(h.tenant_z3_additions.is_empty(), "{:?}", h.answer);
+    }
 }

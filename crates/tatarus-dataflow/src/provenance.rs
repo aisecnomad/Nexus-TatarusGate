@@ -407,16 +407,110 @@ pub fn is_distinctive(normalised: &str) -> bool {
     normalised.chars().count() >= MIN_TRUSTED_LEN && entropy_bits_per_char(normalised) >= 2.5
 }
 
+/// Characters other than whitespace that end a token.
+fn is_delimiter(c: char) -> bool {
+    matches!(
+        c,
+        ',' | ';' | '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
+    )
+}
+
 /// Splits text into candidate tokens.
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                ',' | ';' | '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
-            )
-    })
-    .filter(|t| !t.is_empty())
+    text.split(|c: char| c.is_whitespace() || is_delimiter(c))
+        .filter(|t| !t.is_empty())
+}
+
+/// Whether an IBAN passes its check digits (ISO 13616, MOD 97-10).
+fn iban_check_digits_hold(iban: &str) -> bool {
+    let (Some(head), Some(tail)) = (iban.get(..4), iban.get(4..)) else {
+        return false;
+    };
+    let mut rest = 0_u32;
+    for c in tail.chars().chain(head.chars()) {
+        let Some(v) = c.to_digit(36) else {
+            return false;
+        };
+        let shift = if v < 10 { 10 } else { 100 };
+        rest = rest.saturating_mul(shift).saturating_add(v) % 97;
+    }
+    rest == 1
+}
+
+/// Identifiers printed as groups of words: an IBAN in its print form
+/// (`GB82 WEST 1234 5698 7654 32`) or an account or card number
+/// (`4111 1111 1111 1111`). A value passed whole as an argument already
+/// loses its spaces in [`normalize`]; this finds the same value in text,
+/// where [`tokens`] would split it. An IBAN run must pass its check
+/// digits, so neither a prefix of it nor the IBAN with the next word
+/// glued on is taken. An account number is a whole run of digit groups.
+/// A run never crosses a delimiter other than whitespace or a word that
+/// ends a sentence.
+fn grouped(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for segment in text.split(is_delimiter) {
+        let words: Vec<(&str, bool)> = segment
+            .split_whitespace()
+            .map(|w| {
+                let t = w.trim_end_matches(['.', ':', '!', '?']);
+                (t, t.len() < w.len())
+            })
+            .collect();
+        let digits = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+        for (i, &(first, ended)) in words.iter().enumerate() {
+            let starts_digits = digits(first)
+                && !i
+                    .checked_sub(1)
+                    .and_then(|p| words.get(p))
+                    .is_some_and(|&(w, e)| digits(w) && !e);
+            let starts_iban = first.len() >= 4
+                && first.bytes().take(2).all(|b| b.is_ascii_alphabetic())
+                && first.bytes().skip(2).take(2).all(|b| b.is_ascii_digit())
+                && first.bytes().all(|b| b.is_ascii_alphanumeric());
+            if ended || !(starts_digits || starts_iban) {
+                continue;
+            }
+            let mut run = first.to_owned();
+            let mut groups = 1_usize;
+            for &(next, ends) in words.iter().skip(i.saturating_add(1)) {
+                let fits = if starts_digits {
+                    digits(next)
+                } else {
+                    !next.is_empty() && next.bytes().all(|b| b.is_ascii_alphanumeric())
+                };
+                if !fits || run.len().saturating_add(next.len()) > 34 {
+                    break;
+                }
+                run.push_str(next);
+                groups = groups.saturating_add(1);
+                if !starts_digits
+                    && let Some((IdentifierKind::Iban, n)) = normalize(&run)
+                    && iban_check_digits_hold(&n)
+                {
+                    out.push(n);
+                }
+                if ends {
+                    break;
+                }
+            }
+            if starts_digits
+                && groups > 1
+                && let Some((IdentifierKind::AccountNumber, n)) = normalize(&run)
+            {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// Every identifier in `text`, in its canonical spelling: each token that
+/// is one, and each group of words that prints one.
+fn identifiers(text: &str) -> impl Iterator<Item = String> {
+    tokens(text)
+        .filter_map(normalize)
+        .map(|(_, n)| n)
+        .chain(grouped(text))
 }
 
 /// Per-tree index of identifiers seen in content, by zone.
@@ -431,6 +525,12 @@ pub struct ProvenanceIndex {
 
 impl ProvenanceIndex {
     /// A new index keyed with the tenant's argument-index key.
+    ///
+    /// Until [`ProvenanceIndex::load_tenant_z3`] has read the tenant's list
+    /// of Zone 3 values, the list counts as unreadable, so every identifier
+    /// counts as listed (specification: "If the list cannot be read, every
+    /// argument counts as listed"). An index nobody loaded is never read as
+    /// an empty list.
     #[must_use]
     pub fn new(hasher: KeyedHasher) -> Self {
         Self {
@@ -438,7 +538,7 @@ impl ProvenanceIndex {
             seen: HashMap::new(),
             excluded: BTreeSet::new(),
             tenant_z3: BTreeSet::new(),
-            tenant_list_readable: true,
+            tenant_list_readable: false,
         }
     }
 
@@ -449,11 +549,9 @@ impl ProvenanceIndex {
     /// Marks literals that appear in a tool description or the system prompt:
     /// they never gain Z1/Z2 from a match.
     pub fn exclude_literals(&mut self, text: &str) {
-        for token in tokens(text) {
-            if let Some((_, n)) = normalize(token) {
-                let k = self.key(&n);
-                self.excluded.insert(k);
-            }
+        for n in identifiers(text) {
+            let k = self.key(&n);
+            self.excluded.insert(k);
         }
     }
 
@@ -473,10 +571,7 @@ impl ProvenanceIndex {
     /// Indexes the identifiers in content the tree read in `zone`. Keeps the
     /// most trusted zone per value; stops adding new values at the cap.
     pub fn index(&mut self, text: &str, zone: Zone) {
-        for token in tokens(text) {
-            let Some((_, n)) = normalize(token) else {
-                continue;
-            };
+        for n in identifiers(text) {
             let k = self.key(&n);
             if let Some(existing) = self.seen.get_mut(&k) {
                 *existing = (*existing).min(zone);
@@ -490,6 +585,27 @@ impl ProvenanceIndex {
     #[must_use]
     pub fn listing_hash(&self, value: &str) -> Option<[u8; 32]> {
         normalize(value).map(|(_, n)| self.key(&n))
+    }
+
+    /// Keyed hashes of the identifiers in `written` whose zone in this tree
+    /// is Zone 3, for the tenant's list (specification, *It follows a value
+    /// into a record*). Call it only for a write by a tainted tree. There a
+    /// value the tree did not find in more trusted content takes the tree's
+    /// least trusted zone, Zone 3, so it is listed whether it was read from
+    /// Zone 3 content or retyped, assembled or remembered by the model. A
+    /// value too short or too common to gain standing from a match is left
+    /// off, as the specification says. Listing ignores the tenant's list
+    /// itself: a listed value is already on it, and an unreadable list must
+    /// not put every value a tree writes on it.
+    #[must_use]
+    pub fn z3_values_in(&self, written: &str) -> BTreeSet<[u8; 32]> {
+        identifiers(written)
+            .filter(|n| is_distinctive(n))
+            .map(|n| self.key(&n))
+            .filter(|k| {
+                !matches!(self.seen.get(k), Some(z) if *z < Zone::Z3 && !self.excluded.contains(k))
+            })
+            .collect()
     }
 
     /// The zone of one argument value.

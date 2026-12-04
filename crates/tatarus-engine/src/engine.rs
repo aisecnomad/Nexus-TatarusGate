@@ -13,7 +13,7 @@
 //!   about to be sent equals the approved one.
 //! * A tree the Engine has no record of is treated as fully tainted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tatarus_approval::{ApprovalSubject, shape_digest};
 use tatarus_canon::{Limits, Object, Value, canonical_bytes, parse};
@@ -234,6 +234,12 @@ pub struct Handled {
     /// The JSON-RPC id of the request, when it could be read, for
     /// [`CallerError::jsonrpc`].
     pub request_id: Option<Value>,
+    /// Keyed hashes the caller must add to the tenant's list of Zone 3
+    /// values (specification, *It follows a value into a record*): each
+    /// identifier whose zone in this tree is Zone 3, in a write by a tainted
+    /// tree that committed or may have. Empty for a read, a clean tree's
+    /// write and a write that never landed.
+    pub tenant_z3_additions: Vec<[u8; 32]>,
 }
 
 /// The services one call uses.
@@ -386,10 +392,23 @@ impl Engine {
     /// Opens a tree with the taint the Token Service recorded for it. Only
     /// the Token Service may open a tree clean; a tree never opened here is
     /// treated as fully tainted.
+    ///
+    /// Until [`Engine::load_tenant_z3`] reads the tenant's list of Zone 3
+    /// values into the tree, every identifier argument counts as listed.
     pub fn open_tree(&mut self, txn: &str, taint: Taint) {
         let provenance = ProvenanceIndex::new(KeyedHasher::from_bytes(&self.index_key));
         self.trees
             .insert(txn.to_owned(), TreeState { taint, provenance });
+    }
+
+    /// Loads the tenant's list of Zone 3 values into a tree: the keyed
+    /// hashes earlier trees reported in [`Handled::tenant_z3_additions`].
+    /// `None` means the list could not be read, and then every identifier
+    /// argument counts as listed.
+    pub fn load_tenant_z3(&mut self, txn: &str, hashes: Option<Vec<[u8; 32]>>) {
+        if let Some(tree) = self.trees.get_mut(txn) {
+            tree.provenance.load_tenant_z3(hashes);
+        }
     }
 
     /// Records content a tree took in outside tool calls (user turns, system
@@ -428,6 +447,7 @@ impl Engine {
             receipts: Vec::new(),
             gaps: 0,
             trail: Trail::default(),
+            tenant_z3: BTreeSet::new(),
         };
         let answer = match self.gates(call, ports, now_ms, &mut run) {
             Ok(answer) | Err(answer) => answer,
@@ -448,6 +468,7 @@ impl Engine {
             receipts: run.receipts,
             gaps: run.gaps,
             request_id: run.trail.request_id,
+            tenant_z3_additions: run.tenant_z3.into_iter().collect(),
         }
     }
 
@@ -958,6 +979,28 @@ impl Engine {
         };
         ports.tokens.report(&op_id, outcome);
         close(ports, run, outcome);
+        // A tainted tree's write that may have reached a record puts the
+        // values whose zone in the tree is Zone 3 on the tenant's list, so a
+        // later tree that reads them back from the record still sees Zone 3
+        // (specification, *It follows a value into a record*). Unknown
+        // counts: it may have landed. Each argument string is scanned
+        // decoded, so an escaped newline beside a value cannot hide it. With
+        // no tree nothing was found in trusted content, so every value counts.
+        if v.entry.effect != Effect::ReadOnly
+            && matches!(outcome, Outcome::Committed | Outcome::Unknown)
+            && self.taint(&call.caller.txn).untrusted_content
+        {
+            let blank;
+            let provenance = if let Some(tree) = self.trees.get(&call.caller.txn) {
+                &tree.provenance
+            } else {
+                blank = ProvenanceIndex::new(KeyedHasher::from_bytes(&self.index_key));
+                &blank
+            };
+            for text in texts_in(&v.arguments) {
+                run.tenant_z3.extend(provenance.z3_values_in(&text));
+            }
+        }
         result.map(|b| (b, outcome))
     }
 
@@ -1060,10 +1103,33 @@ impl Engine {
     }
 }
 
+/// Every member name, string and integer in a JSON value, as text: what a
+/// write can carry an identifier in.
+fn texts_in(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Number(n) => out.extend(n.as_i64().map(|i| i.to_string())),
+            Value::Array(items) => stack.extend(items.iter()),
+            Value::Object(members) => {
+                for (name, member) in members.iter() {
+                    out.push(name.to_owned());
+                    stack.push(member);
+                }
+            }
+            Value::Null | Value::Bool(_) => {}
+        }
+    }
+    out
+}
+
 struct Run {
     receipts: Vec<String>,
     gaps: usize,
     trail: Trail,
+    tenant_z3: BTreeSet<[u8; 32]>,
 }
 
 fn raise(taint: &mut Taint, zone: Zone, sensitive: bool) {

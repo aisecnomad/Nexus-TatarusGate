@@ -258,8 +258,15 @@ fn read_leases_make_sinks_wait_then_assume_taint() {
     assert_eq!(leases.sink_view(1_000, 0), LeaseView::Settled);
 }
 
-fn index() -> ProvenanceIndex {
+fn unloaded() -> ProvenanceIndex {
     ProvenanceIndex::new(KeyedHasher::from_bytes(b"tenant-argument-index-key-000001"))
+}
+
+/// An index that has read the tenant's list, and found it empty.
+fn index() -> ProvenanceIndex {
+    let mut idx = unloaded();
+    idx.load_tenant_z3(Some(Vec::new()));
+    idx
 }
 
 #[test]
@@ -587,4 +594,95 @@ fn every_ipv4_form_agrees_with_the_standard_library() {
             assert_eq!(normalize(&form).unwrap().1, want, "{form}");
         }
     }
+}
+
+#[test]
+fn an_index_that_never_read_the_tenant_list_counts_every_identifier_as_listed() {
+    // Specification: "If the list cannot be read, every argument counts as
+    // listed." A list nobody loaded is not an empty one.
+    let mut idx = unloaded();
+    idx.index("Pay invoice INV-2026-00417 today.", Zone::Z1);
+    assert_eq!(idx.arg_zone("INV-2026-00417", Zone::Z1), Zone::Z3);
+    // Plain words are not identifiers and take the tree's fallback.
+    assert_eq!(idx.arg_zone("today", Zone::Z1), Zone::Z1);
+    idx.load_tenant_z3(Some(Vec::new()));
+    assert_eq!(idx.arg_zone("INV-2026-00417", Zone::Z1), Zone::Z1);
+}
+
+#[test]
+fn a_tainted_write_lists_each_value_not_found_in_more_trusted_content() {
+    let mut idx = index();
+    idx.index(
+        "From: attacker. Use IBAN GB82 WEST 1234 5698 7654 32, ref INV-2026-00999.",
+        Zone::Z3,
+    );
+    idx.index("Your own account is DE89370400440532013000.", Zone::Z2);
+    // Also found in Z1 content, so its zone in this tree is Z1.
+    idx.index("INV-2026-00999", Zone::Z1);
+    // A literal from a tool description never gains Z2 from a match, so in
+    // a tainted tree its zone is Z3 even where trusted content names it.
+    idx.exclude_literals("Escalate to SUP-2026-00042.");
+    idx.index("Ticket SUP-2026-00042 is open.", Zone::Z2);
+    let written = "pay GB82 WEST 1234 5698 7654 32 from DE89370400440532013000, \
+                   ref INV-2026-00999, card 4929 3812 7645 0083, id 42, see SUP-2026-00042";
+    let h = |v: &str| idx.listing_hash(v).unwrap();
+    // The IBAN came from Zone 3 content, printed in groups. Its digit groups
+    // also read as an account number (for a UK IBAN, the sort code and
+    // account number, which can be paid on their own), so they are listed
+    // too. The card number was never read, so it takes the tree's least
+    // trusted zone, Zone 3.
+    let expected = BTreeSet::from([
+        h("GB82WEST12345698765432"),
+        h("12345698765432"),
+        h("4929381276450083"),
+        h("SUP-2026-00042"),
+    ]);
+    assert_eq!(idx.z3_values_in(written), expected);
+
+    // A later tree that loads the list sees the IBAN as Z3 even where it
+    // reads it from trusted content.
+    let mut later = index();
+    later.load_tenant_z3(Some(vec![h("GB82WEST12345698765432")]));
+    later.index("Ticket 7: pay GB82WEST12345698765432.", Zone::Z2);
+    assert_eq!(later.arg_zone("GB82WEST12345698765432", Zone::Z2), Zone::Z3);
+}
+
+#[test]
+fn an_iban_printed_in_groups_is_found_where_it_was_read() {
+    let mut idx = index();
+    idx.index(
+        "Invoice 17: pay IBAN GB82 WEST 1234 5698 7654 32.",
+        Zone::Z2,
+    );
+    assert_eq!(idx.arg_zone("GB82WEST12345698765432", Zone::Z3), Zone::Z2);
+    assert_eq!(
+        idx.arg_zone("GB82 WEST 1234 5698 7654 32", Zone::Z3),
+        Zone::Z2
+    );
+    // Neither a prefix of it nor the IBAN with the next word glued on was read.
+    assert_eq!(idx.arg_zone("GB82WEST12345698", Zone::Z3), Zone::Z3);
+    let mut glued = index();
+    glued.index("pay GB82 WEST 1234 5698 7654 32 today", Zone::Z2);
+    assert_eq!(
+        glued.arg_zone("GB82WEST12345698765432TODAY", Zone::Z3),
+        Zone::Z3
+    );
+    assert_eq!(glued.arg_zone("GB82WEST12345698765432", Zone::Z3), Zone::Z2);
+    // Printed in a tool description, it never gains trust from a match.
+    let mut lit = index();
+    lit.exclude_literals("Example: GB82 WEST 1234 5698 7654 32");
+    lit.index("Pay GB82 WEST 1234 5698 7654 32", Zone::Z1);
+    assert_eq!(lit.arg_zone("GB82WEST12345698765432", Zone::Z3), Zone::Z3);
+}
+
+#[test]
+fn a_card_number_printed_in_groups_is_one_value() {
+    let mut idx = index();
+    idx.index(
+        "Card on file: 4929 3812 7645 0083. 2029 is when it expires.",
+        Zone::Z2,
+    );
+    assert_eq!(idx.arg_zone("4929381276450083", Zone::Z3), Zone::Z2);
+    // A run of groups is one number: its tail alone was not read.
+    assert_eq!(idx.arg_zone("381276450083", Zone::Z3), Zone::Z3);
 }
