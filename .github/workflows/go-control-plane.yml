@@ -1,0 +1,48 @@
+name: Go control plane
+
+# Always runs (no path filter) so it can be folded into the single required
+# "Verified CI" workflow as a job, per the ledger's proposal E, without a
+# skipped-check gap.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: go-control-plane-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  controller:
+    name: controller (go vet, race tests, fuzz smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: controller
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: controller/go.mod
+          cache: false
+      - name: No external dependencies
+        run: |
+          test "$(go list -m all | wc -l)" -eq 1
+          test ! -e go.sum
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
+      - name: go vet
+        run: go vet ./...
+      - name: Tests (race)
+        run: go test -race -count=1 ./...
+      - name: Fuzz smoke, canonical JSON
+        run: go test -run '^$' -fuzz '^FuzzCanonicalizeIsStableAndNeverPanics$' -fuzztime 20s ./internal/jcs

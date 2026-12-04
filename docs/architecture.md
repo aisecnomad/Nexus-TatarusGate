@@ -194,8 +194,8 @@ sequenceDiagram
 | Lifetime | 60 seconds max |
 | Audience | Single destination (SPIFFE ID or Registry entry) |
 | Key binding | `cnf` claim — proof of possession required |
-| Hop budget | Platform ceiling of 3; each callee kind spends one |
-| State isolation | `per_txn_pod`, `per_txn_process`, `per_session`, or `shared` |
+| Hop budget | Platform ceiling of 3. Agents and tool servers marked `agentic: true` spend one. Tool servers and models do not |
+| State isolation | `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable`. An entry that omits it is treated as `shared_mutable` |
 
 ### High-Assurance Proof
 

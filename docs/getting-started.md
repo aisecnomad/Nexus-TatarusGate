@@ -198,7 +198,8 @@ spec:
         - name: model-provider
           port: 443
 ---
-apiVersion: tatarusgate.dev/v1alpha1
+# The API group is not decided. This placeholder does not claim a project domain.
+apiVersion: tatarus.example/v1alpha1
 kind: RoutePolicy
 metadata:
   name: assistant-to-model-policy
@@ -213,7 +214,7 @@ spec:
     defaultInputZone: zone2
   delegation:
     maxHops: 2
-    stateIsolation: per_txn_tree
+    stateIsolation: per_txn_pod
 ```
 
 ## Step 6: Verify
@@ -265,7 +266,7 @@ A deployment that handles regulated data does not pass Step 1 before Release 2 (
 | `spec.inspection.fastPath` | `RoutePolicy` CRD | `required`, `optional`, or `skip` |
 | `spec.inspection.deepPath` | `RoutePolicy` CRD | `inline`, `hold`, `on_escalation`, or `skip` |
 | `spec.delegation.maxHops` | `RoutePolicy` CRD | Maximum delegation depth (platform ceiling: 3) |
-| `spec.delegation.stateIsolation` | `RoutePolicy` CRD | `per_txn_tree`, `per_txn_pod`, or `shared` |
+| `spec.delegation.stateIsolation` | `RoutePolicy` CRD | `per_txn_pod`, `single_user`, `per_request`, or `shared_mutable` |
 | `spec.dataZones.defaultInputZone` | `RoutePolicy` CRD | Default zone for inputs: `zone1`, `zone2`, `zone3` |
 
 ---

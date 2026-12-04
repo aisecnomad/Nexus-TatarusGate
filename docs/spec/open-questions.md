@@ -1,0 +1,53 @@
+# Open questions in the specification
+
+The specification depends on material it names and does not contain, and it leaves decisions to the owner. This list records each one. An item marked **open** is not answered here. An item marked **resolved** is a fact already in the repository, not a new design choice.
+
+## Resolved
+
+**C-2. Licence.** The source says "Core (MIT)" in the capability table and "TatarusGate's own code is Apache-2.0" in the licence section. The repository `LICENSE` is MIT, and the licence section of the published specification now says MIT. Model weights stay as the source describes them: the default bundle may contain Apache-2.0 and MIT models, and Llama or Gemma weights are opt-in.
+
+## Open, because the source does not contain the answer
+
+**C-1. Missing tabs.** The source refers to a Control matrix, a Configuration reference, a Fork decision record, and an Open questions section. None of those tabs are in the source. The opening guarantee is conditional on the Control matrix acceptance tests passing, and several later sections point at the same tabs. Until the owner supplies them, those conditions cannot be checked from this repository. This file does not invent the tests, the configuration keys, or the fork record.
+
+**C-3. JSON-RPC `-32080`.** The source uses `-32080` for a policy or inspection refusal. That value sits inside the range `-32020` to `-32099`, which MCP 2026-07-28 reserves. The code to use instead is not chosen. A provisional `-32603` on one branch is not a decision.
+
+**C-4. Tool-pin allowlist.** The source refuses a tool descriptor whose top-level field is outside its list. MCP descriptors carry `icons` and `execution`. Whether those fields are pinned, dropped, or refused is not chosen. Refusing them makes a conformant tool unregisterable. Dropping them means the pin does not cover them.
+
+**C-5. Who approves a taint hold.** The taint rules do not name the approver. Leaving the approval with the subject is a risk when the subject is the person being deceived. Whether an exfiltration hold requires a group approver, and who that group is, is not chosen.
+
+**C-6. Hook freshness and the offline profile.** At 15 minutes without a refresh the source switches a laptop to the `offline_local` profile for up to 72 hours, and it also says that at 15 minutes the hooks deny where they would have asked. Those two sentences agree if `offline_local` is entered only through a signed profile and replaces an ask with a deny. That reading is not confirmed, and the transition is not specified beyond the two sentences.
+
+**C-7. One name for the Audit Ledger.** The source calls the Audit Ledger a Core component when it means reconciliation of receipts against the mint log, and an Enterprise component when it means countersigned storage in object-lock. The two functions are different. Whether they keep one name is not chosen.
+
+**C-8. The 60-second kill bound outside one cluster.** The guarantee says 60 seconds in the worst case. Without the global tier the source says a kill has to be issued in every cluster it should reach. Token lifetime bounds a token-mediated call at 60 seconds. A local hook action is bounded by the pull interval, not by that lifetime. The Core multi-cluster bound per action type is not stated as its own row.
+
+**C-9. Transaction data in the WebAuthn challenge.** The source puts the transaction digest in the challenge and records that W3C calls this a misuse of the field. It already requires entry mode for financial and destructive calls. Whether the challenge should instead be a domain-separated MAC over that digest is not chosen.
+
+**C-10. `stateIsolation` is a claim about code.** The source says a compromised workload can mix trees whatever it declared, and that a deployment which cannot accept that runs the agent as `per_txn_pod`. Whether high-impact routes refuse every other mode unless the isolation is attested is not an additional rule here.
+
+**C-11. Pasted text.** The source makes pasted text Zone 2 by default and calls that the route to goal hijack that survives the other controls. A different default per deployment class, including demoting pasted text on an unmanaged device, is not chosen.
+
+**C-12. Provider-hosted tools.** The source states this as a blind spot. Whether a hosted tool is allowed at all on a high-impact route is not chosen.
+
+**C-13. A second region for high-impact receipts.** The source says a regional loss can drop receipts up to the replication lag of object-lock storage, and it calls a synchronous witness in a second region an owner decision. Not chosen.
+
+**C-14. RFC 8693 on the wire.** The source gives the token exchange RFC 8693 semantics on an internal JSON endpoint. Interoperating with an external security token service needs the form-encoded RFC 8693 body as well. Both forms are not specified.
+
+**C-15. JSON Schema.** The source says gate 4 validates with JSON Schema 2020-12 in full. An implementation of a subset can fail closed and still not be the validator the sentence promises. Whether the sentence is qualified, or a full validator is required, is not chosen.
+
+**C-16. Schedule.** The source says the schedule is not yet estimated and is set at the Phase 0 exit. No estimate is added here.
+
+**C-17. Where the Engine runs.** The source says the Engine is a separate process on a local socket with a peer-credential check. Whether a linked library is acceptable for Standalone is not chosen. A later session vote on the shape of the enforcement point was still open when this list was written.
+
+## Owner decisions that are not specification defects
+
+These are not gaps in a sentence. They are choices only the maintainer can make.
+
+- Whether this publication of the specification should remain public. It is published because the work that produced this pull request was asked to publish it. Reverting the publication is the maintainer's decision.
+- Whether the maintainer controls `tatarusgate.dev`. Examples in this repository do not use that domain. The Kubernetes API group is undecided.
+- Who merged pull request #4, and whether the rule is a merge commit or a squash. The ledger says both.
+- Whether MIT code may sit inside an Apache-2.0 fork of agentgateway.
+- How the Go controller is integrated: a thin fork of the upstream controller, or an import of a pinned release.
+- Who the compliance owner is, and who the accountable AI owner is.
+- Team size and calendar. The specification defers the estimate to the Phase 0 exit.

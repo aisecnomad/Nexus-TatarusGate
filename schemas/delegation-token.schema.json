@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tatarusgate.example/schemas/delegation-token.json",
+  "title": "TatarusGate delegation token claims",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["iss", "sub", "client_id", "aud", "iat", "exp", "jti", "txn", "scope", "hops_left", "pod_uid", "cnf", "act"],
+  "properties": {
+    "iss": { "type": "string", "format": "uri" },
+    "sub": { "type": "string", "description": "Opaque originating principal. Never an email." },
+    "client_id": { "type": "string" },
+    "aud": { "type": "string", "format": "uri", "description": "Exactly one audience." },
+    "iat": { "type": "integer" },
+    "exp": { "type": "integer", "description": "At most 60 seconds after iat." },
+    "jti": { "type": "string" },
+    "txn": { "type": "string" },
+    "scope": { "type": "string", "description": "Meaningful only at aud." },
+    "hops_left": { "type": "integer", "minimum": 0, "maximum": 3 },
+    "pod_uid": { "type": "string" },
+    "cnf": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x5t#S256"],
+      "properties": { "x5t#S256": { "type": "string", "minLength": 1 } }
+    },
+    "act": { "$ref": "#/$defs/actor" },
+    "approval": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "H, present only on an approved mint." }
+  },
+  "$defs": {
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sub"],
+      "properties": {
+        "sub": { "type": "string" },
+        "act": { "$ref": "#/$defs/actor" }
+      }
+    }
+  }
+}
