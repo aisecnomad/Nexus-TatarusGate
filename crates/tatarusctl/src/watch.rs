@@ -237,7 +237,7 @@ mod tests {
     use tatarus_revocation_state::revocation::{Authority, Freshness, Kill, Kind};
     use tatarus_revocation_state::signing_key_from_seed;
     use tokio::io::AsyncWriteExt;
-    use tokio::net::UnixStream;
+    use tokio::net::{UnixListener, UnixStream};
 
     const CLUSTER: &str = "local";
     const TIME: u64 = 1_796_309_511_000;
@@ -316,6 +316,90 @@ mod tests {
             replica.check(&killed, Operation::ReadOnly, true, contained),
             Err(Block::Revoked)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_oversized_frame_clears_a_verified_proof() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = dir.path().join("kills");
+        Authority::initialize(&journal)?;
+        let key = signing_key_from_seed(&[92; 32])?;
+        let mut replica = Replica::new(CLUSTER, key.public_key())?;
+        let authority = Authority::open(&journal, CLUSTER, key)?;
+        let now = Instant::now();
+        replica.apply_heartbeat(&authority.heartbeat(TIME)?, TIME, now)?;
+        assert_eq!(replica.freshness(now), Freshness::Fresh);
+
+        let (mut input, output) = UnixStream::pair()?;
+        // A frame that reaches the 8 KiB wire limit needs a terminating newline.
+        input.write_all(&[b' '; 8 * 1024]).await?;
+        let frame = transport::read(&mut BufReader::new(output)).await;
+        assert!(matches!(frame, Err(FrameReadError::Oversized)));
+        assert!(check_frame(frame, &mut replica).is_err());
+        assert_eq!(replica.freshness(now), Freshness::Unverified);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_cursors_and_unexpected_frames_invalidate_only_the_affected_feed() -> Result<()>
+    {
+        // Use a short directory name to stay within the Unix socket path limit.
+        let dir = tempfile::Builder::new()
+            .prefix("tg-watch-")
+            .tempdir_in("/tmp")?;
+        let journal = dir.path().join("kills");
+        Authority::initialize(&journal)?;
+        let key = signing_key_from_seed(&[92; 32])?;
+        let public = key.public_key();
+        let authority = Authority::open(&journal, CLUSTER, key)?;
+        let challenge = [1; 32];
+        let heartbeat = authority.heartbeat(TIME)?;
+        let pull_heartbeat = authority.pull_heartbeat(TIME, challenge)?;
+        for (push, socket) in [(true, "subscribe.sock"), (false, "pull.sock")] {
+            let path = dir.path().join(socket);
+            for frame in [Frame::Rejected, Frame::More] {
+                let mut watch =
+                    Watch::new(CLUSTER, public.clone(), selector("protected"), None, false)?;
+                let now = Instant::now();
+                watch.push.apply_heartbeat(&heartbeat, TIME, now)?;
+                watch
+                    .pull
+                    .apply_pull_heartbeat(&pull_heartbeat, TIME, now, challenge)?;
+                assert_eq!(watch.push.freshness(now), Freshness::Fresh);
+                assert_eq!(watch.pull.freshness(now), Freshness::Fresh);
+                let state = RefCell::new(watch);
+                let listener = UnixListener::bind(&path)?;
+                let answer = async {
+                    let (connection, _) = listener.accept().await?;
+                    let mut connection = BufReader::new(connection);
+                    let _: serde_json::Value = transport::read(&mut connection).await?;
+                    transport::write(connection.get_mut(), &frame).await
+                };
+                let consume = async {
+                    if push {
+                        read_stream(dir.path(), &state).await
+                    } else {
+                        read_page(dir.path(), &state).await.map(|_| ())
+                    }
+                };
+                let (answered, refused) = timeout(Duration::from_secs(5), async {
+                    tokio::join!(answer, consume)
+                })
+                .await?;
+                answered?;
+                assert!(refused.is_err(), "{socket} accepted a refused frame");
+                let watch = state.into_inner();
+                let (affected, other) = if push {
+                    (watch.push, watch.pull)
+                } else {
+                    (watch.pull, watch.push)
+                };
+                assert_eq!(affected.freshness(now), Freshness::Unverified, "{socket}");
+                assert_eq!(other.freshness(now), Freshness::Fresh, "{socket}");
+                std::fs::remove_file(&path)?;
+            }
+        }
         Ok(())
     }
 

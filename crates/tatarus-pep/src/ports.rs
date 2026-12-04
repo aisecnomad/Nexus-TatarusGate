@@ -10,8 +10,8 @@ use std::fmt;
 use tatarus_core::{OperationId, Refusal, Subject, TicketId, Txn};
 
 use crate::call::{Call, EchoedTag, Target};
-use crate::freshness::Freshness;
 use crate::pipeline::Admitted;
+pub use tatarus_revocation::RevocationView;
 
 /// Why a dependency gave no usable answer.
 ///
@@ -84,43 +84,51 @@ pub enum TokenAnswer {
     TreeExpired,
 }
 
-/// What the node's copy of the revocation list says about a call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RevocationView {
-    /// Whether the delegation tree, workload, pod instance, user, tool,
-    /// backend or tenant of the call is on the list.
-    pub listed: bool,
-    /// How current the copy is.
-    pub freshness: Freshness,
-    /// Whether the call's delegation tree began before the last heartbeat
-    /// this copy verified. The adapter compares the tree's start time in the
-    /// verified token with the signed time of that heartbeat.
-    ///
-    /// A stale copy says nothing about a tree that began after it went
-    /// quiet: the user or the workload behind that tree may have been killed
-    /// in between. Such a tree is a new tree to this node. Set `false` when
-    /// the call has no verified token or the comparison cannot be made.
-    pub tree_predates_heartbeat: bool,
-}
-
 /// A budget reservation made at gate 3. The value is the adapter's own
 /// handle; this crate only carries it to whoever must settle or release it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Reservation(pub u64);
 
 /// The answer of admission control at gate 3.
+///
+/// A limit that refuses may say when it lifts. `retry_after_secs` is that
+/// time, in seconds, and becomes the caller's `Retry-After`:
+///
+/// - `None`, or `Some(0)`, means the limiter does not say. The caller gets
+///   the default of one second.
+/// - Anything above five minutes is cut to five minutes, as for a delay
+///   from the Engine, so that one wrong answer cannot park a caller for
+///   years.
+///
+/// Say it when you know it. A token bucket knows when the next token comes.
+/// A budget window knows when it ends. A tree's call cap lifts only when the
+/// tree ends, so a limiter that does not say how long that is leaves the
+/// caller retrying every second until then: a waste of load, though never a
+/// way past the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionAnswer {
     /// Within every limit. Budget for the call is reserved.
     Admitted(Reservation),
     /// Over a rate limit.
-    RateLimited,
+    RateLimited {
+        /// Seconds until the limit lifts, if the limiter knows.
+        retry_after_secs: Option<u32>,
+    },
     /// The delegation tree has made all the calls it may make.
-    CallBudgetExhausted,
+    CallBudgetExhausted {
+        /// Seconds until the limit lifts, if the limiter knows.
+        retry_after_secs: Option<u32>,
+    },
     /// Over a spend or usage budget.
-    BudgetExhausted,
+    BudgetExhausted {
+        /// Seconds until the limit lifts, if the limiter knows.
+        retry_after_secs: Option<u32>,
+    },
     /// Shed under load.
-    Overloaded,
+    Overloaded {
+        /// Seconds until the load is expected to ease, if the limiter knows.
+        retry_after_secs: Option<u32>,
+    },
 }
 
 /// The result of the route's require rules at gate 3.
