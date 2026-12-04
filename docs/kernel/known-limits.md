@@ -83,6 +83,12 @@ development CA signs any pod UID, so the cap is not a security control there.
 | R4 | Info | An explicit empty `action_classes` list reads as every high-impact class, the same as an absent list; `tatarus-core`'s `ActionClasses::try_from` refuses an empty list as a mistake. | None. | Make the registry refuse an explicit empty list at decode. |
 | R5 | Info | `Registry::load` exists on Unix only, because `tatarus_trust::VersionGuard` does. | None. | A guard for other platforms. |
 
+## tatarus-crypto
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| C1 | Low | An ES256 token has a second spelling that verifies: `(r, s)` and `(r, n - s)` both do, and `verify_compact_pinned` accepts both, for a token that the product mints as well as for a third party's. A replay cache, a one-use check or a revocation list keyed on the token text, on its signature, or on a hash of either does not see the second spelling. Nothing keys on token text yet. Pinned by `an_es256_token_has_a_second_spelling_that_also_verifies`. | Key such a list on `VerifiedCompact::token_digest()` (the signed bytes) or on `jti`, never on the text. Review rule for the Token Service and for every consumer of a token. | The Token Service mints low-S signatures, and the product's own verifier refuses high-S for tokens whose issuer is the product. Third-party tokens stay lenient. |
+
 ## The workspace as a whole
 
 From the [security review](security-review.md), which has the evidence and the

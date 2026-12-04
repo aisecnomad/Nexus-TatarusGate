@@ -18,23 +18,37 @@
 //! [`verify_compact_pinned`], which also requires the authenticated header to
 //! name the key's algorithm, unless the caller has its own header policy.
 //!
-//! # One spelling
+//! # One spelling, and where it ends
 //!
 //! [`split_compact`] accepts a token only in its canonical spelling: three
 //! non-empty segments of unpadded base64url with no stray bits and no
-//! whitespace. Two different strings therefore never decode to the same
-//! token, so a token can be compared, cached or revoked by its text.
+//! whitespace. A header and a payload therefore have one spelling each, and
+//! the signed bytes (the first two segments and the dot between them) are the
+//! same in every copy of a token.
+//!
+//! The signature has no such guarantee. An ES256 signature `(r, s)` verifies
+//! together with `(r, n - s)`, where `n` is the order of the curve, so anyone
+//! who has seen a token can write a second string that verifies for the same
+//! header and payload, and [`verify_compact_pinned`] accepts both.
+//! **The text of a token is not an identifier.** Do not key a replay cache, a
+//! one-use check or a revocation list on the token, on its signature, or on a
+//! hash of either: the second spelling is a token that the list has not seen.
+//! Key it on [`VerifiedCompact::token_digest`], which covers the signed bytes
+//! and so is the same for both spellings, or on a claim that the issuer put in
+//! the payload, such as `jti`.
 
 use std::fmt;
 
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
+use tatarus_core::Sha256Digest;
 use zeroize::Zeroize;
 
 pub use crate::b64::{
     Base64Error, b64_decode_strict, b64_encode, b64url_decode_strict, b64url_encode,
 };
+use crate::digest::sha256;
 use crate::sig::{PublicKey, SignError, SignatureAlgorithm, SignatureError, Signer};
 
 /// Why a compact JWS could not be made, was malformed or did not verify.
@@ -230,6 +244,24 @@ impl<'a> VerifiedCompact<'a> {
     pub fn payload(&self) -> &'a [u8] {
         &self.parts.payload
     }
+
+    /// The SHA-256 digest of the bytes the signature covers: the header
+    /// segment, the dot and the payload segment, as they were in the token.
+    ///
+    /// This is what to hold in a replay cache, a one-use check or a
+    /// revocation list. The signature is not part of what is hashed, so the
+    /// two spellings of an ES256 token (see the module documentation) give
+    /// one digest, and a token whose header or payload differs by one byte
+    /// gives another. A token signed twice over the same bytes gives one
+    /// digest.
+    ///
+    /// The digest does not name the key. Two issuers that sign the same
+    /// bytes give the same digest, so a list that must keep issuers apart
+    /// holds the key's identifier next to it.
+    #[must_use]
+    pub fn token_digest(&self) -> Sha256Digest {
+        sha256(&self.parts.signing_input)
+    }
 }
 
 impl fmt::Debug for VerifiedCompact<'_> {
@@ -383,6 +415,25 @@ mod tests {
         r#"{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#;
     const RFC8037_TOKEN: &str = "eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc.hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg";
 
+    // The signature segment of the RFC 7515 token is the high-S one of the two
+    // that verify. This is the other one, `r || (n - s)` with `n` the order of
+    // P-256. Python 3 integer arithmetic wrote it, not this crate.
+    const RFC7515_SIGNATURE_TWIN: &str =
+        "DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmU69fgrc8OPGycO0lD3tat_FoFp57SETepkeks4eL_QfA";
+    // Python 3 `hashlib.sha256` of the first two segments of each example
+    // token and the dot between them, written out from the token text.
+    const RFC7515_SIGNED_BYTES_SHA256: &str =
+        "21c67368f436577f447f805162ca13b80d046a3fe467247e65ea477aa750fa2e";
+    const RFC8037_SIGNED_BYTES_SHA256: &str =
+        "78ce38070190e3d682ce8573db6dcde304b6108a5a4e7ccf122e2d27d2cec7a0";
+
+    /// The RFC 7515 token with its second spelling: the same header and
+    /// payload, the other valid signature.
+    fn rfc7515_twin() -> String {
+        let (signed, _) = RFC7515_TOKEN.rsplit_once('.').unwrap();
+        format!("{signed}.{RFC7515_SIGNATURE_TWIN}")
+    }
+
     fn es256() -> SigningKey {
         SigningKey::generate(SignatureAlgorithm::Es256).unwrap()
     }
@@ -409,6 +460,79 @@ mod tests {
         let verified = verify_compact(&parts, &key).unwrap();
         assert_eq!(verified.header(), br#"{"alg":"EdDSA"}"#);
         assert_eq!(verified.payload(), b"Example of Ed25519 signing");
+    }
+
+    #[test]
+    fn an_es256_token_has_a_second_spelling_that_also_verifies() {
+        // The premise of the guidance in the module documentation: two
+        // different strings, one signed header and payload, both accepted by
+        // the pinned verifier. A cache or a revocation list keyed on the text
+        // would not know the second string.
+        let key = PublicKey::from_jwk(RFC7515_JWK.as_bytes()).unwrap();
+        let twin = rfc7515_twin();
+        assert_ne!(twin, RFC7515_TOKEN);
+        for token in [RFC7515_TOKEN, twin.as_str()] {
+            let parts = split_compact(token, MAX).unwrap();
+            verify_compact_pinned(&parts, &key).unwrap();
+        }
+        // It is the signature segment and nothing else that differs.
+        let (signed, signature) = RFC7515_TOKEN.rsplit_once('.').unwrap();
+        assert!(twin.starts_with(signed));
+        assert_ne!(twin.rsplit_once('.').unwrap().1, signature);
+    }
+
+    #[test]
+    fn both_spellings_of_an_es256_token_have_the_digest_of_the_signed_bytes() {
+        let key = PublicKey::from_jwk(RFC7515_JWK.as_bytes()).unwrap();
+        let expected = Sha256Digest::from_hex(RFC7515_SIGNED_BYTES_SHA256).unwrap();
+        let twin = rfc7515_twin();
+        for token in [RFC7515_TOKEN, twin.as_str()] {
+            let parts = split_compact(token, MAX).unwrap();
+            let verified = verify_compact_pinned(&parts, &key).unwrap();
+            assert_eq!(verified.token_digest(), expected, "{token}");
+            assert_eq!(verified.token_digest(), sha256(parts.signing_input()));
+        }
+    }
+
+    #[test]
+    fn the_digest_of_an_ed25519_token_is_the_digest_of_its_signed_bytes() {
+        let key = PublicKey::from_jwk(RFC8037_JWK.as_bytes()).unwrap();
+        let parts = split_compact(RFC8037_TOKEN, MAX).unwrap();
+        let verified = verify_compact_pinned(&parts, &key).unwrap();
+        assert_eq!(
+            verified.token_digest(),
+            Sha256Digest::from_hex(RFC8037_SIGNED_BYTES_SHA256).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_digest_follows_the_signed_bytes_and_only_them() {
+        let key = es256();
+        let other_header = br#"{"alg":"ES256","kid":"k2"}"#;
+        let tokens = [
+            sign_compact(ES256_HEADER, br#"{"jti":"a"}"#, &key).unwrap(),
+            sign_compact(ES256_HEADER, br#"{"jti":"b"}"#, &key).unwrap(),
+            sign_compact(other_header, br#"{"jti":"a"}"#, &key).unwrap(),
+        ];
+        let digests: Vec<Sha256Digest> = tokens
+            .iter()
+            .map(|token| {
+                let parts = split_compact(token, MAX).unwrap();
+                verify_compact_pinned(&parts, &key.public_key())
+                    .unwrap()
+                    .token_digest()
+            })
+            .collect();
+        // One byte of the payload, or of the header, makes another token.
+        assert_ne!(digests[0], digests[1]);
+        assert_ne!(digests[0], digests[2]);
+        assert_ne!(digests[1], digests[2]);
+        // Signing the same bytes again, which gives another signature for
+        // ECDSA, gives the same digest.
+        let again = sign_compact(ES256_HEADER, br#"{"jti":"a"}"#, &key).unwrap();
+        let parts = split_compact(&again, MAX).unwrap();
+        let verified = verify_compact_pinned(&parts, &key.public_key()).unwrap();
+        assert_eq!(verified.token_digest(), digests[0]);
     }
 
     #[test]
