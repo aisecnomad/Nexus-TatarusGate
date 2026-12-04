@@ -11,7 +11,10 @@ class RulesetRecommendation(unittest.TestCase):
     def test_targets_main_and_the_item_e_check(self):
         text = (ROOT / "docs" / "governance" / "branch-protection.md").read_text()
         self.assertIn("does not perform them", text)
-        self.assertIn("does not add `.github/workflows/verified-ci.yml`", text)
+        self.assertIn(
+            "`Verified CI` is the aggregate job of `.github/workflows/verified-ci.yml`",
+            text,
+        )
         ruleset = json.loads(
             (ROOT / "docs" / "governance" / "recommended-ruleset.json").read_text()
         )
