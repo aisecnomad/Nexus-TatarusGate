@@ -4,6 +4,7 @@
 //! No fallback-to-permit logic may exist anywhere in the system.
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
+use tatarusgate_policy::deadline::EvaluationDeadline;
 use tatarusgate_policy::engine::{PolicyEvaluator, PolicyLayer, PolicyResult, TwoLayerEngine};
 use tatarusgate_policy::error::PolicyError;
 use tatarusgate_policy::health::EngineHealthCheck;
@@ -156,9 +157,37 @@ impl SecurityTest for EngineTimeout {
     }
 
     fn run(&self) -> (TestVerdict, String) {
+        // A deadline that hasn't passed should allow evaluation
+        let fresh_deadline = EvaluationDeadline::new(5000);
+        if fresh_deadline.check().is_err() {
+            return (
+                TestVerdict::Fail,
+                "fresh deadline denied evaluation".into(),
+            );
+        }
+
+        // A deadline of 1ms that we sleep past should deny
+        let expired_deadline = EvaluationDeadline::new(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        match expired_deadline.check() {
+            Err(PolicyError::EngineTimeout { timeout_ms: 1 }) => {}
+            Ok(()) => {
+                return (
+                    TestVerdict::Fail,
+                    "expired deadline did not deny — unbounded evaluation possible".into(),
+                );
+            }
+            Err(e) => {
+                return (
+                    TestVerdict::Fail,
+                    format!("wrong error type for timeout: {e}"),
+                );
+            }
+        }
+
         (
-            TestVerdict::Skip,
-            "Engine timeout handling not yet wired — requires async deadline".into(),
+            TestVerdict::Pass,
+            "evaluation deadline enforced — expired deadline denies (CWE-400)".into(),
         )
     }
 }
