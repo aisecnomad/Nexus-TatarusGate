@@ -49,6 +49,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the source tree for tracked Cargo output
+        run: |
+          tracked=$(git ls-files -- target/)
+          if [[ -n "$tracked" ]]; then
+            echo "Cargo build output under target/ is tracked. Remove it from the Git index."
+            exit 1
+          fi
       - id: lanes
         run: python3 tools/ci/lanes.py | tee -a "$GITHUB_OUTPUT"
 
@@ -203,7 +210,7 @@ jobs:
           python3 -B examples/revocation_latency.py "$CARGO_TARGET_DIR/debug/tatarusctl" --rounds 3 --interval 0
 
   controller:
-    name: Go control plane (vet, race tests, no dependencies)
+    name: Go differential verifiers (vet, race tests, package boundary)
     needs: inventory
     if: needs.inventory.outputs.has_controller == 'true'
     runs-on: ubuntu-24.04
@@ -223,12 +230,23 @@ jobs:
         run: |
           test "$(go list -m all | wc -l)" -eq 1
           test ! -e go.sum
+      - name: Verify the differential module contains no command packages
+        run: |
+          commands="$(go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./...)"
+          if [ -n "$commands" ]; then
+            printf 'Unexpected command packages in the Go verifier module:\n%s\n' "$commands"
+            exit 1
+          fi
       - name: gofmt
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
+      - name: Verify that shipped Go binaries do not import differential packages
+        run: python3 ../tools/ci/check_go_differential.py
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - name: Fuzz canonical JSON
+        run: go test -run '^$' -fuzz '^FuzzCanonicalizeIsStableAndNeverPanics$' -fuzztime 20s ./internal/jcs
 
   contracts:
     name: Contract fixtures replay

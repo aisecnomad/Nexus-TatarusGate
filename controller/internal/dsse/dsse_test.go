@@ -103,3 +103,17 @@ func TestVerifyRefusals(t *testing.T) {
 		})
 	}
 }
+
+func TestThresholdCountsIndependentKeysAcrossAliases(t *testing.T) {
+	key, private := newKey(t)
+	data := []byte("fixture")
+	env := Envelope{PayloadType: "application/json", Payload: base64.StdEncoding.EncodeToString(data)}
+	for _, alias := range []string{"old", "current"} {
+		env.Signatures = append(env.Signatures, sign(t, env.PayloadType, data, alias, private))
+	}
+	ring := map[string]ed25519.PublicKey{"old": key, "current": key}
+	_, ids, err := Verify(&env, ring, 2)
+	if err == nil || len(ids) != 1 || ids[0] != "current" {
+		t.Fatalf("unexpected threshold result: ids=%v err=%v", ids, err)
+	}
+}

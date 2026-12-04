@@ -1,10 +1,6 @@
 // Package dsse verifies DSSE v1 envelopes signed with Ed25519.
 //
-// It is deliberately verify-only. The Go control plane never signs and never
-// defines canonical bytes (ADR-0001, item 4): signing keys live in the Rust
-// trust services. Verification here exists so the Registry can check
-// AgentBOM attestations, signed grants and ShadowScan findings that other
-// components produced.
+// This off-path differential implementation authenticates externally produced envelopes.
 package dsse
 
 import (
@@ -50,7 +46,7 @@ func PAE(payloadType string, payload []byte) []byte {
 }
 
 // Verify checks env against trustedKeys and returns the decoded payload and the
-// sorted key IDs that verified. A key ID counts once however often it appears,
+// sorted key IDs that verified. A public key counts once across all of its trusted aliases,
 // and minSigners must be at least 1: a verifier that accepts zero signers
 // accepts unsigned payloads.
 func Verify(env *Envelope, trustedKeys map[string]ed25519.PublicKey, minSigners int) ([]byte, []string, error) {
@@ -71,14 +67,10 @@ func Verify(env *Envelope, trustedKeys map[string]ed25519.PublicKey, minSigners 
 		return nil, nil, fmt.Errorf("%w: invalid base64 payload", ErrInvalid)
 	}
 	pae := PAE(env.PayloadType, payload)
-	seen := make(map[string]struct{}, len(env.Signatures))
-	verified := make([]string, 0, len(env.Signatures))
+	signers := make(map[[ed25519.PublicKeySize]byte]string, len(env.Signatures))
 	for _, s := range env.Signatures {
-		if _, dup := seen[s.KeyID]; dup {
-			continue
-		}
 		pub, ok := trustedKeys[s.KeyID]
-		if !ok || len(pub) != ed25519.PublicKeySize {
+		if !ok || len(pub) != ed25519.PublicKeySize || len(s.Sig) != base64.StdEncoding.EncodedLen(ed25519.SignatureSize) {
 			continue
 		}
 		sig, err := base64.StdEncoding.Strict().DecodeString(s.Sig)
@@ -86,9 +78,15 @@ func Verify(env *Envelope, trustedKeys map[string]ed25519.PublicKey, minSigners 
 			continue
 		}
 		if ed25519.Verify(pub, pae, sig) {
-			seen[s.KeyID] = struct{}{}
-			verified = append(verified, s.KeyID)
+			fingerprint := [ed25519.PublicKeySize]byte(pub)
+			if current, exists := signers[fingerprint]; !exists || s.KeyID < current {
+				signers[fingerprint] = s.KeyID
+			}
 		}
+	}
+	verified := make([]string, 0, len(signers))
+	for _, id := range signers {
+		verified = append(verified, id)
 	}
 	sort.Strings(verified)
 	if len(verified) < minSigners {
