@@ -273,16 +273,30 @@ fn a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage() {
 #[test]
 fn every_answer_of_admission_but_admitted_refuses_and_reserves_nothing() {
     let cases = [
-        (Ok(AdmissionAnswer::RateLimited), Reason::RateLimited),
         (
-            Ok(AdmissionAnswer::CallBudgetExhausted),
+            Ok(AdmissionAnswer::RateLimited {
+                retry_after_secs: None,
+            }),
+            Reason::RateLimited,
+        ),
+        (
+            Ok(AdmissionAnswer::CallBudgetExhausted {
+                retry_after_secs: Some(60),
+            }),
             Reason::CallBudgetExhausted,
         ),
         (
-            Ok(AdmissionAnswer::BudgetExhausted),
+            Ok(AdmissionAnswer::BudgetExhausted {
+                retry_after_secs: None,
+            }),
             Reason::BudgetExhausted,
         ),
-        (Ok(AdmissionAnswer::Overloaded), Reason::Overloaded),
+        (
+            Ok(AdmissionAnswer::Overloaded {
+                retry_after_secs: Some(0),
+            }),
+            Reason::Overloaded,
+        ),
         (Err(PortFailure::Unavailable), Reason::DependencyUnavailable),
         (
             Err(PortFailure::DeadlineExceeded),
@@ -1399,10 +1413,18 @@ fn any_script(claimed: Target) -> impl Strategy<Value = Script> {
         AdmissionAnswer::Admitted(RESERVATION),
         AdmissionAnswer::Admitted(RESERVATION),
         AdmissionAnswer::Admitted(RESERVATION),
-        AdmissionAnswer::RateLimited,
-        AdmissionAnswer::CallBudgetExhausted,
-        AdmissionAnswer::BudgetExhausted,
-        AdmissionAnswer::Overloaded,
+        AdmissionAnswer::RateLimited {
+            retry_after_secs: None,
+        },
+        AdmissionAnswer::CallBudgetExhausted {
+            retry_after_secs: Some(60),
+        },
+        AdmissionAnswer::BudgetExhausted {
+            retry_after_secs: None,
+        },
+        AdmissionAnswer::Overloaded {
+            retry_after_secs: Some(0),
+        },
     ]);
     let rules = port(vec![RouteRules::Pass, RouteRules::Pass, RouteRules::Fail]);
     (
