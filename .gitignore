@@ -20,6 +20,7 @@
 # Python tooling under tools/
 __pycache__/
 *.pyc
+.pytest_cache/
 .venv/
 
 # Coverage and fuzzing artefacts
@@ -33,3 +34,13 @@ __pycache__/
 *.mutbak
 *.orig
 *.rej
+
+# Build and distribution artefacts
+bin/
+dist/
+*.out
+*.prof
+*.test
+*.sock
+*.wal
+*.spool

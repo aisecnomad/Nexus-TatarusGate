@@ -1,0 +1,101 @@
+"""Unit tests for check_action_pins.py. Run: python3 -m unittest discover -s tools/ci/tests"""
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import check_action_pins as cap  # noqa: E402
+
+SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+
+
+def write_workflow(root: Path, body: str, name: str = "ci.yml") -> Path:
+    directory = root / ".github" / "workflows"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+class CheckActionPins(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pins-")
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def check(self, body: str):
+        path = write_workflow(self.root, body)
+        return cap.check_file(path)
+
+    def test_clean_workflow_passes(self):
+        errors, warnings = self.check(
+            "name: ok\non: [push]\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n"
+            f"      - uses: actions/checkout@{SHA} # v7.0.1\n        with:\n          persist-credentials: false\n"
+            f"      - uses: actions/setup-python@{SHA} # v7.1.0\n"
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
+
+    def test_tag_pin_is_an_error(self):
+        errors, _ = self.check(
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false\n"
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("not a 40-hex commit SHA", errors[0])
+
+    def test_missing_version_is_an_error(self):
+        errors, _ = self.check("permissions: {}\njobs:\n  a:\n    steps:\n      - uses: some/action\n")
+        self.assertTrue(any("has no version" in e for e in errors))
+
+    def test_missing_permissions_is_an_error(self):
+        errors, _ = self.check(f"jobs:\n  a:\n    steps:\n      - uses: some/action@{SHA} # v1\n")
+        self.assertTrue(any("permissions" in e for e in errors))
+
+    def test_checkout_without_persist_false_is_an_error(self):
+        errors, _ = self.check(
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7.0.1\n"
+            f"      - uses: other/thing@{SHA} # v1\n        with:\n          persist-credentials: false\n"
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("persist-credentials", errors[0])
+
+    def test_persist_false_before_uses_in_same_step_is_accepted(self):
+        errors, _ = self.check(
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - name: get\n        with:\n          persist-credentials: false\n        uses: actions/checkout@{SHA} # v7.0.1\n"
+        )
+        self.assertEqual(errors, [])
+
+    def test_missing_tag_comment_is_only_a_warning(self):
+        errors, warnings = self.check(
+            f"permissions: {{}}\njobs:\n  a:\n    steps:\n      - uses: actions/setup-go@{SHA}\n"
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+
+    def test_docker_image_needs_digest(self):
+        errors, _ = self.check(
+            "permissions: {}\njobs:\n  a:\n    steps:\n      - uses: docker://alpine:3.20\n"
+            "      - uses: docker://alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000\n"
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("docker image", errors[0])
+
+    def test_local_action_is_exempt(self):
+        errors, warnings = self.check("permissions: {}\njobs:\n  a:\n    steps:\n      - uses: ./.github/actions/local\n")
+        self.assertEqual((errors, warnings), ([], []))
+
+    def test_main_reports_nonzero_on_error(self):
+        write_workflow(self.root, "jobs:\n  a:\n    steps:\n      - uses: a/b@main\n")
+        self.assertEqual(cap.main(["check", str(self.root)]), 1)
+
+    def test_main_reports_zero_when_no_workflows(self):
+        self.assertEqual(cap.main(["check", str(self.root)]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

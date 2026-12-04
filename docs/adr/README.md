@@ -31,6 +31,12 @@ that supersedes the old one and link the two.
 | [0018](0018-the-decision-path-is-a-library.md) | The decision path is a library, and proxies call it | Accepted, deviation |
 | [0019](0019-unsupported-tool-members.md) | A tool definition with a member the pin does not cover is refused | Accepted |
 
+## ADR-M001 — Language follows the plane
+
+`0001-language-follows-the-plane.md` is the decision record for the implementation language of each plane. It replaces the two ledger texts ADR-M001 (issue #1, comment 7395424281) and ADR-0001 (comment 7395445044). Those comments remain in the ledger as history. They are not the record.
+
+The record is the rows both texts share, plus the items the session ballot approved when it closed at 00:45 UTC on 4 December 2026. It is not a commit signed with the maintainer's key. Every comment on the ledger was posted by the same GitHub account, so the text of a comment cannot prove who composed it. The ballot is a public tally of those comments, recounted in the ledger, and this file copies that tally.
+
 ## Scope of these records
 
 These records cover the Rust workspace under `crates/`. Other implementations
