@@ -455,6 +455,31 @@ fn is_same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
+/// Checks an open file against the examination of its name.
+///
+/// The checks on the name came first; the read is on an open file. The open
+/// file is checked too, and it must be the file that was examined, so that
+/// swapping the name for a link in between gains nothing. It is a function of
+/// its own so that a test can hand it a file other than the one examined.
+fn check_opened(
+    before: &fs::Metadata,
+    file: &File,
+    max_len: u64,
+    what: &'static str,
+) -> Result<(), KeyStoreError> {
+    let meta = file
+        .metadata()
+        .map_err(|source| KeyStoreError::Io { what, source })?;
+    if !meta.file_type().is_file() || !is_same_file(before, &meta) {
+        return Err(KeyStoreError::NotPlain { what });
+    }
+    check_mode(&meta, what)?;
+    if meta.len() > max_len {
+        return Err(KeyStoreError::TooLarge { what });
+    }
+    Ok(())
+}
+
 /// Reads a file of the store after checking that it is a regular file that
 /// only its owner can access. The result is erased when dropped.
 fn read_private_file(
@@ -472,17 +497,7 @@ fn read_private_file(
     check_mode(&before, what)?;
 
     let file = File::open(&path).map_err(io_error)?;
-    // The checks above were on a name; the read is on an open file. Check
-    // the open file too, and that it is the file that was examined, so that
-    // swapping the name for a link in between gains nothing.
-    let meta = file.metadata().map_err(io_error)?;
-    if !meta.file_type().is_file() || !is_same_file(&before, &meta) {
-        return Err(KeyStoreError::NotPlain { what });
-    }
-    check_mode(&meta, what)?;
-    if meta.len() > max_len {
-        return Err(KeyStoreError::TooLarge { what });
-    }
+    check_opened(&before, &file, max_len, what)?;
 
     // One allocation of the final size, so the secret is not left behind in
     // buffers that grew. The limit is enforced on the bytes actually read,
@@ -648,6 +663,22 @@ mod tests {
         let b = fs::metadata(dir.join("root.issuer.p8")).unwrap();
         assert!(is_same_file(&a, &a));
         assert!(!is_same_file(&a, &b));
+    }
+
+    #[test]
+    fn an_open_file_that_is_not_the_one_examined_is_refused() {
+        // The name was examined as one file and the handle that came of
+        // opening it is another, as when the name is swapped in between.
+        let (_guard, dir, _store) = new_store();
+        let examined_name = dir.join(root_file(RootKeyClass::ALL[0]));
+        let examined = fs::symlink_metadata(&examined_name).unwrap();
+        let other = File::open(dir.join(root_file(RootKeyClass::ALL[1]))).unwrap();
+        assert!(matches!(
+            check_opened(&examined, &other, 4096, "a test file"),
+            Err(KeyStoreError::NotPlain { .. })
+        ));
+        let same = File::open(&examined_name).unwrap();
+        assert!(check_opened(&examined, &same, 4096, "a test file").is_ok());
     }
 
     #[test]
