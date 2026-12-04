@@ -239,14 +239,46 @@ impl fmt::Display for ReplicationMode {
 // ---- Transport -----------------------------------------------------------
 
 /// An acknowledgement from one replica, as the transport vouches for it.
+///
+/// The fields are private so that the only things that can make one are a
+/// transport, which says whom it proved, and the client, which counts it
+/// only if it names the replica the slot expects and the record's digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaAck {
+    replica: SpiffeId,
+    digest: Sha256Digest,
+    position: u64,
+}
+
+impl ReplicaAck {
+    /// An acknowledgement that `replica`, by the identity the transport
+    /// proved, holds the record with `digest` at `position` on its log.
+    #[must_use]
+    pub const fn new(replica: SpiffeId, digest: Sha256Digest, position: u64) -> Self {
+        Self {
+            replica,
+            digest,
+            position,
+        }
+    }
+
     /// The replica that answered, by the identity the transport proved.
-    pub replica: SpiffeId,
+    #[must_use]
+    pub const fn replica(&self) -> &SpiffeId {
+        &self.replica
+    }
+
     /// The digest of the record the replica says it holds.
-    pub digest: Sha256Digest,
+    #[must_use]
+    pub const fn digest(&self) -> Sha256Digest {
+        self.digest
+    }
+
     /// The position of the record on that replica's log.
-    pub position: u64,
+    #[must_use]
+    pub const fn position(&self) -> u64 {
+        self.position
+    }
 }
 
 /// Why one replica did not acknowledge.
@@ -415,15 +447,47 @@ impl QuorumTally {
 // ---- The client ----------------------------------------------------------
 
 /// A record that is durable on a quorum.
+///
+/// Only [`WalClient::append`] makes one, after it has counted a quorum of
+/// acknowledgements, so holding one is the proof that the record was
+/// durable when the call returned. The fields are private for that reason:
+/// a value built by hand would say so with nothing behind it:
+///
+/// ```compile_fail,E0451
+/// use tatarus_wal::{Durable, ReplicationMode};
+///
+/// let _forged = Durable {
+///     digest: tatarus_core::Sha256Digest::from_bytes([0; 32]),
+///     mode: ReplicationMode::Single,
+///     acks: Vec::new(),
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Durable {
+    digest: Sha256Digest,
+    mode: ReplicationMode,
+    acks: Vec<ReplicaAck>,
+}
+
+impl Durable {
     /// The digest of the record.
-    pub digest: Sha256Digest,
+    #[must_use]
+    pub const fn digest(&self) -> Sha256Digest {
+        self.digest
+    }
+
     /// The replication the record was written under.
-    pub mode: ReplicationMode,
+    #[must_use]
+    pub const fn mode(&self) -> ReplicationMode {
+        self.mode
+    }
+
     /// The acknowledgements that were counted: one per replica, each for
-    /// `digest`.
-    pub acks: Vec<ReplicaAck>,
+    /// [`Durable::digest`].
+    #[must_use]
+    pub fn acks(&self) -> &[ReplicaAck] {
+        &self.acks
+    }
 }
 
 /// Why the writer cannot say a record is durable.

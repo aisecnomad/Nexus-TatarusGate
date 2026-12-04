@@ -123,11 +123,7 @@ impl Transport for Scripted {
 }
 
 fn ack(replica: SpiffeId, digest: Sha256Digest) -> ReplicaAck {
-    ReplicaAck {
-        replica,
-        digest,
-        position: 1,
-    }
+    ReplicaAck::new(replica, digest, 1)
 }
 
 fn a_record() -> WalRecord {
@@ -151,7 +147,7 @@ fn quorum_client(scripts: Vec<Script>, deadline_ms: u64) -> (WalClient, Arc<Scri
 }
 
 fn acked(durable: &tatarus_wal::Durable) -> BTreeSet<SpiffeId> {
-    durable.acks.iter().map(|a| a.replica.clone()).collect()
+    durable.acks().iter().map(|a| a.replica().clone()).collect()
 }
 
 const FAST: Script = Script::Ack { delay_ms: 1 };
@@ -169,15 +165,15 @@ async fn two_fast_acknowledgements_make_a_quorum_without_waiting_for_the_third()
         started.elapsed() < Duration::from_millis(GENEROUS_MS / 2),
         "the client waited for the silent replica"
     );
-    assert_eq!(durable.digest, record.digest());
-    assert_eq!(durable.acks.len(), 2);
+    assert_eq!(durable.digest(), record.digest());
+    assert_eq!(durable.acks().len(), 2);
     assert_eq!(
         acked(&durable),
         [replica_id(0), replica_id(1)].into_iter().collect()
     );
-    assert!(durable.acks.iter().all(|a| a.digest == record.digest()));
+    assert!(durable.acks().iter().all(|a| a.digest() == record.digest()));
     assert_eq!(
-        durable.mode,
+        durable.mode(),
         ReplicationMode::Quorum {
             replicas: 3,
             quorum: 2
@@ -213,7 +209,7 @@ async fn one_failed_replica_does_not_stop_a_quorum_of_the_others() {
         GENEROUS_MS,
     );
     let durable = client.append(&a_record()).await.unwrap();
-    assert_eq!(durable.acks.len(), 2);
+    assert_eq!(durable.acks().len(), 2);
     assert!(!acked(&durable).contains(&replica_id(0)));
 }
 
@@ -438,7 +434,7 @@ async fn a_wrong_digest_from_one_replica_leaves_the_others_to_make_the_quorum() 
     );
     let record = a_record();
     let durable = client.append(&record).await.unwrap();
-    assert!(durable.acks.iter().all(|a| a.digest == record.digest()));
+    assert!(durable.acks().iter().all(|a| a.digest() == record.digest()));
     assert!(!acked(&durable).contains(&replica_id(1)));
 }
 
@@ -454,7 +450,7 @@ async fn a_replica_task_that_panics_is_a_failure_and_not_a_hang() {
         ],
         GENEROUS_MS,
     );
-    assert_eq!(client.append(&a_record()).await.unwrap().acks.len(), 2);
+    assert_eq!(client.append(&a_record()).await.unwrap().acks().len(), 2);
 
     let (client, _) = quorum_client(
         vec![
@@ -481,8 +477,8 @@ async fn a_single_replica_is_a_quorum_of_one_and_says_so() {
     );
     assert_eq!(client.mode(), ReplicationMode::Single);
     let durable = client.append(&a_record()).await.unwrap();
-    assert_eq!(durable.mode, ReplicationMode::Single);
-    assert_eq!(durable.acks.len(), 1);
+    assert_eq!(durable.mode(), ReplicationMode::Single);
+    assert_eq!(durable.acks().len(), 1);
 }
 
 #[tokio::test]
