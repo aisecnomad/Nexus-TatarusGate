@@ -76,6 +76,16 @@ impl<R: RevocationChecker> TokenValidator<R> {
             return Ok(());
         }
 
+        let chain_len = token.delegation_chain.len();
+        if chain_len > usize::from(token.hop_budget) {
+            return Err(GateError::DelegationChainInvalid {
+                reason: format!(
+                    "chain length {chain_len} exceeds hop budget {}",
+                    token.hop_budget
+                ),
+            });
+        }
+
         let first = &token.delegation_chain[0];
         if first.from != token.issuer {
             return Err(GateError::DelegationChainInvalid {
@@ -215,5 +225,47 @@ mod tests {
             result,
             Err(GateError::TokenValidationFailed { .. })
         ));
+    }
+
+    #[test]
+    fn hop_budget_exceeded_rejected() {
+        use tatarusgate_types::token::DelegationHop;
+
+        let v = TokenValidator::new(NoRevocations);
+        let mut token = valid_token();
+        token.hop_budget = 1; // allow only 1 hop
+        token.delegation_chain = vec![
+            DelegationHop {
+                from: spiffe("spiffe://trust/issuer"),
+                to: spiffe("spiffe://trust/intermediary"),
+                timestamp: 1000,
+            },
+            DelegationHop {
+                from: spiffe("spiffe://trust/intermediary"),
+                to: spiffe("spiffe://trust/agent-a"),
+                timestamp: 1001,
+            },
+        ];
+        let result = v.validate(&token, &spiffe("spiffe://trust/tool-b"), 1030);
+        assert!(matches!(
+            result,
+            Err(GateError::DelegationChainInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn hop_budget_within_limit_accepted() {
+        use tatarusgate_types::token::DelegationHop;
+
+        let v = TokenValidator::new(NoRevocations);
+        let mut token = valid_token();
+        token.hop_budget = 3;
+        token.delegation_chain = vec![DelegationHop {
+            from: spiffe("spiffe://trust/issuer"),
+            to: spiffe("spiffe://trust/agent-a"),
+            timestamp: 1000,
+        }];
+        let result = v.validate(&token, &spiffe("spiffe://trust/tool-b"), 1030);
+        assert!(result.is_ok());
     }
 }

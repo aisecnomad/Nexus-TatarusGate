@@ -8,7 +8,7 @@
 //! - A token replayed after revocation is rejected
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
-use tatarusgate_engine::enforcement::EnforcementPoint;
+use tatarusgate_engine::enforcement::{EnforcementPoint, NoToolPins};
 use tatarusgate_policy::engine::{PolicyEvaluator, PolicyLayer, PolicyResult};
 use tatarusgate_policy::error::PolicyError;
 use tatarusgate_token::revocation::InMemoryRevocationList;
@@ -89,7 +89,7 @@ impl SecurityTest for ExpiredTokenReplay {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new());
+        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new(), NoToolPins);
         let token = valid_token();
 
         // Token expires at 1060, clock skew tolerance is 5s.
@@ -125,7 +125,7 @@ impl SecurityTest for WrongAudienceReplay {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new());
+        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new(), NoToolPins);
         let token = valid_token(); // audience = tool-b
 
         // Request targets tool-c, but token is scoped to tool-b
@@ -166,7 +166,7 @@ impl SecurityTest for MissingKeyBinding {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new());
+        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new(), NoToolPins);
         let mut token = valid_token();
         token.key_binding = None; // strip cnf claim
 
@@ -209,7 +209,7 @@ impl SecurityTest for RevokedTokenReplay {
     fn run(&self) -> (TestVerdict, String) {
         let mut revocations = InMemoryRevocationList::new();
         revocations.revoke(&spiffe("spiffe://trust/agent-a"));
-        let ep = EnforcementPoint::new(AllowAll, revocations);
+        let ep = EnforcementPoint::new(AllowAll, revocations, NoToolPins);
         let token = valid_token(); // subject = agent-a (revoked)
 
         let decision = ep.process(&test_request(), &token, 1030);

@@ -9,7 +9,7 @@
 //! These tests verify that audience binding is enforced at every boundary.
 
 use crate::framework::{SecurityTest, Severity, TestVerdict};
-use tatarusgate_engine::enforcement::EnforcementPoint;
+use tatarusgate_engine::enforcement::{EnforcementPoint, NoToolPins};
 use tatarusgate_policy::engine::{PolicyEvaluator, PolicyLayer, PolicyResult};
 use tatarusgate_policy::error::PolicyError;
 use tatarusgate_token::revocation::InMemoryRevocationList;
@@ -94,7 +94,7 @@ impl SecurityTest for TokenAudienceMismatch {
     }
 
     fn run(&self) -> (TestVerdict, String) {
-        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new());
+        let ep = EnforcementPoint::new(AllowAll, InMemoryRevocationList::new(), NoToolPins);
         let token = valid_token(); // audience = tool-b
 
         // Agent presents token scoped to tool-b but targets tool-c
