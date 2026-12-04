@@ -1,0 +1,627 @@
+//! What comes out of the hook: forward, refuse or pause, and how a forwarded
+//! call ends.
+
+use std::fmt;
+
+use tatarus_core::{OperationId, Outcome, Reason, Refusal, Stage, TicketId, TraceId};
+
+use crate::call::{CallTag, Target};
+use crate::obligation::{Duty, Handoff, Obligation, OrphanSink};
+use crate::ports::{Allowed, Port, PortFailure, Reservation, ResponseAnswer, ResponseReply};
+
+/// Who made a decision, and so who must record it.
+///
+/// The Engine writes the receipt for what it decides. A decision the
+/// enforcement point makes on its own, at gates 1 to 3 or because the Engine
+/// gave no usable answer, has no receipt until the adapter spools one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Decider {
+    /// The enforcement point decided. The adapter must spool the record.
+    EnforcementPoint,
+    /// The Engine decided and recorded it.
+    Engine,
+}
+
+/// What the adapter must do with the budget reserved at gate 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Budget {
+    /// Gate 3 reserved nothing. There is nothing to do.
+    Untouched,
+    /// The call was not sent. Give the reservation back.
+    Release(Reservation),
+    /// The call was sent and what it cost is not known. Keep the reservation
+    /// counted until the Engine settles it or it expires. Never give it back
+    /// early: the backend may have done the work.
+    Hold(Reservation),
+    /// The Engine settled the reservation against the actual cost at gate 8.
+    /// There is nothing to do.
+    Settled(Reservation),
+}
+
+/// A call that is not served.
+///
+/// A refusal that still holds a reservation counts as
+/// [`abandoned`](crate::abandoned) if it is dropped before
+/// [`Refused::budget`] was read.
+#[derive(Debug)]
+#[must_use = "a refusal must be sent to the caller, and its budget dealt with"]
+pub struct Refused {
+    refusal: Refusal,
+    decider: Decider,
+    budget: Budget,
+    outcome: Option<Outcome>,
+    operation: Option<OperationId>,
+    obligation: Obligation,
+}
+
+impl Refused {
+    /// A refusal the enforcement point decided itself.
+    pub(crate) fn local(reason: Reason, stage: Stage, trace_id: &TraceId) -> Self {
+        Self {
+            refusal: Refusal::new(reason, stage).with_trace(trace_id.clone()),
+            decider: Decider::EnforcementPoint,
+            budget: Budget::Untouched,
+            outcome: None,
+            operation: None,
+            obligation: Obligation::none(),
+        }
+    }
+
+    /// A refusal the Engine decided, already rebuilt for the caller.
+    pub(crate) const fn from_engine(refusal: Refusal) -> Self {
+        Self {
+            refusal,
+            decider: Decider::Engine,
+            budget: Budget::Untouched,
+            outcome: None,
+            operation: None,
+            obligation: Obligation::none(),
+        }
+    }
+
+    pub(crate) fn releasing(mut self, reservation: Reservation) -> Self {
+        self.budget = Budget::Release(reservation);
+        self.obligation = Obligation::open();
+        self
+    }
+
+    pub(crate) fn holding(mut self, reservation: Reservation) -> Self {
+        self.budget = Budget::Hold(reservation);
+        self.obligation = Obligation::open();
+        self
+    }
+
+    pub(crate) const fn settled(mut self, reservation: Reservation) -> Self {
+        self.budget = Budget::Settled(reservation);
+        self
+    }
+
+    pub(crate) const fn closing(mut self, outcome: Outcome) -> Self {
+        self.outcome = Some(outcome);
+        self
+    }
+
+    pub(crate) const fn decided_by(mut self, decider: Decider) -> Self {
+        self.decider = decider;
+        self
+    }
+
+    /// Records the operation the Engine opened for the call.
+    pub(crate) fn for_operation(mut self, operation: OperationId) -> Self {
+        self.operation = Some(operation);
+        self
+    }
+
+    /// Also names the operation to the caller.
+    pub(crate) fn naming_it_to_the_caller(mut self) -> Self {
+        if let Some(operation) = self.operation.clone() {
+            self.refusal = self.refusal.with_operation(operation);
+        }
+        self
+    }
+
+    /// What the caller is told.
+    #[must_use]
+    pub const fn refusal(&self) -> &Refusal {
+        &self.refusal
+    }
+
+    /// Who decided, and so who records the decision.
+    #[must_use]
+    pub const fn decider(&self) -> Decider {
+        self.decider
+    }
+
+    /// What to do with the budget reserved at gate 3. Reading it is how the
+    /// adapter takes that duty on.
+    #[must_use]
+    pub fn budget(&self) -> Budget {
+        self.obligation.acknowledge();
+        self.budget
+    }
+
+    /// What the enforcement point knows about how the call ended, for the
+    /// Engine to close [`Refused::operation`] with. `None` when the Engine
+    /// was never asked, or when the Engine made the decision and so already
+    /// knows.
+    #[must_use]
+    pub const fn outcome(&self) -> Option<Outcome> {
+        self.outcome
+    }
+
+    /// The operation the Engine opened for this call, when it had allowed
+    /// the call before the call ended here. The adapter reports
+    /// [`Refused::outcome`] to the Engine against it, whether or not the
+    /// caller is told the operation: the Token Service keeps the mint open
+    /// until it hears.
+    #[must_use]
+    pub const fn operation(&self) -> Option<&OperationId> {
+        self.operation.as_ref()
+    }
+}
+
+/// A call held for approval.
+///
+/// A pause counts as [`abandoned`](crate::abandoned) if it is dropped before
+/// [`Paused::release`] was read.
+#[derive(Debug)]
+#[must_use = "a pause must be sent to the caller, and its reservation released"]
+pub struct Paused {
+    refusal: Refusal,
+    ticket: TicketId,
+    release: Reservation,
+    obligation: Obligation,
+}
+
+impl Paused {
+    pub(crate) const fn new(refusal: Refusal, ticket: TicketId, release: Reservation) -> Self {
+        Self {
+            refusal,
+            ticket,
+            release,
+            obligation: Obligation::open(),
+        }
+    }
+
+    /// What the caller is told.
+    #[must_use]
+    pub const fn refusal(&self) -> &Refusal {
+        &self.refusal
+    }
+
+    /// The approval ticket the caller retries with.
+    #[must_use]
+    pub const fn ticket(&self) -> &TicketId {
+        &self.ticket
+    }
+
+    /// The reservation to release. A held call is not sent, and its retry
+    /// reserves again. Reading it is how the adapter takes that duty on.
+    #[must_use]
+    pub fn release(&self) -> Reservation {
+        self.obligation.acknowledge();
+        self.release
+    }
+}
+
+/// What a forwarded call carries from the allow to its end.
+#[derive(Debug)]
+struct InFlight {
+    tag: CallTag,
+    operation: OperationId,
+    must_resolve: bool,
+    reservation: Reservation,
+    trace_id: TraceId,
+    obligation: Duty,
+}
+
+/// What is left of a forwarded call once it has ended.
+struct Ended {
+    tag: CallTag,
+    operation: OperationId,
+    must_resolve: bool,
+    reservation: Reservation,
+    trace_id: TraceId,
+}
+
+impl InFlight {
+    /// The call ended through this crate.
+    fn end(self) -> Ended {
+        let Self {
+            tag,
+            operation,
+            must_resolve,
+            reservation,
+            trace_id,
+            obligation,
+        } = self;
+        drop(obligation.discharge());
+        Ended {
+            tag,
+            operation,
+            must_resolve,
+            reservation,
+            trace_id,
+        }
+    }
+}
+
+/// A call that every gate allowed. This is the only value that lets an
+/// adapter send anything to a model, a tool or an agent.
+///
+/// It has no public constructor. The one place that builds it is
+/// [`Admitted::engine`](crate::Admitted::engine), on an explicit allow from
+/// the Engine. The payload cannot be read while it is inside: the one way to
+/// it is [`Forward::dispatch`], which hands it over together with the
+/// [`Dispatched`] value that must then say how the send went.
+///
+/// Code that only reads a forward compiles:
+///
+/// ```
+/// fn log(seen: &tatarus_pep::Forward<()>) -> String {
+///     seen.operation().to_string()
+/// }
+/// ```
+///
+/// Code outside this crate cannot make one, or copy one into another:
+///
+/// ```compile_fail
+/// fn forge(seen: tatarus_pep::Forward<()>) -> tatarus_pep::Forward<()> {
+///     tatarus_pep::Forward { ..seen }
+/// }
+/// ```
+///
+/// Nor can it read the payload without taking on the duty to end the call:
+///
+/// ```compile_fail
+/// fn peek(seen: &tatarus_pep::Forward<String>) -> &String {
+///     seen.payload()
+/// }
+/// ```
+#[must_use = "a forward must be dispatched and then ended"]
+pub struct Forward<P> {
+    payload: P,
+    target: Target,
+    flight: InFlight,
+}
+
+impl<P> fmt::Debug for Forward<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Forward")
+            .field("operation", &self.flight.operation)
+            .field("target", &self.target)
+            .field("payload", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P> Forward<P> {
+    pub(crate) fn new(
+        allowed: Allowed<P>,
+        tag: CallTag,
+        reservation: Reservation,
+        trace_id: &TraceId,
+        watch: Option<Handoff>,
+    ) -> Self {
+        let Allowed {
+            operation,
+            target,
+            payload,
+        } = allowed;
+        let obligation = Duty::resumed(watch).allowed_as(&operation);
+        Self {
+            payload,
+            flight: InFlight {
+                tag,
+                operation,
+                must_resolve: target.outcome_must_be_resolved(),
+                reservation,
+                trace_id: trace_id.clone(),
+                obligation,
+            },
+            target,
+        }
+    }
+
+    /// Names who is told if this call is dropped before it has ended. It
+    /// replaces a sink given at [`Reserved::watched`](crate::Reserved::watched).
+    ///
+    /// Dropped before [`Forward::dispatch`], the call was not sent: the sink
+    /// is told to release the reservation and to close the operation as not
+    /// sent. Dropped after it, nothing here knows what reached the backend:
+    /// the sink is told to hold the reservation and to close the operation
+    /// as unknown, as [`Dispatched::no_answer`] would have. See
+    /// [`Orphan`](crate::Orphan).
+    #[must_use = "a forward must be dispatched and then ended"]
+    pub fn watched(self, sink: OrphanSink) -> Self {
+        let Self {
+            payload,
+            target,
+            flight,
+        } = self;
+        let InFlight {
+            tag,
+            operation,
+            must_resolve,
+            reservation,
+            trace_id,
+            obligation,
+        } = flight;
+        drop(obligation.discharge());
+        let obligation =
+            Duty::watched(sink, tag, &trace_id, reservation, true).allowed_as(&operation);
+        Self {
+            payload,
+            target,
+            flight: InFlight {
+                tag,
+                operation,
+                must_resolve,
+                reservation,
+                trace_id,
+                obligation,
+            },
+        }
+    }
+
+    /// The operation this call is recorded under.
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        &self.flight.operation
+    }
+
+    /// What the call is addressed to, as the Engine resolved it.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Hands over what to send. The [`Dispatched`] value that comes with it
+    /// must be ended by exactly one of [`Dispatched::not_sent`],
+    /// [`Dispatched::no_answer`] and [`Dispatched::answered`].
+    #[must_use = "the dispatched call must be ended"]
+    pub fn dispatch(self) -> (P, Dispatched) {
+        let Self {
+            payload,
+            target: _,
+            mut flight,
+        } = self;
+        flight.obligation.payload_taken();
+        (payload, Dispatched { flight })
+    }
+}
+
+/// A call whose payload the adapter has taken in order to send it.
+#[derive(Debug)]
+#[must_use = "a dispatched call must be ended by not_sent, no_answer or answered"]
+pub struct Dispatched {
+    flight: InFlight,
+}
+
+impl Dispatched {
+    /// The operation this call is recorded under.
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        &self.flight.operation
+    }
+
+    /// Nothing left the enforcement point: the backend could not be reached,
+    /// or the caller went away first. The caller may retry. The refusal
+    /// names the operation to close as not sent.
+    pub fn not_sent(self) -> Refused {
+        let ended = self.flight.end();
+        Refused::local(Reason::BackendUnavailable, Stage::Dispatch, &ended.trace_id)
+            .releasing(ended.reservation)
+            .closing(Outcome::NotSent)
+            .for_operation(ended.operation)
+    }
+
+    /// The call was sent, in whole or in part, and no answer came.
+    ///
+    /// For a call that can change state, and for a high-impact call, the
+    /// caller is told `outcome_unknown` with the operation to resolve, and
+    /// must not retry. For any other call the backend is reported as
+    /// unavailable and the caller may retry. Either way the reservation
+    /// stays held, because the backend may have done the work, and the
+    /// refusal names the operation to close as unknown.
+    pub fn no_answer(self) -> Refused {
+        let ended = self.flight.end();
+        let reason = if ended.must_resolve {
+            Reason::OutcomeUnknown
+        } else {
+            Reason::BackendUnavailable
+        };
+        let refused = Refused::local(reason, Stage::Dispatch, &ended.trace_id)
+            .holding(ended.reservation)
+            .closing(Outcome::Unknown)
+            .for_operation(ended.operation);
+        if ended.must_resolve {
+            refused.naming_it_to_the_caller()
+        } else {
+            refused
+        }
+    }
+
+    /// The backend answered. Nothing may return to the caller until gate 8
+    /// has released it.
+    pub fn answered(self) -> Answered {
+        Answered {
+            flight: self.flight,
+        }
+    }
+}
+
+/// A call whose backend answered and whose response gate 8 has not yet
+/// released.
+#[derive(Debug)]
+#[must_use = "a response must be released or withheld by gate 8"]
+pub struct Answered {
+    flight: InFlight,
+}
+
+impl Answered {
+    /// The tag to send with the request to inspect the response. The
+    /// Engine's reply must carry it back. It is the tag the call's request
+    /// carried.
+    #[must_use]
+    pub const fn tag(&self) -> CallTag {
+        self.flight.tag
+    }
+
+    /// The operation this call is recorded under. The Engine's reply on the
+    /// response must name it.
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        &self.flight.operation
+    }
+
+    /// Applies the Engine's reply on the response.
+    ///
+    /// The response is delivered only on an explicit release in a reply that
+    /// carries this call's tag and names its operation. What is delivered is
+    /// the response inside that reply.
+    ///
+    /// - When the Engine withholds the response, the caller gets
+    ///   `response_withheld`. The Engine has recorded the call and settled
+    ///   its cost.
+    /// - When the Engine gives no usable reply, nothing has recorded what
+    ///   the backend did. For a call that can change state, and for a
+    ///   high-impact call, the caller gets `outcome_unknown` with the
+    ///   operation to resolve. For any other call an Engine that is down or
+    ///   late is an outage, and an unreadable reply or a reply about another
+    ///   call or operation is `response_withheld`. The reservation stays
+    ///   held in each of these cases, and the refusal names the operation to
+    ///   close as unknown.
+    pub fn record<R>(self, reply: Port<ResponseReply<R>>) -> Completion<R> {
+        let ended = self.flight.end();
+        let local =
+            |reason: Reason| Refused::local(reason, Stage::InspectAndRecord, &ended.trace_id);
+        let unusable = match reply {
+            Ok(reply)
+                if ended.tag.is_echoed_by(reply.tag) && reply.operation == ended.operation =>
+            {
+                match reply.answer {
+                    ResponseAnswer::Release(response) => {
+                        return Completion::Deliver(Delivery {
+                            response,
+                            operation: ended.operation,
+                            settled: ended.reservation,
+                        });
+                    }
+                    ResponseAnswer::Withhold => {
+                        return Completion::Withhold(
+                            local(Reason::ResponseWithheld)
+                                .decided_by(Decider::Engine)
+                                .settled(ended.reservation)
+                                .for_operation(ended.operation),
+                        );
+                    }
+                }
+            }
+            Ok(_) | Err(PortFailure::Malformed) => Reason::ResponseWithheld,
+            Err(PortFailure::Unavailable | PortFailure::DeadlineExceeded) => {
+                Reason::DependencyUnavailable
+            }
+        };
+        let reason = if ended.must_resolve {
+            Reason::OutcomeUnknown
+        } else {
+            unusable
+        };
+        let refused = local(reason)
+            .holding(ended.reservation)
+            .closing(Outcome::Unknown)
+            .for_operation(ended.operation);
+        Completion::Withhold(if ended.must_resolve {
+            refused.naming_it_to_the_caller()
+        } else {
+            refused
+        })
+    }
+}
+
+/// A response the Engine released for the caller.
+///
+/// It has no public constructor: the one place that builds it is
+/// [`Answered::record`], on an explicit release.
+///
+/// ```compile_fail
+/// fn forge(response: String, seen: tatarus_pep::Delivery<String>) -> tatarus_pep::Delivery<String> {
+///     tatarus_pep::Delivery { response, ..seen }
+/// }
+/// ```
+#[must_use = "a released response must be returned to the caller"]
+pub struct Delivery<R> {
+    response: R,
+    operation: OperationId,
+    settled: Reservation,
+}
+
+impl<R> fmt::Debug for Delivery<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Delivery")
+            .field("operation", &self.operation)
+            .field("settled", &self.settled)
+            .field("response", &"<redacted>")
+            .finish()
+    }
+}
+
+impl<R> Delivery<R> {
+    /// The operation the call was recorded under.
+    #[must_use]
+    pub const fn operation(&self) -> &OperationId {
+        &self.operation
+    }
+
+    /// The reservation the Engine settled against the actual cost.
+    #[must_use]
+    pub const fn settled(&self) -> Reservation {
+        self.settled
+    }
+
+    /// The response to return to the caller.
+    #[must_use]
+    pub fn into_response(self) -> R {
+        self.response
+    }
+}
+
+/// How a call that reached its backend ends for the caller.
+#[must_use]
+pub enum Completion<R> {
+    /// Return the response the Engine released.
+    Deliver(Delivery<R>),
+    /// Return nothing from the backend.
+    Withhold(Refused),
+}
+
+impl<R> fmt::Debug for Completion<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deliver(delivery) => f.debug_tuple("Deliver").field(delivery).finish(),
+            Self::Withhold(refused) => f.debug_tuple("Withhold").field(refused).finish(),
+        }
+    }
+}
+
+/// The result of the request side of the hook.
+#[must_use]
+pub enum Verdict<P> {
+    /// Send the call.
+    Forward(Forward<P>),
+    /// Refuse the call.
+    Refuse(Refused),
+    /// Hold the call for approval.
+    Pause(Paused),
+}
+
+impl<P> fmt::Debug for Verdict<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Forward(forward) => f.debug_tuple("Forward").field(forward).finish(),
+            Self::Refuse(refused) => f.debug_tuple("Refuse").field(refused).finish(),
+            Self::Pause(paused) => f.debug_tuple("Pause").field(paused).finish(),
+        }
+    }
+}
