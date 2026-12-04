@@ -25,8 +25,10 @@ tests, the 29 unit tests of the traceability tools pass, and
 The commits after 7b4b075 change documents only.
 
 `cargo-deny` 0.22.3 passes on this tree (`advisories ok, bans ok, licenses ok,
-sources ok`) with `deny.toml`; the workflow that runs it, `supply-chain.yml`,
-has not yet run on GitHub.
+sources ok`) with `deny.toml`. On GitHub, for commit 3bf191e (which differs from
+7b4b075 only in this page), the `Supply chain` workflow and the `Rust workspace`
+workflow both finished `success`, each of their steps included; the weekly
+schedule of `supply-chain.yml` starts only once the file is on `main`.
 
 ## Reproduce
 

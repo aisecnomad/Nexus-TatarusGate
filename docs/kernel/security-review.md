@@ -61,9 +61,9 @@ was run; **inferred** means a conclusion drawn from the two. Dates are
   `advisories ok, bans ok, licenses ok, sources ok`, with the same three
   duplicate-version warnings; on a scratch copy in which `rustls-webpki` was
   given its `ring` feature, `error[banned]: crate 'ring = 0.17.14' is
-  explicitly banned` and `bans FAILED`. Not verified: that the workflow runs
-  on GitHub. The weekly run starts only once the file is on the default
-  branch. cargo-deny is pinned by version, not by hash, so a yanked or
+  explicitly banned` and `bans FAILED`. On GitHub, the `Supply chain` workflow
+  finished `success` for `3bf191e`, with its install and policy steps. The
+  weekly run starts only once the file is on the default branch. cargo-deny is pinned by version, not by hash, so a yanked or
   replaced release would change what runs; I judged that cheaper than an
   action whose commit I cannot check from this session.
 - Maps to: OWASP LLM03 (supply chain), CWE-1104 (unmaintained components),
@@ -286,8 +286,8 @@ Each line says how far the check went. None is a proof.
   undisclosed flaw. The code of the 192 third-party packages was not read.
 - Nothing here is a reproducible-build check, a signature check on the
   dependencies or a check of the toolchain's own provenance.
-- The supply-chain workflow has not run on GitHub. It was run here as a
-  command, not as a job.
+- The weekly schedule of the supply-chain workflow has not fired, because a
+  schedule runs only from the default branch.
 - The scans in the table are heuristics over source text. They show where to
   look, and they do not prove that a pattern is absent.
 
