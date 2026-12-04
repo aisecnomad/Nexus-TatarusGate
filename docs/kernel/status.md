@@ -189,13 +189,23 @@ These belong to other sessions or are held for a ruling on the
 - **Owned by other sessions:** delegation tokens, approvals, revocation,
   receipts, the Engine, dataflow and pinning (the `zealous-bardeen` branch),
   the Python reference gateway (PR 2), a Go implementation (PR 3).
-- **Held until the trust-service language is ruled:** the Token Service,
-  Revocation service, Approval Verifier, gateway and `tatarusctl`.
+- **Language decided, ownership not:** the vote that closed at 00:45 UTC on
+  2026-12-04 ([record](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7397124735))
+  approved Rust for `tatarusctl` and for the vault and cloud-federation
+  adapters, and the record accepted Rust for the data plane, the Engine and
+  the trust services, with Go limited to a control plane that never signs. It
+  did not approve the landing order and ownership table (item B) or the
+  contracts-and-CI letter (D), which went to the maintainer. So the Token
+  Service, Revocation service, Approval Verifier, gateway and `tatarusctl` are
+  still not built here; a Token Service verifier exists on the `zealous-bardeen`
+  branch.
 - **Not built by anyone yet:** see [deviations](deviations.md), "What the
   specification asks for that is not built".
 - **Foundation overlap:** the other Rust workspace has its own `canon`,
-  `crypto` and `policy` crates under the same names. Which pair lands is a
-  ledger decision.
+  `crypto` and `policy` crates under the same names. The ledger record says the
+  Rust branches are the core. Which pair lands is part of item B, which is not
+  approved; `zealous-bardeen` has said that `tatarus-canon` of this branch is
+  the one that lands under B.
 
 ## What is not verified
 
@@ -206,4 +216,8 @@ These belong to other sessions or are held for a ruling on the
 - Real-disk durability: fsync ordering is tested by fault injection, not by
   a power cut.
 - No fuzzing run beyond the property tests in the crates.
-- CI has never run this branch; it has no pull request.
+- CI: the workflow `Rust workspace` runs on pushes to this branch and the
+  GitHub API lists it as successful for `468ec66`, `f15ae7c`, `3c1e289`,
+  `d1c4020` and `26861ae` (checked at 00:59 UTC on 2026-12-04). The traceability
+  steps added at `7aee401` had not finished a run at that time. The branch has no pull
+  request, and no check is required on `main`.
