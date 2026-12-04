@@ -1,0 +1,19 @@
+# Pinned values the release gate checks a provenance attestation against.
+# Every value is compared exactly. Change a value only in a reviewed pull
+# request that says why; the gate refuses any attestation that differs.
+#
+# The repository is pinned by immutable id as well as by name, so a renamed or
+# re-created repository under the same name is still refused.
+RELEASE_SOURCE_REPOSITORY=aisecnomad/Nexus-TatarusGate
+RELEASE_SOURCE_REPOSITORY_ID=1481738990
+RELEASE_SOURCE_OWNER_ID=193167434
+# The workflow in this repository that is allowed to produce a release attestation.
+RELEASE_ENTRY_POINT=.github/workflows/slsa-provenance.yml
+# The reusable SLSA builder, at the exact release tag slsa-provenance.yml calls
+# it by. The generator writes the calling ref into the builder id, which is why
+# the call is by tag (see check_action_pins.py, rule 1) and why this value must
+# change together with it.
+RELEASE_BUILDER_ID=https://github.com/slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@refs/tags/v2.1.0
+RELEASE_BUILD_TYPE=https://github.com/slsa-framework/slsa-github-generator/generic@v1
+# The one artifact a source release consists of today.
+RELEASE_SUBJECT_NAME=source.tar.gz

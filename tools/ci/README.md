@@ -40,8 +40,18 @@ next push to it.
 - `tools/ci/requirements.txt`: Python tools installed with `--require-hashes`.
 - `tools/ci/gitleaks.lock`: gitleaks version and archive SHA-256, consumed by `fetch_gitleaks.sh`.
 - `tools/ci/agentgateway.lock`: agentgateway release and Linux AMD64 binary SHA-256, consumed by `fetch_agentgateway.sh`; `reference/tests/verify_agentgateway_discovery.py` pins the same digest and both must change together.
+- `tools/ci/slsa-verifier.lock`: slsa-verifier release and Linux AMD64 binary SHA-256 (the value the project publishes in its `SHA256SUM.md`), consumed by `fetch_slsa_verifier.sh` in the release gate.
+- `tools/ci/release.lock`: what a release attestation must name: source repository and its immutable repository and owner ids, entry point, builder id, build type and subject name. `release_gate.py` refuses an attestation that differs in any value.
 
 Update a version and its hash together, from the upstream release metadata.
+
+## Release gate
+
+`.github/workflows/slsa-provenance.yml` is not a Verified CI lane: it runs on a `v*` tag push or a dispatch, produces a SLSA provenance attestation for `source.tar.gz` with the pinned generic generator, then its `gate` job checks that attestation twice. The pinned `slsa-verifier` checks the signature, the Rekor entry, the source, the tag and the builder. `tools/ci/release_gate.py` reads the DSSE payload as data and compares every pinned value in `tools/ci/release.lock`, including the repository's immutable id, so a repository re-created under the same name is refused. It verifies no signature; it exists so that the pins are one reviewed file and so that the refusals can be unit-tested offline (`tools/ci/tests/test_release_gate.py`, which includes a real signed attestation from the slsa-verifier project that passes with that project's pins and is refused with ours).
+
+The drills run on every run of the workflow and the job fails unless each is refused: the attestation against the wrong repository (both checks), a tampered archive (both checks), a rewritten branch ref (the pinned-values check), a release on a synthetic commit that `main` does not contain (the same `tools/ci/release_on_main.sh` the release-condition step runs, which must exit 1 and say `REFUSED`), and, on a dispatch, the real attestation as a release (both checks). The verifier's output is kept and must be a refusal (`FAILED`), not an outage or a crash; on a tag run it must also name the one wrong value. A tag run adds the positive path, and a tag on a commit that is not on `main` fails. The workflow publishes nothing: `upload-assets` is false.
+
+The generator is called by its release tag, not a SHA, because the SLSA generator writes the calling ref into the builder id and documents that other refs fail; `check_action_pins.py` allows exactly that form for the builders and nothing else. The release condition itself (a release is a commit that `main` contains) is `tools/ci/release_on_main.sh`, tested offline on every Verified CI run by `tools/ci/tests/test_release_on_main.py` against a throwaway repository: exit 0 on `main`, exit 1 and `REFUSED` for a release off `main`, exit 0 with a report for a dispatched build off `main`, and exit 2, never a pass, for anything it cannot check. The same test pins the `gate` job whole, comments aside, from its header to the second check: the release condition and its drill, the checkout and the two downloads, the steps that give the first check its verifier and its pins, and both checks. A comment is a line whose first character after spaces and tabs is `#` and that holds no `${{`, because the runner expands an expression in a `run:` script, comments included, before bash reads it. The test also pins the workflow's lines before its jobs, the keys of the `gate` job, and the names and order of all its steps, a step written as a bare `-` included, so that no step can be added where it could write the runner's environment for a check through a name built at run time. The files of the release path (the workflow, `release_on_main.sh`, `fetch_slsa_verifier.sh`, `release_gate.py` and the two lock files) hold only printable ASCII, a tab, a line feed and the em dash, so no character can make a line read as a comment and run as a command, and none of them names `GITHUB_PATH` or `GITHUB_ENV`. Both lock files are `source`d, so each of their lines must be a comment, a blank line, or one of their pinned names set to a value that bash cannot expand or split; `release_gate.py` refuses any other line in `release.lock` too. The `build` and `provenance` jobs are pinned whole as well, no job may hold a write permission other than the generator's `id-token: write`, and `upload-assets` stays false. No step of the gate job may carry `continue-on-error`, an `if:` other than its three tag conditions, or `|| true`; beyond that, the drills after the second check are pinned by name and order only. `tests/test_fetch_slsa_verifier.py` runs the fetch script with a stand-in `curl` and checks that a download that does not match the pinned SHA-256 is never made executable or run. What the test cannot see is a change that edits the steps and the test together; review is the control for that. The workflow has not yet run end to end; the first dispatched run is the evidence and is to be linked from the ledger.
 
 ## Local run
 
@@ -51,4 +61,10 @@ python3 -m unittest discover -s tools/ci/tests
 python3 tools/ci/lanes.py
 python3 tools/ci/check_tracked_output.py
 python3 tools/ci/lanes_guard.py --base /path/to/main/checkout --head .
+```
+
+Run the release gate on an attestation by hand (the lock defaults to `tools/ci/release.lock`):
+
+```bash
+python3 -I tools/ci/release_gate.py --provenance source.tar.gz.intoto.jsonl --artifact source.tar.gz --tag v1.2.3
 ```
