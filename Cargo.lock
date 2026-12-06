@@ -2081,6 +2081,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-state-store"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-trust"
 version = "0.1.0"
 dependencies = [

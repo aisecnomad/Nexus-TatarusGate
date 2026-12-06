@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (27 of 2,757 security-critical): 1 full and 32 partial, over 109 named tests.
+Branch `claude/confident-mayer-zdjd86`. 52 of 3,889 requirements have an entry (41 of 2,757 security-critical): 1 full and 51 partial, over 115 named tests.
 
 ## By section
 
@@ -34,11 +34,11 @@ Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (
 | Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 0 |
-| Deployment, availability and performance | DEP | 310 | 0 | 1 |
+| Deployment, availability and performance | DEP | 310 | 0 | 15 |
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
-| Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 1 |
+| Compliance and certification posture | CMP | 121 | 0 | 1 |
+| Roadmap | RMP | 171 | 0 | 5 |
 
 ## The entries
 
@@ -156,7 +156,7 @@ Tests:
 
 ### LIFE-031: Gate 3 reserves budget for the call
 
-Partial; security-critical; components at level none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A call goes on only after admission has answered `Admitted` with a reservation: every other answer (a rate limit, a call cap, a budget, an overload, or a port that is down, late or unreadable) refuses the call at gate 3 with the budget untouched. Once a reservation is held, every later way for the call to stop hands it back to be released: a route rule that fails or an evaluator that is down, an Engine refusal or failure, and a pause for approval; a call given up before dispatch returns it, from the step after admission and from the step after the route rules. Over 20,000 generated combinations, a refused call carries a release of the reservation exactly when one had been made and leaves the budget untouched otherwise. At gate 8 a response that is delivered, and one that the Engine withholds, hand back the reservation to be settled.
 
@@ -531,6 +531,219 @@ Tests:
 - `tatarus-wal::suite::e2e::a_write_is_durable_on_a_quorum_and_reaches_every_replica`
 - `tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped`
 - `tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin`
+
+### DEP-063: Security state is kept apart from caches
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** StoreDeploymentConfig::validate refuses configurations where Valkey security and volatile endpoints point to the same instance.
+
+**Does not show.** Live cluster deployment verification of separate Valkey pods and network policies.
+
+Tests:
+- `tatarus-state-store::state_store_security::enforces_three_zone_postgres_day_zero_encryption_and_valkey_separation`
+
+### DEP-076: Consumed approvals, the taint watermark and high-impact running totals are written in the mint transaction
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** FencedTokenDatabase::commit_mint_tx atomically records consumed approval tickets, monotonic taint watermarks, and high-impact running totals and refuses approval replay.
+
+**Does not show.** Live PostgreSQL SQL transaction execution and WAL fsync durability.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-077: Consumed approvals, the watermark and running totals survive the loss of a zone
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Committed approvals, taint watermarks, and running totals survive simulated single-zone loss.
+
+**Does not show.** Live multi-AZ PostgreSQL synchronous replication test.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-078: Two database primaries never both mint
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Monotonic FencingEpoch leases reject any write from a superseded primary after failover so two primaries never both commit mints.
+
+**Does not show.** Live Kubernetes/Patroni/storage-layer fencing integration.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+- `tatarus-state-store::property_invariants::every_superseded_epoch_is_permanently_fenced`
+
+### DEP-087: Taint flags, call budgets and hop budgets survive the loss of a zone
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Authoritative TxnRecord taint flags and budgets survive loss of an availability zone.
+
+**Does not show.** Live multi-AZ PostgreSQL replica failover.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-092: While the replay cache is unreachable, a proof or signed message that needs it gets 503
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** VolatileReplayCache refuses proofs with HTTP 503 whenever unreachable or slower than 10 ms, never accepting unchecked.
+
+**Does not show.** Live Valkey client transport and HTTP gateway 503 response wiring.
+
+Tests:
+- `tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases`
+
+### DEP-093: After a replay-cache failover or rebuild, proofs created before that moment are refused
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** After VolatileReplayCache::rebuild_after_failover(now), every proof created before now is refused with PredatesFailoverRebuild.
+
+**Does not show.** Live Valkey restart detection and cluster-wide rebuild timestamp propagation.
+
+Tests:
+- `tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases`
+- `tatarus-state-store::property_invariants::any_proof_before_cache_rebuild_is_refused`
+
+### DEP-097: Every hard limit is enforced from the records written in the mint transaction
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Hard high-impact limits are enforced atomically from the Token Service mint transaction totals across concurrent callers.
+
+**Does not show.** Live PostgreSQL row-level locking under multi-pod Token Service load.
+
+Tests:
+- `tatarus-state-store::state_store_security::concurrent_spending_from_multiple_nodes_sums_atomically_and_refuses_over_limit`
+
+### DEP-153: The Valkey security instance's deadline is 10 ms
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** VolatileReplayCache enforces the 10 ms Valkey deadline and fails closed to HTTP 503 when exceeded.
+
+**Does not show.** Live Valkey network timeout measurement.
+
+Tests:
+- `tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases`
+
+### DEP-165: The primary database's deadline is 50 ms
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** FencedTokenDatabase enforces the 50 ms primary database deadline and rejects calls exceeding it.
+
+**Does not show.** Live PostgreSQL TCP/statement timeout configuration.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-166: During a database failover, live trees keep running on replica reads
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** During ClusterDbState::FailoverInProgress, already-live delegation trees continue reading from surviving zone replicas.
+
+**Does not show.** Live PostgreSQL read-replica routing during Patroni switchover.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-168: During a database failover, new trees, approvals and Registry changes wait
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** During ClusterDbState::FailoverInProgress, new writes wait (FailoverWait) until the new primary takes over.
+
+**Does not show.** Live Token Service retry queue and Registry write gating.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-171: If the region loses the primary database entirely, trees end within 60 seconds
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** After ClusterDbState::PrimaryLost, live trees expire once 60 seconds have elapsed since primary loss.
+
+**Does not show.** Live regional primary-loss chaos test across gateway nodes.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-172: Governed traffic stops until a lost primary database is restored
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** After ClusterDbState::PrimaryLost, governed mint writes fail closed with PrimaryLostStopped until restored.
+
+**Does not show.** Live gateway traffic stoppage and database backup restore.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### CMP-067: The map from sub to a person is a single record that can be erased
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** ErasableSubjectDirectory holds the Subject-to-PersonId link in one record and returns None immediately after erasure.
+
+**Does not show.** Live database table erasure and downstream audit/telemetry verification.
+
+Tests:
+- `tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases`
+
+### RMP-037: Phase 1 keeps running totals for high-impact limits in the Token Service's database
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Concurrent spending from two worker threads sums atomically in FencedTokenDatabase and refuses calls exceeding the high-impact limit.
+
+**Does not show.** Live multi-node Token Service cluster connected to PostgreSQL.
+
+Tests:
+- `tatarus-state-store::state_store_security::concurrent_spending_from_multiple_nodes_sums_atomically_and_refuses_over_limit`
+
+### RMP-038: Phase 1 delivers a fenced failover
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** FencedTokenDatabase rejects writes from a partitioned-but-alive former primary after failover with zero lost or duplicated updates.
+
+**Does not show.** Live network-partitioned PostgreSQL primary fencing drill.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+- `tatarus-state-store::property_invariants::every_superseded_epoch_is_permanently_fenced`
+
+### RMP-041: Phase 1 runs PostgreSQL in three zones
+
+Partial; not security-critical; components at level library, none.
+
+**Shows.** StoreDeploymentConfig and FencedTokenDatabase require >= 3 distinct availability zones and remain available when one zone is lost.
+
+**Does not show.** Live 3-AZ Kubernetes PostgreSQL deployment manifest.
+
+Tests:
+- `tatarus-state-store::state_store_security::enforces_three_zone_postgres_day_zero_encryption_and_valkey_separation`
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### RMP-042: Every store is encrypted from the day it is introduced
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** StoreDeploymentConfig::validate fails closed whenever any store reports encryption_at_rest or tls_in_transit disabled.
+
+**Does not show.** Live cloud KMS/volume encryption inspection across cluster storage classes.
+
+Tests:
+- `tatarus-state-store::state_store_security::enforces_three_zone_postgres_day_zero_encryption_and_valkey_separation`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
