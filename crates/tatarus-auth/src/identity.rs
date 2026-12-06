@@ -463,7 +463,7 @@ impl IdentityResolver for SpiffeResolver {
 #[cfg(test)]
 mod tests {
     use tatarus_core::{ManualClock, UnixMillis};
-    use tatarus_crypto::{SignatureAlgorithm, SigningKey};
+    use tatarus_crypto::{SignatureAlgorithm, SigningKey, Signer};
 
     use super::*;
 
@@ -557,7 +557,11 @@ mod tests {
             }
         }
         let payload = serde_json::to_vec(&claims).unwrap();
-        jws::sign_compact(key, &payload).unwrap()
+        let alg = key.algorithm().as_str();
+        let kid = key.key_id();
+        let header =
+            format!(r#"{{"alg":"{alg}","kid":"{kid}","typ":"JWT"}}"#).into_bytes();
+        jws::sign_compact(&header, &payload, key).unwrap()
     }
 
     fn test_issuer() -> TrustedOidcIssuer {
@@ -769,7 +773,11 @@ mod tests {
             "exp": 1_700_000_060i64,
         });
         let payload = serde_json::to_vec(&claims).unwrap();
-        let token = jws::sign_compact(&key, &payload).unwrap();
+        let alg = key.algorithm().as_str();
+        let kid = key.key_id();
+        let header =
+            format!(r#"{{"alg":"{alg}","kid":"{kid}","typ":"JWT"}}"#).into_bytes();
+        let token = jws::sign_compact(&header, &payload, &key).unwrap();
 
         let issuer = test_issuer();
         let verifier = OidcVerifier::new(&issuer, &clock);
