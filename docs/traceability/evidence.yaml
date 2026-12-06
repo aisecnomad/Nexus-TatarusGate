@@ -768,6 +768,21 @@ evidence:
       replicas can hold a record the third lacks, and no test shows that a later read sees a record
       that only a quorum acknowledged. The Receipt WAL as a service of the platform is not built.
 
+  - requirement: RMP-015
+    covers: partial
+    tests:
+      - tatarus-revocation-api::pull::authorized_reader_replays_bounded_signed_pages_and_a_challenge_bound_heartbeat
+      - tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing
+    shows: >
+      The loopback service authenticates a SPIFFE reader over mutual TLS. That reader resumes a
+      synthetic journal over two bounded pages, verifies the entries and accepts the final freshness
+      heartbeat only against its own pull challenge. The replica recognizes the final kill. A
+      mismatched cursor gets a typed freshness outage, and an unrelated identity from the same
+      trust domain is refused before the service parses its request body.
+    not_shown: >
+      Deployment in one cluster, authorization policy delivery, stream distribution or continuous
+      kill timing at a gateway.
+
   - requirement: RMP-056
     covers: partial
     tests:
