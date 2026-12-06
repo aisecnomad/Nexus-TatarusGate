@@ -2251,6 +2251,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-envoy"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "tatarus-pep",
+ "tatarus-revocation",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-exchange-proof"
 version = "0.1.0"
 dependencies = [
