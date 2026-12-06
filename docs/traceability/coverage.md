@@ -58,10 +58,10 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | `state-store` | library | `tatarus-state-store` | none | 234 |
 | `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto` | none | 200 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
-| `receipt-wal` | library | `tatarus-wal` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
+| `receipt-wal` | library | `tatarus-wal`, `tatarus-dispatch-record` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
 | `engine` | primitives | `tatarus-core`, `tatarus-canon`, `tatarus-schema`, `tatarus-mcp`, `tatarus-policy` | `claude/zealous-bardeen-biriqv`: `tatarus-engine`, `tatarus-dataflow`, `tatarus-pin`, `tatarus-policy` | 1,489 |
 | `pep` | primitives | `tatarus-mcp`, `tatarus-net`, `tatarus-schema` | none | 948 |
-| `token-service` | primitives | `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-federation` | `claude/zealous-bardeen-biriqv`: `tatarus-token` | 716 |
+| `token-service` | primitives | `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-exchange-proof`, `tatarus-federation` | `claude/zealous-bardeen-biriqv`: `tatarus-token` | 716 |
 | `egress` | primitives | `tatarus-core`, `tatarus-net` | none | 137 |
 | `approval-verifier` | primitives | `tatarus-trust`, `tatarus-crypto` | `claude/zealous-bardeen-biriqv`: `tatarus-approval` | 128 |
 | `docs` | none | none | none | 364 |

@@ -555,6 +555,35 @@ evidence:
     entry''s grants is not built.
 
     '
+- requirement: DEL-100
+  covers: partial
+  tests:
+  - tatarus-exchange-proof::exchange::authenticate_all_claims_and_the_closed_header_profile
+  - tatarus-exchange-proof::exchange::service_checks_its_roots_certificate_key_actor_and_pod
+  shows: The agent signs an ES256 proof with its test SVID key. Verification uses the service's own trust
+    bundle and expected actor and pod. Omitting any signed claim or changing the protected key or certificate
+    binding causes a refusal.
+  not_shown: The tests call the public Rust verifier directly. The production SDK and mint endpoint must
+    pass the actual request through it.
+- requirement: DEL-101
+  covers: partial
+  tests:
+  - tatarus-exchange-proof::exchange::fresh_proofs_work_and_concurrent_reuse_has_one_winner
+  - tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage
+  shows: Sixteen concurrent verifications of one signed proof share a nonce store and only one succeeds.
+    A fresh proof succeeds. An unavailable store, expired proof and clock rollback during the store write
+    all cause refusal. A separate required PostgreSQL CI drill checks durable replay.
+  not_shown: The named tests use an in-process store. The three-zone production Token Service and its
+    fenced database failover still require a deployed run.
+- requirement: DEL-102
+  covers: partial
+  tests:
+  - tatarus-exchange-proof::exchange::changed_request_components_are_refused_before_nonce_consumption
+  - tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage
+  shows: The verifier refuses changes to the target, method, body or parent token. A failed binding leaves
+    the nonce available to the genuine request. The proof expires at the exclusive deadline.
+  not_shown: The tests exercise the verification library. The production renewal handler must use it with
+    the final canonical body and the authenticated actor.
 - requirement: POL-018
   covers: partial
   tests:
@@ -660,17 +689,15 @@ evidence:
     them.
 
     '
-  not_shown: 'That the Engine computes the pin over the descriptor a model can actually see: the Engine
-    and the AgentBOM compiler are not built. That the Registry and the gateway never disagree: the pin
-    reads `null` as absent for five optional members and the filter refuses it, which can only deny, and
-    a test records it (`a_null_for_an_optional_member_is_where_the_two_differ`). The fourteen vectors
-    are the reference tool''s file as this repository holds it. The file is byte-identical (SHA-256 `f736e12f…474c`,
-    compared) to the copy under `tests/fixtures/contracts/symbiote/` on `origin/feat/tatarusgate-architecture-v1`,
-    whose PROVENANCE.md says it came from Nexus-Symbiote at `76c28be`. The 27 descriptors are byte-identical
-    (SHA-256 `791cbabc…3580`, checked by a test) to PR 12''s file; their outcomes are recorded there and
-    were not re-derived from the reference release here. No test runs the reference tool.
-
-    '
+  not_shown: "That the Engine computes the pin over the descriptor a model can actually see: the Engine\
+    \ and the AgentBOM compiler are not built. That the Registry and the gateway never disagree: the pin\
+    \ reads `null` as absent for five optional members and the filter refuses it, which can only deny,\
+    \ and a test records it (`a_null_for_an_optional_member_is_where_the_two_differ`). The fourteen vectors\
+    \ are the reference tool's file as this repository holds it. The file is byte-identical (SHA-256 `f736e12f\u2026\
+    474c`, compared) to the copy under `tests/fixtures/contracts/symbiote/` on `origin/feat/tatarusgate-architecture-v1`,\
+    \ whose PROVENANCE.md says it came from Nexus-Symbiote at `76c28be`. The 27 descriptors are byte-identical\
+    \ (SHA-256 `791cbabc\u20263580`, checked by a test) to PR 12's file; their outcomes are recorded there\
+    \ and were not re-derived from the reference release here. No test runs the reference tool.\n"
 - requirement: MED-070
   covers: partial
   tests:
@@ -886,11 +913,9 @@ evidence:
   tests:
   - tatarus-audit-ledger::merkle_rfc6962::rfc6962_domain_separation_defeats_inner_node_leaf_confusion_and_duplicate_leaf_collision
   - tatarus-audit-ledger::merkle_rfc6962::prop_rfc6962_inclusion_and_consistency_proofs_verify_and_reject_tampering
-  shows: '`MerkleTree` hashes leaves with `0x00` and inner nodes with `0x01` per RFC 6962 §2.1, produces
-    a different root from an unprefixed tree, defeats 64-byte inner-node-as-leaf second-preimage forgery,
-    and verifies inclusion and consistency proofs across generated tree sizes.
-
-    '
+  shows: "`MerkleTree` hashes leaves with `0x00` and inner nodes with `0x01` per RFC 6962 \xA72.1, produces\
+    \ a different root from an unprefixed tree, defeats 64-byte inner-node-as-leaf second-preimage forgery,\
+    \ and verifies inclusion and consistency proofs across generated tree sizes.\n"
   not_shown: 'External Certificate Transparency gossip auditor.
 
     '
@@ -1195,8 +1220,8 @@ evidence:
     tenant-bound `ExchangeBootstrap` outputs.
 
     '
-  not_shown: 'Live OIDC network runs against deployed Keycloak, Microsoft Entra ID, and Okta tenants
-    and end-to-end Token Service delegation-token minting.
+  not_shown: 'Live OIDC network runs against deployed Keycloak, Microsoft Entra ID, and Okta tenants and
+    end-to-end Token Service delegation-token minting.
 
     '
 - requirement: RMP-034
@@ -1209,8 +1234,36 @@ evidence:
     expired credentials, duplicate JSON claim keys, and cross-tenant requests fail closed.
 
     '
-  not_shown: 'Live AWS STS SigV4 `GetCallerIdentity` / Google Cloud STS network calls and live Token
-    Service mint wiring.
+  not_shown: 'Live AWS STS SigV4 `GetCallerIdentity` / Google Cloud STS network calls and live Token Service
+    mint wiring.
+
+    '
+- requirement: RMP-035
+  covers: partial
+  tests:
+  - tatarus-dispatch-record::dispatch_record::high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile
+  - tatarus-dispatch-record::dispatch_record::wal_unavailable_refuses_with_503_record_unavailable_and_never_dispatches
+  - tatarus-dispatch-record::dispatch_record::wal_quorum_shortfall_refuses_dispatch_and_close_record_clears_minority_intent
+  - tatarus-dispatch-record::dispatch_record::wal_deadline_exceeded_refuses_before_dispatch
+  - tatarus-dispatch-record::dispatch_record::evaluation_key_custody_refuses_high_impact_intent_without_touching_wal
+  - tatarus-dispatch-record::dispatch_record::withheld_response_on_committed_action_records_both_committed_and_withheld
+  - tatarus-dispatch-record::dispatch_record::outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_it_and_rejects_other_node
+  - tatarus-dispatch-record::dispatch_record::state_changing_or_high_impact_policy_skips_harmless_and_records_external_models
+  - tatarus-dispatch-record::mtls_quorum_e2e::real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_on_quorum_loss
+  shows: 'The dispatch boundary releases a `tatarus_pep::Forward` payload only after a signed `DispatchIntent`
+    (binding the forward''s operation ID, high-impact flag, and SHA-256 of the exact payload bytes) is
+    acknowledged by a Receipt WAL quorum, and records the matching `DispatchOutcome` afterwards (including
+    committed-and-withheld, not-sent, and unknown endings). Over three real loopback mTLS `tatarus-wal`
+    replicas on disk, an auditor reads the intent, mint, and outcome records back, verifies them under
+    pinned trust roots, and `tatarus_wal::reconcile()` reports zero findings. Stopping two of three replicas,
+    quorum shortfall, deadline expiry, evaluation key custody on high-impact calls, expired keys, or invalid
+    call deadlines refuse dispatch with a typed refusal (`503 record_unavailable`, `evaluation_key_custody`,
+    or `policy_error`) without releasing the payload; failed outcome writes surface as `IntentWithoutOutcome`
+    in reconciliation until a byte-identical retry on the same node succeeds.
+
+    '
+  not_shown: 'A deployed Phase 1 gateway process wiring `DispatchRecorder` into agentgateway or Envoy
+    live traffic, three-zone physical WAL deployment, or continuous production reconciliation.
 
     '
 - requirement: RMP-036

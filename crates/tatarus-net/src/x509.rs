@@ -57,6 +57,15 @@ pub(crate) enum X509Error {
     TooManyNames,
 }
 
+/// Splits the first DER sequence, including its tag and length, from a chain.
+pub(crate) fn take_der_sequence(der: &[u8]) -> Result<(&[u8], &[u8]), X509Error> {
+    let mut reader = Reader(der);
+    reader.expect(SEQUENCE)?;
+    let length = der.len().saturating_sub(reader.0.len());
+    let encoded = der.get(..length).ok_or(X509Error::Malformed)?;
+    Ok((encoded, reader.0))
+}
+
 /// What this module reads from a leaf certificate.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LeafFacts<'a> {

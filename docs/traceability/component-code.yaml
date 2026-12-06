@@ -32,13 +32,15 @@ components:
       No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries.
   token-service:
     level: primitives
-    crates: [tatarus-trust, tatarus-crypto, tatarus-net, tatarus-federation]
+    crates: [tatarus-trust, tatarus-crypto, tatarus-net, tatarus-exchange-proof, tatarus-federation]
     elsewhere:
       - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-token] }
     note: >-
-      Held for the ruling on the trust-service language. Signed statements, JWS, mutual TLS, and
-      Entra/Okta/Keycloak/AWS STS/GCP STS federation adapters exist; delegation tokens and exchange
-      do not on this branch.
+      ADR 0001 places the Token Service in Rust. The shared exchange-proof library signs with
+      an agent SVID and verifies the request against a one-use nonce, PostgreSQL replay admission
+      runs in CI, and Entra/Okta/Keycloak/AWS STS/GCP STS federation adapters exist in
+      tatarus-federation. The production mint endpoint still requires integration with the exchange
+      kernel.
   approval-verifier:
     level: primitives
     crates: [tatarus-trust, tatarus-crypto]
@@ -68,12 +70,13 @@ components:
       schedule, so what it proves is the interface and the custody classes, not custody.
   receipt-wal:
     level: library
-    crates: [tatarus-wal]
+    crates: [tatarus-wal, tatarus-dispatch-record]
     elsewhere:
       - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-receipt] }
     note: >-
-      Framed log, signed statements, replica server, quorum client and reconciliation. Receipts as the
-      specification defines them (two layers, chain) are on the other branch.
+      Framed log, signed statements, replica server, quorum client, reconciliation, and the
+      dispatch-boundary recorder (intent durable before forward payload release, outcome after).
+      Receipts as the specification defines them (two layers, chain) are on the other branch.
   audit-ledger:
     level: library
     crates: [tatarus-audit-ledger, tatarus-wal, tatarus-trust, tatarus-crypto]
