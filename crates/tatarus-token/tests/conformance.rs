@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 //! Token profile conformance suite.
 //!
 //! This integration test validates that the delegation token implementation
