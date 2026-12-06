@@ -32,12 +32,13 @@ components:
       No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries.
   token-service:
     level: primitives
-    crates: [tatarus-trust, tatarus-crypto, tatarus-net]
+    crates: [tatarus-trust, tatarus-crypto, tatarus-net, tatarus-exchange-proof]
     elsewhere:
       - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-token] }
     note: >-
-      Held for the ruling on the trust-service language. Signed statements, JWS and mutual TLS exist;
-      delegation tokens and exchange do not on this branch.
+      ADR 0001 places the Token Service in Rust. The shared exchange-proof library signs with
+      an agent SVID and verifies the request against a one-use nonce. PostgreSQL replay admission
+      runs in CI. The production mint endpoint still requires integration with the exchange kernel.
   approval-verifier:
     level: primitives
     crates: [tatarus-trust, tatarus-crypto]
