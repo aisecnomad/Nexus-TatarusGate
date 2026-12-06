@@ -138,6 +138,8 @@ def release_rollout(backend, stage):
     template = {"metadata": {"labels": {**gateway_pod["metadata"]["labels"], **selector}},
                 "spec": gateway_pod["spec"]}
     template["spec"]["restartPolicy"] = "Always"
+    # Deployments bound rollout progress instead of setting a standalone Pod deadline.
+    del template["spec"]["activeDeadlineSeconds"]
     template["spec"]["volumes"][0]["configMap"]["name"] = config_name
     template["spec"]["containers"][0]["image"] = (
         GATEWAY_IMAGE if stage == "canary" else PREVIOUS_GATEWAY_IMAGE

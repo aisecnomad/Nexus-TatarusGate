@@ -38,6 +38,7 @@ kubeconfig="$scratch/kubeconfig"
 control_plane="$cluster-control-plane"
 cluster_started=false
 rollback_needed=false
+phase='preparing pinned images'
 
 k() {
     docker exec -i "$control_plane" kubectl --kubeconfig=/etc/kubernetes/admin.conf "$@"
@@ -85,6 +86,9 @@ print(pods[0])')
 
 cleanup() {
     local status=$?
+    if [[ $status != 0 && ${GITHUB_ACTIONS:-} == true ]]; then
+        printf '::error::Upstream baseline failed while %s (exit %s)\n' "$phase" "$status"
+    fi
     if [ "$cluster_started" = true ]; then
         if [ "$rollback_needed" = true ]; then
             k --namespace=tatarus-baseline rollout undo deployment/release-rollout --to-revision=1 >&2 || :
@@ -122,6 +126,7 @@ if [ -n "$collector_archive" ]; then
     build_image "$collector_image" "$scratch/collector"
 fi
 
+phase='starting the disposable cluster'
 cluster_started=true
 "$kind_bin" create cluster --name "$cluster" --kubeconfig "$kubeconfig" \
     --image "$node_image" --config "$fixture_dir/cluster.yaml" --wait 2m >&2
@@ -144,6 +149,7 @@ if [ -n "$collector_archive" ]; then
 fi
 k --namespace=tatarus-baseline wait --for=condition=Ready pod/backend pod/client --timeout=2m >&2
 backend_ip=$(k --namespace=tatarus-baseline get pod/backend -o jsonpath='{.status.podIP}')
+phase='checking the stock gateway and its live executable'
 python3 -B "$fixture_dir/workloads.py" gateway "$backend_ip" "${gateway_args[@]}" | k apply -f - >&2
 k --namespace=tatarus-baseline wait --for=condition=Ready pod/gateway --timeout=90s >&2
 
@@ -159,6 +165,7 @@ k --namespace=tatarus-baseline exec pod/client -- \
     python -B /fixture/fixture.py probe "$gateway_ip" "$backend_ip" "${probe_args[@]}" > "$scratch/checks.json"
 
 if [ -n "$collector_archive" ]; then
+    phase='verifying the exported trace'
     status=2
     for attempt in {1..24}; do
         k --namespace=tatarus-baseline logs pod/collector --limit-bytes=131072 > "$scratch/collector.log"
@@ -178,16 +185,20 @@ if [ -n "$collector_archive" ]; then
 fi
 
 if [ -n "$previous_gateway" ]; then
+    phase='deploying and probing the previous release'
     python3 -B "$fixture_dir/workloads.py" rollout "$backend_ip" stable | k apply -f - >&2
     rollout_probe stable "$previous_gateway_digest"
+    phase='deploying and probing the canary'
     rollback_needed=true
     python3 -B "$fixture_dir/workloads.py" rollout "$backend_ip" canary | k apply -f - >&2
     rollout_probe canary "$source_digest"
+    phase='restoring and probing the previous release'
     k --namespace=tatarus-baseline rollout undo deployment/release-rollout --to-revision=1 >&2
     rollout_probe restored "$previous_gateway_digest"
     rollback_needed=false
 fi
 
+phase='writing evidence'
 python3 -B - "$scratch/checks.json" "$revision" "$running_digest" "$node_image" \
     "$gateway_node" "$backend_node" "$scratch/trace.json" "$collector_archive_digest" \
     "$scratch" "$previous_revision" "$previous_gateway_digest" <<'PY'
