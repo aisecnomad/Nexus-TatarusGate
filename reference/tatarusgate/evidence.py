@@ -59,7 +59,8 @@ def verified_record(row, public_key, expected_seq, previous):
     return record, projected
 
 
-def _verify_snapshot(conn, public_key):
+def verify_snapshot(conn, public_key):
+    """Verify all receipts in the caller's existing read transaction."""
     previous = GENESIS
     count = 0
     for row in conn.execute("SELECT seq,body,signature,wire FROM receipt ORDER BY seq"):
@@ -71,13 +72,13 @@ def _verify_snapshot(conn, public_key):
 
 def verify(path, public_key):
     with transaction(path) as conn:
-        return _verify_snapshot(conn, public_key)
+        return verify_snapshot(conn, public_key)
 
 
 def export_verified(path, public_key, output, *, expected_head=None):
     """Authenticate the entire SQLite snapshot before writing its wire receipts."""
     with transaction(path) as conn:
-        count, head = _verify_snapshot(conn, public_key)
+        count, head = verify_snapshot(conn, public_key)
         if expected_head is not None and head != expected_head:
             raise ValueError("receipt head differs from the expected head")
         # The read transaction keeps both scans on the same WAL snapshot.
