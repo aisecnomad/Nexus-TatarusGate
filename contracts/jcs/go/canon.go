@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"strconv"
@@ -65,7 +66,7 @@ func Canonicalize(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, refuse("trailing data after the JSON value")
 	}
 	var buf bytes.Buffer

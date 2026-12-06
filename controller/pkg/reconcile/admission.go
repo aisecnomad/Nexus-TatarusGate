@@ -331,6 +331,9 @@ func isSafePathPrefix(s string) bool {
 	if strings.Contains(s, "..") || strings.Contains(s, "//") || strings.Contains(s, "\\") {
 		return false
 	}
+	if strings.ContainsAny(s, "%?#;") || strings.Contains(s, "/./") || strings.HasSuffix(s, "/.") {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c <= 0x20 || c >= 0x7F {
