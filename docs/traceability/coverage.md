@@ -17,19 +17,19 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | --- | ---: | ---: |
 | names a component with no code on any branch | 2,290 | 1,442 |
 | every component has code, but at least one only on another branch | 23 | 19 |
-| every component has code on this branch, at least one only as primitives | 1,516 | 1,251 |
-| every component has a library on this branch | 60 | 45 |
+| every component has code on this branch, at least one only as primitives | 1,455 | 1,195 |
+| every component has a library on this branch | 121 | 101 |
 | **All** | **3,889** | **2,757** |
 
 ## By section
 
 | Section | Prefix | Total | No code anywhere | Other branch | Primitives | Library |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 90 | 0 | 64 | 0 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 156 | 0 | 105 | 5 |
-| Enforcement modes | MODE | 182 | 168 | 0 | 14 | 0 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 90 | 0 | 62 | 2 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 156 | 0 | 101 | 9 |
+| Enforcement modes | MODE | 182 | 168 | 0 | 13 | 1 |
 | Request lifecycle | LIFE | 236 | 75 | 0 | 161 | 0 |
-| Identity and trust | IDN | 152 | 56 | 0 | 94 | 2 |
+| Identity and trust | IDN | 152 | 56 | 0 | 88 | 8 |
 | Delegation | DEL | 124 | 28 | 0 | 94 | 2 |
 | Authorization and policy | POL | 142 | 72 | 0 | 68 | 2 |
 | Human approval | APR | 129 | 40 | 0 | 88 | 1 |
@@ -39,27 +39,27 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | Persistent memory | MEM | 144 | 131 | 0 | 2 | 11 |
 | Sandboxed execution | SBX | 84 | 50 | 0 | 29 | 5 |
 | Supply chain and closed-loop governance | SUP | 138 | 114 | 2 | 18 | 4 |
-| Revocation and kill switch | REV | 151 | 63 | 0 | 88 | 0 |
-| Key management | KEY | 146 | 83 | 1 | 56 | 6 |
-| Threat model | THR | 218 | 112 | 0 | 103 | 3 |
-| Observability and audit | OBS | 171 | 62 | 2 | 106 | 1 |
-| Deployment, availability and performance | DEP | 310 | 240 | 1 | 66 | 3 |
+| Revocation and kill switch | REV | 151 | 63 | 0 | 56 | 32 |
+| Key management | KEY | 146 | 83 | 1 | 51 | 11 |
+| Threat model | THR | 218 | 112 | 0 | 101 | 5 |
+| Observability and audit | OBS | 171 | 62 | 2 | 103 | 4 |
+| Deployment, availability and performance | DEP | 310 | 240 | 1 | 62 | 7 |
 | Operations | OPS | 122 | 104 | 0 | 18 | 0 |
 | Build and release integrity | REL | 99 | 92 | 3 | 4 | 0 |
 | Compliance and certification posture | CMP | 121 | 104 | 13 | 4 | 0 |
-| Roadmap | RMP | 171 | 143 | 0 | 26 | 2 |
+| Roadmap | RMP | 171 | 143 | 0 | 24 | 4 |
 
 ## By component
 
 | Component | Level on this branch | Crates here | Elsewhere | Requirements naming it |
 | --- | --- | --- | --- | ---: |
 | `registry` | library | `tatarus-registry` | `claude/zealous-bardeen-biriqv`: `tatarus-pin` | 398 |
+| `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api` | none | 314 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
 | `receipt-wal` | library | `tatarus-wal` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
 | `engine` | primitives | `tatarus-core`, `tatarus-canon`, `tatarus-schema`, `tatarus-mcp`, `tatarus-policy` | `claude/zealous-bardeen-biriqv`: `tatarus-engine`, `tatarus-dataflow`, `tatarus-pin`, `tatarus-policy` | 1,489 |
 | `pep` | primitives | `tatarus-mcp`, `tatarus-net`, `tatarus-schema` | none | 948 |
-| `token-service` | primitives | `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-exchange-proof` | `claude/zealous-bardeen-biriqv`: `tatarus-token` | 716 |
-| `revocation` | primitives | `tatarus-trust` | `claude/zealous-bardeen-biriqv`: `tatarus-revocation` | 314 |
+| `token-service` | primitives | `tatarus-trust`, `tatarus-crypto`, `tatarus-net` | `claude/zealous-bardeen-biriqv`: `tatarus-token` | 716 |
 | `audit-ledger` | primitives | `tatarus-wal` | none | 200 |
 | `egress` | primitives | `tatarus-core`, `tatarus-net` | none | 137 |
 | `approval-verifier` | primitives | `tatarus-trust`, `tatarus-crypto` | `claude/zealous-bardeen-biriqv`: `tatarus-approval` | 128 |

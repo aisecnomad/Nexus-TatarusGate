@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 36 of 3,889 requirements have an entry (30 of 2,757 security-critical): 1 full and 35 partial, over 114 named tests.
+Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (28 of 2,757 security-critical): 1 full and 33 partial, over 111 named tests.
 
 ## By section
 
@@ -21,7 +21,7 @@ Branch `claude/confident-mayer-zdjd86`. 36 of 3,889 requirements have an entry (
 | Enforcement modes | MODE | 182 | 0 | 1 |
 | Request lifecycle | LIFE | 236 | 0 | 15 |
 | Identity and trust | IDN | 152 | 0 | 0 |
-| Delegation | DEL | 124 | 0 | 5 |
+| Delegation | DEL | 124 | 0 | 2 |
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
@@ -38,13 +38,13 @@ Branch `claude/confident-mayer-zdjd86`. 36 of 3,889 requirements have an entry (
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 1 |
+| Roadmap | RMP | 171 | 0 | 2 |
 
 ## The entries
 
 ### PRIN-079: A stale freshness timestamp stops high-impact work
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** At a gateway the state of the enforcement point's revocation copy is a function of the age of its newest timestamp, and the edges are pinned on both sides: 2,499 ms is fresh, 2,500 and 4,999 ms are a warning, 5,000 and 29,999 ms are restricted, 30,000 and 899,999 ms are a sustained partition, 900,000 ms is contained, and a node that has never had a timestamp is unverified. Fresh and warning permit every call. From restricted on, the ladder permits only model routes that read or add, and read-only tools and additive writes of tools whose only class is the internal record, and only on a tree that is already live; once contained it permits only model routes that read and read-only tools of that kind. A call to an agent (a new delegation), a read-only payment tool and a destructive tool are refused. The crate's rule is compared with a second copy of the table, written out separately, over 6 states, 36 targets and a live or new tree (432 cases); a staler state never permits what a fresher one refuses; a target the registry does not know runs only while the copy is fresh or a warning. In the pipeline, a restricted copy refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`, before admission is asked and with the budget untouched, and still forwards a read-only tool of the internal record on a live tree. A call whose token began after the copy went quiet is refused in every state from restricted on, even a harmless read, and so is a user at the edge, who has no tree yet, when the copy is restricted. The state is asked again when the Engine's reply arrives: for every pair of states in which gate 2 lets the call through, and each of the 36 targets the Engine can resolve, the call is forwarded only if the ladder lets the resolved target run in both, and otherwise it is refused as `StaleFreshness` with the Engine's operation closed as not sent; a copy that was a warning at gate 2 and is restricted at dispatch stops a destructive high-impact tool. A copy that now says the tree began after its last heartbeat refuses even a harmless read at dispatch in each state from restricted on (restricted, sustained partition, contained and unverified), although gate 2 let the call through, and forwards it in a fresh copy or a warning. A copy that is fresh at dispatch does not undo a restricted state seen at gate 2. What counts as high-impact is pinned as well: a target that is not a model route and is in a high-impact class, and a target the registry does not know.
 
@@ -84,7 +84,7 @@ Tests:
 
 ### ARCH-259: A node with a stale freshness timestamp refuses high-impact calls
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A gateway whose copy is restricted refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`, with the budget untouched and only the token verifier and the revocation copy asked, while a read-only tool of the internal record on a live tree is forwarded in the same state. The ladder's rows are read one phrase at a time: a read-only payment tool and a call to an agent are refused when restricted, a read-only tool of the internal record runs on a live tree and is refused on a tree that is not live. At a gateway the restricted state begins at 5,000 ms.
 
@@ -98,7 +98,7 @@ Tests:
 
 ### ARCH-261: The staleness limit is 5 seconds on a gateway
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** `Freshness::at_gateway` maps a staleness of 4,999 ms to the warning state and 5,000 ms to the restricted state (and 2,499 ms and 2,500 ms to fresh and warning, the alert of the register's note). The warning state permits every call (each of the 36 targets, on a live tree and on a new one, against a second copy of the table); the restricted state refuses a destructive tool in every high-impact class and a read-only payment tool.
 
@@ -297,7 +297,7 @@ Tests:
 
 ### LIFE-200: A stale freshness timestamp returns 503 with Retry-After
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A call that the node's freshness state does not let run is refused as `StaleFreshness`, a reason of kind outage, so with status 503 and a delay, and nothing is forwarded. At gate 2 this happens before admission is asked, and also when the revocation copy cannot be read at all (asserted as 503). When the Engine allowed a target that the state refuses, the refusal is the same, the reservation is released and the operation the Engine opened is closed as not sent; and a copy that went stale while the Engine worked stops the call at dispatch in the same way.
 
@@ -382,42 +382,6 @@ Tests:
 - `tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads`
 - `tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
-
-### DEL-100: High-assurance mode: DPoP or RFC 9421 proof bound to target, body hash, token hash, time and nonce
-
-Partial; security-critical; components at level none, primitives.
-
-**Shows.** The agent signs an ES256 proof with its test SVID key. Verification uses the service's own trust bundle and expected actor and pod. Omitting any signed claim or changing the protected key or certificate binding causes a refusal.
-
-**Does not show.** The tests call the public Rust verifier directly. The production SDK and mint endpoint must pass the actual request through it.
-
-Tests:
-- `tatarus-exchange-proof::exchange::authenticate_all_claims_and_the_closed_header_profile`
-- `tatarus-exchange-proof::exchange::service_checks_its_roots_certificate_key_actor_and_pod`
-
-### DEL-101: High-assurance proofs are checked against a replay cache
-
-Partial; security-critical; components at level none, primitives.
-
-**Shows.** Sixteen concurrent verifications of one signed proof share a nonce store and only one succeeds. A fresh proof succeeds. An unavailable store, expired proof and clock rollback during the store write all cause refusal. A separate required PostgreSQL CI drill checks durable replay.
-
-**Does not show.** The named tests use an in-process store. The three-zone production Token Service and its fenced database failover still require a deployed run.
-
-Tests:
-- `tatarus-exchange-proof::exchange::fresh_proofs_work_and_concurrent_reuse_has_one_winner`
-- `tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage`
-
-### DEL-102: A proof cannot be replayed for another target, body, token or later renewal
-
-Partial; security-critical; components at level primitives.
-
-**Shows.** The verifier refuses changes to the target, method, body or parent token. A failed binding leaves the nonce available to the genuine request. The proof expires at the exclusive deadline.
-
-**Does not show.** The tests exercise the verification library. The production renewal handler must use it with the final canonical body and the authenticated actor.
-
-Tests:
-- `tatarus-exchange-proof::exchange::changed_request_components_are_refused_before_nonce_consumption`
-- `tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage`
 
 ### POL-018: A dependency outage or missed deadline gives 503 with Retry-After, never an allow
 
@@ -567,6 +531,18 @@ Tests:
 - `tatarus-wal::suite::e2e::a_write_is_durable_on_a_quorum_and_reaches_every_replica`
 - `tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped`
 - `tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin`
+
+### RMP-015: Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The loopback service authenticates a SPIFFE reader over mutual TLS. That reader resumes a synthetic journal over two bounded pages, verifies the entries and accepts the final freshness heartbeat only against its own pull challenge. The replica recognizes the final kill. A mismatched cursor gets a typed freshness outage, and an unrelated identity from the same trust domain is refused before the service parses its request body.
+
+**Does not show.** Deployment in one cluster, authorization policy delivery, stream distribution or continuous kill timing at a gateway.
+
+Tests:
+- `tatarus-revocation-api::pull::authorized_reader_replays_bounded_signed_pages_and_a_challenge_bound_heartbeat`
+- `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
