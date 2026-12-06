@@ -74,3 +74,19 @@ func TestNegativeZero(t *testing.T) {
 		}
 	}
 }
+
+func TestTrailingDelimitersAreRefused(t *testing.T) {
+	for _, input := range []string{
+		`{"a":1}}`,
+		`{"a":1}]`,
+		`[1]]`,
+		`[1]}`,
+		`1}`,
+		`1]`,
+		`1 2`,
+	} {
+		if got, err := Canonicalize([]byte(input)); err == nil {
+			t.Fatalf("accepted trailing delimiter/token %q as %s", input, got)
+		}
+	}
+}

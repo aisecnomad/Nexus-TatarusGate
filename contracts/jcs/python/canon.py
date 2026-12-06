@@ -123,6 +123,10 @@ def _hex4(text: str, at: int) -> int | None:
         return None
 
 
+def _is_ascii_digit(char: str) -> bool:
+    return len(char) == 1 and "0" <= char <= "9"
+
+
 class _Parser:
     def __init__(self, text: str) -> None:
         self.text = text
@@ -161,7 +165,7 @@ class _Parser:
         if char == "n":
             self.consume("null")
             return None
-        if char == "-" or char.isdigit():
+        if char == "-" or _is_ascii_digit(char):
             return _Number(self.parse_number())
         raise CanonError(f"unexpected character {char!r}")
 
@@ -284,26 +288,26 @@ class _Parser:
         start = self.i
         if self.peek() == "-":
             self.i += 1
-        if self.eof() or not self.peek().isdigit():
+        if self.eof() or not _is_ascii_digit(self.peek()):
             raise CanonError("invalid number")
         if self.peek() == "0":
             self.i += 1
         else:
-            while not self.eof() and self.peek().isdigit():
+            while not self.eof() and _is_ascii_digit(self.peek()):
                 self.i += 1
         if not self.eof() and self.peek() == ".":
             self.i += 1
-            if self.eof() or not self.peek().isdigit():
+            if self.eof() or not _is_ascii_digit(self.peek()):
                 raise CanonError("invalid fraction")
-            while not self.eof() and self.peek().isdigit():
+            while not self.eof() and _is_ascii_digit(self.peek()):
                 self.i += 1
         if not self.eof() and self.peek() in "eE":
             self.i += 1
             if not self.eof() and self.peek() in "+-":
                 self.i += 1
-            if self.eof() or not self.peek().isdigit():
+            if self.eof() or not _is_ascii_digit(self.peek()):
                 raise CanonError("invalid exponent")
-            while not self.eof() and self.peek().isdigit():
+            while not self.eof() and _is_ascii_digit(self.peek()):
                 self.i += 1
         token = self.text[start : self.i]
         if len(token) > MAX_NUMBER_SPELLING:

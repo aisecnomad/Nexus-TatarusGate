@@ -32,6 +32,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use crate::schema::PolicySchema;
+
 /// The deepest expression nesting the analysis follows. The parser already
 /// bounds expression depth ([`MAX_POLICY_DEPTH`](crate::MAX_POLICY_DEPTH)),
 /// so a well-formed policy never reaches this. A policy that does is refused
@@ -337,10 +339,10 @@ impl<'a> Conditions<'a> {
         let space = Space::of_paths(&tested);
         let mut inert = Mask::empty();
         for body in &self.when {
-            inert = inert.or(&truth(body, &space, 0)?.f);
+            inert = inert.or(&truth(body, &space, None, 0)?.f);
         }
         for body in &self.unless {
-            inert = inert.or(&truth(body, &space, 0)?.t);
+            inert = inert.or(&truth(body, &space, None, 0)?.t);
         }
         // Combination 0 is the one in which nothing is missing. What the rule
         // does then is not a question about missing values.
@@ -349,18 +351,20 @@ impl<'a> Conditions<'a> {
     }
 
     /// Whether the conditions hold for every request, as far as constant
-    /// folding can tell: every `when` body is the constant true and every
-    /// `unless` body the constant false. A policy without conditions
+    /// folding and schema invariants can tell: every `when` body is guaranteed
+    /// true (including schema-guaranteed `principal is Agent`, `resource is
+    /// Tool`, full `action in [...]`, and reflexive variable equality) and
+    /// every `unless` body is guaranteed false. A policy without conditions
     /// qualifies.
-    pub(crate) fn always_hold(&self) -> Result<bool, Fault> {
+    pub(crate) fn always_hold(&self, schema: Option<&PolicySchema>) -> Result<bool, Fault> {
         let space = Space::nothing();
         for body in &self.when {
-            if truth(body, &space, 0)?.t != space.all {
+            if truth(body, &space, schema, 0)?.t != space.all {
                 return Ok(false);
             }
         }
         for body in &self.unless {
-            if truth(body, &space, 0)?.f != space.all {
+            if truth(body, &space, schema, 0)?.f != space.all {
                 return Ok(false);
             }
         }
@@ -389,7 +393,12 @@ fn path_of(expression: &Value) -> Option<Path> {
 }
 
 /// What an expression is guaranteed to be in each combination of the space.
-fn truth(expression: &Value, space: &Space, depth: usize) -> Result<Tri, Fault> {
+fn truth(
+    expression: &Value,
+    space: &Space,
+    schema: Option<&PolicySchema>,
+    depth: usize,
+) -> Result<Tri, Fault> {
     if depth > MAX_EXPRESSION_DEPTH {
         return Err(Fault::TooDeep);
     }
@@ -402,7 +411,7 @@ fn truth(expression: &Value, space: &Space, depth: usize) -> Result<Tri, Fault> 
     let below = depth.saturating_add(1);
     let operand = |name: &str| -> Result<Tri, Fault> {
         match body.get(name) {
-            Some(inner) => truth(inner, space, below),
+            Some(inner) => truth(inner, space, schema, below),
             None => Ok(Tri::unknown()),
         }
     };
@@ -471,6 +480,34 @@ fn truth(expression: &Value, space: &Space, depth: usize) -> Result<Tri, Fault> 
             }
             (Some(_) | None, _) => Tri::unknown(),
         },
+        // Under this library's schema, `principal` is always an Agent and
+        // `resource` is always a Tool. A bare `is` check in `when`/`unless`
+        // therefore holds (or fails) on every request without restricting it.
+        "is" => match (
+            schema,
+            scope_var(body.get("left")),
+            body.get("entity_type").and_then(Value::as_str),
+            body.get("in"),
+        ) {
+            (Some(schema), Some("principal"), Some(ty), None) => {
+                Tri::constant(ty == schema.agent_type().to_string(), &space.all)
+            }
+            (Some(schema), Some("resource"), Some(ty), None) => {
+                Tri::constant(ty == schema.tool_type().to_string(), &space.all)
+            }
+            _ => Tri::unknown(),
+        },
+        // Under this library's schema, `action` is always one of the two
+        // declared actions (`tools/call`, `tools/list`). An `action in [...]`
+        // test containing both holds on every request.
+        "in" => match (schema, scope_var(body.get("left")), body.get("right")) {
+            (Some(schema), Some("action"), Some(right))
+                if covers_all_schema_actions(right, schema) =>
+            {
+                Tri::constant(true, &space.all)
+            }
+            _ => Tri::unknown(),
+        },
         "==" | "!=" => {
             let (left, right) = (operand("left")?, operand("right")?);
             let mut equal = Tri {
@@ -481,6 +518,13 @@ fn truth(expression: &Value, space: &Space, depth: usize) -> Result<Tri, Fault> 
             if let (Some(left), Some(right)) = (scalar(body.get("left")), scalar(body.get("right")))
             {
                 equal = Tri::constant(left == right, &space.all);
+            } else if let (Some(left), Some(right)) =
+                (scope_var(body.get("left")), scope_var(body.get("right")))
+                && left == right
+            {
+                // `principal == principal`, `action == action`, `resource == resource`
+                // are unconditionally true on every request.
+                equal = Tri::constant(true, &space.all);
             }
             if operator == "==" { equal } else { equal.not() }
         }
@@ -503,6 +547,69 @@ fn truth(expression: &Value, space: &Space, depth: usize) -> Result<Tri, Fault> 
         }
         _ => Tri::unknown(),
     })
+}
+
+/// If `expression` is a Cedar scope variable (`principal`, `action`, `resource`),
+/// returns its name.
+fn scope_var(expression: Option<&Value>) -> Option<&str> {
+    let node = expression?.as_object()?;
+    if node.len() != 1 {
+        return None;
+    }
+    match node.get("Var")?.as_str()? {
+        name @ ("principal" | "action" | "resource") => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether `expression` is a literal set of entity UIDs that includes every
+/// action declared by `schema`.
+fn covers_all_schema_actions(expression: &Value, schema: &PolicySchema) -> bool {
+    let Some(node) = expression.as_object() else {
+        return false;
+    };
+    if node.len() != 1 {
+        return false;
+    }
+    let items = if let Some(Value::Array(items)) = node.get("Set") {
+        items
+    } else if let Some(Value::Array(items)) = node.get("Value") {
+        items
+    } else {
+        return false;
+    };
+    let call_type = schema.tools_call().type_name().to_string();
+    let call_id = schema.tools_call().id().escaped();
+    let list_type = schema.tools_list().type_name().to_string();
+    let list_id = schema.tools_list().id().escaped();
+    let mut has_call = false;
+    let mut has_list = false;
+    for item in items {
+        if let Some((ty, id)) = entity_uid_literal(item) {
+            if ty == call_type && id == call_id {
+                has_call = true;
+            }
+            if ty == list_type && id == list_id {
+                has_list = true;
+            }
+        }
+    }
+    has_call && has_list
+}
+
+/// Extracts `(entity_type, id)` from a literal Cedar entity UID JSON node
+/// (`{"Value": {"__entity": {"type": ..., "id": ...}}}` or `{"__entity": ...}`).
+fn entity_uid_literal(value: &Value) -> Option<(&str, &str)> {
+    let obj = value.as_object()?;
+    let inner = if let Some(val) = obj.get("Value").and_then(Value::as_object) {
+        val
+    } else {
+        obj
+    };
+    let entity = inner.get("__entity")?.as_object()?;
+    let ty = entity.get("type")?.as_str()?;
+    let id = entity.get("id")?.as_str()?;
+    Some((ty, id))
 }
 
 /// The value of a literal expression that is a boolean, a number or a string.
@@ -541,7 +648,7 @@ mod tests {
         let json = conditions_of(&format!(
             "permit (principal, action, resource) {condition};"
         ));
-        Conditions::of(&json).unwrap().always_hold().unwrap()
+        Conditions::of(&json).unwrap().always_hold(None).unwrap()
     }
 
     #[test]
@@ -693,7 +800,7 @@ mod tests {
             expression = serde_json::json!({ "!": { "arg": expression } });
         }
         assert!(matches!(
-            truth(&expression, &Space::nothing(), 0),
+            truth(&expression, &Space::nothing(), None, 0),
             Err(Fault::TooDeep)
         ));
     }
@@ -798,7 +905,7 @@ mod tests {
             let conditions = Conditions { when: vec![&json], unless: vec![] };
             let tested = conditions.tested_paths().unwrap();
             let space = Space::of_paths(&tested);
-            let tri = truth(&json, &space, 0).unwrap();
+            let tri = truth(&json, &space, None, 0).unwrap();
             // The tested paths, in the order that numbers the combinations,
             // as the numbers `k0`, `k1`, `k2` they were built from.
             let numbers: Vec<u8> = tested

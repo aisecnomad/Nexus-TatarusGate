@@ -247,27 +247,35 @@ fn a_revocation_copy_that_cannot_be_read_is_an_outage_for_every_call() {
 fn a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage() {
     let script = Script {
         revocation: copy_in(Freshness::Restricted),
+        at_dispatch: copy_in(Freshness::Restricted),
         ..Script::allowing()
     };
-    let seen = refused(
-        &call(Some(workload()), true, dangerous_tool()),
-        script.clone(),
-    );
-    assert_eq!(
-        seen,
-        local(
-            Reason::StaleFreshness,
-            Stage::VerifyTokens,
-            Budget::Untouched,
-            2
-        )
-    );
+    for target in [dangerous_tool(), model()] {
+        let seen = refused(&call(Some(workload()), true, target), script.clone());
+        assert_eq!(
+            seen,
+            local(
+                Reason::StaleFreshness,
+                Stage::VerifyTokens,
+                Budget::Untouched,
+                2
+            )
+        );
+        assert_eq!(seen.reason.http_status(), 503);
+    }
 
-    let (verdict, _) = run(&ordinary_call(), script);
-    let Verdict::Forward(forward) = verdict else {
-        panic!("not forwarded: {verdict:?}");
-    };
-    let _closed = forward.dispatch().1.not_sent();
+    for target in [harmless_tool(), internal_model()] {
+        let script = Script {
+            engine: Ok(allow(target.clone())),
+            ..script.clone()
+        };
+        let (verdict, _) = run(&call(Some(workload()), true, target.clone()), script);
+        let Verdict::Forward(forward) = verdict else {
+            panic!("{target:?} not forwarded: {verdict:?}");
+        };
+        assert_eq!(forward.target(), &target);
+        let _closed = forward.dispatch().1.not_sent();
+    }
 }
 
 #[test]
@@ -483,17 +491,25 @@ fn a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_re
             }
         }
     }
-    // The case the gate-2 snapshot alone would miss.
-    let script = Script {
-        revocation: copy_in(Freshness::Warning),
-        at_dispatch: copy_in(Freshness::Restricted),
-        engine: Ok(allow(dangerous_tool())),
-        ..Script::allowing()
-    };
-    assert_eq!(
-        refused(&ordinary_call(), script).reason,
-        Reason::StaleFreshness
-    );
+    // Gate 2 saw a warning. At dispatch even a read in a high-impact
+    // class must stop, including when the Engine resolved a model route.
+    for target in [dangerous_tool(), model()] {
+        let script = Script {
+            revocation: copy_in(Freshness::Warning),
+            at_dispatch: copy_in(Freshness::Restricted),
+            engine: Ok(allow(target)),
+            ..Script::allowing()
+        };
+        let seen = refused(&ordinary_call(), script);
+        assert_eq!(
+            seen,
+            Seen {
+                operation: Some(operation()),
+                ..after_engine(Reason::StaleFreshness, Stage::Dispatch)
+            }
+        );
+        assert_eq!(seen.reason.http_status(), 503);
+    }
 }
 
 #[test]
@@ -826,12 +842,12 @@ fn a_pause_from_a_gate_that_cannot_require_approval_is_a_policy_error() {
 fn what_counts_as_high_impact_as_needing_resolution_and_as_a_new_delegation() {
     for target in every_target() {
         let in_a_high_impact_class = target.classes.iter().any(ActionClass::is_high_impact);
-        // A model route is not high-impact on the ladder, whatever its classes.
-        let high_impact = target.kind != TargetKind::Model && in_a_high_impact_class;
-        // Anything that can change state, and anything in a high-impact
-        // class. The ladder's exception for model routes does not apply.
         let must_resolve = target.effect != Effect::ReadOnly || in_a_high_impact_class;
-        assert_eq!(target.is_high_impact(), high_impact, "{target:?}");
+        assert_eq!(
+            target.is_high_impact(),
+            in_a_high_impact_class,
+            "{target:?}"
+        );
         assert_eq!(
             target.outcome_must_be_resolved(),
             must_resolve,
@@ -1174,32 +1190,22 @@ fn the_payload_and_the_response_are_never_printed() {
 
 // ---- The freshness ladder ----------------------------------------------------
 
-/// The specification's table, written out a second time and independently of
-/// `Freshness::permits`: for each state, the list of what still runs.
+/// The specification's table with the V17 ruling, written independently of
+/// `Freshness::permits`.
 fn the_table_says_it_runs(state: Freshness, target: &Target, tree_live: bool) -> bool {
-    // A model route runs whatever its class, and keeps to the effect limits
-    // of the row: "every write" is refused once contained.
-    let model = target.kind == TargetKind::Model;
-    let model_reads = model && target.effect == Effect::ReadOnly;
-    let model_adds = model && target.effect == Effect::Additive;
-    let plain_tool = target.kind == TargetKind::Tool
+    let internal_route = matches!(target.kind, TargetKind::Model | TargetKind::Tool)
         && target
             .classes
             .iter()
             .all(|c| c == ActionClass::InternalRecord);
-    let read_only_tool = plain_tool && target.effect == Effect::ReadOnly;
-    let additive_internal_write = plain_tool && target.effect == Effect::Additive;
     match state {
         Freshness::Fresh | Freshness::Warning => true,
-        // "Model routes, read-only tools, and additive internal writes on
-        // trees that are already live", with the live tree required of all
-        // three.
         Freshness::Restricted | Freshness::SustainedPartition => {
-            tree_live && (model_reads || model_adds || read_only_tool || additive_internal_write)
+            tree_live
+                && internal_route
+                && matches!(target.effect, Effect::ReadOnly | Effect::Additive)
         }
-        // "Model routes and read-only tools on live trees."
-        Freshness::Contained => tree_live && (model_reads || read_only_tool),
-        // No row: a node that has no list it can trust runs nothing.
+        Freshness::Contained => tree_live && internal_route && target.effect == Effect::ReadOnly,
         Freshness::Unverified => false,
     }
 }
@@ -1244,33 +1250,43 @@ fn the_ladder_rows_read_as_the_specification_words_them() {
     let note = tool(Effect::Additive, internal());
     let delete = tool(Effect::Destructive, internal());
     let lookup = tool(Effect::ReadOnly, internal());
+    let internal_model = internal_model();
+    let external_model = Target {
+        kind: TargetKind::Model,
+        classes: ActionClasses::from_recorded(Some(&[ActionClass::ExternalSink])),
+        effect: Effect::ReadOnly,
+    };
 
     // Restricted: "high-impact calls and new delegations" are refused.
     assert!(!Freshness::Restricted.permits(&payment, true));
     assert!(!Freshness::Restricted.permits(&agent, true));
+    assert!(!Freshness::Restricted.permits(&external_model, true));
     // "Additive internal writes on trees that are already live" run.
     assert!(Freshness::Restricted.permits(&note, true));
     assert!(!Freshness::Restricted.permits(&delete, true));
-    // "Model routes, read-only tools" run on a live tree, and a stale node
-    // starts no new tree for anything.
+    // Internal reads run on a live tree. A stale node starts no new tree.
     assert!(Freshness::Restricted.permits(&lookup, true));
-    assert!(Freshness::Restricted.permits(&model(), true));
-    for target in [&lookup, &note, &model()] {
+    assert!(Freshness::Restricted.permits(&internal_model, true));
+    for target in [&lookup, &note, &internal_model] {
         assert!(!Freshness::Restricted.permits(target, false));
         assert!(!Freshness::SustainedPartition.permits(target, false));
     }
     // Sustained partition: "as above".
     assert!(Freshness::SustainedPartition.permits(&note, true));
     assert!(!Freshness::SustainedPartition.permits(&payment, true));
+    assert!(!Freshness::SustainedPartition.permits(&external_model, true));
     // Contained: "every write, and every new tree" is refused.
     assert!(!Freshness::Contained.permits(&note, true));
     assert!(!Freshness::Contained.permits(&lookup, false));
     assert!(Freshness::Contained.permits(&lookup, true));
-    assert!(Freshness::Contained.permits(&model(), true));
-    assert!(!Freshness::Contained.permits(&model(), false));
-    // A model route keeps to the same effect limits: a destructive one is
-    // refused past the budget, and "every write" once contained.
-    let model_that = |effect: Effect| Target { effect, ..model() };
+    assert!(Freshness::Contained.permits(&internal_model, true));
+    assert!(!Freshness::Contained.permits(&internal_model, false));
+    assert!(!Freshness::Contained.permits(&external_model, true));
+    // Model routes have the same effect limits as tools.
+    let model_that = |effect: Effect| Target {
+        effect,
+        ..internal_model.clone()
+    };
     for state in [Freshness::Restricted, Freshness::SustainedPartition] {
         assert!(
             state.permits(&model_that(Effect::Additive), true),
@@ -1284,9 +1300,10 @@ fn the_ladder_rows_read_as_the_specification_words_them() {
     assert!(!Freshness::Contained.permits(&model_that(Effect::Additive), true));
     assert!(!Freshness::Contained.permits(&model_that(Effect::Destructive), true));
     assert!(Freshness::Warning.permits(&model_that(Effect::Destructive), false));
+    assert!(Freshness::Warning.permits(&external_model, true));
     // Never verified: nothing, on any tree.
     assert!(!Freshness::Unverified.permits(&lookup, true));
-    assert!(!Freshness::Unverified.permits(&model(), true));
+    assert!(!Freshness::Unverified.permits(&internal_model, true));
 }
 
 #[test]
