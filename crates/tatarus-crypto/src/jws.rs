@@ -29,10 +29,11 @@
 //! whitespace. Two different strings therefore never decode to the same
 //! token, so a token can be compared, cached or revoked by its text.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::Deserialize;
-use serde::de::{Deserializer, Error as _, IgnoredAny, MapAccess, Visitor};
+use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
 use serde_json::Value;
 use zeroize::Zeroize;
 
@@ -320,14 +321,15 @@ pub fn verify_compact_rs256_pinned<'a>(
 }
 
 /// The header policy of the pinned verifiers, applied to a token whose
-/// signature has been checked: the header is one JSON object, it names one of
-/// `names` as its `alg` exactly once, and it has no `crit` member.
+/// signature has been checked: the header is one valid-UTF-8 JSON object with
+/// no duplicate keys, it names one of `names` as its `alg` exactly once, and
+/// it has no `crit` member or RFC 7797 `b64: false`.
 fn require_pinned_header<'a>(
     verified: VerifiedCompact<'a>,
     names: &[&str],
 ) -> Result<VerifiedCompact<'a>, JwsError> {
-    let facts: HeaderFacts =
-        serde_json::from_slice(verified.header()).map_err(|_| JwsError::Header)?;
+    let header_str = std::str::from_utf8(verified.header()).map_err(|_| JwsError::Header)?;
+    let facts: HeaderFacts = serde_json::from_str(header_str).map_err(|_| JwsError::Header)?;
     if facts.critical {
         return Err(JwsError::Critical);
     }
@@ -337,11 +339,11 @@ fn require_pinned_header<'a>(
     }
 }
 
-/// What this module reads from a header: the `alg` and whether `crit` is
-/// there. A repeated `alg` or `crit` is an error, and a name written with a
-/// JSON escape (the first letter of `alg` as a six-character `u0061` escape)
-/// counts as the plain name, because the key is unescaped before it is
-/// compared.
+/// What this module reads from a header: the `alg`, whether `crit` is present,
+/// and whether RFC 7797 `b64: false` (unencoded payload) is requested. Any
+/// repeated member name (including JSON-escaped aliases, because keys are
+/// unescaped before checking) is refused, and all member values are strictly
+/// decoded as JSON values rather than skipped with `IgnoredAny`.
 struct HeaderFacts {
     alg: Option<Alg>,
     critical: bool,
@@ -364,15 +366,17 @@ impl<'de> Deserialize<'de> for HeaderFacts {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<HeaderFacts, A::Error> {
+                let mut seen: HashSet<String> = HashSet::new();
                 let mut alg = None;
                 let mut critical = false;
                 while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(A::Error::custom("duplicate header parameter"));
+                    }
+                    let val: Value = map.next_value()?;
                     match key.as_str() {
                         "alg" => {
-                            if alg.is_some() {
-                                return Err(A::Error::duplicate_field("alg"));
-                            }
-                            alg = Some(match map.next_value::<Value>()? {
+                            alg = Some(match val {
                                 Value::String(text) => Alg::Text(text),
                                 Value::Null
                                 | Value::Bool(_)
@@ -382,15 +386,24 @@ impl<'de> Deserialize<'de> for HeaderFacts {
                             });
                         }
                         "crit" => {
-                            if critical {
-                                return Err(A::Error::duplicate_field("crit"));
-                            }
                             critical = true;
-                            map.next_value::<IgnoredAny>()?;
                         }
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
+                        "b64" => match val {
+                            Value::Bool(true) => {}
+                            Value::Bool(false) => {
+                                // RFC 7797 unencoded payloads are unsupported
+                                // even when the sender omitted `crit: ["b64"]`.
+                                critical = true;
+                            }
+                            Value::Null
+                            | Value::Number(_)
+                            | Value::String(_)
+                            | Value::Array(_)
+                            | Value::Object(_) => {
+                                return Err(A::Error::custom("non-boolean b64 header parameter"));
+                            }
+                        },
+                        _ => {}
                     }
                 }
                 Ok(HeaderFacts { alg, critical })
@@ -626,6 +639,42 @@ mod tests {
             .unwrap_err(),
             JwsError::Header
         );
+    }
+
+    #[test]
+    fn unencoded_payload_and_duplicate_or_malformed_headers_are_refused() {
+        let key = es256();
+        // RFC 7797 b64:false is refused even when crit is omitted.
+        assert_eq!(
+            pinned(
+                &signed_with_header(&key, br#"{"alg":"ES256","b64":false}"#),
+                &key
+            )
+            .unwrap_err(),
+            JwsError::Critical
+        );
+        // Valid b64:true is accepted.
+        pinned(
+            &signed_with_header(&key, br#"{"alg":"ES256","b64":true}"#),
+            &key,
+        )
+        .unwrap();
+        // Non-boolean b64, duplicate non-alg keys, invalid UTF-8, and lone
+        // surrogates inside ignored fields are all refused as Header errors.
+        for header in [
+            br#"{"alg":"ES256","b64":"false"}"#.as_slice(),
+            br#"{"alg":"ES256","kid":"a","kid":"b"}"#,
+            br#"{"alg":"ES256","typ":"JWT","typ":"at+jwt"}"#,
+            b"{\"alg\":\"ES256\",\"x\":\"\x5cuD800\"}",
+            b"{\"alg\":\"ES256\",\"x\":\"\xff\"}",
+        ] {
+            assert_eq!(
+                pinned(&signed_with_header(&key, header), &key).unwrap_err(),
+                JwsError::Header,
+                "{}",
+                String::from_utf8_lossy(header)
+            );
+        }
     }
 
     #[test]

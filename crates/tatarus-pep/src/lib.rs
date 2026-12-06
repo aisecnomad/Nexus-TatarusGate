@@ -81,21 +81,22 @@
 //!    [`abandoned`]. A value passed to [`std::mem::forget`] escapes both,
 //!    and so does a debt the adapter took and then lost.
 //!
+//! # Freshness policy for model routes
+//!
+//! Per [ledger decision V17](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7449374896),
+//! the freshness ladder applies the Registry's action classes and effects
+//! to model routes as it does to tools. A restricted or sustained-partition
+//! gateway permits internal reads and additive internal writes only on
+//! already-live trees. A contained gateway permits only internal reads on
+//! those trees. See [`Target::is_high_impact`] and [`Freshness::permits`].
+//! The Engine resolves the classes and effect of any enabled provider-hosted
+//! tool as part of the target. See [`Allowed::target`].
+//!
 //! # Where the specification leaves a choice
 //!
 //! These readings are this crate's. Each is the narrower one unless it says
 //! otherwise:
 //!
-//! - **A model route on the ladder.** The ladder lists model routes among
-//!   what still runs in every state, and the action-class table puts
-//!   external models in a high-impact class. A model route on a live tree
-//!   runs whatever its class; this is the wider reading, taken because the
-//!   ladder row is the specific one, and ledger round 6 left it to the
-//!   maintainer. Its effect is honoured like a tool's: no destructive
-//!   effect past the budget, and no write once contained. See
-//!   [`Target::is_high_impact`] and [`Freshness::permits`]. The exception
-//!   is for the model itself. A request that enables a registered
-//!   provider-hosted tool is judged as that tool: see [`Allowed::target`].
 //! - **The ladder's "on live trees".** It limits every entry of the
 //!   restricted row as well as the contained row, so a node past its budget
 //!   starts no new tree. The other reading, in which only additive writes
@@ -111,9 +112,8 @@
 //! - **No answer from a backend.** The 504 row speaks of a state-changing
 //!   call. A call in a high-impact class that only reads gets
 //!   `outcome_unknown` too, because the Token Service holds its mint open
-//!   either way and a retry would meet that hold. That includes a model
-//!   route in such a class: the ladder's exception for model routes does
-//!   not reach this rule. Any other call gets `backend_unavailable`, which
+//!   either way and a retry would meet that hold. This includes model routes
+//!   in high-impact classes. Any other call gets `backend_unavailable`, which
 //!   here also covers "sent, and no answer came" for a call that changes
 //!   nothing. The reservation is held in every case. See
 //!   [`Target::outcome_must_be_resolved`].
