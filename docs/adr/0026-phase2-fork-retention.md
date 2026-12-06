@@ -11,16 +11,16 @@ The architecture specification requires Phase 2 to take and record an explicit d
 
 Ground-truth evidence gathered during Phases 0–2:
 
-1. **Thin-fork patch footprint is well inside budget (`PR #108`, `docs/agentgateway-patches.md`)**:
-   - The integration fork (`aisecnomad/agentgateway` at `a8198af23c96565dd5641e03f6f1f981814f6a26` over upstream `v1.8.1` `b22a72a024a29699b559ea8df2deb32c7bcb4ccf`) touches **14 paths** (under the 20-file patch budget), replays cleanly via `tools/ci/agentgateway/rehearse.sh`, and passed 3,914 tests with zero failures.
+1. **Thin-fork patch footprint is well inside budget (`open PR #108`, `docs/agentgateway-patches.md`)**:
+   - The integration fork (`aisecnomad/agentgateway` at `a8198af23c96565dd5641e03f6f1f981814f6a26` over upstream `v1.8.1` `b22a72a024a29699b559ea8df2deb32c7bcb4ccf`) touches **14 paths** (under the 20-file patch budget), replays cleanly via `tools/ci/agentgateway/rehearse.sh` (in open PR #108), and passed 3,914 tests with zero failures.
 2. **Upstream hook gaps remain open in `agentgateway v1.8.1` (`docs/phase-0-hooks.md`)**:
    - **Byte-exact mutation & post-translation hook**: Upstream route-level `ext_proc` executes prior to LLM/MCP translation, leaving a gap for byte-exact enforcement of mutated payloads.
    - **Server-to-client notifications & legacy SSE response mediation**: Upstream hooks cover terminal responses only and require the fork compatibility patch to preserve completed policy responses on legacy MCP streams and distinguish SDK protocol errors from outages.
    - **Peer credential verification (`SO_PEERCRED`) and evidence-bound stream cancellation**: Not yet merged upstream.
 3. **Transitive licence blocker (`V21`, Round 9 consensus)**:
    - Unmodified upstream `v1.8.1` pulls two `MPL-2.0` transitive crates (`option-ext 0.2.0` via `dirs`/`shellexpand` and `vector-map 1.1.0`), which fail `deny.toml` (`RMP-009`). Until upstream replaces or re-licenses those dependencies, unmodified upstream binaries cannot pass the TatarusGate permissive licence gate.
-4. **Second data plane (`crates/tatarus-envoy`) is now available (`RMP-054`, `RMP-056`)**:
-   - Deployments requiring a strictly unmodified proxy binary can run unmodified Envoy 1.40+ with `tatarus-envoy` (`ext_authz` + `ext_proc` + Gate 7 token exchange), validated by the 13-scenario differential conformance matrix (`tatarus-envoy::differential_replay`).
+4. **Second data plane (`crates/tatarus-envoy`, open PR #91) provides an unmodified-proxy path (`RMP-054`, `RMP-056`)**:
+   - Once `crates/tatarus-envoy` (open PR #91) merges and completes live Envoy container replay, deployments requiring a strictly unmodified proxy binary can run unmodified Envoy 1.40+ with `tatarus-envoy` (`ext_authz` + `ext_proc` + Gate 7 token exchange), validated by its 13-scenario differential conformance matrix (`tatarus-envoy::differential_replay`).
 
 ## Decision
 
