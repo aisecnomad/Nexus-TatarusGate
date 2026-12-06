@@ -66,10 +66,13 @@ def run_drill(binary, directory):
     journal = directory / "revocations.jsonl"
     secret = directory / "revocation.key"
     public = directory / "revocation.pub"
+    freshness_secret = directory / "freshness.key"
+    freshness_public = directory / "freshness.pub"
     target = ["--tenant", "drill", "--kind", "transaction", "--value", "txn-1"]
     next_target = [*target[:-1], "txn-2"]
     socket_dir = ["--dir", str(directory)]
     authority_pin = ["--cluster", "local", "--key", str(public)]
+    subscriber_pins = [*authority_pin, "--freshness-key", str(freshness_public)]
     checkpoint = directory / "revocation-checkpoint.json"
 
     def run(*args):
@@ -78,7 +81,8 @@ def run_drill(binary, directory):
     @contextlib.contextmanager
     def authority(*options, journal_path=journal, unavailable=None):
         with child_process(binary, "serve", *socket_dir, "--journal", journal_path, "--key",
-                           secret, "--cluster", "local", *options) as child:
+                           secret, "--freshness-key", freshness_secret, "--cluster", "local",
+                           *options) as child:
             sockets = wait_for_sockets(directory, child)
             if unavailable is not None:
                 (directory / unavailable).unlink()
@@ -88,7 +92,7 @@ def run_drill(binary, directory):
 
     @contextlib.contextmanager
     def watch(*options, watched=target):
-        with child_process(binary, "watch", *socket_dir, "--key", public, "--cluster", "local",
+        with child_process(binary, "watch", *socket_dir, *subscriber_pins,
                            *watched, *options) as child:
             yield json_events(child)
 
@@ -110,6 +114,7 @@ def run_drill(binary, directory):
                 return json.loads(frames.readline())
 
     run("init-key", "--secret", secret, "--public", public)
+    run("init-key", "--secret", freshness_secret, "--public", freshness_public)
     run("init-journal", "--journal", journal)
     with authority(), watch() as first, watch() as second:
         expect(first, "clear")
@@ -131,8 +136,13 @@ def run_drill(binary, directory):
         elapsed = (max(moment for moment, _ in observations) - started) * 1000
         print(f"Two subscribers denied the transaction in {elapsed:.1f} ms (local sample).")
 
-        verified_head = run("revocation-checkpoint", *socket_dir, "--key", public,
-                            "--cluster", "local")
+        reused_pin = subprocess.run([
+            binary, "revocation-checkpoint", *socket_dir, *authority_pin,
+            "--freshness-key", str(public),
+        ], capture_output=True, text=True, timeout=5)
+        assert reused_pin.returncode != 0 and "keys must be distinct" in reused_pin.stderr
+        assert not reused_pin.stdout
+        verified_head = run("revocation-checkpoint", *socket_dir, *subscriber_pins)
         assert json.loads(verified_head) == expected
         checkpoint.write_text(verified_head)
 
@@ -150,8 +160,7 @@ def run_drill(binary, directory):
     with authority("--checkpoint", checkpoint), watch("--checkpoint", checkpoint) as restarted:
         _, head = expect(restarted, "revoked")
         assert head == expected
-        refreshed = run("revocation-checkpoint", *socket_dir, "--key", public,
-                        "--cluster", "local", "--checkpoint", checkpoint)
+        refreshed = run("revocation-checkpoint", *socket_dir, *subscriber_pins, "--checkpoint", checkpoint)
         assert json.loads(refreshed) == expected
 
     # An older journal can still be internally valid and use the same signing key.
@@ -159,7 +168,7 @@ def run_drill(binary, directory):
     run("init-journal", "--journal", rolled_back)
     failed = subprocess.run([
         binary, "serve", *socket_dir, "--journal", str(rolled_back), "--key", str(secret),
-        "--cluster", "local", "--checkpoint", str(checkpoint),
+        "--freshness-key", str(freshness_secret), "--cluster", "local", "--checkpoint", str(checkpoint),
     ], capture_output=True, text=True, timeout=5)
     assert failed.returncode != 0 and "retained revocation checkpoint" in failed.stderr
     assert not (directory / "subscribe.sock").exists()

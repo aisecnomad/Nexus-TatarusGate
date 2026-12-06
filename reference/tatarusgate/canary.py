@@ -80,15 +80,8 @@ class ProbeNode:
 
     def export(self):
         """Recheck and export exactly the chain observed in this run."""
-        head = evidence.GENESIS
-        count = 0
         with tempfile.NamedTemporaryFile(dir=self.root) as staged:
-            with evidence.transaction(self.db) as conn:
-                for row in conn.execute("SELECT seq,body,signature,wire FROM receipt ORDER BY seq"):
-                    count += 1
-                    event, _ = evidence.verified_record(row, self.key, count, head)
-                    head = digest(event)
-                    staged.write(row[3] + b"\n")
+            count, head = evidence.export_verified(self.db, self.key, staged)
             if (count, head) != (self.count, self.head):
                 raise ValueError("exported chain differs from observed probe evidence")
             staged.flush()

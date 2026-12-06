@@ -1,16 +1,20 @@
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from opentelemetry.sdk.trace.export import ConsoleSpanExporter
 
 from . import evidence, lab
 from .backend import CatalogServer
 from .gateway import Server
 from .identity import is_canonical_txn
+from .protocol import Refusal
 from .tracing import Tracing
 
 DEMO_TXN = "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
@@ -41,10 +45,10 @@ def main():
     call.add_argument("--protocol", choices=["MCP", "A2A"], default="MCP")
     call.add_argument("--list", action="store_true")
     cmd.add_parser("revoke").add_argument("txn", type=transaction_argument)
-    cmd.add_parser("export")
-    verify = cmd.add_parser("verify")
-    verify.add_argument("--public-key", type=Path)
-    verify.add_argument("--head", help="require this independently retained terminal digest")
+    for name in ("export", "verify"):
+        receipts = cmd.add_parser(name)
+        receipts.add_argument("--public-key", type=Path, help="trusted Ed25519 audit public key")
+        receipts.add_argument("--head", help="require this independently retained terminal digest")
     args = parser.parse_args()
     root = args.state
     node = root / "node"
@@ -82,13 +86,19 @@ def main():
             conn.execute("INSERT OR IGNORE INTO revoked VALUES (?)", (args.txn,))
             receipt = evidence.append(conn, key, {"reason": "local_revocation", "txn": args.txn})
         print(receipt)
-    elif args.command == "export":
-        with evidence.transaction(node / "evidence.db") as conn:
-            for wire, in conn.execute("SELECT wire FROM receipt ORDER BY seq"):
-                sys.stdout.buffer.write(wire + b"\n")
-    elif args.command == "verify":
-        key = serialization.load_pem_public_key((args.public_key or root / "audit.pub").read_bytes())
-        count, head = evidence.verify(node / "evidence.db", key)
+    elif args.command in ("export", "verify"):
+        try:
+            key = serialization.load_pem_public_key((args.public_key or root / "audit.pub").read_bytes())
+            if not isinstance(key, Ed25519PublicKey):
+                raise ValueError("expected an Ed25519 audit key")
+            if args.command == "export":
+                evidence.export_verified(node / "evidence.db", key, sys.stdout.buffer, expected_head=args.head)
+                return 0
+            count, head = evidence.verify(node / "evidence.db", key)
+        except (InvalidSignature, UnsupportedAlgorithm, Refusal, ValueError, TypeError, KeyError,
+                OSError, sqlite3.Error):
+            print(f"Receipt {args.command} failed. Check the audit key, database and expected head.", file=sys.stderr)
+            return 1
         print(json.dumps({"count": count, "head": head}))
         return int(args.head is not None and args.head != head)
     return 0

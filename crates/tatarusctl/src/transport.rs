@@ -414,7 +414,8 @@ mod tests {
         let path = dir.path().join("revocations");
         Authority::initialize(&path)?;
         let key = signing_key_from_seed(&[93; 32])?;
-        let mut authority = Authority::open(&path, "local", key)?;
+        let mut authority =
+            Authority::open(&path, "local", key, signing_key_from_seed(&[94; 32])?)?;
         for number in 0..=PULL_PAGE_ENTRIES {
             authority.kill(Kill {
                 selector: Selector {

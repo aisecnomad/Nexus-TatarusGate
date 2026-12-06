@@ -27,14 +27,20 @@ struct Watch {
 impl Watch {
     fn new(
         cluster: &str,
-        key: PublicKey,
+        entry_key: PublicKey,
+        freshness_key: PublicKey,
         selector: Selector,
         checkpoint: Option<Head>,
         drill_timing: bool,
     ) -> Result<Self> {
         Ok(Self {
-            push: Replica::with_checkpoint(cluster, key.clone(), checkpoint.clone())?,
-            pull: Replica::with_checkpoint(cluster, key, checkpoint)?,
+            push: Replica::with_checkpoint(
+                cluster,
+                entry_key.clone(),
+                freshness_key.clone(),
+                checkpoint.clone(),
+            )?,
+            pull: Replica::with_checkpoint(cluster, entry_key, freshness_key, checkpoint)?,
             selector,
             previous: None,
             drill_timing,
@@ -93,14 +99,16 @@ impl Watch {
 pub(crate) async fn run(
     dir: &Path,
     cluster: &str,
-    key: PublicKey,
+    entry_key: PublicKey,
+    freshness_key: PublicKey,
     selector: Selector,
     checkpoint: Option<Head>,
     drill_timing: bool,
 ) -> Result<()> {
     let state = RefCell::new(Watch::new(
         cluster,
-        key,
+        entry_key,
+        freshness_key,
         selector,
         checkpoint,
         drill_timing,
@@ -241,6 +249,7 @@ mod tests {
 
     const CLUSTER: &str = "local";
     const TIME: u64 = 1_796_309_511_000;
+    const FRESHNESS_SEED: [u8; 32] = [94; 32];
 
     fn selector(value: &str) -> Selector {
         Selector {
@@ -265,12 +274,14 @@ mod tests {
         Authority::initialize(&journal)?;
         let key = signing_key_from_seed(&[92; 32])?;
         let public = key.public_key();
-        let mut authority = Authority::open(&journal, CLUSTER, key)?;
+        let freshness = signing_key_from_seed(&FRESHNESS_SEED)?;
+        let freshness_pin = freshness.public_key();
+        let mut authority = Authority::open(&journal, CLUSTER, key, freshness)?;
         let revoked = authority.kill(kill("revoked"))?;
         let target = [selector("protected")];
         let killed = [revoked.body.payload.selector.clone()];
         let now = Instant::now();
-        let mut replica = Replica::new(CLUSTER, public)?;
+        let mut replica = Replica::new(CLUSTER, public, freshness_pin)?;
         replica.apply_entry(&revoked)?;
         replica.apply_heartbeat(&authority.heartbeat(TIME)?, TIME, now)?;
 
@@ -325,8 +336,9 @@ mod tests {
         let journal = dir.path().join("kills");
         Authority::initialize(&journal)?;
         let key = signing_key_from_seed(&[92; 32])?;
-        let mut replica = Replica::new(CLUSTER, key.public_key())?;
-        let authority = Authority::open(&journal, CLUSTER, key)?;
+        let freshness = signing_key_from_seed(&FRESHNESS_SEED)?;
+        let mut replica = Replica::new(CLUSTER, key.public_key(), freshness.public_key())?;
+        let authority = Authority::open(&journal, CLUSTER, key, freshness)?;
         let now = Instant::now();
         replica.apply_heartbeat(&authority.heartbeat(TIME)?, TIME, now)?;
         assert_eq!(replica.freshness(now), Freshness::Fresh);
@@ -352,15 +364,23 @@ mod tests {
         Authority::initialize(&journal)?;
         let key = signing_key_from_seed(&[92; 32])?;
         let public = key.public_key();
-        let authority = Authority::open(&journal, CLUSTER, key)?;
+        let freshness = signing_key_from_seed(&FRESHNESS_SEED)?;
+        let freshness_pin = freshness.public_key();
+        let authority = Authority::open(&journal, CLUSTER, key, freshness)?;
         let challenge = [1; 32];
         let heartbeat = authority.heartbeat(TIME)?;
         let pull_heartbeat = authority.pull_heartbeat(TIME, challenge)?;
         for (push, socket) in [(true, "subscribe.sock"), (false, "pull.sock")] {
             let path = dir.path().join(socket);
             for frame in [Frame::Rejected, Frame::More] {
-                let mut watch =
-                    Watch::new(CLUSTER, public.clone(), selector("protected"), None, false)?;
+                let mut watch = Watch::new(
+                    CLUSTER,
+                    public.clone(),
+                    freshness_pin.clone(),
+                    selector("protected"),
+                    None,
+                    false,
+                )?;
                 let now = Instant::now();
                 watch.push.apply_heartbeat(&heartbeat, TIME, now)?;
                 watch
@@ -409,13 +429,26 @@ mod tests {
         let journal = dir.path().join("primary");
         let fork_journal = dir.path().join("fork");
         let key = signing_key_from_seed(&[91; 32])?;
+        let freshness = signing_key_from_seed(&FRESHNESS_SEED)?;
+        let freshness_pin = freshness.public_key();
         Authority::initialize(&journal)?;
         Authority::initialize(&fork_journal)?;
-        let mut primary = Authority::open(&journal, CLUSTER, signing_key_from_seed(&[91; 32])?)?;
-        let mut fork = Authority::open(&fork_journal, CLUSTER, signing_key_from_seed(&[91; 32])?)?;
+        let mut primary = Authority::open(
+            &journal,
+            CLUSTER,
+            signing_key_from_seed(&[91; 32])?,
+            freshness,
+        )?;
+        let mut fork = Authority::open(
+            &fork_journal,
+            CLUSTER,
+            signing_key_from_seed(&[91; 32])?,
+            signing_key_from_seed(&FRESHNESS_SEED)?,
+        )?;
         let mut watch = Watch::new(
             CLUSTER,
             key.public_key(),
+            freshness_pin,
             selector("protected"),
             None,
             false,
@@ -461,9 +494,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let journal = dir.path().join("revocations");
         let key = signing_key_from_seed(&[92; 32])?;
-        let mut replica = Replica::new(CLUSTER, key.public_key())?;
+        let freshness = signing_key_from_seed(&FRESHNESS_SEED)?;
+        let mut replica = Replica::new(CLUSTER, key.public_key(), freshness.public_key())?;
         Authority::initialize(&journal)?;
-        let authority = Authority::open(&journal, CLUSTER, key)?;
+        let authority = Authority::open(&journal, CLUSTER, key, freshness)?;
         let challenge = [1; 32];
         let now = Instant::now();
         let push = authority.heartbeat(TIME)?;
