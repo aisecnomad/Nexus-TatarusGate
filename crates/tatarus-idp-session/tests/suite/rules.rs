@@ -21,24 +21,28 @@ fn an_answer_stands_for_one_interval_plus_the_timeout_and_no_longer() {
     let mut s = session(Duration::from_secs(30));
     s.start_tree(txn(1), T0, &policy).unwrap();
     s.record(Answer::Active, at(100));
+    let just_before = at(170).minus(Duration::from_millis(1));
     assert_eq!(
-        s.ceiling(at(170), &policy),
+        s.ceiling(just_before, &policy),
         Ok(Ceiling::Until {
             at: at(170),
             basis: Basis::SessionCheck { at: at(100) }
         })
     );
-    // One millisecond past the horizon the answer is overdue, and with the
-    // edge token long expired the expiry rule refuses, naming the overdue
-    // check.
-    let just_after = at(170).plus(Duration::from_millis(1));
-    assert_eq!(
-        s.ceiling(just_after, &policy),
-        Err(Refusal::EdgeTokenExpired {
-            expired_at: at(30),
-            failed_check: Some(CheckFailure::Overdue)
-        })
-    );
+    // At the horizon itself the answer is overdue (a ceiling equal to now
+    // would allow nothing), and with the edge token long expired the expiry
+    // rule refuses, naming the overdue check. The random histories of
+    // `properties` found the boundary the first version of this rule had
+    // wrong.
+    for when in [at(170), at(170).plus(Duration::from_millis(1))] {
+        assert_eq!(
+            s.ceiling(when, &policy),
+            Err(Refusal::EdgeTokenExpired {
+                expired_at: at(30),
+                failed_check: Some(CheckFailure::Overdue)
+            })
+        );
+    }
 }
 
 #[test]

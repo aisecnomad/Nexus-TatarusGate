@@ -218,7 +218,9 @@ impl Session {
             _ if !signals.polls() => None,
             Liveness::Alive { at } => {
                 let horizon = at.plus(policy.proof_lifetime());
-                if now <= horizon {
+                // Strictly before: at the horizon itself the proof has run
+                // out, and a ceiling equal to now would allow nothing.
+                if now < horizon {
                     return Ok(if horizon >= self.edge_token_expires {
                         Ceiling::Until {
                             at: horizon,
