@@ -1,0 +1,30 @@
+[package]
+name = "tatarus-pap"
+description = "Policy Administration Point and restrict-only External Policy Advisor for Nexus TatarusGate: publish-time proofs over tatarus-policy, two-signer DSSE bundles, shadow diffing, staged canary rollout and rollback."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+cedar-policy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-policy = { path = "../tatarus-policy", version = "0.1.0" }
+tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
+tatarus-trust.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

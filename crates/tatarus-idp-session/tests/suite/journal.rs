@@ -52,11 +52,11 @@ impl TreeRevocationSink for JournalSink {
     fn end_trees(&self, ending: &TreeEnding) -> Result<(), Unavailable> {
         let mut authority = self.0.lock().unwrap();
         for txn in &ending.trees {
-            let kill = Kill {
-                selector: txn_selector(ending.tenant.as_str(), txn.as_str()),
-                owner: format!("idp:{}", ending.issuer),
-                reason_code: TreeEnding::REASON_CODE.to_owned(),
-            };
+            let kill = Kill::automated(
+                txn_selector(ending.tenant.as_str(), txn.as_str()),
+                format!("idp:{}", ending.issuer),
+                TreeEnding::REASON_CODE,
+            );
             authority.kill(kill).map_err(|_| Unavailable)?;
         }
         Ok(())
