@@ -365,12 +365,21 @@ jobs:
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
-      - name: Verify that shipped Go binaries do not import differential packages
-        run: python3 ../tools/ci/check_go_differential.py
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       - name: Fuzz canonical JSON
         run: go test -run '^$' -fuzz '^FuzzCanonicalizeIsStableAndNeverPanics$' -fuzztime 20s ./internal/jcs
+      # The controller suite above runs on its declared minimum. The graph
+      # check also reads the Envoy fixture's Go 1.26 module.
+      - name: Install the Go version used by the Envoy fixture
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Verify that shipped Go binaries do not import differential packages
+        env:
+          GOTOOLCHAIN: local
+        run: python3 ../tools/ci/check_go_differential.py
 
   contracts:
     name: Contract fixtures replay
