@@ -466,6 +466,143 @@ fn the_same_intent_read_from_two_replicas_is_one_intent() {
 }
 
 #[test]
+fn a_mint_for_another_tree_is_not_the_intents_call() {
+    let w = world();
+    let intent = w.intent(7);
+    let mut minted = crate::common::mint(&token_service(), 1, Some(7), NOW);
+    minted.txn = crate::common::txn(2);
+    let minted = w.pki.verified(&w.tokens, &Statement::Mint(minted));
+    let findings = run(
+        vec![intent.clone(), minted.clone()],
+        &no_receipts(),
+        &[],
+        NOW,
+    );
+    assert_eq!(
+        findings,
+        vec![Finding {
+            kind: FindingKind::TxnDisagreement,
+            operation_id: Some(op(7)),
+            records: digests(&[&intent, &minted]),
+        }]
+    );
+}
+
+#[test]
+fn a_mint_for_another_request_is_not_the_intents_call() {
+    let w = world();
+    let intent = w.intent(7);
+    let mut minted = crate::common::mint(&token_service(), 1, Some(7), NOW);
+    minted.request_digest = Some(crate::common::digest(99));
+    let minted = w.pki.verified(&w.tokens, &Statement::Mint(minted));
+    let findings = run(
+        vec![intent.clone(), minted.clone()],
+        &no_receipts(),
+        &[],
+        NOW,
+    );
+    assert_eq!(
+        findings,
+        vec![Finding {
+            kind: FindingKind::RequestDigestDisagreement,
+            operation_id: Some(op(7)),
+            records: digests(&[&intent, &minted]),
+        }]
+    );
+}
+
+#[test]
+fn a_mint_that_omits_the_request_digest_does_not_disagree() {
+    let w = world();
+    let mut minted = crate::common::mint(&token_service(), 1, Some(7), NOW);
+    minted.request_digest = None;
+    let minted = w.pki.verified(&w.tokens, &Statement::Mint(minted));
+    assert!(run(vec![w.intent(7), minted], &no_receipts(), &[], NOW).is_empty());
+}
+
+#[test]
+fn an_approval_digest_that_is_not_the_intents_is_reported() {
+    let w = world();
+    let intent = w.high_impact_intent(7);
+    let mut approval = crate::common::approval_use(7, NOW, key_id());
+    approval.h = crate::common::digest(1);
+    let approval = w.pki.verified(&w.tokens, &Statement::ApprovalUse(approval));
+    let findings = run(
+        vec![intent.clone(), approval.clone()],
+        &no_receipts(),
+        &[],
+        NOW,
+    );
+    assert_eq!(
+        findings,
+        vec![Finding {
+            kind: FindingKind::ApprovalDigestDisagreement,
+            operation_id: Some(op(7)),
+            records: digests(&[&intent, &approval]),
+        }]
+    );
+}
+
+#[test]
+fn an_approval_used_where_the_intent_records_none_is_reported() {
+    let w = world();
+    let intent = w.intent(7);
+    let approval = w.approval(7, NOW);
+    let findings = run(
+        vec![intent.clone(), approval.clone()],
+        &no_receipts(),
+        &[],
+        NOW,
+    );
+    assert_eq!(
+        findings,
+        vec![Finding {
+            kind: FindingKind::ApprovalDigestDisagreement,
+            operation_id: Some(op(7)),
+            records: digests(&[&intent, &approval]),
+        }]
+    );
+}
+
+#[test]
+fn one_approval_ticket_used_for_two_operations_is_reported_on_both() {
+    let w = world();
+    let first = w.approval(1, NOW);
+    let second = w.approval(2, NOW);
+    let findings = run(
+        vec![w.intent(1), w.intent(2), first.clone(), second.clone()],
+        &no_receipts(),
+        &[],
+        NOW,
+    );
+    let reused: Vec<&Finding> = findings
+        .iter()
+        .filter(|finding| finding.kind == FindingKind::ApprovalTicketReused)
+        .collect();
+    assert_eq!(reused.len(), 2);
+    assert_eq!(reused[0].records, digests(&[&first, &second]));
+    assert_eq!(reused[1].records, digests(&[&first, &second]));
+    let operations: Vec<OperationId> = reused
+        .iter()
+        .filter_map(|finding| finding.operation_id.clone())
+        .collect();
+    assert_eq!(operations, vec![op(1), op(2)]);
+}
+
+#[test]
+fn the_same_approval_record_read_twice_is_one_use() {
+    let w = world();
+    let approval = w.approval(7, NOW);
+    let findings = run(
+        vec![w.high_impact_intent(7), approval.clone(), approval],
+        &no_receipts(),
+        &[],
+        NOW,
+    );
+    assert!(!kinds(&findings).contains(&FindingKind::ApprovalTicketReused));
+}
+
+#[test]
 fn conflicting_intents_for_different_operations_are_not_conflicts() {
     let w = world();
     assert!(run(vec![w.intent(6), w.intent(7)], &no_receipts(), &[], NOW).is_empty());

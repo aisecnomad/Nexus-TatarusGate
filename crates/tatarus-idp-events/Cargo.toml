@@ -1,0 +1,30 @@
+[package]
+name = "tatarus-idp-events"
+description = "The identity-provider event receiver of Nexus TatarusGate: signed security event tokens, pushed over HTTP, that end a user's delegation trees."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+http.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+tatarus-revocation-state.workspace = true
+proptest.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

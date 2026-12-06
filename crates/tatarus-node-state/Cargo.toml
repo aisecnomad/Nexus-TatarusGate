@@ -1,0 +1,26 @@
+[package]
+name = "tatarus-node-state"
+description = "Node-signed security state, per-node key isolation, authenticated time with freshness ladder binding, and compromised node-key revocation and tree re-signing (RMP-039, RMP-040, RMP-046)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+serde.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-revocation.workspace = true
+tatarus-trust.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
