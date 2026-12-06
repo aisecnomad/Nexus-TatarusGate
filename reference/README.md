@@ -123,6 +123,8 @@ For gateway decisions and mints, the exported receipt identifies the local route
 
 ## Rehearse a signed policy rollback
 
+Before activating the candidate on the canary, the rollout replays its two baseline catalog reads against the proposed signed Cedar policy. The `shadow` field lists each changed decision with its local receipt digest, sequence and old and new Cedar outcomes. The gateway continues to enforce its active policy throughout replay.
+
 From `reference/`, run the built-in denial drill or supply the UTF-8 Cedar team policy you want to qualify. Each invocation provisions a fresh local rig. Pass a new directory to retain its route envelopes, audit public keys and signed receipts.
 
 ```sh
@@ -144,6 +146,31 @@ The stable and canary listeners share a fixture gateway identity and a backend. 
 On a completed run, the JSON result gives the outcome, counts of allows, denials and errors, the published generation and digest, and each chain's count and final local receipt hash. With `--team-policy`, exit status 0 means promotion and 1 means the supplied policy was rejected and recovery succeeded. The built-in denial drill exits 0 after proving recovery. Invalid input or a failed check exits 2. If a failure occurs after the atomic replacement of stable’s restart envelope, stderr names the installed generation. A listener can still be serving the prior generation if activation failed. The retained rig records the restart envelope in `node/route.json` and the last activated generation in the `active` table of `node/evidence.db`.
 
 Verified CI runs both paths and independently authenticates the exports with the pinned Nexus-Symbiote verifier. Each path produces 10 stable receipts. The built-in denial and healthy promotion produce 15 and 13 canary receipts respectively. Both probes exercise permitted reads of the two public catalog entries. A team policy that grants excessive access can also pass these probes. Authorization testing for a wider catalog requires expected-denial cases for the protected operations. Fleet traffic sampling, availability budgets, rollout timing and independent signer custody require deployment evidence. [Policy rollout in the specification](../docs/spec/architecture.md#authorization-and-policy)
+
+## Run both Keycloak identity flows
+
+From `reference/`, use Python 3.12 with the reference requirements installed and Java 21 on `PATH` or in `JAVA_HOME`. Download the upstream archive. The harness checks its SHA-256 before extraction and starts a disposable HTTPS realm on loopback. [Keycloak 26.8.2 release](https://github.com/keycloak/keycloak/releases/tag/26.8.2)
+
+```sh
+.venv/bin/python -m tests.keycloak_flows /path/to/keycloak-26.8.2.tar.gz
+```
+
+The scheduled client signs a private-key JWT to obtain its client-credentials grant. The interactive client signs in a fixture user with an authorization code, a nonce and PKCE S256. Keycloak must refuse a mismatched PKCE verifier before the client redeems a fresh code. The fixture issuer verifies the access token's signature, issuer, audience, client, scope and enrolled subject. It maps the service account to the registered owner SPIFFE ID and the user to an opaque handle. It issues a certificate-bound catalog token with its lifetime capped by the upstream credential. The refresh token stays with the interactive client.
+
+Each flow reads the catalog through two TLS 1.3 mutual-authentication hops. The run verifies the eight signed receipts, the terminal digest, and the originating subject and actor on both mints and each allowed call. The same catalog rejects a raw provider token presented directly. The fixture issuer and private database run on one host. The production Token Service and the Entra and Okta cells of the Phase 1 acceptance matrix need their own deployment runs. [Phase 1 roadmap](../docs/roadmap.md#phase-1--identity-delegation-and-durable-evidence)
+
+## Compare a signed policy against recorded traffic
+
+Start the reference gateway with `serve --record-policy-inputs` to opt into capture. Each final decision that reached Cedar adds its scope names and Cedar outcome to its signed local receipt. The existing opaque subject and workload identity supply the other decision inputs. The wire export keeps its existing fields. Scope names may reveal entitlements. Use the protected rig directory and apply the site's retention rules to its database and backups.
+
+On a trusted reader, supply the two-reviewer candidate route envelope, the audit public key and the local terminal digest retained at the end of the capture window. The candidate must advance the active generation and keep the same catalog route and backend pins.
+
+```sh
+.venv/bin/python -m tatarusgate --state .state policy-shadow candidate.json \
+  --public-key /path/to/audit.pub --head EXPECTED_LOCAL_DIGEST
+```
+
+The command authenticates the receipt chain, reproduces each recorded live Cedar outcome, then evaluates the candidate on those same inputs. Each changed request produces a JSONL `change` row. The final `summary` records the two policy digests, receipt head, and counts. `unrecorded` counts active-route decisions without a captured Cedar input, including early refusals and calls made with capture off. Mints are separate records. A comparison requires at least one captured decision. A bad signature, mismatched head or irreproducible baseline fails before the first report row is published. The candidate runs offline and receives no tokens, backend connection or activation authority.
 
 ## Acceptance evidence and deployment limits
 
