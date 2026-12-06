@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 53 of 3,889 requirements have an entry (42 of 2,757 security-critical): 1 full and 52 partial, over 119 named tests.
+Branch `claude/confident-mayer-zdjd86`. 79 of 3,889 requirements have an entry (68 of 2,757 security-critical): 1 full and 78 partial, over 129 named tests.
 
 ## By section
 
@@ -33,12 +33,12 @@ Branch `claude/confident-mayer-zdjd86`. 53 of 3,889 requirements have an entry (
 | Revocation and kill switch | REV | 151 | 0 | 0 |
 | Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
-| Observability and audit | OBS | 171 | 0 | 0 |
+| Observability and audit | OBS | 171 | 0 | 24 |
 | Deployment, availability and performance | DEP | 310 | 0 | 15 |
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 6 |
+| Roadmap | RMP | 171 | 0 | 8 |
 
 ## The entries
 
@@ -46,9 +46,9 @@ Branch `claude/confident-mayer-zdjd86`. 53 of 3,889 requirements have an entry (
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** At a gateway the state of the enforcement point's revocation copy is a function of the age of its newest timestamp, and the edges are pinned on both sides: 2,499 ms is fresh, 2,500 and 4,999 ms are a warning, 5,000 and 29,999 ms are restricted, 30,000 and 899,999 ms are a sustained partition, 900,000 ms is contained, and a node that has never had a timestamp is unverified. Fresh and warning permit every call. From restricted on, the ladder permits only model routes that read or add, and read-only tools and additive writes of tools whose only class is the internal record, and only on a tree that is already live; once contained it permits only model routes that read and read-only tools of that kind. A call to an agent (a new delegation), a read-only payment tool and a destructive tool are refused. The crate's rule is compared with a second copy of the table, written out separately, over 6 states, 36 targets and a live or new tree (432 cases); a staler state never permits what a fresher one refuses; a target the registry does not know runs only while the copy is fresh or a warning. In the pipeline, a restricted copy refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`, before admission is asked and with the budget untouched, and still forwards a read-only tool of the internal record on a live tree. A call whose token began after the copy went quiet is refused in every state from restricted on, even a harmless read, and so is a user at the edge, who has no tree yet, when the copy is restricted. The state is asked again when the Engine's reply arrives: for every pair of states in which gate 2 lets the call through, and each of the 36 targets the Engine can resolve, the call is forwarded only if the ladder lets the resolved target run in both, and otherwise it is refused as `StaleFreshness` with the Engine's operation closed as not sent; a copy that was a warning at gate 2 and is restricted at dispatch stops a destructive high-impact tool. A copy that now says the tree began after its last heartbeat refuses even a harmless read at dispatch in each state from restricted on (restricted, sustained partition, contained and unverified), although gate 2 let the call through, and forwards it in a fresh copy or a warning. A copy that is fresh at dispatch does not undo a restricted state seen at gate 2. What counts as high-impact is pinned as well: a target that is not a model route and is in a high-impact class, and a target the registry does not know.
+**Shows.** At a gateway the state of the enforcement point's revocation copy is a function of the age of its newest timestamp, and the edges are pinned on both sides: 2,499 ms is fresh, 2,500 and 4,999 ms are a warning, 5,000 and 29,999 ms are restricted, 30,000 and 899,999 ms are a sustained partition, 900,000 ms is contained, and a node that has never had a timestamp is unverified. Fresh and warning permit every call. In the restricted and sustained partition states, only model and tool targets whose only class is the internal record may read or add, and only on already-live trees. In the contained state those targets may only read. From restricted onward, the table refuses new delegations, destructive operations and high-impact classes, including read-only external model routes. An independent copy of the table checks 6 states, 36 targets and a live or new tree (432 cases). A staler state never permits what a fresher one refuses. An unknown target runs only while fresh or in warning. At gate 2 a restricted copy refuses a destructive tool and a read-only model in high-impact classes as `StaleFreshness` (503), before admission and with the budget untouched. It still forwards internal-record reads to tools and models on live trees. A call whose token began after the copy went quiet is refused in every state from restricted on, even a harmless read. An edge user without a tree is also refused while restricted. The state is asked again when the Engine's reply arrives: for every pair of states in which gate 2 lets the call through, and each of the 36 targets the Engine can resolve, the call is forwarded only if the ladder lets the resolved target run in both, and otherwise it is refused as `StaleFreshness` with the Engine's operation closed as not sent. A copy that was a warning at gate 2 and is restricted at dispatch stops a destructive high-impact tool and a read-only high-impact model, each with status 503. A read with a hosted tool and an external sink class is refused in restricted, sustained partition and contained states. A model in the same classes is also refused. A copy that now says the tree began after its last heartbeat refuses even a harmless read at dispatch in each state from restricted on (restricted, sustained partition, contained and unverified), although gate 2 let the call through, and forwards it in a fresh copy or a warning. A copy that is fresh at dispatch does not undo a restricted state seen at gate 2. All target kinds are high-impact when the Registry records any high-impact class, and unknown targets are also high-impact.
 
-**Does not show.** Any real timestamp. The tests hand the crate an age as a duration and the revocation copy as a scripted answer: nothing is received, signed, verified or aged, no clock is read and no stream is cut or restored, so "until it holds a fresh timestamp again" is shown only as the fresh state permitting what the restricted state refuses. The status 503 is asserted for `StaleFreshness` when the copy cannot be read; the ladder tests assert the reason, and the status is that of the reason. "The target receives nothing" is shown as "not forwarded" by an in-process pipeline, not against a backend. A model route is not high-impact on the ladder in this crate, whatever its classes: it runs on a live tree while restricted or in a sustained partition if it reads or adds, and while contained if it reads. Whether that is what the register means is the open vote V17 on the ledger, and these tests take no side. Only the gateway's thresholds exist: the sidecar's 60 s and the limit of 15 minutes for middleware and hook daemons are not in the crate.
+**Does not show.** Any real timestamp. The tests hand the crate an age as a duration and the revocation copy as a scripted answer: nothing is received, signed, verified or aged, no clock is read and no stream is cut or restored, so "until it holds a fresh timestamp again" is shown only as the fresh state permitting what the restricted state refuses. The tests use in-process ports and scripted Engine targets, so backend receipt of a request and real hosted-tool resolution are outside their scope. The tests use gateway thresholds. The sidecar's 60 s and the limit of 15 minutes for middleware and hook daemons are outside this crate.
 
 Tests:
 - `tatarus-pep::fail_closed::the_gateway_thresholds_are_the_specifications`
@@ -64,6 +64,7 @@ Tests:
 - `tatarus-pep::fail_closed::a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_refuses`
 - `tatarus-pep::fail_closed::a_newly_revoked_or_unverified_dispatch_closes_the_intent`
 - `tatarus-pep::steps::the_second_look_judges_the_engines_target_and_the_tree_as_it_is_now`
+- `tatarus-pep::steps::a_model_request_that_enables_a_hosted_tool_is_judged_as_the_tool`
 
 ### PRIN-085: A refusal is never reported as a dependency failure, nor a dependency failure as a refusal
 
@@ -86,9 +87,9 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** A gateway whose copy is restricted refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`, with the budget untouched and only the token verifier and the revocation copy asked, while a read-only tool of the internal record on a live tree is forwarded in the same state. The ladder's rows are read one phrase at a time: a read-only payment tool and a call to an agent are refused when restricted, a read-only tool of the internal record runs on a live tree and is refused on a tree that is not live. At a gateway the restricted state begins at 5,000 ms.
+**Shows.** A gateway whose copy is restricted refuses a destructive tool and a read-only model in high-impact classes at gate 2 as `StaleFreshness` (503). Only the token verifier and revocation copy are asked and the budget stays untouched. Internal-record reads to tools and models are forwarded on live trees in the same state. The ladder also refuses a read-only payment tool, a new delegation and internal reads on new trees once restricted. At a gateway the restricted state begins at 5,000 ms.
 
-**Does not show.** The signed timestamp and the Revocation service: the age is an argument. "Restore the stream: high-impact calls are served again" is not run; the fresh state permitting them is shown by the ladder tests only. Other nodes' limits are not in the crate. The model-route rows are the open vote V17, and the tests take no side.
+**Does not show.** The tests supply the freshness age as an argument. They do not use signed timestamps or run the Revocation service. The fresh state serving high-impact calls is exercised in the ladder tests. Restoring a live stream and other nodes' limits are outside the tests.
 
 Tests:
 - `tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage`
@@ -265,7 +266,7 @@ Tests:
 
 Partial; security-critical; components at level primitives.
 
-**Shows.** When a call was sent and the backend gave no answer, the caller's refusal depends on whether the outcome matters. For a call that can change state (an additive or a destructive effect), a read in a high-impact class, or a model route in one, it is `outcome_unknown` with status 504, the operation's ID and no delay; the reservation is held and the Engine is told the outcome is unknown. Which calls these are is pinned for 36 kinds of target and for an unknown target: any effect but read-only, or any high-impact class, model routes included (the ladder's exception for them does not apply here). A call that was never sent (the backend was not reached) is a `BackendUnavailable` 503 with the reservation released and the outcome "not sent". At gate 8, when the Engine's reply is unusable after the call was sent, the same split holds. An unknown outcome that the Engine reports reaches the caller with its ID, status 504 and no delay. `outcome_unknown` is final, as a denial is, and an outage is not.
+**Shows.** When a call was sent and the backend gave no answer, the caller's refusal depends on whether the outcome matters. For a call that can change state (an additive or a destructive effect), a read in a high-impact class, or a model route in one, it is `outcome_unknown` with status 504, the operation's ID and no delay; the reservation is held and the Engine is told the outcome is unknown. Which calls these are is pinned for 36 kinds of target and for an unknown target: any effect but read-only, or any high-impact class, including model routes. A call that was never sent (the backend was not reached) is a `BackendUnavailable` 503 with the reservation released and the outcome "not sent". At gate 8, when the Engine's reply is unusable after the call was sent, the same split holds. An unknown outcome that the Engine reports reaches the caller with its ID, status 504 and no delay. `outcome_unknown` is final, as a denial is, and an outage is not.
 
 **Does not show.** A timer: "no answer" is what the adapter reports, not a timeout the crate measures, and the register's procedure (time out a real high-impact call after it was sent) is not run. The status line and the absence of a `Retry-After` header are the adapter's; the tests show the absence of a delay. For a call that changes nothing and is in no high-impact class, the crate reports an unknown outcome to the caller as `backend_unavailable` (503, with a delay), and at gate 8 as `dependency_unavailable` or `response_withheld`, and not as `outcome_unknown`, while it tells the Engine the outcome is unknown. The statement says an unknown outcome is "never reported as an outage to retry". The crate follows the rest of the section, in which only calls that must be resolved have an operation to name (LIFE-Q20); whether that is what the statement means is not settled by these tests.
 
@@ -516,6 +517,273 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-crypto::lib::keymanager::tests::each_key_is_usable_by_exactly_its_own_workload`
 
+### OBS-037: Each receipt has a sequence number
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A chain of 1,000 receipts on one node verifies with strictly increasing sequence numbers `1..=1000` and no repeats; attempting to skip a sequence number (`1002` after `1000`) fails with `InvalidSequence`.
+
+**Does not show.** Network stream transport from a live gateway process.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-038: Each receipt carries the hash of the previous receipt
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Every receipt after `seq == 1` carries `prev_receipt_hash` equal to `SHA-256` of the preceding receipt's canonical DSSE payload, and altering `prev_receipt_hash` fails with `BrokenHashChain`.
+
+**Does not show.** Disk corruption recovery in a deployed ledger database.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-039: Each receipt carries its own hash over canonical JSON (RFC 8785)
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** `ReceiptBody::canonical_hash` computes `SHA-256` over RFC 8785 canonical JSON, producing identical hashes across pretty-printed / whitespace-altered representations and failing verification on field tampering.
+
+**Does not show.** Cross-language canonicaliser comparison in this test file (covered separately by `tatarus-canon`).
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-051: A node killed mid-call leaves no mint that reconciliation cannot explain
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** When a node crashes mid-call after writing `DispatchIntent` and `MintRecord` without a `DispatchOutcome`, `reconcile_ledger_and_wal` joins the mint to the intent on `operation_id`, reporting `IntentWithoutOutcome` and zero unexplained tokens.
+
+**Does not show.** OS-level `SIGKILL` injection against a multi-process cluster.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-065: An unflushed stream end makes the ledger mark the node's chain as a gap
+
+Partial; security-critical; components at level library.
+
+**Shows.** `AuditLedger::mark_unflushed_disconnect` marks an open `ChainGap` on `node_a` at `after_seq: 2` when its stream ends before flushing spooled receipts `3` and `4`.
+
+**Does not show.** TCP/mTLS connection EOF handling in a network server.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery`
+
+### OBS-066: The evidence pack lists every gap in a node's chain
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `AuditLedger::export_evidence_pack` includes the open `ChainGap` naming `node_a` and `after_seq: 2`.
+
+**Does not show.** `tatarusctl evidence export` CLI archive packaging.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery`
+
+### OBS-067: Recovered receipts close a gap only if they verify against the chain and checkpoints
+
+Partial; security-critical; components at level library.
+
+**Shows.** `recover_spool_gap` refuses spool receipts signed by another key or re-signed with altered fields that disagree with checkpoint `tree_size = 4` (leaving the gap `Open`), and closes the gap once genuine spool receipts matching both the hash chain and checkpoint root are supplied.
+
+**Does not show.** On-disk spool reader shipping recovered segments over mTLS.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery`
+
+### OBS-068: Each node signs its own receipt chain
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Enrolled nodes across distinct workloads (`gateway-a` vs `gateway-b`) and multiple pod replicas sharing one service-account `SpiffeId` (`pod-101` vs `pod-102`) maintain isolated Ed25519 receipt and checkpoint streams, preserve historical rotated keys per `(SpiffeId, PodUid)`, and reject cross-node and cross-replica forgery.
+
+**Does not show.** Deployed multi-node gateway pods.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+- `tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations`
+
+### OBS-069: An enforcement point enrols an Ed25519 audit key at start-up
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `sign_enrolment_request` and `enrol_node_audit_key` require `SignatureAlgorithm::Ed25519` for node audit keys, rejecting `Es256`, and verify the node's first receipt against the enrolled Ed25519 key.
+
+**Does not show.** Automatic start-up hook inside the gateway binary.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_survives_svid_rotation`
+
+### OBS-070: The enrolment of the audit key is attested by the enforcement point's SVID
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `enrol_node_audit_key` requires a valid `VerifiedSvidAttestation` with dual proof-of-possession, refusing `None`, an expired SVID, or another workload's SVID.
+
+**Does not show.** Live TLS peer certificate extraction from `tatarus-net` at an HTTP endpoint.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_survives_svid_rotation`
+
+### OBS-071: The SVID key is not used to sign receipts
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Enrolling the SVID public key itself as the node audit key is refused (`SvidKeyReusedAsAuditKey`), and receipts signed with the enrolled Ed25519 audit key still verify 48 hours later after both the 1-hour SVID and 12-hour enrolment-signing key have expired.
+
+**Does not show.** Live SPIRE agent SVID rotation daemon.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_survives_svid_rotation`
+
+### OBS-072: The node signs a Merkle checkpoint over its chain every 10 seconds
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Node-signed Merkle checkpoints (`CHECKPOINT_INTERVAL = 10 s`) verify against the node's enrolled Ed25519 key and match the RFC 6962 Merkle root of the chain prefix.
+
+**Does not show.** Real-time 10-second background ticker task on a running node.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-073: Merkle checkpoints use separate prefixes for leaves and inner nodes, as RFC 6962 prescribes
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `MerkleTree` hashes leaves with `0x00` and inner nodes with `0x01` per RFC 6962 §2.1, produces a different root from an unprefixed tree, defeats 64-byte inner-node-as-leaf second-preimage forgery, and verifies inclusion and consistency proofs across generated tree sizes.
+
+**Does not show.** External Certificate Transparency gossip auditor.
+
+Tests:
+- `tatarus-audit-ledger::merkle_rfc6962::rfc6962_domain_separation_defeats_inner_node_leaf_confusion_and_duplicate_leaf_collision`
+- `tatarus-audit-ledger::merkle_rfc6962::prop_rfc6962_inclusion_and_consistency_proofs_verify_and_reject_tampering`
+
+### OBS-074: The Audit Ledger verifies each node's chain
+
+Partial; security-critical; components at level library.
+
+**Shows.** `AuditLedger` accepts an intact 1,000-receipt chain and rejects sequence gaps, broken `prev_receipt_hash` links, tampered payloads, and unenrolled/cross-node keys with diagnostics naming the node and sequence.
+
+**Does not show.** Persistent SQL/log storage backend beneath `AuditLedger`.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-075: The Audit Ledger countersigns checkpoints with a key held in the key manager
+
+Partial; security-critical; components at level library.
+
+**Shows.** `AuditLedger::submit_checkpoint` countersigns verified checkpoints via `KeyManager` (`RootKeyClass::LedgerCheckpoint`), refuses unauthorized workload identities (`AccessDenied`), queues `PendingCountersignature` during transient `KeyManagerError::Unavailable`, and countersigns queued checkpoints when the Key Manager recovers.
+
+**Does not show.** Cloud KMS / PKCS#11 HSM hardware backend behind `KeyManager`.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-076: The ledger reconciles receipts against the Token Service's mint log
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `reconcile_ledger_and_wal` passes when receipts and `MintRecord`s agree and reports both a removed receipt (`RequestWithoutReceipt`) and an unrequested mint (`TokenWithoutMatchingRequest`).
+
+**Does not show.** Scheduled background reconciliation worker polling live stores.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-077: The ledger reconciles receipts against dispatch intents, joined on the operation ID
+
+Partial; security-critical; components at level library.
+
+**Shows.** `reconcile_ledger_and_wal` joins Audit Ledger receipts and Receipt WAL `DispatchIntent`s on `OperationId`, flagging missing receipts and orphan intents/outcomes.
+
+**Does not show.** Live cross-replica WAL streaming into the reconciler.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-078: A token with no matching request raises an alert
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Both a dispatch `MintRecord` with no matching `DispatchIntent` and a non-dispatch `MintRecord` with no matching receipt `jti` raise `AuditAlertKind::TokenWithoutMatchingRequest`.
+
+**Does not show.** External paging/SIEM webhook delivery.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-079: A request with no receipt raises an alert
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Removing the receipt for a committed operation attested by `DispatchIntent` + `MintRecord` + `DispatchOutcome` raises `AuditAlertKind::RequestWithoutReceipt` naming `op1`.
+
+**Does not show.** External paging/SIEM webhook delivery.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-080: A dispatch intent with no outcome raises an alert
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** An unclosed `DispatchIntent` past `call_deadline + INTENT_WITHOUT_OUTCOME_AFTER` raises `AuditAlertKind::IntentWithoutOutcome` naming `op_crashed`.
+
+**Does not show.** External paging/SIEM webhook delivery.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-081: A dispatch intent whose signature does not verify raises an alert
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A `DispatchIntent` signed by an unenrolled rogue key fails verification and raises `AuditAlertKind::InvalidRecordSignature` naming the claimed operation ID without joining it.
+
+**Does not show.** External paging/SIEM webhook delivery.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-085: The ledger marks as late each checkpoint that arrives after the next one was due
+
+Partial; security-critical; components at level library.
+
+**Shows.** A checkpoint arriving on schedule (`T0 + 10s`) has `arrived_late == false`, while a checkpoint arriving after the next checkpoint was due (`T0 + 31s` after `T0 + 10s`) is stored with `arrived_late == true`.
+
+**Does not show.** Real-time wall-clock arrival timestamps on a network listener.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-086: An alert fires once a node's checkpoint lag passes 30 seconds (proposed)
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `AuditLedger::evaluate_checkpoint_lag` raises no alert at `30_000 ms` and raises a `LagAlert` naming the lagging node at `30_001 ms`.
+
+**Does not show.** External alerting sink integration.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-087: The tamper window does not extend to other nodes' receipts
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Submitting a receipt signed by `gateway-a`'s audit key claiming `gateway-b`, or signed by `pod-101`'s audit key claiming `pod-102` on the same service-account `SpiffeId`, fails signature verification against the target replica's enrolled `NodeChain` and leaves its chain unchanged.
+
+**Does not show.** mTLS peer-identity enforcement at the network socket layer.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+- `tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations`
+
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 
 Partial; security-critical; components at level library.
@@ -699,6 +967,18 @@ Partial; not security-critical; components at level library, primitives.
 Tests:
 - `tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases`
 
+### RMP-003: The Phase 0 foundations have no audit mode
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Even when signed by a valid `PlatformAdmin`, a Phase 0 revocation reader allowlist carrying any `audit`, `audit_mode`, `log_only`, `mode`, or `enforcement_mode` field is rejected by strict schema deserialization, and the revocation pull, kill, and stream schemas reject those keys as well. Companion Go control-plane (`controller/pkg/rollout`) and CI release-gate (`tools/ci/tests/test_phase0_no_audit_mode.py`) tests additionally verify that Phase 0 foundations are permanently pinned to `always_enforce` and that `release.lock` and `slsa-provenance.yml` carry no audit/log-only setting.
+
+**Does not show.** Inspection of a live deployed cluster configuration across every operational manifest, or a maintainer-finalized authoritative list of all Phase 0 foundation items (`RMP-Q2`).
+
+Tests:
+- `tatarus-revocation-api::no_audit_mode::signed_revocation_reader_policy_refuses_every_audit_or_log_only_key`
+- `tatarus-revocation-api::no_audit_mode::revocation_wire_and_kill_schemas_reject_audit_and_log_only_keys`
+
 ### RMP-015: Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill
 
 Partial; security-critical; components at level library, none.
@@ -712,6 +992,18 @@ Tests:
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 - `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
 - `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
+
+### RMP-036: Phase 1 delivers the Audit Ledger and checkpoints
+
+Partial; security-critical; components at level library.
+
+**Shows.** Receipts written to `AuditLedger` are verifiable in-chain and covered by node-signed and Key-Manager-countersigned RFC 6962 Merkle checkpoints with verified inclusion and consistency proofs.
+
+**Does not show.** Standalone network Audit Ledger daemon and PostgreSQL/object-store persistence.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+- `tatarus-audit-ledger::merkle_rfc6962::prop_rfc6962_inclusion_and_consistency_proofs_verify_and_reject_tampering`
 
 ### RMP-037: Phase 1 keeps running totals for high-impact limits in the Token Service's database
 
