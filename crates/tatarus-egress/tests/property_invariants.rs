@@ -54,6 +54,7 @@ proptest! {
     #[test]
     fn any_body_mutation_breaks_partner_message_verification(
         body in proptest::collection::vec(any::<u8>(), 1..256),
+        nonce_bytes in any::<[u8; 16]>(),
         flip_idx in 0_usize..256,
         flip_mask in 1_u8..=255,
     ) {
@@ -69,11 +70,18 @@ proptest! {
             path_and_query: "/v1/hook",
             body: &body,
         };
+        let nonce: String = nonce_bytes
+            .iter()
+            .fold(String::with_capacity(32), |mut out, b| {
+                use std::fmt::Write as _;
+                write!(out, "{b:02x}").unwrap();
+                out
+            });
         let sig = sign_partner_message(
             &signer,
             "partner-prop",
             &msg,
-            "prop_nonce_0123456789",
+            &nonce,
             t0,
             Duration::from_secs(60),
         ).unwrap();

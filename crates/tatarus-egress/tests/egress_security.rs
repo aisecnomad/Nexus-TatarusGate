@@ -29,6 +29,15 @@ fn public_ip() -> Vec<IpAddr> {
     vec!["93.184.216.34".parse().unwrap()]
 }
 
+fn fresh_nonce() -> String {
+    let bytes = tatarus_crypto::random::random_array::<16>().unwrap();
+    bytes.iter().fold(String::with_capacity(32), |mut out, b| {
+        use std::fmt::Write as _;
+        write!(out, "{b:02x}").unwrap();
+        out
+    })
+}
+
 #[test]
 fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper_rejection() {
     let partner_origin = PinnedOrigin::parse("https://partner.example.com").unwrap();
@@ -66,7 +75,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
             ],
             body,
             credential: None,
-            partner_nonce: Some("nonce_partner_msg_00001"),
+            partner_nonce: Some(&fresh_nonce()),
             break_glass_bypass: false,
         },
         Some(&signer),
@@ -198,7 +207,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
                 inbound_headers: &[],
                 body,
                 credential: None,
-                partner_nonce: Some("nonce_partner_msg_00002"),
+                partner_nonce: Some(&fresh_nonce()),
                 break_glass_bypass: false,
             },
             None,
@@ -517,4 +526,160 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
             detail: EgressDenyReason::WorkloadKilled,
         }
     ));
+}
+
+#[test]
+fn partner_replay_cache_evicts_earliest_expiring_entry_without_head_of_line_blocking() {
+    use tatarus_egress::sign_partner_message;
+
+    let origin = PinnedOrigin::parse("https://partner.example.com").unwrap();
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut keyring = PartnerKeyRing::new();
+    keyring.insert("partner-acme", signer.public_key().clone());
+
+    let msg = PartnerMessage {
+        method: "POST",
+        origin: &origin,
+        path_and_query: "/v1/events",
+        body: b"{}",
+    };
+    let long_ttl = sign_partner_message(
+        &signer,
+        "partner-acme",
+        &msg,
+        &fresh_nonce(),
+        T0,
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    let short_ttl = sign_partner_message(
+        &signer,
+        "partner-acme",
+        &msg,
+        &fresh_nonce(),
+        T0,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let later = sign_partner_message(
+        &signer,
+        "partner-acme",
+        &msg,
+        &fresh_nonce(),
+        T0.plus(Duration::from_secs(15)),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+
+    let mut verifier =
+        PartnerMessageVerifier::new(Duration::from_secs(300), Duration::from_secs(30), 2);
+    assert!(verifier.verify(&msg, Some(&long_ttl), &keyring, T0).is_ok());
+    assert!(
+        verifier
+            .verify(&msg, Some(&short_ttl), &keyring, T0)
+            .is_ok()
+    );
+    // At T0 + 15s, `short_ttl` has expired even though `long_ttl` arrived first.
+    // Earliest-expiry eviction must free capacity so `later` succeeds instead of HoL DoS.
+    assert!(
+        verifier
+            .verify(
+                &msg,
+                Some(&later),
+                &keyring,
+                T0.plus(Duration::from_secs(15))
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
+    let partner_origin = PinnedOrigin::parse("https://partner.example.com").unwrap();
+    let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut gw = EgressGateway::new();
+    gw.register_route(EgressRoutePolicy {
+        origin: partner_origin.clone(),
+        class: DestinationClass::ExternalPartner,
+        registered_as_agentic: true,
+        partner_id: Some("partner-acme".to_owned()),
+    });
+
+    let workload = spiffe("spiffe://corp.example/ns/agents/sa/hdr-agent");
+    let tree = txn("del-00000000-0000-4000-8000-000000000005");
+    let ips = public_ip();
+
+    // 1. CRLF injection in inbound headers fails closed (`InvalidInboundHeader`).
+    assert!(matches!(
+        gw.prepare_outbound(
+            &EgressRequest {
+                tenant_id: "tenant-a",
+                workload: &workload,
+                txn: &tree,
+                pool: EgressPool::Trusted,
+                traffic_kind: EgressTrafficKind::AgentRoute,
+                method: "POST",
+                destination: &partner_origin,
+                path_and_query: "/v1/partner/events",
+                resolved_ips: &ips,
+                inbound_headers: &[("x-custom".to_owned(), "good\r\nX-Injected: evil".to_owned())],
+                body: b"{}",
+                credential: None,
+                partner_nonce: Some(&fresh_nonce()),
+                break_glass_bypass: false,
+            },
+            Some(&signer),
+            T0,
+        ),
+        EgressOutcome::Deny {
+            http_status: 403,
+            reason: Reason::PolicyError,
+            detail: EgressDenyReason::InvalidInboundHeader,
+        }
+    ));
+
+    // 2. Spoofed `x-tatarus-partner-*` headers in inbound headers are stripped on partner routes.
+    let EgressOutcome::Allow(approved) = gw.prepare_outbound(
+        &EgressRequest {
+            tenant_id: "tenant-a",
+            workload: &workload,
+            txn: &tree,
+            pool: EgressPool::Trusted,
+            traffic_kind: EgressTrafficKind::AgentRoute,
+            method: "POST",
+            destination: &partner_origin,
+            path_and_query: "/v1/partner/events",
+            resolved_ips: &ips,
+            inbound_headers: &[
+                (
+                    "x-tatarus-partner-id".to_owned(),
+                    "forged-partner".to_owned(),
+                ),
+                ("x-tatarus-partner-sig".to_owned(), "forged-sig".to_owned()),
+            ],
+            body: b"{}",
+            credential: None,
+            partner_nonce: Some(&fresh_nonce()),
+            break_glass_bypass: false,
+        },
+        Some(&signer),
+        T0,
+    ) else {
+        panic!("expected Allow with spoofed partner headers stripped");
+    };
+    let partner_ids: Vec<&str> = approved
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "x-tatarus-partner-id")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(partner_ids, vec!["partner-acme"]);
+    let partner_sigs: Vec<&str> = approved
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "x-tatarus-partner-sig")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(partner_sigs.len(), 1);
+    assert_ne!(partner_sigs[0], "forged-sig");
 }

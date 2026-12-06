@@ -11,7 +11,7 @@
 //! bounded replay cache keyed by the SHA-256 digest of `(partner_id, nonce,
 //! signing_input)`—never raw signature bytes.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -251,7 +251,7 @@ pub struct PartnerMessageVerifier {
     max_ttl: Duration,
     max_clock_skew: Duration,
     replay_capacity: usize,
-    replay_order: VecDeque<(Sha256Digest, UnixMillis)>,
+    replay_expiry: BTreeSet<(UnixMillis, Sha256Digest)>,
     replay_seen: BTreeMap<Sha256Digest, UnixMillis>,
 }
 
@@ -273,16 +273,16 @@ impl PartnerMessageVerifier {
             max_ttl,
             max_clock_skew,
             replay_capacity: replay_capacity.max(1),
-            replay_order: VecDeque::new(),
+            replay_expiry: BTreeSet::new(),
             replay_seen: BTreeMap::new(),
         }
     }
 
-    /// Evicts entries whose `expires_at <= now` from the replay cache.
+    /// Evicts entries whose `expires_at <= now` in earliest-expiry order from the replay cache.
     fn evict_expired(&mut self, now: UnixMillis) {
-        while let Some((digest, exp)) = self.replay_order.front().copied() {
+        while let Some(&(exp, digest)) = self.replay_expiry.first() {
             if exp.0 <= now.0 {
-                let _ = self.replay_order.pop_front();
+                let _ = self.replay_expiry.remove(&(exp, digest));
                 if self.replay_seen.get(&digest).copied() == Some(exp) {
                     let _ = self.replay_seen.remove(&digest);
                 }
@@ -367,9 +367,11 @@ impl PartnerMessageVerifier {
         if self.replay_seen.len() >= self.replay_capacity {
             return Err(PartnerSignatureError::ReplayCacheFull);
         }
-        self.replay_seen.insert(transcript_digest, sig.expires_at);
-        self.replay_order
-            .push_back((transcript_digest, sig.expires_at));
+        if let Some(old_exp) = self.replay_seen.insert(transcript_digest, sig.expires_at) {
+            let _ = self.replay_expiry.remove(&(old_exp, transcript_digest));
+        }
+        self.replay_expiry
+            .insert((sig.expires_at, transcript_digest));
 
         Ok(VerifiedPartnerMessage {
             partner_id: sig.partner_id.clone(),

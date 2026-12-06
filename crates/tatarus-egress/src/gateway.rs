@@ -243,6 +243,8 @@ pub enum EgressDenyReason {
     PartnerSigningFailed(String),
     /// Upstream returned a redirect to a different origin (`SUP-056`).
     CrossOriginRedirectForbidden,
+    /// Inbound header name or value contained CRLF, NUL, or disallowed control bytes.
+    InvalidInboundHeader,
 }
 
 /// Outbound request submitted to [`EgressGateway::prepare_outbound`].
@@ -489,16 +491,32 @@ impl EgressGateway {
             }
         }
 
-        // 8. Sanitize outbound headers: strip `baggage` for external destinations (`OBS-126`),
-        //    and strip caller-supplied credential header before injection.
+        // 8. Sanitize outbound headers: reject CRLF/control-byte header injection,
+        //    strip `baggage` for external destinations (`OBS-126`), strip caller-supplied
+        //    `x-tatarus-partner-*` headers on partner routes, and strip caller-supplied
+        //    credential header before injection.
         let mut headers = Vec::with_capacity(req.inbound_headers.len().saturating_add(2));
         let mut stripped_baggage_count: usize = 0;
         let injected_header_name = req.credential.map(|c| c.header_name.as_str());
+        let is_partner = route.class == DestinationClass::ExternalPartner;
 
         for (k, v) in req.inbound_headers {
             let lower = k.trim().to_ascii_lowercase();
+            if lower.is_empty()
+                || lower.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b':')
+                || v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
+            {
+                return EgressOutcome::Deny {
+                    http_status: 403,
+                    reason: Reason::PolicyError,
+                    detail: EgressDenyReason::InvalidInboundHeader,
+                };
+            }
             if is_external && lower == "baggage" {
                 stripped_baggage_count = stripped_baggage_count.saturating_add(1);
+                continue;
+            }
+            if is_partner && lower.starts_with("x-tatarus-partner-") {
                 continue;
             }
             if let Some(target_hdr) = injected_header_name
