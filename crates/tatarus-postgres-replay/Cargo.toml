@@ -1,0 +1,28 @@
+[package]
+name = "tatarus-postgres-replay"
+description = "PostgreSQL replay admission for SVID-bound Token Service exchanges."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-exchange-proof.workspace = true
+tatarus-net.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+
+[dev-dependencies]
+tatarus-devpki.workspace = true
+tatarus-crypto.workspace = true
+rustls-pki-types.workspace = true
+http.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

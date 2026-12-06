@@ -19,8 +19,8 @@ Ground-truth evidence gathered during Phases 0–2:
    - **Peer credential verification (`SO_PEERCRED`) and evidence-bound stream cancellation**: Not yet merged upstream.
 3. **Transitive licence blocker (`V21`, Round 9 consensus)**:
    - Unmodified upstream `v1.8.1` pulls two `MPL-2.0` transitive crates (`option-ext 0.2.0` via `dirs`/`shellexpand` and `vector-map 1.1.0`), which fail `deny.toml` (`RMP-009`). Until upstream replaces or re-licenses those dependencies, unmodified upstream binaries cannot pass the TatarusGate permissive licence gate.
-4. **Second data plane (`crates/tatarus-envoy`, open PR #91) provides an unmodified-proxy path (`RMP-054`, `RMP-056`)**:
-   - Once `crates/tatarus-envoy` (open PR #91) merges and completes live Envoy container replay, deployments requiring a strictly unmodified proxy binary can run unmodified Envoy 1.40+ with `tatarus-envoy` (`ext_authz` + `ext_proc` + Gate 7 token exchange), validated by its 13-scenario differential conformance matrix (`tatarus-envoy::differential_replay`).
+4. **Second data plane (`crates/tatarus-envoy`, merged PR #91 at `5427b595`; stock Envoy 1.40.2 wire rehearsal, merged PR #131 at `3fd2c4e2`; `crates/tatarus-dataplane-diff`, merged PR #123 at `2e82f041`) provides an unmodified-proxy path (`RMP-054`, `RMP-056`)**:
+   - Deployments requiring a strictly unmodified proxy binary can run unmodified Envoy 1.40+ with `tatarus-envoy` (`ext_authz` + `ext_proc` + Gate 7 token exchange), validated by its 13-scenario differential conformance matrix (`tatarus-envoy::differential_replay`), the 16-vector `tatarus-dataplane-diff` suite, and the stock Envoy 1.40.2 mTLS wire rehearsal (paired live fork-vs-Envoy container replay remains open under `RMP-064`).
 
 ## Decision
 

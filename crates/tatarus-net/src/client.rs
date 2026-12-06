@@ -546,6 +546,12 @@ impl Inner {
         sender: http2::SendRequest<RequestBody>,
         link: Link,
     ) {
+        let now = self.source.clock().now();
+        let presenting = Generation::of(&self.source);
+        self.retire_rotated(now, &presenting);
+        if sender.is_closed() || !link.usable(now, &presenting) {
+            return;
+        }
         if let Some(slot) = Self::slot(&mut self.pool(), destination) {
             slot.http2 = Some((sender, link));
         }
@@ -557,6 +563,12 @@ impl Inner {
         sender: http1::SendRequest<RequestBody>,
         link: Link,
     ) {
+        let now = self.source.clock().now();
+        let presenting = Generation::of(&self.source);
+        self.retire_rotated(now, &presenting);
+        if sender.is_closed() || !link.usable(now, &presenting) {
+            return;
+        }
         if let Some(slot) = Self::slot(&mut self.pool(), destination)
             && slot.http1_idle.len() < MAX_IDLE_PER_DESTINATION
         {
@@ -772,6 +784,9 @@ impl Client {
         deadline: Instant,
     ) -> Result<Response<Incoming>, ClientError> {
         let target = Target::of(&request, destination).map_err(ClientError::InvalidRequest)?;
+        if self.inner.source.presentable().is_none() {
+            return Err(ClientError::Handshake(HandshakeError::OwnIdentityExpired));
+        }
         let mut pooled = self.inner.checkout(destination);
         let mut request = request;
         loop {
@@ -883,6 +898,11 @@ impl Client {
         request: Request<RequestBody>,
         deadline: Instant,
     ) -> Result<Response<Incoming>, Failure> {
+        if self.inner.source.presentable().is_none() {
+            return Err(Failure::Final(ClientError::Handshake(
+                HandshakeError::OwnIdentityExpired,
+            )));
+        }
         let Connection {
             sender,
             link,
@@ -1157,5 +1177,96 @@ mod tests {
         assert!(Inner::slot(&mut pool, &one).is_some());
         assert!(Inner::slot(&mut pool, &other).is_some());
         assert_eq!(pool.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn put_refuses_stale_expired_or_closed_links_and_retires_rotated_slots() {
+        use std::time::Duration;
+
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use rustls::pki_types::CertificateDer;
+        use tatarus_core::{ManualClock, TrustDomain};
+        use tatarus_devpki::{DevCa, LeafTemplate};
+
+        use crate::identity::{IdentitySource, WorkloadIdentity};
+
+        let now = UnixMillis(1_795_478_400_000);
+        let hour = Duration::from_secs(3600);
+        let domain = TrustDomain::parse("dev.example").unwrap();
+        let ca = DevCa::generate(&domain).unwrap();
+        let client_id = SpiffeId::parse("spiffe://dev.example/ns/tools/sa/client").unwrap();
+        let server_id = SpiffeId::parse("spiffe://dev.example/ns/tools/sa/backend").unwrap();
+
+        let make_identity = |ca: &DevCa, lifetime: Duration| {
+            let leaf = ca
+                .issue_unchecked(&LeafTemplate::workload(&client_id, None, lifetime, now))
+                .unwrap();
+            WorkloadIdentity::from_pem(
+                leaf.cert_chain_pem().as_bytes(),
+                leaf.private_key_pem().as_bytes(),
+                ca.bundle_pem().as_bytes(),
+            )
+            .unwrap()
+        };
+
+        let id1 = make_identity(&ca, hour);
+        let clock = Arc::new(ManualClock::new(now));
+        let source = IdentitySource::fixed(id1, clock.clone());
+        let gen1 = Generation::of(&source);
+        let inner = Inner {
+            source: source.clone(),
+            pool: Mutex::new(HashMap::new()),
+            swept: Mutex::new(gen1),
+        };
+
+        let server_cert = ca
+            .issue_unchecked(&LeafTemplate::workload(&server_id, None, hour, now))
+            .unwrap();
+        let server_peer = Arc::new(
+            PeerIdentity::from_validated_leaf(&CertificateDer::from(
+                server_cert.certificate_der().to_vec(),
+            ))
+            .unwrap(),
+        );
+
+        let stale_link = Link {
+            server: server_peer.clone(),
+            presented: Sha256Digest::from_bytes([0xAA; 32]),
+            trust: gen1.trust,
+            signals: Arc::new(Signals::default()),
+        };
+        let fresh_link = Link {
+            server: server_peer,
+            presented: gen1.certificate,
+            trust: gen1.trust,
+            signals: Arc::new(Signals::default()),
+        };
+
+        // 1. Stale generation link is refused by both put_http1 and put_http2.
+        let (c1, _s1) = tokio::io::duplex(1024);
+        let (h1_sender, h1_conn) = http1::handshake(TokioIo::new(c1)).await.unwrap();
+        let h1_task = tokio::spawn(h1_conn);
+        inner.put_http1(&destination(), h1_sender, stale_link.clone());
+        assert!(inner.pool().is_empty(), "stale HTTP/1 link must not pool");
+
+        let (c2, _s2) = tokio::io::duplex(1024);
+        let (h2_sender, h2_conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(c2))
+            .await
+            .unwrap();
+        let h2_task = tokio::spawn(h2_conn);
+        inner.put_http2(&destination(), h2_sender, stale_link);
+        assert!(inner.pool().is_empty(), "stale HTTP/2 link must not pool");
+
+        // 2. Expired server certificate is refused by put_http1.
+        clock.advance(hour * 2);
+        let (c3, _s3) = tokio::io::duplex(1024);
+        let (h1_exp, h1_exp_conn) = http1::handshake(TokioIo::new(c3)).await.unwrap();
+        let h1_exp_task = tokio::spawn(h1_exp_conn);
+        inner.put_http1(&destination(), h1_exp, fresh_link);
+        assert!(inner.pool().is_empty(), "expired HTTP/1 link must not pool");
+
+        h1_task.abort();
+        h2_task.abort();
+        h1_exp_task.abort();
     }
 }

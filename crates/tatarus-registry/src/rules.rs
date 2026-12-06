@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tatarus_core::limits::delegation::{HOPS_CEILING, TAINT_WINDOW};
 use tatarus_core::{
-    ActionClass, BackendName, Effect, GroupName, PersonId, ResourceUri, RouteId, ScopeName,
-    SpiffeId, ToolName,
+    ActionClass, BackendName, DataZone, Effect, GroupName, PersonId, ResourceUri, RouteId,
+    ScopeName, SpiffeId, ToolName,
 };
 use tatarus_crypto::SignatureAlgorithm;
 
@@ -18,6 +18,7 @@ use crate::backend::{BackendEntry, ToolEntry};
 use crate::error::{EntryKind, Helper, TextField, ValidationError};
 use crate::file::{RegistryFile, SCHEMA};
 use crate::pin::pin_and_members;
+use crate::remote::RemoteSaasMcpEntry;
 
 /// The longest `issuer`, in bytes. An OIDC issuer is a URL, and 2 KiB is the limit the
 /// platform uses for URLs.
@@ -39,6 +40,8 @@ pub(crate) enum Callee {
     Agent(usize),
     /// The backend at this position of the file's `backends`.
     Backend(usize),
+    /// The third-party-hosted MCP server at this position of `remote_saas_mcp`.
+    RemoteSaasMcp(usize),
 }
 
 /// Positions of entries in a validated file, by the keys they are looked up with.
@@ -51,9 +54,12 @@ pub(crate) struct Index {
     pub(crate) agents_by_spiffe_id: BTreeMap<SpiffeId, usize>,
     pub(crate) edges_by_spiffe_id: BTreeMap<SpiffeId, usize>,
     pub(crate) backends_by_name: BTreeMap<BackendName, usize>,
+    pub(crate) remote_by_name: BTreeMap<BackendName, usize>,
     pub(crate) callees: BTreeMap<ResourceUri, Callee>,
     /// For each backend, in the file's order: the position of each tool by name.
     pub(crate) tools: Vec<BTreeMap<ToolName, usize>>,
+    /// For each `remote_saas_mcp` entry, in the file's order: the position of each tool by name.
+    pub(crate) remote_tools: Vec<BTreeMap<ToolName, usize>>,
     /// For each backend, in the file's order: the positions of the tools of each scope.
     pub(crate) scopes: Vec<BTreeMap<ScopeName, Vec<usize>>>,
     pub(crate) routes: BTreeMap<RouteId, usize>,
@@ -86,6 +92,9 @@ pub(crate) fn build(file: &RegistryFile) -> Result<Index, ValidationError> {
     for backend in &file.backends {
         backend_rules(backend, &mut index)?;
     }
+    for remote in &file.remote_saas_mcp {
+        remote_saas_mcp_rules(remote, &mut index)?;
+    }
     agents(file, &index)?;
     edges(file, &index)?;
     routes(file, &index)?;
@@ -99,7 +108,8 @@ fn first_use<K: Ord>(map: &mut BTreeMap<K, usize>, key: K, position: usize) -> b
     map.insert(key, position).is_none()
 }
 
-/// Names are unique within a kind, and an agent, an edge and a backend never share one.
+/// Names are unique within a kind, and an agent, an edge, a backend and a remote_saas_mcp
+/// server never share one.
 ///
 /// A name is what a token and a receipt call an entry by, so two entries with one name
 /// would let a decision about one be read as a decision about the other.
@@ -122,6 +132,11 @@ fn names(file: &RegistryFile, index: &mut Index) -> Result<(), ValidationError> 
     for (position, backend) in file.backends.iter().enumerate() {
         if !first_use(&mut index.backends_by_name, backend.name.clone(), position) {
             return Err(duplicate(EntryKind::Backend, backend.name.as_str()));
+        }
+    }
+    for (position, remote) in file.remote_saas_mcp.iter().enumerate() {
+        if !first_use(&mut index.remote_by_name, remote.name.clone(), position) {
+            return Err(duplicate(EntryKind::RemoteSaasMcp, remote.name.as_str()));
         }
     }
     for (position, route) in file.routes.iter().enumerate() {
@@ -153,12 +168,20 @@ fn names(file: &RegistryFile, index: &mut Index) -> Result<(), ValidationError> 
         name: name.as_str().to_owned(),
     };
     for name in index.agents_by_name.keys() {
-        if index.backends_by_name.contains_key(name) || edges.contains_key(name) {
+        if index.backends_by_name.contains_key(name)
+            || edges.contains_key(name)
+            || index.remote_by_name.contains_key(name)
+        {
             return Err(shared(name));
         }
     }
     for name in edges.keys() {
-        if index.backends_by_name.contains_key(name) {
+        if index.backends_by_name.contains_key(name) || index.remote_by_name.contains_key(name) {
+            return Err(shared(name));
+        }
+    }
+    for name in index.backends_by_name.keys() {
+        if index.remote_by_name.contains_key(name) {
             return Err(shared(name));
         }
     }
@@ -263,6 +286,15 @@ fn identities(file: &RegistryFile, index: &mut Index) -> Result<(), ValidationEr
             .is_some()
         {
             return Err(resource_shared(&backend.resource));
+        }
+    }
+    for (position, remote) in file.remote_saas_mcp.iter().enumerate() {
+        if index
+            .callees
+            .insert(remote.resource.clone(), Callee::RemoteSaasMcp(position))
+            .is_some()
+        {
+            return Err(resource_shared(&remote.resource));
         }
     }
     Ok(())
@@ -406,7 +438,7 @@ fn backend_rules(backend: &BackendEntry, index: &mut Index) -> Result<(), Valida
     }
 
     for tool in &backend.tools {
-        helper_rules(backend, tool, &by_name)?;
+        helper_rules(name, &backend.tools, tool, &by_name)?;
         preview_rules(name, tool)?;
         limit_rules(name, tool)?;
     }
@@ -414,6 +446,160 @@ fn backend_rules(backend: &BackendEntry, index: &mut Index) -> Result<(), Valida
     // Pushed in the file's order, so that the position of a backend indexes both vectors.
     index.tools.push(by_name);
     index.scopes.push(by_scope);
+    Ok(())
+}
+
+/// Whether `text` is a pinned HTTPS origin `https://<dns-name>[:<port>]` with no path,
+/// query, fragment, userinfo, or IP literal (`SUP-046`).
+fn is_https_origin(text: &str) -> bool {
+    let Some(authority) = text.strip_prefix("https://") else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return false;
+    }
+    if authority.contains(':') {
+        is_address(authority)
+    } else {
+        is_dns_name(authority)
+    }
+}
+
+/// Whether `url` is an HTTPS URL whose authority is a valid DNS name (or `dns:port`) with
+/// no userinfo, query, or fragment (`SUP-046` pinned OAuth issuer).
+fn is_https_issuer(url: &str) -> bool {
+    if !acceptable_text(url, MAX_ISSUER_BYTES) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains(':') {
+        is_address(authority)
+    } else {
+        is_dns_name(authority)
+    }
+}
+
+/// Whether `resource` belongs to `origin` without prefix confusion (`origin` or `origin/...`).
+fn resource_matches_origin(resource: &str, origin: &str) -> bool {
+    resource == origin
+        || resource
+            .strip_prefix(origin)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Admission rules for a third-party-hosted MCP server on the `remote_saas_mcp` track
+/// (`SUP-046`, `SUP-050`, `SUP-051`, `RMP-051`).
+fn remote_saas_mcp_rules(
+    remote: &RemoteSaasMcpEntry,
+    index: &mut Index,
+) -> Result<(), ValidationError> {
+    let name = remote.name.as_str();
+    if remote.namespace.is_reserved() {
+        return Err(ValidationError::ReservedNamespace {
+            kind: EntryKind::RemoteSaasMcp,
+            name: name.to_owned(),
+        });
+    }
+    if !is_https_origin(&remote.origin) {
+        return Err(ValidationError::RemoteOriginInvalid {
+            name: name.to_owned(),
+        });
+    }
+    if !resource_matches_origin(remote.resource.as_str(), &remote.origin) {
+        return Err(ValidationError::RemoteResourceOriginMismatch {
+            name: name.to_owned(),
+        });
+    }
+    if remote.pinned_tls_spki_sha256.is_none() && remote.pinned_oauth_issuer.is_none() {
+        return Err(ValidationError::RemotePinMissing {
+            name: name.to_owned(),
+        });
+    }
+    if let Some(issuer) = &remote.pinned_oauth_issuer
+        && !is_https_issuer(issuer.as_str())
+    {
+        return Err(ValidationError::RemoteOAuthIssuerInvalid {
+            name: name.to_owned(),
+        });
+    }
+    if let Some(tier) = remote.recorded_trust_tier()
+        && tier.is_internal()
+    {
+        return Err(ValidationError::RemoteTrustTierTooHigh {
+            name: name.to_owned(),
+            tier: tier.get(),
+        });
+    }
+    if let Some(pin) = &remote.instructions_pin
+        && !pin.has_current_scheme()
+    {
+        return Err(ValidationError::InstructionsPinScheme {
+            backend: name.to_owned(),
+        });
+    }
+
+    let mut by_name: BTreeMap<ToolName, usize> = BTreeMap::new();
+    let mut by_scope: BTreeMap<ScopeName, Vec<usize>> = BTreeMap::new();
+    for (tool_position, tool) in remote.tools.iter().enumerate() {
+        if !first_use(&mut by_name, tool.name.clone(), tool_position) {
+            return Err(ValidationError::DuplicateTool {
+                backend: name.to_owned(),
+                tool: tool.name.as_str().to_owned(),
+            });
+        }
+        tool_pin_rules(name, tool)?;
+        if tool.output_zone() != DataZone::Zone3 {
+            return Err(ValidationError::RemoteOutputZoneNotZone3 {
+                name: name.to_owned(),
+                tool: tool.name.as_str().to_owned(),
+            });
+        }
+        by_scope
+            .entry(tool.scope.clone())
+            .or_default()
+            .push(tool_position);
+    }
+
+    for (scope, members) in &by_scope {
+        let destructive = members.iter().any(|member| {
+            remote
+                .tools
+                .get(*member)
+                .is_some_and(|tool| tool.effect() == Effect::Destructive)
+        });
+        if members.len() > 1 && destructive {
+            return Err(ValidationError::DestructiveToolSharesScope {
+                backend: name.to_owned(),
+                scope: scope.as_str().to_owned(),
+            });
+        }
+    }
+
+    for tool in &remote.tools {
+        helper_rules(name, &remote.tools, tool, &by_name)?;
+        preview_rules(name, tool)?;
+        limit_rules(name, tool)?;
+    }
+
+    index.remote_tools.push(by_name);
     Ok(())
 }
 
@@ -446,7 +632,8 @@ fn tool_pin_rules(backend: &str, tool: &ToolEntry) -> Result<(), ValidationError
 
 /// The preview tool and the status tool of a tool are read-only tools of the same backend.
 fn helper_rules(
-    backend: &BackendEntry,
+    backend_name: &str,
+    tools: &[ToolEntry],
     tool: &ToolEntry,
     by_name: &BTreeMap<ToolName, usize>,
 ) -> Result<(), ValidationError> {
@@ -457,12 +644,7 @@ fn helper_rules(
         let Some(named) = named else {
             continue;
         };
-        let at = || {
-            (
-                backend.name.as_str().to_owned(),
-                tool.name.as_str().to_owned(),
-            )
-        };
+        let at = || (backend_name.to_owned(), tool.name.as_str().to_owned());
         if *named == tool.name {
             let (backend, tool) = at();
             return Err(ValidationError::HelperToolIsSelf {
@@ -473,7 +655,7 @@ fn helper_rules(
         }
         let helper = by_name
             .get(named)
-            .and_then(|helper_position| backend.tools.get(*helper_position));
+            .and_then(|helper_position| tools.get(*helper_position));
         let Some(helper) = helper else {
             let (backend, tool) = at();
             return Err(ValidationError::HelperToolMissing {
