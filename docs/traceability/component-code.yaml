@@ -133,12 +133,13 @@ components:
       pool isolation, and exactly-one injection receipts. Live reverse proxy deployment and network policy
       wiring are separate.
   cli:
-    level: none
-    elsewhere:
-    - branch: claude/zealous-bardeen-biriqv
-      crates:
-      - tatarusctl
-    note: tatarusctl is held for the ruling.
+    level: library
+    crates:
+    - tatarusctl
+    - tatarus-pap
+    - tatarus-revocation-state
+    note: tatarusctl provides local revocation journal/authority commands, receipt spool verification,
+      and two-signer policy rollback and verification (tatarusctl policy rollback, verify).
   fast-path:
     level: library
     crates:
@@ -180,9 +181,24 @@ components:
       HTTP 503 with Retry-After on outage, read-only-only <= 5 s cache fallback, and cycle-safe bounded
       traversal. Live OpenFGA HTTP/gRPC client wiring is separate.
   policy-advisor:
-    level: none
+    level: library
+    crates:
+    - tatarus-pap
+    - tatarus-policy
+    note: Restrict-only External OPA Policy Advisor contract (5 ms same-host, <= 50 ms remote),
+      distinguishing 503 deadline misses from 403 policy_error on malformed or rule-less
+      answers, hold unioning, and second-pass re-evaluation. No network daemon is built here.
   pap:
-    level: none
+    level: library
+    crates:
+    - tatarus-pap
+    - tatarus-policy
+    - tatarus-trust
+    - tatarus-registry
+    note: Cedar schema generation from Registry tools, publish-time proofs (team confinement, floor
+      monotonicity with two-signer exceptions, non-skippable guarded forbids, currency and velocity
+      pairing), unmatchable/overridden lint, two-signer DSSE bundles with durable VersionGuard
+      anti-rollback, shadow diffing, staged canary auto-rollback, and 15-minute rollout freshness.
   controller:
     level: none
     note: 'Go stdlib-only off-path control plane reconciler exists at controller/pkg/reconcile (ADR-M001:
