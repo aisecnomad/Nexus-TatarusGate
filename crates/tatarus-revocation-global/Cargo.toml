@@ -1,0 +1,21 @@
+[package]
+name = "tatarus-revocation-global"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Phase 2 Enterprise global revocation tier, multi-region survival, two-person signed partition mode, break-glass immutability and 60-second cross-cluster kill drill"
+
+[lints]
+workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

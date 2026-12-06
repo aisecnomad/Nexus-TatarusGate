@@ -1,0 +1,99 @@
+static_resources:
+  listeners:
+    - name: first_party
+      address:
+        socket_address:
+          address: 127.0.0.1
+          port_value: {{.Port}}
+      filter_chains:
+        - transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              require_client_certificate: true
+              common_tls_context:
+                tls_params:
+                  tls_minimum_protocol_version: TLSv1_3
+                  tls_maximum_protocol_version: TLSv1_3
+                tls_certificates:
+                  - certificate_chain:
+                      filename: {{printf "%q" .Cert}}
+                    private_key:
+                      filename: {{printf "%q" .Key}}
+                validation_context:
+                  trusted_ca:
+                    filename: {{printf "%q" .CA}}
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: first_party
+                route_config:
+                  name: first_party
+                  virtual_hosts:
+                    - name: one_local_route
+                      domains: ["*"]
+                      routes:
+                        - match: {path: /fixture}
+                          route: {cluster: backend, timeout: 4s}
+                http_filters:
+                  - name: envoy.filters.http.ext_authz
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      transport_api_version: V3
+                      failure_mode_allow: false
+                      include_peer_certificate: true
+                      grpc_service:
+                        envoy_grpc: {cluster_name: authorize}
+                        timeout: 0.200s
+                  - name: envoy.filters.http.header_mutation
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+                      mutations:
+                        request_mutations:
+                          - remove: authorization
+                  - name: envoy.filters.http.ext_proc
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+                      grpc_service:
+                        envoy_grpc: {cluster_name: process}
+                      failure_mode_allow: false
+                      observability_mode: false
+                      allow_mode_override: false
+                      message_timeout: 2s
+                      processing_mode:
+                        request_header_mode: SEND
+                        request_body_mode: BUFFERED
+                        request_trailer_mode: SKIP
+                        response_header_mode: SKIP
+                        response_body_mode: NONE
+                        response_trailer_mode: SKIP
+                      metadata_options:
+                        forwarding_namespaces:
+                          untyped:
+                            - envoy.filters.http.ext_authz
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+{{- range .Clusters}}
+    - name: {{.Name}}
+      connect_timeout: 1s
+      type: STATIC
+    {{- if .GRPC}}
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+    {{- end}}
+      load_assignment:
+        cluster_name: {{.Name}}
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 127.0.0.1
+                      port_value: {{.Port}}
+{{- end}}

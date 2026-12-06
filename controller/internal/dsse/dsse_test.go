@@ -117,3 +117,31 @@ func TestThresholdCountsIndependentKeysAcrossAliases(t *testing.T) {
 		t.Fatalf("unexpected threshold result: ids=%v err=%v", ids, err)
 	}
 }
+
+func TestVerifyRejectsSmallOrderEd25519PublicKeys(t *testing.T) {
+	payload := []byte(`{"forged":true}`)
+	const pt = "application/vnd.test+json"
+	enc := base64.StdEncoding.EncodeToString(payload)
+	// Universal forgery signature (R = identity point [0x01, 0...], S = 0).
+	var forgedSig [ed25519.SignatureSize]byte
+	forgedSig[0] = 0x01
+	encodedSig := base64.StdEncoding.EncodeToString(forgedSig[:])
+
+	for i, base := range smallOrderEd25519 {
+		for _, signBit := range []byte{0x00, 0x80} {
+			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
+			copy(pub, base[:])
+			pub[31] |= signBit
+
+			env := &Envelope{
+				PayloadType: pt,
+				Payload:     enc,
+				Signatures:  []Signature{{KeyID: "weak", Sig: encodedSig}},
+			}
+			ring := map[string]ed25519.PublicKey{"weak": pub}
+			if _, _, err := Verify(env, ring, 1); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("small-order point %d (sign=%#x) was accepted: %v", i, signBit, err)
+			}
+		}
+	}
+}

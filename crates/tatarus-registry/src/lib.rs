@@ -71,8 +71,11 @@ mod isolation;
 mod lint;
 pub mod pin;
 mod registry;
+mod remote;
+mod review;
 mod rules;
 mod sign;
+mod spire;
 
 pub use agent::{AgentEntry, EdgeEntry, Grant};
 pub use approval::{
@@ -89,5 +92,11 @@ pub use registry::{
     Audience, MAX_ENVELOPE_BYTES, PAYLOAD_TYPE, REQUIRED_SIGNERS, Registry, VERSION_KIND,
     VERSION_SCOPE,
 };
+pub use remote::RemoteSaasMcpEntry;
+pub use review::{
+    ALERT_MARKS_DAYS, ReviewAlert, ReviewPolicy, ReviewRenewalError, ReviewRenewalPayload,
+    ReviewStatus, WRITE_APPROVAL_AFTER_DAYS, verify_review_renewal,
+};
 pub use rules::validate;
 pub use sign::{SignRegistryError, sign_registry};
+pub use spire::{IMAGE_DIGEST_SELECTOR_PREFIX, SpireRegistration, SpireRegistrationError};
