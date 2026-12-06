@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use tatarus_core::{Namespace, UnixMillis, UserHandle};
 
-use crate::claims::IdpSubject;
+use crate::claims::{IdpSubject, ScimUserResource};
 use crate::config::{Cause, IssuerName};
 
 /// A dependency could not answer. The receiver answers `503`, writes nothing
@@ -41,6 +41,20 @@ pub trait SubjectResolver: Send + Sync {
     /// # Errors
     /// [`Unavailable`] when the mapping cannot be computed now.
     fn resolve(&self, tenant: &Namespace, subject: &IdpSubject) -> Result<UserHandle, Unavailable>;
+
+    /// Look up the canonical OIDC identity for an enrolled SCIM User. Key the lookup
+    /// by tenant, pinned transmitter and exact relative path. Never fetch that path.
+    ///
+    /// # Errors
+    /// Return [`Unavailable`] for missing enrollment or an unavailable store so delivery can retry.
+    fn enrolled_scim_user(
+        &self,
+        _tenant: &Namespace,
+        _transmitter: &str,
+        _resource: &ScimUserResource,
+    ) -> Result<IdpSubject, Unavailable> {
+        Err(Unavailable)
+    }
 }
 
 /// A user entry to write to a tenant's revocation list.
@@ -92,11 +106,29 @@ impl<T: SubjectResolver + ?Sized> SubjectResolver for &T {
     fn resolve(&self, tenant: &Namespace, subject: &IdpSubject) -> Result<UserHandle, Unavailable> {
         (**self).resolve(tenant, subject)
     }
+
+    fn enrolled_scim_user(
+        &self,
+        tenant: &Namespace,
+        transmitter: &str,
+        resource: &ScimUserResource,
+    ) -> Result<IdpSubject, Unavailable> {
+        (**self).enrolled_scim_user(tenant, transmitter, resource)
+    }
 }
 
 impl<T: SubjectResolver + ?Sized> SubjectResolver for Arc<T> {
     fn resolve(&self, tenant: &Namespace, subject: &IdpSubject) -> Result<UserHandle, Unavailable> {
         (**self).resolve(tenant, subject)
+    }
+
+    fn enrolled_scim_user(
+        &self,
+        tenant: &Namespace,
+        transmitter: &str,
+        resource: &ScimUserResource,
+    ) -> Result<IdpSubject, Unavailable> {
+        (**self).enrolled_scim_user(tenant, transmitter, resource)
     }
 }
 

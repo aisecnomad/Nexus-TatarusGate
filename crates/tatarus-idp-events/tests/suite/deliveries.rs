@@ -171,18 +171,19 @@ fn a_scim_deactivation_is_a_disablement() {
         &claims(
             OKTA,
             SCIM_DEACTIVATE,
-            iss_sub(OKTA_USERS, "u-scim"),
+            json!({"format":"scim","uri":"/Users/directory-42","externalId":"untrusted-hint"}),
             "jti-scim",
         ),
     );
     accepted(h.receive(&token));
-    assert_eq!(h.sink.writes()[0].cause, Cause::UserDisabled);
+    let writes = h.sink.writes();
+    assert_eq!(writes[0].cause, Cause::UserDisabled);
+    assert_eq!(writes[0].user, handle_of(OKTA_TENANT, OKTA_USERS, "u-scim"));
 }
 
 #[test]
 fn claims_the_receiver_does_not_read_do_not_stop_an_event() {
-    // RFC 8417 lets a profile add claims. `txn`, `toe` and an `exp` in the
-    // past change nothing: the window on `iat` is what bounds age.
+    // Optional transaction, timing and reason fields do not change the user.
     let h = Harness::new();
     let mut c = claims(
         OKTA,
@@ -192,7 +193,6 @@ fn claims_the_receiver_does_not_read_do_not_stop_an_event() {
     );
     c["txn"] = json!("8675309");
     c["toe"] = json!(NOW_SECS - 30);
-    c["exp"] = json!(NOW_SECS - 3600);
     c["events"][CAEP_SESSION_REVOKED] = json!({
         "initiating_entity": "admin",
         "reason_admin": { "en": "Terminated" },
@@ -268,10 +268,8 @@ fn a_numericdate_with_a_fraction_or_an_exponent_is_accepted() {
 }
 
 #[test]
-fn a_sub_that_names_the_same_person_of_the_same_issuer_is_accepted() {
-    // Review finding R10: RFC 8417 allows `sub` beside `sub_id`. It is read
-    // as the subject at the token's issuer, so it is accepted only when the
-    // subject's issuer is the token's own and the text is the same.
+fn ssf_refuses_a_top_level_sub_even_when_it_names_the_same_person() {
+    // Final SSF §4.1.2 prohibits the JWT sub claim for these event types.
     let h = Harness::new();
     let mut c = claims(
         ENTRA,
@@ -280,7 +278,10 @@ fn a_sub_that_names_the_same_person_of_the_same_issuer_is_accepted() {
         "e-sub",
     );
     c["sub"] = json!("u-same");
-    accepted(h.receive(&sign(&keys().entra, &header(&keys().entra), &c)));
+    assert_eq!(
+        h.receive(&sign(&keys().entra, &header(&keys().entra), &c)),
+        Delivery::Rejected(tatarus_idp_events::Rejection::AmbiguousSubject)
+    );
 
     let mut other = claims(
         ENTRA,
@@ -344,4 +345,153 @@ fn a_session_revocation_is_bounded_by_the_event_and_a_disablement_is_not() {
     // A disablement covers every tree.
     accepted(h.receive(&entra_account_disabled("u-gone", "e-gone")));
     assert_eq!(h.sink.writes()[2].issued_before, None);
+}
+
+#[test]
+fn scim_lookup_is_scoped_to_the_transmitter_and_tenant_and_uses_only_an_enrolled_user() {
+    let h = Harness::new();
+    let subject =
+        json!({"format":"scim", "uri":"/Users/directory-42", "id":"other", "externalId":"another"});
+    for (tx, signer) in [
+        (OKTA, &keys().okta_current as &dyn Signer),
+        (ENTRA, &keys().entra as &dyn Signer),
+    ] {
+        let c = claims(tx, SCIM_DEACTIVATE, subject.clone(), "same-delivery-id");
+        accepted(h.receive(&sign(signer, &header(signer), &c)));
+    }
+    let writes = h.sink.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].user, handle_of(OKTA_TENANT, OKTA_USERS, "u-scim"));
+    assert_eq!(
+        writes[1].user,
+        handle_of(ENTRA_TENANT, ENTRA, "distinct-enrolled-person")
+    );
+    assert_ne!(writes[0].tenant, writes[1].tenant);
+}
+
+#[test]
+fn unmapped_and_out_of_scope_scim_resources_make_no_write() {
+    use tatarus_idp_events::{Dependency, Rejection};
+    let h = Harness::new();
+    for (uri, result) in [
+        (
+            "/Users/unknown",
+            Delivery::Unavailable(Dependency::SubjectResolver),
+        ),
+        (
+            "/Groups/directory-42",
+            Delivery::Unavailable(Dependency::SubjectResolver),
+        ),
+        (
+            "/Users/misconfigured",
+            Delivery::Rejected(Rejection::SubjectIssuerNotAllowed),
+        ),
+        (
+            "https://example.invalid/Users/42",
+            Delivery::Rejected(Rejection::MalformedClaims),
+        ),
+        (
+            "//other/Users/42",
+            Delivery::Rejected(Rejection::MalformedClaims),
+        ),
+        (
+            "/Users/42?other=1",
+            Delivery::Rejected(Rejection::MalformedClaims),
+        ),
+        (
+            "/Groups/../Users/42",
+            Delivery::Rejected(Rejection::MalformedClaims),
+        ),
+    ] {
+        let c = claims(
+            OKTA,
+            SCIM_DEACTIVATE,
+            json!({"format":"scim", "uri":uri, "externalId":"u-scim"}),
+            "case",
+        );
+        assert_eq!(
+            h.receive(&sign(
+                &keys().okta_current,
+                &header(&keys().okta_current),
+                &c
+            )),
+            result
+        );
+    }
+    let wrong_format = claims(
+        OKTA,
+        SCIM_DEACTIVATE,
+        iss_sub(OKTA_USERS, "u-scim"),
+        "wrong-format",
+    );
+    assert_eq!(
+        h.receive(&sign(
+            &keys().okta_current,
+            &header(&keys().okta_current),
+            &wrong_format
+        )),
+        Delivery::Rejected(Rejection::SubjectFormatNotAccepted)
+    );
+    let resource = json!({"format":"scim","uri":"/Users/directory-42"});
+    let mut mirrored = claims(OKTA, SCIM_DEACTIVATE, resource.clone(), "nested");
+    mirrored["events"][SCIM_DEACTIVATE]["sub_id"] = resource;
+    assert_eq!(
+        h.receive(&sign(
+            &keys().okta_current,
+            &header(&keys().okta_current),
+            &mirrored
+        )),
+        Delivery::Rejected(Rejection::AmbiguousSubject)
+    );
+    h.assert_untouched();
+}
+
+#[test]
+fn final_ssf_reconciles_the_whole_legacy_subject_and_refuses_any_jwt_exp() {
+    use tatarus_idp_events::Rejection;
+    let h = Harness::new();
+    let key = &keys().okta_current;
+    let subject = json!({"format":"complex","user":iss_sub(OKTA_USERS,"known-user"),
+                         "device":{"format":"opaque","id":"registered-device"}});
+    let mut c = claims(OKTA, CAEP_SESSION_REVOKED, subject.clone(), "old-format");
+    c["events"][CAEP_SESSION_REVOKED]["subject"] = subject;
+    accepted(h.receive(&sign(key, &header(key), &c)));
+    c["jti"] = json!("changed-device");
+    c["events"][CAEP_SESSION_REVOKED]["subject"]["device"]["id"] = json!("other");
+    assert_eq!(
+        h.receive(&sign(key, &header(key), &c)),
+        Delivery::Rejected(Rejection::AmbiguousSubject)
+    );
+    c["events"][CAEP_SESSION_REVOKED] = json!({});
+    for exp in [json!(null), json!(NOW_SECS - 60), json!(NOW_SECS + 60)] {
+        c["exp"] = exp;
+        assert_eq!(
+            h.receive(&sign(key, &header(key), &c)),
+            Delivery::Rejected(Rejection::MalformedClaims)
+        );
+    }
+    assert_eq!(h.sink.writes().len(), 1);
+}
+
+#[test]
+fn an_explicit_generic_event_keeps_its_registered_issuer_subject_profile() {
+    use tatarus_idp_events::{MemoryReplayStore, Receiver, ReceiverConfig};
+    let h = Harness::new();
+    let event_type = "urn:example:security:disabled";
+    let mut spec = entra_spec();
+    spec.events
+        .push((event_type.to_owned(), Cause::UserDisabled));
+    let cfg = ReceiverConfig::new(AUDIENCE, vec![spec]).unwrap();
+    let receiver = Receiver::new(cfg, &h.resolver, &h.sink, MemoryReplayStore::default());
+    let mut c = claims(ENTRA, event_type, iss_sub(ENTRA, "person"), "generic");
+    c["sub"] = json!("person");
+    c["exp"] = json!(NOW_SECS - 60);
+    accepted(receiver.receive(
+        sign(&keys().entra, &header(&keys().entra), &c).as_bytes(),
+        now(),
+    ));
+    assert_eq!(
+        h.sink.writes()[0].user,
+        handle_of(ENTRA_TENANT, ENTRA, "person")
+    );
 }

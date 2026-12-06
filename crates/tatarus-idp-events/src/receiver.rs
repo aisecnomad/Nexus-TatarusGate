@@ -10,7 +10,7 @@ use crate::config::{Cause, IssuerName, ReceiverConfig};
 use crate::ports::{RevocationSink, SubjectResolver, UserRevocation};
 use crate::rejection::{DeferReason, Deferral, Rejection};
 use crate::replay::{ReplayKey, ReplayStore, Seen};
-use crate::token::{Refusal, verify};
+use crate::token::{Refusal, verify_event};
 
 /// Which dependency could not answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +165,7 @@ impl<R: SubjectResolver, S: RevocationSink, P: ReplayStore> Receiver<R, S, P> {
     /// [`Delivery::Unavailable`], gives the write back to the budget, and
     /// remembers nothing, so the retry is processed in full.
     pub fn receive(&self, body: &[u8], now: UnixMillis) -> Delivery {
-        let event = match verify(body, &self.config, now) {
+        let event = match verify_event(body, &self.config, now) {
             Ok(event) => event,
             Err(Refusal::Rejected(rejection)) => return Delivery::Rejected(rejection),
             Err(Refusal::Deferred(deferral)) => return Delivery::Deferred(deferral),
@@ -202,7 +202,26 @@ impl<R: SubjectResolver, S: RevocationSink, P: ReplayStore> Receiver<R, S, P> {
             });
         }
 
-        let Ok(user) = self.resolver.resolve(issuer.tenant(), event.subject()) else {
+        let mapped;
+        let identity = match event.subject() {
+            crate::EventSubject::Identity(identity) => identity,
+            crate::EventSubject::Scim(resource) => {
+                let Ok(identity) =
+                    self.resolver
+                        .enrolled_scim_user(issuer.tenant(), issuer.issuer(), resource)
+                else {
+                    self.refund_write(issuer.issuer(), per_minute);
+                    return Delivery::Unavailable(Dependency::SubjectResolver);
+                };
+                if !issuer.speaks_for(identity.issuer()) {
+                    self.refund_write(issuer.issuer(), per_minute);
+                    return Delivery::Rejected(Rejection::SubjectIssuerNotAllowed);
+                }
+                mapped = identity;
+                &mapped
+            }
+        };
+        let Ok(user) = self.resolver.resolve(issuer.tenant(), identity) else {
             self.refund_write(issuer.issuer(), per_minute);
             return Delivery::Unavailable(Dependency::SubjectResolver);
         };

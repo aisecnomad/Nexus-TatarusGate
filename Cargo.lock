@@ -2251,6 +2251,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-egress"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "tatarus-engine"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-pep",
+ "tatarus-policy",
+ "tatarus-schema",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-envoy"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "tatarus-pep",
+ "tatarus-revocation",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-exchange-proof"
 version = "0.1.0"
 dependencies = [
@@ -2267,6 +2308,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-federation"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-idp-events"
 version = "0.1.0"
 dependencies = [
@@ -2276,6 +2329,7 @@ dependencies = [
  "rcgen",
  "serde",
  "serde_json",
+ "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-revocation-state",
@@ -2337,6 +2391,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-node-state"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-revocation",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-pep"
 version = "0.1.0"
 dependencies = [
@@ -2391,6 +2459,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-relationship"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-revocation"
 version = "0.1.0"
 
@@ -2413,6 +2491,17 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "tatarus-revocation-global"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
 ]
 
 [[package]]
@@ -2465,6 +2554,18 @@ dependencies = [
  "tatarus-crypto",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "tatarus-vault"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "thiserror",
+ "zeroize",
 ]
 
 [[package]]

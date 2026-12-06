@@ -7,10 +7,13 @@ use tatarus_crypto::jws::{CompactParts, JwsError, VerifiedCompact, split_compact
 use tatarus_crypto::sha256;
 
 use crate::claims::{
-    Claims, HeaderFacts, IdpSubject, IssuerOnly, SubClaim, SubjectError, acceptable_jti,
-    parse_object,
+    Claims, EventSubject, HeaderFacts, IdpSubject, IssuerOnly, SubClaim, SubjectError,
+    acceptable_jti, parse_object,
 };
 use crate::config::{Cause, Issuer, IssuerKey, KeySelection, ReceiverConfig};
+use crate::event_types::{
+    CAEP_SESSION_REVOKED, RISC_ACCOUNT_DISABLED, RISC_ACCOUNT_PURGED, SCIM_DEACTIVATE,
+};
 use crate::rejection::{DeferReason, Deferral, Rejection};
 
 /// The longest token accepted, in bytes. A security event token is a few
@@ -50,17 +53,17 @@ impl From<Rejection> for Refusal {
 /// issued inside the window, carrying exactly one event of a type the issuer
 /// may send, about a person of an identity provider the issuer may speak for.
 #[derive(Debug)]
-pub struct VerifiedEvent<'c> {
+pub struct VerifiedEvent<'c, S = IdpSubject> {
     issuer: &'c Issuer,
     cause: Cause,
-    subject: IdpSubject,
+    subject: S,
     jti: String,
     issued_at: UnixMillis,
     event_time: Option<UnixMillis>,
     signed_digest: Sha256Digest,
 }
 
-impl<'c> VerifiedEvent<'c> {
+impl<'c, S> VerifiedEvent<'c, S> {
     /// The issuer, as configuration pins it.
     #[must_use]
     pub fn issuer(&self) -> &'c Issuer {
@@ -75,7 +78,7 @@ impl<'c> VerifiedEvent<'c> {
 
     /// The person the event is about.
     #[must_use]
-    pub fn subject(&self) -> &IdpSubject {
+    pub fn subject(&self) -> &S {
         &self.subject
     }
 
@@ -109,7 +112,8 @@ impl<'c> VerifiedEvent<'c> {
     }
 }
 
-/// Checks `body` as a security event token at time `now`.
+/// Checks a security event token carrying an issuer/subject pair at time `now`.
+/// Use [`verify_event`] for a directory-backed SCIM resource identifier.
 ///
 /// The order matters and is fixed. Nothing read before the signature is
 /// believed: the unauthenticated `iss` only chooses the issuer, and the
@@ -126,6 +130,31 @@ pub fn verify<'c>(
     config: &'c ReceiverConfig,
     now: UnixMillis,
 ) -> Result<VerifiedEvent<'c>, Refusal> {
+    verify_with(body, config, now, |subject| match subject {
+        EventSubject::Identity(identity) => Ok(identity),
+        EventSubject::Scim(_) => Err(Rejection::SubjectFormatNotAccepted),
+    })
+}
+
+/// Authenticate either an issuer/subject pair or an RFC 9967 resource path.
+/// A SCIM path still requires the configured tenant and transmitter's enrolled account mapping.
+///
+/// # Errors
+/// Returns the same signature, profile and configuration refusals as [`verify`].
+pub fn verify_event<'c>(
+    body: &[u8],
+    config: &'c ReceiverConfig,
+    now: UnixMillis,
+) -> Result<VerifiedEvent<'c, EventSubject>, Refusal> {
+    verify_with(body, config, now, Ok)
+}
+
+fn verify_with<'c, S>(
+    body: &[u8],
+    config: &'c ReceiverConfig,
+    now: UnixMillis,
+    finish: impl FnOnce(EventSubject) -> Result<S, Rejection>,
+) -> Result<VerifiedEvent<'c, S>, Refusal> {
     // 1. One canonical compact JWS of bounded length.
     if body.len() > MAX_TOKEN_LEN {
         return Err(Rejection::NotCompact.into());
@@ -188,9 +217,6 @@ pub fn verify<'c>(
     let cause = issuer
         .cause_of(&event.event_type)
         .ok_or(Rejection::EventTypeNotAccepted)?;
-    if event.names_subject {
-        return Err(Rejection::AmbiguousSubject.into());
-    }
     let event_time = match event.event_timestamp {
         Some(seconds) => Some(
             seconds
@@ -201,28 +227,44 @@ pub fn verify<'c>(
         None => None,
     };
 
-    // 7. The person, named by an identity provider the issuer speaks for,
-    //    and named once: a JWT `sub` beside `sub_id` must name the same
-    //    person of the same issuer.
-    let subject = claims
-        .sub_id
-        .ok_or(Rejection::SubjectFormatNotAccepted)?
-        .into_subject()
-        .map_err(|error| match error {
-            SubjectError::Format => Rejection::SubjectFormatNotAccepted,
-            SubjectError::Malformed => Rejection::MalformedClaims,
-        })?;
-    match claims.sub {
-        None => {}
-        Some(SubClaim::Text(sub))
-            if sub == subject.subject() && subject.issuer() == issuer.issuer() => {}
-        Some(SubClaim::Text(_) | SubClaim::NotText) => {
+    if event.event_type == SCIM_DEACTIVATE && event.nested_sub_id {
+        return Err(Rejection::AmbiguousSubject.into());
+    }
+    let raw = claims.sub_id.ok_or(Rejection::SubjectFormatNotAccepted)?;
+    let ssf = matches!(
+        event.event_type.as_str(),
+        CAEP_SESSION_REVOKED | RISC_ACCOUNT_DISABLED | RISC_ACCOUNT_PURGED
+    );
+    if let Some(legacy) = &event.legacy_subject
+        && (!ssf || !raw.agrees_with(legacy))
+    {
+        return Err(Rejection::AmbiguousSubject.into());
+    }
+    if ssf && claims.has_exp {
+        return Err(Rejection::MalformedClaims.into());
+    }
+    if (ssf || event.event_type == SCIM_DEACTIVATE) && claims.sub.is_some() {
+        return Err(Rejection::AmbiguousSubject.into());
+    }
+    let subject_error = |error| match error {
+        SubjectError::Format => Rejection::SubjectFormatNotAccepted,
+        SubjectError::Malformed => Rejection::MalformedClaims,
+    };
+    let reference = if event.event_type == SCIM_DEACTIVATE {
+        EventSubject::Scim(raw.into_scim().map_err(subject_error)?)
+    } else {
+        let identity = raw.into_subject().map_err(subject_error)?;
+        if let Some(sub) = claims.sub
+            && !matches!(sub, SubClaim::Text(value) if value == identity.subject() && identity.issuer() == issuer.issuer())
+        {
             return Err(Rejection::AmbiguousSubject.into());
         }
-    }
-    if !issuer.speaks_for(subject.issuer()) {
-        return Err(Rejection::SubjectIssuerNotAllowed.into());
-    }
+        if !issuer.speaks_for(identity.issuer()) {
+            return Err(Rejection::SubjectIssuerNotAllowed.into());
+        }
+        EventSubject::Identity(identity)
+    };
+    let subject = finish(reference)?;
 
     Ok(VerifiedEvent {
         issuer,

@@ -8,6 +8,7 @@
 //! reach two different answers. `null` is not a string. Members the receiver
 //! does not act on are skipped without being stored.
 
+use serde_json::value::RawValue;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -162,7 +163,7 @@ pub(crate) struct IssuerOnly {
 }
 
 /// The claims of a security event token, as far as this receiver acts on
-/// them. Claims not named here (`txn`, `toe`, `exp`, `nbf` and any other) are
+/// them. Claims not named here (`txn`, `toe`, `nbf` and others) are
 /// skipped: RFC 8417 lets a profile add claims, and none of them can name
 /// another user or another issuer.
 #[derive(Deserialize)]
@@ -179,6 +180,8 @@ pub(crate) struct Claims {
     pub(crate) events: Option<Vec<Event>>,
     #[serde(default, deserialize_with = "subject_member")]
     pub(crate) sub_id: Option<RawSubject>,
+    #[serde(default, rename = "exp", deserialize_with = "present")]
+    pub(crate) has_exp: bool,
     /// The JWT `sub` claim. RFC 8417 allows it beside `sub_id`; it is
     /// accepted only where it names the same person (see `token::verify`).
     #[serde(default, deserialize_with = "sub_member")]
@@ -220,13 +223,17 @@ fn audience_member<'de, D: Deserializer<'de>>(
     deserializer.deserialize_any(AudienceVisitor).map(Some)
 }
 
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    IgnoredAny::deserialize(deserializer).map(|_| true)
+}
+
 /// One member of `events`: the event type URI and what the receiver needs to
 /// know of its payload.
 pub(crate) struct Event {
     pub(crate) event_type: String,
-    /// Whether the payload has a `subject` member: the place where drafts of
-    /// the Shared Signals profiles named the subject before `sub_id`.
-    pub(crate) names_subject: bool,
+    /// An optional legacy CAEP/RISC subject. Final SSF still requires top-level `sub_id`.
+    pub(crate) legacy_subject: Option<Box<RawValue>>,
+    pub(crate) nested_sub_id: bool,
     /// The payload's `event_timestamp` (CAEP): when the event happened at
     /// the identity provider.
     pub(crate) event_timestamp: Option<i64>,
@@ -254,7 +261,8 @@ fn events_member<'de, D: Deserializer<'de>>(
                 let payload: PayloadFacts = map.next_value()?;
                 events.push(Event {
                     event_type,
-                    names_subject: payload.names_subject,
+                    legacy_subject: payload.legacy_subject,
+                    nested_sub_id: payload.nested_sub_id,
                     event_timestamp: payload.event_timestamp,
                 });
             }
@@ -269,7 +277,8 @@ fn events_member<'de, D: Deserializer<'de>>(
 /// whether it has a `subject` member, and its `event_timestamp`, read once.
 /// The rest is skipped.
 struct PayloadFacts {
-    names_subject: bool,
+    legacy_subject: Option<Box<RawValue>>,
+    nested_sub_id: bool,
     event_timestamp: Option<i64>,
 }
 
@@ -285,13 +294,17 @@ impl<'de> Deserialize<'de> for PayloadFacts {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PayloadFacts, A::Error> {
-                let mut names_subject = false;
+                let mut legacy_subject = None;
+                let mut nested_sub_id = false;
                 let mut event_timestamp = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "subject" => {
-                            names_subject = true;
+                            once(&mut legacy_subject, map.next_value()?, "subject")?;
+                        }
+                        "sub_id" => {
                             map.next_value::<IgnoredAny>()?;
+                            nested_sub_id = true;
                         }
                         "event_timestamp" => {
                             let NumericDate(seconds) = map.next_value()?;
@@ -303,7 +316,8 @@ impl<'de> Deserialize<'de> for PayloadFacts {
                     }
                 }
                 Ok(PayloadFacts {
-                    names_subject,
+                    legacy_subject,
+                    nested_sub_id,
                     event_timestamp,
                 })
             }
@@ -317,15 +331,21 @@ impl<'de> Deserialize<'de> for PayloadFacts {
 fn subject_member<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<RawSubject>, D::Error> {
-    RawSubject::deserialize(deserializer).map(Some)
+    let raw = Box::<RawValue>::deserialize(deserializer)?;
+    let mut identifier: RawSubject =
+        serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+    identifier.original = Some(raw);
+    Ok(Some(identifier))
 }
 
 /// A subject identifier before it is believed: the members this receiver
 /// acts on, each once, and a count of the others.
 pub(crate) struct RawSubject {
+    original: Option<Box<RawValue>>,
     format: Option<String>,
     iss: Option<String>,
     sub: Option<String>,
+    uri: Option<String>,
     user: Option<Box<RawSubject>>,
     other_members: usize,
 }
@@ -343,9 +363,11 @@ impl<'de> Deserialize<'de> for RawSubject {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RawSubject, A::Error> {
                 let mut subject = RawSubject {
+                    original: None,
                     format: None,
                     iss: None,
                     sub: None,
+                    uri: None,
                     user: None,
                     other_members: 0,
                 };
@@ -354,6 +376,7 @@ impl<'de> Deserialize<'de> for RawSubject {
                         "format" => once(&mut subject.format, map.next_value()?, "format")?,
                         "iss" => once(&mut subject.iss, map.next_value()?, "iss")?,
                         "sub" => once(&mut subject.sub, map.next_value()?, "sub")?,
+                        "uri" => once(&mut subject.uri, map.next_value()?, "uri")?,
                         "user" => {
                             once(&mut subject.user, map.next_value()?, "user")?;
                         }
@@ -395,6 +418,34 @@ pub(crate) enum SubjectError {
 }
 
 impl RawSubject {
+    /// Match the entire optional CAEP/RISC subject, including device and session members.
+    /// Strict JSON parsing rejects duplicate members instead of collapsing two identities.
+    pub(crate) fn agrees_with(&self, legacy: &RawValue) -> bool {
+        let Some(primary) = &self.original else {
+            return false;
+        };
+        let limits = tatarus_canon::Limits::new(crate::MAX_TOKEN_LEN, 32, 1024);
+        match (
+            tatarus_canon::parse(primary.get().as_bytes(), &limits),
+            tatarus_canon::parse(legacy.get().as_bytes(), &limits),
+        ) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn into_scim(self) -> Result<ScimUserResource, SubjectError> {
+        if self.format.as_deref() != Some("scim")
+            || self.iss.is_some()
+            || self.sub.is_some()
+            || self.user.is_some()
+        {
+            return Err(SubjectError::Format);
+        }
+        let uri = self.uri.ok_or(SubjectError::Malformed)?;
+        ScimUserResource::parse(uri).ok_or(SubjectError::Malformed)
+    }
+
     /// The identity provider's issuer and subject that this identifier
     /// names.
     ///
@@ -408,17 +459,20 @@ impl RawSubject {
     pub(crate) fn into_subject(self) -> Result<IdpSubject, SubjectError> {
         match self.format.as_deref() {
             Some("iss_sub") => {
-                if self.user.is_some() {
+                if self.user.is_some() || self.uri.is_some() {
                     return Err(SubjectError::Malformed);
                 }
                 self.iss_sub()
             }
             Some("complex") => {
-                if self.iss.is_some() || self.sub.is_some() {
+                if self.iss.is_some() || self.sub.is_some() || self.uri.is_some() {
                     return Err(SubjectError::Malformed);
                 }
                 let user = self.user.ok_or(SubjectError::Format)?;
-                if user.format.as_deref() != Some("iss_sub") || user.user.is_some() {
+                if user.format.as_deref() != Some("iss_sub")
+                    || user.user.is_some()
+                    || user.uri.is_some()
+                {
                     return Err(SubjectError::Format);
                 }
                 user.iss_sub()
@@ -434,14 +488,7 @@ impl RawSubject {
         let (Some(issuer), Some(subject)) = (self.iss, self.sub) else {
             return Err(SubjectError::Malformed);
         };
-        if !crate::config::printable(&issuer, MAX_SUBJECT_ISSUER_LEN)
-            || subject.is_empty()
-            || subject.len() > MAX_SUBJECT_LEN
-            || subject.chars().any(char::is_control)
-        {
-            return Err(SubjectError::Malformed);
-        }
-        Ok(IdpSubject { issuer, subject })
+        IdpSubject::from_enrollment(&issuer, &subject).ok_or(SubjectError::Malformed)
     }
 }
 
@@ -459,6 +506,22 @@ pub struct IdpSubject {
 }
 
 impl IdpSubject {
+    /// Construct an enrolled issuer/subject pair using the same bounds as a signed identifier.
+    #[must_use]
+    pub fn from_enrollment(issuer: &str, subject: &str) -> Option<Self> {
+        if !crate::config::printable(issuer, MAX_SUBJECT_ISSUER_LEN)
+            || subject.is_empty()
+            || subject.len() > MAX_SUBJECT_LEN
+            || subject.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(Self {
+            issuer: issuer.to_owned(),
+            subject: subject.to_owned(),
+        })
+    }
+
     /// The identity provider's issuer.
     #[must_use]
     pub fn issuer(&self) -> &str {
@@ -471,6 +534,52 @@ impl IdpSubject {
     pub fn subject(&self) -> &str {
         &self.subject
     }
+}
+
+/// A signed SCIM resource path used only as an exact lookup key in a transmitter's enrollment.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScimUserResource(String);
+
+impl ScimUserResource {
+    fn parse(path: String) -> Option<Self> {
+        // The RFC 9967 §2.1 identifier is a path relative to the pinned service base.
+        // It is never decoded, fetched, or joined to a URL.
+        if path.len() <= 1
+            || path.len() > MAX_SUBJECT_ISSUER_LEN
+            || !path.starts_with('/')
+            || path.starts_with("//")
+            || path.contains(['?', '#', '\\'])
+            || path.split('/').any(|part| matches!(part, "." | ".."))
+            || !path.bytes().all(|byte| byte.is_ascii_graphic())
+            || path.parse::<http::uri::PathAndQuery>().is_err()
+        {
+            return None;
+        }
+        Some(Self(path))
+    }
+
+    /// The exact path. It may contain a personal identifier and must stay out of logs.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ScimUserResource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScimUserResource")
+            .field("path_len", &self.0.len())
+            .finish()
+    }
+}
+
+/// The authenticated subject on the wire, before consulting the Token Service's enrollment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventSubject {
+    /// RFC 9493 issuer and subject.
+    Identity(IdpSubject),
+    /// RFC 9967 resource in the signed transmitter's SCIM directory.
+    Scim(ScimUserResource),
 }
 
 impl fmt::Debug for IdpSubject {
@@ -584,8 +693,8 @@ mod tests {
         let c = claims(r#"{"events":{"a":{},"a":{"subject":{}}}}"#).unwrap();
         let events = c.events.unwrap();
         assert_eq!(events.len(), 2);
-        assert!(!events[0].names_subject);
-        assert!(events[1].names_subject);
+        assert!(events[0].legacy_subject.is_none());
+        assert!(events[1].legacy_subject.is_some());
         assert!(claims(r#"{"events":{"a":null}}"#).is_none());
         assert!(claims(r#"{"events":{"a":[]}}"#).is_none());
         assert!(claims(r#"{"events":[]}"#).is_none());

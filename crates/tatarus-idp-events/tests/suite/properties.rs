@@ -99,10 +99,13 @@ proptest! {
         ];
         let (event_type, accepted) = types[choice];
         let h = Harness::new();
+        let subject = if event_type == SCIM_DEACTIVATE {
+            json!({"format":"scim","uri":"/Users/directory-42"})
+        } else { iss_sub(OKTA_USERS, "u") };
         let token = sign(
             &keys().okta_current,
             &header(&keys().okta_current),
-            &claims(OKTA, event_type, iss_sub(OKTA_USERS, "u"), "jti-type"),
+            &claims(OKTA, event_type, subject, "jti-type"),
         );
         let delivery = h.receive(&token);
         if accepted {

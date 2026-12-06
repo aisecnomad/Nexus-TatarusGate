@@ -66,13 +66,14 @@ admits (`rsa::RsaPublicKey`, `jws::verify_compact_rs256_pinned`).
    retries. `405`, `404` and `413` for a request that is not a
    delivery.
 
-3. **The tenant comes from configuration, never from the token.** Each issuer
-   is pinned to one tenant. The subject must be an RFC 9493 `iss_sub`
-   identifier, or a Shared Signals complex subject whose `user` member is
-   one, and its `iss` must be an identity provider the issuer is pinned to
-   speak for. A `subject` member in the event payload is refused rather than
-   reconciled, and a JWT `sub` claim is accepted only where it names the
-   same person: the same text, and the subject's issuer is the token's own.
+3. **Each transmitter speaks for identities in its configured tenant.** For CAEP
+   and RISC, the receiver reads the top-level `sub_id` as an RFC 9493 `iss_sub`
+   or a complex subject whose `user` is an `iss_sub`. The provider must be
+   in the transmitter's configured allowlist. An optional legacy `subject` in
+   these event payloads must agree with the entire primary subject, including
+   device and session members. Comparison rejects duplicate JSON members. SSF
+   prohibits top-level `sub` and `exp`, including null values. For other
+   configured RFC 8417 profiles the existing issuer and subject checks apply.
 
 4. **Event types are an explicit list per issuer, matched as exact URIs**,
    each mapped to a cause (session revoked, user disabled, user deleted).
@@ -80,8 +81,15 @@ admits (`rsa::RsaPublicKey`, `jws::verify_compact_rs256_pinned`).
    because a misspelt URI must show as an error and not as a terminated user
    who keeps running. A token carries exactly one event.
 
-5. **SCIM lifecycle hooks are accepted only as signed tokens (RFC 9967).** A
-   raw SCIM request carries no signature and is not read.
+5. **Signed SCIM deactivation uses the enrolled directory resource.** RFC
+   9967 requires top-level `sub_id` with `format: scim` and a relative
+   `uri`. The receiver gives the tenant, the authenticated transmitter and
+   the exact resource path to the Token Service's subject resolver. The resolver
+   returns the enrolled user-token issuer and subject. The receiver verifies
+   that this transmitter may speak for the returned issuer before requesting
+   the ordinary opaque user handle. An absent enrollment or unavailable
+   directory yields a retryable 503. The receiver performs an offline lookup.
+   Optional attributes such as `externalId` cannot select the affected user.
 
 6. **Revocation only, and a session revocation is bounded.** No event lifts
    an entry; lifting remains a two-person act. A disablement or a deletion
@@ -150,27 +158,20 @@ admits (`rsa::RsaPublicKey`, `jws::verify_compact_rs256_pinned`).
   compromised endpoint add a key silently.
 - **Acknowledging unknown event types with `202`.** It turns a misconfigured
   URI into a silent failure to revoke.
-- **Honouring `exp`.** Security event tokens report events that have
-  happened; the window on `iat` bounds age, and an `exp` in the past must not
-  turn a late but authentic revocation away.
+- **Using a SET expiration as the revocation deadline.** Final SSF prohibits
+  `exp`. The receiver rejects an SSF event containing it. For a generic
+  configured event the receiver applies its own signed-issuance window.
 
-## Not verified when this was written
+## Standards checked
 
-The environment this was built in refuses `openid.net` and
-`www.rfc-editor.org` (proxy `403`). RFC 8417, RFC 8935 and RFC 9493 were
-applied from the author's reading. These were not read in their final text
-and are listed for a session with access to confirm:
+| Source | Confirmed behavior |
+| --- | --- |
+| CAEP 1.0 and RISC 1.0 | The configured URIs for session revoked, account disabled and account purged match the working group's retained 1.0 specifications. |
+| Shared Signals Framework 1.0 | The primary subject is top-level `sub_id`. Existing CAEP and RISC events may repeat it as a payload `subject`. A complex subject uses `format: complex` with optional simple members. The receiver handles user-resolvable subjects. SSF recommends one event and permits aliases for the same event type. This receiver accepts one configured event URI. |
+| RFC 8935 §§2.2–2.4 | Successful delivery has an empty 202 response. The handler returns a 400 JSON error with `Content-Language: en` for invalid tokens. |
+| RFC 9967 §§2.1 and 2.4.6 | The deactivation URI is `urn:ietf:params:scim:event:prov:deactivate`. A SCIM subject requires the resource's relative path. Published text from three repositories agreed after removing the UTF-8 byte-order mark. |
 
-| Item | Used here | To confirm |
-| --- | --- | --- |
-| CAEP 1.0 session revoked | `https://schemas.openid.net/secevent/caep/event-type/session-revoked` | The URI, and that the payload carries no subject |
-| RISC 1.0 account disabled and purged | `https://schemas.openid.net/secevent/risc/event-type/account-disabled`, `.../account-purged` | Both URIs |
-| SSF 1.0 complex subject | `"format": "complex"` with a `user` member | The shape of the final text |
-| SSF 1.0 required claims | `sub_id` required, `sub` absent, one event per token | The final rules |
-| RFC 9967 deactivation | `urn:ietf:params:scim:event:prov:deactivate` | The URI (from the RFC's contents), and the subject format: if RFC 9967 names a SCIM resource rather than an `iss_sub`, this receiver refuses its events and a profile is needed |
-
-None of these is accepted by default: each is a constant that configuration
-must list for an issuer.
+[CAEP](https://github.com/openid/sharedsignals/blob/d8f89abf37729b923d72db151aade2b8040659d9/CAEP_1.0/openid-caep-1_0.md) · [RISC](https://github.com/openid/sharedsignals/blob/d8f89abf37729b923d72db151aade2b8040659d9/RISC_1.0/openid-risc-1_0.xml) · [Shared Signals Framework](https://github.com/openid/sharedsignals/blob/d8f89abf37729b923d72db151aade2b8040659d9/SSF_1.0/openid-sharedsignals-framework-1_0.md) · [RFC 8935](https://www.rfc-editor.org/rfc/rfc8935.html#section-2.3) · [RFC 9967](https://www.rfc-editor.org/rfc/rfc9967.html#section-2.1)
 
 ## Review
 
@@ -190,7 +191,7 @@ or the token. Its findings and what was done:
 | R1 | Low | An Ed25519 key placed in the public `Es256` variant was accepted at load, and with it EdDSA tokens | Refused at load |
 | R6 | Low | A NumericDate `iat` with a fraction was refused | Accepted, rounded down to whole seconds |
 | R8 | Info | A `kid` in standard base64 could not be pinned | Any printable `kid` up to 256 bytes |
-| R10 | Info | A `sub` naming the same person as `sub_id` was refused | Accepted when it names the same person of the token's issuer |
+| R10 | Info | A `sub` naming the same person as `sub_id` was refused | A matching claim is accepted for a generic configured profile. SSF prohibits the claim. |
 
 Fixing R5 brought out one more defect, fixed with it: the first write budget
 counted in thousandths of a write and dropped the remainder of every refill,
