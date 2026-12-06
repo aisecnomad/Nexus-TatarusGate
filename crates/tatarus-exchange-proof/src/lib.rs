@@ -7,7 +7,7 @@
 //! the signature and request, and consumes the nonce before returning success.
 //! Token verification, Registry authorization and minting belong to the caller.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use http::Method;
 use rustls_pki_types::CertificateDer;
@@ -18,7 +18,7 @@ use tatarus_crypto::jws::{b64url_encode, sign_compact, split_compact, verify_com
 use tatarus_crypto::random::random_array;
 use tatarus_crypto::sig::{PublicKey, SignatureAlgorithm, Signer};
 use tatarus_crypto::{constant_time_eq, sha256};
-use tatarus_net::IdentitySource;
+use tatarus_net::{IdentitySource, WorkloadIdentity};
 
 /// Maximum compact proof size, including a canonical resource URI up to 2 KiB.
 pub const MAX_PROOF_BYTES: usize = 8192;
@@ -132,6 +132,19 @@ pub trait ReplayStore {
     ) -> Result<(), ReplayError>;
 }
 
+/// An asynchronous shared replay authority with the same atomicity,
+/// durability and collection requirements as [`ReplayStore`].
+pub trait AsyncReplayStore {
+    /// Commits a single nonce or refuses the exchange. An ambiguous commit
+    /// or expired deadline must return [`ReplayError::Unavailable`].
+    fn consume(
+        &self,
+        actor: &SpiffeId,
+        nonce: &Jti,
+        expires_at: UnixMillis,
+    ) -> impl Future<Output = Result<(), ReplayError>> + Send;
+}
+
 /// Fixed categories safe to report without reflecting tokens or request data.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ProofError {
@@ -207,6 +220,61 @@ pub fn verify_and_consume(
     request: &ExchangeRequest<'_>,
     store: &impl ReplayStore,
 ) -> Result<(), ProofError> {
+    let pending = check(source, actor, pod, chain, compact, request)?;
+    store.consume(actor, &pending.nonce, pending.expires_at)?;
+    pending.finish(source)
+}
+
+/// Authenticates the same proof as [`verify_and_consume`], waiting for an
+/// asynchronous durable commit without blocking the service's runtime.
+///
+/// # Errors
+/// The same certificate, binding, time and replay failures as the synchronous
+/// operation. Cancelling this future cannot return an accepted proof.
+pub async fn verify_and_consume_async(
+    source: &IdentitySource,
+    actor: &SpiffeId,
+    pod: &PodUid,
+    chain: &[CertificateDer<'_>],
+    compact: &str,
+    request: &ExchangeRequest<'_>,
+    store: &impl AsyncReplayStore,
+) -> Result<(), ProofError> {
+    let pending = check(source, actor, pod, chain, compact, request)?;
+    store
+        .consume(actor, &pending.nonce, pending.expires_at)
+        .await?;
+    pending.finish(source)
+}
+
+struct Pending {
+    trust: Arc<WorkloadIdentity>,
+    checked_at: UnixMillis,
+    expires_at: UnixMillis,
+    nonce: Jti,
+}
+
+impl Pending {
+    fn finish(self, source: &IdentitySource) -> Result<(), ProofError> {
+        let after = source.clock().now();
+        if !Arc::ptr_eq(&self.trust, &source.current()) {
+            return Err(ProofError::Binding);
+        }
+        if after < self.checked_at || after >= self.expires_at {
+            return Err(ProofError::Time);
+        }
+        Ok(())
+    }
+}
+
+fn check(
+    source: &IdentitySource,
+    actor: &SpiffeId,
+    pod: &PodUid,
+    chain: &[CertificateDer<'_>],
+    compact: &str,
+    request: &ExchangeRequest<'_>,
+) -> Result<Pending, ProofError> {
     let parts = split_compact(compact, MAX_PROOF_BYTES).map_err(|_| ProofError::Invalid)?;
     let trust = source.current();
     let now = source.clock().now();
@@ -247,13 +315,10 @@ pub fn verify_and_consume(
     if issued < svid.not_before() || now >= expires_at {
         return Err(ProofError::Time);
     }
-    store.consume(actor, &claims.jti, expires_at)?;
-    let after = source.clock().now();
-    if !Arc::ptr_eq(&trust, &source.current()) {
-        return Err(ProofError::Binding);
-    }
-    if after < now || after >= expires_at {
-        return Err(ProofError::Time);
-    }
-    Ok(())
+    Ok(Pending {
+        trust,
+        checked_at: now,
+        expires_at,
+        nonce: claims.jti,
+    })
 }
