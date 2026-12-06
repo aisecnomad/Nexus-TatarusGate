@@ -6,6 +6,7 @@
     reason = "the CLI emits command results on stdout and operator diagnostics on stderr"
 )]
 
+mod policy;
 mod transport;
 mod watch;
 
@@ -162,6 +163,11 @@ enum Command {
         #[arg(long)]
         expected_head: Option<PathBuf>,
     },
+    /// Policy bundle administration commands (`rollback`, `verify`).
+    Policy {
+        #[command(subcommand)]
+        action: policy::PolicyCommand,
+    },
 }
 
 #[derive(Clone, clap::Args)]
@@ -206,7 +212,7 @@ impl From<SelectorArgs> for Selector {
     }
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -217,7 +223,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn signing_key(path: &Path) -> Result<SigningKey> {
+pub(crate) fn signing_key(path: &Path) -> Result<SigningKey> {
     let mut file = local_file::open_trusted_read(path)?;
     let metadata = file.metadata()?;
     ensure!(
@@ -425,6 +431,7 @@ async fn main() -> Result<()> {
             let head = receipt::verify(&spool, &node, &verifying_key(&key)?, expected.as_ref())?;
             println!("{}", serde_json::to_string(&head)?);
         }
+        Command::Policy { action } => policy::run(action)?,
     }
     Ok(())
 }
