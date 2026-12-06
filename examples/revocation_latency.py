@@ -91,18 +91,23 @@ def measure(binary, gateway_count):
         with tempfile.TemporaryDirectory(prefix="tatarus-latency-") as temporary, ExitStack() as stack:
             directory = Path(temporary)
             journal, secret, public = (directory / name for name in ("journal", "secret", "public"))
+            freshness_secret = directory / "freshness.key"
+            freshness_public = directory / "freshness.pub"
             route = ["--dir", directory, "--cluster", "local-drill"]
             run_cli(binary, "init-key", "--secret", secret, "--public", public)
+            run_cli(binary, "init-key", "--secret", freshness_secret, "--public", freshness_public)
             run_cli(binary, "init-journal", "--journal", journal)
             authority = stack.enter_context(child_process(
-                binary, "serve", *route, "--journal", journal, "--key", secret, "--drill-timing",
+                binary, "serve", *route, "--journal", journal, "--key", secret,
+                "--freshness-key", freshness_secret, "--drill-timing",
                 env=runtime,
             ))
             wait_for_sockets(directory, authority)
             commits = json_events(authority)
             watchers = {
                 name: (json_events(stack.enter_context(child_process(
-                    binary, "watch", *route, "--key", public, *target, "--drill-timing", env=runtime,
+                    binary, "watch", *route, "--key", public, "--freshness-key", freshness_public,
+                    *target, "--drill-timing", env=runtime,
                 ))), [])
                 for name in names
             }

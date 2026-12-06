@@ -199,7 +199,7 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
         payload: T,
         measure: bool,
     ) -> Result<(Record<T>, Option<u64>)> {
-        ensure!(!self.failed, "journal requires operator recovery");
+        self.require_healthy()?;
         ensure!(
             self.head.sequence < self.limit as u64,
             "journal record limit reached"
@@ -253,8 +253,13 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
     }
 
     pub(crate) fn signing_key(&self) -> Result<&SigningKey> {
-        ensure!(!self.failed, "journal requires operator recovery");
+        self.require_healthy()?;
         Ok(&self.key)
+    }
+
+    pub(crate) fn require_healthy(&self) -> Result<()> {
+        ensure!(!self.failed, "journal requires operator recovery");
+        Ok(())
     }
 }
 
