@@ -330,7 +330,7 @@ struct StageResult {
 struct Call<'a> {
     store: &'a PolicyStore,
     teams: &'a [&'a TeamPolicy],
-    prepared: &'a Prepared,
+    prepared: &'a Prepared<'a>,
     tool: &'a Tool,
     /// Whether `sub` is a user, which decides whether a hold whose approver
     /// is `sub` can ever be resolved.
