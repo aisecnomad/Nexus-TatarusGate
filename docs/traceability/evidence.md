@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (27 of 2,757 security-critical): 1 full and 32 partial, over 109 named tests.
+Branch `antigravity/tatarus-dataplane-diff`. 37 of 3,889 requirements have an entry (31 of 2,757 security-critical): 2 full and 35 partial, over 114 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 1 |
+| Roadmap | RMP | 171 | 1 | 4 |
 
 ## The entries
 
@@ -531,6 +531,50 @@ Tests:
 - `tatarus-wal::suite::e2e::a_write_is_durable_on_a_quorum_and_reaches_every_replica`
 - `tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped`
 - `tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin`
+
+### RMP-056: Phase 2 delivers the differential replay across data planes
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** `run_differential_replay` replays 16 recorded MCP, A2A and model traffic vectors across both `run_fork_dataplane` (`tatarus_pep::decide`) and `run_plain_envoy_dataplane` (`ext_authz` Gates 1–3 + `ext_proc` Gates 4–8 with Gate 7 token exchange), reporting every field-level divergence and failing deterministically when any single-plane fault (skipped Gate 7 revocation recheck, unexchanged caller token, `503 -> 403` outage misclassification, or misconfigured Envoy stream) is injected.
+
+**Does not show.** Live network replay through compiled `agentgateway` and upstream `envoy` processes over sockets.
+
+Tests:
+- `tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence`
+- `tatarus-dataplane-diff::phase2_exit_gates::prop_differential_replay_catches_every_single_plane_mutation`
+
+### RMP-063: Phase 2 exit: a changed tool definition is caught
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Against a two-reviewer-signed `Registry` pinning `issue_refund` and `get_invoice` under `rfc8785-jcs-v2`, mutating `issue_refund`'s `description` at the server causes `mediate_tools_list` (`Registry::check_tools_list` + `tatarus_mcp::filter_tools_list`) to flag `DriftedFromApprovedPin` and hide `issue_refund` while still serving `get_invoice`, and causes `mediate_tool_call` to refuse `issue_refund` with `Reason::ToolUnavailable` (`403`) at `Stage::Validate`.
+
+**Does not show.** End-to-end HTTP/SSE transport framing to an external MCP tool server process.
+
+Tests:
+- `tatarus-dataplane-diff::phase2_exit_gates::changed_tool_definition_at_server_is_caught_on_list_and_call`
+
+### RMP-064: Phase 2 exit: the conformance matrix runs on the fork and on plain Envoy
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** `evaluate_conformance_matrix` produces passing `DataPlaneRow`s (`16/16` vectors) for both `SupportedDataPlane::AgentgatewayFork` and `SupportedDataPlane::PlainEnvoy` (`SUPPORTED_DATA_PLANES`), and fails if the corpus is empty or if any supported data plane lacks a passing row.
+
+**Does not show.** Live containerized Envoy 1.40+ and `agentgateway` binary smoke runs on a Kubernetes cluster.
+
+Tests:
+- `tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence`
+- `tatarus-dataplane-diff::phase2_exit_gates::conformance_matrix_lists_only_data_planes_with_passing_rows`
+
+### RMP-066: Phase 2 exit: the Cedar scenarios run in CI
+
+Full; security-critical; components at level none, primitives.
+
+**Shows.** `Verified CI` (`cargo test --workspace --locked` in `.github/workflows/verified-ci.yml`) runs `run_phase2_cedar_scenarios` on every change across eight Cedar and JSON-compiled policy scenarios (low-value allow + `Permit::covers` binding, platform floor override on evaluation key custody, JSON-compiled `> $500` approval hold, verified approval assertion release, untrusted taint external-sink block, unbundled namespace deny, foreign trust-domain deny, and type-error `PolicyError` deny), and all eight pass.
+
+Tests:
+- `tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
