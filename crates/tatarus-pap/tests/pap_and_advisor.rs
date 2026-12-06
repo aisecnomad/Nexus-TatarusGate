@@ -1011,6 +1011,19 @@ permit (
 when {
     resource.backend == "payments" && resource.name == "issue_refund"
 };
+
+@id("billing::large-refund")
+@effect("require_approval")
+@approvers("group:finance-leads")
+@rota("finance-oncall")
+forbid (principal, action == Tatarus::Action::"tools/call", resource)
+when {
+    if context.input has amount_usd
+    then context.input.amount_usd.greaterThan(decimal("500.0000"))
+    else true
+}
+unless { context.approved_rules.contains("billing::large-refund") };
+
 "#,
         },
     )
@@ -1121,6 +1134,60 @@ when {
             ..
         } if h.rule == hold_rule
     ));
+
+    // Unusable replies are policy errors. The advisor cannot impersonate the
+    // platform or a Cedar rule that already holds this call.
+    let held_input = sample_input("payments", "issue_refund", Some("600.0000"), true);
+    assert!(matches!(
+        evaluate(&store, &held_input),
+        tatarus_policy::Decision::RequireApproval(_)
+    ));
+    for (input, response) in [
+        (&allowed_input, Err(AdvisorError::MalformedReply)),
+        (
+            &allowed_input,
+            Ok(AdvisorVerdict::Deny {
+                advisor_rule: Some("platform::audit".to_owned()),
+            }),
+        ),
+        (
+            &allowed_input,
+            Ok(AdvisorVerdict::RequireApproval {
+                hold: AdvisorHold {
+                    rule: RuleId::parse("platform::audit").unwrap(),
+                    category: None,
+                },
+            }),
+        ),
+        (
+            &held_input,
+            Ok(AdvisorVerdict::RequireApproval {
+                hold: AdvisorHold {
+                    rule: RuleId::parse("billing::large-refund").unwrap(),
+                    category: None,
+                },
+            }),
+        ),
+    ] {
+        let mut stub = StubAdvisor::new(response.map(|verdict| AdvisorReply {
+            verdict,
+            elapsed: Duration::ZERO,
+        }));
+        let decision = compose_with_advisor(
+            input,
+            evaluate(&store, input),
+            Some((&mut stub, AdvisorPlacement::LocalHost)),
+        );
+        assert!(matches!(
+            decision,
+            ComposedDecision::Deny {
+                source: DenySource::Advisor,
+                reason: Reason::PolicyError,
+                cedar_denial: None,
+                advisor_rule: None
+            }
+        ));
+    }
 
     // 7. Advisor unavailable -> HTTP 503 + Retry-After, NEVER Allow (`POL-018`).
     let mut opa_down = StubAdvisor::new(Err(AdvisorError::Unavailable));

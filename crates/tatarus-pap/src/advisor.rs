@@ -14,8 +14,8 @@
 //!    allows and the advisor denies, the final decision is `Deny`.
 //! 4. **Strict deadlines and fail-closed `503` on outage (`POL-018`, `POL-033`):**
 //!    local-host advisors have a 5 ms deadline; remote advisors have a deadline
-//!    at most 50 ms. An unreachable, slow, or malformed advisor produces
-//!    HTTP `503` with `Retry-After` and NEVER an allow.
+//!    at most 50 ms. An unreachable or late advisor produces HTTP `503` with
+//!    `Retry-After`. An unusable answer yields a `policy_error` denial (`POL-035`).
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -248,6 +248,21 @@ pub enum AdvisorVerdict {
     },
 }
 
+impl AdvisorVerdict {
+    fn claims_cedar_rule(&self, cedar_holds: Option<&Holds>) -> bool {
+        let rule = match self {
+            Self::Deny {
+                advisor_rule: Some(rule),
+            } => rule.as_str(),
+            Self::RequireApproval { hold } => hold.rule.as_str(),
+            Self::Allow | Self::Deny { advisor_rule: None } => return false,
+        };
+        rule.starts_with("platform::")
+            || cedar_holds
+                .is_some_and(|holds| holds.iter().any(|hold| hold.rule().as_str() == rule))
+    }
+}
+
 /// Response from a [`PolicyAdvisorPort`] including measured call latency so
 /// deadline enforcement is testable without ambient wall clocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,7 +352,7 @@ pub enum ComposedDecision {
         /// Additional hold emitted by the advisor (if any).
         advisor_hold: Option<AdvisorHold>,
     },
-    /// Advisor unavailable, slow past deadline, or malformed (`POL-018`): HTTP 503
+    /// Advisor unavailable or slow past deadline (`POL-018`): HTTP 503
     /// with `Retry-After`, NEVER allow.
     Outage(AdvisorOutage),
 }
@@ -354,8 +369,9 @@ pub enum ComposedDecision {
 /// - If Cedar returned `Allow(permit)` or `RequireApproval(holds)` and an
 ///   advisor is configured: sends [`AdvisorRequest::from_decision_input`]
 ///   with `placement.deadline()`.
-///   - Advisor error or `reply.elapsed > placement.deadline()` -> `Outage`
+///   - Transport failure or `reply.elapsed > placement.deadline()` -> `Outage`
 ///     (HTTP `503` + `Retry-After`, NEVER allow — `POL-018`, `POL-033`).
+///   - Malformed replies and claims on platform or Cedar hold rule IDs -> `PolicyError`.
 ///   - Advisor `Deny` -> `Deny` (`POL-009`, `POL-015`, `POL-023`).
 ///   - Advisor `RequireApproval` -> `RequireApproval` (`POL-030`).
 ///   - Advisor `Allow` -> keeps Cedar's exact `Allow(permit)` or
@@ -400,18 +416,27 @@ pub fn compose_with_advisor(
     // 3. Consult advisor with identical DecisionInput over fixed contract (`POL-029`).
     let deadline = placement.deadline();
     let request = AdvisorRequest::from_decision_input(input);
-    let reply = match port.advise(&request, deadline) {
-        Ok(r) if r.elapsed <= deadline => r,
-        Ok(_) => {
+    let reply = port.advise(&request, deadline).and_then(|reply| {
+        if reply.elapsed > deadline {
             let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
-            return ComposedDecision::Outage(AdvisorOutage {
-                http_status: 503,
-                retry_after_secs: DEFAULT_ADVISOR_RETRY_AFTER_SECS,
-                reason: Reason::DependencyUnavailable,
-                detail: AdvisorError::Timeout { deadline_ms },
-            });
+            Err(AdvisorError::Timeout { deadline_ms })
+        } else if reply.verdict.claims_cedar_rule(cedar_holds.as_ref()) {
+            Err(AdvisorError::MalformedReply)
+        } else {
+            Ok(reply)
         }
-        Err(detail) => {
+    });
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(AdvisorError::MalformedReply) => {
+            return ComposedDecision::Deny {
+                source: DenySource::Advisor,
+                reason: Reason::PolicyError,
+                cedar_denial: None,
+                advisor_rule: None,
+            };
+        }
+        Err(detail @ (AdvisorError::Unavailable | AdvisorError::Timeout { .. })) => {
             return ComposedDecision::Outage(AdvisorOutage {
                 http_status: 503,
                 retry_after_secs: DEFAULT_ADVISOR_RETRY_AFTER_SECS,
