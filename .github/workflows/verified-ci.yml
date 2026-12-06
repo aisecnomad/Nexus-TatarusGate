@@ -346,6 +346,13 @@ jobs:
           cargo test --locked -p tatarus-exchange-proof --test exchange -- --exact --ignored postgres::durable_nonce_consumption \
             | tee "$RUNNER_TEMP/exchange-proof-postgres.log"
           grep -Fx 'test postgres::durable_nonce_consumption ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
+      - name: Authenticate the native replay client and wait for PostgreSQL replication
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p tatarus-postgres-replay --test postgres -- --exact --ignored native_postgres_exchange \
+            | tee "$RUNNER_TEMP/native-postgres-replay.log"
+          grep -Fx 'test native_postgres_exchange ... ok' "$RUNNER_TEMP/native-postgres-replay.log"
 
   controller:
     name: Go differential verifiers (vet, race tests, package boundary)

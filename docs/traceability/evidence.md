@@ -400,7 +400,7 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** Sixteen concurrent verifications of one signed proof share a nonce store and only one succeeds. A fresh proof succeeds. An unavailable store, expired proof and clock rollback during the store write all cause refusal. A separate required PostgreSQL CI drill checks durable replay.
+**Shows.** Sixteen concurrent verifications of one signed proof share a nonce store and only one succeeds. A fresh proof succeeds. An unavailable store, expired proof and clock rollback during the store write all cause refusal. A separate required PostgreSQL CI drill checks durable replay. Sixteen concurrent verifications of one signed proof share a nonce store and only one succeeds. A fresh proof succeeds. An unavailable store, expired proof and clock rollback during the store write all cause refusal. The required native_postgres_exchange CI drill races two TLS-authenticated sessions, confirms the nonce on two real synchronous standbys, and refuses a blocked write, loss of quorum, and reuse after a primary restart.
 
 **Does not show.** The named tests use an in-process store. The three-zone production Token Service and its fenced database failover still require a deployed run.
 
