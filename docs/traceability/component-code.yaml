@@ -80,12 +80,14 @@ components:
     level: library
     crates:
     - tatarus-wal
+    - tatarus-dispatch-record
     elsewhere:
     - branch: claude/zealous-bardeen-biriqv
       crates:
       - tatarus-receipt
-    note: Framed log, signed statements, replica server, quorum client and reconciliation. Receipts as
-      the specification defines them (two layers, chain) are on the other branch.
+    note: Framed log, signed statements, replica server, quorum client, reconciliation, and the dispatch-boundary
+      recorder (intent durable before forward payload release, outcome after). Receipts as the specification
+      defines them (two layers, chain) are on the other branch.
   audit-ledger:
     level: library
     crates:

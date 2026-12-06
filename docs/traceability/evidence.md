@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 82 of 3,889 requirements have an entry (71 of 2,757 security-critical): 1 full and 81 partial, over 134 named tests.
+Branch `claude/confident-mayer-zdjd86`. 83 of 3,889 requirements have an entry (72 of 2,757 security-critical): 1 full and 82 partial, over 143 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 82 of 3,889 requirements have an entry (
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 8 |
+| Roadmap | RMP | 171 | 0 | 9 |
 
 ## The entries
 
@@ -1028,6 +1028,25 @@ Tests:
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 - `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
 - `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
+
+### RMP-035: Phase 1 delivers the Receipt WAL with dispatch intents and outcomes
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The dispatch boundary releases a `tatarus_pep::Forward` payload only after a signed `DispatchIntent` (binding the forward's operation ID, high-impact flag, and SHA-256 of the exact payload bytes) is acknowledged by a Receipt WAL quorum, and records the matching `DispatchOutcome` afterwards (including committed-and-withheld, not-sent, and unknown endings). Over three real loopback mTLS `tatarus-wal` replicas on disk, an auditor reads the intent, mint, and outcome records back, verifies them under pinned trust roots, and `tatarus_wal::reconcile()` reports zero findings. Stopping two of three replicas, quorum shortfall, deadline expiry, evaluation key custody on high-impact calls, expired keys, or invalid call deadlines refuse dispatch with a typed refusal (`503 record_unavailable`, `evaluation_key_custody`, or `policy_error`) without releasing the payload; failed outcome writes surface as `IntentWithoutOutcome` in reconciliation until a byte-identical retry on the same node succeeds.
+
+**Does not show.** A deployed Phase 1 gateway process wiring `DispatchRecorder` into agentgateway or Envoy live traffic, three-zone physical WAL deployment, or continuous production reconciliation.
+
+Tests:
+- `tatarus-dispatch-record::dispatch_record::high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile`
+- `tatarus-dispatch-record::dispatch_record::wal_unavailable_refuses_with_503_record_unavailable_and_never_dispatches`
+- `tatarus-dispatch-record::dispatch_record::wal_quorum_shortfall_refuses_dispatch_and_close_record_clears_minority_intent`
+- `tatarus-dispatch-record::dispatch_record::wal_deadline_exceeded_refuses_before_dispatch`
+- `tatarus-dispatch-record::dispatch_record::evaluation_key_custody_refuses_high_impact_intent_without_touching_wal`
+- `tatarus-dispatch-record::dispatch_record::withheld_response_on_committed_action_records_both_committed_and_withheld`
+- `tatarus-dispatch-record::dispatch_record::outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_it_and_rejects_other_node`
+- `tatarus-dispatch-record::dispatch_record::state_changing_or_high_impact_policy_skips_harmless_and_records_external_models`
+- `tatarus-dispatch-record::mtls_quorum_e2e::real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_on_quorum_loss`
 
 ### RMP-036: Phase 1 delivers the Audit Ledger and checkpoints
 
