@@ -2028,6 +2028,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-node-state"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-revocation",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-pep"
 version = "0.1.0"
 dependencies = [
