@@ -31,7 +31,7 @@ mod verify;
 pub use claims::DelegationClaims;
 pub use error::TokenError;
 pub use exchange::{ExchangedToken, TokenExchange};
-pub use mint::{MintRequest, MintedToken, TokenMint};
+pub use mint::{MintedToken, TokenMint};
 pub use record::{ExchangeRecord, MintRecord, TxnEvent};
 pub use verify::{TokenVerifier, VerifiedToken};
 
@@ -40,34 +40,14 @@ mod tests {
     use std::time::Duration;
 
     use tatarus_core::{
-        KeyId, ManualClock, Namespace, ResourceUri, StateIsolation, Subject,
+        KeyId, ManualClock, ResourceUri, StateIsolation, Subject,
         UnixMillis, UserHandle,
     };
     use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 
-    use crate::{MintRequest, TokenExchange, TokenMint, TokenVerifier};
+    use crate::{TokenExchange, TokenMint, TokenVerifier};
 
     const ISSUER: &str = "tatarus-test";
-
-    fn mint_req(
-        sub: Subject,
-        aud: ResourceUri,
-        ns: Namespace,
-        presenter_key: KeyId,
-        hops: u8,
-        state_isolation: StateIsolation,
-        lifetime_secs: u16,
-    ) -> MintRequest {
-        MintRequest {
-            sub,
-            aud,
-            ns,
-            presenter_key,
-            hops,
-            state_isolation,
-            lifetime_secs,
-        }
-    }
 
     fn clock_at(epoch_secs: i64) -> ManualClock {
         ManualClock::new(UnixMillis::from_secs(epoch_secs))
@@ -81,10 +61,6 @@ mod tests {
         ResourceUri::parse("https://api.example.com/v1").unwrap()
     }
 
-    fn test_namespace() -> Namespace {
-        Namespace::parse("acme").unwrap()
-    }
-
     fn test_key_id() -> KeyId {
         KeyId::parse("presenter-key-thumbprint-01").unwrap()
     }
@@ -96,103 +72,136 @@ mod tests {
     // ── mint ────────────────────────────────────────────────────────
 
     #[test]
-    fn mint_produces_a_valid_token() {
+    fn mint_root_produces_a_valid_token() {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let result = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                3,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
-        assert!(!result.compact.is_empty());
-        assert_eq!(result.claims.iss(), ISSUER);
-        assert_eq!(*result.claims.sub(), test_subject());
-        assert_eq!(*result.claims.aud(), test_resource());
-        assert_eq!(result.claims.hops_remaining(), 3);
-        assert_eq!(result.claims.state_isolation(), StateIsolation::PerRequest);
-        assert_eq!(result.claims.lifetime_secs(), 30);
-        assert_eq!(result.record.hop_remaining, 3);
+        assert!(!result.compact().is_empty());
+        assert_eq!(result.claims().iss(), ISSUER);
+        assert_eq!(*result.claims().sub(), test_subject());
+        assert_eq!(*result.claims().aud(), test_resource());
+        assert_eq!(result.claims().hop_remaining(), 3);
+        assert_eq!(result.claims().state_isolation(), StateIsolation::PerRequest);
+        assert_eq!(result.claims().lifetime_secs(), 60);
+        assert_eq!(result.record().hop_remaining, 3);
     }
 
     #[test]
-    fn mint_rejects_excessive_hop_budget() {
+    fn mint_root_uses_full_hop_budget() {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
 
-        let err = mint
-            .mint(mint_req(
+        let mint = TokenMint::new(ISSUER, &key, &clock);
+        let a = mint
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
+                StateIsolation::PerRequest,
+            )
+            .unwrap();
+
+        assert_eq!(a.claims().hop_remaining(), 3);
+    }
+
+    #[test]
+    fn mint_renewal_reuses_txn() {
+        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let clock = clock_at(1_700_000_000);
+
+        let mint = TokenMint::new(ISSUER, &key, &clock);
+        let root = mint
+            .mint_root(
+                test_subject(),
+                test_resource(),
+                test_key_id(),
+                StateIsolation::PerRequest,
+            )
+            .unwrap();
+
+        let original_txn = root.claims().txn().clone();
+
+        let renewal = mint
+            .mint_renewal(
+                test_subject(),
+                test_resource(),
+                test_key_id(),
+                StateIsolation::PerRequest,
+                original_txn.clone(),
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(*renewal.claims().txn(), original_txn);
+    }
+
+    #[test]
+    fn mint_renewal_rejects_hops_over_ceiling() {
+        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let clock = clock_at(1_700_000_000);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
+
+        let root = mint
+            .mint_root(
+                test_subject(),
+                test_resource(),
+                test_key_id(),
+                StateIsolation::PerRequest,
+            )
+            .unwrap();
+
+        let err = mint
+            .mint_renewal(
+                test_subject(),
+                test_resource(),
+                test_key_id(),
+                StateIsolation::PerRequest,
+                root.claims().txn().clone(),
                 4,
-                StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap_err();
 
         assert!(
-            format!("{err}").contains("hop budget"),
-            "expected hop-budget error, got: {err}"
+            format!("{err}").contains("HOPS_CEILING"),
+            "expected hop ceiling error, got: {err}"
         );
     }
 
     #[test]
-    fn mint_rejects_zero_lifetime() {
+    fn two_mints_produce_different_tokens() {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
 
-        let err = mint
-            .mint(mint_req(
+        let mint = TokenMint::new(ISSUER, &key, &clock);
+        let a = mint
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                1,
                 StateIsolation::PerRequest,
-                0,
-                ))
-            .unwrap_err();
-
-        assert!(
-            format!("{err}").contains("lifetime"),
-            "expected lifetime error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn mint_rejects_lifetime_over_60_seconds() {
-        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-        let clock = clock_at(1_700_000_000);
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
-
-        let err = mint
-            .mint(mint_req(
+            )
+            .unwrap();
+        let b = mint
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                1,
                 StateIsolation::PerRequest,
-                61,
-                ))
-            .unwrap_err();
+            )
+            .unwrap();
 
-        assert!(
-            format!("{err}").contains("lifetime"),
-            "expected lifetime error, got: {err}"
-        );
+        assert_ne!(a.claims().jti(), b.claims().jti());
+        assert_ne!(a.claims().txn(), b.claims().txn());
     }
 
     // ── verify ──────────────────────────────────────────────────────
@@ -202,23 +211,20 @@ mod tests {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                2,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let verified = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &test_key_id(),
@@ -226,7 +232,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(verified.claims().iss(), ISSUER);
-        assert_eq!(verified.claims().hops_remaining(), 2);
+        assert_eq!(verified.claims().hop_remaining(), 3);
     }
 
     #[test]
@@ -234,25 +240,22 @@ mod tests {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                1,
                 StateIsolation::PerRequest,
-                10,
-                ))
+            )
             .unwrap();
 
-        clock.advance(Duration::from_secs(20));
+        clock.advance(Duration::from_secs(70));
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let err = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &test_key_id(),
@@ -270,23 +273,20 @@ mod tests {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                1,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
-        let verifier = TokenVerifier::new("wrong-issuer".into(), &clock);
+        let verifier = TokenVerifier::new("wrong-issuer", &clock);
         let err = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &test_key_id(),
@@ -304,26 +304,23 @@ mod tests {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                1,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
         let wrong_resource =
             ResourceUri::parse("https://other.example.com/v2").unwrap();
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let err = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &wrong_resource,
                 &test_key_id(),
@@ -341,25 +338,22 @@ mod tests {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                1,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
         let wrong_key = KeyId::parse("wrong-presenter-key").unwrap();
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let err = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &wrong_key,
@@ -378,23 +372,20 @@ mod tests {
         let other_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                1,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let err = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &other_key.public_key(),
                 &test_resource(),
                 &test_key_id(),
@@ -412,24 +403,21 @@ mod tests {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let future_clock = clock_at(1_700_001_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &future_clock);
+        let mint = TokenMint::new(ISSUER, &key, &future_clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                1,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
         let past_clock = clock_at(1_700_000_000);
-        let verifier = TokenVerifier::new(ISSUER.into(), &past_clock);
+        let verifier = TokenVerifier::new(ISSUER, &past_clock);
         let err = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &test_key_id(),
@@ -445,51 +433,135 @@ mod tests {
     // ── exchange ────────────────────────────────────────────────────
 
     #[test]
-    fn exchange_produces_a_narrower_child() {
+    fn agentic_exchange_decrements_hop() {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                3,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let parent = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &test_key_id(),
             )
             .unwrap();
 
-        let exchange = TokenExchange::new(&key, &clock);
-        let child_sub = test_subject();
+        let exchange = TokenExchange::new(ISSUER, &key, &clock);
         let exchanged = exchange
             .exchange(
                 &parent,
-                child_sub,
+                test_subject(),
                 &test_resource(),
-                &child_key_id(),
-                20,
+                child_key_id(),
+                true,
+                StateIsolation::PerRequest,
             )
             .unwrap();
 
-        assert_eq!(exchanged.claims.hops_remaining(), 2);
-        assert_eq!(*exchanged.claims.cnf_jkt(), child_key_id());
-        assert_eq!(*exchanged.claims.aud(), test_resource());
-        assert!(exchanged.claims.lifetime_secs() <= 30);
-        assert_eq!(exchanged.record.child_hop_remaining, 2);
-        assert!(exchanged.record.agentic);
+        assert_eq!(exchanged.claims().hop_remaining(), 2);
+        assert_eq!(*exchanged.claims().cnf_jkt(), child_key_id());
+        assert_eq!(*exchanged.claims().aud(), test_resource());
+        assert!(exchanged.claims().lifetime_secs() <= 60);
+        assert_eq!(exchanged.record().child_hop_remaining, 2);
+        assert!(exchanged.record().agentic);
+    }
+
+    #[test]
+    fn non_agentic_exchange_preserves_hop() {
+        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let clock = clock_at(1_700_000_000);
+
+        let mint = TokenMint::new(ISSUER, &key, &clock);
+        let minted = mint
+            .mint_root(
+                test_subject(),
+                test_resource(),
+                test_key_id(),
+                StateIsolation::PerRequest,
+            )
+            .unwrap();
+
+        let verifier = TokenVerifier::new(ISSUER, &clock);
+        let parent = verifier
+            .verify(
+                minted.compact(),
+                &key.public_key(),
+                &test_resource(),
+                &test_key_id(),
+            )
+            .unwrap();
+
+        let exchange = TokenExchange::new(ISSUER, &key, &clock);
+        let exchanged = exchange
+            .exchange(
+                &parent,
+                test_subject(),
+                &test_resource(),
+                child_key_id(),
+                false,
+                StateIsolation::PerRequest,
+            )
+            .unwrap();
+
+        assert_eq!(exchanged.claims().hop_remaining(), 3);
+        assert!(!exchanged.record().agentic);
+    }
+
+    #[test]
+    fn exchange_sets_act_claim() {
+        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let clock = clock_at(1_700_000_000);
+
+        let mint = TokenMint::new(ISSUER, &key, &clock);
+        let minted = mint
+            .mint_root(
+                test_subject(),
+                test_resource(),
+                test_key_id(),
+                StateIsolation::PerRequest,
+            )
+            .unwrap();
+
+        assert!(minted.claims().act_sub().is_none());
+
+        let verifier = TokenVerifier::new(ISSUER, &clock);
+        let parent = verifier
+            .verify(
+                minted.compact(),
+                &key.public_key(),
+                &test_resource(),
+                &test_key_id(),
+            )
+            .unwrap();
+
+        let requester = Subject::User(UserHandle::from_bytes([0x02; 8]));
+        let exchange = TokenExchange::new(ISSUER, &key, &clock);
+        let exchanged = exchange
+            .exchange(
+                &parent,
+                requester.clone(),
+                &test_resource(),
+                child_key_id(),
+                true,
+                StateIsolation::PerRequest,
+            )
+            .unwrap();
+
+        assert_eq!(
+            *exchanged.claims().act_sub().unwrap(),
+            requester,
+        );
     }
 
     #[test]
@@ -497,96 +569,194 @@ mod tests {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                2,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let parent = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &test_key_id(),
             )
             .unwrap();
 
-        let exchange = TokenExchange::new(&key, &clock);
+        let exchange = TokenExchange::new(ISSUER, &key, &clock);
         let exchanged = exchange
             .exchange(
                 &parent,
                 test_subject(),
                 &test_resource(),
-                &child_key_id(),
-                20,
+                child_key_id(),
+                true,
+                StateIsolation::PerRequest,
             )
             .unwrap();
 
         let child_verified = verifier
             .verify(
-                &exchanged.compact,
+                exchanged.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &child_key_id(),
             )
             .unwrap();
 
-        assert_eq!(child_verified.claims().hops_remaining(), 1);
+        assert_eq!(child_verified.claims().hop_remaining(), 2);
         assert_eq!(*child_verified.claims().cnf_jkt(), child_key_id());
     }
 
     #[test]
-    fn exchange_rejects_no_hops_remaining() {
+    fn zero_hops_refuses_agentic_exchange() {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
-        let minted = mint
-            .mint(mint_req(
+        let mint = TokenMint::new(ISSUER, &key, &clock);
+        let root = mint
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                0,
                 StateIsolation::PerRequest,
-                30,
-                ))
-            .unwrap();
-
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
-        let parent = verifier
-            .verify(
-                &minted.compact,
-                &key.public_key(),
-                &test_resource(),
-                &test_key_id(),
             )
             .unwrap();
 
-        let exchange = TokenExchange::new(&key, &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
+        let exchange = TokenExchange::new(ISSUER, &key, &clock);
+
+        let mut current_compact = root.into_compact();
+        let mut current_key = test_key_id();
+
+        for i in 0..3u8 {
+            let v = verifier
+                .verify(
+                    &current_compact,
+                    &key.public_key(),
+                    &test_resource(),
+                    &current_key,
+                )
+                .unwrap();
+            let new_key =
+                KeyId::parse(&format!("hop-{}-key", i + 1)).unwrap();
+            let ex = exchange
+                .exchange(
+                    &v,
+                    test_subject(),
+                    &test_resource(),
+                    new_key.clone(),
+                    true,
+                    StateIsolation::PerRequest,
+                )
+                .unwrap();
+            current_compact = ex.into_compact();
+            current_key = new_key;
+        }
+
+        let final_v = verifier
+            .verify(
+                &current_compact,
+                &key.public_key(),
+                &test_resource(),
+                &current_key,
+            )
+            .unwrap();
+
+        assert_eq!(final_v.claims().hop_remaining(), 0);
+
         let err = exchange
             .exchange(
-                &parent,
+                &final_v,
                 test_subject(),
                 &test_resource(),
-                &child_key_id(),
-                20,
+                KeyId::parse("too-far").unwrap(),
+                true,
+                StateIsolation::PerRequest,
             )
             .unwrap_err();
 
         assert!(
             format!("{err}").contains("hop"),
-            "expected no-hops error, got: {err}"
+            "agentic exchange at zero hops should fail, got: {err}"
         );
+    }
+
+    #[test]
+    fn zero_hops_allows_non_agentic_exchange() {
+        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let clock = clock_at(1_700_000_000);
+
+        let mint = TokenMint::new(ISSUER, &key, &clock);
+        let root = mint
+            .mint_root(
+                test_subject(),
+                test_resource(),
+                test_key_id(),
+                StateIsolation::PerRequest,
+            )
+            .unwrap();
+
+        let verifier = TokenVerifier::new(ISSUER, &clock);
+        let exchange = TokenExchange::new(ISSUER, &key, &clock);
+
+        let mut current_compact = root.into_compact();
+        let mut current_key = test_key_id();
+
+        for i in 0..3u8 {
+            let v = verifier
+                .verify(
+                    &current_compact,
+                    &key.public_key(),
+                    &test_resource(),
+                    &current_key,
+                )
+                .unwrap();
+            let new_key =
+                KeyId::parse(&format!("hop-{}-key", i + 1)).unwrap();
+            let ex = exchange
+                .exchange(
+                    &v,
+                    test_subject(),
+                    &test_resource(),
+                    new_key.clone(),
+                    true,
+                    StateIsolation::PerRequest,
+                )
+                .unwrap();
+            current_compact = ex.into_compact();
+            current_key = new_key;
+        }
+
+        let final_v = verifier
+            .verify(
+                &current_compact,
+                &key.public_key(),
+                &test_resource(),
+                &current_key,
+            )
+            .unwrap();
+
+        assert_eq!(final_v.claims().hop_remaining(), 0);
+
+        let result = exchange
+            .exchange(
+                &final_v,
+                test_subject(),
+                &test_resource(),
+                KeyId::parse("non-agentic-key").unwrap(),
+                false,
+                StateIsolation::PerRequest,
+            )
+            .unwrap();
+
+        assert_eq!(result.claims().hop_remaining(), 0);
     }
 
     #[test]
@@ -594,23 +764,20 @@ mod tests {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                2,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let parent = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &test_key_id(),
@@ -619,14 +786,15 @@ mod tests {
 
         let wrong_aud =
             ResourceUri::parse("https://other.example.com/v2").unwrap();
-        let exchange = TokenExchange::new(&key, &clock);
+        let exchange = TokenExchange::new(ISSUER, &key, &clock);
         let err = exchange
             .exchange(
                 &parent,
                 test_subject(),
                 &wrong_aud,
-                &child_key_id(),
-                20,
+                child_key_id(),
+                true,
+                StateIsolation::PerRequest,
             )
             .unwrap_err();
 
@@ -637,50 +805,48 @@ mod tests {
     }
 
     #[test]
-    fn exchange_caps_child_lifetime_to_parent_remaining() {
+    fn exchange_narrows_expiry() {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                2,
                 StateIsolation::PerRequest,
-                20,
-                ))
+            )
             .unwrap();
 
-        clock.advance(Duration::from_secs(10));
+        clock.advance(Duration::from_secs(30));
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let parent = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &test_key_id(),
             )
             .unwrap();
 
-        let exchange = TokenExchange::new(&key, &clock);
+        let exchange = TokenExchange::new(ISSUER, &key, &clock);
         let exchanged = exchange
             .exchange(
                 &parent,
                 test_subject(),
                 &test_resource(),
-                &child_key_id(),
-                60,
+                child_key_id(),
+                true,
+                StateIsolation::PerRequest,
             )
             .unwrap();
 
         assert!(
-            exchanged.claims.lifetime_secs() <= 10,
-            "child lifetime {} should be capped at parent's remaining ~10s",
-            exchanged.claims.lifetime_secs()
+            exchanged.claims().lifetime_secs() <= 30,
+            "child lifetime {} should be capped at parent's remaining ~30s",
+            exchanged.claims().lifetime_secs()
         );
     }
 
@@ -689,39 +855,37 @@ mod tests {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                2,
                 StateIsolation::PerRequest,
-                10,
-                ))
+            )
             .unwrap();
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let parent = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &test_key_id(),
             )
             .unwrap();
 
-        clock.advance(Duration::from_secs(15));
+        clock.advance(Duration::from_secs(70));
 
-        let exchange = TokenExchange::new(&key, &clock);
+        let exchange = TokenExchange::new(ISSUER, &key, &clock);
         let err = exchange
             .exchange(
                 &parent,
                 test_subject(),
                 &test_resource(),
-                &child_key_id(),
-                5,
+                child_key_id(),
+                true,
+                StateIsolation::PerRequest,
             )
             .unwrap_err();
 
@@ -734,27 +898,24 @@ mod tests {
     // ── three-hop chain ─────────────────────────────────────────────
 
     #[test]
-    fn three_hop_chain_works_and_fourth_is_refused() {
+    fn three_hop_agentic_chain_works_and_fourth_is_refused() {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let root = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                3,
                 StateIsolation::PerRequest,
-                60,
-                ))
+            )
             .unwrap();
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
-        let exchange = TokenExchange::new(&key, &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
+        let exchange = TokenExchange::new(ISSUER, &key, &clock);
 
-        let mut current_compact = root.compact;
+        let mut current_compact = root.into_compact();
         let mut current_presenter = test_key_id();
 
         for hop in 0..3u8 {
@@ -775,13 +936,14 @@ mod tests {
                     &verified,
                     test_subject(),
                     &test_resource(),
-                    &new_presenter,
-                    30,
+                    new_presenter.clone(),
+                    true,
+                    StateIsolation::PerRequest,
                 )
                 .unwrap();
 
-            assert_eq!(exchanged.claims.hops_remaining(), 2 - hop);
-            current_compact = exchanged.compact;
+            assert_eq!(exchanged.claims().hop_remaining(), 2 - hop);
+            current_compact = exchanged.into_compact();
             current_presenter = new_presenter;
         }
 
@@ -794,21 +956,22 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(final_verified.claims().hops_remaining(), 0);
+        assert_eq!(final_verified.claims().hop_remaining(), 0);
 
         let err = exchange
             .exchange(
                 &final_verified,
                 test_subject(),
                 &test_resource(),
-                &KeyId::parse("too-far").unwrap(),
-                10,
+                KeyId::parse("too-far").unwrap(),
+                true,
+                StateIsolation::PerRequest,
             )
             .unwrap_err();
 
         assert!(
             format!("{err}").contains("hop"),
-            "fourth exchange should fail, got: {err}"
+            "fourth agentic exchange should fail, got: {err}"
         );
     }
 
@@ -819,44 +982,42 @@ mod tests {
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                2,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let parent = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &test_key_id(),
             )
             .unwrap();
 
-        let exchange = TokenExchange::new(&key, &clock);
+        let exchange = TokenExchange::new(ISSUER, &key, &clock);
         let exchanged = exchange
             .exchange(
                 &parent,
                 test_subject(),
                 &test_resource(),
-                &child_key_id(),
-                20,
+                child_key_id(),
+                true,
+                StateIsolation::PerRequest,
             )
             .unwrap();
 
-        assert_eq!(exchanged.claims.txn(), parent.claims().txn());
-        assert_eq!(exchanged.claims.iss(), parent.claims().iss());
-        assert_eq!(exchanged.claims.sub(), parent.claims().sub());
-        assert_ne!(exchanged.claims.jti(), parent.claims().jti());
+        assert_eq!(exchanged.claims().txn(), parent.claims().txn());
+        assert_eq!(exchanged.claims().iss(), parent.claims().iss());
+        assert_eq!(exchanged.claims().sub(), parent.claims().sub());
+        assert_ne!(exchanged.claims().jti(), parent.claims().jti());
     }
 
     #[test]
@@ -864,55 +1025,53 @@ mod tests {
         let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                1,
                 StateIsolation::SingleUser,
-                45,
-                ))
+            )
             .unwrap();
 
-        let verifier = TokenVerifier::new(ISSUER.into(), &clock);
+        let verifier = TokenVerifier::new(ISSUER, &clock);
         let verified = verifier
             .verify(
-                &minted.compact,
+                minted.compact(),
                 &key.public_key(),
                 &test_resource(),
                 &test_key_id(),
             )
             .unwrap();
 
-        assert_eq!(verified.claims().state_isolation(), StateIsolation::SingleUser);
+        assert_eq!(
+            verified.claims().state_isolation(),
+            StateIsolation::SingleUser,
+        );
     }
 
     #[test]
     fn claims_is_expired_respects_millisecond_clock() {
-        let claims_exp_secs = 1_700_000_030i64;
         let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
         let clock = clock_at(1_700_000_000);
 
-        let mint = TokenMint::new(ISSUER.into(), &key, &clock);
+        let mint = TokenMint::new(ISSUER, &key, &clock);
         let minted = mint
-            .mint(mint_req(
+            .mint_root(
                 test_subject(),
                 test_resource(),
-                test_namespace(),
                 test_key_id(),
-                1,
                 StateIsolation::PerRequest,
-                30,
-                ))
+            )
             .unwrap();
 
+        let claims_exp_secs = minted.claims().exp();
+
         let just_before = UnixMillis(claims_exp_secs * 1000 - 1);
-        assert!(!minted.claims.is_expired(&just_before));
+        assert!(!minted.claims().is_expired(&just_before));
 
         let at_expiry = UnixMillis(claims_exp_secs * 1000);
-        assert!(minted.claims.is_expired(&at_expiry));
+        assert!(minted.claims().is_expired(&at_expiry));
     }
 }
