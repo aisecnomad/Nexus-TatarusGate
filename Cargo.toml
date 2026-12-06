@@ -36,6 +36,8 @@ tatarus-vault = { path = "crates/tatarus-vault", version = "0.1.0" }
 tatarus-policy = { path = "crates/tatarus-policy", version = "0.1.0" }
 tatarus-bundle = { path = "crates/tatarus-bundle", version = "0.1.0" }
 tatarus-global-revocation = { path = "crates/tatarus-global-revocation", version = "0.1.0" }
+tatarus-provenance = { path = "crates/tatarus-provenance", version = "0.1.0" }
+tatarus-totals = { path = "crates/tatarus-totals", version = "0.1.0" }
 
 # Third-party crates: serialisation.
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }

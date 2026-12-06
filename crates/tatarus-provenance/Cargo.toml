@@ -1,0 +1,21 @@
+[package]
+name = "tatarus-provenance"
+description = "Release provenance: SLSA-style build attestations for TatarusGate artifacts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

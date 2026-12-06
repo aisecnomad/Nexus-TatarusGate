@@ -2074,6 +2074,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-provenance"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-registry"
 version = "0.1.0"
 dependencies = [
@@ -2130,6 +2142,17 @@ dependencies = [
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-totals"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
  "thiserror",
 ]
 

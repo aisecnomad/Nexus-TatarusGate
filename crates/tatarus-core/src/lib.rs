@@ -26,6 +26,7 @@ mod action;
 mod custody;
 mod digest;
 mod ids;
+mod isolation;
 pub mod limits;
 mod mode;
 mod outcome;
@@ -38,6 +39,7 @@ mod zone;
 
 pub use action::{ActionClass, ActionClasses, AutonomyLevel, Effect, TrustTier};
 pub use custody::KeyCustody;
+pub use isolation::StateIsolation;
 pub use digest::{DigestParseError, Sha256Digest};
 pub use ids::{
     BackendName, GroupName, IdError, Jti, KeyId, Namespace, OperationId, PersonId, PodUid,

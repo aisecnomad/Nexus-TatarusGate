@@ -103,7 +103,7 @@ mod canary_tests {
                 candidate_count = candidate_count.saturating_add(1);
             }
         }
-        #[expect(clippy::cast_possible_truncation)]
+        #[expect(clippy::cast_precision_loss)]
         let rate = candidate_count as f64 / total as f64;
         assert!(
             (0.35..=0.65).contains(&rate),
