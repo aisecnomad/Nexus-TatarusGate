@@ -26,7 +26,23 @@ cargo test --release -p tatarus-policy --test latency -- --ignored --nocapture
 - `TATARUS_POLICY_GATE=all` also gates the large bundle.
 - The test is ignored in an ordinary `cargo test`, because a debug build or a busy runner gives a meaningless time. Two other tests in the same file do run every time. They check that each timed request still gets the decision its name states, and that each timed denial comes from a rule and not from an early error.
 
-### The run
+### Native Cedar request construction, 6 December 2026
+
+The previous evaluator converted every verified field to JSON and cloned the whole context for each approval pass. The new evaluator borrows the decision input and constructs fixed fields with Cedar's typed API. Cedar still parses the two argument records without schema coercion and validates the complete request against the action schema on each pass.
+
+Both release binaries used Rust 1.100.0, thin LTO and Cedar 4.15.0 on a shared AMD EPYC 9V74 runner with a four-CPU quota. The baseline used `d3f64af6268220779deb14d011fee5a853c03df9`. The benchmark and policy bundles were identical. Run the command above on each revision with the same CPU affinity. Each of the 24 lines used 2,000 untimed warmups and 20,000 timed decisions. The baseline ran first. Times are microseconds per decision.
+
+| Bundle and decision | Previous p50 | New p50 | Previous p99 | New p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Small, read allowed | 66.2 | 49.5 | 133.5 | 120.3 |
+| Typical, read allowed | 127.6 | 107.5 | 339.3 | 214.9 |
+| Typical, typed refund allowed | 151.8 | 129.8 | 362.5 | 269.0 |
+| Typical, refund held for approval | 294.8 | 239.0 | 611.4 | 359.5 |
+| Typical, cross-namespace read allowed | 175.1 | 157.1 | 344.8 | 360.0 |
+
+Median latency fell on all 24 lines. Fifteen of the 16 gated p99 readings fell in this pair. The cross-namespace read rose, and the six shorter trials with interleaved revisions also gave mixed tail results. **Both full runs exceeded the 100 µs p99 budget on all 16 gated lines.** The eight large-bundle results are diagnostic. The Phase 2 gate remains open.
+
+### Initial run
 
 | | |
 |---|---|
