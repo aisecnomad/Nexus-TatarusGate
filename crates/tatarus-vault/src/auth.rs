@@ -40,16 +40,48 @@ pub enum SecretRefError {
 /// Strict, path-traversal-safe reference to a credential stored in an external
 /// vault (`ARCH-071`, `RMP-058`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "RawVaultSecretRef")]
 pub struct VaultSecretRef {
-    /// External vault family.
-    pub vault_kind: ExternalVaultKind,
-    /// Tenant owning this secret (enforced against caller proof's tenant!).
-    pub tenant_id: String,
-    /// Logical secret path inside the external vault (no `..`, no leading `/`).
-    pub secret_path: String,
+    vault_kind: ExternalVaultKind,
+    tenant_id: String,
+    secret_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVaultSecretRef {
+    vault_kind: ExternalVaultKind,
+    tenant_id: String,
+    secret_path: String,
+}
+
+impl TryFrom<RawVaultSecretRef> for VaultSecretRef {
+    type Error = SecretRefError;
+
+    fn try_from(raw: RawVaultSecretRef) -> Result<Self, Self::Error> {
+        Self::new(raw.vault_kind, &raw.tenant_id, &raw.secret_path)
+    }
 }
 
 impl VaultSecretRef {
+    /// External vault family.
+    #[must_use]
+    pub const fn vault_kind(&self) -> ExternalVaultKind {
+        self.vault_kind
+    }
+
+    /// Tenant owning this secret.
+    #[must_use]
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    /// Logical secret path inside the tenant's vault.
+    #[must_use]
+    pub fn secret_path(&self) -> &str {
+        &self.secret_path
+    }
+
     /// Constructs a validated [`VaultSecretRef`], rejecting path traversal,
     /// control characters and empty segments.
     ///
@@ -62,6 +94,8 @@ impl VaultSecretRef {
     ) -> Result<Self, SecretRefError> {
         if tenant_id.is_empty()
             || tenant_id.len() > MAX_REF_LEN
+            || tenant_id == "."
+            || tenant_id.contains("..")
             || !tenant_id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))

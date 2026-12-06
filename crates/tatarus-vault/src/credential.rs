@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tatarus_core::UnixMillis;
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 /// Hard upper bound on any released short-lived third-party credential
 /// lifetime (`ARCH-177`): 15 minutes. Long-lived secrets and refresh tokens are
@@ -74,15 +74,9 @@ pub enum CredentialError {
 pub struct EgressCredential {
     header_name: String,
     header_prefix: String,
-    secret: String,
+    secret: Zeroizing<String>,
     kind: CredentialKind,
     expires_at: UnixMillis,
-}
-
-impl Drop for EgressCredential {
-    fn drop(&mut self) {
-        self.secret.zeroize();
-    }
 }
 
 impl fmt::Debug for EgressCredential {
@@ -113,21 +107,22 @@ impl EgressCredential {
         now: UnixMillis,
         max_ttl: Duration,
     ) -> Result<Self, CredentialError> {
+        let secret = Zeroizing::new(secret);
         if !kind.is_releasable() {
             return Err(CredentialError::ForbiddenCredentialKind);
         }
-        let lower_header = header_name.trim().to_ascii_lowercase();
-        if lower_header.is_empty()
-            || lower_header
+        // RFC 9110 field names are nonempty tokens.
+        if header_name.is_empty()
+            || !header_name
                 .bytes()
-                .any(|b| b <= 0x20 || b == 0x7F || b == b':')
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
         {
             return Err(CredentialError::InvalidHeaderName);
         }
-        if header_prefix.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        if !header_prefix.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(CredentialError::InvalidHeaderName);
         }
-        if secret.is_empty() || secret.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        if secret.is_empty() || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(CredentialError::InvalidSecretValue);
         }
         if expires_at.0 <= now.0 {
@@ -143,7 +138,7 @@ impl EgressCredential {
         }
 
         Ok(Self {
-            header_name: lower_header,
+            header_name: header_name.to_ascii_lowercase(),
             header_prefix: header_prefix.to_owned(),
             secret,
             kind,
@@ -174,9 +169,9 @@ impl EgressCredential {
     #[must_use]
     pub fn format_egress_header_value(&self) -> String {
         if self.header_prefix.is_empty() {
-            self.secret.clone()
+            self.secret.as_str().to_owned()
         } else {
-            format!("{} {}", self.header_prefix, self.secret)
+            format!("{} {}", self.header_prefix, self.secret.as_str())
         }
     }
 
@@ -186,10 +181,10 @@ impl EgressCredential {
     /// is delivered to the agent.
     #[must_use]
     pub fn scrub_agent_visible_text(&self, text: &str) -> String {
-        if self.secret.is_empty() || !text.contains(&self.secret) {
+        if self.secret.is_empty() || !text.contains(self.secret.as_str()) {
             return text.to_owned();
         }
-        text.replace(&self.secret, "[REDACTED_BROKERED_CREDENTIAL]")
+        text.replace(self.secret.as_str(), "[REDACTED_BROKERED_CREDENTIAL]")
     }
 
     /// Internal clone used ONLY inside the vault broker for bounded model-route

@@ -10,14 +10,14 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (28 of 2,757 security-critical): 1 full and 33 partial, over 111 named tests.
+Branch `claude/confident-mayer-zdjd86`. 44 of 3,889 requirements have an entry (36 of 2,757 security-critical): 1 full and 43 partial, over 119 named tests.
 
 ## By section
 
 | Section | Prefix | Requirements | Full | Partial |
 | --- | --- | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 2 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 2 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 3 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 7 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
 | Request lifecycle | LIFE | 236 | 0 | 15 |
 | Identity and trust | IDN | 152 | 0 | 0 |
@@ -34,11 +34,11 @@ Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (
 | Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 0 |
-| Deployment, availability and performance | DEP | 310 | 0 | 1 |
+| Deployment, availability and performance | DEP | 310 | 0 | 4 |
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 2 |
+| Roadmap | RMP | 171 | 0 | 3 |
 
 ## The entries
 
@@ -81,6 +81,74 @@ Tests:
 - `tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage`
 - `tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny`
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
+
+### PRIN-133: The Token Service brokers third-party credentials that agents never read
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `VaultBroker::release_for_egress` refuses any direct request from `CallerRole::AgentWorkload` (403 `DirectAgentReadForbidden`) with zero vault calls. Released `EgressCredential` values zeroize on drop, redact in `Debug`, omit `Display`/`Serialize`, and scrub echoed canary credentials from agent-visible responses via `scrub_agent_visible_text`.
+
+**Does not show.** Running a live egress proxy and external API fixture with end-to-end model-context capture.
+
+Tests:
+- `tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed`
+- `tatarus-vault::lib::credential::tests::rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug`
+
+### ARCH-071: Third-party credentials are brokered through an external vault or the native Token Vault
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `VaultBroker::release_for_egress` fetches third-party credentials through `ExternalVaultPort` for `ExternalVaultKind` targets (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager) and formats them strictly for egress header injection.
+
+**Does not show.** Live network adapters to external vault products and the Phase 4 native Token Vault store.
+
+Tests:
+- `tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs`
+
+### ARCH-072: Agents never read third-party credentials
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** A canary credential planted in `InMemoryExternalVault` is released only to `CallerRole::EgressGateway`, refused to `CallerRole::AgentWorkload`, omitted from `Debug` output, and scrubbed from upstream error text before delivery to an agent.
+
+**Does not show.** End-to-end byte search across live gateway HTTP headers, SSE streams and model context.
+
+Tests:
+- `tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed`
+
+### ARCH-176: A third-party credential is released at egress only against a valid token or call handle
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `VaultBroker::release_for_egress` releases a credential for a valid unexpired delegation token or call handle matching tenant, audience and optional approval digest `H`, and refuses missing proof, expired token, revoked handle, consumed handle, audience mismatch and tenant mismatch with zero vault calls.
+
+**Does not show.** Cryptographic verification of the presented delegation token JWS and call-handle MAC inside the broker (the caller supplies already-verified proof structs).
+
+Tests:
+- `tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs`
+
+### ARCH-177: A released third-party credential is short-lived
+
+Partial; security-critical; components at level library.
+
+**Shows.** `EgressCredential::new` accepts only `ShortLivedAccessToken` and `ShortLivedApiKey` whose expiry lies within `max_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL)`, rejecting refresh tokens, long-lived static secrets, over-TTL expiries and already-expired credentials.
+
+**Does not show.** Verifying that a live third-party API rejects the released credential after its expiry time.
+
+Tests:
+- `tatarus-vault::vault_broker_security::enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversal`
+- `tatarus-vault::lib::credential::tests::rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug`
+
+### ARCH-179: The vault component is on the request path at credentialed egress
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** When `requires_brokered_credential` is `false`, `VaultBroker::release_for_egress` returns `ReleaseOutcome::NotRequired` and issues zero calls to `ExternalVaultPort`; when `true`, it issues one release call at egress.
+
+**Does not show.** Distributed tracing spans across a deployed gateway egress proxy.
+
+Tests:
+- `tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes`
 
 ### ARCH-259: A node with a stale freshness timestamp refuses high-impact calls
 
@@ -532,6 +600,42 @@ Tests:
 - `tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped`
 - `tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin`
 
+### DEP-120: The deadline for the Token Vault or a vault adapter is 250 ms
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** `VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress` accepts replies with `elapsed <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms` (including 260 ms) as `VaultError::Timeout` (HTTP 503).
+
+**Does not show.** Measuring wall-clock network timeouts against a live delayed external vault server.
+
+Tests:
+- `tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes`
+- `tatarus-vault::property_invariants::deadline_is_strictly_250_ms`
+
+### DEP-121: Calls that need a third-party credential get 503 when the vault is down or late
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** When `ExternalVaultPort` is unavailable or misses its 250 ms deadline on a `ToolBackend` route, `VaultBroker::release_for_egress` ALWAYS returns `ReleaseOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never using a cached lease and releasing no credential.
+
+**Does not show.** Stopping a live external vault server behind a running egress proxy.
+
+Tests:
+- `tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes`
+- `tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease`
+
+### DEP-122: Model routes continue for one 60-second lease while the vault is down
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** While the vault is unavailable, a `ModelProvider` route continues on its existing provider credential lease (`served_from_model_lease: true`) for at most `MODEL_ROUTE_OUTAGE_LEASE` (60,000 ms), and strictly returns HTTP 503 + `Retry-After` at 60,001 ms and afterwards (evicting the expired lease).
+
+**Does not show.** Wall-clock lease expiry against a live LLM provider proxy.
+
+Tests:
+- `tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes`
+- `tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease`
+
 ### RMP-015: Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill
 
 Partial; security-critical; components at level library, none.
@@ -543,6 +647,19 @@ Partial; security-critical; components at level library, none.
 Tests:
 - `tatarus-revocation-api::pull::authorized_reader_replays_bounded_signed_pages_and_a_challenge_bound_heartbeat`
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
+
+### RMP-058: Phase 2 delivers external vault adapters
+
+Partial; security-critical; components at level library.
+
+**Shows.** Provides the external vault adapter port (`ExternalVaultPort`, `ExternalVaultKind`, path-traversal-safe `VaultSecretRef`) and `VaultBroker` that attaches short-lived third-party credentials strictly at the egress boundary while refusing direct agent reads and scrubbing echoed credentials.
+
+**Does not show.** Concrete HTTP/TLS wire clients for HashiCorp Vault, AWS Secrets Manager and GCP Secret Manager.
+
+Tests:
+- `tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs`
+- `tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed`
+- `tatarus-vault::property_invariants::secret_ref_rejects_traversal_and_unsafe_paths`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 

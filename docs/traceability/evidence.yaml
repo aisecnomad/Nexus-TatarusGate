@@ -105,6 +105,77 @@ evidence:
       Whether an unreadable answer is a "dependency failure" in the sense of this sentence is a reading
       these tests do not settle; they pin the crate's choice.
 
+  - requirement: PRIN-133
+    covers: partial
+    tests:
+      - tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed
+      - tatarus-vault::lib::credential::tests::rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug
+    shows: >
+      `VaultBroker::release_for_egress` refuses any direct request from `CallerRole::AgentWorkload`
+      (403 `DirectAgentReadForbidden`) with zero vault calls. Released `EgressCredential` values
+      zeroize on drop, redact in `Debug`, omit `Display`/`Serialize`, and scrub echoed canary
+      credentials from agent-visible responses via `scrub_agent_visible_text`.
+    not_shown: >
+      Running a live egress proxy and external API fixture with end-to-end model-context capture.
+
+  - requirement: ARCH-071
+    covers: partial
+    tests:
+      - tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs
+    shows: >
+      `VaultBroker::release_for_egress` fetches third-party credentials through `ExternalVaultPort`
+      for `ExternalVaultKind` targets (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager)
+      and formats them strictly for egress header injection.
+    not_shown: >
+      Live network adapters to external vault products and the Phase 4 native Token Vault store.
+
+  - requirement: ARCH-072
+    covers: partial
+    tests:
+      - tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed
+    shows: >
+      A canary credential planted in `InMemoryExternalVault` is released only to
+      `CallerRole::EgressGateway`, refused to `CallerRole::AgentWorkload`, omitted from `Debug`
+      output, and scrubbed from upstream error text before delivery to an agent.
+    not_shown: >
+      End-to-end byte search across live gateway HTTP headers, SSE streams and model context.
+
+  - requirement: ARCH-176
+    covers: partial
+    tests:
+      - tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs
+    shows: >
+      `VaultBroker::release_for_egress` releases a credential for a valid unexpired delegation
+      token or call handle matching tenant, audience and optional approval digest `H`, and refuses
+      missing proof, expired token, revoked handle, consumed handle, audience mismatch and tenant
+      mismatch with zero vault calls.
+    not_shown: >
+      Cryptographic verification of the presented delegation token JWS and call-handle MAC inside
+      the broker (the caller supplies already-verified proof structs).
+
+  - requirement: ARCH-177
+    covers: partial
+    tests:
+      - tatarus-vault::vault_broker_security::enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversal
+      - tatarus-vault::lib::credential::tests::rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug
+    shows: >
+      `EgressCredential::new` accepts only `ShortLivedAccessToken` and `ShortLivedApiKey` whose
+      expiry lies within `max_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL)`, rejecting refresh tokens,
+      long-lived static secrets, over-TTL expiries and already-expired credentials.
+    not_shown: >
+      Verifying that a live third-party API rejects the released credential after its expiry time.
+
+  - requirement: ARCH-179
+    covers: partial
+    tests:
+      - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
+    shows: >
+      When `requires_brokered_credential` is `false`, `VaultBroker::release_for_egress` returns
+      `ReleaseOutcome::NotRequired` and issues zero calls to `ExternalVaultPort`; when `true`, it
+      issues one release call at egress.
+    not_shown: >
+      Distributed tracing spans across a deployed gateway egress proxy.
+
   - requirement: ARCH-259
     covers: partial
     tests:
@@ -768,6 +839,44 @@ evidence:
       replicas can hold a record the third lacks, and no test shows that a later read sees a record
       that only a quorum acknowledged. The Receipt WAL as a service of the platform is not built.
 
+  - requirement: DEP-120
+    covers: partial
+    tests:
+      - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
+      - tatarus-vault::property_invariants::deadline_is_strictly_250_ms
+    shows: >
+      `VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress` accepts replies with
+      `elapsed <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms`
+      (including 260 ms) as `VaultError::Timeout` (HTTP 503).
+    not_shown: >
+      Measuring wall-clock network timeouts against a live delayed external vault server.
+
+  - requirement: DEP-121
+    covers: partial
+    tests:
+      - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
+      - tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease
+    shows: >
+      When `ExternalVaultPort` is unavailable or misses its 250 ms deadline on a `ToolBackend`
+      route, `VaultBroker::release_for_egress` ALWAYS returns `ReleaseOutcome::Outage` with HTTP
+      503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never using a
+      cached lease and releasing no credential.
+    not_shown: >
+      Stopping a live external vault server behind a running egress proxy.
+
+  - requirement: DEP-122
+    covers: partial
+    tests:
+      - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
+      - tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease
+    shows: >
+      While the vault is unavailable, a `ModelProvider` route continues on its existing provider
+      credential lease (`served_from_model_lease: true`) for at most `MODEL_ROUTE_OUTAGE_LEASE`
+      (60,000 ms), and strictly returns HTTP 503 + `Retry-After` at 60,001 ms and afterwards
+      (evicting the expired lease).
+    not_shown: >
+      Wall-clock lease expiry against a live LLM provider proxy.
+
   - requirement: RMP-015
     covers: partial
     tests:
@@ -782,6 +891,21 @@ evidence:
     not_shown: >
       Deployment in one cluster, authorization policy delivery, stream distribution or continuous
       kill timing at a gateway.
+
+  - requirement: RMP-058
+    covers: partial
+    tests:
+      - tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs
+      - tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed
+      - tatarus-vault::property_invariants::secret_ref_rejects_traversal_and_unsafe_paths
+    shows: >
+      Provides the external vault adapter port (`ExternalVaultPort`, `ExternalVaultKind`,
+      path-traversal-safe `VaultSecretRef`) and `VaultBroker` that attaches short-lived third-party
+      credentials strictly at the egress boundary while refusing direct agent reads and scrubbing
+      echoed credentials.
+    not_shown: >
+      Concrete HTTP/TLS wire clients for HashiCorp Vault, AWS Secrets Manager and GCP Secret
+      Manager.
 
   - requirement: RMP-161
     covers: partial

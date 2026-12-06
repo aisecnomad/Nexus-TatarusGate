@@ -180,6 +180,7 @@ pub enum ReleaseOutcome {
 }
 
 struct ModelLeaseEntry {
+    issued_at: UnixMillis,
     credential: EgressCredential,
     lease_expires_at: UnixMillis,
 }
@@ -282,7 +283,7 @@ impl VaultBroker {
                 detail: VaultDenyReason::AudienceMismatch,
             };
         }
-        if proof.tenant_id() != secret_ref.tenant_id {
+        if proof.tenant_id() != secret_ref.tenant_id() {
             return ReleaseOutcome::Denied {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
@@ -325,10 +326,11 @@ impl VaultBroker {
                 if request.route_kind == RouteKind::ModelProvider {
                     let max_lease_end = now.plus(MODEL_ROUTE_OUTAGE_LEASE);
                     let lease_expires_at = UnixMillis(cred.expires_at().0.min(max_lease_end.0));
-                    let lease_cred = cred.clone_for_model_lease(lease_expires_at);
+                    let lease_cred = cred.clone_for_model_lease(cred.expires_at());
                     self.store_model_lease(
                         secret_ref.clone(),
                         ModelLeaseEntry {
+                            issued_at: now,
                             credential: lease_cred,
                             lease_expires_at,
                         },
@@ -344,11 +346,20 @@ impl VaultBroker {
                 //    - Tool routes ALWAYS fail closed 503 (`DEP-121`).
                 //    - Model routes continue on ONE existing 60-second lease
                 //      ONLY while `now <= lease_expires_at` (`DEP-122`).
+                if matches!(
+                    err,
+                    VaultError::SecretNotFound | VaultError::NonCompliantCredential(_)
+                ) {
+                    self.model_leases.remove(secret_ref);
+                }
                 if request.route_kind == RouteKind::ModelProvider
                     && matches!(err, VaultError::Unavailable | VaultError::Timeout)
                     && let Some(entry) = self.model_leases.get(secret_ref)
                 {
-                    if now.0 <= entry.lease_expires_at.0 {
+                    if entry.issued_at <= now
+                        && now <= entry.lease_expires_at
+                        && now < entry.credential.expires_at()
+                    {
                         let cred = entry
                             .credential
                             .clone_for_model_lease(entry.lease_expires_at);
@@ -357,7 +368,7 @@ impl VaultBroker {
                             served_from_model_lease: true,
                         };
                     }
-                    // Expired lease: evict so it is never reused.
+                    // Discard the lease after a rollback or expiration.
                     self.model_leases.remove(secret_ref);
                 }
 

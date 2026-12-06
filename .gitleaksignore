@@ -1,0 +1,2 @@
+# Public InMemoryExternalVault test fixture, replaced in the current tree.
+6e26b1da9b05eb84409404d999d71aedc090bd52:crates/tatarus-vault/tests/vault_broker_security.rs:generic-api-key:69
