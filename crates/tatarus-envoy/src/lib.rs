@@ -1,0 +1,72 @@
+//! Second data plane for Nexus TatarusGate: unmodified Envoy 1.40+ `ext_authz` and `ext_proc` server logic (`MODE-074..088`, `MODE-093`, `MODE-097`).
+//!
+//! This crate adapts unmodified Envoy's two standard HTTP filters — external
+//! authorization (`ext_authz`, gates 1 to 3) and external processing
+//! (`ext_proc`, gates 4 to 8 plus Gate 7 token exchange) — onto the exact same
+//! [`tatarus_pep`] enforcement hook used by the native agentgateway fork.
+//!
+//! # What is here
+//!
+//! | Module | Contents |
+//! |---|---|
+//! | [`config`] | Envoy 1.40+ filter/route conformance verifier (`audit_envoy_config`) and per-stream `ext_proc` self-audit (`audit_stream_settings`) |
+//! | [`headers`] | Credential-safe [`ExchangedCredential`] and [`HeaderMutation`] with CRLF rejection and `Debug` redaction |
+//! | [`server`] | [`check_ext_authz`], [`process_ext_proc_request`], [`process_ext_proc_response`] and [`run_envoy_request_path`] built directly on [`tatarus_pep`] |
+//!
+//! # Security invariants enforced by construction
+//!
+//! 1. **Same enforcement state machine as the fork (`MODE-093`, `MODE-097`).**
+//!    `ext_authz` drives `tatarus_pep::authenticate` through
+//!    `Reserved::route_rules` to produce an [`tatarus_pep::Admitted`]; `ext_proc`
+//!    drives `Admitted::engine` through `Cleared::revocation` to produce a
+//!    [`tatarus_pep::Forward`]. Neither server can forge a `Forward` or bypass
+//!    a gate.
+//! 2. **Fail-closed runtime & per-stream conformance (`MODE-077..085`).**
+//!    Both filters reject `failure_mode_allow = true`, plain `Streamed` or
+//!    `BufferedPartial` body modes, `observability_mode = true`, Envoy's
+//!    inherited 200 ms default timeout, per-route filter bypasses and missing
+//!    inbound `Authorization` stripping. On any stream violation, `ext_proc`
+//!    never calls the Token Service and injects zero credentials (`MODE-084`).
+//! 3. **Gate 7 token exchange with inbound stripping (`MODE-086..088`).**
+//!    Envoy's own config removes the caller's inbound `Authorization` header;
+//!    `ext_proc` injects an [`ExchangedCredential`] only after
+//!    `Cleared::revocation` succeeds. If token exchange fails, `Forward` is
+//!    closed as `NotSent` and the caller receives `503` (on outage/timeout) or
+//!    `403` (on malformed credential).
+//!
+//! # Where the specification leaves a choice
+//!
+//! - **Per-stream self-audit refusal reason (`MODE-084`).** A stream that
+//!   violates Envoy filter requirements fails closed at `Stage::Validate` with
+//!   `Reason::PolicyError` (HTTP `403`), releasing any Gate 3 reservation and
+//!   never calling the Engine or Token Service.
+//! - **Token exchange failure reason (`MODE-086`).** An unreachable or timed-out
+//!   Token Service returns HTTP `503` (`Reason::DependencyUnavailable` with
+//!   `Retry-After`), while a malformed exchange reply returns HTTP `403`
+//!   (`Reason::PolicyError`), matching `tatarus_pep`'s outage-vs-refusal table.
+//!
+//! # What this crate does not do
+//!
+//! It does not open a gRPC socket (`tonic` / Envoy protobuf wire server),
+//! scrape Envoy's `/config_dump` admin endpoint over HTTP, or perform live
+//! stream resets (`MODE-090`, `MODE-091`). Those transport adapters call into
+//! the pure, deterministic state machines and conformance checkers here.
+
+pub mod config;
+pub mod headers;
+pub mod server;
+
+pub use config::{
+    ConfigViolation, ENVOY_DEFAULT_MESSAGE_TIMEOUT, EnvoyRuntimeConfig, EnvoyVersion,
+    ExtAuthzConfig, ExtProcBodyMode, ExtProcConfig, FAST_PATH_DEADLINE, INLINE_DEEP_PATH_DEADLINE,
+    MIN_ENVOY_MAJOR, MIN_ENVOY_MINOR, StreamSettings, VerifiedEnvoyConfig, audit_envoy_config,
+    audit_stream_settings, required_inspection_deadline,
+};
+pub use headers::{
+    CredentialError, ExchangedCredential, HeaderMutation, STRIPPED_UNTRUSTED_HEADERS,
+};
+pub use server::{
+    EnvoyForward, EnvoyImmediateResponse, ExtAuthzOutcome, ExtProcRequestOutcome,
+    ExtProcResponseOutcome, TokenExchangePort, TokenExchangeRequest, check_ext_authz,
+    process_ext_proc_request, process_ext_proc_response, run_envoy_request_path,
+};

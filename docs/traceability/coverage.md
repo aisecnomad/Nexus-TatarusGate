@@ -15,25 +15,25 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 
 | Class | Requirements | Security-critical |
 | --- | ---: | ---: |
-| names a component with no code on any branch | 2,290 | 1,442 |
+| names a component with no code on any branch | 2,261 | 1,424 |
 | every component has code, but at least one only on another branch | 23 | 19 |
-| every component has code on this branch, at least one only as primitives | 1,516 | 1,251 |
-| every component has a library on this branch | 60 | 45 |
+| every component has code on this branch, at least one only as primitives | 1,541 | 1,265 |
+| every component has a library on this branch | 64 | 49 |
 | **All** | **3,889** | **2,757** |
 
 ## By section
 
 | Section | Prefix | Total | No code anywhere | Other branch | Primitives | Library |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 90 | 0 | 64 | 0 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 156 | 0 | 105 | 5 |
-| Enforcement modes | MODE | 182 | 168 | 0 | 14 | 0 |
-| Request lifecycle | LIFE | 236 | 75 | 0 | 161 | 0 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 87 | 0 | 67 | 0 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 155 | 0 | 106 | 5 |
+| Enforcement modes | MODE | 182 | 162 | 0 | 18 | 2 |
+| Request lifecycle | LIFE | 236 | 72 | 0 | 164 | 0 |
 | Identity and trust | IDN | 152 | 56 | 0 | 94 | 2 |
 | Delegation | DEL | 124 | 28 | 0 | 94 | 2 |
 | Authorization and policy | POL | 142 | 72 | 0 | 68 | 2 |
 | Human approval | APR | 129 | 40 | 0 | 88 | 1 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 65 | 0 | 136 | 8 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 64 | 0 | 137 | 8 |
 | Inspection | INS | 248 | 136 | 0 | 111 | 1 |
 | Data protection | DAT | 172 | 106 | 1 | 61 | 4 |
 | Persistent memory | MEM | 144 | 131 | 0 | 2 | 11 |
@@ -42,12 +42,12 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | Revocation and kill switch | REV | 151 | 63 | 0 | 88 | 0 |
 | Key management | KEY | 146 | 83 | 1 | 56 | 6 |
 | Threat model | THR | 218 | 112 | 0 | 103 | 3 |
-| Observability and audit | OBS | 171 | 62 | 2 | 106 | 1 |
-| Deployment, availability and performance | DEP | 310 | 240 | 1 | 66 | 3 |
+| Observability and audit | OBS | 171 | 53 | 2 | 115 | 1 |
+| Deployment, availability and performance | DEP | 310 | 239 | 1 | 67 | 3 |
 | Operations | OPS | 122 | 104 | 0 | 18 | 0 |
-| Build and release integrity | REL | 99 | 92 | 3 | 4 | 0 |
+| Build and release integrity | REL | 99 | 88 | 3 | 6 | 2 |
 | Compliance and certification posture | CMP | 121 | 104 | 13 | 4 | 0 |
-| Roadmap | RMP | 171 | 143 | 0 | 26 | 2 |
+| Roadmap | RMP | 171 | 142 | 0 | 27 | 2 |
 
 ## By component
 
@@ -56,6 +56,7 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | `registry` | library | `tatarus-registry` | `claude/zealous-bardeen-biriqv`: `tatarus-pin` | 398 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
 | `receipt-wal` | library | `tatarus-wal` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
+| `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep` | none | 64 |
 | `engine` | primitives | `tatarus-core`, `tatarus-canon`, `tatarus-schema`, `tatarus-mcp`, `tatarus-policy` | `claude/zealous-bardeen-biriqv`: `tatarus-engine`, `tatarus-dataflow`, `tatarus-pin`, `tatarus-policy` | 1,489 |
 | `pep` | primitives | `tatarus-mcp`, `tatarus-net`, `tatarus-schema` | none | 948 |
 | `token-service` | primitives | `tatarus-trust`, `tatarus-crypto`, `tatarus-net` | `claude/zealous-bardeen-biriqv`: `tatarus-token` | 716 |
@@ -79,7 +80,6 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | `sandbox` | none | none | none | 87 |
 | `approval-broker` | none | none | none | 86 |
 | `middleware-adapter` | none | none | none | 85 |
-| `envoy-servers` | none | none | none | 64 |
 | `cli` | none | none | `claude/zealous-bardeen-biriqv`: `tatarusctl` | 58 |
 | `agentbom-compiler` | none | none | none | 57 |
 | `discovery-scanner` | none | none | none | 38 |

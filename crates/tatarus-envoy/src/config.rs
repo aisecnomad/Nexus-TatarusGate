@@ -1,0 +1,484 @@
+//! Envoy 1.40+ filter and route configuration conformance checks (`MODE-074`, `MODE-077..085`, `MODE-087`, `MODE-088`).
+//!
+//! Unmodified Envoy only enforces Nexus TatarusGate's security invariants when
+//! both `ext_authz` and `ext_proc` are configured to fail closed, with
+//! non-bypassable route bindings, valid body buffering, timeouts sized above
+//! inspection deadlines and Envoy-native stripping of inbound `Authorization`.
+//! [`audit_envoy_config`] checks a live Envoy configuration snapshot and
+//! returns every violation (`MODE-085`); [`audit_stream_settings`] checks the
+//! per-stream settings presented to `ext_proc` before any credential is
+//! injected (`MODE-084`).
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Minimum supported unmodified Envoy major version (`MODE-074`).
+pub const MIN_ENVOY_MAJOR: u16 = 1;
+
+/// Minimum supported unmodified Envoy minor version (`MODE-074`).
+pub const MIN_ENVOY_MINOR: u16 = 40;
+
+/// Fast-path inspection deadline (`MODE-077`): 250 ms.
+pub const FAST_PATH_DEADLINE: Duration = Duration::from_millis(250);
+
+/// Inline deep-path inspection deadline (`MODE-078`): 1,000 ms.
+pub const INLINE_DEEP_PATH_DEADLINE: Duration = Duration::from_millis(1_000);
+
+/// Envoy's built-in `ext_proc` default per-message timeout (`MODE-079`): 200 ms,
+/// which is shorter than the fast-path deadline and must never be inherited.
+pub const ENVOY_DEFAULT_MESSAGE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Unmodified Envoy version (`major.minor.patch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EnvoyVersion {
+    /// Major version number.
+    pub major: u16,
+    /// Minor version number.
+    pub minor: u16,
+    /// Patch version number.
+    pub patch: u16,
+}
+
+impl EnvoyVersion {
+    /// Whether this version meets `MODE-074` (Envoy 1.40 or later).
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        self.major > MIN_ENVOY_MAJOR
+            || (self.major == MIN_ENVOY_MAJOR && self.minor >= MIN_ENVOY_MINOR)
+    }
+}
+
+/// Body-processing mode configured on Envoy's `ext_proc` filter (`MODE-081`, `MODE-082`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtProcBodyMode {
+    /// Full body buffered before forwarding (`MODE-081`, preferred).
+    Buffered,
+    /// Full-duplex streaming mode, allowed ONLY when the processing server
+    /// holds the body until checked (`MODE-081`).
+    FullDuplexStreamed {
+        /// Whether the processing server buffers/holds the body before
+        /// releasing bytes downstream.
+        server_holds_body_until_checked: bool,
+    },
+    /// Forbidden plain streamed mode (`MODE-082`).
+    Streamed,
+    /// Forbidden buffered-partial mode (`MODE-082`).
+    BufferedPartial,
+    /// Forbidden no-body mode (cannot mediate MCP/LLM bodies).
+    None,
+}
+
+impl ExtProcBodyMode {
+    /// Whether this body mode is permitted on a governed route (`MODE-081`, `MODE-082`).
+    #[must_use]
+    pub const fn is_permitted(self) -> bool {
+        matches!(
+            self,
+            Self::Buffered
+                | Self::FullDuplexStreamed {
+                    server_holds_body_until_checked: true
+                }
+        )
+    }
+
+    /// Whether this body mode is exempt from per-message timeout checks
+    /// (`MODE-079`: full-duplex streamed mode has no message timeout).
+    #[must_use]
+    pub const fn uses_full_duplex_stream(self) -> bool {
+        matches!(
+            self,
+            Self::FullDuplexStreamed {
+                server_holds_body_until_checked: true
+            }
+        )
+    }
+}
+
+/// Configuration of Envoy's `ext_authz` HTTP filter on a governed route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtAuthzConfig {
+    /// Must be `false` so unreachable/slow/erroring `ext_authz` fails closed
+    /// (`MODE-080`).
+    pub failure_mode_allow: bool,
+    /// Any route or virtual-host names carrying a per-route override that
+    /// disables `ext_authz` (must be empty per `MODE-083`).
+    pub disabled_route_overrides: Vec<String>,
+}
+
+/// Configuration of Envoy's `ext_proc` HTTP filter on a governed route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtProcConfig {
+    /// Must be `false` so unreachable/slow/erroring `ext_proc` fails closed
+    /// (`MODE-080`).
+    pub failure_mode_allow: bool,
+    /// Body-processing mode (`MODE-081`, `MODE-082`).
+    pub body_mode: ExtProcBodyMode,
+    /// Must be `false`: observability mode never enforces (`MODE-082`).
+    pub observability_mode: bool,
+    /// Explicit per-message timeout; `None` means Envoy's 200 ms default was
+    /// inherited (`MODE-079`).
+    pub message_timeout: Option<Duration>,
+    /// Whether the route can wait on inline deep-path inspection (1,000 ms) in
+    /// addition to fast-path inspection (250 ms) (`MODE-077..079`).
+    pub route_uses_inline_deep_path: bool,
+    /// Whether Envoy's own route/filter configuration strips the caller's
+    /// inbound `Authorization` header unconditionally, independent of
+    /// `ext_proc` running (`MODE-087`, `MODE-088`).
+    pub envoy_strips_inbound_authorization: bool,
+    /// Any route or virtual-host names carrying a per-route override that
+    /// disables `ext_proc` (must be empty per `MODE-083`).
+    pub disabled_route_overrides: Vec<String>,
+}
+
+/// Snapshot of an unmodified Envoy instance's running configuration for
+/// conformance verification (`MODE-085`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvoyRuntimeConfig {
+    /// Running Envoy version (`MODE-074`).
+    pub version: EnvoyVersion,
+    /// `ext_authz` filter configuration.
+    pub ext_authz: ExtAuthzConfig,
+    /// `ext_proc` filter configuration.
+    pub ext_proc: ExtProcConfig,
+}
+
+/// Per-stream settings observed by the `ext_proc` server when a stream opens
+/// (`MODE-084`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSettings {
+    /// Effective body mode on this stream.
+    pub body_mode: ExtProcBodyMode,
+    /// Whether Envoy opened the stream in observability mode.
+    pub observability_mode: bool,
+    /// Whether `failure_mode_allow` is enabled on this stream.
+    pub failure_mode_allow: bool,
+    /// Effective per-message timeout (`None` if inherited 200 ms default).
+    pub message_timeout: Option<Duration>,
+    /// Whether this route waits on inline deep-path inspection.
+    pub route_uses_inline_deep_path: bool,
+    /// Whether Envoy stripped the caller's inbound `Authorization` header
+    /// before forwarding (`MODE-087`, `MODE-088`).
+    pub inbound_authorization_stripped: bool,
+    /// Whether a per-route bypass override was detected on this route
+    /// (`MODE-083`).
+    pub route_bypass_detected: bool,
+}
+
+/// A concrete conformance violation found in Envoy's runtime configuration or
+/// per-stream settings (`MODE-074`, `MODE-077..088`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ConfigViolation {
+    /// Envoy version is older than 1.40 (`MODE-074`).
+    #[error("Envoy version {major}.{minor}.{patch} is below minimum 1.40.0")]
+    UnsupportedVersion {
+        /// Observed major version.
+        major: u16,
+        /// Observed minor version.
+        minor: u16,
+        /// Observed patch version.
+        patch: u16,
+    },
+    /// `ext_authz` is configured to fail open (`MODE-080`).
+    #[error("ext_authz has failure_mode_allow=true; governed routes must fail closed")]
+    ExtAuthzFailsOpen,
+    /// `ext_proc` is configured to fail open (`MODE-080`).
+    #[error("ext_proc has failure_mode_allow=true; governed routes must fail closed")]
+    ExtProcFailsOpen,
+    /// `ext_proc` uses a forbidden body mode (`MODE-081`, `MODE-082`).
+    #[error("ext_proc body mode {0:?} is forbidden on governed routes")]
+    ForbiddenBodyMode(ExtProcBodyMode),
+    /// `ext_proc` is in observability mode (`MODE-082`).
+    #[error("ext_proc observability_mode=true is forbidden on governed routes")]
+    ObservabilityModeEnabled,
+    /// `ext_proc` inherited Envoy's 200 ms default message timeout (`MODE-079`).
+    #[error("ext_proc inherits Envoy's default 200ms message_timeout; must set explicit timeout")]
+    DefaultMessageTimeoutInherited,
+    /// `ext_proc` message timeout is not strictly greater than the sum of
+    /// inspection deadlines (`MODE-077..079`).
+    #[error(
+        "ext_proc message_timeout ({actual_ms}ms) must exceed required inspection deadline sum ({required_ms}ms)"
+    )]
+    MessageTimeoutTooShort {
+        /// Configured timeout in milliseconds.
+        actual_ms: u64,
+        /// Minimum deadline sum in milliseconds.
+        required_ms: u64,
+    },
+    /// A route or virtual host disables `ext_authz` (`MODE-083`).
+    #[error("route override disables ext_authz on `{route}`")]
+    ExtAuthzBypassedOnRoute {
+        /// Route or virtual-host identifier.
+        route: String,
+    },
+    /// A route or virtual host disables `ext_proc` (`MODE-083`).
+    #[error("route override disables ext_proc on `{route}`")]
+    ExtProcBypassedOnRoute {
+        /// Route or virtual-host identifier.
+        route: String,
+    },
+    /// Envoy itself does not strip the caller's inbound `Authorization` header
+    /// (`MODE-087`, `MODE-088`).
+    #[error(
+        "Envoy must strip inbound Authorization unconditionally so caller tokens never leak upstream"
+    )]
+    InboundAuthorizationNotStripped,
+}
+
+/// Proof token returned only when an [`EnvoyRuntimeConfig`] passes every
+/// conformance check (`MODE-085`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedEnvoyConfig {
+    version: EnvoyVersion,
+    required_timeout_floor: Duration,
+}
+
+impl VerifiedEnvoyConfig {
+    /// Verified Envoy version.
+    #[must_use]
+    pub const fn version(&self) -> EnvoyVersion {
+        self.version
+    }
+
+    /// Required inspection deadline sum verified for this route.
+    #[must_use]
+    pub const fn required_timeout_floor(&self) -> Duration {
+        self.required_timeout_floor
+    }
+}
+
+/// Computes the minimum inspection deadline sum that `ext_proc.message_timeout`
+/// must strictly exceed when not in full-duplex streamed mode (`MODE-077..079`).
+#[must_use]
+pub const fn required_inspection_deadline(route_uses_inline_deep_path: bool) -> Duration {
+    if route_uses_inline_deep_path {
+        // 250 ms fast path + 1,000 ms inline deep path = 1,250 ms.
+        Duration::from_millis(1_250)
+    } else {
+        FAST_PATH_DEADLINE
+    }
+}
+
+/// Audits a running Envoy configuration snapshot against `MODE-074` and
+/// `MODE-077..088` (`MODE-085`).
+///
+/// # Errors
+/// Returns every [`ConfigViolation`] discovered; fails closed on any single
+/// violation.
+pub fn audit_envoy_config(
+    config: &EnvoyRuntimeConfig,
+) -> Result<VerifiedEnvoyConfig, Vec<ConfigViolation>> {
+    let mut violations = Vec::new();
+
+    if !config.version.is_supported() {
+        violations.push(ConfigViolation::UnsupportedVersion {
+            major: config.version.major,
+            minor: config.version.minor,
+            patch: config.version.patch,
+        });
+    }
+
+    if config.ext_authz.failure_mode_allow {
+        violations.push(ConfigViolation::ExtAuthzFailsOpen);
+    }
+    for route in &config.ext_authz.disabled_route_overrides {
+        violations.push(ConfigViolation::ExtAuthzBypassedOnRoute {
+            route: route.clone(),
+        });
+    }
+
+    if config.ext_proc.failure_mode_allow {
+        violations.push(ConfigViolation::ExtProcFailsOpen);
+    }
+    if !config.ext_proc.body_mode.is_permitted() {
+        violations.push(ConfigViolation::ForbiddenBodyMode(
+            config.ext_proc.body_mode,
+        ));
+    }
+    if config.ext_proc.observability_mode {
+        violations.push(ConfigViolation::ObservabilityModeEnabled);
+    }
+    for route in &config.ext_proc.disabled_route_overrides {
+        violations.push(ConfigViolation::ExtProcBypassedOnRoute {
+            route: route.clone(),
+        });
+    }
+    if !config.ext_proc.envoy_strips_inbound_authorization {
+        violations.push(ConfigViolation::InboundAuthorizationNotStripped);
+    }
+
+    let required_floor = required_inspection_deadline(config.ext_proc.route_uses_inline_deep_path);
+    check_timeout(
+        config.ext_proc.body_mode,
+        config.ext_proc.message_timeout,
+        required_floor,
+        &mut violations,
+    );
+
+    if violations.is_empty() {
+        Ok(VerifiedEnvoyConfig {
+            version: config.version,
+            required_timeout_floor: required_floor,
+        })
+    } else {
+        Err(violations)
+    }
+}
+
+/// Audits the per-stream settings presented to the `ext_proc` server before
+/// allowing Gate 7 credential injection (`MODE-084`).
+///
+/// # Errors
+/// Returns every [`ConfigViolation`] found on the stream.
+pub fn audit_stream_settings(settings: &StreamSettings) -> Result<(), Vec<ConfigViolation>> {
+    let mut violations = Vec::new();
+
+    if settings.failure_mode_allow {
+        violations.push(ConfigViolation::ExtProcFailsOpen);
+    }
+    if !settings.body_mode.is_permitted() {
+        violations.push(ConfigViolation::ForbiddenBodyMode(settings.body_mode));
+    }
+    if settings.observability_mode {
+        violations.push(ConfigViolation::ObservabilityModeEnabled);
+    }
+    if settings.route_bypass_detected {
+        violations.push(ConfigViolation::ExtProcBypassedOnRoute {
+            route: "<active-stream>".to_owned(),
+        });
+    }
+    if !settings.inbound_authorization_stripped {
+        violations.push(ConfigViolation::InboundAuthorizationNotStripped);
+    }
+
+    let required_floor = required_inspection_deadline(settings.route_uses_inline_deep_path);
+    check_timeout(
+        settings.body_mode,
+        settings.message_timeout,
+        required_floor,
+        &mut violations,
+    );
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+fn check_timeout(
+    body_mode: ExtProcBodyMode,
+    message_timeout: Option<Duration>,
+    required_floor: Duration,
+    violations: &mut Vec<ConfigViolation>,
+) {
+    if body_mode.uses_full_duplex_stream() {
+        // MODE-079: full-duplex streamed mode has no per-message timeout.
+        return;
+    }
+    match message_timeout {
+        None => violations.push(ConfigViolation::DefaultMessageTimeoutInherited),
+        Some(actual) if actual <= required_floor => {
+            violations.push(ConfigViolation::MessageTimeoutTooShort {
+                actual_ms: u64::try_from(actual.as_millis()).unwrap_or(u64::MAX),
+                required_ms: u64::try_from(required_floor.as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+        Some(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_config() -> EnvoyRuntimeConfig {
+        EnvoyRuntimeConfig {
+            version: EnvoyVersion {
+                major: 1,
+                minor: 40,
+                patch: 0,
+            },
+            ext_authz: ExtAuthzConfig {
+                failure_mode_allow: false,
+                disabled_route_overrides: Vec::new(),
+            },
+            ext_proc: ExtProcConfig {
+                failure_mode_allow: false,
+                body_mode: ExtProcBodyMode::Buffered,
+                observability_mode: false,
+                message_timeout: Some(Duration::from_millis(1_500)),
+                route_uses_inline_deep_path: true,
+                envoy_strips_inbound_authorization: true,
+                disabled_route_overrides: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn valid_envoy_1_40_buffered_config_passes_conformance() {
+        let verified = audit_envoy_config(&valid_config()).unwrap();
+        assert_eq!(verified.version().minor, 40);
+        assert_eq!(
+            verified.required_timeout_floor(),
+            Duration::from_millis(1_250)
+        );
+    }
+
+    #[test]
+    fn rejects_every_forbidden_setting_and_default_200ms_timeout() {
+        let mut cfg = valid_config();
+        cfg.version.minor = 39;
+        cfg.ext_authz.failure_mode_allow = true;
+        cfg.ext_authz
+            .disabled_route_overrides
+            .push("health-bypass".to_owned());
+        cfg.ext_proc.failure_mode_allow = true;
+        cfg.ext_proc.body_mode = ExtProcBodyMode::BufferedPartial;
+        cfg.ext_proc.observability_mode = true;
+        cfg.ext_proc.message_timeout = None;
+        cfg.ext_proc.envoy_strips_inbound_authorization = false;
+        cfg.ext_proc
+            .disabled_route_overrides
+            .push("admin".to_owned());
+
+        let errs = audit_envoy_config(&cfg).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ConfigViolation::UnsupportedVersion { .. }))
+        );
+        assert!(errs.contains(&ConfigViolation::ExtAuthzFailsOpen));
+        assert!(errs.contains(&ConfigViolation::ExtProcFailsOpen));
+        assert!(errs.contains(&ConfigViolation::ForbiddenBodyMode(
+            ExtProcBodyMode::BufferedPartial
+        )));
+        assert!(errs.contains(&ConfigViolation::ObservabilityModeEnabled));
+        assert!(errs.contains(&ConfigViolation::DefaultMessageTimeoutInherited));
+        assert!(errs.contains(&ConfigViolation::InboundAuthorizationNotStripped));
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ConfigViolation::ExtAuthzBypassedOnRoute { .. }))
+        );
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ConfigViolation::ExtProcBypassedOnRoute { .. }))
+        );
+    }
+
+    #[test]
+    fn full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout() {
+        let mut cfg = valid_config();
+        cfg.ext_proc.body_mode = ExtProcBodyMode::FullDuplexStreamed {
+            server_holds_body_until_checked: true,
+        };
+        cfg.ext_proc.message_timeout = None;
+        assert!(audit_envoy_config(&cfg).is_ok());
+
+        cfg.ext_proc.body_mode = ExtProcBodyMode::FullDuplexStreamed {
+            server_holds_body_until_checked: false,
+        };
+        assert!(audit_envoy_config(&cfg).is_err());
+    }
+}

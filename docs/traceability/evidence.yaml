@@ -145,6 +145,201 @@ evidence:
       refuses it. No clock is read, so the 500 ms cadence of the procedure is not run, and the two
       halves (age to state, state to calls) are tested separately: no test sends a call at a given age.
 
+  - requirement: MODE-074
+    covers: partial
+    tests:
+      - tatarus-envoy::lib::config::tests::valid_envoy_1_40_buffered_config_passes_conformance
+      - tatarus-envoy::property_invariants::envoy_version_floor_is_strictly_1_40
+    shows: >
+      `EnvoyVersion::is_supported` and `audit_envoy_config` require unmodified Envoy 1.40.0 or
+      later and reject every version below 1.40.0 across property-tested `(major, minor, patch)`
+      triples.
+    not_shown: >
+      Deploying an actual upstream Envoy 1.40 container image, verifying its upstream image digest,
+      or exercising live gRPC `ext_authz`/`ext_proc` streams over the network.
+
+  - requirement: MODE-075
+    covers: partial
+    tests:
+      - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
+    shows: >
+      `check_ext_authz` runs gates 1 to 3 (transport identity, token verification, revocation copy
+      and freshness ladder, admission rate/budget checks, and route CEL rules) via `tatarus-pep`
+      and returns identical HTTP status, reason code, `Retry-After` and receipt-debt semantics to
+      native `tatarus-pep::decide` across bad token, revoked caller, rate/budget refusal, CEL
+      refusal and stale-freshness scenarios.
+    not_shown: >
+      Running a live Envoy `ext_authz` gRPC server over the network with real Token Service,
+      Revocation and CEL evaluators attached.
+
+  - requirement: MODE-076
+    covers: partial
+    tests:
+      - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
+      - tatarus-envoy::differential_replay::gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec
+    shows: >
+      `process_ext_proc_request` and `process_ext_proc_response` front the Engine for gates 4 to 8
+      over `tatarus-pep`'s typestate transitions: request-path allow/deny/pause, dispatch-time
+      revocation recheck, and response-path release, withhold (`403 ResponseWithheld`) and
+      high-impact uncertain-outcome handling (`504 OutcomeUnknown` carrying the operation ID).
+    not_shown: >
+      A live Envoy `ext_proc` gRPC server connected to a running Engine process and end-to-end
+      receipt emission for gates 4 to 8.
+
+  - requirement: MODE-079
+    covers: partial
+    tests:
+      - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+      - tatarus-envoy::lib::config::tests::full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout
+      - tatarus-envoy::differential_replay::gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec
+      - tatarus-envoy::property_invariants::buffered_timeout_must_exceed_or_equal_inspection_deadline
+    shows: >
+      `audit_envoy_config` and `audit_stream_settings` reject Envoy's inherited 200 ms default
+      (`None`) and any explicit `message_timeout` shorter than `required_inspection_deadline`
+      (250 ms fast path, 1,250 ms with inline deep path) on `Buffered` routes, while exempting
+      `FullDuplexStreamed { server_holds_body_until_checked: true }` from per-message timeouts.
+    not_shown: >
+      Reading live Envoy admin configuration from a running proxy or measuring a 900 ms inspection
+      request end to end through Envoy.
+
+  - requirement: MODE-080
+    covers: partial
+    tests:
+      - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+      - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
+    shows: >
+      Both `audit_envoy_config` and `audit_stream_settings` reject `failure_mode_allow: true` on
+      either `ext_authz` or `ext_proc`, and `process_ext_proc_request` refuses the stream with zero
+      credentials injected when `failure_mode_allow` is enabled.
+    not_shown: >
+      Stopping live `ext_authz` / `ext_proc` gRPC servers behind a running Envoy binary and
+      observing that Envoy itself withholds forwarding to a backend fixture.
+
+  - requirement: MODE-081
+    covers: partial
+    tests:
+      - tatarus-envoy::lib::config::tests::valid_envoy_1_40_buffered_config_passes_conformance
+      - tatarus-envoy::lib::config::tests::full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout
+      - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
+    shows: >
+      `ExtProcBodyMode::is_permitted`, `audit_envoy_config` and `audit_stream_settings` accept
+      only `Buffered` and `FullDuplexStreamed { server_holds_body_until_checked: true }`, rejecting
+      `FullDuplexStreamed { server_holds_body_until_checked: false }` and every other mode.
+    not_shown: >
+      Streaming chunks through a live Envoy full-duplex route to confirm no byte reaches a backend
+      fixture before the final chunk is checked.
+
+  - requirement: MODE-082
+    covers: partial
+    tests:
+      - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+      - tatarus-envoy::differential_replay::misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service
+      - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
+    shows: >
+      `audit_envoy_config` and `audit_stream_settings` reject `Streamed`, `BufferedPartial`,
+      `None`, and `observability_mode: true`, and `process_ext_proc_request` refuses those streams
+      as `MisconfiguredStream` without calling the Token Service or injecting credentials.
+    not_shown: >
+      The Envoy configuration generator / Kubernetes controller refusing to emit those modes into
+      xDS snapshots.
+
+  - requirement: MODE-083
+    covers: partial
+    tests:
+      - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+      - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
+    shows: >
+      `audit_envoy_config` reports every non-empty `disabled_route_overrides` entry on `ext_authz`
+      or `ext_proc`, and `audit_stream_settings` refuses any stream with `route_bypass_detected`.
+    not_shown: >
+      The Kubernetes controller rejecting a route CRD with per-route filter disables, or observing
+      a live Envoy proxy with forced bypass config.
+
+  - requirement: MODE-084
+    covers: partial
+    tests:
+      - tatarus-envoy::differential_replay::misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service
+      - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
+    shows: >
+      `process_ext_proc_request` audits `StreamSettings` before invoking the Engine or Token
+      Service; on any misconfiguration (plain streamed, partial, observability mode, missing
+      inbound-Authorization stripping, `failure_mode_allow`, short timeout, or route bypass) it
+      returns `ExtProcRequestOutcome::MisconfiguredStream` with zero `TokenExchangePort` calls and
+      no credential mutation.
+    not_shown: >
+      Extracting `StreamSettings` from a live Envoy gRPC stream metadata / xDS inspection channel
+      and emitting structured operational alert logs.
+
+  - requirement: MODE-085
+    covers: partial
+    tests:
+      - tatarus-envoy::lib::config::tests::valid_envoy_1_40_buffered_config_passes_conformance
+      - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+      - tatarus-envoy::property_invariants::envoy_version_floor_is_strictly_1_40
+    shows: >
+      `audit_envoy_config` checks an `EnvoyRuntimeConfig` snapshot against version, failure mode,
+      body mode, observability mode, per-message timeout, inbound `Authorization` stripping and
+      per-route bypass overrides, returning every concrete `ConfigViolation` found.
+    not_shown: >
+      Polling a running Envoy instance's `/config_dump` admin endpoint and wiring violations to an
+      external alerting backend.
+
+  - requirement: MODE-086
+    covers: partial
+    tests:
+      - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
+      - tatarus-envoy::differential_replay::gate7_token_exchange_outage_returns_503_and_closes_operation_as_not_sent
+      - tatarus-envoy::lib::headers::tests::credential_rejects_crlf_and_redacts_in_debug
+      - tatarus-envoy::property_invariants::credential_rejects_control_or_whitespace_and_never_leaks_in_debug
+    shows: >
+      After `Cleared::revocation` succeeds, `process_ext_proc_request` calls `TokenExchangePort`
+      for the target backend audience and returns a `HeaderMutation` stripping inbound
+      `authorization` and setting the short-lived exchanged `Bearer` credential (rejecting
+      CRLF/control characters and redacting tokens in `Debug`). On Token Service failure it closes
+      the operation as `NotSent` and returns `503 DependencyUnavailable` with `Retry-After`.
+    not_shown: >
+      Calling the production Token Service over mTLS and forwarding the mutated request through a
+      live Envoy proxy to a backend fixture.
+
+  - requirement: MODE-087
+    covers: partial
+    tests:
+      - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+      - tatarus-envoy::differential_replay::misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service
+    shows: >
+      `audit_envoy_config` requires `envoy_strips_inbound_authorization: true` in Envoy's own
+      configuration, and `audit_stream_settings` refuses streams where Envoy did not strip inbound
+      `Authorization`, independent of `ext_proc`'s own `HeaderMutation::strip_untrusted()`.
+    not_shown: >
+      Running an unmodified Envoy instance with the `ext_proc` filter disabled to verify Envoy's
+      route-level `request_headers_to_remove` strips `Authorization` on the wire.
+
+  - requirement: MODE-088
+    covers: partial
+    tests:
+      - tatarus-envoy::differential_replay::misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service
+      - tatarus-envoy::differential_replay::gate7_token_exchange_outage_returns_503_and_closes_operation_as_not_sent
+    shows: >
+      No caller token is ever forwarded: `HeaderMutation::strip_untrusted()` strips inbound
+      `authorization` and identity headers, `ExchangedCredential` is injected only after Gate 7
+      exchange succeeds, and misconfigured or failed-exchange streams return zero credentials.
+    not_shown: >
+      Live Envoy route bypass tests confirming the backend fixture receives no `Authorization`
+      header when `ext_proc` is turned off in Envoy's config.
+
+  - requirement: MODE-097
+    covers: partial
+    tests:
+      - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
+    shows: >
+      A 13-scenario differential replay harness runs identical `Call` inputs and `ScriptedPorts`
+      through both native `tatarus_pep::decide` and `tatarus_envoy::run_envoy_request_path`,
+      asserting byte-identical forwarded payloads, identical verdict/reason/stage/HTTP-status/
+      `Retry-After`/ticket outputs, and identical receipt-debt emission on every scenario.
+    not_shown: >
+      Replaying recorded network traffic through both a running forked gateway and a running
+      unmodified Envoy 1.40 instance as a release-pipeline gate.
+
   - requirement: MODE-172
     covers: partial
     tests:
