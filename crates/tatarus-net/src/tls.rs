@@ -161,7 +161,7 @@ pub enum HandshakeError {
     NoCertificate,
     /// This workload's own certificate has expired, so it is not presented
     /// and no handshake is attempted.
-    #[error("this workload's own certificate has expired")]
+    #[error("this workload's own certificate has expired or been withdrawn")]
     OwnIdentityExpired,
     /// The peer ended the handshake with a TLS alert.
     #[error("the peer refused the handshake")]
@@ -585,7 +585,7 @@ impl ServerTls {
     pub(crate) fn lapse(&self, peer: &PeerIdentity, vouching: &Vouching) -> Option<Lapse> {
         let now = self.source.clock().now();
         let identity = self.source.current();
-        if now > identity.not_after() {
+        if self.source.is_withdrawn() || now > identity.not_after() {
             return Some(Lapse::OwnCertificate);
         }
         if peer.is_expired_at(now) {
@@ -683,6 +683,38 @@ pub struct ClientTls {
 }
 
 impl ClientTls {
+    /// Performs mutual TLS for a protocol with mandatory ALPN, such as direct
+    /// PostgreSQL TLS. Authentication and identity rotation use the same
+    /// verifier and resolver as the HTTP client. No application bytes are
+    /// returned to the caller until the peer selects the exact protocol.
+    ///
+    /// # Errors
+    /// Refuses an invalid protocol ID, a failed handshake, or missing or
+    /// different ALPN.
+    pub async fn connect_with_alpn<IO>(
+        &self,
+        io: IO,
+        protocol: &[u8],
+    ) -> Result<(tokio_rustls::client::TlsStream<IO>, PeerIdentity), HandshakeError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        if protocol.is_empty() || protocol.len() > 255 {
+            return Err(HandshakeError::Tls(rustls::Error::NoApplicationProtocol));
+        }
+        let mut config = self.config.as_ref().clone();
+        config.alpn_protocols = vec![protocol.to_vec()];
+        let tls = Self {
+            config: Arc::new(config),
+            source: self.source.clone(),
+        };
+        let (stream, peer) = tls.connect(io).await?;
+        if stream.get_ref().1.alpn_protocol() != Some(protocol) {
+            return Err(HandshakeError::Tls(rustls::Error::NoApplicationProtocol));
+        }
+        Ok((stream, peer))
+    }
+
     /// The configuration of the TLS library, for a caller that drives the
     /// handshake itself.
     #[must_use]

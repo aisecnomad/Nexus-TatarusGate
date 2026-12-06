@@ -18,6 +18,10 @@
 //! [`verify_compact_pinned`], which also requires the authenticated header to
 //! name the key's algorithm, unless the caller has its own header policy.
 //!
+//! A token an identity provider signed with RSA is checked by
+//! [`verify_compact_rs256_pinned`] under an [`RsaPublicKey`], with the same
+//! header policy. That is the only RSA path, and it has no unpinned form.
+//!
 //! # One spelling
 //!
 //! [`split_compact`] accepts a token only in its canonical spelling: three
@@ -36,6 +40,7 @@ use zeroize::Zeroize;
 pub use crate::b64::{
     Base64Error, b64_decode_strict, b64_encode, b64url_decode_strict, b64url_encode,
 };
+use crate::rsa::RsaPublicKey;
 use crate::sig::{PublicKey, SignError, SignatureAlgorithm, SignatureError, Signer};
 
 /// Why a compact JWS could not be made, was malformed or did not verify.
@@ -283,17 +288,51 @@ pub fn verify_compact_pinned<'a>(
     key: &PublicKey,
 ) -> Result<VerifiedCompact<'a>, JwsError> {
     let verified = verify_compact(parts, key)?;
-    let header_str = std::str::from_utf8(verified.header()).map_err(|_| JwsError::Header)?;
-    let facts: HeaderFacts = serde_json::from_str(header_str).map_err(|_| JwsError::Header)?;
-    if facts.critical {
-        return Err(JwsError::Critical);
-    }
     let names: &[&str] = match key.algorithm() {
         SignatureAlgorithm::Es256 => &["ES256"],
         // RFC 8037 registered "EdDSA"; the fully-specified "Ed25519" came
         // later. The JWK reader accepts both, so this does too.
         SignatureAlgorithm::Ed25519 => &["EdDSA", "Ed25519"],
     };
+    require_pinned_header(verified, names)
+}
+
+/// Checks an RS256 signature under an identity provider's RSA key, and then
+/// that the authenticated header names `RS256`.
+///
+/// This is [`verify_compact_pinned`] for the one RSA scheme ADR 0004 admits:
+/// a token an identity provider signed, under a key configuration pins (see
+/// [`crate::rsa`]). There is deliberately no unpinned form. The header must
+/// be a JSON object in which `alg` appears once, as the string `RS256`, and
+/// which has no `crit` member; it is read only after the signature checks
+/// out, and it never chooses the algorithm.
+///
+/// # Errors
+/// [`JwsError::Signature`] first, for a signature that is not as long as the
+/// modulus or does not verify. Then [`JwsError::Header`],
+/// [`JwsError::AlgMismatch`] and [`JwsError::Critical`] as for
+/// [`verify_compact_pinned`].
+pub fn verify_compact_rs256_pinned<'a>(
+    parts: &'a CompactParts,
+    key: &RsaPublicKey,
+) -> Result<VerifiedCompact<'a>, JwsError> {
+    key.verify(&parts.signing_input, &parts.signature)?;
+    require_pinned_header(VerifiedCompact { parts }, &["RS256"])
+}
+
+/// The header policy of the pinned verifiers, applied to a token whose
+/// signature has been checked: the header is one valid-UTF-8 JSON object with
+/// no duplicate keys, it names one of `names` as its `alg` exactly once, and
+/// it has no `crit` member or RFC 7797 `b64: false`.
+fn require_pinned_header<'a>(
+    verified: VerifiedCompact<'a>,
+    names: &[&str],
+) -> Result<VerifiedCompact<'a>, JwsError> {
+    let header_str = std::str::from_utf8(verified.header()).map_err(|_| JwsError::Header)?;
+    let facts: HeaderFacts = serde_json::from_str(header_str).map_err(|_| JwsError::Header)?;
+    if facts.critical {
+        return Err(JwsError::Critical);
+    }
     match facts.alg {
         Some(Alg::Text(name)) if names.contains(&name.as_str()) => Ok(verified),
         _ => Err(JwsError::AlgMismatch),

@@ -1,0 +1,662 @@
+//! Positive and adversarial tests for the Receipt WAL dispatch boundary
+//! (`RMP-035`: "no record, no action").
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+mod common;
+
+use std::time::Duration;
+
+use common::{
+    Event, GENEROUS, HOUR, Mode, NOW, PAYLOAD, RESERVATION, call, dangerous_tool, digest, engine,
+    facts, forward, harmless_tool, operation, rig, rig_with, sink, spiffe, subject, token_service,
+    trace, txn,
+};
+use tatarus_core::{
+    ActionClass, ActionClasses, Clock, Effect, Jti, KeyCustody, Outcome, Reason, ResourceUri,
+    ScopeName, Stage,
+};
+use tatarus_crypto::sha256;
+use tatarus_dispatch_record::{
+    BackendOutcome, BackendResult, ConfigError, DispatchRecorder, MAX_CALL_WINDOW_CEILING,
+    OutcomeRecord, RecordPolicy, RecorderConfig, RetryError, UnrecordedCause,
+};
+use tatarus_pep::{
+    Budget, Completion, EchoedTag, PortFailure, ResponseAnswer, ResponseReply, Target, TargetKind,
+};
+use tatarus_wal::statement::{BackendReference, MintKind, MintRecord, Scopes};
+use tatarus_wal::{FindingKind, ReceiptSummary, Statement, reconcile};
+
+fn echo(tag: tatarus_pep::CallTag) -> EchoedTag {
+    EchoedTag::from_wire(tag.wire())
+}
+
+fn mint_for_high_impact(rig: &common::Rig) -> tatarus_wal::VerifiedRecord {
+    let ts_node = rig.pki.node(&token_service());
+    let mint = MintRecord {
+        operation_id: Some(operation()),
+        jti: Jti::parse("5b1d7a20-61e8-4d1f-8c2b-7e3f1a5b0001").unwrap(),
+        txn: txn(),
+        node: token_service(),
+        time: NOW,
+        kind: MintKind::Exchange,
+        sub: subject(),
+        actor: spiffe("agents", "assistant"),
+        audience: ResourceUri::parse("https://payments.example/v1").unwrap(),
+        scope: Scopes::new(std::iter::once(ScopeName::parse("payments:write").unwrap()).collect())
+            .unwrap(),
+        hops_left: 1,
+        approval_h: Some(digest(200)),
+        request_digest: Some(sha256(PAYLOAD)),
+    };
+    let signer = rig.pki.signer(&ts_node);
+    let record = signer
+        .sign(&Statement::Mint(mint), rig.clock.as_ref())
+        .unwrap();
+    record
+        .verify_with_chain(&ts_node.chain, &rig.pki.roots, NOW)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile()
+ {
+    let rig = rig();
+    let (orphan_sink, told) = sink();
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), Some(orphan_sink));
+
+    let recorded = rig.recorder.dispatch(fwd, facts()).await.unwrap();
+    let (payload, open) = recorded.into_parts();
+    let intent_digest = open.intent().expect("intent durable").digest;
+    assert_eq!(open.operation(), &operation());
+
+    // Simulate transmitting the payload to the backend only after Recorded is obtained.
+    rig.replicas
+        .timeline
+        .lock()
+        .unwrap()
+        .push(Event::PayloadSent(payload.clone()));
+
+    // Verify strict happens-before: at least a quorum (2) acknowledged the intent
+    // before the payload was sent.
+    {
+        let events = rig.replicas.timeline.lock().unwrap();
+        let sent_idx = events
+            .iter()
+            .position(|e| matches!(e, Event::PayloadSent(_)))
+            .expect("payload sent");
+        let acks_before_send = events[..sent_idx]
+            .iter()
+            .filter(|e| matches!(e, Event::Acked { digest, .. } if *digest == intent_digest))
+            .count();
+        assert!(
+            acks_before_send >= 2,
+            "quorum of intent acks must precede payload dispatch; saw {acks_before_send}"
+        );
+    }
+
+    rig.clock.advance(Duration::from_millis(250));
+    let answered = open.answered();
+    let reply = Ok(ResponseReply {
+        tag: echo(answered.tag()),
+        operation: operation(),
+        answer: ResponseAnswer::Release(b"{\"status\":\"ok\"}".to_vec()),
+    });
+    let closed = answered
+        .record(
+            BackendResult {
+                outcome: BackendOutcome::Committed,
+                reference: Some(BackendReference::parse("pay_991").unwrap()),
+            },
+            reply,
+        )
+        .await;
+
+    let (completion, outcome_rec) = closed.into_parts();
+    let delivery = match completion {
+        Completion::Deliver(delivery) => delivery,
+        Completion::Withhold(refused) => panic!("expected delivery, got {refused:?}"),
+    };
+    assert_eq!(delivery.into_response(), b"{\"status\":\"ok\"}");
+    assert!(matches!(outcome_rec, OutcomeRecord::Durable(_)));
+    assert!(told.lock().unwrap().is_empty(), "settled call has no debt");
+
+    // Verify both records stored on replicas and check every intent/outcome field.
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.intents.len(), 1);
+    assert_eq!(sorted.outcomes.len(), 1);
+    let intent = sorted.intents[0].statement();
+    assert_eq!(intent.operation_id, operation());
+    assert_eq!(intent.node, engine());
+    assert_eq!(intent.time, NOW);
+    assert_eq!(intent.request_digest, sha256(PAYLOAD));
+    assert!(intent.high_impact);
+    assert_eq!(intent.approval_h, Some(digest(200)));
+
+    let outcome = sorted.outcomes[0].statement();
+    assert_eq!(outcome.operation_id, operation());
+    assert_eq!(outcome.node, engine());
+    assert_eq!(outcome.time, NOW.plus(Duration::from_millis(250)));
+    assert_eq!(outcome.outcome, Outcome::Committed);
+    assert!(!outcome.response_withheld);
+    assert_eq!(
+        outcome.backend_reference.as_ref().map(|r| r.as_str()),
+        Some("pay_991")
+    );
+
+    // Reconciliation with the matching mint and receipt summary must report zero findings,
+    // even well after the call deadline and receipt grace window.
+    let mut records = rig.replicas.verified(&rig.pki.roots);
+    records.push(mint_for_high_impact(&rig));
+    let all = tatarus_wal::reconcile::VerifiedRecords::from_verified(records);
+    let receipts = ReceiptSummary::new([operation()]);
+    let later = NOW.plus(HOUR);
+    let findings = reconcile(
+        &all.intents,
+        &all.outcomes,
+        &all.mints,
+        &all.approval_uses,
+        &receipts,
+        &[],
+        later,
+    );
+    assert!(
+        findings.is_empty(),
+        "expected clean reconcile, got {findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn wal_unavailable_refuses_with_503_record_unavailable_and_never_dispatches() {
+    let rig = rig_with(
+        KeyCustody::Hardware,
+        vec![Mode::Refuse, Mode::Refuse, Mode::Refuse],
+        GENEROUS,
+        RecorderConfig::default(),
+    );
+    let (orphan_sink, told) = sink();
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), Some(orphan_sink));
+
+    let mut refused = rig
+        .recorder
+        .dispatch(fwd, facts())
+        .await
+        .expect_err("WAL down must refuse");
+    assert_eq!(refused.refusal().reason, Reason::RecordUnavailable);
+    assert_eq!(refused.refusal().http_status(), 503);
+    assert_eq!(refused.refusal().stage, Stage::Dispatch);
+    assert_eq!(refused.refusal().trace_id, Some(trace()));
+    assert_eq!(refused.budget(), Budget::Release(RESERVATION));
+    assert_eq!(refused.outcome(), Some(Outcome::NotSent));
+    assert_eq!(refused.operation(), Some(&operation()));
+
+    // No payload was sent and no replica stored anything.
+    assert!(rig.replicas.timeline.lock().unwrap().is_empty());
+    assert!(rig.replicas.verified(&rig.pki.roots).is_empty());
+
+    // Debt transfers once cleanly; sink stays silent once taken.
+    let debt = refused.take_debt().expect("debt present");
+    assert_eq!(debt.budget(), Budget::Release(RESERVATION));
+    assert_eq!(debt.outcome(), Some(Outcome::NotSent));
+    assert!(refused.take_debt().is_none());
+    drop(refused);
+    assert!(told.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn wal_quorum_shortfall_refuses_dispatch_and_close_record_clears_minority_intent() {
+    // Only 1 of 3 replicas acknowledges; quorum is 2.
+    let rig = rig_with(
+        KeyCustody::Hardware,
+        vec![Mode::Ack, Mode::Refuse, Mode::Refuse],
+        GENEROUS,
+        RecorderConfig::default(),
+    );
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+
+    let mut refused = rig
+        .recorder
+        .dispatch(fwd, facts())
+        .await
+        .expect_err("1 of 2 acks must refuse");
+    assert_eq!(refused.refusal().reason, Reason::RecordUnavailable);
+    assert_eq!(refused.refusal().http_status(), 503);
+    let _debt = refused.take_debt();
+
+    // Minority replica holds the intent -> without closing, reconciliation would flag an orphan.
+    let sorted_before = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted_before.intents.len(), 1);
+    assert!(sorted_before.outcomes.is_empty());
+
+    let close = refused
+        .take_close()
+        .expect("signed not_sent close record for minority intent");
+    assert!(close.is_retryable());
+    assert_eq!(close.outcome(), Outcome::NotSent);
+    assert_eq!(close.cause(), &UnrecordedCause::NotSent);
+    assert!(refused.take_close().is_none());
+
+    // Once WAL quorum recovers, retrying the close record closes the minority intent cleanly.
+    rig.replicas.set_all(Mode::Ack);
+    let durable = rig.recorder.retry(&close).await.expect("close succeeds");
+    assert!(durable.acks.len() >= 2);
+
+    let sorted_after = rig.replicas.sorted(&rig.pki.roots);
+    let findings = reconcile(
+        &sorted_after.intents,
+        &sorted_after.outcomes,
+        &[],
+        &[],
+        &ReceiptSummary::new([]),
+        &[],
+        NOW.plus(HOUR),
+    );
+    assert!(
+        findings.is_empty(),
+        "minority intent closed as NotSent must reconcile cleanly: {findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn wal_deadline_exceeded_refuses_before_dispatch() {
+    let rig = rig_with(
+        KeyCustody::Hardware,
+        vec![Mode::Ack, Mode::Silent, Mode::Silent],
+        Duration::from_millis(40),
+        RecorderConfig::default(),
+    );
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+
+    let mut refused = rig
+        .recorder
+        .dispatch(fwd, facts())
+        .await
+        .expect_err("timed-out quorum must refuse");
+    assert_eq!(refused.refusal().reason, Reason::RecordUnavailable);
+    assert_eq!(refused.refusal().http_status(), 503);
+    assert!(refused.take_close().is_some());
+    let _debt = refused.take_debt();
+}
+
+#[tokio::test]
+async fn evaluation_key_custody_refuses_high_impact_intent_without_touching_wal() {
+    let rig = rig_with(
+        KeyCustody::Evaluation,
+        vec![Mode::Ack; 3],
+        GENEROUS,
+        RecorderConfig::default(),
+    );
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+
+    let mut refused = rig
+        .recorder
+        .dispatch(fwd, facts())
+        .await
+        .expect_err("evaluation key must not sign high-impact intent");
+    assert_eq!(refused.refusal().reason, Reason::EvaluationKeyCustody);
+    assert_eq!(refused.refusal().stage, Stage::Dispatch);
+    assert_eq!(rig.replicas.appends_attempted(), 0);
+    assert!(refused.take_close().is_none());
+    let _debt = refused.take_debt();
+}
+
+#[tokio::test]
+async fn expired_node_key_refuses_without_touching_wal() {
+    let rig = rig();
+    // Advance clock past the 9-hour validity of the test node certificate.
+    rig.clock.advance(HOUR.saturating_mul(10));
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let mut f = facts();
+    f.call_deadline = rig.clock.now().plus(Duration::from_secs(60));
+
+    let mut refused = rig
+        .recorder
+        .dispatch(fwd, f)
+        .await
+        .expect_err("expired key must refuse");
+    assert_eq!(refused.refusal().reason, Reason::RecordUnavailable);
+    assert_eq!(rig.replicas.appends_attempted(), 0);
+    assert!(refused.take_close().is_none());
+    let _debt = refused.take_debt();
+}
+
+#[tokio::test]
+async fn invalid_call_deadlines_refuse_with_policy_error_and_touch_no_replica() {
+    let rig = rig();
+    for bad_deadline in [
+        NOW,                               // not after now
+        NOW.minus(Duration::from_secs(5)), // in the past
+        NOW.plus(MAX_CALL_WINDOW_CEILING)
+            .plus(Duration::from_secs(1)), // hides orphan forever
+    ] {
+        let req = call(dangerous_tool());
+        let fwd = forward(&req, dangerous_tool(), None);
+        let mut f = facts();
+        f.call_deadline = bad_deadline;
+
+        let mut refused = rig
+            .recorder
+            .dispatch(fwd, f)
+            .await
+            .expect_err("bad call_deadline must refuse");
+        assert_eq!(refused.refusal().reason, Reason::PolicyError);
+        assert_eq!(rig.replicas.appends_attempted(), 0);
+        assert!(refused.take_close().is_none());
+        let _debt = refused.take_debt();
+    }
+}
+
+#[tokio::test]
+async fn withheld_response_on_committed_action_records_both_committed_and_withheld() {
+    let rig = rig();
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+
+    let (_, open) = rig
+        .recorder
+        .dispatch(fwd, facts())
+        .await
+        .unwrap()
+        .into_parts();
+    let answered = open.answered();
+    let reply: Result<ResponseReply<Vec<u8>>, PortFailure> = Ok(ResponseReply {
+        tag: echo(answered.tag()),
+        operation: operation(),
+        answer: ResponseAnswer::Withhold,
+    });
+    let closed = answered
+        .record(
+            BackendResult {
+                outcome: BackendOutcome::Committed,
+                reference: Some(BackendReference::parse("txn_77").unwrap()),
+            },
+            reply,
+        )
+        .await;
+    let (completion, record) = closed.into_parts();
+    assert!(matches!(completion, Completion::Withhold(_)));
+    assert!(matches!(record, OutcomeRecord::Durable(_)));
+
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.outcomes.len(), 1);
+    let outcome = sorted.outcomes[0].statement();
+    assert_eq!(outcome.outcome, Outcome::Committed);
+    assert!(outcome.response_withheld);
+    assert_eq!(
+        outcome.backend_reference.as_ref().map(|r| r.as_str()),
+        Some("txn_77")
+    );
+}
+
+#[tokio::test]
+async fn not_sent_and_no_answer_record_matching_outcomes_and_clamp_clock_rollback() {
+    // 1. not_sent with a minor clock rollback inside the key validity window.
+    let rig = rig();
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let (_, open) = rig
+        .recorder
+        .dispatch(fwd, facts())
+        .await
+        .unwrap()
+        .into_parts();
+    rig.clock.set(NOW.minus(Duration::from_secs(5)));
+    let (mut refused, record) = open.not_sent().await.into_parts();
+    assert_eq!(refused.outcome(), Some(Outcome::NotSent));
+    assert_eq!(refused.budget(), Budget::Release(RESERVATION));
+    let _debt = refused.take_debt();
+    assert!(matches!(record, OutcomeRecord::Durable(_)));
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    assert_eq!(sorted.outcomes[0].statement().outcome, Outcome::NotSent);
+    assert_eq!(
+        sorted.outcomes[0].statement().time,
+        NOW,
+        "outcome time must never precede its intent"
+    );
+
+    // 2. no_answer records Outcome::Unknown and holds the reservation.
+    let rig2 = common::rig();
+    let req2 = call(dangerous_tool());
+    let fwd2 = forward(&req2, dangerous_tool(), None);
+    let (_, open2) = rig2
+        .recorder
+        .dispatch(fwd2, facts())
+        .await
+        .unwrap()
+        .into_parts();
+    let (mut refused2, record2) = open2.no_answer().await.into_parts();
+    assert_eq!(refused2.refusal().reason, Reason::OutcomeUnknown);
+    assert_eq!(refused2.budget(), Budget::Hold(RESERVATION));
+    assert_eq!(refused2.outcome(), Some(Outcome::Unknown));
+    let _debt2 = refused2.take_debt();
+    assert!(matches!(record2, OutcomeRecord::Durable(_)));
+    let sorted2 = rig2.replicas.sorted(&rig2.pki.roots);
+    assert_eq!(sorted2.outcomes[0].statement().outcome, Outcome::Unknown);
+}
+
+#[tokio::test]
+async fn outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_it_and_rejects_other_node()
+ {
+    let rig = rig();
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), None);
+    let (_, open) = rig
+        .recorder
+        .dispatch(fwd, facts())
+        .await
+        .unwrap()
+        .into_parts();
+
+    // WAL fails after the backend has already executed the action.
+    rig.replicas.set_all(Mode::Refuse);
+    let answered = open.answered();
+    let reply = Ok(ResponseReply {
+        tag: echo(answered.tag()),
+        operation: operation(),
+        answer: ResponseAnswer::Release(b"done".to_vec()),
+    });
+    let (_, outcome_rec) = answered
+        .record(
+            BackendResult {
+                outcome: BackendOutcome::Committed,
+                reference: None,
+            },
+            reply,
+        )
+        .await
+        .into_parts();
+
+    let pending = match outcome_rec {
+        OutcomeRecord::Unrecorded(p) => p,
+        other @ (OutcomeRecord::NotRequired | OutcomeRecord::Durable(_)) => {
+            panic!("expected Unrecorded, got {other:?}")
+        }
+    };
+    assert!(pending.is_retryable());
+    assert_eq!(pending.operation(), &operation());
+    assert_eq!(pending.outcome(), Outcome::Committed);
+    assert!(matches!(pending.cause(), UnrecordedCause::NoQuorum(_)));
+
+    // Before retry: reconciliation flags IntentWithoutOutcome after call_deadline + 5 min.
+    let mut records = rig.replicas.verified(&rig.pki.roots);
+    records.push(mint_for_high_impact(&rig));
+    let before = tatarus_wal::reconcile::VerifiedRecords::from_verified(records);
+    let findings_before = reconcile(
+        &before.intents,
+        &before.outcomes,
+        &before.mints,
+        &before.approval_uses,
+        &ReceiptSummary::new([operation()]),
+        &[],
+        NOW.plus(HOUR),
+    );
+    assert!(
+        findings_before
+            .iter()
+            .any(|f| f.kind == FindingKind::IntentWithoutOutcome
+                && f.operation_id.as_ref() == Some(&operation())),
+        "expected IntentWithoutOutcome, got {findings_before:?}"
+    );
+
+    // A recorder for a different node must refuse to retry another node's signed outcome.
+    let other_node = rig.pki.node(&spiffe("gateway", "engine-b"));
+    let other_recorder = DispatchRecorder::new(
+        rig.replicas.client(2, GENEROUS),
+        rig.pki.signer(&other_node),
+        rig.clock.clone(),
+        RecorderConfig::default(),
+    );
+    assert_eq!(
+        other_recorder.retry(&pending).await.unwrap_err(),
+        RetryError::OtherNode
+    );
+
+    // Recover WAL and retry twice: both succeed with the exact same digest (idempotent).
+    rig.replicas.set_all(Mode::Ack);
+    let d1 = rig.recorder.retry(&pending).await.unwrap();
+    let d2 = rig.recorder.retry(&pending).await.unwrap();
+    assert_eq!(d1.digest, d2.digest);
+    assert_eq!(rig.replicas.holders(&d1.digest), 3);
+
+    // Reconciliation now reports zero findings.
+    let mut records_after = rig.replicas.verified(&rig.pki.roots);
+    records_after.push(mint_for_high_impact(&rig));
+    let after = tatarus_wal::reconcile::VerifiedRecords::from_verified(records_after);
+    let findings_after = reconcile(
+        &after.intents,
+        &after.outcomes,
+        &after.mints,
+        &after.approval_uses,
+        &ReceiptSummary::new([operation()]),
+        &[],
+        NOW.plus(HOUR),
+    );
+    assert!(
+        findings_after.is_empty(),
+        "expected zero findings after retry, got {findings_after:?}"
+    );
+}
+
+#[tokio::test]
+async fn dropped_open_intent_notifies_orphan_sink_and_reconcile_detects_missing_outcome() {
+    let rig = rig();
+    let (orphan_sink, told) = sink();
+    let req = call(dangerous_tool());
+    let fwd = forward(&req, dangerous_tool(), Some(orphan_sink));
+    let (_, open) = rig
+        .recorder
+        .dispatch(fwd, facts())
+        .await
+        .unwrap()
+        .into_parts();
+    drop(open);
+
+    let orphans = told.lock().unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0].budget(), Budget::Hold(RESERVATION));
+    assert_eq!(orphans[0].outcome(), Some(Outcome::Unknown));
+    drop(orphans);
+
+    let sorted = rig.replicas.sorted(&rig.pki.roots);
+    let findings = reconcile(
+        &sorted.intents,
+        &sorted.outcomes,
+        &[],
+        &[],
+        &ReceiptSummary::new([]),
+        &[],
+        NOW.plus(HOUR),
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.kind == FindingKind::IntentWithoutOutcome)
+    );
+}
+
+#[tokio::test]
+async fn state_changing_or_high_impact_policy_skips_harmless_and_records_external_models() {
+    let config = RecorderConfig::new(
+        RecordPolicy::StateChangingOrHighImpact,
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    let rig = rig_with(KeyCustody::Hardware, vec![Mode::Ack; 3], GENEROUS, config);
+
+    // 1. Read-only non-high-impact tool: not recorded, zero WAL traffic.
+    let req_harmless = call(harmless_tool());
+    let fwd_harmless = forward(&req_harmless, harmless_tool(), None);
+    let (_, open_harmless) = rig
+        .recorder
+        .dispatch(fwd_harmless, facts())
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(open_harmless.intent().is_none());
+    let answered = open_harmless.answered();
+    let reply = Ok(ResponseReply {
+        tag: echo(answered.tag()),
+        operation: operation(),
+        answer: ResponseAnswer::Release(b"ok".to_vec()),
+    });
+    let (_, rec) = answered
+        .record(
+            BackendResult {
+                outcome: BackendOutcome::Committed,
+                reference: None,
+            },
+            reply,
+        )
+        .await
+        .into_parts();
+    assert!(matches!(rec, OutcomeRecord::NotRequired));
+    assert_eq!(rig.replicas.appends_attempted(), 0);
+
+    // 2. Model route in a high-impact class (ExternalSink): MUST be recorded even though
+    //    the freshness ladder exempts model routes.
+    let external_model = Target {
+        kind: TargetKind::Model,
+        classes: ActionClasses::from_recorded(Some(&[ActionClass::ExternalSink])),
+        effect: Effect::ReadOnly,
+    };
+    let req_model = call(external_model.clone());
+    let fwd_model = forward(&req_model, external_model, None);
+    let (_, open_model) = rig
+        .recorder
+        .dispatch(fwd_model, facts())
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(
+        open_model.intent().is_some(),
+        "external model must be recorded under StateChangingOrHighImpact"
+    );
+    let (mut refused, rec) = open_model.not_sent().await.into_parts();
+    assert!(matches!(rec, OutcomeRecord::Durable(_)));
+    let _debt = refused.take_debt();
+
+    // Verify invalid config windows are rejected.
+    assert_eq!(
+        RecorderConfig::new(RecordPolicy::EveryCall, Duration::ZERO).unwrap_err(),
+        ConfigError::CallWindow
+    );
+    assert_eq!(
+        RecorderConfig::new(
+            RecordPolicy::EveryCall,
+            MAX_CALL_WINDOW_CEILING.saturating_add(Duration::from_secs(1))
+        )
+        .unwrap_err(),
+        ConfigError::CallWindow
+    );
+}
