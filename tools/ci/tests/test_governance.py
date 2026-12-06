@@ -505,6 +505,29 @@ class TheGatesRunWhole(unittest.TestCase):
     def test_the_msrv_job_runs_whole(self):
         self.assertEqual(job_parts(self.code, "msrv"), MSRV)
 
+    def test_the_pinned_inventory_producer_and_verifier_run_together(self):
+        _, steps = job_parts(self.code, "contracts")
+        checkout = [
+            "      - name: Check out the producer of the signed inventory fixtures",
+            "        uses: actions/checkout@<pinned>",
+            "        with:",
+            "          repository: aisecnomad/Nexus-Symbiote",
+            "          ref: 5be645f2baef2f300ad983ce45992b2dd164b434",
+            "          path: .ci/symbiote-inventory",
+            "          persist-credentials: false",
+        ]
+        replay = [
+            "      - name: Regenerate the inventories and verify their DSSE contracts",
+            "        run: |",
+            '          source_tree="$GITHUB_WORKSPACE/.ci/symbiote-inventory"',
+            '          peer="$RUNNER_TEMP/symbiote-inventory-venv"',
+            '          python3.12 -I -m venv "$peer"',
+            '          "$peer/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: -r "$source_tree/requirements-action.lock"',
+            '          "$peer/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"',
+            '          "$peer/bin/python" -I tests/replay_symbiote.py --source-commit "$(git -C "$source_tree" rev-parse HEAD)"',
+        ]
+        self.assertIn((checkout, replay), list(zip(steps, steps[1:])))
+
     def test_the_traceability_lane_runs_whole(self):
         self.assertEqual(job_parts(self.code, "traceability"), TRACEABILITY)
 
