@@ -1,0 +1,20 @@
+[package]
+name = "tatarus-state-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Phase 1 durable state store contracts: fenced-failover Token Service DB with atomic mint transactions, 3-zone & encryption-from-day-0 deployment guards, volatile replay cache failover cutoff, and erasable subject-to-person directory"
+
+[lints]
+workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
