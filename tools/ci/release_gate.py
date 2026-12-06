@@ -11,8 +11,8 @@ a reviewed change to one small file.
 
 Checked, every one a refusal on its own:
 
-* the envelope is a DSSE envelope for an in-toto statement with at least one
-  signature present (the signature itself is slsa-verifier's job);
+* the attestation carries a DSSE envelope, either directly or in the pinned
+  generator's Sigstore v0.3 bundle, with at least one signature present;
 * the statement is in-toto v0.1 with a SLSA provenance v0.2 predicate, the
   format the pinned generator emits; any other version is refused rather than
   guessed at;
@@ -22,9 +22,9 @@ Checked, every one a refusal on its own:
 * the source is ``git+https://github.com/<repository>@refs/tags/<tag>`` for
   the pinned repository and the tag the caller expects, built from the pinned
   entry point, and the tag has the form ``vMAJOR.MINOR.PATCH``;
-* the build ran on a tag push (not a dispatch, not a branch) of the repository
-  with the pinned immutable repository id and owner id, at the commit the
-  source names, and the materials name that same source and commit.
+* the build ran on a tag push of the repository with the pinned immutable
+  repository id and owner id, and the invocation and materials agree on the
+  source commit. The workflow also pins that commit to the release run.
 
 Exit status: 0 when every check passes, 1 when any check refuses, 2 on a
 usage or read error. Standard library only.
@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 PAYLOAD_TYPE = "application/vnd.in-toto+json"
+BUNDLE_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 STATEMENT_TYPE = "https://in-toto.io/Statement/v0.1"
 PREDICATE_TYPE = "https://slsa.dev/provenance/v0.2"
 # Used with fullmatch only: `$` also matches before a trailing line feed.
@@ -130,9 +131,9 @@ def _get(obj: Any, *keys: str) -> Any:
 
 
 def decode_envelope(raw: bytes, refusals: list[str]) -> dict[str, Any] | None:
-    """Return the in-toto statement inside a DSSE envelope, or None after recording why not."""
+    """Read the in-toto statement in a bare DSSE envelope or Sigstore v0.3 bundle."""
     if len(raw) > MAX_ENVELOPE_BYTES:
-        refusals.append(f"envelope is {len(raw)} bytes; the limit is {MAX_ENVELOPE_BYTES}")
+        refusals.append(f"envelope exceeds the {MAX_ENVELOPE_BYTES}-byte limit")
         return None
     try:
         envelope = json.loads(raw.decode("utf-8"))
@@ -142,6 +143,20 @@ def decode_envelope(raw: bytes, refusals: list[str]) -> dict[str, Any] | None:
     if not isinstance(envelope, dict):
         refusals.append("envelope is not a JSON object")
         return None
+    if "mediaType" in envelope or "dsseEnvelope" in envelope:
+        if envelope.get("mediaType") != BUNDLE_TYPE:
+            refusals.append("Sigstore bundle has an unsupported mediaType")
+            return None
+        if any(key in envelope for key in ("payloadType", "payload", "signatures", "messageSignature")):
+            refusals.append("Sigstore bundle has ambiguous signed content")
+            return None
+        if not isinstance(envelope.get("verificationMaterial"), dict):
+            refusals.append("Sigstore bundle has no verificationMaterial object")
+            return None
+        envelope = envelope.get("dsseEnvelope")
+        if not isinstance(envelope, dict):
+            refusals.append("Sigstore bundle has no dsseEnvelope object")
+            return None
     if envelope.get("payloadType") != PAYLOAD_TYPE:
         refusals.append(f"payloadType is {envelope.get('payloadType')!r}, not {PAYLOAD_TYPE!r}")
     signatures = envelope.get("signatures")
@@ -174,6 +189,8 @@ def check_statement(
     lock: dict[str, str],
     tag: str,
     artifact_sha256: str,
+    *,
+    expected_commit: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Compare the statement against the lock. Returns (refusals, facts verified)."""
     refusals: list[str] = []
@@ -222,18 +239,27 @@ def check_statement(
         refusals.append(f"buildType is {build_type!r}, not the pinned {lock['RELEASE_BUILD_TYPE']!r}")
 
     expected_ref = f"refs/tags/{tag}"
-    expected_uri = f"git+https://github.com/{lock['RELEASE_SOURCE_REPOSITORY']}@{expected_ref}"
+    expected_repository = f"git+https://github.com/{lock['RELEASE_SOURCE_REPOSITORY']}"
+    expected_uri = f"{expected_repository}@{expected_ref}"
     source = _get(predicate, "invocation", "configSource")
     uri = _get(source, "uri")
     commit = _get(source, "digest", "sha1")
     entry_point = _get(source, "entryPoint")
-    if uri != expected_uri:
-        refusals.append(f"source is {uri!r}, not {expected_uri!r}")
+    if not isinstance(uri, str):
+        refusals.append("source URI is missing or not a string")
     else:
-        facts.append(f"source {uri}")
+        repository, _, ref = uri.partition("@")
+        if repository != expected_repository:
+            refusals.append(f"source repository is {repository!r}, not {expected_repository!r}")
+        if ref != expected_ref:
+            refusals.append(f"source ref is {ref!r}, not {expected_ref!r}")
+        if uri == expected_uri:
+            facts.append(f"source {uri}")
     if not isinstance(commit, str) or not SHA1_RE.fullmatch(commit):
         refusals.append("source commit (configSource.digest.sha1) is missing or malformed")
         commit = None
+    elif expected_commit is not None and commit != expected_commit:
+        refusals.append(f"source commit is {commit!r}, not the release commit {expected_commit!r}")
     if entry_point != lock["RELEASE_ENTRY_POINT"]:
         refusals.append(f"entry point is {entry_point!r}, not {lock['RELEASE_ENTRY_POINT']!r}")
 
@@ -277,13 +303,23 @@ def check_statement(
     return refusals, facts
 
 
-def verify(provenance: Path, artifact: Path, tag: str, lock_path: Path) -> tuple[list[str], list[str]]:
+def verify(
+    provenance: Path,
+    artifact: Path,
+    tag: str,
+    lock_path: Path,
+    *,
+    expected_commit: str | None = None,
+) -> tuple[list[str], list[str]]:
     lock = read_lock(lock_path)
     refusals: list[str] = []
-    statement = decode_envelope(provenance.read_bytes(), refusals)
+    with provenance.open("rb") as signed:
+        statement = decode_envelope(signed.read(MAX_ENVELOPE_BYTES + 1), refusals)
     if statement is None:
         return refusals, []
-    more, facts = check_statement(statement, lock, tag, sha256_file(artifact))
+    more, facts = check_statement(
+        statement, lock, tag, sha256_file(artifact), expected_commit=expected_commit
+    )
     return refusals + more, facts
 
 
@@ -292,10 +328,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--provenance", required=True, type=Path, help="DSSE envelope (.intoto.jsonl)")
     parser.add_argument("--artifact", required=True, type=Path, help="the file the attestation is about")
     parser.add_argument("--tag", required=True, help="the release tag the attestation must name, vMAJOR.MINOR.PATCH")
+    parser.add_argument("--commit", help="the Git commit selected by the release workflow")
     parser.add_argument("--lock", type=Path, default=Path(__file__).with_name("release.lock"))
     args = parser.parse_args(argv)
     try:
-        refusals, facts = verify(args.provenance, args.artifact, args.tag, args.lock)
+        refusals, facts = verify(
+            args.provenance, args.artifact, args.tag, args.lock, expected_commit=args.commit
+        )
     except (OSError, LockError) as exc:
         print(f"release gate: cannot run: {exc}", file=sys.stderr)
         return 2
