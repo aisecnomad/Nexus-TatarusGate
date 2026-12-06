@@ -23,10 +23,10 @@ use std::time::Duration;
 
 use base64::prelude::*;
 use tatarus_core::{
-    KeyId, ManualClock, ResourceUri, StateIsolation, Subject, UnixMillis, UserHandle,
+    KeyId, ManualClock, ResourceUri, StateIsolation, Subject, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
-use tatarus_token::{MintRequest, MintedToken, TokenExchange, TokenMint, TokenVerifier};
+use tatarus_token::{MintedToken, TokenExchange, TokenMint, TokenVerifier};
 
 const ISSUER: &str = "tatarus-conformance";
 
@@ -54,14 +54,12 @@ fn child_presenter() -> KeyId {
 
 fn mint_root(key: &SigningKey, clock: &ManualClock) -> MintedToken {
     let mint = TokenMint::new(ISSUER, key, clock);
-    mint.mint(MintRequest {
-        sub: test_subject(),
-        aud: test_resource(),
-        presenter_key: test_presenter(),
-        hops: 3,
-        state_isolation: StateIsolation::PerRequest,
-        lifetime_secs: 30,
-    })
+    mint.mint_root(
+        test_subject(),
+        test_resource(),
+        test_presenter(),
+        StateIsolation::PerRequest,
+    )
     .unwrap()
 }
 
@@ -116,44 +114,34 @@ fn c03_audience_is_single_resource_uri() {
 #[test]
 fn c04_lifetime_capped_at_60_seconds() {
     let (key, clock) = setup();
-    let mint = TokenMint::new(ISSUER, &key, &clock);
-
-    let over = mint.mint(MintRequest {
-        sub: test_subject(),
-        aud: test_resource(),
-        presenter_key: test_presenter(),
-        hops: 1,
-        state_isolation: StateIsolation::PerRequest,
-        lifetime_secs: 61,
-    });
-    assert!(over.is_err(), "conformance: >60s lifetime must be rejected");
-
-    let at_cap = mint
-        .mint(MintRequest {
-            sub: test_subject(),
-            aud: test_resource(),
-            presenter_key: test_presenter(),
-            hops: 1,
-            state_isolation: StateIsolation::PerRequest,
-            lifetime_secs: 60,
-        })
-        .unwrap();
-    assert_eq!(at_cap.claims().lifetime_secs(), 60);
+    let minted = mint_root(&key, &clock);
+    assert!(
+        minted.claims().lifetime_secs() <= 60,
+        "conformance: root token lifetime must not exceed 60s, got {}",
+        minted.claims().lifetime_secs()
+    );
 }
 
 #[test]
 fn c05_hop_budget_capped_at_3() {
     let (key, clock) = setup();
-    let mint = TokenMint::new(ISSUER, &key, &clock);
+    let minted = mint_root(&key, &clock);
+    assert!(
+        minted.claims().hop_remaining() <= 3,
+        "conformance: root token hop budget must not exceed 3, got {}",
+        minted.claims().hop_remaining()
+    );
 
-    let over = mint.mint(MintRequest {
-        sub: test_subject(),
-        aud: test_resource(),
-        presenter_key: test_presenter(),
-        hops: 4,
-        state_isolation: StateIsolation::PerRequest,
-        lifetime_secs: 30,
-    });
+    // mint_renewal rejects hops above HOPS_CEILING.
+    let mint = TokenMint::new(ISSUER, &key, &clock);
+    let over = mint.mint_renewal(
+        test_subject(),
+        test_resource(),
+        test_presenter(),
+        StateIsolation::PerRequest,
+        Txn::from_random([0xcc; 16]),
+        4, // exceeds ceiling
+    );
     assert!(over.is_err(), "conformance: >3 hops must be rejected");
 }
 
@@ -320,19 +308,13 @@ fn c11_expired_token_rejected_with_skew_tolerance() {
 }
 
 #[test]
-fn c12_zero_lifetime_rejected() {
+fn c12_root_token_has_positive_lifetime() {
     let (key, clock) = setup();
-    let mint = TokenMint::new(ISSUER, &key, &clock);
-
-    let result = mint.mint(MintRequest {
-        sub: test_subject(),
-        aud: test_resource(),
-        presenter_key: test_presenter(),
-        hops: 1,
-        state_isolation: StateIsolation::PerRequest,
-        lifetime_secs: 0,
-    });
-    assert!(result.is_err(), "conformance: zero lifetime must be rejected");
+    let minted = mint_root(&key, &clock);
+    assert!(
+        minted.claims().lifetime_secs() > 0,
+        "conformance: root token must have positive lifetime"
+    );
 }
 
 #[test]

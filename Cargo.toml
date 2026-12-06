@@ -31,9 +31,6 @@ tatarus-revocation = { path = "crates/tatarus-revocation", version = "0.1.0" }
 tatarus-revocation-state = { path = "crates/tatarus-revocation-state", version = "0.1.0" }
 tatarus-token = { path = "crates/tatarus-token", version = "0.1.0" }
 tatarus-policy = { path = "crates/tatarus-policy", version = "0.1.0" }
-tatarus-opa = { path = "crates/tatarus-opa", version = "0.1.0" }
-tatarus-session = { path = "crates/tatarus-session", version = "0.1.0" }
-tatarus-envoy = { path = "crates/tatarus-envoy", version = "0.1.0" }
 
 # Third-party crates: serialisation.
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }

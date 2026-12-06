@@ -109,7 +109,7 @@ impl<'a> ResourceServer<'a> {
             .resolve(bearer.as_str())
             .ok_or(AuthError::UnknownKey)?;
 
-        let verifier = TokenVerifier::new(self.issuer.clone(), self.clock);
+        let verifier = TokenVerifier::new(&self.issuer, self.clock);
         let verified = verifier.verify(
             bearer.as_str(),
             &signing_key,
@@ -128,11 +128,11 @@ mod tests {
     use http::header::AUTHORIZATION;
     use http::HeaderValue;
     use tatarus_core::{
-        KeyId, ManualClock, Namespace, ResourceUri, StateIsolation, Subject, UnixMillis,
+        KeyId, ManualClock, ResourceUri, StateIsolation, Subject, UnixMillis,
         UserHandle,
     };
     use tatarus_crypto::{SignatureAlgorithm, SigningKey};
-    use tatarus_token::{MintRequest, TokenMint};
+    use tatarus_token::TokenMint;
 
     use super::*;
 
@@ -159,19 +159,16 @@ mod tests {
     }
 
     fn mint_token(key: &SigningKey, clock: &ManualClock) -> String {
-        let mint = TokenMint::new(ISSUER.into(), key, clock);
+        let mint = TokenMint::new(ISSUER, key, clock);
         let result = mint
-            .mint(MintRequest {
-                sub: Subject::User(UserHandle::from_bytes([0x01; 8])),
-                aud: ResourceUri::parse("https://api.example.com/v1").unwrap(),
-                ns: Namespace::parse("acme").unwrap(),
-                presenter_key: KeyId::parse("key-01").unwrap(),
-                hops: 2,
-                state_isolation: StateIsolation::PerRequest,
-                lifetime_secs: 30,
-            })
+            .mint_root(
+                Subject::User(UserHandle::from_bytes([0x01; 8])),
+                ResourceUri::parse("https://api.example.com/v1").unwrap(),
+                KeyId::parse("key-01").unwrap(),
+                StateIsolation::PerRequest,
+            )
             .unwrap();
-        result.compact
+        result.into_compact()
     }
 
     fn resource() -> ResourceUri {
@@ -209,7 +206,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(caller.token().claims().iss(), ISSUER);
-        assert_eq!(caller.token().claims().hops_remaining(), 2);
+        assert_eq!(caller.token().claims().hop_remaining(), 3);
     }
 
     #[test]
@@ -287,7 +284,7 @@ mod tests {
         let token = mint_token(&key, &clock);
         let resolver = SingleKey(key.public_key());
 
-        clock.advance(Duration::from_secs(60));
+        clock.advance(Duration::from_secs(70));
 
         let server = ResourceServer::new(
             ISSUER.into(),
@@ -408,6 +405,6 @@ mod tests {
             .authenticate(&headers, &resource(), &presenter())
             .unwrap();
 
-        assert_eq!(caller.token().claims().hops_remaining(), 2);
+        assert_eq!(caller.token().claims().hop_remaining(), 3);
     }
 }
