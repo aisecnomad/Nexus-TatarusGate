@@ -2557,6 +2557,20 @@ evidence:
   shows: Exhausting one identity's budget refuses its next call with HTTP 429 while a second identity
     on the same route still succeeds.
   not_shown: Live distributed state store synchronization.
+- requirement: RMP-054
+  covers: partial
+  tests:
+  - tatarus-dataplane-diff::phase2_exit_gates::an_edge_user_without_an_inbound_bearer_still_requires_exchange
+  - tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence
+  shows: 'The in-process model reports a Gate 7 exchange for forwarded requests and detects a scripted
+    Envoy path that omits the exchange, including calls initiated by an edge user.
+
+    '
+  not_shown: 'Deployment of the external authorization and processing servers. Acceptance requires a request
+    through the tested Envoy listener and a backend observation of the exchanged credential and request
+    bytes.
+
+    '
 - requirement: RMP-055
   covers: partial
   tests:
@@ -2565,6 +2579,20 @@ evidence:
   shows: Outbound partner routes emit verifiable Ed25519/ES256 message signatures and inbound verification
     rejects missing, tampered, expired, untrusted-key, and replayed signatures.
   not_shown: Live multi-cluster HTTP transport between two partner deployments.
+- requirement: RMP-056
+  covers: partial
+  tests:
+  - tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence
+  - tatarus-dataplane-diff::phase2_exit_gates::prop_differential_replay_catches_every_single_plane_mutation
+  shows: '`run_differential_replay` compares 16 scripted MCP, A2A and model scenarios in memory. One path
+    invokes `tatarus_pep::decide` and the other drives the shared PEP in Envoy filter order. The comparison
+    detects all four injected differences in the suite.
+
+    '
+  not_shown: 'Replay through the tested fork and plain Envoy image listeners, including independent observations
+    of the backend credential and bytes for each input.
+
+    '
 - requirement: RMP-058
   covers: partial
   tests:
@@ -2594,6 +2622,35 @@ evidence:
   shows: DecisionEngine instruments Cedar policy evaluation microseconds and enforces p50 < 100 us in
     release builds on the reference policy bundle.
   not_shown: Measurement on the dedicated reference rig hardware with the full production policy set.
+- requirement: RMP-063
+  covers: partial
+  tests:
+  - tatarus-dataplane-diff::phase2_exit_gates::changed_tool_definition_at_server_is_caught_on_list_and_call
+  shows: 'In process, against a two-reviewer-signed `Registry` pinning `issue_refund` and `get_invoice`
+    under `rfc8785-jcs-v2`, mutating `issue_refund`''s `description` at the server causes `mediate_tools_list`
+    (`Registry::check_tools_list` + `tatarus_mcp::filter_tools_list`) to flag `DriftedFromApprovedPin`
+    and hide `issue_refund` while still serving `get_invoice`, and causes `mediate_tool_call` to refuse
+    `issue_refund` with `Reason::ToolUnavailable` (`403`) at `Stage::Validate`.
+
+    '
+  not_shown: 'Requests through the deployed fork and plain Envoy listeners to a changed MCP tool server,
+    including backend confirmation that neither data plane dispatched a denied call.
+
+    '
+- requirement: RMP-064
+  covers: partial
+  tests:
+  - tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence
+  - tatarus-dataplane-diff::phase2_exit_gates::conformance_matrix_lists_only_data_planes_with_passing_rows
+  shows: '`evaluate_conformance_matrix` produces in-process model rows (`16/16` vectors) for both `SupportedDataPlane::AgentgatewayFork`
+    and `SupportedDataPlane::PlainEnvoy` (`SUPPORTED_DATA_PLANES`), and fails if the corpus is empty or
+    if any supported data plane lacks a passing row.
+
+    '
+  not_shown: 'Conformance rows for the deployed fork and plain Envoy images from requests through their
+    actual listeners and independently observed backend traffic.
+
+    '
 - requirement: RMP-065
   covers: partial
   tests:
@@ -2602,6 +2659,21 @@ evidence:
   shows: CrossClusterKillDrill enforces the 5-second cross-cluster kill propagation gate across recorded
     cluster samples.
   not_shown: Measured propagation in the multi-cluster reference deployment.
+- requirement: RMP-066
+  covers: partial
+  tests:
+  - tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci
+  shows: '`Verified CI` (`cargo test --workspace --locked` in `.github/workflows/verified-ci.yml`) runs
+    `run_phase2_cedar_scenarios` on every change across eight Cedar and JSON-compiled policy scenarios
+    (low-value allow + `Permit::covers` binding, platform floor override on evaluation key custody, JSON-compiled
+    `> $500` approval hold, verified approval assertion release, untrusted taint external-sink block,
+    unbundled namespace deny, foreign trust-domain deny, and type-error `PolicyError` deny), and all eight
+    pass.
+
+    '
+  not_shown: 'A passing run of the Cedar scenarios on the Phase 2 exit commit with the integrated Engine.
+
+    '
 - requirement: RMP-161
   covers: partial
   tests:

@@ -2211,6 +2211,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-dataplane-diff"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-mcp",
+ "tatarus-pep",
+ "tatarus-policy",
+ "tatarus-registry",
+ "tatarus-revocation",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-devpki"
 version = "0.1.0"
 dependencies = [
