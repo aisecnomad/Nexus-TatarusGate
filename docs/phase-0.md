@@ -152,6 +152,16 @@ backend received. The check also confirms that the synthetic request
 header value stays out of the exported spans. The report retains IDs and
 outcomes. The collector and its detailed diagnostic logs are disposable.
 
+The hosted job also rehearses rollback on a test-only deployment. It verifies
+the running `v1.8.0` binary and a successful read, then deploys `v1.8.1` with a
+deliberate authorization regression on the synthetic route. A `403` triggers
+rollback to the previous Deployment revision. The last probe verifies the
+restored binary and backend count, so a canary request that reached the backend
+would fail the rehearsal. To run this locally, pass the previous Linux amd64
+release binary as the fourth argument. The report includes one request timing
+per stage for diagnosis. Matched benchmarks on the eight-vCPU reference rig
+are tracked separately. [Previous upstream release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.0)
+
 | Classification | Pinned upstream evidence and TatarusGate work |
 | --- | --- |
 | Inherited | HTTP routing and external authorization and processing adapters. The source exposes MCP guardrail interfaces and MCP transport tests. [HTTP filters](https://github.com/agentgateway/agentgateway/tree/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/agentgateway/src/http) · [MCP](https://github.com/agentgateway/agentgateway/tree/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/agentgateway/src/mcp) |
