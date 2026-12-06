@@ -24,7 +24,12 @@ components:
     - tatarus-mcp
     - tatarus-net
     - tatarus-schema
-    note: No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries.
+    - tatarus-edge-auth
+    note: 'No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries,
+      and so do gates 1 and 2 for a user''s token at the edge (tatarus-edge-auth, ADR 0025): RFC 9068
+      tokens against pinned issuers, DPoP proofs with the replay cache and the session hold, requireDpop,
+      maxAuthAge, the challenges and the RFC 9728 metadata. The level stays primitives: the workload side
+      of gate 1, the other gates and a running enforcement point are not here.'
   token-service:
     level: primitives
     crates:
@@ -33,16 +38,18 @@ components:
     - tatarus-net
     - tatarus-exchange-proof
     - tatarus-postgres-replay
+    - tatarus-idp-session
     - tatarus-federation
     elsewhere:
     - branch: claude/zealous-bardeen-biriqv
       crates:
       - tatarus-token
-    note: ADR 0001 places the Token Service in Rust. The shared exchange-proof library signs with an agent
-      SVID and verifies the request against a one-use nonce, the native database adapter authenticates
-      the PostgreSQL server and waits for synchronous remote apply, and Entra/Okta/Keycloak/AWS STS/GCP
-      STS federation adapters exist in tatarus-federation. The production mint endpoint still requires
-      integration with the exchange kernel.
+    note: >-
+      ADR 0001 places the Token Service in Rust. Includes the SVID exchange-proof library
+      (tatarus-exchange-proof), synchronous PostgreSQL replay store (tatarus-postgres-replay),
+      IdP session check and expiry rules (tatarus-idp-session, ADR 0024), and Entra/Okta/Keycloak/AWS
+      STS/GCP STS federation adapters (tatarus-federation). The production mint endpoint awaits the
+      exchange kernel (held under V25).
   approval-verifier:
     level: primitives
     crates:
@@ -60,8 +67,11 @@ components:
     - tatarus-revocation
     - tatarus-revocation-state
     - tatarus-revocation-api
-    note: Signed journal, retained checkpoints, freshness ladder and authenticated pull and push. Deployment,
-      continuous drill and global distribution need separate evidence.
+    - tatarus-idp-events
+    note: Signed journal, retained checkpoints, freshness ladder, authenticated pull and push (tatarus-revocation-api),
+      and the identity-provider event receiver checking pushed security event tokens against pinned issuers
+      (tatarus-idp-events, ADR 0023). Deployment, continuous drill and global distribution need separate
+      evidence.
   registry:
     level: library
     crates:
@@ -173,9 +183,14 @@ components:
     level: library
     crates:
     - tatarus-state-store
-    note: 'Phase 1 state-store contracts: 3-zone PostgreSQL fenced-failover primary database with monotonic
-      fencing epochs, atomic mint transactions (high-impact running totals, single-use approval consumption,
-      monotonic taint watermarks), 50 ms deadline, live-tree replica reads during failover, 60 s tree
-      expiry on primary loss, day-0 encryption and Valkey security vs volatile separation checks, fail-closed
-      volatile replay cache with post-rebuild cutoff, and single-record erasable subject-to-person directory.
-      Live PostgreSQL/Valkey drivers and Kubernetes deployment manifests are separate.'
+    - tatarus-node-state
+    note: >-
+      Phase 1 state-store contracts: 3-zone PostgreSQL fenced-failover primary database with
+      monotonic fencing epochs, atomic mint transactions (high-impact running totals, single-use
+      approval consumption, monotonic taint watermarks), 50 ms deadline, live-tree replica reads
+      during failover, 60 s tree expiry on primary loss, day-0 encryption and Valkey security vs
+      volatile separation checks, fail-closed volatile replay cache with post-rebuild cutoff,
+      single-record erasable subject-to-person directory, and per-node certified Ed25519 signed
+      security state, authenticated time + freshness ladder binding, and node-compromise key
+      revocation & active-tree re-signing (`tatarus-node-state`). Live PostgreSQL/Valkey drivers
+      and Kubernetes deployment manifests are separate.
