@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -54,14 +55,29 @@ class ForkRehearsal(unittest.TestCase):
         return subprocess.run(["git", *args], cwd=cwd, env=self.env, text=True,
                               capture_output=True, check=True).stdout.rstrip("\n")
 
-    def rehearse(self):
+    def latest_release(self, *, tag, draft=False, prerelease=False):
+        # Only the HTTPS metadata call is replaced. Tag fetching and rebasing
+        # still use real Git against the two test repositories.
+        fixture = self.root / "release.json"
+        fixture.write_text(json.dumps({"tag_name": tag, "draft": draft, "prerelease": prerelease}))
+        commands = self.root / "bin"
+        commands.mkdir()
+        curl = commands / "curl"
+        curl.write_text(
+            '#!/bin/sh\nset -eu\nwhile [ "$1" != --output ]; do shift; done\n'
+            'cp "$RELEASE_FIXTURE" "$2"\n'
+        )
+        curl.chmod(0o755)
+        self.env.update(RELEASE_FIXTURE=str(fixture), PATH=str(commands) + os.pathsep + self.env["PATH"])
+
+    def rehearse(self, mode="pinned"):
         fork_head = self.git(self.fork, "rev-parse", "HEAD")
         (self.tools / "agentgateway.lock").write_text(
             f"AGENTGATEWAY_VERSION=v1.8.1\nAGENTGATEWAY_UPSTREAM_COMMIT={self.base}\n"
             f"AGENTGATEWAY_FORK_COMMIT={fork_head}\n"
         )
         return subprocess.run(["bash", str(self.tools / "agentgateway" / "rehearse.sh"),
-                               str(self.root / "result"), "pinned"], env=self.env, text=True, capture_output=True)
+                               str(self.root / "result"), mode], env=self.env, text=True, capture_output=True)
 
     def test_source_tree_is_replayed_and_both_remote_heads_are_preserved(self):
         fork_head = self.git(self.fork, "rev-parse", "HEAD")
@@ -71,6 +87,24 @@ class ForkRehearsal(unittest.TestCase):
         self.assertEqual((self.root / "result" / "control").read_text(), "corrected\n")
         self.assertEqual(self.git(self.upstream, "rev-parse", "HEAD"), self.base)
         self.assertEqual(self.git(self.fork, "rev-parse", "HEAD"), fork_head)
+
+    def test_latest_replays_on_a_new_stable_release(self):
+        (self.upstream / "upstream-only").write_text("new release")
+        self.git(self.upstream, "add", "upstream-only")
+        self.git(self.upstream, "commit", "-qm", "next release")
+        self.git(self.upstream, "tag", "v1.8.2")
+        self.latest_release(tag="v1.8.2")
+        result = self.rehearse("latest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(self.git(self.upstream, "rev-parse", "v1.8.2"), result.stdout)
+        self.assertEqual((self.root / "result" / "upstream-only").read_text(), "new release")
+        self.assertEqual((self.root / "result" / "control").read_text(), "corrected\n")
+
+    def test_latest_refuses_unpublished_releases(self):
+        self.latest_release(tag="v1.8.1", draft=True)
+        result = self.rehearse("latest")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Expected a published stable upstream release", result.stderr)
 
     def test_moved_release_tag_is_refused(self):
         self.git(self.upstream, "commit", "-q", "--allow-empty", "-m", "different commit")

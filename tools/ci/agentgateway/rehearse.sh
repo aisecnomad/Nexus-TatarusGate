@@ -17,18 +17,6 @@ commit='^[0-9a-f]{40}$'
 [[ $AGENTGATEWAY_VERSION =~ $stable_tag && $AGENTGATEWAY_UPSTREAM_COMMIT =~ $commit && $AGENTGATEWAY_FORK_COMMIT =~ $commit ]] ||
   { echo 'Invalid upstream release or source commit in agentgateway.lock' >&2; exit 1; }
 
-target_tag=$AGENTGATEWAY_VERSION
-if [[ $mode == latest ]]; then
-  target_tag=$(curl --fail --silent --show-error --proto '=https' --retry 2 --max-time 45 \
-    https://api.github.com/repos/agentgateway/agentgateway/releases/latest |
-    python3 -I -c 'import json, sys
-release = json.load(sys.stdin)
-if release["draft"] is not False or release["prerelease"] is not False:
-    sys.exit("Expected a published stable upstream release")
-print(release["tag_name"])')
-  [[ $target_tag =~ $stable_tag ]] || { echo 'Expected a stable upstream release tag' >&2; exit 1; }
-fi
-
 mkdir -- "$dest"
 git init -q -- "$dest"
 cd -- "$dest"
@@ -36,6 +24,21 @@ git config core.hooksPath /dev/null
 git config user.name 'TatarusGate compatibility rehearsal'
 git config user.email 'rehearsal@invalid.example'
 git config commit.gpgSign false
+
+target_tag=$AGENTGATEWAY_VERSION
+if [[ $mode == latest ]]; then
+  # Release metadata is data. Store it outside the candidate tree before parsing.
+  curl --fail --silent --show-error --proto '=https' --retry 2 --max-time 45 \
+    --max-filesize 2097152 --output .git/upstream-release.json \
+    https://api.github.com/repos/agentgateway/agentgateway/releases/latest
+  target_tag=$(python3 -I -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    release = json.load(stream)
+if release["draft"] is not False or release["prerelease"] is not False:
+    sys.exit("Expected a published stable upstream release")
+print(release["tag_name"])' .git/upstream-release.json)
+  [[ $target_tag =~ $stable_tag ]] || { echo 'Expected a stable upstream release tag' >&2; exit 1; }
+fi
 
 upstream=https://github.com/agentgateway/agentgateway.git
 fork=https://github.com/aisecnomad/agentgateway.git
