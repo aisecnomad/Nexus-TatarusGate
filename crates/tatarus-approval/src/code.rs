@@ -108,10 +108,12 @@ impl EntryCodeKey {
         utc_day: u64,
     ) -> Result<Self, ApprovalError> {
         let day_bytes = utc_day.to_be_bytes();
-        let context = frame_fields(&[tenant.as_str().as_bytes(), &day_bytes]);
-        let salt = sha256(&context);
-        let info = frame_fields(&[KEY_DERIVE_DOMAIN, &context]);
-        let derived = hkdf_sha256_secret::<32>(master.expose_secret(), salt.as_bytes(), &[&info])
+        let tenant_bytes = tenant.as_str().as_bytes();
+        let mut salt = Vec::with_capacity(tenant_bytes.len().saturating_add(day_bytes.len()));
+        salt.extend_from_slice(tenant_bytes);
+        salt.extend_from_slice(&day_bytes);
+        let info = frame_fields(&[KEY_DERIVE_DOMAIN, tenant_bytes, &day_bytes]);
+        let derived = hkdf_sha256_secret::<32>(master.expose_secret(), &salt, &[&info])
             .map_err(|_| ApprovalError::Crypto)?;
         Ok(Self::from_secret(&derived))
     }
