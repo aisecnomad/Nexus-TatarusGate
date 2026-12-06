@@ -2011,6 +2011,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-pap"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-policy",
+ "tatarus-schema",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-pep"
 version = "0.1.0"
 dependencies = [

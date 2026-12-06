@@ -91,8 +91,24 @@ components:
   approval-broker: { level: none }
   vault: { level: none }
   relationship-store: { level: none }
-  policy-advisor: { level: none }
-  pap: { level: none }
+  policy-advisor:
+    level: library
+    crates: [tatarus-pap, tatarus-policy]
+    note: >-
+      Restrict-only external OPA policy advisor port, fixed DecisionInput contract, 5 ms local /
+      <= 50 ms remote deadlines, fail-closed HTTP 503 with Retry-After on outage, and type-enforced
+      inability to forge a Cedar Permit. Live HTTP/mTLS client wiring to an external OPA instance
+      is separate.
+  pap:
+    level: library
+    crates: [tatarus-pap, tatarus-policy, tatarus-schema, tatarus-trust]
+    note: >-
+      Cedar schema generation from approved tool inputSchemas, signed DSSE policy bundles with
+      two-person PolicySigner threshold on the platform floor, re-signed higher-version rollback,
+      Engine anti-rollback monotonicity, publish-time unmatchable/overridden-permit linting,
+      shadow evaluation diffing, staged canary rollout with automatic rollback, and Engine
+      rollout-window convergence tracking. Running PAP HTTP service and persistent storage are
+      separate.
   controller: { level: none, note: "Held: a Go controller would be the Go side of the pending decision." }
   sandbox: { level: none }
   shim: { level: none }
