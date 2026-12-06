@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 47 of 3,889 requirements have an entry (41 of 2,757 security-critical): 1 full and 46 partial, over 154 named tests.
+Branch `claude/confident-mayer-zdjd86`. 58 of 3,889 requirements have an entry (52 of 2,757 security-critical): 1 full and 57 partial, over 213 named tests.
 
 ## By section
 
@@ -19,8 +19,8 @@ Branch `claude/confident-mayer-zdjd86`. 47 of 3,889 requirements have an entry (
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 2 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 2 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
-| Request lifecycle | LIFE | 236 | 0 | 15 |
-| Identity and trust | IDN | 152 | 0 | 8 |
+| Request lifecycle | LIFE | 236 | 0 | 17 |
+| Identity and trust | IDN | 152 | 0 | 17 |
 | Delegation | DEL | 124 | 0 | 2 |
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
@@ -124,6 +124,23 @@ Tests:
 - `tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them`
 - `tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage`
 
+### LIFE-014: Gate 1 validates a DPoP proof when one is offered
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The register's test, at library level: a DPoP-bound token with a valid proof is admitted; a proof signed by another key, and one made for another method and URL, get 401. Each RFC 9449 section 4.3 check refuses on its own: a key that is not the signer's, an algorithm other than the key's, none, crit, a private or RSA or symmetric jwk, a missing or other typ, another method (case-sensitive), another endpoint after RFC 3986 normalisation (query and fragment ignored), an iat more than 60 s either way, a missing or other ath, and missing or ill-typed claims.
+
+**Does not show.** No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::life_014_gate_1_validates_an_offered_dpop_proof`
+- `tatarus-edge-auth::suite::gate::the_proof_must_fit_this_request`
+- `tatarus-edge-auth::suite::proofs::the_signature_is_under_the_proofs_own_key_and_its_algorithm`
+- `tatarus-edge-auth::suite::proofs::the_proof_is_for_this_method_and_this_endpoint`
+- `tatarus-edge-auth::suite::proofs::the_proof_is_recent_and_bound_to_the_token_presented`
+- `tatarus-edge-auth::suite::proofs::the_header_carries_a_public_key_and_the_type`
+- `tatarus-edge-auth::suite::proofs::the_claims_are_present_once_with_their_types`
+
 ### LIFE-017: A gate 1 failure refuses the connection or returns 401
 
 Partial; security-critical; components at level primitives.
@@ -135,6 +152,18 @@ Partial; security-critical; components at level primitives.
 Tests:
 - `tatarus-pep::fail_closed::a_call_with_no_proved_caller_is_refused_before_anything_is_asked`
 - `tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says`
+
+### LIFE-018: Gate 2 checks that the token type is at+jwt
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** For a user's access token at the edge: an otherwise valid token typed JWT, and an ID token from the same issuer and keys, are refused with 401; the same claims typed at+jwt pass. typ is read from the authenticated header, in any case, with or without the application/ prefix; JWT, secevent+jwt, dpop+jwt, a suffix, an empty or missing typ are refused, and a typ that is not a string is a malformed header.
+
+**Does not show.** Gate 2 at the other hops (the delegation tokens the Token Service mints) is not checked here. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::life_018_gate_2_accepts_only_at_jwt`
+- `tatarus-edge-auth::suite::access::only_a_token_typed_at_jwt_is_an_access_token`
 
 ### LIFE-027: A gate 2 failure returns 401
 
@@ -352,6 +381,147 @@ Partial; security-critical; components at level primitives.
 Tests:
 - `tatarus-core::lib::refusal::tests::wire_form_has_no_free_text`
 - `tatarus-pep::fail_closed::only_what_fits_the_reason_survives_from_an_engine_refusal`
+
+### IDN-017: The edge accepts DPoP when a client offers it
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** On a route without requireDpop, a DPoP-bound token with a valid proof (ES256 or Ed25519 key) is admitted with the key's thumbprint as its binding, and the session records DPoP: a later bearer request of the session is refused. A proof outside its window is refused with 401. Two DPoP headers, a DPoP scheme without a proof, a proof sent with the Bearer scheme and a proof that is not a compact JWS are each refused, and none of them uses up the proof.
+
+**Does not show.** The session records that DPoP was used, not the key (ADR 0025 decision 5): each token is held to its key through cnf.jkt. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_017_the_edge_accepts_dpop_when_offered`
+- `tatarus-edge-auth::suite::gate::a_bound_token_with_a_proof_from_its_key_is_admitted`
+- `tatarus-edge-auth::suite::gate::the_headers_must_be_one_credential_and_at_most_one_proof`
+
+### IDN-018: A session that has used DPoP is held to that key and cannot fall back to bearer
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The register's test: after a session presents a proof from key K, its token without a proof and with a proof from K2 are both refused, and a fresh proof from K is accepted. Another token of the same session, not bound, is refused as a bearer token for the configured hold after the last DPoP request (24 hours by default, to the millisecond) and admitted after it. The session is iss and sid, else iss, sub and client_id, and the user and client are held with it, so a token that names its session differently or not at all is held too; other users and other issuers are not held. A hold only lengthens, and a full store refuses rather than forgets.
+
+**Does not show.** A second token of the same session that its issuer bound to another key is admitted with a proof from that key: ADR 0025 decision 5 reads 'held to that key' as the token's key, which the maintainer should confirm. The hold is per process. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_018_a_dpop_session_cannot_fall_back_to_bearer`
+- `tatarus-edge-auth::suite::gate::a_session_that_used_dpop_cannot_fall_back_to_a_bearer_token`
+- `tatarus-edge-auth::suite::gate::a_bound_token_cannot_be_used_as_a_bearer_token_or_with_another_key`
+- `tatarus-edge-auth::suite::gate::without_sid_the_session_is_the_subject_and_the_client`
+- `tatarus-edge-auth::suite::gate::a_second_client_instance_with_its_own_key_is_not_locked_out`
+- `tatarus-edge-auth::suite::gate::a_configured_session_hold_is_used`
+- `tatarus-edge-auth::suite::review::r3_the_hold_cannot_be_stepped_around_by_the_sid`
+- `tatarus-edge-auth::lib::state::tests::a_session_hold_lengthens_expires_and_is_bounded`
+
+### IDN-019: A route can require DPoP through requireDpop
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** A route with requireDpop refuses a bearer request from a new session with 401 invalid_token and only the DPoP challenge; the same request on the route without the setting is admitted; a bound token with a valid proof is admitted on the route that requires it.
+
+**Does not show.** The type, default and refusal are chosen by ADR 0025 (IDN-Q4). The policy plane that would set requireDpop on a route (the pap component) is not built. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_019_a_route_can_require_dpop`
+- `tatarus-edge-auth::suite::gate::a_route_that_requires_dpop_refuses_a_bearer_token`
+- `tatarus-edge-auth::suite::challenges::when_only_dpop_can_succeed_only_the_dpop_challenge_is_sent`
+
+### IDN-020: A route can require a recent sign-in through maxAuthAge
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** On a route with maxAuthAge, a token whose auth_time is older than the limit, or that has none, is refused with RFC 9470's 401 insufficient_user_authentication and max_age; one within the limit is served, to the second. A refused DPoP request does not use its proof.
+
+**Does not show.** The unit, bounds and refusal are chosen by ADR 0025 (IDN-Q4). The policy plane that would set maxAuthAge is not built. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_020_a_route_can_require_a_recent_sign_in`
+- `tatarus-edge-auth::suite::gate::max_auth_age_asks_for_a_recent_sign_in`
+- `tatarus-edge-auth::suite::challenges::a_stale_sign_in_gets_a_step_up_challenge_with_max_age`
+
+### IDN-041: Where TLS ends early, tokens are bound to a DPoP key
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** At the edge, a token bound to a DPoP key is refused without a proof and with a proof from another key, and admitted with a proof from the bound key. A token bound some other way (a certificate thumbprint, a JWK, two methods) is refused rather than taken as unbound, and the DPoP scheme with an unbound token is refused.
+
+**Does not show.** The Token Service side (binding the tokens it mints to a DPoP key where TLS ends early) is not here, and no TLS terminator is in front of the test. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_041_a_token_bound_to_a_dpop_key_needs_that_key`
+- `tatarus-edge-auth::suite::gate::a_bound_token_cannot_be_used_as_a_bearer_token_or_with_another_key`
+- `tatarus-edge-auth::suite::gate::the_dpop_scheme_needs_a_bound_token`
+- `tatarus-edge-auth::suite::access::a_binding_is_one_dpop_thumbprint_or_the_token_is_refused`
+
+### IDN-043: The edge checks DPoP proofs against a replay cache
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** The identical proof sent again is refused with 401, through the end of its 60 s window; past it, its age refuses it first. Over random orders of up to five uses within the window, a proof is admitted exactly once. After a rebuild, a proof the lost cache could have accepted, even one dated ahead, is refused. One key cannot take more than its share of the cache (429 beyond it) while other keys are admitted. A cache that cannot answer, or is full of live proofs, gets 503 with Retry-After and admits nothing; a full cache sweeps at most once a second. A request refused for any other reason leaves the cache and the session store empty.
+
+**Does not show.** The cache is per process: the shared cache of the state-store component (Valkey in the specification) is not built, so a proof replayed at another replica is not seen. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_043_the_edge_refuses_a_proof_it_has_seen`
+- `tatarus-edge-auth::suite::gate::a_proof_is_used_once`
+- `tatarus-edge-auth::suite::gate::a_proof_made_before_the_replay_memory_began_is_refused`
+- `tatarus-edge-auth::suite::gate::a_store_that_cannot_answer_admits_nothing`
+- `tatarus-edge-auth::suite::gate::a_full_store_refuses_rather_than_forgets`
+- `tatarus-edge-auth::suite::gate::refused_requests_write_nothing`
+- `tatarus-edge-auth::suite::properties::a_proof_is_admitted_exactly_once`
+- `tatarus-edge-auth::lib::state::tests::a_proof_is_new_once_per_key_and_jti_until_its_window_closes`
+- `tatarus-edge-auth::lib::state::tests::a_proof_acceptable_before_the_memory_began_is_refused`
+- `tatarus-edge-auth::lib::state::tests::a_full_replay_store_sweeps_then_refuses`
+- `tatarus-edge-auth::lib::state::tests::a_full_store_sweeps_at_most_once_a_second`
+- `tatarus-edge-auth::lib::state::tests::one_key_cannot_take_more_than_its_share`
+- `tatarus-edge-auth::suite::review::r1_a_proof_the_lost_store_could_have_seen_is_refused_after_a_rebuild`
+- `tatarus-edge-auth::suite::review::r2_one_client_cannot_exhaust_the_replay_store`
+
+### IDN-099: TatarusGate is an OAuth 2.1 resource server for every MCP endpoint it exposes
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** For three endpoints, each with and without requireDpop, a request with no token, an expired token and a token signed by an unpinned key is refused with 401 and a WWW-Authenticate challenge naming the metadata document. No byte of a valid token can be changed without its refusal (512 random changes), and the time checks match a model of RFC 9068 over 512 random iat, exp, nbf and clock values.
+
+**Does not show.** No MCP endpoint is exposed by a running gateway on this branch. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_099_every_endpoint_is_an_oauth_resource_server`
+- `tatarus-edge-auth::suite::challenges::no_credentials_get_both_challenges_without_an_error`
+- `tatarus-edge-auth::suite::challenges::a_bad_bearer_token_is_invalid_token_on_the_bearer_challenge`
+- `tatarus-edge-auth::suite::access::expiry_and_issue_times_hold_within_the_leeway`
+- `tatarus-edge-auth::suite::access::the_algorithm_is_the_pinned_keys_and_the_signature_must_verify`
+- `tatarus-edge-auth::suite::properties::an_altered_token_is_never_admitted`
+- `tatarus-edge-auth::suite::properties::time_checks_follow_the_model`
+
+### IDN-100: Protected resource metadata (RFC 9728) is published with a resource value fixed in configuration
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The RFC 9728 document is built from configuration alone (the function takes no request), so no Host header can change it: its resource is the configured value, byte for byte, and its URL is the well-known path inserted before the resource's path. The resource must be configured in RFC 3986 normal form, or without the path when it has none.
+
+**Does not show.** No HTTP endpoint serves the document, so the register's two-Host-header test is shown by construction, not with two requests. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_100_the_metadata_resource_is_fixed_by_configuration`
+- `tatarus-edge-auth::suite::metadata::the_document_is_made_from_configuration_alone`
+- `tatarus-edge-auth::suite::metadata::the_document_is_the_same_bytes_every_time`
+- `tatarus-edge-auth::suite::challenges::the_metadata_url_follows_rfc_9728`
+- `tatarus-edge-auth::suite::configuration::the_resource_is_an_https_uri_in_normal_form`
+- `tatarus-edge-auth::lib::metadata::tests::the_well_known_path_goes_between_the_host_and_the_path`
+- `tatarus-edge-auth::suite::review::r5_a_resource_without_a_path_is_configured_as_written`
+
+### IDN-101: The gateway requires the resource parameter (RFC 8707)
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A token whose audience is the issuer, the client or another resource is refused with 401; one for the gateway's resource is admitted. aud must hold exactly one value, equal to the configured resource as an exact string: two values, an empty list, a trailing slash, another case or an explicit default port are refused.
+
+**Does not show.** No identity provider issued the tokens: the tests sign them as one would. An issuer that cannot put the resource in aud (Entra, IDN-Q13) is not accepted, and the question stays open. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_101_the_token_must_name_this_resource`
+- `tatarus-edge-auth::suite::access::the_audience_is_this_resource_alone`
 
 ### IDN-143: Three independent signals end a user's trees: a pushed event, a poll and expiry
 

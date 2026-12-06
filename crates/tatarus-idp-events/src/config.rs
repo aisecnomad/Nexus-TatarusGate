@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
-use tatarus_core::{KeyId, Namespace};
-use tatarus_crypto::{PublicKey, RsaPublicKey, SignatureAlgorithm};
+use tatarus_core::Namespace;
+pub use tatarus_crypto::pinned::{IssuerKey, KeySelection, PinnedKey};
 
 /// The most issuers one receiver accepts.
 pub const MAX_ISSUERS: usize = 64;
@@ -179,75 +179,6 @@ impl Cause {
     }
 }
 
-/// A key an identity provider signs its events with. ADR 0004 admits RS256
-/// and ES256 for identity-provider tokens, and the algorithm is the key's,
-/// never the token's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IssuerKey {
-    /// An RSA key, for RS256.
-    Rs256(RsaPublicKey),
-    /// A P-256 key, for ES256.
-    Es256(PublicKey),
-}
-
-impl IssuerKey {
-    /// Wraps an elliptic-curve key.
-    ///
-    /// # Errors
-    /// Returns [`ConfigError::KeyAlgorithm`] for a key that is not P-256: an
-    /// Ed25519 key signs the product's own statements, not an identity
-    /// provider's tokens.
-    pub fn es256(key: PublicKey) -> Result<Self, ConfigError> {
-        match key.algorithm() {
-            SignatureAlgorithm::Es256 => Ok(Self::Es256(key)),
-            SignatureAlgorithm::Ed25519 => Err(ConfigError::KeyAlgorithm),
-        }
-    }
-
-    /// The JOSE name of the key's algorithm.
-    #[must_use]
-    pub const fn algorithm(&self) -> &'static str {
-        match self {
-            Self::Rs256(_) => "RS256",
-            Self::Es256(_) => "ES256",
-        }
-    }
-
-    /// The RFC 7638 thumbprint of the key.
-    #[must_use]
-    pub fn thumbprint(&self) -> KeyId {
-        match self {
-            Self::Rs256(key) => key.key_id(),
-            Self::Es256(key) => key.key_id(),
-        }
-    }
-}
-
-/// A key pinned for an issuer, with the `kid` its tokens name it by.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PinnedKey {
-    /// The `kid` the issuer writes in the header of a token signed with this
-    /// key, exactly: 1 to 256 bytes of visible ASCII, so that identifiers in
-    /// standard base64 (with `/`, `+` and `=`) can be pinned. Required when
-    /// the issuer pins more than one key.
-    pub kid: Option<String>,
-    /// The key.
-    pub key: IssuerKey,
-}
-
-/// What a token's `kid` selects among an issuer's pinned keys.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum KeySelection<'k> {
-    /// The key to check the signature with.
-    Key(&'k IssuerKey),
-    /// The header names a `kid` the issuer has not pinned: a rotation the
-    /// configuration has not caught up with, or a forgery. Nothing is
-    /// believed; the transmitter is asked to retry.
-    NotPinned,
-    /// The issuer pins several keys and the header names none.
-    KidMissing,
-}
-
 /// One issuer as the operator writes it, before it is checked.
 #[derive(Debug, Clone)]
 pub struct IssuerSpec {
@@ -340,20 +271,7 @@ impl Issuer {
     /// header must carry a `kid`, and it must equal the `kid` of a pinned
     /// key.
     pub(crate) fn select_key(&self, kid: Option<&str>) -> KeySelection<'_> {
-        if let [only] = self.keys.as_slice()
-            && only.kid.is_none()
-        {
-            return KeySelection::Key(&only.key);
-        }
-        let Some(kid) = kid else {
-            return KeySelection::KidMissing;
-        };
-        self.keys
-            .iter()
-            .find(|pinned| pinned.kid.as_deref() == Some(kid))
-            .map_or(KeySelection::NotPinned, |pinned| {
-                KeySelection::Key(&pinned.key)
-            })
+        PinnedKey::select(&self.keys, kid)
     }
 
     fn check(spec: IssuerSpec) -> Result<Self, ConfigError> {
@@ -370,11 +288,9 @@ impl Issuer {
         let mut thumbprints = BTreeSet::new();
         for pinned in &spec.keys {
             // The `Es256` variant is public, so a key placed in it directly
-            // is checked here too: an Ed25519 key would otherwise accept
-            // EdDSA tokens, which ADR 0004 does not admit.
-            if let IssuerKey::Es256(key) = &pinned.key
-                && key.algorithm() != SignatureAlgorithm::Es256
-            {
+            // is checked here too: an Ed25519 key would otherwise be pinned
+            // and refuse every token, which should show at load instead.
+            if !pinned.key.is_admissible() {
                 return Err(ConfigError::KeyAlgorithm);
             }
             if let Some(kid) = &pinned.kid {

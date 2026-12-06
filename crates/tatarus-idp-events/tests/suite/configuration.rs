@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use tatarus_crypto::{SignatureAlgorithm, SigningKey};
+use tatarus_crypto::{NotEs256, SignatureAlgorithm, SigningKey};
 use tatarus_idp_events::event_types::CAEP_SESSION_REVOKED;
 use tatarus_idp_events::{
     Cause, ConfigError, IssuerKey, IssuerName, IssuerSpec, MAX_FUTURE_SKEW, MAX_ISSUERS,
@@ -158,7 +158,7 @@ fn only_rs256_and_es256_keys_can_be_pinned() {
     let ed25519 = SigningKey::generate(SignatureAlgorithm::Ed25519)
         .unwrap()
         .public_key();
-    assert_eq!(IssuerKey::es256(ed25519), Err(ConfigError::KeyAlgorithm));
+    assert_eq!(IssuerKey::es256(ed25519), Err(NotEs256));
     let es256 = keys().okta_current.pinned().key;
     assert_eq!(es256.algorithm(), "ES256");
     let rs256 = keys().entra.pinned().key;

@@ -3,10 +3,7 @@
 use std::time::Duration;
 
 use tatarus_core::{Sha256Digest, UnixMillis};
-use tatarus_crypto::jws::{
-    CompactParts, JwsError, VerifiedCompact, split_compact, verify_compact_pinned,
-    verify_compact_rs256_pinned,
-};
+use tatarus_crypto::jws::{CompactParts, JwsError, VerifiedCompact, split_compact};
 use tatarus_crypto::sha256;
 
 use crate::claims::{
@@ -242,11 +239,7 @@ fn verify_signature<'p>(
     parts: &'p CompactParts,
     key: &IssuerKey,
 ) -> Result<VerifiedCompact<'p>, Rejection> {
-    let result = match key {
-        IssuerKey::Rs256(key) => verify_compact_rs256_pinned(parts, key),
-        IssuerKey::Es256(key) => verify_compact_pinned(parts, key),
-    };
-    result.map_err(|error| match error {
+    key.verify_compact(parts).map_err(|error| match error {
         JwsError::AlgMismatch => Rejection::AlgorithmNotPinned,
         JwsError::Critical => Rejection::CriticalHeader,
         JwsError::Header => Rejection::MalformedHeader,

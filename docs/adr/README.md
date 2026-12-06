@@ -33,6 +33,7 @@ that supersedes the old one and link the two.
 | [0020](0020-rust-workspace-and-lints.md) | One Rust workspace with deny-by-default lints | Accepted; numbered 0001 before the branches met |
 | [0023](0023-identity-provider-events.md) | Identity-provider events are signed security event tokens, checked against pinned issuers | Proposed on the ledger; 0021 and 0022 are taken on `claude/confident-mayer-zdjd86` |
 | [0024](0024-session-check-and-expiry-rule.md) | The session check and the expiry rule | Proposed on the ledger |
+| [0025](0025-edge-resource-server.md) | The edge is an OAuth 2.1 resource server: pinned RFC 9068 tokens, DPoP when offered, sessions held to DPoP | Proposed on the ledger; decision 5 reads identity rule 3 for the maintainer to confirm |
 
 ## ADR-M001 — Language follows the plane
 

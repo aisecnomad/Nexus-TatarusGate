@@ -131,9 +131,10 @@ mod token;
 pub use claims::IdpSubject;
 pub use config::{
     Cause, ConfigError, DEFAULT_FUTURE_SKEW, DEFAULT_MAX_AGE, DEFAULT_WRITES_PER_MINUTE, Issuer,
-    IssuerKey, IssuerName, IssuerSpec, MAX_EVENT_TYPE_LEN, MAX_EVENT_TYPES, MAX_FUTURE_SKEW,
-    MAX_ISSUERS, MAX_KEYS_PER_ISSUER, MAX_KID_LEN, MAX_MAX_AGE, MAX_SUBJECT_ISSUERS, MAX_URI_LEN,
-    MAX_WRITES_PER_MINUTE, MIN_MAX_AGE, PinnedKey, ReceiverConfig,
+    IssuerKey, IssuerName, IssuerSpec, KeySelection, MAX_EVENT_TYPE_LEN, MAX_EVENT_TYPES,
+    MAX_FUTURE_SKEW, MAX_ISSUERS, MAX_KEYS_PER_ISSUER, MAX_KID_LEN, MAX_MAX_AGE,
+    MAX_SUBJECT_ISSUERS, MAX_URI_LEN, MAX_WRITES_PER_MINUTE, MIN_MAX_AGE, PinnedKey,
+    ReceiverConfig,
 };
 pub use ports::{RevocationSink, SubjectResolver, Unavailable, UserRevocation};
 pub use receiver::{Accepted, Delivery, Dependency, Receiver};

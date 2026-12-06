@@ -27,9 +27,13 @@ components:
       MCP mediation and Cedar evaluation, which the Engine calls.
   pep:
     level: primitives
-    crates: [tatarus-mcp, tatarus-net, tatarus-schema]
+    crates: [tatarus-mcp, tatarus-net, tatarus-schema, tatarus-edge-auth]
     note: >-
-      No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries.
+      No enforcement point, native or forked. Strict MCP mediation and the transport exist as
+      libraries, and so do gates 1 and 2 for a user's token at the edge (tatarus-edge-auth, ADR 0025):
+      RFC 9068 tokens against pinned issuers, DPoP proofs with the replay cache and the session hold,
+      requireDpop, maxAuthAge, the challenges and the RFC 9728 metadata. The level stays primitives:
+      the workload side of gate 1, the other gates and a running enforcement point are not here.
   token-service:
     level: primitives
     crates: [tatarus-trust, tatarus-crypto, tatarus-net, tatarus-idp-session]

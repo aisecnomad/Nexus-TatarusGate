@@ -19,6 +19,7 @@
 //! | [`rsa`] | RS256 public keys, for checking tokens identity providers sign (verification only) |
 //! | [`dsse`] | DSSE envelopes |
 //! | [`jws`] | JWS compact serialisation and the base64 helpers |
+//! | [`pinned`] | Keys pinned for an identity provider (RS256 or ES256), chosen by `kid` |
 //! | [`keymanager`] | The key manager interface |
 //! | [`keystore`] | The software key store for evaluation deployments (Unix) |
 //!
@@ -64,6 +65,7 @@ pub mod keymanager;
 #[cfg(unix)]
 pub mod keystore;
 pub mod mac;
+pub mod pinned;
 pub mod random;
 pub mod rsa;
 mod secret;
@@ -82,6 +84,7 @@ pub use keystore::{KeyStoreError, SoftwareKeyStore};
 pub use mac::{
     HmacKey, hmac_sha256, hmac_sha256_fields, verify_hmac_sha256, verify_hmac_sha256_fields,
 };
+pub use pinned::{IssuerKey, KeySelection, NotEs256, PinnedKey};
 pub use random::RandomError;
 pub use rsa::RsaPublicKey;
 pub use secret::Secret;

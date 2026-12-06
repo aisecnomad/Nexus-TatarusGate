@@ -111,6 +111,20 @@ The session check and the expiry rule (ADR 0024).
 | S4 | Low | The interval and the proof lifetime are the defaults the claim proposed (60 s and 70 s); no measurement chose them. | None. | Measure provider latency on the reference deployment. |
 | S5 | Info | Sessions live in memory in this library. The Token Service's store (PostgreSQL, state isolation) is where they must persist, so that a restart neither forgets an ended session nor resets a failed one to unchecked. | None. | Persist `Session` with the txn records. |
 
+## tatarus-edge-auth
+
+Gates 1 and 2 for a user's token at the edge (ADR 0025).
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| E1 | Medium | The replay cache and the session store are in memory, per process. With several edge replicas, a proof replayed at another replica is not seen, and a session held to DPoP at one replica can use a bearer token at another. | Run one edge replica per resource, or route a session to one replica, until the shared stores exist. | The shared stores of the state-store component (Valkey's volatile instance in the specification) behind `ProofReplayStore` and `DpopSessions`, with a test across two replicas. |
+| E2 | Low | After a restart, a failover or a rebuild of the replay cache, every proof is refused for 10 s, because a proof dated ahead could have been accepted by the lost copy. A client whose clock runs more than 10 s fast is refused until it corrects it. | Restart one replica at a time; keep client clocks synchronised. | Server nonces (RFC 9449 section 8), which take the client's clock out of both. |
+| E3 | Low | No server nonces (RFC 9449 section 8). A client whose key is stolen, or a compromised client, can make proofs ahead of time, each good for 60 s around its `iat`. | Keep `PROOF_MAX_AGE` at 60 s. | Nonces on routes that require DPoP. |
+| E4 | Medium | IDN-Q13 is open: an issuer that cannot put the resource in `aud` cannot be used at the edge. Entra rejects the resource parameter, types its access tokens `JWT` and does not bind them to DPoP keys, so Entra users cannot reach the edge as it stands. | Use an authorization server that issues `at+jwt` tokens for the resource, or decide IDN-Q13. | A decision on IDN-Q13 and, if it allows one, a per-issuer audience with its own test. |
+| E5 | Low | A hold covers the user and the client as well as the session (ADR 0025, R3). Once one session of a user with one client uses DPoP, the user's other sessions with that client cannot use bearer tokens until the hold lapses, even on another device. | Have every instance of a client use DPoP. | None needed: it fails toward DPoP. |
+| E6 | Low | A key rotation at an identity provider needs a configuration change first; until it is made, tokens under the new `kid` are refused with `401`. | Pin the next key before the provider switches to it. | Signed key updates through the trust bundle, as for other pinned keys. |
+| E7 | Info | The gate returns the verified subject, client, session and expiry; the token exchange at the Token Service and the rule that the token is never forwarded (IDN-021) belong to the enforcement point and the Token Service, which are not on `main`. | None. | Wire `Gate::admit` into the enforcement point's request path ahead of the exchange. |
+
 ## The workspace as a whole
 
 From the [security review](security-review.md), which has the evidence and the
