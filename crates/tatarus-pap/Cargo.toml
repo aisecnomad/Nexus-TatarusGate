@@ -17,8 +17,8 @@ serde_json.workspace = true
 tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
-tatarus-policy = { path = "../tatarus-policy" }
-tatarus-registry = { path = "../tatarus-registry" }
+tatarus-policy = { path = "../tatarus-policy", version = "0.1.0" }
+tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
 tatarus-trust.workspace = true
 thiserror.workspace = true
 
