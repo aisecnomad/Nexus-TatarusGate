@@ -11,10 +11,11 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+tatarus-canon.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 http.workspace = true
 bytes.workspace = true
