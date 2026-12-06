@@ -1,0 +1,117 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from tatarusgate import evidence, lab
+from tatarusgate.sessions import EdgeGrant, SessionTrees
+
+
+class SessionChecks(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = Path(temp.name) / "evidence.db"
+        evidence.initialize(self.db)
+        self.now = 2000
+        self.registry = SessionTrees(self.db, lambda: self.now)
+        self.claims = {"iss": "https://issuer.example", "sub": "person", "azp": "client",
+                       "sid": "first", "jti": "unique", "iat": self.now, "exp": self.now + 1500}
+        self.grant = EdgeGrant.verify("first-edge", lambda _: self.claims)
+        self.txn = lab.new_txn()
+        self.registry.attach(self.grant, self.txn)
+
+    def new_grant(self, **changes):
+        claims = dict(self.claims, **changes)
+        return EdgeGrant.verify("edge-" + claims["jti"], lambda _: claims)
+
+    def test_outage_or_invalid_reply_cannot_extend_last_edge_expiry(self):
+        short = self.new_grant(sid="short", jti="s", exp=self.now + 20)
+        txn = lab.new_txn()
+        self.registry.attach(short, txn)
+
+        def timeout(_):
+            raise TimeoutError("fixture deadline")
+
+        active = {"active": True, **self.claims, "sid": short.sid, "jti": short.token_id,
+                  "exp": short.expires, "client_id": short.client_id}
+        self.assertEqual(self.registry.poll(short, lambda _: active), "active")
+        for callback in (timeout, lambda _: None, lambda _: {"active": 0},
+                         lambda _: dict(active, client_id="different"), lambda _: dict(active, exp=True),
+                         lambda _: dict(active, jti="different"), lambda _: dict(active, exp=99999)):
+            self.assertEqual(self.registry.poll(short, callback), "unavailable")
+            self.assertEqual(self.registry.mint(short, txn, lambda _, end: end), short.expires)
+        self.now = short.expires
+        self.assertEqual(self.registry.poll(short, lambda _: self.fail("polled expired credential")), "idle")
+        with self.assertRaisesRegex(ValueError, "cannot renew"):
+            self.registry.mint(short, txn, lambda *_: self.fail("signed after edge expiry"))
+
+    def test_no_stale_response_can_close_or_revive_a_newer_edge(self):
+        self.now += 1
+        newer = self.new_grant(jti="new", iat=self.now, exp=self.now + 900)
+
+        def stale_inactive(_):
+            self.registry.attach(newer, self.txn)
+            return {"active": False}
+
+        self.assertEqual(self.registry.poll(self.grant, stale_inactive), "idle")
+        self.assertEqual(self.registry.mint(newer, self.txn, lambda *_: "ok"), "ok")
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            self.registry.attach(self.grant, self.txn)
+
+        def late_active(_):
+            self.assertEqual(self.registry.poll(newer, lambda _: {"active": False}), "inactive")
+            return {"active": True, "iss": newer.issuer, "sub": newer.subject, "sid": newer.sid,
+                    "jti": newer.token_id, "exp": newer.expires, "client_id": newer.client_id}
+
+        self.assertEqual(self.registry.poll(newer, late_active), "idle")
+        with self.assertRaisesRegex(ValueError, "cannot renew"):
+            self.registry.mint(newer, self.txn, lambda *_: self.fail("signed after revocation"))
+
+    def test_close_is_atomic_for_related_trees_and_survives_reopen(self):
+        second = lab.new_txn()
+        self.registry.attach(self.grant, second)
+        other = self.new_grant(sid="second", jti="different")
+        separate = lab.new_txn()
+        self.registry.attach(other, separate)
+        with self.assertRaisesRegex(ValueError, "another session"):
+            self.registry.attach(other, second)
+        self.assertEqual(self.registry.poll(self.grant, lambda _: {"active": False}), "inactive")
+        registry = SessionTrees(self.db, lambda: self.now)
+        for txn in (self.txn, second):
+            with self.assertRaisesRegex(ValueError, "cannot renew"):
+                registry.mint(self.grant, txn, lambda *_: self.fail("signed after revocation"))
+        with self.assertRaisesRegex(ValueError, "closed session"):
+            registry.attach(self.grant, lab.new_txn())
+        self.assertTrue(registry.mint(other, separate, lambda *_: True))
+        with evidence.transaction(self.db) as conn:
+            self.assertEqual({row[0] for row in conn.execute("SELECT txn FROM revoked")}, {self.txn, second})
+
+    def test_poll_only_while_an_unrevoked_live_tree_exists(self):
+        self.registry.attach(self.grant, self.txn)
+        self.now += 899
+        self.registry.attach(self.grant, self.txn)
+        self.assertEqual(self.registry.mint(self.grant, self.txn, lambda _, end: end), 2900)
+        self.now += 1
+        self.assertEqual(self.registry.poll(self.grant, lambda _: self.fail("polled expired tree")), "idle")
+        with self.assertRaisesRegex(ValueError, "cannot renew"):
+            self.registry.mint(self.grant, self.txn, lambda *_: self.fail("signed after tree expiry"))
+
+    def test_scheduler_retries_on_monotonic_minutes_and_stops_after_inactive(self):
+        elapsed = [10.0]
+
+        def sleep(seconds):
+            elapsed[0] += seconds
+
+        calls = []
+
+        def introspect(_):
+            calls.append(elapsed[0])
+            if len(calls) == 1:
+                raise TimeoutError
+            if len(calls) == 2:
+                return {"active": True, **self.claims, "client_id": "client"}
+            return {"active": False}
+
+        results = list(self.registry.scheduled_checks(self.grant, introspect, clock=lambda: elapsed[0], sleep=sleep))
+        self.assertEqual(results, [(10.0, "unavailable"), (70.0, "active"), (130.0, "inactive")])
+        self.assertEqual(calls, [10.0, 70.0, 130.0])
