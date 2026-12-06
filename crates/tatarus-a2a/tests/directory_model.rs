@@ -216,6 +216,10 @@ fn run(steps: &[Step]) {
                         assert_eq!(t.owner, owner_n);
                         assert_eq!(t.context, context_key);
                         assert_eq!(t.key, key);
+                        // An agent that reports a task again says it is live.
+                        if let Some(t) = tasks.iter_mut().find(|t| t.key == key) {
+                            t.ended = None;
+                        }
                     }
                     (true, Some(t), Err(e)) => {
                         assert!(t.owner != owner_n || t.context != context_key);
@@ -277,7 +281,10 @@ fn run(steps: &[Step]) {
                 };
                 let before = tasks.len().saturating_add(contexts.len());
                 tasks.retain(|t| !expired(t.ended));
-                contexts.retain(|c| !expired(c.ended));
+                // A context that a surviving task names is not swept.
+                let named: Vec<ContextKey> =
+                    tasks.iter().filter_map(|t| t.context.clone()).collect();
+                contexts.retain(|c| !expired(c.ended) || named.contains(&c.key));
                 let removed = dir.sweep(UnixMillis(now));
                 assert_eq!(
                     removed,
@@ -302,6 +309,10 @@ fn run(steps: &[Step]) {
                     let mut params = t.params.clone();
                     *common::pointer_mut(&mut params, "/params/id").unwrap() =
                         serde_json::json!(key.as_str());
+                    // The wire tenant must be the caller's own, or the request
+                    // is refused before any key is looked at.
+                    *common::pointer_mut(&mut params, "/params/tenant").unwrap() =
+                        serde_json::json!(owner_of(*caller).tenant().as_str());
                     common::read(&t, &params).unwrap()
                 };
                 let got = dir.authorise(&request, &owner_of(*caller), &backend(*route));

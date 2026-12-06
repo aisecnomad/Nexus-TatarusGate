@@ -12,9 +12,11 @@
 //! tasks a message refers to) must be a key the directory issued, owned by
 //! the caller, on the backend the request is routed to. [`Directory::authorise`]
 //! checks that and returns the request with the agent's own identifiers in
-//! it. A client never learns the agent's identifiers, and an identifier the
+//! it. In what a client sends, it never uses the agent's identifiers (this crate
+//! has no response side), and an identifier the
 //! agent would have accepted but the gateway did not issue is refused before
-//! it can be sent.
+//! it can be sent. This is the request side only: identifiers in what an
+//! agent sends back are not rewritten here.
 //!
 //! # One answer for "no such task" and "not yours"
 //!
@@ -543,6 +545,10 @@ impl<S: KeySource> Directory<S> {
             // The agent may have moved the task to another instance of
             // itself. Everything else about it is fixed.
             entry.placement.instance.clone_from(&placement.instance);
+            // An agent that reports a task again says it is live, so it is
+            // not left ended: a kill must still find it and a sweep must not
+            // delete it from under its owner.
+            entry.ended = None;
             return Ok(existing);
         }
         if self.tasks.len() >= self.limits.max_tasks {
@@ -650,10 +656,17 @@ impl<S: KeySource> Directory<S> {
                 }
             }
         }
+        // A context that a surviving task still names is kept, so that task
+        // can still be authorised with it.
+        let named: BTreeSet<&ContextKey> = self
+            .tasks
+            .values()
+            .filter_map(|entry| entry.context.as_ref())
+            .collect();
         let dead_contexts: Vec<ContextKey> = self
             .contexts
             .iter()
-            .filter(|(_, entry)| expired(entry))
+            .filter(|(key, entry)| expired(entry) && !named.contains(key))
             .map(|(key, _)| key.clone())
             .collect();
         for key in &dead_contexts {
@@ -690,6 +703,14 @@ impl<S: KeySource> Directory<S> {
         caller: &Owner,
         route: &BackendName,
     ) -> Result<Authorised, Denied> {
+        // The tenant a request names on the wire is forwarded as it is, and an
+        // agent may scope its store by it. It must be the caller's own.
+        if request
+            .tenant()
+            .is_some_and(|tenant| tenant != caller.tenant.as_str())
+        {
+            return Err(Denied::new(DenialKind::OtherTenant));
+        }
         let access = request.operation().task_access();
         let task_text = request.task_id();
         if matches!(access, TaskAccess::Reads | TaskAccess::Changes) && task_text.is_none() {

@@ -60,8 +60,10 @@ against a closed member list.
   nothing else.
 - **What is forwarded is a canonical rewrite** of what was authorised, not the
   bytes that arrived (`Request::canonical_bytes`).
-- A file travels as a registered resource URI. A file whose bytes are inside the
-  request is refused (LIFE-184).
+- A file travels as a resource URI in the one canonical spelling, and a file whose
+  bytes are inside the request is refused (LIFE-184). Only the spelling is checked:
+  nothing here looks the URI up, so `https://attacker.example/x` and an internal
+  name pass. A registry of attachment hosts is the caller's.
 - Every error has a fixed message and holds no text from the input. The refusal
   reply is the one `tatarus-mcp` writes.
 
@@ -83,6 +85,13 @@ returns the request with the agent's identifiers in it, and the client never
 learns them. A list is cut down to what the caller owns on the route
 (`owned_among`).
 
+- **The wire tenant is the caller's.** A 1.0 request carries a `tenant` that is
+  forwarded as written and that an agent may use to scope its store, so
+  `authorise` refuses a request whose tenant is not the caller's (found by review).
+- **Requests only.** The client never learns the agent's identifiers in what it
+  sends, but this crate has no response side: task and context identifiers in a
+  returned task, its history, a stream event and a push configuration are not
+  rewritten back, and the caller must do that.
 - **One answer for "no such task" and "not yours".** The caller gets one reply
   (`Reason::InvalidTarget` at the authorise stage) with the same bytes whatever
   was wrong; `Denied::kind` says which for the audit log, and prints no key and no
@@ -174,6 +183,9 @@ registration only for a URL the Registry recorded.
   (fail closed). MED-112 asks the gateway to keep the mapping; a store that
   survives a restart and is shared is not built, so the cross-replica case in the
   requirement is not shown.
+- **A tenant can fill the table.** The limits are per tree and total, not per
+  tenant or subject, so one subject with many trees can use up the directory for
+  everyone (found by review; known limit A9).
 - **Strictness has a price.** A client library that sends a snake-case member, a
   `null` for an absent one, or a message from a role other than the user is
   refused. The price is accepted: the alternative is a gateway and an agent that
@@ -208,16 +220,25 @@ registration only for a URL the Registry recorded.
   independent JSON parser, over generated and edited bodies. A reviewer who may run
   the SDK should add the comparison.
 - It has not been run against a live agent.
+- Open questions from the review, not settled: whether the specification's rule to
+  omit default-valued fields before signing a card applies (this crate canonicalises
+  the card as sent, so a signer that omits defaults fails closed with
+  `BadSignature`, and the same card with and without defaults has two pins);
+  whether extension-defined `metadata` keys can carry task identifiers an
+  extension-aware agent reads; the `totalSize` and next-page token of a list reply;
+  and the fact that `for_gateway` and `signed_by` work on a card that never passed
+  `check_pin` or `signing`, so the gateway's signature can vouch for an unchecked
+  card if a caller skips those steps.
 
 ## How it was checked
 
 Counts are from the run of the commit that adds this record.
 
-- **Tests.** 233 in the crate: 53 inside `src/`, `tests/classify.rs` (36),
+- **Tests.** 237 in the crate: 53 inside `src/`, `tests/classify.rs` (37),
   `tests/templates.rs` (8: every operation's template has each member added, removed
   and corrupted), `tests/properties.rs` (5: never panics on any bytes or edited
   requests; what is accepted reads as the independent parser reads it; what is
-  forwarded reads back as the same request), `tests/directory.rs` (41),
+  forwarded reads back as the same request), `tests/directory.rs` (44),
   `tests/directory_model.rs` (2), `tests/card.rs` (71) and `tests/webhook.rs` (17).
   The canonical form of a card is compared with `serde_json`, and the cards in the
   signature tests are signed from that independent rendering, so a card signed
@@ -229,6 +250,13 @@ Counts are from the run of the commit that adds this record.
   `finish` that always succeeds, an absent version header read as current, the
   attachment URI left unchecked, a method name matched without case. Each makes a
   test fail.
-- **Independent review.** None yet of this crate: the reviews of this session were
-  of other crates. An adversarial review of `tatarus-a2a` is the next step before
-  any requirement here is called qualified.
+- **Independent review.** One adversarial review by a separate agent, with failing
+  tests written for each claim. It found no High defect. Fixed with tests that fail
+  before the change: the wire tenant not checked (Medium), CR, LF, NUL and
+  non-ASCII accepted in a webhook token, credentials and scheme, an ended task
+  that the agent reports again staying ended (so a kill missed it and a sweep
+  deleted it), and a context swept while a live task still names it. Not fixed and
+  recorded as known limits A7 to A11: the per-tenant quota, URLs in a served card
+  that are not endpoints, an attachment URI that is only spelled, a declared-type
+  check that rests on the client's own `mediaType`, and the unchecked questions
+  below. That is one reviewer's pass, not a qualification.

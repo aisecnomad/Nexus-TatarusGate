@@ -1620,3 +1620,82 @@ fn the_directory_prints_how_many_and_not_whose() {
     }
     assert!(shown.contains('1'), "{shown}");
 }
+
+// ---- found by review: the wire tenant, a task reported again, a context that is still named --
+
+#[test]
+fn a_tenant_on_the_wire_that_is_not_the_callers_is_refused_whatever_else_is_named() {
+    let alice = owner("acme", 1, 1);
+    let (dir, key, _) = with_task(&alice, "agent-a", "backend-task-7");
+    // The templates of the current form carry `"tenant": "acme"`; the caller
+    // here is in another tenant, and names nothing of anyone else's.
+    let beta = owner("beta", 1, 1);
+    for operation in [
+        Operation::SendMessage,
+        Operation::ListTasks,
+        Operation::GetExtendedAgentCard,
+        Operation::GetTask,
+    ] {
+        let named = (operation == Operation::GetTask).then(|| key.as_str().to_owned());
+        let request = req(operation, Form::Current, named.as_deref(), None, None);
+        assert_eq!(request.tenant(), Some("acme"), "{operation:?}");
+        let denied = dir
+            .authorise(&request, &beta, &backend("agent-a"))
+            .unwrap_err();
+        assert_eq!(denied.kind(), DenialKind::OtherTenant, "{operation:?}");
+    }
+    // The same requests from a caller in that tenant are not refused for it.
+    let request = req(Operation::SendMessage, Form::Current, None, None, None);
+    assert!(dir.authorise(&request, &alice, &backend("agent-a")).is_ok());
+    let own = req(
+        Operation::GetTask,
+        Form::Current,
+        Some(key.as_str()),
+        None,
+        None,
+    );
+    assert!(dir.authorise(&own, &alice, &backend("agent-a")).is_ok());
+}
+
+#[test]
+fn a_task_the_agent_reports_again_is_live_again() {
+    let alice = owner("acme", 1, 1);
+    let mut dir = directory();
+    let key = dir
+        .register_task(&alice, &placement("agent-a"), "t1", None, at(0))
+        .unwrap();
+    dir.end_task(&key, at(10));
+    assert!(dir.tasks_of_tree(alice.tree()).is_empty());
+    let again = dir
+        .register_task(&alice, &placement("agent-a"), "t1", None, at(20))
+        .unwrap();
+    assert_eq!(again, key);
+    assert_eq!(dir.tasks_of_tree(alice.tree()).len(), 1);
+    assert_eq!(dir.sweep(at(1_000_000)), 0);
+    assert_eq!(dir.task_count(), 1);
+}
+
+#[test]
+fn a_context_that_a_live_task_names_is_not_swept() {
+    let alice = owner("acme", 1, 1);
+    let mut dir = directory();
+    let context = dir
+        .register_context(&alice, &placement("agent-a"), "c1", at(0))
+        .unwrap();
+    dir.register_task(&alice, &placement("agent-a"), "t1", Some(&context), at(0))
+        .unwrap();
+    dir.end_context(&context, at(0));
+    assert_eq!(dir.sweep(at(1_000_000)), 0);
+    assert_eq!(dir.context_count(), 1);
+    // A task that is made in it afterwards is still accepted.
+    assert!(
+        dir.register_task(
+            &alice,
+            &placement("agent-a"),
+            "t2",
+            Some(&context),
+            at(1_000_001)
+        )
+        .is_ok()
+    );
+}

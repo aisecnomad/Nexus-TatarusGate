@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 68 of 3,889 requirements have an entry (59 of 2,757 security-critical): 1 full and 67 partial, over 264 named tests.
+Branch `claude/confident-mayer-zdjd86`. 68 of 3,889 requirements have an entry (59 of 2,757 security-critical): 1 full and 67 partial, over 267 named tests.
 
 ## By section
 
@@ -672,6 +672,7 @@ Tests:
 - `tatarus-a2a::directory::a_list_is_cut_down_to_what_the_caller_owns_on_the_route`
 - `tatarus-a2a::directory::an_operation_on_a_task_that_names_none_is_refused`
 - `tatarus-a2a::directory::a_context_the_client_chose_is_refused`
+- `tatarus-a2a::directory::a_tenant_on_the_wire_that_is_not_the_callers_is_refused_whatever_else_is_named`
 - `tatarus-a2a::directory::every_task_a_message_refers_to_must_be_the_callers_and_is_renamed`
 - `tatarus-a2a::lib::directory::tests::an_operation_that_reads_or_changes_a_task_and_names_none_is_refused`
 - `tatarus-a2a::directory_model::the_directory_agrees_with_the_model`
@@ -694,6 +695,8 @@ Tests:
 - `tatarus-a2a::directory::the_directory_is_bounded_and_refuses_instead_of_forgetting`
 - `tatarus-a2a::directory::one_tree_cannot_use_up_the_directory_for_everyone`
 - `tatarus-a2a::directory::an_ended_task_is_kept_for_a_while_and_then_forgotten`
+- `tatarus-a2a::directory::a_task_the_agent_reports_again_is_live_again`
+- `tatarus-a2a::directory::a_context_that_a_live_task_names_is_not_swept`
 - `tatarus-a2a::directory::a_swept_tree_gets_its_quota_back`
 - `tatarus-a2a::directory::a_key_that_is_already_in_use_is_never_issued_again`
 - `tatarus-a2a::directory::a_source_that_fails_registers_nothing`

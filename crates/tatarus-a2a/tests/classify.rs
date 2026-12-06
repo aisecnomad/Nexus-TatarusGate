@@ -1176,3 +1176,49 @@ fn every_error_has_a_fixed_message_and_the_reason_a_caller_is_told() {
         assert_eq!(error.stage(), tatarus_core::Stage::Validate);
     }
 }
+
+#[test]
+fn what_a_webhook_echoes_into_a_header_carries_no_control_character() {
+    // JSON escapes, written out so they reach the parser as such.
+    let bad = [r"a\r\nX-Injected: 1", r"a\nb", r"a\u0000b", r"caf\u00e9"];
+    for text in bad {
+        for (member, params) in [
+            (
+                "token",
+                format!(
+                    r#"{{"taskId":"t1","url":"https://hooks.example.com/a","token":"{text}"}}"#
+                ),
+            ),
+            (
+                "credentials",
+                format!(
+                    r#"{{"taskId":"t1","url":"https://hooks.example.com/a","authentication":{{"scheme":"Bearer","credentials":"{text}"}}}}"#
+                ),
+            ),
+            (
+                "scheme",
+                format!(
+                    r#"{{"taskId":"t1","url":"https://hooks.example.com/a","authentication":{{"scheme":"{text}"}}}}"#
+                ),
+            ),
+        ] {
+            assert_eq!(
+                error_of(current("CreateTaskPushNotificationConfig", &params)),
+                RequestError::BadMember(member),
+                "{member} {text:?}"
+            );
+        }
+    }
+    // A scheme is a token: no space, no separator.
+    let params = r#"{"taskId":"t1","url":"https://hooks.example.com/a","authentication":{"scheme":"Bearer x"}}"#;
+    assert_eq!(
+        error_of(current("CreateTaskPushNotificationConfig", params)),
+        RequestError::BadMember("scheme")
+    );
+    // The legacy form's list of schemes is held to the same rule.
+    let legacy_params = r#"{"taskId":"t1","pushNotificationConfig":{"url":"https://hooks.example.com/a","authentication":{"schemes":["Bearer\r\n"]}}}"#;
+    assert!(legacy("tasks/pushNotificationConfig/set", legacy_params).is_err());
+    // Ordinary values still pass.
+    let ok = r#"{"taskId":"t1","url":"https://hooks.example.com/a","token":"a b-c._~","authentication":{"scheme":"Bearer","credentials":"abc def=="}}"#;
+    assert!(current("CreateTaskPushNotificationConfig", ok).is_ok());
+}

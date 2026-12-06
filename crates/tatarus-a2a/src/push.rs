@@ -148,7 +148,7 @@ pub(crate) fn read_current(
     let authentication = match m.object("authentication")? {
         None => None,
         Some(mut a) => {
-            let scheme = a.required_text("scheme", MAX_PUSH_SCHEME_BYTES)?;
+            let scheme = read_scheme(a.required_text("scheme", MAX_PUSH_SCHEME_BYTES)?)?;
             let credentials = read_credentials(&mut a)?;
             a.finish()?;
             Some(WebhookAuthentication {
@@ -178,7 +178,11 @@ pub(crate) fn read_legacy(mut m: Members) -> Result<PushRegistration, RequestErr
     let authentication = match m.object("authentication")? {
         None => None,
         Some(mut a) => {
-            let schemes = a.text_list("schemes", MAX_SCHEMES, MAX_PUSH_SCHEME_BYTES)?;
+            let schemes = a
+                .text_list("schemes", MAX_SCHEMES, MAX_PUSH_SCHEME_BYTES)?
+                .into_iter()
+                .map(read_scheme)
+                .collect::<Result<Vec<_>, _>>()?;
             if schemes.is_empty() {
                 return Err(RequestError::MissingMember("schemes"));
             }
@@ -213,13 +217,40 @@ fn read_url(m: &mut Members) -> Result<ResourceUri, RequestError> {
     ResourceUri::parse(&url).map_err(|_| RequestError::BadWebhookUrl)
 }
 
+/// Whether `text` can travel in an HTTP header value: printable ASCII only, so
+/// no CR, LF, NUL, other control character or non-ASCII byte.
+fn header_safe(text: &str) -> bool {
+    text.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+/// A scheme is an RFC 7235 token: visible ASCII with no separator.
+fn scheme_safe(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn checked(text: String, name: &'static str, ok: fn(&str) -> bool) -> Result<String, RequestError> {
+    if ok(&text) {
+        Ok(text)
+    } else {
+        Err(RequestError::BadMember(name))
+    }
+}
+
+fn read_scheme(text: String) -> Result<String, RequestError> {
+    checked(text, "scheme", scheme_safe)
+}
+
 fn read_token(m: &mut Members) -> Result<Option<Secret>, RequestError> {
-    Ok(m.text("token", MAX_PUSH_TOKEN_BYTES)?.map(Secret))
+    m.text("token", MAX_PUSH_TOKEN_BYTES)?
+        .map(|t| checked(t, "token", header_safe).map(Secret))
+        .transpose()
 }
 
 fn read_credentials(m: &mut Members) -> Result<Option<Secret>, RequestError> {
-    Ok(m.text("credentials", MAX_PUSH_CREDENTIALS_BYTES)?
-        .map(Secret))
+    m.text("credentials", MAX_PUSH_CREDENTIALS_BYTES)?
+        .map(|t| checked(t, "credentials", header_safe).map(Secret))
+        .transpose()
 }
 
 #[cfg(test)]
