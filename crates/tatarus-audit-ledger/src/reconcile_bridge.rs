@@ -30,7 +30,7 @@ pub enum AuditAlertKind {
     IntentWithoutOutcome,
     /// `OBS-081`: A WAL record (such as a dispatch intent) failed cryptographic signature/chain verification.
     InvalidRecordSignature,
-    /// Additional WAL integrity discrepancy (`OutcomeWithoutIntent`, `HighImpactWithoutMint`, `ConflictingIntents`, `ApprovalUseWithoutOutcome`).
+    /// A WAL integrity finding without a dedicated alert classification.
     StructuralDiscrepancy,
 }
 
@@ -119,16 +119,29 @@ pub fn reconcile_verified_records(
 
     let mut alerts = Vec::new();
     for finding in &wal_findings {
-        let alert_kind = match finding.kind {
-            FindingKind::MintWithoutIntent => AuditAlertKind::TokenWithoutMatchingRequest,
-            FindingKind::CommittedWithoutReceipt => AuditAlertKind::RequestWithoutReceipt,
-            FindingKind::IntentWithoutOutcome => AuditAlertKind::IntentWithoutOutcome,
-            FindingKind::UnverifiedRecord => AuditAlertKind::InvalidRecordSignature,
-            FindingKind::OutcomeWithoutIntent
-            | FindingKind::HighImpactWithoutMint
-            | FindingKind::ApprovalUseWithoutOutcome
-            | FindingKind::ConflictingIntents => AuditAlertKind::StructuralDiscrepancy,
-        };
+        // Dedicated alert classes have one-to-one WAL mappings. Every other finding
+        // still raises an alert and retains its precise WAL summary and record digests.
+        let alert_kind = [
+            (
+                FindingKind::MintWithoutIntent,
+                AuditAlertKind::TokenWithoutMatchingRequest,
+            ),
+            (
+                FindingKind::CommittedWithoutReceipt,
+                AuditAlertKind::RequestWithoutReceipt,
+            ),
+            (
+                FindingKind::IntentWithoutOutcome,
+                AuditAlertKind::IntentWithoutOutcome,
+            ),
+            (
+                FindingKind::UnverifiedRecord,
+                AuditAlertKind::InvalidRecordSignature,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(kind, alert)| (kind == finding.kind).then_some(alert))
+        .unwrap_or(AuditAlertKind::StructuralDiscrepancy);
         alerts.push(AuditAlert {
             kind: alert_kind,
             operation_id: finding.operation_id.clone(),

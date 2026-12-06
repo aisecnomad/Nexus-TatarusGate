@@ -581,7 +581,7 @@ fn two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_a
 
     let mut ledger = AuditLedger::new(world.ledger_id.clone());
     ledger
-        .register_node_chain(enrolled_1a.chain, &world.roots, T0)
+        .register_node_chain(enrolled_1a.chain.clone(), &world.roots, T0)
         .unwrap();
     ledger
         .register_node_chain(enrolled_2.chain, &world.roots, T0)
@@ -747,11 +747,30 @@ fn two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_a
     );
     ledger
         .register_node_chain(
-            enrolled_1b.chain,
+            enrolled_1b.chain.clone(),
             &world.roots,
             T0.plus(Duration::from_secs(6)),
         )
         .unwrap();
+
+    // Retries and delayed registrations must retain the live key and the open spool gap.
+    let now = T0.plus(Duration::from_secs(7));
+    ledger
+        .register_node_chain(enrolled_1b.chain, &world.roots, now)
+        .unwrap();
+    assert_eq!(
+        ledger.register_node_chain(enrolled_1a.chain, &world.roots, now),
+        Err(LedgerError::InvalidKeyRotation)
+    );
+    let (_, _, delayed) = world.enrol_node_pod("gateway-shared", Some(pod_1.clone()), T0);
+    assert_eq!(
+        ledger.register_node_chain(delayed.chain, &world.roots, now),
+        Err(LedgerError::InvalidKeyRotation)
+    );
+    assert!(matches!(
+        ledger.append_receipt(&p1_r3_old_key, &world.roots, now),
+        Err(LedgerError::InvalidSignature(_))
+    ));
 
     let (p1_r4_new_key, p1_link4) = SignedReceipt::sign(
         sample_receipt_body_for_pod(

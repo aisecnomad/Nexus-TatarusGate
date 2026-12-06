@@ -523,6 +523,9 @@ pub enum LedgerError {
     /// Certified key has the wrong `WorkingKeyClass` or non-Ed25519 algorithm.
     #[error("node audit key must be WorkingKeyClass::NodeAudit with Ed25519")]
     WrongKeyAlgorithm,
+    /// An audit key rotation reused an enrolled key or failed to advance the issuer timestamp.
+    #[error("audit key rotation must use a new key with a later certificate issuance")]
+    InvalidKeyRotation,
     /// DSSE payload type does not match `RECEIPT` or `CHECKPOINT`.
     #[error("unexpected DSSE payload type")]
     WrongPayloadType,
@@ -614,6 +617,7 @@ struct VerifiedStoredReceipt {
 struct NodeLedgerState {
     enrolled_at: UnixMillis,
     active_key_id: KeyId,
+    active_issued_at: UnixMillis,
     /// Preserves both the active `NodeChain` and every historical rotated `NodeChain` for this
     /// exact `(node_id, pod_uid)` instance so historical checkpoints and pre-rotation spooled
     /// receipts continue to verify cleanly.
@@ -660,7 +664,8 @@ impl AuditLedger {
     ///
     /// # Errors
     /// Returns [`LedgerError`] if `chain` fails [`verify_node_chain`] against `roots` at `as_of`
-    /// or is not an Ed25519 `NodeAudit` key.
+    /// or is not an Ed25519 `NodeAudit` key. An exact retry of the active chain is idempotent.
+    /// A rotation must present a new key with a strictly later issuer-certified issue time.
     pub fn register_node_chain(
         &mut self,
         chain: NodeChain,
@@ -681,6 +686,16 @@ impl AuditLedger {
 
         match self.nodes.get_mut(&instance) {
             Some(existing) => {
+                if let Some(previous) = existing.chains_by_kid.get(&kid) {
+                    if kid == existing.active_key_id && previous == &chain {
+                        return Ok(certified);
+                    }
+                    return Err(LedgerError::InvalidKeyRotation);
+                }
+                if certified.issued_at() <= existing.active_issued_at {
+                    return Err(LedgerError::InvalidKeyRotation);
+                }
+                existing.active_issued_at = certified.issued_at();
                 existing.active_key_id = kid.clone();
                 existing.chains_by_kid.insert(kid, chain);
                 if existing.stream_state == NodeStreamState::FlushedClosed {
@@ -695,6 +710,7 @@ impl AuditLedger {
                     NodeLedgerState {
                         enrolled_at: as_of,
                         active_key_id: kid,
+                        active_issued_at: certified.issued_at(),
                         chains_by_kid,
                         stream_state: NodeStreamState::Connected,
                         receipts: Vec::new(),
@@ -777,26 +793,28 @@ impl AuditLedger {
             });
         }
 
-        let has_cp_at_seq = state
-            .checkpoints
-            .iter()
-            .any(|cp| cp.payload.tree_size == expected_seq);
-        state.merkle.push_leaf(&parsed.canonical_payload_bytes);
-
-        if has_cp_at_seq {
-            let root_now = state.merkle.root();
-            for cp in &state.checkpoints {
-                if cp.payload.tree_size == expected_seq
-                    && (root_now != cp.payload.merkle_root
-                        || cp.payload.last_receipt_link_hash != Some(parsed.link_hash))
-                {
-                    state.merkle.pop_leaf();
-                    return Err(LedgerError::CheckpointRootMismatch {
-                        node_id,
-                        tree_size: expected_seq,
-                    });
-                }
+        // Checkpoints have nondecreasing sizes. Equal sizes commit to the same
+        // root and link hash, so a delayed receipt needs only one matching record.
+        let checkpoint = state.checkpoints.last().and_then(|last| {
+            if last.payload.tree_size < expected_seq {
+                return None;
             }
+            let index = state
+                .checkpoints
+                .binary_search_by_key(&expected_seq, |cp| cp.payload.tree_size)
+                .ok()?;
+            state.checkpoints.get(index).map(|cp| &cp.payload)
+        });
+        state.merkle.push_leaf(&parsed.canonical_payload_bytes);
+        if let Some(cp) = checkpoint
+            && (cp.merkle_root != state.merkle.root()
+                || cp.last_receipt_link_hash != Some(parsed.link_hash))
+        {
+            state.merkle.pop_leaf();
+            return Err(LedgerError::CheckpointRootMismatch {
+                node_id,
+                tree_size: expected_seq,
+            });
         }
 
         let link_hash = parsed.link_hash;
@@ -984,7 +1002,8 @@ impl AuditLedger {
                 });
             }
             if parsed.tree_size == prev_cp.payload.tree_size
-                && parsed.merkle_root != prev_cp.payload.merkle_root
+                && (parsed.merkle_root != prev_cp.payload.merkle_root
+                    || parsed.last_receipt_link_hash != prev_cp.payload.last_receipt_link_hash)
             {
                 return Err(LedgerError::SplitViewDetected {
                     node_id,
@@ -1036,7 +1055,7 @@ impl AuditLedger {
         let prev_time = state
             .checkpoints
             .last()
-            .map_or(state.enrolled_at, |cp| cp.payload.signed_at);
+            .map_or(state.enrolled_at, |cp| cp.received_at);
         let next_due = prev_time
             .plus(CHECKPOINT_INTERVAL)
             .plus(CHECKPOINT_INTERVAL);
