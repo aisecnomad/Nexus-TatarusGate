@@ -1439,6 +1439,154 @@ evidence:
   not_shown: 'Running against a live external OpenFGA server inside the Engine binary.
 
     '
+- requirement: APR-026
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  - tatarus-approval::display_and_throughput::sanitizer_neutralizes_bidi_controls_zero_width_and_truncates_safely
+  shows: '`render_views` builds `SigningPageView` from the stored ticket in a fixed struct layout with
+    the sanitised backend, raw tool name, target URI and canonical JSON arguments in deterministic member
+    order, recording each argument''s referenced record name, provenance source label and sorted, deduplicated
+    `DataZone` list (defaulting unattributed arguments to `Zone3`), while replacing control, zero-width
+    and Unicode bidirectional-override characters with `U+FFFD`.
+
+    '
+  not_shown: 'An HTTP server or HTML template rendering `SigningPageView` in a browser, or the upstream
+    Engine populating `DisplayInput.argument_metadata` from live Gate 6 provenance records.
+
+    '
+- requirement: APR-027
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  shows: '`SigningPageView` marks pasted or unattested arguments (`pasted_or_unattested = true`, including
+    any argument lacking provenance metadata) and carries the delegation tree''s `TaintFlags`.
+
+    '
+  not_shown: 'Browser UI rendering of those fields, or live propagation of `TaintFlags` from the state
+    store.
+
+    '
+- requirement: APR-028
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  shows: 'When `CumulativeSpendSummary` is present, `SigningPageView` exposes `running_total_minor`, `call_amount_minor`,
+    `ceiling_minor` and `projected_total_minor()` (`500_000 + 250_000 = 750_000`, saturating on overflow).
+
+    '
+  not_shown: 'Reading the running total from the Token Service''s store or serving the page over HTTPS.
+
+    '
+- requirement: APR-030
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  shows: '`AuditorVerdict` is a closed enum with no free-text carrier; `Aligned` and `Unsure` produce
+    `auditor_finding_label == None`, whereas non-aligned verdicts emit only a static `&''static str` label
+    (`auditor_finding:prompt_injection_suspected`, etc.).
+
+    '
+  not_shown: 'The deep-path auditor model itself producing the verdict, or HTML page rendering.
+
+    '
+- requirement: APR-031
+  covers: partial
+  tests:
+  - tatarus-approval::webauthn_and_der::webauthn_level2_accepts_valid_es256_and_ed25519_and_enforces_every_check
+  - tatarus-approval::webauthn_and_der::strict_minimal_der_rejects_all_ber_and_non_canonical_respellings
+  shows: '`verify_assertion` accepts a WebAuthn `webauthn.get` assertion over an enrolled Registry ES256
+    credential only when both `UP` (`0x01`) and `UV` (`0x04`) flags are set in `authenticatorData` and
+    the signature passes strict minimal ASN.1 DER and AWS-LC P-256 verification; clearing `UV` fails with
+    `AssertionError::UserNotVerified`.
+
+    '
+  not_shown: 'Browser `navigator.credentials.get` invocation or physical hardware security-key ceremonies.
+
+    '
+- requirement: APR-032
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::challenge_single_use_and_five_minute_boundary_are_enforced
+  - tatarus-approval::webauthn_and_der::webauthn_level2_accepts_valid_es256_and_ed25519_and_enforces_every_check
+  shows: '`Ticket::issue_challenge` draws 32 random bytes from `tatarus-crypto` and derives `SHA-256("tatarusgate/webauthn-challenge/v1\x00"
+    || challenge_id || H)`; an assertion at `issued_at + 5m` is accepted and one at `issued_at + 5m +
+    1ms` is refused as `ChallengeInvalid`.
+
+    '
+  not_shown: 'Real wall-clock passage across an HTTP signing-page load and submission.
+
+    '
+- requirement: APR-035
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::mid_flight_group_removal_deactivation_preview_drift_and_pause_signals
+  - tatarus-approval::adversarial_properties::prop_terminal_ticket_states_are_strictly_absorbing
+  shows: 'When `recomputed_subject.preview` differs from the ticket''s bound `PreviewBinding` on retry,
+    `Ticket::verify_for_engine` transitions the ticket irreversibly to `TicketState::Void(VoidReason::PreviewChanged)`
+    and returns `Reason::ApprovalVoid`, and no later operation leaves that terminal state.
+
+    '
+  not_shown: 'The Engine re-invoking a live backend''s read-only preview tool over MCP.
+
+    '
+- requirement: APR-042
+  covers: partial
+  tests:
+  - tatarus-approval::digest_and_codes::canonical_digest_h_matches_independent_rfc8785_sha256
+  - tatarus-approval::digest_and_codes::changing_any_single_field_of_subject_changes_h
+  - tatarus-approval::digest_and_codes::argument_member_order_does_not_change_h_or_request_key
+  - tatarus-approval::digest_and_codes::invalid_subjects_fail_closed
+  shows: '`ApprovalSubject::digest` computes `SHA-256` over RFC 8785 canonical JSON covering `backend`,
+    `tool`, `tool_pin`, `arguments`, `idempotency_key`, `target`, `sub`, `actor_chain` (order-sensitive),
+    `txn`, `policy_version`, `holding_rules`, `ticket_nonce`, `expires_at_ms` and `preview`; mutating
+    any single field changes `H`, while reordering object keys in `arguments` or `holding_rules` leaves
+    `H` unchanged.
+
+    '
+  not_shown: 'Networked Engine, Token Service and Token Vault processes independently constructing `ApprovalSubject`
+    from wire requests.
+
+    '
+- requirement: APR-064
+  covers: partial
+  tests:
+  - tatarus-approval::webauthn_and_der::relying_party_enforces_https_origin_and_domain_suffix_rules
+  - tatarus-approval::webauthn_and_der::webauthn_level2_accepts_valid_es256_and_ed25519_and_enforces_every_check
+  shows: '`RelyingParty::new` enforces an exact `https://` origin and DNS label-boundary `rp_id`, and
+    `verify_assertion` checks `credential.rp_id`, `clientDataJSON.origin`, absence of `crossOrigin` /
+    `topOrigin` framing, and `authenticatorData.rpIdHash == SHA-256(rp_id)` in constant time.
+
+    '
+  not_shown: 'The Token Service running as a network service over mTLS.
+
+    '
+- requirement: APR-066
+  covers: partial
+  tests:
+  - tatarus-approval::digest_and_codes::entry_codes_and_compare_codes_are_domain_separated_redacted_and_normalized
+  - tatarus-approval::digest_and_codes::prop_entry_code_roundtrips_under_formatting_noise
+  shows: '`EntryCodeKey` derives a per-tenant, per-UTC-day HMAC-SHA-256 key via HKDF-SHA-256 and encodes
+    the top 40 bits of `HMAC-SHA-256` over `H` into 8 Crockford Base32 characters, distinct across tenants,
+    days and `CompareCode`.
+
+    '
+  not_shown: 'Custody of the master secret inside a production HSM/KMS key manager.
+
+    '
+- requirement: APR-067
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  - tatarus-approval::digest_and_codes::entry_codes_and_compare_codes_are_domain_separated_redacted_and_normalized
+  shows: '`SigningPageCode` has no variant capable of holding `EntryCode`; in entry mode `render_views`
+    sets `SigningPageCode::PromptForEntryCode` on `SigningPageView` and places `EntryCode` only inside
+    `IndependentNoticeView`, with `Debug` output redacted on both `EntryCode` and `IndependentNoticeView`.
+
+    '
+  not_shown: 'The HTTP handler and HTML response served by a deployed Approval Verifier process.
+
+    '
 - requirement: APR-079
   covers: full
   tests:
@@ -1456,6 +1604,126 @@ evidence:
     one. The three other classes need none. Naming a preview tool while declaring none is a contradiction
     and is refused; a preview tool that is not read-only is refused, including one that records no effect.
     A file that fails validation is not loaded.
+
+    '
+- requirement: APR-083
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  - tatarus-approval::digest_and_codes::changing_any_single_field_of_subject_changes_h
+  shows: '`ToolEntry.backend_enforces_preview_digest` is recorded in `tatarus-registry`, bound into `H`
+    via `PreviewBinding::Digest { enforced_at_commit }`, and when `false`, `render_views` emits `PreviewBanner::UnenforcedAfterDispatchWarning`
+    stating that changes made after dispatch are not caught.
+
+    '
+  not_shown: 'HTML rendering of `SigningPageView` in the Approval Verifier service.
+
+    '
+- requirement: APR-084
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  - tatarus-approval::digest_and_codes::changing_any_single_field_of_subject_changes_h
+  shows: '`PreviewBinding::NotSupported` is distinct in `H` from both `Digest` and `NotRequired`, and
+    `render_views` emits `PreviewBanner::NoLivePreviewExists` stating explicitly that no live preview
+    exists for the change.
+
+    '
+  not_shown: 'HTML rendering of `SigningPageView` in the Approval Verifier service.
+
+    '
+- requirement: APR-089
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::end_to_end_cedar_hold_to_two_person_webauthn_approval_permit_and_single_use_wal_record
+  - tatarus-approval::ticket_lifecycle_and_e2e::challenge_single_use_and_five_minute_boundary_are_enforced
+  - tatarus-approval::adversarial_properties::ecdsa_malleable_twin_signature_cannot_replay_an_assertion_or_satisfy_second_approver
+  - tatarus-approval::adversarial_properties::intercepted_assertion_after_wrong_entry_code_cannot_be_replayed_with_guessed_code
+  - tatarus-approval::adversarial_properties::prop_terminal_ticket_states_are_strictly_absorbing
+  shows: 'Each `ChallengeId` is consumed on its first valid assertion (rejecting both direct replay and
+    an ECDSA `(r, n - s)` malleable twin), and `Ticket::redeem_at_mint` transitions the ticket irreversibly
+    to `TicketState::Redeemed` while emitting `tatarus_wal::statement::ApprovalUse`, refusing any second
+    redemption with `ApprovalError::AlreadyRedeemed` (`Reason::ApprovalVoid`).
+
+    '
+  not_shown: 'Atomic persistence of ticket redemption alongside token minting inside the Token Service''s
+    journal.
+
+    '
+- requirement: APR-090
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding
+  - tatarus-approval::ticket_lifecycle_and_e2e::end_to_end_cedar_hold_to_two_person_webauthn_approval_permit_and_single_use_wal_record
+  shows: '`Ticket::register` and `check_on_duty_availability` refuse `Approvers::SelfUser` when `sub`
+    is `Subject::Service(_)` (`WorkloadCannotSelfApprove`), and `ApproverEntry` in `tatarus-registry`
+    represents human `PersonId` principals only.
+
+    '
+  not_shown: 'Enforcement inside the full Engine and Token Service network daemons.
+
+    '
+- requirement: APR-091
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding
+  - tatarus-approval::ticket_lifecycle_and_e2e::end_to_end_cedar_hold_to_two_person_webauthn_approval_permit_and_single_use_wal_record
+  shows: 'For any group hold, `ExclusionContext` resolves every `SpiffeId` in `subject.actor_chain` against
+    `Registry::agent_by_spiffe_id` (refusing unregistered workloads) and rejects both the user in `sub`
+    and the accountable `owner` of every agent in `actor_chain`, as well as duplicate assertions from
+    two credentials of the same `PersonId`.
+
+    '
+  not_shown: 'Integration with the Token Service''s live `txn` journal and mint log.
+
+    '
+- requirement: APR-092
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding
+  shows: '`ExclusionContext` excludes every `UserHandle` in `linked_subjects` and the Registry-resolved
+    `owner` of every workload in `linked_actor_chains` from approving any group hold on the ticket.
+
+    '
+  not_shown: 'Populating `linked_subjects` and `linked_actor_chains` by traversing linked-root records
+    in the Token Service''s store.
+
+    '
+- requirement: APR-097
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::mid_flight_group_removal_deactivation_preview_drift_and_pause_signals
+  shows: '`Ticket::deactivate_person` voids an unredeemed self-approval ticket when `sub` is deactivated
+    and withdraws unredeemed group assertions from a deactivated person (reverting `Approved` to `Pending`),
+    while `verify_for_engine` and `redeem_at_mint` re-check live revocation and group membership before
+    permitting use.
+
+    '
+  not_shown: 'Ingestion of IdP deactivation events into the Registry and Token Service ticket store.
+
+    '
+- requirement: APR-115
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding
+  shows: '`check_on_duty_availability` filters `Registry::on_duty(rota, now)` through full rule eligibility
+    for the specific call; when only `person:owner-reconciler` is on duty for a call made by `reconciler`,
+    that person is not counted and availability fails.
+
+    '
+  not_shown: 'Wire routing in a standalone Approval Broker process.
+
+    '
+- requirement: APR-116
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding
+  shows: 'When fewer eligible approvers are on duty than `hold.approver_count`, `Ticket::register` refuses
+    immediately with `ApprovalError::ApproverUnavailable`, which maps to `Reason::ApproverUnavailable`
+    without creating a pending ticket.
+
+    '
+  not_shown: 'End-to-end Engine and PEP wire refusal handling when `Ticket::register` returns `ApproverUnavailable`.
 
     '
 - requirement: MED-052
