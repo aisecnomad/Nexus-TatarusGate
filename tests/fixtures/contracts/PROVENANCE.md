@@ -2,6 +2,8 @@
 
 `SHA256SUMS` records the exact bytes of each checked-in sample below. Run `sha256sum --check --strict SHA256SUMS` from this directory. These samples use synthetic inputs and a disposable Ed25519 fixture key.
 
+Verified CI runs the pinned Nexus-Symbiote inventory producer offline against a disposable copy of `input/.mcp.json`. It regenerates the native inventory and its CycloneDX 1.7 projection byte for byte. The peer verifies the captured DSSE envelopes against the regenerated files, the pinned fixture signer and the `generated` purpose. Changing the subject bytes or asking for a `reviewed` attestation must fail. Only the native inventory carries a content attestation that can survive harmless JSON reformatting. [Inventory replay](../../replay_symbiote.py)
+
 | Fixture | Producer and pinned source |
 | --- | --- |
 | `symbiote-agentbom.json`, `symbiote-agentbom.dsse.json`, `symbiote-cyclonedx.json`, `symbiote-cyclonedx.dsse.json`, `symbiote-fixture.pub.pem` | Nexus-Symbiote v0.2.0 at `5be645f2baef2f300ad983ce45992b2dd164b434`. The native inventory was generated from `input/.mcp.json` in a synthetic target directory. The exporter produced the CycloneDX 1.7 projection. The fixture key signed each file's exact bytes with purpose `generated`. [Pinned source](https://github.com/aisecnomad/Nexus-Symbiote/tree/5be645f2baef2f300ad983ce45992b2dd164b434) |
