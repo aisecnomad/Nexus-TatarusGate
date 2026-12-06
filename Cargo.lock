@@ -2053,6 +2053,17 @@ name = "tatarus-revocation"
 version = "0.1.0"
 
 [[package]]
+name = "tatarus-revocation-global"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-revocation-state"
 version = "0.1.0"
 dependencies = [
