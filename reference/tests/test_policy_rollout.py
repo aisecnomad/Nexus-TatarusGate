@@ -63,6 +63,10 @@ class PolicyQualification(unittest.TestCase):
                 report = json.loads(output.getvalue())
                 self.assertEqual(report["outcome"], outcome)
                 self.assertEqual(report["published_generation"], generation)
+                comparison = report["shadow"]
+                self.assertEqual((comparison["evaluated"], comparison["unrecorded"]), (2, 0))
+                self.assertEqual(comparison["changed"], 0 if outcome == "promoted" else 2)
+                self.assertEqual(len(comparison["changes"]), comparison["changed"])
                 self.assertEqual((report["stable"]["count"], report["canary"]["count"]), (10, count))
                 self.assertEqual((root / "node" / "route.json").read_bytes(),
                                  (root / "canary" / "node" / "route.json").read_bytes())
@@ -79,6 +83,21 @@ class PolicyQualification(unittest.TestCase):
         report = policy_rollout.run(self.stable, POLICY_ERROR)
         self.assertEqual(report["outcome"], "rolled_back")
         self.assertEqual(report["candidate_health"], {"allowed": 0, "denied": 0, "errors": 2})
+        self.assertEqual([change["to"] for change in report["shadow"]["changes"]], ["policy_error"] * 2)
+
+    def test_incomplete_shadow_window_stops_before_canary_activation(self):
+        compare = policy_rollout.shadow.compare
+
+        def incomplete(*args):
+            report = compare(*args)
+            report["unrecorded"] += 1
+            return report
+
+        with patch.object(policy_rollout.shadow, "compare", incomplete), \
+                self.assertRaisesRegex(ValueError, "did not cover"):
+            policy_rollout.run(self.stable, HEALTHY)
+        self.assert_stable_baseline()
+        self.assertEqual(self.route(self.stable / "canary")["generation"], 1)
 
     def unavailable_backend_at(self, generation, port):
         original = policy_rollout.start_listener
@@ -248,7 +267,8 @@ class PolicyQualification(unittest.TestCase):
 
                 def inconsistent_snapshot(snapshot, conn):
                     current(snapshot, conn)
-                    setattr(snapshot, field, other)
+                    if snapshot.generation == 2:  # The qualified candidate, after the baseline shadow check.
+                        setattr(snapshot, field, other)
 
                 with patch.object(policy_rollout.Snapshot, "current", inconsistent_snapshot), \
                         self.assertRaisesRegex(ValueError, "active canary differs"):
