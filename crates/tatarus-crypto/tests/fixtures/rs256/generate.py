@@ -63,6 +63,8 @@ def token(private: rsa.RSAPrivateKey, header: bytes, payload: bytes, scheme: str
 
 
 def generate(bits: int, exponent: int = 65537) -> rsa.RSAPrivateKey:
+    if bits < 2048:
+        raise ValueError("RSA key generation requires at least 2048 bits")
     return rsa.generate_private_key(public_exponent=exponent, key_size=bits)
 
 
@@ -76,8 +78,9 @@ def main() -> None:
 
     base = jwk(accepted["rsa2048"].public_key())
     modulus = base64.urlsafe_b64decode(base["n"] + "=" * (-len(base["n"]) % 4))
+    short_modulus = bytes([modulus[0] | 0x80]) + modulus[1:127] + bytes([modulus[127] | 0x01])
     refused = [
-        {"name": "1024_bits", "jwk": jwk(generate(1024).public_key()), "error": "InvalidLength"},
+        {"name": "1024_bits", "jwk": {"kty": "RSA", "n": b64url(short_modulus), "e": "AQAB"}, "error": "InvalidLength"},
         {"name": "4104_bits", "jwk": jwk(generate(4104).public_key()), "error": "InvalidLength"},
         {"name": "exponent_3", "jwk": jwk(generate(2048, 3).public_key()), "error": "InvalidEncoding"},
         {"name": "exponent_with_a_leading_zero",

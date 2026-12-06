@@ -31,9 +31,8 @@ pub const MAX_SIGNERS: usize = 1024;
 
 /// The limits the strict parser applies to a trust-roots file. The byte limit
 /// is checked before any parsing, so the work a file can cause is bounded by
-/// its size. A file with [`MAX_SIGNERS`] signers that each have every role and
-/// the longest subject, and [`MAX_ROOTS`] roots, is about 460 KiB, and a test
-/// loads one: the limits must admit every file the ceilings above allow.
+/// its size. A test loads a file at both entry ceilings with the longest
+/// subjects and the largest allowed role sets.
 const LIMITS: Limits = Limits::new(1024 * 1024, 8, 100_000);
 
 /// A root key: it certifies working keys of one class.
@@ -175,6 +174,9 @@ pub enum TrustRootsError {
     /// A signer has no role, so its key could sign nothing.
     #[error("a signer has no role")]
     SignerWithoutRole,
+    /// One person is listed as both a key custodian and a platform administrator.
+    #[error("a key custodian cannot also be a platform administrator")]
+    CustodianIsPlatformAdmin,
     /// Two signers share a key. Each key belongs to one entry, so one key
     /// cannot be counted as two people.
     #[error("two signers share a key")]
@@ -218,7 +220,8 @@ impl TrustRoots {
     /// Returns [`TrustRootsError`] for a digest mismatch, a file that is not
     /// strict JSON of the expected shape, or a file that breaks a structural
     /// rule: an empty root set, a root whose window is empty, a signer with
-    /// no role, two signers with one key, or a key used twice.
+    /// no role, a person with both custody and platform administration roles,
+    /// two signers with one key, or a key used twice.
     pub fn load(bytes: &[u8], expected_digest: &Sha256Digest) -> Result<Self, TrustRootsError> {
         let digest = sha256(bytes);
         if !constant_time_eq(digest.as_bytes(), expected_digest.as_bytes()) {
@@ -259,6 +262,8 @@ impl TrustRoots {
         }
 
         let mut signer_index = BTreeMap::new();
+        let mut custodians = BTreeSet::new();
+        let mut administrators = BTreeSet::new();
         for (position, signer) in document.signers.iter().enumerate() {
             if signer.roles.is_empty() {
                 return Err(TrustRootsError::SignerWithoutRole);
@@ -270,6 +275,15 @@ impl TrustRoots {
             if signer_index.insert(key_id, position).is_some() {
                 return Err(TrustRootsError::DuplicateSignerKey);
             }
+            if signer.has_role(Role::KeyCustodian) {
+                custodians.insert(&signer.subject);
+            }
+            if signer.has_role(Role::PlatformAdmin) {
+                administrators.insert(&signer.subject);
+            }
+        }
+        if !custodians.is_disjoint(&administrators) {
+            return Err(TrustRootsError::CustodianIsPlatformAdmin);
         }
 
         Ok(Self {
@@ -694,19 +708,44 @@ mod tests {
     }
 
     #[test]
+    fn custody_and_administration_must_name_different_people() {
+        let (store, people) = world();
+        let mut doc = good_document(&store, &people);
+        doc.signers[0].roles = [Role::KeyCustodian].into();
+        doc.signers[1].roles = [Role::PlatformAdmin].into();
+        assert!(try_load(&doc).is_ok());
+
+        doc.signers[0].roles.insert(Role::PlatformAdmin);
+        assert_eq!(
+            try_load(&doc).unwrap_err(),
+            TrustRootsError::CustodianIsPlatformAdmin
+        );
+
+        doc.signers[0].roles.remove(&Role::PlatformAdmin);
+        doc.signers[1].subject = doc.signers[0].subject.clone();
+        assert_eq!(
+            try_load(&doc).unwrap_err(),
+            TrustRootsError::CustodianIsPlatformAdmin
+        );
+    }
+
+    #[test]
     fn the_largest_file_the_tooling_can_write_can_be_loaded() {
         // MAX_SIGNERS and MAX_ROOTS are the documented ceilings, so a file at
-        // those ceilings, with the longest subjects and every role, has to
+        // those ceilings, with the longest subjects and largest role sets, has to
         // fit the parser's limits. Otherwise the tooling would write files
         // that every node refuses.
         let (store, people) = world();
         let mut doc = good_document(&store, &people);
-        let all_roles: Vec<Role> = Role::ALL.to_vec();
+        let roles: Vec<Role> = Role::ALL
+            .into_iter()
+            .filter(|role| *role != Role::KeyCustodian)
+            .collect();
         doc.signers = (0..MAX_SIGNERS)
             .map(|index| {
                 let mut entry = person("x");
                 entry.id = PersonId::parse(&format!("{index:a>128}")).unwrap();
-                signer(&entry, &all_roles, T0.plus(DAY))
+                signer(&entry, &roles, T0.plus(DAY))
             })
             .collect();
         let template = doc.roots[0].clone();

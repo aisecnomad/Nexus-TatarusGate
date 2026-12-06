@@ -1,0 +1,30 @@
+[package]
+name = "tatarus-revocation-api"
+description = "Authenticated distribution of signed revocation events"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util = { workspace = true, features = ["channel"] }
+hyper.workspace = true
+serde.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-net.workspace = true
+tatarus-revocation-state.workspace = true
+tatarus-trust.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tatarus-devpki.workspace = true
+
+[lints]
+workspace = true

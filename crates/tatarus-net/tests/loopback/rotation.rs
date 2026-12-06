@@ -71,6 +71,31 @@ fn load_error(files: &Files) -> IdentityError {
 }
 
 #[test]
+fn a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity() {
+    let pki = Pki::new();
+    let expected = spiffe("authority");
+    let original = pki.issue(&expected, None);
+    let files = Files::with(&original, pki.ca.bundle_pem());
+    let source = IdentitySource::from_files_pinned(files.paths.clone(), pki.clock.clone()).unwrap();
+    let initial = *source.current().certificate_thumbprint();
+
+    let renewed = pki.issue(&expected, None);
+    files.put(&renewed, pki.ca.bundle_pem());
+    source.reload().unwrap();
+    let latest = *source.current().certificate_thumbprint();
+    assert_ne!(initial, latest);
+
+    let different = pki.issue(&spiffe("other-authority"), None);
+    files.put(&different, pki.ca.bundle_pem());
+    assert!(matches!(
+        source.reload(),
+        Err(IdentityError::SpiffeIdChanged)
+    ));
+    assert_eq!(source.current().spiffe_id(), &expected);
+    assert_eq!(source.current().certificate_thumbprint(), &latest);
+}
+
+#[test]
 fn a_private_key_readable_by_group_or_others_is_refused() {
     let pki = Pki::new();
     let issued = pki.issue(&spiffe("agent"), None);
@@ -802,4 +827,23 @@ async fn rotating_the_bundle_closes_pooled_connections_to_destinations_not_asked
     .await;
     assert_eq!(pooled.relay.live(), 1);
     second_server.stop().await;
+}
+
+#[test]
+fn an_established_transport_requires_its_exact_presentable_identity() {
+    let pki = Pki::new();
+    let issued = pki.issue(&spiffe("writer"), None);
+    let files = Files::with(&issued, pki.ca.bundle_pem());
+    let source = files.source(&pki);
+    let held = source.current();
+    assert!(source.is_presentable_generation(&held));
+    let second = pki.identity(&issued);
+    assert!(!source.is_presentable_generation(&second));
+    files.put(&pki.issue(&spiffe("writer"), None), pki.ca.bundle_pem());
+    source.reload().unwrap();
+    assert!(!source.is_presentable_generation(&held));
+    let rotated = source.current();
+    assert!(source.is_presentable_generation(&rotated));
+    pki.clock.advance(DAY + Duration::from_secs(1));
+    assert!(!source.is_presentable_generation(&rotated));
 }
