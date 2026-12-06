@@ -14,7 +14,8 @@ use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_
 use tatarus_crypto::{SignatureAlgorithm, Signer};
 use tatarus_registry::StateIsolation;
 use tatarus_trust::{
-    CertificateError, CertifiedKey, TrustRoots, WorkingKeyClass, verify_key_certificate,
+    CertificateError, CertifiedKey, KeyCertificate, TrustRoots, WorkingKeyClass,
+    verify_key_certificate,
 };
 
 /// Required RFC 9068 JOSE `typ` header for TatarusGate delegation access tokens.
@@ -234,15 +235,39 @@ pub fn verify_token_cryptography_and_profile(
         .map_err(|_| ResourceVerifyError::MalformedClaims)?;
 
     // Resolve `kid` ONLY against `WorkingKeyClass::TokenSigning` certificates verified under `roots`.
+    // Skip time-window-expired older certificates while scanning so key rotation never breaks active keys,
+    // while failing closed immediately on any cryptographic/class/trust-domain error.
     let mut matched_cert: Option<CertifiedKey> = None;
+    let mut matched_window_err: Option<CertificateError> = None;
     for cert_env in published_working_certs {
-        let cert = verify_key_certificate(cert_env, roots, WorkingKeyClass::TokenSigning, now)?;
-        if cert.key_id() == peek.kid {
-            matched_cert = Some(cert);
-            break;
+        match verify_key_certificate(cert_env, roots, WorkingKeyClass::TokenSigning, now) {
+            Ok(cert) => {
+                if cert.key_id() == peek.kid {
+                    matched_cert = Some(cert);
+                    break;
+                }
+            }
+            Err(
+                err @ (CertificateError::Expired
+                | CertificateError::NotYetValid
+                | CertificateError::IssuedInFuture),
+            ) => {
+                if let Ok(kc) = serde_json::from_slice::<KeyCertificate>(&cert_env.payload)
+                    && kc.key.key_id() == peek.kid
+                {
+                    matched_window_err.get_or_insert(err);
+                }
+            }
+            Err(err) => return Err(ResourceVerifyError::InvalidWorkingKeyCert(err)),
         }
     }
-    let signing_key = matched_cert.ok_or(ResourceVerifyError::UnknownSigningKey(peek.kid))?;
+    let signing_key = if let Some(cert) = matched_cert {
+        cert
+    } else if let Some(err) = matched_window_err {
+        return Err(ResourceVerifyError::InvalidWorkingKeyCert(err));
+    } else {
+        return Err(ResourceVerifyError::UnknownSigningKey(peek.kid));
+    };
 
     // Verify signature FIRST and enforce pinned JOSE `alg` (`DEL-012`, `RMP-020`).
     let verified = verify_compact_pinned(&parts, signing_key.public_key())?;

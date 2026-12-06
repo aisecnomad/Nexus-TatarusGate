@@ -1639,3 +1639,186 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_closed() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+
+    let pod_a = PodUid::parse("pod-00000000-0000-4000-8000-000000000071").unwrap();
+    let pod_b = PodUid::parse("pod-00000000-0000-4000-8000-000000000072").unwrap();
+    let cnf_a = cnf_for(b"pod-71");
+    let planner = spiffe("finance", "planner-agent");
+    let read_scope = ScopeName::parse("ledger:read").unwrap();
+    let ledger_rs = OAuthResourceServer::new(
+        ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
+        world.issuer_uri.clone(),
+    );
+    let peer = PeerBinding {
+        spiffe_id: &planner,
+        pod_uid: &pod_a,
+        cnf: &cnf_a,
+    };
+
+    // 1. Mint token under first working key at T0, capture BOTH certs including an expired first cert,
+    //    then rotate past WORKING_KEY_TTL (12h + 1s). A new token minted under the second key MUST
+    //    still verify even if an expired older cert sits ahead of it in `published_working_certs`!
+    let old_cert = svc.active_working_certificate().clone();
+    let old_tok = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "rot-client".to_owned(),
+                sub: Subject::parse("usr_abcdef0123456789").unwrap(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: pod_a.clone(),
+                agent_cnf: cnf_a.clone(),
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([read_scope.clone()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: Some(Duration::from_secs(60 * 60)),
+                high_assurance: false,
+                advisory_label: Some("lbl-protected".to_owned()),
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .unwrap();
+
+    // Advance past WORKING_KEY_TTL (12h) and still within root trust lifetime (100d).
+    let after_key_expiry = T0.plus(Duration::from_secs(12 * 3600 + 10));
+    let new_cert = svc
+        .rotate_working_key(SignatureAlgorithm::Ed25519, &world.km, after_key_expiry)
+        .unwrap();
+
+    // Renewal with a valid tree? Wait: old_tok's tree is still live at `after_key_expiry` only for 1h,
+    // so verify rotation using a fresh tree minted at `after_key_expiry` AND pass `[old_cert, new_cert]`.
+    let fresh_tok = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "rot-client".to_owned(),
+                sub: Subject::parse("usr_abcdef0123456789").unwrap(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: pod_b,
+                agent_cnf: cnf_a.clone(),
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([read_scope]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            after_key_expiry,
+        )
+        .unwrap();
+    let stale_plus_fresh_certs = [old_cert, new_cert];
+    let planner_peer_b = PeerBinding {
+        spiffe_id: &planner,
+        pod_uid: &fresh_tok.claims.pod_uid,
+        cnf: &cnf_a,
+    };
+    ledger_rs
+        .verify_access_token(
+            Some(&fresh_tok.compact_jws),
+            &stale_plus_fresh_certs,
+            &world.roots,
+            &planner_peer_b,
+            None,
+            after_key_expiry,
+        )
+        .unwrap();
+    // Expired cert used directly is STILL rejected even when valid certs exist in the slice.
+    let expired_token_attempt = ledger_rs.verify_access_token(
+        Some(&old_tok.compact_jws),
+        &stale_plus_fresh_certs,
+        &world.roots,
+        &peer,
+        None,
+        T0.plus(Duration::from_secs(12 * 3600 + 10)),
+    );
+    assert!(matches!(
+        expired_token_attempt,
+        Err(ResourceVerifyError::InvalidWorkingKeyCert(_))
+    ));
+
+    // 2. Claim-tampering attacks against `TokenService::renew` MUST all fail closed:
+    //    (a) Escalating scopes beyond agent grants
+    let mut bad_scope_claims = old_tok.claims.clone();
+    bad_scope_claims
+        .scope
+        .insert(ScopeName::parse("payments:refund").unwrap());
+    assert!(matches!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: bad_scope_claims,
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &rev,
+            T0.plus(Duration::from_secs(30)),
+        ),
+        Err(MintError::UnauthorizedScopes { .. })
+    ));
+
+    //    (b) Tampering `sub` / `session_started_at` / clearing `advisory_label` to dodge revocation
+    let mut bad_sub_claims = old_tok.claims.clone();
+    bad_sub_claims.sub = Subject::parse("usr_ffffffffffffffff").unwrap();
+    assert!(matches!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: bad_sub_claims,
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &rev,
+            T0.plus(Duration::from_secs(30)),
+        ),
+        Err(MintError::InvalidParameter(_))
+    ));
+
+    //    (c) Inflating `hops_left` on a non-agentic tool token
+    let mut bad_hops_claims = old_tok.claims.clone();
+    bad_hops_claims.hops_left = 1;
+    assert_eq!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: bad_hops_claims,
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &rev,
+            T0.plus(Duration::from_secs(30)),
+        )
+        .unwrap_err(),
+        MintError::HopBudgetExhausted
+    );
+
+    //    (d) Downgrading `state_isolation` from `PerTxnPod` to `PerRequest`
+    let mut bad_iso_claims = old_tok.claims;
+    bad_iso_claims.state_isolation = StateIsolation::PerRequest;
+    assert!(matches!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: bad_iso_claims,
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                caller_spiffe: world.edge_spiffe,
+                fresh_actor_pop: false,
+            },
+            &rev,
+            T0.plus(Duration::from_secs(30)),
+        ),
+        Err(MintError::StateIsolationViolation { .. })
+    ));
+}

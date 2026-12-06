@@ -32,7 +32,8 @@ use tatarus_crypto::{
 };
 use tatarus_registry::StateIsolation;
 use tatarus_trust::{
-    CertificateError, CertificateRequest, TrustRoots, WorkingKeyClass, issue_key_certificate,
+    CertificateError, CertificateRequest, KeyCertificate, TrustRoots, WorkingKeyClass,
+    issue_key_certificate,
 };
 use tatarus_wal::statement::{MintKind, MintRecord, Scopes};
 
@@ -503,6 +504,10 @@ impl TokenService {
         .map_err(|e| MintError::KeyManagement(e.to_string()))?;
         self.working_key = next_key;
         self.working_cert = next_cert.clone();
+        self.published_certs.retain(|env| {
+            serde_json::from_slice::<KeyCertificate>(&env.payload)
+                .is_ok_and(|kc| kc.not_after > now)
+        });
         self.published_certs.push(next_cert.clone());
         Ok(next_cert)
     }
@@ -876,6 +881,15 @@ impl TokenService {
         if now >= txn_snapshot.expires_at || txn_snapshot.calls_minted >= CALLS_PER_TREE {
             return Err(MintError::TreeExpiredOrExhausted);
         }
+        if parent.sub != txn_snapshot.sub
+            || parent.client_id != txn_snapshot.client_id
+            || parent.session_started_at != txn_snapshot.session_started_at
+            || parent.advisory_label != txn_snapshot.advisory_label
+        {
+            return Err(MintError::InvalidParameter(
+                "subject token metadata conflicts with delegation tree record",
+            ));
+        }
 
         let effective_high_assurance = parent.high_assurance || txn_snapshot.high_assurance;
         if effective_high_assurance && !req.fresh_actor_pop {
@@ -1026,6 +1040,11 @@ impl TokenService {
         now: UnixMillis,
     ) -> Result<MintedToken, MintError> {
         let prev = req.current_claims;
+        if prev.iss != self.issuer_uri {
+            return Err(MintError::InvalidSubjectToken(
+                ResourceVerifyError::IssuerMismatch,
+            ));
+        }
         let actor_agent = self
             .catalog
             .agent_by_spiffe(&prev.act)
@@ -1041,7 +1060,7 @@ impl TokenService {
             });
         }
 
-        let (target_ns, target_spiffe, target_uri, _) = self
+        let (target_ns, target_spiffe, target_uri, target_is_agentic) = self
             .catalog
             .resolve_target(&req.target_backend)
             .ok_or_else(|| MintError::UnregisteredEntry(req.target_backend.as_str().to_owned()))?;
@@ -1049,6 +1068,19 @@ impl TokenService {
             return Err(MintError::InvalidParameter(
                 "target_backend URI mismatch on renewal",
             ));
+        }
+        let allowed_scopes = actor_agent
+            .allowed_targets
+            .get(&req.target_backend)
+            .ok_or_else(|| MintError::UnauthorizedScopes {
+                agent: actor_agent.name.clone(),
+                target: req.target_backend.clone(),
+            })?;
+        if prev.scope.is_empty() || !prev.scope.iter().all(|s| allowed_scopes.contains(s)) {
+            return Err(MintError::UnauthorizedScopes {
+                agent: actor_agent.name.clone(),
+                target: req.target_backend.clone(),
+            });
         }
 
         let txn_rec = self
@@ -1059,6 +1091,35 @@ impl TokenService {
         if now >= txn_rec.expires_at || txn_rec.calls_minted >= CALLS_PER_TREE {
             return Err(MintError::TreeExpiredOrExhausted);
         }
+        if prev.sub != txn_rec.sub
+            || prev.client_id != txn_rec.client_id
+            || prev.session_started_at != txn_rec.session_started_at
+            || prev.advisory_label != txn_rec.advisory_label
+        {
+            return Err(MintError::InvalidParameter(
+                "renewal claims conflict with delegation tree record",
+            ));
+        }
+        if prev.hops_left > txn_rec.initial_hops.min(HOPS_CEILING)
+            || (!target_is_agentic && prev.hops_left != 0)
+        {
+            return Err(MintError::HopBudgetExhausted);
+        }
+        let actor_isolation = actor_agent.effective_isolation();
+        if prev.state_isolation < actor_isolation || prev.state_isolation > txn_rec.state_isolation
+        {
+            return Err(MintError::StateIsolationViolation {
+                isolation: actor_isolation.max(txn_rec.state_isolation),
+                pod_uid: prev.pod_uid,
+            });
+        }
+        self.enforce_pod_state_isolation(
+            &prev.act,
+            &prev.pod_uid,
+            actor_isolation,
+            &prev.txn,
+            &prev.sub,
+        )?;
 
         let high_assurance = prev.high_assurance || txn_rec.high_assurance;
         if high_assurance && !req.fresh_actor_pop {
@@ -1110,7 +1171,7 @@ impl TokenService {
             exp,
             scope: prev.scope,
             hops_left: prev.hops_left,
-            state_isolation: prev.state_isolation,
+            state_isolation: prev.state_isolation.max(txn_rec.state_isolation),
             high_assurance,
             advisory_label: prev.advisory_label,
             operation_id: None,
