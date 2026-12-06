@@ -209,9 +209,34 @@ impl From<TaskId> for String {
 
 /// Monotonically narrowing set of records permitted within a task (`POL-128`, `POL-129`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawTaskScope", into = "RawTaskScope")]
 pub struct TaskScope {
     task_id: TaskId,
     records: BTreeSet<RecordRef>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTaskScope {
+    task_id: TaskId,
+    records: BTreeSet<RecordRef>,
+}
+
+impl TryFrom<RawTaskScope> for TaskScope {
+    type Error = TypeError;
+
+    fn try_from(raw: RawTaskScope) -> Result<Self, Self::Error> {
+        Self::new(raw.task_id, raw.records)
+    }
+}
+
+impl From<TaskScope> for RawTaskScope {
+    fn from(scope: TaskScope) -> Self {
+        Self {
+            task_id: scope.task_id,
+            records: scope.records,
+        }
+    }
 }
 
 impl TaskScope {

@@ -454,3 +454,172 @@ fn cyclic_and_overdeep_group_graphs_terminate_safely_and_injection_is_rejected()
             if o.http_status == 503 && o.detail == StoreError::TraversalLimitExceeded
     ));
 }
+
+#[test]
+fn cross_task_scope_zero_ttl_non_outage_fallback_and_deserialized_scope_limit_fail_closed() {
+    let mut store = InMemoryOpenFga::new();
+    let subj = user();
+    let rel = viewer();
+    let tid_a = task("task_alpha");
+    let tid_b = task("task_beta");
+    let record = rec("doc:sensitive_1");
+    store.grant_direct(subj.as_str(), rel.clone(), record.clone());
+    store.add_task_record(tid_a.clone(), record.clone());
+    store.add_task_record(tid_b.clone(), record.clone());
+
+    // Cross-task token_task_scope from task_alpha must NEVER authorize task_beta.
+    let scope_alpha = TaskScope::new(tid_a.clone(), [record.clone()]).unwrap();
+    let mut adapter = RelationshipAdapter::default();
+    assert_eq!(
+        adapter.evaluate(
+            &RelationshipQuery {
+                route_requires_check: true,
+                subject: &subj,
+                relation: &rel,
+                record: Some(&record),
+                task_id: &tid_b,
+                token_task_scope: Some(&scope_alpha),
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0,
+        ),
+        RelationshipOutcome::Denied {
+            http_status: 403,
+            reason: Reason::PolicyDenied,
+            detail: RelationshipDenyReason::RecordOutsideTaskScope,
+            record_in_task_scope: false,
+        }
+    );
+
+    // Warm cache for task_alpha, then verify TraversalLimitExceeded / MalformedReply
+    // NEVER fall back to ReadOnly outage cache.
+    assert_eq!(
+        adapter.evaluate(
+            &RelationshipQuery {
+                route_requires_check: true,
+                subject: &subj,
+                relation: &rel,
+                record: Some(&record),
+                task_id: &tid_a,
+                token_task_scope: Some(&scope_alpha),
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0,
+        ),
+        RelationshipOutcome::Allowed {
+            record_in_task_scope: true,
+            served_from_cache: false,
+        }
+    );
+    for detail in [
+        StoreError::TraversalLimitExceeded,
+        StoreError::MalformedReply,
+    ] {
+        store.forced_error = Some(detail.clone());
+        assert!(matches!(
+            adapter.evaluate(
+                &RelationshipQuery {
+                    route_requires_check: true,
+                    subject: &subj,
+                    relation: &rel,
+                    record: Some(&record),
+                    task_id: &tid_a,
+                    token_task_scope: Some(&scope_alpha),
+                    tool_effect: Effect::ReadOnly,
+                },
+                &mut store,
+                T0.plus(Duration::from_millis(100)),
+            ),
+            RelationshipOutcome::Outage(ref o) if o.http_status == 503 && o.detail == detail
+        ));
+    }
+
+    // Zero cache_ttl disables cache fallback even at age == 0.
+    store.forced_error = None;
+    let mut zero_ttl = RelationshipAdapter::new(Duration::ZERO, 128);
+    assert!(matches!(
+        zero_ttl.evaluate(
+            &RelationshipQuery {
+                route_requires_check: true,
+                subject: &subj,
+                relation: &rel,
+                record: Some(&record),
+                task_id: &tid_a,
+                token_task_scope: None,
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0,
+        ),
+        RelationshipOutcome::Allowed { .. }
+    ));
+    store.forced_error = Some(StoreError::Unavailable);
+    assert!(matches!(
+        zero_ttl.evaluate(
+            &RelationshipQuery {
+                route_requires_check: true,
+                subject: &subj,
+                relation: &rel,
+                record: Some(&record),
+                task_id: &tid_a,
+                token_task_scope: None,
+                tool_effect: Effect::ReadOnly,
+            },
+            &mut store,
+            T0,
+        ),
+        RelationshipOutcome::Outage(ref o) if o.http_status == 503
+    ));
+
+    // Deserializing > MAX_TASK_RECORDS fails closed via `TaskScope`'s serde `try_from`.
+    struct TooManyScopeDe;
+    impl<'de> serde::Deserializer<'de> for TooManyScopeDe {
+        type Error = serde::de::value::Error;
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_map(ScopeMap { idx: 0 })
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+    struct ScopeMap {
+        idx: usize,
+    }
+    impl<'de> serde::de::MapAccess<'de> for ScopeMap {
+        type Error = serde::de::value::Error;
+        fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            use serde::de::IntoDeserializer;
+            let key = match self.idx {
+                0 => "task_id",
+                1 => "records",
+                _ => return Ok(None),
+            };
+            self.idx = self.idx.saturating_add(1);
+            seed.deserialize(key.into_deserializer()).map(Some)
+        }
+        fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            use serde::de::IntoDeserializer;
+            if self.idx == 1 {
+                seed.deserialize("task_alpha".into_deserializer())
+            } else {
+                let items =
+                    (0..=tatarus_relationship::MAX_TASK_RECORDS).map(|i| format!("doc:r_{i}"));
+                seed.deserialize(serde::de::value::SeqDeserializer::new(items))
+            }
+        }
+    }
+    assert!(<TaskScope as serde::Deserialize>::deserialize(TooManyScopeDe).is_err());
+}

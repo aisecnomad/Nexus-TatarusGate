@@ -251,6 +251,7 @@ impl RelationshipAdapter {
                     reply.user_has_relationship,
                     effective_task_scope(
                         reply.record_in_task_scope,
+                        query.task_id,
                         query.token_task_scope,
                         record,
                     ),
@@ -259,8 +260,10 @@ impl RelationshipAdapter {
             }
             Err(store_err) => {
                 // 3. Outage/timeout fallback: ONLY for `Effect::ReadOnly` (`DEP-128`)
-                //    AND ONLY while entry age <= 5 s (`DEP-129`).
+                //    AND ONLY while entry age <= 5 s (`DEP-129`) with non-zero TTL.
                 if query.tool_effect == Effect::ReadOnly
+                    && !self.cache_ttl.is_zero()
+                    && matches!(store_err, StoreError::Unavailable | StoreError::Timeout)
                     && let Some(entry) = self.cache.get(&key).copied()
                 {
                     let age = now.since(entry.recorded_at);
@@ -269,6 +272,7 @@ impl RelationshipAdapter {
                             entry.user_has_relationship,
                             effective_task_scope(
                                 entry.record_in_task_scope,
+                                query.task_id,
                                 query.token_task_scope,
                                 record,
                             ),
@@ -311,11 +315,12 @@ impl RelationshipAdapter {
 /// [`TaskScope`] so a narrower downstream hop is always honored (`POL-128`).
 fn effective_task_scope(
     store_in_scope: bool,
+    task_id: &TaskId,
     token_scope: Option<&TaskScope>,
     record: &RecordRef,
 ) -> bool {
     match token_scope {
-        Some(scope) => store_in_scope && scope.contains(record),
+        Some(scope) => store_in_scope && scope.task_id() == task_id && scope.contains(record),
         None => store_in_scope,
     }
 }
