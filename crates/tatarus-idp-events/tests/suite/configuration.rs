@@ -175,6 +175,9 @@ fn subject_issuers_and_event_types_are_bounded_and_printable() {
     let mut nine = okta_spec();
     nine.subject_issuers = (0..9).map(|i| format!("https://idp-{i}.example")).collect();
     assert_eq!(refused(vec![nine]), ConfigError::SubjectIssuers);
+    let mut eight = okta_spec();
+    eight.subject_issuers = (0..8).map(|i| format!("https://idp-{i}.example")).collect();
+    assert!(ReceiverConfig::new(AUDIENCE, vec![eight]).is_ok());
     let mut spaced = okta_spec();
     spaced.subject_issuers = vec!["https://idp .example".to_owned()];
     assert_eq!(refused(vec![spaced]), ConfigError::SubjectIssuers);

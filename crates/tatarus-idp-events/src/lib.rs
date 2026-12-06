@@ -100,7 +100,7 @@ mod ports;
 pub mod push;
 mod receiver;
 mod rejection;
-mod replay;
+pub mod replay;
 mod token;
 
 pub use claims::IdpSubject;

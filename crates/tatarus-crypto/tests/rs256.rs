@@ -368,3 +368,57 @@ fn from_components_checks_the_same_rules() {
         KeyError::InvalidLength
     );
 }
+
+#[test]
+fn the_modulus_equality_and_hash_are_the_keys() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let v = vectors();
+    let one = key(&v, "rsa2048");
+    let other = key(&v, "rsa2048_other");
+    let n = b64url_decode_strict(v.keys["rsa2048"].jwk["n"].as_str().unwrap()).unwrap();
+    assert_eq!(one.modulus(), n.as_slice());
+    assert_eq!(one, key(&v, "rsa2048"));
+    assert_ne!(one, other);
+    let hash = |k: &RsaPublicKey| {
+        let mut hasher = DefaultHasher::new();
+        k.hash(&mut hasher);
+        hasher.finish()
+    };
+    assert_eq!(hash(&one), hash(&key(&v, "rsa2048")));
+    assert_ne!(hash(&one), hash(&other));
+}
+
+#[test]
+fn a_jwk_of_exactly_16_kib_is_read_and_one_byte_more_is_not() {
+    let v = vectors();
+    let n = v.keys["rsa2048"].jwk["n"].as_str().unwrap().to_owned();
+    let jwk = |len: usize| {
+        let bare = format!(r#"{{"kty":"RSA","n":"{n}","e":"AQAB","x5c":[""]}}"#);
+        let filler = "A".repeat(len - bare.len());
+        let text = format!(r#"{{"kty":"RSA","n":"{n}","e":"AQAB","x5c":["{filler}"]}}"#);
+        assert_eq!(text.len(), len);
+        text
+    };
+    assert!(RsaPublicKey::from_jwk(jwk(16 * 1024).as_bytes()).is_ok());
+    assert_eq!(
+        RsaPublicKey::from_jwk(jwk(16 * 1024 + 1).as_bytes()).unwrap_err(),
+        KeyError::Jwk(tatarus_crypto::sig::JwkError::Syntax)
+    );
+}
+
+#[test]
+fn a_split_or_verified_token_prints_lengths_only() {
+    let v = vectors();
+    let case = v.tokens.iter().find(|t| t.name == "rs256_2048").unwrap();
+    let token = case.compact();
+    let parts = split_compact(&token, MAX).unwrap();
+    let text = format!("{parts:?}");
+    assert!(text.contains("payload_len"), "{text}");
+    assert!(!text.contains("idp.example"), "{text}");
+    let verified = verify_compact_rs256_pinned(&parts, &key(&v, "rsa2048")).unwrap();
+    let text = format!("{verified:?}");
+    assert!(text.contains("payload_len"), "{text}");
+    assert!(!text.contains("idp.example"), "{text}");
+}
