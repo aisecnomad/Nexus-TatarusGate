@@ -10,19 +10,19 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 113 of 3,889 requirements have an entry (102 of 2,757 security-critical): 1 full and 112 partial, over 256 named tests.
+Branch `claude/confident-mayer-zdjd86`. 123 of 3,889 requirements have an entry (110 of 2,757 security-critical): 1 full and 122 partial, over 264 named tests.
 
 ## By section
 
 | Section | Prefix | Requirements | Full | Partial |
 | --- | --- | ---: | ---: | ---: |
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 2 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 2 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 4 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
-| Request lifecycle | LIFE | 236 | 0 | 17 |
+| Request lifecycle | LIFE | 236 | 0 | 18 |
 | Identity and trust | IDN | 152 | 0 | 17 |
 | Delegation | DEL | 124 | 0 | 5 |
-| Authorization and policy | POL | 142 | 0 | 2 |
+| Authorization and policy | POL | 142 | 0 | 5 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
 | Inspection | INS | 248 | 0 | 0 |
@@ -34,7 +34,7 @@ Branch `claude/confident-mayer-zdjd86`. 113 of 3,889 requirements have an entry 
 | Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 24 |
-| Deployment, availability and performance | DEP | 310 | 0 | 15 |
+| Deployment, availability and performance | DEP | 310 | 0 | 19 |
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
@@ -82,6 +82,29 @@ Tests:
 - `tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage`
 - `tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny`
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
+
+### ARCH-181: The relationship store answers record-level relationship and task-scope checks
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `RelationshipAdapter::evaluate` queries `RelationshipStorePort` for both user-to-record relationship and task-scope membership, allowing a record when both hold and returning 403 `PolicyDenied` when either is absent.
+
+**Does not show.** Calling a live external OpenFGA service over HTTP/gRPC from a running Engine process.
+
+Tests:
+- `tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope`
+- `tatarus-relationship::rebac_conformance::cyclic_and_overdeep_group_graphs_terminate_safely_and_injection_is_rejected`
+
+### ARCH-183: The relationship store is optional per route
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** When `route_requires_check` is `false`, `RelationshipAdapter::evaluate` returns `Skipped` and issues zero queries to `RelationshipStorePort`.
+
+**Does not show.** Per-route CRD configuration on a deployed gateway.
+
+Tests:
+- `tatarus-relationship::rebac_conformance::optional_route_and_recordless_call_never_query_store`
 
 ### ARCH-259: A node with a stale freshness timestamp refuses high-impact calls
 
@@ -238,6 +261,18 @@ Tests:
 - `tatarus-canon::rfc8785::number_serialisation_samples_from_the_rfc_and_the_reference`
 - `tatarus-canon::rfc8785::members_sort_by_utf16_code_units_as_in_rfc_8785_section_3_2_3`
 - `tatarus-canon::rfc8785::strings_are_escaped_as_in_section_3_2_2_2`
+
+### LIFE-051: Gate 5 runs the relationship and task-scope check when a record is named
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** When a request names a record on a checked route, `RelationshipAdapter::evaluate` returns 403 `PolicyDenied` if the user lacks a relationship or the record is outside task scope, and allows when both hold; a request naming no record (`record: None`) returns `Skipped` with zero relationship-store queries.
+
+**Does not show.** Extracting record IDs from live tool arguments inside a running Engine Gate 5 pipeline.
+
+Tests:
+- `tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope`
+- `tatarus-relationship::rebac_conformance::optional_route_and_recordless_call_never_query_store`
 
 ### LIFE-114: A response that fails gate 8 is withheld
 
@@ -724,9 +759,20 @@ Tests:
 - `tatarus-exchange-proof::exchange::changed_request_components_are_refused_before_nonce_consumption`
 - `tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage`
 
+### POL-010: Evaluator step 3: the optional relationship check ties the user to the record and task scope
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With an OpenFGA tuple store holding user-to-record and task-scope tuples, a request naming a record the user has no relationship to is denied (403 `NoUserRelationship`), a related record outside the task's record set is denied (403 `RecordOutsideTaskScope`), and a related record inside the task's record set is allowed.
+
+**Does not show.** Calling a live external OpenFGA process over the network from the Engine.
+
+Tests:
+- `tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope`
+
 ### POL-018: A dependency outage or missed deadline gives 503 with Retry-After, never an allow
 
-Partial; security-critical; components at level none, primitives.
+Partial; security-critical; components at level library, none, primitives.
 
 **Shows.** A dependency that is unavailable or past its deadline, at any of the five ports, is refused as an outage with status 503 and a retry delay, and the call is not forwarded. When the Engine is the one that failed, the reservation is released and the refusal records the outcome as not sent. Over 20,000 generated combinations of answers, a call is forwarded exactly when a separately written oracle says that every step allows it, so no failure of any dependency produces a forward.
 
@@ -751,6 +797,29 @@ Tests:
 - `tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three`
 - `tatarus-registry::suite::validation::an_agent_that_records_nothing_is_tier_three_level_one_and_shared_mutable`
 - `tatarus-registry::suite::lint::tier_two_is_warned_about_too_and_tier_one_is_not`
+
+### POL-128: The task's record set is stored on the txn record and can only shrink
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `TaskScope::narrow` allows shrinking `{A, B}` to `{A}` and refuses adding `C` or restoring `B` (`TypeError::ScopeWidening`). Intersecting a narrowed `token_task_scope` with OpenFGA's wider task set denies records outside the narrowed hop scope.
+
+**Does not show.** Carrying `TaskScope` claims inside signed RFC 8693 delegation tokens minted by the Token Service.
+
+Tests:
+- `tatarus-relationship::rebac_conformance::task_scope_only_narrows_across_hops_and_intersects_live_check`
+
+### POL-129: The relationship check requires both the user's relationship and membership of the task's record set
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** All four truth-table combinations of `(user_has_relationship, record_in_task_scope)` are exercised: only `(true, true)` passes; `(true, false)`, `(false, true)` and `(false, false)` are all refused with HTTP 403 `PolicyDenied` naming the missing condition.
+
+**Does not show.** Running against a live external OpenFGA server inside the Engine binary.
+
+Tests:
+- `tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope`
+- `tatarus-relationship::property_invariants::record_ref_rejects_tuple_injection_characters`
 
 ### APR-079: A preview-class tool's Registry entry names previewTool, x-tatarus-preview or previewSupported: false
 
@@ -1314,6 +1383,54 @@ Partial; security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-state-store::state_store_security::concurrent_spending_from_multiple_nodes_sums_atomically_and_refuses_over_limit`
+
+### DEP-126: The relationship store's deadline is 50 ms
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** `RELATIONSHIP_DEADLINE` is 50 ms; `RelationshipAdapter::evaluate` accepts replies with `elapsed <= 50 ms` (including 45 ms and 50 ms) and treats any reply with `elapsed > 50 ms` (including 55 ms) as `StoreError::Timeout` (HTTP 503).
+
+**Does not show.** Measuring wall-clock network latency against a live delayed OpenFGA server.
+
+Tests:
+- `tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s`
+- `tatarus-relationship::property_invariants::deadline_is_strictly_50_ms`
+
+### DEP-127: Calls that need a relationship check get 503 when the store is down or late
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** When `RelationshipStorePort` returns `Unavailable` or exceeds 50 ms on a write call (`Effect::Additive` or `Effect::Destructive`) or an uncached/expired read-only call, `RelationshipAdapter::evaluate` returns `RelationshipOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never allowing the call.
+
+**Does not show.** Stopping a live OpenFGA container and verifying the HTTP `Retry-After` header at the gateway edge.
+
+Tests:
+- `tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s`
+- `tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds`
+
+### DEP-128: Cached relationship answers are used only for read-only tools
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** After warming the cache for a `(subject, relation, record, task_id)` key and stopping the store, `Effect::ReadOnly` succeeds from the cache (`served_from_cache: true`) while `Effect::Additive` and `Effect::Destructive` for the exact same pair fail closed with 503.
+
+**Does not show.** End-to-end Engine + OpenFGA process outage drill.
+
+Tests:
+- `tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s`
+- `tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds`
+
+### DEP-129: A cached relationship answer is used for up to 5 seconds
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `RelationshipAdapter::new` clamps cache TTL to `MAX_CACHE_TTL` (5 seconds). Under outage, a read-only call at age 5,000 ms succeeds from cache while one at age 5,001 ms fails closed with HTTP 503.
+
+**Does not show.** Wall-clock expiration in a running Engine process.
+
+Tests:
+- `tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s`
+- `tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds`
 
 ### DEP-153: The Valkey security instance's deadline is 10 ms
 

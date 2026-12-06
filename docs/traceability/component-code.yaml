@@ -134,7 +134,14 @@ components:
   vault:
     level: none
   relationship-store:
-    level: none
+    level: library
+    crates:
+    - tatarus-relationship
+    note: >-
+      OpenFGA/ReBAC relationship and task-scope adapter enforcing both user-to-record relationship
+      and record-in-task-scope membership, monotonically narrowing TaskScope, 50 ms deadline,
+      fail-closed HTTP 503 with Retry-After on outage, read-only-only <= 5 s cache fallback, and
+      cycle-safe bounded traversal. Live OpenFGA HTTP/gRPC client wiring is separate.
   policy-advisor:
     level: none
   pap:
