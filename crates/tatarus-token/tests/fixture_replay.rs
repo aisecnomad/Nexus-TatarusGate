@@ -4,7 +4,6 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
-    clippy::cast_possible_truncation,
 )]
 //! Adapter fixture replay: drives the token adapter through deterministic
 //! test vectors loaded from `tests/fixtures/contracts/adapters/token_vectors.json`.
@@ -60,7 +59,7 @@ fn replay_root_token_roundtrip() {
     let presenter = KeyId::parse(v["presenter_key_id"].as_str().unwrap()).unwrap();
     let isolation = isolation_from_str(v["state_isolation"].as_str().unwrap());
     let expected_lifetime = v["expected_lifetime_secs"].as_i64().unwrap();
-    let expected_hops = v["expected_hop_remaining"].as_u64().unwrap() as u8;
+    let expected_hops = u8::try_from(v["expected_hop_remaining"].as_u64().unwrap()).unwrap();
 
     let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let clock = ManualClock::new(UnixMillis::from_secs(EPOCH));
@@ -95,7 +94,7 @@ fn replay_exchange_narrows_hops() {
     let presenter = KeyId::parse(v["presenter_key_id"].as_str().unwrap()).unwrap();
     let child_presenter = KeyId::parse(v["child_presenter_key_id"].as_str().unwrap()).unwrap();
     let isolation = isolation_from_str(v["state_isolation"].as_str().unwrap());
-    let expected_child_hops = v["expected_child_hops"].as_u64().unwrap() as u8;
+    let expected_child_hops = u8::try_from(v["expected_child_hops"].as_u64().unwrap()).unwrap();
 
     let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
     let clock = ManualClock::new(UnixMillis::from_secs(EPOCH));
