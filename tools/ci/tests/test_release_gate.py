@@ -69,6 +69,14 @@ def envelope(statement: dict, *, payload_type: str = release_gate.PAYLOAD_TYPE, 
     return json.dumps({"payloadType": payload_type, "payload": payload, "signatures": signatures}).encode()
 
 
+def bundle(statement: dict) -> dict:
+    return {
+        "mediaType": release_gate.BUNDLE_TYPE,
+        "verificationMaterial": {"certificate": {"rawBytes": "Y2VydGlmaWNhdGU="}},
+        "dsseEnvelope": json.loads(envelope(statement)),
+    }
+
+
 class GateHarness(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -85,10 +93,15 @@ class GateHarness(unittest.TestCase):
         path.write_text("# test lock\n" + "".join(f"{k}={v}\n" for k, v in values.items()), encoding="utf-8")
         return path
 
-    def run_gate(self, raw: bytes, tag: str = TAG, lock: Path | None = None, artifact: Path | None = None):
+    def run_gate(
+        self, raw: bytes, tag: str = TAG, lock: Path | None = None, artifact: Path | None = None,
+        *, expected_commit: str | None = None,
+    ):
         provenance = self.root / "p.intoto.jsonl"
         provenance.write_bytes(raw)
-        return release_gate.verify(provenance, artifact or self.artifact, tag, lock or self.lock)
+        return release_gate.verify(
+            provenance, artifact or self.artifact, tag, lock or self.lock, expected_commit=expected_commit
+        )
 
     def assert_refused(self, raw: bytes, needle: str, **kwargs) -> None:
         refusals, _ = self.run_gate(raw, **kwargs)
@@ -112,14 +125,25 @@ class AcceptedShape(GateHarness):
         refusals, _ = self.run_gate(envelope(statement))
         self.assertEqual(refusals, [])
 
+    def test_the_pinned_generators_sigstore_bundle_is_accepted(self) -> None:
+        statement = good_statement()
+        raw = json.dumps(bundle(statement)).encode()
+        self.assertEqual(
+            self.run_gate(raw, expected_commit=COMMIT),
+            self.run_gate(envelope(statement), expected_commit=COMMIT),
+        )
+        refusals, _ = self.run_gate(raw, expected_commit=COMMIT)
+        self.assertEqual(refusals, [])
+
     def test_main_exit_codes(self) -> None:
         provenance = self.root / "p.intoto.jsonl"
         provenance.write_bytes(envelope(good_statement()))
         args = ["--provenance", str(provenance), "--artifact", str(self.artifact), "--lock", str(self.lock)]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            self.assertEqual(release_gate.main(args + ["--tag", TAG]), 0)
+            self.assertEqual(release_gate.main(args + ["--tag", TAG, "--commit", COMMIT]), 0)
             self.assertEqual(release_gate.main(args + ["--tag", "v9.9.9"]), 1)
+            self.assertEqual(release_gate.main(args + ["--tag", TAG, "--commit", "a" * 40]), 1)
             self.assertEqual(release_gate.main(args[:-2] + ["--lock", str(self.root / "missing.lock"), "--tag", TAG]), 2)
         self.assertIn("accepted source.tar.gz for v1.2.3", out.getvalue())
         self.assertIn("REFUSED source.tar.gz for v9.9.9", err.getvalue())
@@ -129,7 +153,7 @@ class AcceptedShape(GateHarness):
 class RefusedSource(GateHarness):
     def test_wrong_repository_in_lock_is_refused(self) -> None:
         lock = self.write_lock({**LOCK, "RELEASE_SOURCE_REPOSITORY": "aisecnomad/not-tatarusgate"}, "other.lock")
-        self.assert_refused(envelope(good_statement()), "source is", lock=lock)
+        self.assert_refused(envelope(good_statement()), "source repository is", lock=lock)
 
     def test_same_name_different_repository_id_is_refused(self) -> None:
         statement = good_statement()
@@ -149,7 +173,8 @@ class RefusedSource(GateHarness):
         env = statement["predicate"]["invocation"]["environment"]
         env["github_ref"], env["github_ref_type"] = "refs/heads/main", "branch"
         refusals, _ = self.run_gate(envelope(statement))
-        self.assertTrue(any("source is" in r for r in refusals))
+        self.assertTrue(any("source ref is" in r for r in refusals))
+        self.assertFalse(any("source repository is" in r for r in refusals))
         self.assertTrue(any("github_ref_type is 'branch'" in r for r in refusals))
 
     def test_dispatch_build_of_a_tag_is_refused(self) -> None:
@@ -158,7 +183,7 @@ class RefusedSource(GateHarness):
         self.assert_refused(envelope(statement), "github_event_name")
 
     def test_other_tag_than_expected_is_refused(self) -> None:
-        self.assert_refused(envelope(good_statement()), "source is", tag="v1.2.4")
+        self.assert_refused(envelope(good_statement()), "source ref is", tag="v1.2.4")
 
     def test_a_trailing_line_feed_is_not_well_formed(self) -> None:
         # `$` matches before a final line feed; the gate uses fullmatch.
@@ -190,6 +215,13 @@ class RefusedSource(GateHarness):
         statement = good_statement()
         statement["predicate"]["invocation"]["configSource"]["digest"] = {"sha1": "not-hex"}
         self.assert_refused(envelope(statement), "configSource.digest.sha1")
+
+    def test_source_commit_must_match_the_release_workflow_commit(self) -> None:
+        wrong_commit = "a" * 40
+        refusals, _ = self.run_gate(
+            json.dumps(bundle(good_statement())).encode(), expected_commit=wrong_commit
+        )
+        self.assertEqual(refusals, [f"source commit is {COMMIT!r}, not the release commit {wrong_commit!r}"])
 
     def test_environment_ref_alone_is_checked(self) -> None:
         statement = good_statement()
@@ -231,6 +263,28 @@ class RefusedBuilderAndSubject(GateHarness):
 
 
 class RefusedEnvelope(GateHarness):
+    def test_refuses_incomplete_or_ambiguous_sigstore_bundles(self) -> None:
+        statement = good_statement()
+        for field, value, refusal in (
+            ("mediaType", "application/vnd.dev.sigstore.bundle.v1+json", "unsupported mediaType"),
+            ("verificationMaterial", [], "no verificationMaterial object"),
+            ("dsseEnvelope", [], "no dsseEnvelope object"),
+            ("messageSignature", {}, "ambiguous signed content"),
+            ("payload", "YQ==", "ambiguous signed content"),
+        ):
+            with self.subTest(field=field):
+                malformed = {**bundle(statement), field: value}
+                self.assert_refused(json.dumps(malformed).encode(), refusal)
+
+    def test_applies_the_same_policies_to_the_inner_bundle_statement(self) -> None:
+        statement = good_statement()
+        statement["predicate"]["invocation"]["environment"]["github_repository_id"] = "999"
+        document = bundle(statement)
+        document["dsseEnvelope"]["signatures"] = []
+        refusal, _ = self.run_gate(json.dumps(document).encode())
+        self.assertTrue(any("github_repository_id" in message for message in refusal))
+        self.assertTrue(any("no signature" in message for message in refusal))
+
     def test_other_statement_or_predicate_version_is_refused(self) -> None:
         statement = good_statement()
         statement["predicateType"] = "https://slsa.dev/provenance/v1"
@@ -284,7 +338,7 @@ class RefusedEnvelope(GateHarness):
     def test_oversized_envelope_is_refused(self) -> None:
         raw = envelope(good_statement())
         padded = raw[:-1] + b', "pad": "' + b"a" * release_gate.MAX_ENVELOPE_BYTES + b'"}'
-        self.assert_refused(padded, "the limit is")
+        self.assert_refused(padded, f"exceeds the {release_gate.MAX_ENVELOPE_BYTES}-byte limit")
 
     def test_missing_environment_is_refused(self) -> None:
         statement = good_statement()
@@ -407,7 +461,7 @@ class RealProvenance(GateHarness):
         refusals, facts = release_gate.verify(self.FIXTURE, self.artifact, "v2.7.1", self.lock)
         self.assertEqual(facts, [])
         joined = "\n".join(refusals)
-        for needle in ("subject name", "builder id", "buildType", "source is", "entry point", "github_repository_id", "github_repository_owner_id"):
+        for needle in ("subject name", "builder id", "buildType", "source repository is", "entry point", "github_repository_id", "github_repository_owner_id"):
             self.assertIn(needle, joined)
 
 
