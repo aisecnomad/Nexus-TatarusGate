@@ -41,22 +41,22 @@ flowchart LR
 | `RMP-028` | One agent per identity at admission | Enforced in `tatarus-registry` (`main`) + `controller/pkg/reconcile` (`main`, `#102`) | Live Kubernetes admission webhook wiring |
 | `RMP-029` | Bind tokens to pod instance (`pod_uid`) | `crates/tatarus-token` (`#115`, `pod_uid` + `cnf.x5t#S256` wire & exchange checks) | Live SPIRE pod-UID attestation plumbing |
 | `RMP-030` | OAuth 2.1 resource server at edge | `crates/tatarus-edge-auth` built on `claude/clever-planck-r2yfm8` (ADR 0025) | PR open, independent review, merge to `main` |
-| `RMP-031` | Token Service Phase 1 feature set | `crates/tatarus-token` (`#115`: exchange, lineage, budgets, ES256 certified keys, atomic mint, running totals) | Networked HTTP/mTLS Token Service binary + approval binding at mint |
+| `RMP-031` | Token Service Phase 1 feature set | `crates/tatarus-token` (`#115`: exchange, lineage, budgets, ES256 certified keys, atomic mint, running totals) + `crates/tatarus-token-service` (`#118`: 7-selector `RevocationSet` & `V23` cutoffs) + `crates/tatarus-exchange-proof` (`#117`: P-256 SVID PoP + PG 17.12 replay drill) | Networked HTTP/mTLS Token Service binary + approval binding at mint |
 | `RMP-032` | Two-legged & three-legged flows (Keycloak, Entra, Okta) | Pinned Keycloak acceptance suite merged (`#99`); Entra/Okta adapter lane claimed (`tatarus-federation`) | Live Entra & Okta tenant test runs |
-| `RMP-033` | IdP revocation endpoint, session check & expiry rule | `tatarus-idp-events` (ADR 0023) & `tatarus-idp-session` (ADR 0024) in progress (`Claude Code 01WxhwG6`) | PRs merged + live IdP webhook drill |
+| `RMP-033` | IdP revocation endpoint, session check & expiry rule | `tatarus-idp-events` (ADR 0023) & `tatarus-idp-session` (ADR 0024) in progress (`Claude Code 01WxhwG6`); `RevocationSet` (`#118`) | PRs merged + live IdP webhook drill |
 | `RMP-034` | Entra, Okta, and cloud STS adapters | Claimed in `crates/tatarus-federation` (`Antigravity-Swarm f3221a30`) | PR open, review, merge + live STS verification |
 | `RMP-035` | Receipt WAL with dispatch intents & outcomes | `crates/tatarus-wal` merged on `main` (quorum client, replica server, reconciliation) + `#84` binding checks | Deployed 3-replica WAL cluster |
-| `RMP-036` | Audit Ledger & RFC 6962 checkpoints | `crates/tatarus-audit-ledger` (`#112`, 21/21 CI green & independently reviewed) | Merge `#112` + persistent ledger service deployment |
+| `RMP-036` | Audit Ledger & RFC 6962 checkpoints | `crates/tatarus-audit-ledger` (`#112`, 21/21 CI green, per-instance `(SpiffeId, PodUid)` hardening in progress) | Merge `#112` + persistent ledger service deployment |
 | `RMP-037` | High-impact running totals in Token Service DB | `crates/tatarus-token` (`#115`) + `crates/tatarus-state-store` (`#111`, 21/21 CI green) | Merge `#111`/`#115` + live PostgreSQL driver |
 | `RMP-038` | Fenced failover rejecting stale primary writes | `crates/tatarus-state-store` (`#111`: monotonic `FencingEpoch` fencing guard) | Live primary-failover chaos drill on 3-zone DB |
 | `RMP-039` | Node-signed security state & per-node keys | `tatarus-trust` (`main`) + `tatarus-audit-ledger` (`#112`) + `tatarus-node-state` claimed | Live node-key lifecycle wiring |
 | `RMP-040` | Authenticated time & freshness ladder | `tatarus-revocation-state` (`main`, `#86`) + `tatarus-pep` (`main`) + `tatarus-node-state` claimed | Live multi-node freshness drill |
 | `RMP-041` | PostgreSQL in three availability zones | Topology contract enforced in `crates/tatarus-state-store` (`#111`) | Live 3-AZ PostgreSQL Terraform/Helm deployment |
 | `RMP-042` | Every store encrypted from day 0 | Fail-closed day-0 encryption guard in `crates/tatarus-state-store` (`#111`) | Live KMS-backed volume & TLS verification |
-| `RMP-043` | Minimal signed entry file as Registry stand-in | `crates/tatarus-registry` merged on `main` (2-reviewer DSSE signed file) | Superseded by Phase 2 Registry service (`RMP-051`) |
-| `RMP-045` | Six identity & delegation attack tests pass | `crates/tatarus-token/tests/phase1_attack_suite.rs` (`#115`: all 6 named tests passing, 0 skipped) | Merge `#115` + end-to-end live-rig replay |
+| `RMP-043` | Minimal signed entry file as Registry stand-in | `tatarus-registry` (`main`, 2-reviewer DSSE signed file) + `SignedEntryCatalog` (`#118`) | Superseded by Phase 2 Registry service (`RMP-051`) |
+| `RMP-045` | Six identity & delegation attack tests pass | `crates/tatarus-token/tests/phase1_attack_suite.rs` (`#115`, all 6 named tests passing) + `crates/tatarus-token-service/tests/phase1_attack_matrix.rs` (`#118`) | Merge `#115`/`#118` + end-to-end live-rig replay |
 | `RMP-046` | Compromised node key revoked, trees re-signed, time published | Claimed in `crates/tatarus-node-state` (`Antigravity-Swarm f3221a30`) | Live drill + published re-sign duration |
-| `RMP-047` | Cost of high-assurance mode published | Methodology, cost breakdown & reproducible local harness documented in §3 below | Publish reference-rig p50/p95/p99 measurements on target hardware |
+| `RMP-047` | Cost of high-assurance mode published | Paired P-256 SVID proof crypto & local nonce measurements recorded in §3.3 (from `#117`, `docs/kernel/measurements.md`) | Publish full production endpoint, network & replicated-commit delta on target 3-AZ rig |
 
 ---
 
@@ -68,34 +68,40 @@ In **Default Mode (`ActorProof::EndpointVouched`)**, an enforcement point vouche
 
 In **High-Assurance Mode (`ActorProof::AgentProven`)** — mandatory for all high-impact routes (`target.high_assurance == true`), all multi-agent delegations (`parent.act.is_some()`), and any call after the renewal window closes — every token exchange incurs four additional deterministic work items beyond default mode:
 
-1. **Agent proof-of-possession verification (ES256 / Ed25519 or direct mTLS handshake):** Verifies that the calling agent holds its own SVID private key bound to the exact exchange request rather than relying on an enforcement-point vouch.
-2. **Certified working-key ES256 signing & verification (`tatarus-token::sign` / `verify`):** Every exchanged `at+jwt` token is signed by a replica working key certified under the issuer root (`tatarus-trust`) and verified at the receiving enforcement point.
-3. **Synchronous fenced atomic mint + running-total reservation (`tatarus-token::mint` + `tatarus-state-store`):** For high-impact calls under cumulative limits, the Token Service verifies a durable Receipt WAL `DispatchIntent` digest and commits the tree call-budget charge, child `Lineage`, mint-log entry, and sliding-window running-total reservation under a monotonic `FencingEpoch` before releasing the token.
-4. **Durable Receipt WAL quorum write (`2 of 3` replicas, `tatarus-wal`) + per-node Ed25519 receipt signature (`tatarus-audit-ledger`):** The enforcement point persists the `DispatchIntent` and `DispatchOutcome` to a quorum before and after dispatch.
+1. **Agent proof-of-possession signing & verification (`tatarus-exchange-proof`, `#117`):** The agent signs the exact target URI, HTTP method, body SHA-256, parent token SHA-256, leaf `x5t#S256`, `iat`, and CSPRNG `jti` with its P-256 X.509-SVID key (`dpop+jwt`, `ES256`); the Token Service validates the forwarded certificate chain against its own trust bundle, verifies the signature pinned to the validated leaf SPKI, and atomically consumes `(actor_hash, jti)` in PostgreSQL with a monotonic collection watermark (`tatarus_proof.consume`).
+2. **Certified working-key ES256 signing & verification (`tatarus-token::sign` / `verify`, `#115`):** Every exchanged `at+jwt` token is signed by a replica working key certified under the issuer root (`tatarus-trust`) and verified at the receiving enforcement point.
+3. **Synchronous fenced atomic mint + running-total reservation (`tatarus-token::mint` + `tatarus-state-store`, `#111`/`#115`):** For high-impact calls under cumulative limits, the Token Service verifies a durable Receipt WAL `DispatchIntent` digest and commits the tree call-budget charge, child `Lineage`, mint-log entry, and sliding-window running-total reservation under a monotonic `FencingEpoch` before releasing the token.
+4. **Durable Receipt WAL quorum write (`2 of 3` replicas, `tatarus-wal`) + per-node Ed25519 receipt signature (`tatarus-audit-ledger`, `#112`):** The enforcement point persists the `DispatchIntent` and `DispatchOutcome` to a quorum before and after dispatch.
 
 ### 3.2 Reproducible Local Microbenchmark Commands (CPU & Latency Baseline)
 
-Before quoting target-hardware numbers on the reference rig, engineers can reproduce the exact library-layer deterministic cost components locally on quiet hardware using release builds:
+Engineers can reproduce the deterministic library-layer cost components locally on quiet hardware using release builds:
 
 ```bash
-# 1. Enforcement hook (Gates 1-8 state machine, in-memory ports) — CPU-seconds & percentiles per call:
+# 1. High-assurance SVID exchange proof (P-256 sign + chain verify + local nonce insert, PR #117):
+cargo test --release -p tatarus-exchange-proof --test exchange -- --ignored --nocapture
+
+# 2. Enforcement hook (Gates 1-8 state machine, in-memory ports) — CPU-seconds & percentiles per call:
 cargo test --release -p tatarus-pep --test cost -- --ignored --nocapture
 
-# 2. Policy decision engine (Cedar floor + team rules) — paired 20,000-decision latency profile:
+# 3. Policy decision engine (Cedar floor + team rules) — paired 20,000-decision latency profile:
 cargo test --release -p tatarus-policy --test cost -- --ignored --nocapture
 
-# 3. Token exchange, certified-key ES256 sign/verify, and Phase 1 six-attack verification suite:
+# 4. Token exchange, certified-key ES256 sign/verify, and Phase 1 six-attack verification suite:
 cargo test --release -p tatarus-token --test phase1_attack_suite -- --nocapture
 ```
 
-### 3.3 Budgeted Cost Envelope & Measurement Gaps (Honest Exit Status)
+### 3.3 Measured Local Figures & Remaining Reference-Rig Gaps (Honest Exit Status)
 
-| Cost Component | Unit | What Exists Today | Required to Close `RMP-047` on Reference Rig |
+The three-run cryptographic benchmark from `#117` (see `docs/kernel/measurements.md#phase-1-high-assurance-exchange-proof`) establishes the measured local CPU cost of the high-assurance SVID proof layer for a **2,048-byte request body** and the **798-byte signed parent token fixture**:
+
+| Cost Component | Measured Local Figure / Status | Method & Scope | Required to Close `RMP-047` on Reference Rig |
 | :--- | :--- | :--- | :--- |
-| PEP gate state machine (`tatarus-pep`) | µs / CPU-s per call | Reproducible harness merged (`crates/tatarus-pep/tests/cost.rs`, `#68`) | Run on pinned Phase 1 reference rig (`Default` vs `High-Assurance`) |
-| Token exchange + ES256 sign/verify (`tatarus-token`) | µs per mint | Pure-Rust `aws-lc-rs` ES256 + exchange suite (`#115`) | Measure paired `EndpointVouched` vs `AgentProven` p50/p95/p99 |
-| Fenced DB mint + running-total commit | ms (p50/p99) | Fenced state-store contract (`#111`) | Measure 3-AZ PostgreSQL quorum commit latency under contention |
-| Receipt WAL `2-of-3` quorum write (`tatarus-wal`) | ms (p50/p99) | Loopback 3-replica quorum suite (`main`) | Measure cross-AZ `fsync` quorum latency on target NVMe nodes |
-| **Total High-Assurance Overhead** | **Delta ms & CPU-s / call** | **Methodology & local harnesses ready** | **Record exact rig spec, hardware, and measured delta here at Phase 1 exit** |
+| High-assurance SVID proof sign (`tatarus-exchange-proof`, `#117`) | **21.44 – 21.83 µs median** | Three-run release benchmark, P-256 SVID `dpop+jwt` sign over 2,048 B body + 798 B parent token | Confirm on target production agent hardware |
+| High-assurance SVID proof verify + local nonce insert (`#117`) | **114.23 – 115.97 µs median** | Three-run release benchmark, full X.509-SVID chain validation + pinned ES256 verify + local nonce insert | Add live PostgreSQL `tatarus_proof.consume` RTT & replicated commit |
+| Durable PG 17.12 replay drill (`tatarus_proof.consume`, `#117`) | **Verified functional** (8-session race, SIGKILL/restart, prune + clock rollback) | Pinned PostgreSQL 17.12 container (`fsync=on`, `synchronous_commit=on/remote_apply`) in CI | Measure p50/p95/p99 across 3-AZ synchronous standby |
+| PEP gate state machine (`tatarus-pep`) | Reproducible harness merged (`crates/tatarus-pep/tests/cost.rs`, `#68`) | In-memory ports CPU-s & percentile loop | Run paired `Default` vs `High-Assurance` on target rig |
+| Fenced DB mint + running totals (`#111`/`#115`) & WAL `2-of-3` quorum | Library & loopback quorum verified | `tatarus-state-store` + `tatarus-wal` | Measure cross-AZ `fsync` quorum + DB commit latency on target NVMe nodes |
+| **Total Production High-Assurance Overhead** | **Open (network + replicated commit unmeasured)** | **Local crypto overhead ~136 µs median (`~21.6 µs` sign + `~115 µs` verify)** | **Record exact rig spec, hardware, and end-to-end delta here at Phase 1 exit** |
 
-> **Exit gate rule:** `RMP-047` remains **open** until paired `Default` vs. `High-Assurance` latency (`p50`, `p95`, `p99`) and CPU-seconds-per-call measurements from a real 3-AZ reference rig run are committed to this table alongside the rig's hardware specification and exact commit SHA.
+> **Exit gate rule:** While local cryptographic proof signing (`21.44–21.83 µs` median) and chain validation + local nonce insertion (`114.23–115.97 µs` median) are now measured and reproducible, `RMP-047` remains **open** until paired end-to-end `Default` vs. `High-Assurance` latency (`p50`, `p95`, `p99`) and CPU-seconds-per-call measurements — including production endpoint hops, network TLS RTT, and 3-AZ replicated PostgreSQL + WAL commits — are recorded from the target reference rig.
