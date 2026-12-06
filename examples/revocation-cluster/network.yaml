@@ -1,0 +1,53 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tatarus-revocation-drill
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: tatarus-revocation-drill
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: authority-from-readers
+  namespace: tatarus-revocation-drill
+spec:
+  podSelector:
+    matchLabels:
+      tatarusgate.io/revocation-drill-role: authority
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              tatarusgate.io/revocation-drill-role: reader
+      ports:
+        - protocol: TCP
+          port: 9443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: readers-to-authority
+  namespace: tatarus-revocation-drill
+spec:
+  podSelector:
+    matchLabels:
+      tatarusgate.io/revocation-drill-role: reader
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              tatarusgate.io/revocation-drill-role: authority
+      ports:
+        - protocol: TCP
+          port: 9443
