@@ -8,17 +8,21 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Phase 1 Token Service and OAuth 2.1 resource-server verifier for Nexus TatarusGate: certified working keys, pod-bound sender-constrained tokens, RFC 8693 exchange, state isolation, hop budgets, revocation checks, and minimal signed entry catalog."
+description = "Phase 1 Token Service and resource-server adapters over tatarus-token: minimal signed entry catalog, revocation & session-cutoff set, state isolation, 15-minute renewal, and SVID-bound high-assurance exchange."
 
 [dependencies]
+http.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tatarus-canon.workspace = true
 tatarus-core.workspace = true
-tatarus-net.workspace = true
 tatarus-crypto.workspace = true
+tatarus-exchange-proof = { path = "../tatarus-exchange-proof", version = "0.1.0" }
+tatarus-net.workspace = true
 tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
+tatarus-token = { path = "../tatarus-token", version = "0.1.0" }
 tatarus-trust.workspace = true
 tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
 

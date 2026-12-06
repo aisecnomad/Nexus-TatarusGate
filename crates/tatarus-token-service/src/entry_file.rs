@@ -393,6 +393,12 @@ impl SignedEntryCatalog {
         self.forwarding_gateways.contains(id)
     }
 
+    /// Returns all forwarding gateway identities authorized by the signed catalog.
+    #[must_use]
+    pub const fn forwarding_gateways(&self) -> &BTreeSet<SpiffeId> {
+        &self.forwarding_gateways
+    }
+
     /// Looks up a registered agent by its workload [`SpiffeId`].
     #[must_use]
     pub fn agent_by_spiffe(&self, spiffe_id: &SpiffeId) -> Option<&MinimalAgentEntry> {
@@ -409,6 +415,28 @@ impl SignedEntryCatalog {
     #[must_use]
     pub fn backend_by_name(&self, name: &BackendName) -> Option<&MinimalBackendEntry> {
         self.backends_by_name.get(name)
+    }
+
+    /// Resolves the workload [`SpiffeId`] owning `uri` across registered backends and A2A agents.
+    #[must_use]
+    pub fn spiffe_by_uri(&self, uri: &ResourceUri) -> Option<&SpiffeId> {
+        if let Some(b) = self.backends_by_uri.get(uri) {
+            return Some(&b.spiffe_id);
+        }
+        self.agents_by_name
+            .values()
+            .find(|a| a.resource_uri.as_ref() == Some(uri))
+            .map(|a| &a.spiffe_id)
+    }
+
+    /// Iterates over all registered agents.
+    pub fn agents(&self) -> impl Iterator<Item = &MinimalAgentEntry> {
+        self.agents_by_name.values()
+    }
+
+    /// Iterates over all registered backends.
+    pub fn backends(&self) -> impl Iterator<Item = &MinimalBackendEntry> {
+        self.backends_by_name.values()
     }
 
     /// Resolves a target entry `(BackendName, Namespace, SpiffeId, ResourceUri, is_agentic)` by name

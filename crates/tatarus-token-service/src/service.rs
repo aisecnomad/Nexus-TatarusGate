@@ -1,19 +1,24 @@
-//! Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-033`, `RMP-045`, `RMP-047`, `REV-012..023`).
+//! Phase 1 Token Service composed directly over [`tatarus_token`] (`RMP-029`, `RMP-031`,
+//! `RMP-033`, `RMP-043`, `RMP-045`, `RMP-047`, `REV-012..023`).
 //!
-//! Delivers:
-//! - Working signing keys certified by [`KeyManager`] (`RootKeyClass::Issuer` -> `WorkingKeyClass::TokenSigning`).
-//! - Pseudonymous [`UserHandle`] derivation via [`DerivationMaster::SubjectMap`].
-//! - `TxnRecord`s tracking [`StateIsolation`], `hops_remaining`, `calls_spent`, the 15-minute
-//!   [`RENEWAL_WINDOW`], and `high_assurance` mode.
-//! - RFC 8693 Token Exchange spending hops strictly by target `agentic` kind and enforcing strict
-//!   caller/audience/grant/pod/state-isolation invariants (defeating confused-deputy,
-//!   audience-replay, registration-spoofing, IdP session termination, state-isolation, and
-//!   hop-exhaustion attacks — `RMP-045`).
-//! - Mint-time and renewal-time revocation checks across all seven target classes (`REV-012..023`).
+//! Per the Round 13 `V25` composition decision:
+//! - Working signing keys are certified ES256 keys (`WorkingKeyClass::TokenSigning` under
+//!   `RootKeyClass::Issuer`) verified and wrapped in [`tatarus_token::WorkingKey::certified`].
+//! - Token exchange delegates to [`tatarus_token::mint`] over [`TokenService`]'s transactional
+//!   CAS store ([`MintPorts`]), enforcing `TreeRecord` call/hop/window limits, `Lineage` scope
+//!   narrowing, and single-profile ES256 `at+jwt` signing without duplicating exchange rules.
+//! - Forwarded gateway requests bind the child's `cnf` to the gateway's separate egress SVID
+//!   thumbprint (`ADR 0006`) while recording the acting workload in `act`, supporting both
+//!   endpoint-vouched 15-minute window exchanges and request-bound SVID proof exchanges via
+//!   [`tatarus_exchange_proof::verify_and_consume`].
+//! - Renewal verifies the compact token via [`tatarus_token::verify`], preserves the bound tool
+//!   selector (`target_tool`) and forwarder binding, and enforces the 15-minute [`RENEWAL_WINDOW`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use http::Method;
+use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tatarus_core::limits::delegation::{
     CALLS_PER_TREE, HOPS_CEILING, HOPS_DEFAULT, RENEWAL_WINDOW, TOKEN_MAX_TTL, TREE_DEFAULT_TTL,
@@ -22,7 +27,7 @@ use tatarus_core::limits::delegation::{
 use tatarus_core::limits::keys::WORKING_KEY_TTL;
 use tatarus_core::{
     BackendName, Jti, Namespace, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest,
-    SpiffeId, Subject, ToolName, Txn, UnixMillis, UserHandle,
+    SpiffeId, Subject, TaintFlags, TaintView, ToolName, Txn, UnixMillis, UserHandle,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::random::random_array;
@@ -30,19 +35,29 @@ use tatarus_crypto::{
     DerivationMaster, KeyManager, KeyManagerError, RandomError, RootKeyClass, SignatureAlgorithm,
     SigningKey,
 };
-use tatarus_net::PeerIdentity;
+use tatarus_exchange_proof::{
+    ExchangeRequest as ProofExchangeRequest, ProofError, ReplayStore, verify_and_consume,
+};
+use tatarus_net::{IdentitySource, PeerIdentity};
 use tatarus_registry::StateIsolation;
+use tatarus_token::{
+    ActorChain, ActorProof, CalleeKind, Caller as CoreCaller, Commit, Committed, Confirmation,
+    DelegationClaims, ExchangeError, ExchangeRequest as CoreExchangeRequest, Intent, Limit,
+    Lineage, MintEntry, MintError as CoreMintError, MintInputs, MintPorts, Reservation, Scope,
+    Snapshot, Spend, Standing, Stored, Target as CoreTarget, Total, TotalKey, TotalsRead,
+    TreeError, TreeRecord, TreeSpec, Unavailable, Version, WorkingKey, mint as core_mint,
+    sign as core_sign,
+};
 use tatarus_trust::{
     CertificateError, CertificateRequest, KeyCertificate, TrustRoots, WorkingKeyClass,
-    issue_key_certificate,
+    issue_key_certificate, verify_key_certificate,
 };
 use tatarus_wal::statement::{MintKind, MintRecord, Scopes};
 
-use crate::claims::{
-    DelegationClaims, Forwarder, ResourceVerifyError, SenderConfirmation, sign_delegation_jws,
-    verify_token_cryptography_and_profile,
-};
+use crate::claims::{ResourceVerifyError, verify_token_cryptography_and_profile};
 use crate::entry_file::SignedEntryCatalog;
+
+const MIN_TOKEN_LIFETIME: Duration = Duration::from_secs(1);
 
 /// The seven revocation selectors checked at mint and renewal (`REV-012..023`) plus authenticated
 /// IdP session cutoffs (`RMP-033`, `V23`).
@@ -177,16 +192,14 @@ impl RevocationSet {
             });
         }
         if let Some(&cutoff) = self.session_cutoffs.get(q.sub) {
-            // `V23`: Fail closed if session issuance timestamp is absent or `<= cutoff`!
-            let ended = match q.session_started_at {
-                Some(started) => started <= cutoff,
-                None => true,
-            };
-            if ended {
-                return Err(MintError::Revoked {
-                    kind: "idp_session_cutoff",
-                    advisory: false,
-                });
+            match q.session_started_at {
+                Some(started) if started > cutoff => {}
+                _ => {
+                    return Err(MintError::Revoked {
+                        kind: "idp_session_cutoff",
+                        advisory: false,
+                    });
+                }
             }
         }
         if self.workloads.contains(q.actor_spiffe) || self.workloads.contains(q.target_spiffe) {
@@ -198,12 +211,6 @@ impl RevocationSet {
         if self.pods.contains(q.actor_pod) {
             return Err(MintError::Revoked {
                 kind: "pod_uid",
-                advisory: false,
-            });
-        }
-        if self.namespaces.contains(q.actor_ns) || self.namespaces.contains(q.target_ns) {
-            return Err(MintError::Revoked {
-                kind: "tenant_namespace",
                 advisory: false,
             });
         }
@@ -223,10 +230,15 @@ impl RevocationSet {
                 advisory: false,
             });
         }
+        if self.namespaces.contains(q.actor_ns) || self.namespaces.contains(q.target_ns) {
+            return Err(MintError::Revoked {
+                kind: "tenant_namespace",
+                advisory: false,
+            });
+        }
         if let Some(lbl) = q.advisory_label
             && self.advisory_labels.contains(lbl)
         {
-            // `REV-022`, `REV-023`: Stops trees carrying the label and records `advisory: true`.
             return Err(MintError::Revoked {
                 kind: "agent_label",
                 advisory: true,
@@ -250,7 +262,7 @@ struct RevocationQuery<'a> {
     advisory_label: Option<&'a str>,
 }
 
-/// Durable delegation-tree (`txn`) record maintained by the Token Service (`RMP-031`).
+/// Durable delegation-tree (`txn`) metadata maintained alongside [`tatarus_token::TreeRecord`] (`RMP-031`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxnRecord {
     /// Root delegation tree ID (`del-<uuid>`).
@@ -258,7 +270,7 @@ pub struct TxnRecord {
     /// Originating human handle or scheduled workload SPIFFE ID (`sub`).
     pub sub: Subject,
     /// Originating OAuth `client_id`.
-    pub client_id: String,
+    pub client_id: BackendName,
     /// Optional IdP session start time (`None` for 2-legged scheduled service roots).
     pub session_started_at: Option<UnixMillis>,
     /// Declared [`StateIsolation`] of the root/participating agents (`RMP-031`).
@@ -271,12 +283,22 @@ pub struct TxnRecord {
     pub started_at: UnixMillis,
     /// Timestamp when the tree expires (`<= started_at + 8h`).
     pub expires_at: UnixMillis,
-    /// Most recent direct actor proof anywhere in the tree. Each signed token carries its own renewal deadline.
+    /// Most recent verified direct/SVID actor proof timestamp.
     pub last_actor_pop_at: UnixMillis,
-    /// Remaining agentic hops on the root budget.
+    /// Initial agentic hop budget of the tree.
     pub initial_hops: u8,
-    /// Total calls minted across this delegation tree (`<= CALLS_PER_TREE`).
+    /// Total tokens minted across this delegation tree (`<= CALLS_PER_TREE`).
     pub calls_minted: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IssuedTokenMeta {
+    actor_spiffe: SpiffeId,
+    target_backend: BackendName,
+    target_tool: Option<ToolName>,
+    forwarder: Option<(SpiffeId, PodUid)>,
+    operation_binding: Option<(OperationId, Sha256Digest)>,
+    window_anchor: UnixMillis,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,7 +312,7 @@ enum PodBindingState {
 pub struct RootMintRequest {
     /// Verified mTLS SPIFFE ID of the edge initiator submitting the request.
     pub edge_caller: SpiffeId,
-    /// OAuth `client_id` (`RMP-020`).
+    /// OAuth `client_id` (`RMP-020`, parsed into a canonical [`BackendName`]).
     pub client_id: String,
     /// Originating `sub` (opaque `usr_...` handle from [`TokenService::derive_user_handle`] or scheduled `SpiffeId`).
     pub sub: Subject,
@@ -300,15 +322,15 @@ pub struct RootMintRequest {
     pub entry_agent: BackendName,
     /// Verified pod UID of the first agent instance (`RMP-029`).
     pub agent_pod_uid: PodUid,
-    /// Sender-constrained confirmation thumbprints for the first agent (`RMP-029`).
-    pub agent_cnf: SenderConfirmation,
+    /// Sender-constrained confirmation thumbprint for the first agent (`RMP-029`).
+    pub agent_cnf: Confirmation,
     /// Target backend or A2A agent for the initial token.
     pub target_backend: BackendName,
-    /// Optional target tool (checked against tool-level revocations and high-impact intent bindings).
+    /// Optional target tool (checked against tool-level revocations and preserved across renewals).
     pub target_tool: Option<ToolName>,
     /// Requested scopes for `target_backend`.
     pub requested_scopes: BTreeSet<ScopeName>,
-    /// Requested hop budget (`None` -> `HOPS_DEFAULT`, clamped/checked against `HOPS_CEILING` and agent `max_hops`).
+    /// Requested hop budget (`None` -> `HOPS_DEFAULT`, checked against `HOPS_CEILING` and agent `max_hops`).
     pub requested_hops: Option<u8>,
     /// Requested tree lifetime (`None` -> `TREE_DEFAULT_TTL`, `<= TREE_MAX_TTL`).
     pub requested_tree_ttl: Option<Duration>,
@@ -320,17 +342,41 @@ pub struct RootMintRequest {
     pub operation_binding: Option<(OperationId, Sha256Digest)>,
 }
 
+/// Request-bound SVID proof bundle verified via [`tatarus_exchange_proof::verify_and_consume`] (`ADR 0006`).
+#[derive(Debug, Clone)]
+pub struct ForwardedProof {
+    /// DER X.509-SVID chain of the upstream acting agent.
+    pub chain: Vec<CertificateDer<'static>>,
+    /// Compact `dpop+jwt` proof signed by the acting agent's P-256 SVID key.
+    pub compact_proof: String,
+    /// Outbound HTTP method bound in the proof (`htm`).
+    pub method: Method,
+    /// Outbound canonical body bytes hashed in the proof (`body_hash`).
+    pub body: Vec<u8>,
+}
+
 /// Authentication context delivered by the service's trusted TLS adapter.
 #[derive(Debug, Clone)]
 pub enum ExchangeCaller {
-    /// The actor is the verified peer on the request connection.
+    /// The actor is the verified peer on the request connection (`ActorProof::AgentProven`).
     Direct(PeerIdentity),
-    /// A trusted adapter has authenticated the upstream actor and the gateway egress separately.
+    /// A registered forwarding gateway vouches for the actor within the 15-minute window
+    /// while binding the child `cnf` to its own egress certificate (`ActorProof::EndpointVouched`, `ADR 0006`).
     Gateway {
-        /// Current mTLS peer whose certificate binds the forwarded child.
+        /// Current mTLS peer of the forwarding gateway whose egress certificate binds the child.
         peer: PeerIdentity,
-        /// Actor on the separate verified upstream mTLS connection.
+        /// Upstream actor identity verified by the gateway.
         actor: PeerIdentity,
+    },
+    /// A registered forwarding gateway presents a request-bound, replay-protected actor SVID proof
+    /// while binding the child `cnf` to its own egress certificate (`ActorProof::AgentProven`, `ADR 0006`).
+    GatewayWithProof {
+        /// Current mTLS peer of the forwarding gateway whose egress certificate binds the child.
+        peer: PeerIdentity,
+        /// Upstream actor workload & pod identity proved by `proof`.
+        actor: PeerIdentity,
+        /// Request-bound SVID proof verified against [`tatarus_exchange_proof`].
+        proof: ForwardedProof,
     },
 }
 
@@ -354,7 +400,7 @@ pub struct ExchangeRequest {
     pub caller: ExchangeCaller,
     /// Target downstream backend or A2A agent (`resource` / `audience`).
     pub target_backend: BackendName,
-    /// Optional target tool name.
+    /// Optional target tool name (preserved across renewals for tool-level revocation checks).
     pub target_tool: Option<ToolName>,
     /// Requested attenuated scopes (`<=` approved agent grant for `target_backend`).
     pub requested_scopes: BTreeSet<ScopeName>,
@@ -365,7 +411,7 @@ pub struct ExchangeRequest {
 /// Token renewal request within a tree's 15-minute [`RENEWAL_WINDOW`] (`RMP-031`).
 #[derive(Debug, Clone)]
 pub struct RenewalRequest {
-    /// Original compact access token. Its signature, issuer and lifetime are verified on every renewal.
+    /// Original compact access token. Its signature, issuer, and lifetime are verified on every renewal.
     pub current_token: String,
     /// Target backend name corresponding to the signed token audience.
     pub target_backend: BackendName,
@@ -376,9 +422,9 @@ pub struct RenewalRequest {
 /// Output of a successful mint, exchange, or renewal: the compact JWS plus its [`MintRecord`] for the Receipt WAL.
 #[derive(Debug, Clone)]
 pub struct MintedToken {
-    /// Compact JWS (`typ: "at+jwt"`).
+    /// Compact JWS (`typ: "at+jwt"`, `alg: "ES256"`).
     pub compact_jws: String,
-    /// Parsed claims inside `compact_jws`.
+    /// Parsed claims inside `compact_jws` ([`tatarus_token::DelegationClaims`]).
     pub claims: DelegationClaims,
     /// Ready-to-persist [`MintRecord`] for the Receipt WAL (`OBS-007`, `OBS-048`, `OBS-076`).
     pub mint_record: MintRecord,
@@ -396,8 +442,7 @@ pub enum MintError {
     /// Subject token failed cryptographic or OAuth 2.1 validation (`RMP-030`, `RMP-045`).
     #[error("subject token verification failed: {0}")]
     InvalidSubjectToken(#[from] ResourceVerifyError),
-    /// Confused-deputy / audience-substitution blocked (`RMP-045`): caller attempted to exchange a
-    /// token that was not addressed to the caller or belonged to another workload/pod!
+    /// Confused-deputy / audience-substitution blocked (`RMP-045`).
     #[error(
         "confused-deputy blocked: caller `{caller}` may not exchange token addressed to `{token_aud}`"
     )]
@@ -410,7 +455,7 @@ pub enum MintError {
     /// Non-agentic backend attempted to initiate a downstream delegation (`DEL-080`).
     #[error("non-agentic workload `{0}` is forbidden from exchanging downstream tokens")]
     NonAgenticCaller(SpiffeId),
-    /// Requested scopes are empty, exceed `MAX_SCOPES`, or are not granted to the agent for `target_backend`.
+    /// Requested scopes are empty, exceed `MAX_SCOPE_NAMES`, or are not granted to the agent for `target_backend`.
     #[error("requested scopes are not granted to `{agent}` for target `{target}`")]
     UnauthorizedScopes {
         /// Requesting agent.
@@ -430,6 +475,9 @@ pub enum MintError {
     /// High-Assurance Mode (`high_assurance = true`) requires fresh actor proof-of-possession on every hop and renewal (`RMP-031`).
     #[error("high-assurance mode requires fresh cryptographic actor proof-of-possession")]
     HighAssuranceRequiresFreshPop,
+    /// Forwarded SVID exchange proof failed verification or replay check (`ADR 0006`).
+    #[error("forwarded actor SVID exchange proof failed: {0}")]
+    InvalidActorProof(String),
     /// State isolation violation (`PerTxnPod` pod reused across `txn`s, or `SingleUser` pod reused across `sub`s — `RMP-031`, `RMP-045`).
     #[error("state isolation `{isolation:?}` violated on pod `{pod_uid}`")]
     StateIsolationViolation {
@@ -446,6 +494,9 @@ pub enum MintError {
         /// `true` iff matched an advisory logical agent label (`REV-023`).
         advisory: bool,
     },
+    /// Transactional [`tatarus_token::mint`] core refusal or dependency outage.
+    #[error("transactional mint core error: {0}")]
+    CoreMint(CoreMintError),
     /// Invalid `client_id` or tree TTL parameter.
     #[error("invalid mint request parameter: {0}")]
     InvalidParameter(&'static str),
@@ -457,6 +508,168 @@ pub enum MintError {
     Random(#[from] RandomError),
 }
 
+#[derive(Default)]
+struct TransactionalStore {
+    trees: BTreeMap<Txn, (TreeRecord, Version, TxnRecord)>,
+    lineages: BTreeMap<Jti, (Lineage, IssuedTokenMeta)>,
+    intents: BTreeMap<OperationId, Intent>,
+    totals: BTreeMap<TotalKey, (Vec<Reservation>, Version)>,
+    reserved_ops: BTreeSet<OperationId>,
+    mint_log: Vec<MintRecord>,
+}
+
+struct ActiveMintSession<'a> {
+    store: &'a mut TransactionalStore,
+    service_spiffe: &'a SpiffeId,
+    pending_meta: IssuedTokenMeta,
+    merged_isolation: StateIsolation,
+    direct_actor_pop_at: Option<UnixMillis>,
+    recorded: Option<MintRecord>,
+}
+
+impl MintPorts for ActiveMintSession<'_> {
+    fn read_intent(&mut self, operation: &OperationId) -> Result<Option<Intent>, Unavailable> {
+        Ok(self.store.intents.get(operation).cloned())
+    }
+
+    fn read(&mut self, txn: &Txn, parent: &Jti) -> Result<Stored, Unavailable> {
+        let Some((tree, version, _)) = self.store.trees.get(txn) else {
+            return Ok(Stored::NoTree);
+        };
+        let Some((lineage, _)) = self.store.lineages.get(parent) else {
+            return Ok(Stored::NoLineage);
+        };
+        Ok(Stored::Found(Snapshot {
+            tree: tree.clone(),
+            version: *version,
+            lineage: lineage.clone(),
+        }))
+    }
+
+    fn read_totals(
+        &mut self,
+        keys: &[TotalKey],
+        since: UnixMillis,
+    ) -> Result<TotalsRead, Unavailable> {
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let (reservations, version) = self
+                .store
+                .totals
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| (Vec::new(), Version(1)));
+            let live: Vec<Reservation> = reservations
+                .into_iter()
+                .filter(|r| r.standing != Standing::Released && r.at >= since)
+                .collect();
+            out.push(Total {
+                key: key.clone(),
+                version,
+                reservations: live,
+            });
+        }
+        Ok(TotalsRead::Serving(out))
+    }
+
+    fn fresh_jti(&mut self) -> Result<Jti, Unavailable> {
+        let bytes = random_array::<16>().map_err(|_| Unavailable)?;
+        Ok(Jti::from_random(bytes))
+    }
+
+    fn commit(&mut self, commit: &Commit<'_>) -> Result<Committed, Unavailable> {
+        let child_jti = commit.lineage.jti().clone();
+        if self.store.lineages.contains_key(&child_jti) {
+            return Ok(Committed::JtiTaken);
+        }
+        if let Some(res) = &commit.reserve {
+            if self.store.reserved_ops.contains(res.operation) {
+                return Ok(Committed::OperationTaken);
+            }
+            for (key, expected_ver) in res.totals {
+                let current_ver = self.store.totals.get(key).map_or(Version(1), |(_, v)| *v);
+                if current_ver != *expected_ver {
+                    return Ok(Committed::Conflict);
+                }
+            }
+        }
+
+        let txn = commit.tree.txn().clone();
+        let Some((stored_tree, stored_ver, txn_rec)) = self.store.trees.get_mut(&txn) else {
+            return Err(Unavailable);
+        };
+        if *stored_ver != commit.read {
+            return Ok(Committed::Conflict);
+        }
+
+        *stored_tree = commit.tree.clone();
+        *stored_ver = Version(stored_ver.0.saturating_add(1));
+        txn_rec.calls_minted = txn_rec.calls_minted.saturating_add(1);
+        txn_rec.state_isolation = txn_rec.state_isolation.max(self.merged_isolation);
+        if let Some(pop_at) = self.direct_actor_pop_at {
+            txn_rec.last_actor_pop_at = txn_rec.last_actor_pop_at.max(pop_at);
+        }
+
+        if let Some(res) = &commit.reserve {
+            self.store.reserved_ops.insert(res.operation.clone());
+            for (key, _) in res.totals {
+                let entry = self
+                    .store
+                    .totals
+                    .entry(key.clone())
+                    .or_insert_with(|| (Vec::new(), Version(1)));
+                entry.0.push(Reservation {
+                    operation: res.operation.clone(),
+                    amount: res.amount,
+                    at: res.at,
+                    standing: Standing::Reserved,
+                });
+                entry.1 = Version(entry.1.0.saturating_add(1));
+            }
+        }
+
+        self.store.lineages.insert(
+            child_jti,
+            (commit.lineage.clone(), self.pending_meta.clone()),
+        );
+        Ok(Committed::Stored)
+    }
+
+    fn record(&mut self, entry: &MintEntry<'_>) -> Result<(), Unavailable> {
+        let scope_set: BTreeSet<ScopeName> = entry.claims.scope.names().cloned().collect();
+        let scopes_wal = Scopes::new(scope_set).map_err(|_| Unavailable)?;
+        let (op_id, req_digest) = match &self.pending_meta.operation_binding {
+            Some((op, dig)) => (Some(op.clone()), Some(*dig)),
+            None => match entry.spend {
+                Some(s) => (Some(s.operation.clone()), Some(s.request)),
+                None => (None, None),
+            },
+        };
+        let actor = entry.claims.act.as_ref().map_or_else(
+            || self.pending_meta.actor_spiffe.clone(),
+            |c| c.current().clone(),
+        );
+        let rec = MintRecord {
+            operation_id: op_id,
+            jti: entry.claims.jti.clone(),
+            txn: entry.claims.txn.clone(),
+            node: self.service_spiffe.clone(),
+            time: entry.at,
+            kind: MintKind::Exchange,
+            sub: entry.claims.sub.clone(),
+            actor,
+            audience: entry.claims.aud.clone(),
+            scope: scopes_wal,
+            hops_left: entry.claims.hops_left,
+            approval_h: entry.claims.approval,
+            request_digest: req_digest,
+        };
+        self.store.mint_log.push(rec.clone());
+        self.recorded = Some(rec);
+        Ok(())
+    }
+}
+
 /// Phase 1 Token Service (`RMP-029`, `RMP-031`, `RMP-043`, `RMP-045`, `RMP-047`).
 pub struct TokenService {
     service_spiffe: SpiffeId,
@@ -465,13 +678,16 @@ pub struct TokenService {
     working_cert: Envelope,
     published_certs: Vec<Envelope>,
     catalog: SignedEntryCatalog,
-    txns: BTreeMap<Txn, TxnRecord>,
+    store: TransactionalStore,
     pod_isolation: BTreeMap<(SpiffeId, PodUid), PodBindingState>,
 }
 
 impl TokenService {
-    /// Bootstraps a [`TokenService`] with a fresh `WorkingKeyClass::TokenSigning` key certified by
-    /// `key_manager` (`RootKeyClass::Issuer`, `RMP-031`) and a verified [`SignedEntryCatalog`] (`RMP-043`).
+    /// Bootstraps a [`TokenService`] with a fresh ES256 `WorkingKeyClass::TokenSigning` key certified
+    /// by `key_manager` (`RootKeyClass::Issuer`, `RMP-031`) and a verified [`SignedEntryCatalog`] (`RMP-043`).
+    ///
+    /// Note: [`tatarus_token`] pins `SignatureAlgorithm::Es256` for all `at+jwt` delegation tokens;
+    /// passing `SignatureAlgorithm::Ed25519` returns [`MintError::KeyManagement`].
     ///
     /// # Errors
     /// Returns [`MintError`] if key generation or Key-Manager certification fails.
@@ -483,6 +699,11 @@ impl TokenService {
         catalog: SignedEntryCatalog,
         now: UnixMillis,
     ) -> Result<Self, MintError> {
+        if alg != SignatureAlgorithm::Es256 {
+            return Err(MintError::KeyManagement(
+                "tatarus-token pins ES256 for WorkingKeyClass::TokenSigning".to_owned(),
+            ));
+        }
         let working_key =
             SigningKey::generate(alg).map_err(|e| MintError::KeyManagement(e.to_string()))?;
         let working_cert = issue_key_certificate(
@@ -508,22 +729,27 @@ impl TokenService {
             published_certs: vec![working_cert.clone()],
             working_cert,
             catalog,
-            txns: BTreeMap::new(),
+            store: TransactionalStore::default(),
             pod_isolation: BTreeMap::new(),
         })
     }
 
-    /// Rotates the active `TokenSigning` working key via `key_manager`, retaining the previous
-    /// certificate in `published_working_certs` so in-flight 60s tokens continue to verify cleanly.
+    /// Rotates the active ES256 `TokenSigning` working key via `key_manager`, retaining non-expired
+    /// previous certificates in `published_working_certificates` so in-flight 60s tokens continue to verify.
     ///
     /// # Errors
-    /// Returns [`MintError`] if key generation or Key-Manager certification fails.
+    /// Returns [`MintError`] if `alg != Es256`, key generation, or Key-Manager certification fails.
     pub fn rotate_working_key(
         &mut self,
         alg: SignatureAlgorithm,
         key_manager: &dyn KeyManager,
         now: UnixMillis,
     ) -> Result<Envelope, MintError> {
+        if alg != SignatureAlgorithm::Es256 {
+            return Err(MintError::KeyManagement(
+                "tatarus-token pins ES256 for WorkingKeyClass::TokenSigning".to_owned(),
+            ));
+        }
         let next_key =
             SigningKey::generate(alg).map_err(|e| MintError::KeyManagement(e.to_string()))?;
         let next_cert = issue_key_certificate(
@@ -551,34 +777,29 @@ impl TokenService {
         Ok(next_cert)
     }
 
-    /// Active working-key certificate signed by `RootKeyClass::Issuer` (`RMP-031`).
+    /// Returns the currently active `WorkingKeyClass::TokenSigning` certificate envelope.
     #[must_use]
     pub const fn active_working_certificate(&self) -> &Envelope {
         &self.working_cert
     }
 
-    /// All currently published working-key certificates.
+    /// Returns all published active working-key certificate envelopes for verifiers.
     #[must_use]
     pub fn published_working_certificates(&self) -> &[Envelope] {
         &self.published_certs
     }
 
-    /// Canonical Token Service `iss` URI.
-    #[must_use]
-    pub const fn issuer_uri(&self) -> &ResourceUri {
-        &self.issuer_uri
-    }
-
-    /// Verified [`SignedEntryCatalog`] currently loaded.
+    /// Returns the verified [`SignedEntryCatalog`] currently loaded.
     #[must_use]
     pub const fn catalog(&self) -> &SignedEntryCatalog {
         &self.catalog
     }
 
-    /// Hot-reloads a newer [`SignedEntryCatalog`] (`version > current`).
+    /// Atomically replaces the loaded [`SignedEntryCatalog`] only when the new catalog has a
+    /// strictly higher `version` (`RMP-043` anti-rollback).
     ///
     /// # Errors
-    /// Returns [`MintError::InvalidParameter`] on version rollback.
+    /// Returns [`MintError::InvalidParameter`] if `next.version() <= self.catalog.version()`.
     pub fn update_catalog(&mut self, next: SignedEntryCatalog) -> Result<(), MintError> {
         if next.version() <= self.catalog.version() {
             return Err(MintError::InvalidParameter(
@@ -589,17 +810,22 @@ impl TokenService {
         Ok(())
     }
 
-    /// Looks up a stored [`TxnRecord`] (`RMP-031`).
+    /// Looks up a [`TxnRecord`] by [`Txn`] (`RMP-031`).
     #[must_use]
     pub fn txn_record(&self, txn: &Txn) -> Option<&TxnRecord> {
-        self.txns.get(txn)
+        self.store.trees.get(txn).map(|(_, _, r)| r)
     }
 
-    /// Derives a stable, opaque [`UserHandle`] (`usr_<16hex>`) from `(idp_issuer, idp_subject)`
-    /// using [`DerivationMaster::SubjectMap`] inside `key_manager` (`RMP-020`).
+    /// Records a verified durable [`Intent`] from the Receipt WAL so cumulative-limit mints can bind to it.
+    pub fn register_durable_intent(&mut self, intent: Intent) {
+        self.store.intents.insert(intent.operation.clone(), intent);
+    }
+
+    /// Derives an opaque, pseudonymous [`UserHandle`] (`usr_<16hex>`) via [`KeyManager::derive`]
+    /// under [`DerivationMaster::SubjectMap`] (`RMP-020`).
     ///
     /// # Errors
-    /// Returns [`MintError::KeyManagement`] if `key_manager` denies or fails derivation.
+    /// Returns [`MintError::KeyManagement`] if `key_manager` refuses or fails derivation.
     pub fn derive_user_handle(
         &self,
         key_manager: &dyn KeyManager,
@@ -607,6 +833,11 @@ impl TokenService {
         idp_issuer: &str,
         idp_subject: &str,
     ) -> Result<UserHandle, MintError> {
+        if idp_issuer.is_empty() || idp_subject.is_empty() {
+            return Err(MintError::InvalidParameter(
+                "idp_issuer and idp_subject must be non-empty",
+            ));
+        }
         let derived = key_manager
             .derive(
                 DerivationMaster::SubjectMap,
@@ -636,7 +867,7 @@ impl TokenService {
         let key = (agent_spiffe.clone(), pod_uid.clone());
         match isolation {
             StateIsolation::PerTxnPod => match self.pod_isolation.get(&key) {
-                Some(PodBindingState::PerTxn(bound_txn)) if bound_txn != txn => {
+                Some(PodBindingState::PerTxn(existing)) if existing != txn => {
                     return Err(MintError::StateIsolationViolation {
                         isolation,
                         pod_uid: pod_uid.clone(),
@@ -655,7 +886,7 @@ impl TokenService {
                 }
             },
             StateIsolation::SingleUser => match self.pod_isolation.get(&key) {
-                Some(PodBindingState::SingleUser(bound_sub)) if bound_sub != sub => {
+                Some(PodBindingState::SingleUser(existing)) if existing != sub => {
                     return Err(MintError::StateIsolationViolation {
                         isolation,
                         pod_uid: pod_uid.clone(),
@@ -678,12 +909,64 @@ impl TokenService {
         Ok(())
     }
 
-    /// Starts a new delegation tree (`txn`), records its [`TxnRecord`] with `stateIsolation`, and
-    /// mints the initial pod-bound, sender-constrained token (`RMP-029`, `RMP-031`).
+    fn active_working_key<'a>(
+        &'a self,
+        roots: &TrustRoots,
+        now: UnixMillis,
+    ) -> Result<WorkingKey<'a>, MintError> {
+        let certified = verify_key_certificate(
+            &self.working_cert,
+            roots,
+            WorkingKeyClass::TokenSigning,
+            now,
+        )
+        .map_err(|e| MintError::KeyManagement(e.to_string()))?;
+        WorkingKey::certified(&self.working_key, &certified, &self.service_spiffe)
+            .map_err(|e| MintError::KeyManagement(e.to_string()))
+    }
+
+    fn uncertified_working_key(&self) -> Result<WorkingKey<'_>, MintError> {
+        WorkingKey::uncertified(&self.working_key)
+            .map_err(|e| MintError::KeyManagement(e.to_string()))
+    }
+
+    fn catalog_tree_ceilings(&self) -> Result<BTreeMap<ResourceUri, Scope>, MintError> {
+        let mut ceilings: BTreeMap<ResourceUri, BTreeSet<ScopeName>> = BTreeMap::new();
+        for b in self.catalog.backends() {
+            if !b.supported_scopes.is_empty() {
+                ceilings
+                    .entry(b.resource_uri.clone())
+                    .or_default()
+                    .extend(b.supported_scopes.iter().cloned());
+            }
+        }
+        for a in self.catalog.agents() {
+            for (target_name, scopes) in &a.allowed_targets {
+                if let Some((_, _, uri, _)) = self.catalog.resolve_target(target_name) {
+                    ceilings
+                        .entry(uri)
+                        .or_default()
+                        .extend(scopes.iter().cloned());
+                }
+            }
+        }
+        let mut parsed = BTreeMap::new();
+        for (uri, names) in ceilings {
+            if let Ok(scope) = scope_from_set(&names) {
+                parsed.insert(uri, scope);
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// Mints the root token of a new delegation tree (`RMP-029`, `RMP-031`, `RMP-033`, `RMP-045`).
+    ///
+    /// Opens a [`tatarus_token::TreeRecord`] and stores its [`Lineage`] in the transactional store
+    /// so every subsequent [`TokenService::exchange`] executes directly through [`tatarus_token::mint`].
     ///
     /// # Errors
-    /// Returns [`MintError`] if the caller is unauthorized, any entity is unregistered/revoked,
-    /// scopes or hops exceed grants, or pod state-isolation is violated.
+    /// Returns [`MintError`] on unauthorized edge caller, unregistered agent/backend, ungranted
+    /// scopes, invalid `client_id`/TTL/hops, active revocation, or state-isolation conflict.
     pub fn mint_root(
         &mut self,
         req: RootMintRequest,
@@ -693,9 +976,32 @@ impl TokenService {
         if !self.catalog.is_edge_initiator(&req.edge_caller) {
             return Err(MintError::UnauthorizedEdgeInitiator(req.edge_caller));
         }
-        if req.client_id.trim().is_empty() || req.requested_scopes.is_empty() {
+        let client_id = BackendName::parse(&req.client_id)
+            .map_err(|_| MintError::InvalidParameter("invalid client_id"))?;
+        if req.requested_scopes.is_empty() {
             return Err(MintError::InvalidParameter(
-                "client_id and requested_scopes must be non-empty",
+                "requested_scopes must be non-empty",
+            ));
+        }
+        let scope = scope_from_set(&req.requested_scopes)?;
+
+        if matches!(req.sub, Subject::User(_)) && req.session_started_at.is_none() {
+            return Err(MintError::InvalidParameter(
+                "user delegation trees must record session_started_at",
+            ));
+        }
+        if let Some(started) = req.session_started_at
+            && started > now
+        {
+            return Err(MintError::InvalidParameter(
+                "session_started_at cannot be in the future",
+            ));
+        }
+
+        let tree_ttl = req.requested_tree_ttl.unwrap_or(TREE_DEFAULT_TTL);
+        if tree_ttl.is_zero() || tree_ttl > TREE_MAX_TTL {
+            return Err(MintError::InvalidParameter(
+                "tree TTL must be in (0, 8 hours]",
             ));
         }
 
@@ -710,18 +1016,18 @@ impl TokenService {
             .resolve_target(&req.target_backend)
             .ok_or_else(|| MintError::UnregisteredEntry(req.target_backend.as_str().to_owned()))?;
 
-        // Check approved outbound grant `(entry_agent -> target_backend)`.
-        let allowed_scopes = agent
-            .allowed_targets
-            .get(&req.target_backend)
-            .ok_or_else(|| MintError::UnauthorizedScopes {
-                agent: agent.name.clone(),
-                target: req.target_backend.clone(),
-            })?;
+        let allowed_for_target =
+            agent
+                .allowed_targets
+                .get(&req.target_backend)
+                .ok_or_else(|| MintError::UnauthorizedScopes {
+                    agent: agent.name.clone(),
+                    target: req.target_backend.clone(),
+                })?;
         if !req
             .requested_scopes
             .iter()
-            .all(|s| allowed_scopes.contains(s))
+            .all(|s| allowed_for_target.contains(s))
         {
             return Err(MintError::UnauthorizedScopes {
                 agent: agent.name,
@@ -729,31 +1035,30 @@ impl TokenService {
             });
         }
 
-        let initial_hops = req.requested_hops.unwrap_or(HOPS_DEFAULT);
-        let agent_hop_cap = agent.max_hops.unwrap_or(HOPS_CEILING).min(HOPS_CEILING);
-        if initial_hops > agent_hop_cap {
+        let agent_max_hops = agent.max_hops.unwrap_or(HOPS_DEFAULT);
+        if agent_max_hops > HOPS_CEILING {
+            return Err(MintError::HopBudgetExhausted);
+        }
+        let initial_hops = req
+            .requested_hops
+            .unwrap_or(HOPS_DEFAULT.min(agent_max_hops));
+        if initial_hops > HOPS_CEILING || initial_hops > agent_max_hops {
             return Err(MintError::HopBudgetExhausted);
         }
 
-        // Spend 1 hop if `target_backend` is itself an agentic A2A target; 0 hops for a tool server!
-        let token_hops_left = if target_is_agentic {
+        let is_self_entry = req.target_backend == req.entry_agent;
+        let token_hops_left = if is_self_entry {
+            initial_hops
+        } else if target_is_agentic {
             initial_hops
                 .checked_sub(1)
                 .ok_or(MintError::HopBudgetExhausted)?
         } else {
-            0
+            initial_hops
         };
 
-        let tree_ttl = req.requested_tree_ttl.unwrap_or(TREE_DEFAULT_TTL);
-        if tree_ttl.is_zero() || tree_ttl > TREE_MAX_TTL {
-            return Err(MintError::InvalidParameter("invalid tree TTL"));
-        }
-
-        let txn = Txn::from_random(random_array::<16>()?);
-        let jti = Jti::from_random(random_array::<16>()?);
-
         revocations.check(&RevocationQuery {
-            txn: &txn,
+            txn: &Txn::from_random([0u8; 16]),
             sub: &req.sub,
             session_started_at: req.session_started_at,
             actor_spiffe: &agent.spiffe_id,
@@ -766,6 +1071,15 @@ impl TokenService {
             advisory_label: req.advisory_label.as_deref(),
         })?;
 
+        let txn = Txn::from_random(random_array::<16>()?);
+        let jti = Jti::from_random(random_array::<16>()?);
+        if revocations.txns.contains(&txn) {
+            return Err(MintError::Revoked {
+                kind: "txn",
+                advisory: false,
+            });
+        }
+
         let isolation = agent.effective_isolation();
         self.enforce_pod_state_isolation(
             &agent.spiffe_id,
@@ -775,63 +1089,106 @@ impl TokenService {
             &req.sub,
         )?;
 
-        let scopes_wal = Scopes::new(req.requested_scopes.clone())
+        let mut targets = self.catalog_tree_ceilings()?;
+        targets
+            .entry(target_uri.clone())
+            .or_insert_with(|| scope.clone());
+        let session_ends_at = match req.sub {
+            Subject::User(_) => Some(now.plus(TREE_MAX_TTL)),
+            Subject::Service(_) => None,
+        };
+        let tree = TreeRecord::open(
+            TreeSpec {
+                txn: txn.clone(),
+                sub: req.sub.clone(),
+                session_ends_at,
+                lifetime: Some(tree_ttl),
+                targets,
+                hop_budget: Some(initial_hops),
+                call_budget: None,
+            },
+            now,
+        )
+        .map_err(map_tree_error)?;
+
+        let iat = now.as_secs();
+        let exp = now.plus(TOKEN_MAX_TTL).min(tree.ends_at()).as_secs();
+        if UnixMillis::from_secs(exp).since(now) < MIN_TOKEN_LIFETIME {
+            return Err(MintError::TreeExpiredOrExhausted);
+        }
+
+        let act = if is_self_entry {
+            None
+        } else {
+            Some(ActorChain::new(agent.spiffe_id.clone()))
+        };
+
+        let claims = DelegationClaims {
+            iss: self.issuer_uri.clone(),
+            sub: req.sub.clone(),
+            client_id: client_id.clone(),
+            aud: target_uri.clone(),
+            iat,
+            exp,
+            jti: jti.clone(),
+            txn: txn.clone(),
+            scope: scope.clone(),
+            hops_left: token_hops_left,
+            pod_uid: req.agent_pod_uid,
+            cnf: req.agent_cnf,
+            act,
+            approval: None,
+        };
+
+        let working_kc: KeyCertificate = serde_json::from_slice(&self.working_cert.payload)
+            .map_err(|e| MintError::KeyManagement(e.to_string()))?;
+        if claims.iat < working_kc.not_before.as_secs()
+            || claims.exp.saturating_mul(1000) > working_kc.not_after.as_millis()
+        {
+            return Err(MintError::KeyManagement(
+                "the signing key's certificate does not cover the token".to_owned(),
+            ));
+        }
+        let key = self.uncertified_working_key()?;
+        let compact_jws = core_sign(&claims, &self.issuer_uri, &key)
+            .map_err(|e| MintError::KeyManagement(e.to_string()))?;
+
+        let scopes_wal = Scopes::new(req.requested_scopes)
             .map_err(|_| MintError::InvalidParameter("too many scopes"))?;
-        let (op_id, req_digest) = match req.operation_binding {
-            Some((o, d)) => (Some(o), Some(d)),
+        let (op_id, req_digest) = match &req.operation_binding {
+            Some((o, d)) => (Some(o.clone()), Some(*d)),
             None => (None, None),
         };
 
         let record = TxnRecord {
             txn: txn.clone(),
             sub: req.sub.clone(),
-            client_id: req.client_id.clone(),
+            client_id,
             session_started_at: req.session_started_at,
             state_isolation: isolation,
             high_assurance: req.high_assurance,
-            advisory_label: req.advisory_label.clone(),
+            advisory_label: req.advisory_label,
             started_at: now,
-            expires_at: now.plus(tree_ttl),
+            expires_at: tree.ends_at(),
             last_actor_pop_at: now,
             initial_hops,
             calls_minted: 1,
         };
-        self.txns.insert(txn.clone(), record);
-
-        let exp = now.plus(TOKEN_MAX_TTL).min(now.plus(tree_ttl));
-        let claims = DelegationClaims {
-            iss: self.issuer_uri.clone(),
-            sub: req.sub.clone(),
-            aud: target_uri.clone(),
+        let lineage = Lineage::new(jti.clone(), [(target_uri.clone(), scope)])
+            .map_err(|_| MintError::InvalidParameter("invalid initial lineage"))?;
+        let meta = IssuedTokenMeta {
+            actor_spiffe: agent.spiffe_id.clone(),
+            target_backend: req.target_backend,
             target_tool: req.target_tool,
-            client_id: req.client_id,
-            act: agent.spiffe_id.clone(),
-            pod_uid: req.agent_pod_uid,
-            cnf: req.agent_cnf,
             forwarder: None,
-            txn: txn.clone(),
-            jti: jti.clone(),
-            iat: now,
-            nbf: now,
-            exp,
-            scope: req.requested_scopes,
-            hops_left: token_hops_left,
-            state_isolation: isolation,
-            high_assurance: req.high_assurance,
-            renewal_window_started_at: Some(now),
-            advisory_label: req.advisory_label,
-            operation_id: op_id.clone(),
-            request_digest: req_digest,
-            session_started_at: req.session_started_at,
+            operation_binding: req.operation_binding,
+            window_anchor: now,
         };
-
-        let compact_jws = sign_delegation_jws(&claims, &self.working_key)
-            .map_err(|e| MintError::KeyManagement(e.to_string()))?;
 
         let mint_record = MintRecord {
             operation_id: op_id,
-            jti,
-            txn,
+            jti: jti.clone(),
+            txn: txn.clone(),
             node: self.service_spiffe.clone(),
             time: now,
             kind: MintKind::Exchange,
@@ -844,6 +1201,10 @@ impl TokenService {
             request_digest: req_digest,
         };
 
+        self.store.trees.insert(txn, (tree, Version(1), record));
+        self.store.lineages.insert(jti, (lineage, meta));
+        self.store.mint_log.push(mint_record.clone());
+
         Ok(MintedToken {
             compact_jws,
             claims,
@@ -851,21 +1212,15 @@ impl TokenService {
         })
     }
 
-    /// Performs an RFC 8693 on-behalf-of Token Exchange (`RMP-031`, `RMP-045`).
+    /// Performs an RFC 8693 on-behalf-of Token Exchange by delegating directly to
+    /// [`tatarus_token::mint`] (`RMP-031`, `RMP-045`).
     ///
-    /// Enforces:
-    /// 1. Subject token cryptographic signature + pinned `alg` + expiry (`verify_token_cryptography_and_profile`).
-    /// 2. **Confused-deputy defense (`RMP-045`):** The authenticated calling workload must
-    ///    be a registered **agent** whose own `resource_uri` equals `subject_claims.aud`! A token
-    ///    addressed to Backend X or Agent B can NEVER be exchanged by Agent A.
-    /// 3. **High-Assurance Mode (`RMP-031`):** A high-assurance exchange requires the direct actor on mTLS. An asserted gateway actor cannot satisfy this check.
-    /// 4. **Hop spending by Registry kind (`RMP-031`, `RMP-045`):** Calling an agentic target
-    ///    decrements `subject_claims.hops_left` by `1` (refusing when `0`); calling a non-agentic
-    ///    tool server spends `0` hops from the tree and emits `hops_left = 0` on the tool token.
-    /// 5. **State isolation (`RMP-045`)** and **Revocation (`REV-012..023`, `RMP-033`)**.
+    /// For [`ExchangeCaller::GatewayWithProof`], call [`TokenService::exchange_with_proof`] so
+    /// [`tatarus_exchange_proof::verify_and_consume`] authenticates and consumes the single-use
+    /// SVID nonce; passing `GatewayWithProof` to `exchange` without a replay authority fails closed.
     ///
     /// # Errors
-    /// Returns [`MintError`] on any authorization, isolation, hop, or revocation violation.
+    /// Returns [`MintError`] on any authorization, isolation, hop, proof, or revocation violation.
     pub fn exchange(
         &mut self,
         req: ExchangeRequest,
@@ -873,23 +1228,55 @@ impl TokenService {
         revocations: &RevocationSet,
         now: UnixMillis,
     ) -> Result<MintedToken, MintError> {
+        self.exchange_inner(req, roots, revocations, None, now)
+    }
+
+    /// Performs an RFC 8693 Token Exchange with [`tatarus_exchange_proof`] verification & single-use
+    /// nonce consumption for forwarded high-assurance or multi-hop gateway calls (`ADR 0006`, `RMP-031`).
+    ///
+    /// # Errors
+    /// Returns [`MintError`] on proof failure, replay, or any exchange/revocation refusal.
+    pub fn exchange_with_proof(
+        &mut self,
+        req: ExchangeRequest,
+        roots: &TrustRoots,
+        revocations: &RevocationSet,
+        identity_source: &IdentitySource,
+        replay_store: &impl ReplayStore,
+        now: UnixMillis,
+    ) -> Result<MintedToken, MintError> {
+        let proof_ctx: Option<(&IdentitySource, &dyn ReplayStoreAdapter)> =
+            Some((identity_source, &replay_store));
+        self.exchange_inner(req, roots, revocations, proof_ctx, now)
+    }
+
+    fn exchange_inner(
+        &mut self,
+        req: ExchangeRequest,
+        roots: &TrustRoots,
+        revocations: &RevocationSet,
+        proof_ctx: Option<(&IdentitySource, &dyn ReplayStoreAdapter)>,
+        now: UnixMillis,
+    ) -> Result<MintedToken, MintError> {
         if req.requested_scopes.is_empty() {
             return Err(MintError::InvalidParameter(
                 "requested_scopes must be non-empty",
             ));
         }
+        let requested_scope = scope_from_set(&req.requested_scopes)?;
 
-        let verified_subject = verify_token_cryptography_and_profile(
+        let verified_parent = verify_token_cryptography_and_profile(
             Some(&req.subject_token),
             &self.issuer_uri,
+            &self.service_spiffe,
             &self.published_certs,
             roots,
             now,
         )?;
-        let parent = verified_subject.claims();
+        let parent = verified_parent.claims();
 
-        let (peer, actor_peer, forwarder) = match &req.caller {
-            ExchangeCaller::Direct(peer) => (peer, peer, None),
+        let (egress_peer, actor_peer, forwarder, mut actor_proof) = match &req.caller {
+            ExchangeCaller::Direct(peer) => (peer, peer, None, ActorProof::AgentProven),
             ExchangeCaller::Gateway { peer, actor } => {
                 let gateway_pod = peer_pod(peer, now)?;
                 revocations.check_transport_peer(peer, gateway_pod)?;
@@ -898,78 +1285,128 @@ impl TokenService {
                         peer.spiffe_id().as_str().to_owned(),
                     ));
                 }
-                let forwarder = Forwarder {
-                    spiffe_id: peer.spiffe_id().clone(),
-                    pod_uid: gateway_pod.clone(),
+                (
+                    peer,
+                    actor,
+                    Some((peer.spiffe_id().clone(), gateway_pod.clone())),
+                    ActorProof::EndpointVouched,
+                )
+            }
+            ExchangeCaller::GatewayWithProof { peer, actor, proof } => {
+                let gateway_pod = peer_pod(peer, now)?;
+                revocations.check_transport_peer(peer, gateway_pod)?;
+                if !self.catalog.is_forwarding_gateway(peer.spiffe_id()) {
+                    return Err(MintError::UnregisteredEntry(
+                        peer.spiffe_id().as_str().to_owned(),
+                    ));
+                }
+                let Some((source, store)) = proof_ctx else {
+                    return Err(MintError::HighAssuranceRequiresFreshPop);
                 };
-                (peer, actor, Some(forwarder))
+                let actor_pod = peer_pod(actor, now)?;
+                let (_, _, target_uri_for_proof, _) = self
+                    .catalog
+                    .resolve_target(&req.target_backend)
+                    .ok_or_else(|| {
+                        MintError::UnregisteredEntry(req.target_backend.as_str().to_owned())
+                    })?;
+                let proof_req = ProofExchangeRequest::new(
+                    &target_uri_for_proof,
+                    &proof.method,
+                    &proof.body,
+                    &req.subject_token,
+                )
+                .map_err(|e: ProofError| MintError::InvalidActorProof(e.to_string()))?;
+                store
+                    .verify(
+                        source,
+                        actor.spiffe_id(),
+                        actor_pod,
+                        &proof.chain,
+                        &proof.compact_proof,
+                        &proof_req,
+                    )
+                    .map_err(|e| MintError::InvalidActorProof(e.to_string()))?;
+                (
+                    peer,
+                    actor,
+                    Some((peer.spiffe_id().clone(), gateway_pod.clone())),
+                    ActorProof::AgentProven,
+                )
             }
-        };
-        let actor = actor_peer.spiffe_id();
-        let actor_pod = peer_pod(actor_peer, now)?;
-        let direct_actor = forwarder.is_none();
-        // Caller MUST be a registered agent (non-agentic backends may NEVER delegate downstream!).
-        let Some(caller_agent) = self.catalog.agent_by_spiffe(actor).cloned() else {
-            if self.catalog.backend_by_name(&req.target_backend).is_some()
-                || self.catalog.is_edge_initiator(actor)
-            {
-                return Err(MintError::NonAgenticCaller(actor.clone()));
-            }
-            return Err(MintError::UnregisteredEntry(actor.as_str().to_owned()));
         };
 
-        // Confused-deputy defense: `parent.aud` MUST equal `caller_agent.resource_uri`!
-        let Some(caller_uri) = &caller_agent.resource_uri else {
-            return Err(MintError::ConfusedDeputy {
-                caller: actor.clone(),
-                token_aud: parent.aud.clone(),
-            });
+        let actor_spiffe = actor_peer.spiffe_id();
+        let actor_pod = peer_pod(actor_peer, now)?;
+        let _egress_pod = peer_pod(egress_peer, now)?;
+
+        // Non-agentic backends and edge initiators may NEVER exchange downstream tokens (`DEL-080`).
+        let Some(caller_agent) = self.catalog.agent_by_spiffe(actor_spiffe).cloned() else {
+            if self
+                .catalog
+                .backends()
+                .any(|b| &b.spiffe_id == actor_spiffe)
+                || self.catalog.is_edge_initiator(actor_spiffe)
+            {
+                return Err(MintError::NonAgenticCaller(actor_spiffe.clone()));
+            }
+            return Err(MintError::UnregisteredEntry(
+                actor_spiffe.as_str().to_owned(),
+            ));
         };
-        if &parent.aud != caller_uri {
+
+        let audience_spiffe = self.catalog.spiffe_by_uri(&parent.aud).cloned();
+        if audience_spiffe.as_ref() != Some(actor_spiffe) {
             return Err(MintError::ConfusedDeputy {
-                caller: actor.clone(),
+                caller: actor_spiffe.clone(),
                 token_aud: parent.aud.clone(),
             });
         }
 
-        // When exchanging a self-addressed actor credential, this same actor was also the sender.
-        if &parent.act == actor
-            && parent.forwarder.is_none()
+        let parent_meta = self
+            .store
+            .lineages
+            .get(&parent.jti)
+            .map(|(_, m)| m.clone())
+            .ok_or(MintError::TreeExpiredOrExhausted)?;
+
+        // When an entry/self-delegated actor exchanges a token already bound to itself, its live
+        // mTLS pod and certificate must match the sender-constraint bound in `parent` (`RMP-029`).
+        if forwarder.is_none()
+            && parent_meta.forwarder.is_none()
+            && &parent_meta.actor_spiffe == actor_spiffe
             && (actor_pod != &parent.pod_uid
-                || *actor_peer.certificate_thumbprint() != parent.cnf.x5t_s256)
+                || Confirmation::SvidThumbprint(*actor_peer.certificate_thumbprint()) != parent.cnf)
         {
             return Err(MintError::InvalidSubjectToken(
                 ResourceVerifyError::SenderConstraintMismatch,
             ));
         }
 
-        // Look up live `TxnRecord` (`RMP-031`).
-        let txn_snapshot = self
-            .txns
+        let (_, _, txn_snapshot) = self
+            .store
+            .trees
             .get(&parent.txn)
-            .ok_or(MintError::TreeExpiredOrExhausted)?
-            .clone();
-        if now >= txn_snapshot.expires_at || txn_snapshot.calls_minted >= CALLS_PER_TREE {
+            .cloned()
+            .ok_or(MintError::TreeExpiredOrExhausted)?;
+        if txn_snapshot.calls_minted >= CALLS_PER_TREE || now >= txn_snapshot.expires_at {
             return Err(MintError::TreeExpiredOrExhausted);
         }
-        if parent.sub != txn_snapshot.sub
-            || parent.client_id != txn_snapshot.client_id
-            || parent.session_started_at != txn_snapshot.session_started_at
-            || parent.advisory_label != txn_snapshot.advisory_label
-        {
-            return Err(MintError::InvalidParameter(
-                "subject token metadata conflicts with delegation tree record",
-            ));
-        }
 
-        let effective_high_assurance = parent.high_assurance || txn_snapshot.high_assurance;
-        if !direct_actor
-            && (effective_high_assurance || req.operation_binding.is_some() || &parent.act != actor)
-        {
+        let effective_high_assurance =
+            txn_snapshot.high_assurance || req.operation_binding.is_some();
+        if actor_proof == ActorProof::EndpointVouched && effective_high_assurance {
             return Err(MintError::HighAssuranceRequiresFreshPop);
         }
+        // Derive proof freshness from the actor's SVID validity window: an expired or future-skewed
+        // SVID was already rejected by `peer_pod`, and an EndpointVouched gateway call beyond the
+        // branch's 15-minute `window_anchor` is refused.
+        if actor_proof == ActorProof::EndpointVouched
+            && now.since(parent_meta.window_anchor) > RENEWAL_WINDOW
+        {
+            return Err(MintError::RenewalWindowExpired);
+        }
 
-        // Resolve target and check caller's explicit outbound grant!
         let (target_ns, target_spiffe, target_uri, target_is_agentic) = self
             .catalog
             .resolve_target(&req.target_backend)
@@ -992,133 +1429,144 @@ impl TokenService {
                 target: req.target_backend,
             });
         }
-
-        // Hop spending by Registry kind (`RMP-031`, `RMP-045`):
-        let child_hops_left = if target_is_agentic {
-            parent
-                .hops_left
-                .checked_sub(1)
-                .ok_or(MintError::HopBudgetExhausted)?
-        } else {
-            // Non-agentic tool server: allowed even when `parent.hops_left == 0`, and child gets `0`!
-            0
-        };
-
-        let merged_isolation = parent
-            .state_isolation
-            .max(caller_agent.effective_isolation());
+        let policy_max = scope_from_set(allowed_scopes)?;
 
         revocations.check(&RevocationQuery {
             txn: &parent.txn,
             sub: &parent.sub,
-            session_started_at: parent.session_started_at,
-            actor_spiffe: actor,
+            session_started_at: txn_snapshot.session_started_at,
+            actor_spiffe,
             actor_ns: &caller_agent.namespace,
             actor_pod,
             target_backend: &req.target_backend,
             target_spiffe: &target_spiffe,
             target_ns: &target_ns,
             target_tool: req.target_tool.as_ref(),
-            advisory_label: parent.advisory_label.as_deref(),
+            advisory_label: txn_snapshot.advisory_label.as_deref(),
         })?;
 
+        let caller_isolation = caller_agent.effective_isolation();
         self.enforce_pod_state_isolation(
-            actor,
+            actor_spiffe,
             actor_pod,
-            caller_agent.effective_isolation(),
+            caller_isolation,
             &parent.txn,
             &parent.sub,
         )?;
+        let merged_isolation = txn_snapshot.state_isolation.max(caller_isolation);
 
-        let scopes_wal = Scopes::new(req.requested_scopes.clone())
-            .map_err(|_| MintError::InvalidParameter("too many scopes"))?;
-        let jti = Jti::from_random(random_array::<16>()?);
-        let (op_id, req_digest) = match req.operation_binding {
-            Some((o, d)) => (Some(o), Some(d)),
-            None => (None, None),
+        // If `parent` already had `act.is_some()` (e.g., `mint_root` minted `planner -> specialist`),
+        // `tatarus_token::exchange` requires `ActorProof::AgentProven` on multi-hop delegations; keep
+        // `actor_proof` exact so `tatarus_token::mint` enforces that invariant natively.
+        let _ = &mut actor_proof;
+
+        let callee_kind = if self.catalog.agent_by_name(&req.target_backend).is_some() {
+            CalleeKind::Agent
+        } else {
+            CalleeKind::tool_server(Some(target_is_agentic))
         };
 
-        // Update `TxnRecord`.
-        if let Some(rec) = self.txns.get_mut(&parent.txn) {
-            rec.calls_minted = rec.calls_minted.saturating_add(1);
-            rec.state_isolation = rec.state_isolation.max(merged_isolation);
-            if direct_actor {
-                rec.last_actor_pop_at = now;
-            }
-        }
-
-        let exp = now.plus(TOKEN_MAX_TTL).min(txn_snapshot.expires_at);
-        let claims = DelegationClaims {
-            iss: self.issuer_uri.clone(),
-            sub: parent.sub.clone(),
-            aud: target_uri.clone(),
-            target_tool: req.target_tool,
-            client_id: parent.client_id.clone(),
-            act: actor.clone(),
+        let core_caller = CoreCaller {
+            spiffe_id: actor_spiffe.clone(),
+            entry: Some(caller_agent.name),
             pod_uid: actor_pod.clone(),
-            cnf: SenderConfirmation {
-                x5t_s256: *peer.certificate_thumbprint(),
-                jkt: None,
-            },
-            forwarder,
-            txn: parent.txn.clone(),
-            jti: jti.clone(),
-            iat: now,
-            nbf: now,
-            exp,
-            scope: req.requested_scopes,
-            hops_left: child_hops_left,
-            state_isolation: merged_isolation,
+            key: Some(Confirmation::SvidThumbprint(
+                *egress_peer.certificate_thumbprint(),
+            )),
+            proof: actor_proof,
+        };
+        let core_target = CoreTarget {
+            resource: target_uri.clone(),
+            kind: callee_kind,
+            policy_max,
+            destructive: BTreeSet::new(),
             high_assurance: effective_high_assurance,
-            renewal_window_started_at: Some(if direct_actor {
-                now
-            } else {
-                parent
-                    .renewal_window_started_at
-                    .unwrap_or(txn_snapshot.started_at)
-            }),
-            advisory_label: parent.advisory_label.clone(),
-            operation_id: op_id.clone(),
-            request_digest: req_digest,
-            session_started_at: parent.session_started_at,
+            external_sink: false,
+        };
+        let core_req = CoreExchangeRequest {
+            resources: vec![target_uri.as_str().to_owned()],
+            scope: Some(requested_scope.to_claim()),
+            lifetime: None,
+        };
+        let limits: [Limit; 0] = [];
+        let inputs = MintInputs {
+            issuer: &self.issuer_uri,
+            caller: &core_caller,
+            audience_identity: audience_spiffe.as_ref(),
+            target: Some(&core_target),
+            taint: TaintView::Known(TaintFlags::default()),
+            revoked: false,
+            limits: &limits,
+            spend: None::<Spend<'_>>,
         };
 
-        let compact_jws = sign_delegation_jws(&claims, &self.working_key)
-            .map_err(|e| MintError::KeyManagement(e.to_string()))?;
+        let certified_working = verify_key_certificate(
+            &self.working_cert,
+            roots,
+            WorkingKeyClass::TokenSigning,
+            now,
+        )
+        .map_err(|e| MintError::KeyManagement(e.to_string()))?;
+        let working_key =
+            WorkingKey::certified(&self.working_key, &certified_working, &self.service_spiffe)
+                .map_err(|e| MintError::KeyManagement(e.to_string()))?;
 
-        let mint_record = MintRecord {
-            operation_id: op_id,
-            jti,
-            txn: parent.txn.clone(),
-            node: self.service_spiffe.clone(),
-            time: now,
-            kind: MintKind::Exchange,
-            sub: parent.sub.clone(),
-            actor: actor.clone(),
-            audience: target_uri,
-            scope: scopes_wal,
-            hops_left: child_hops_left,
-            approval_h: None,
-            request_digest: req_digest,
+        let next_window_anchor = if actor_proof == ActorProof::AgentProven {
+            now
+        } else {
+            parent_meta.window_anchor
         };
+        let pending_meta = IssuedTokenMeta {
+            actor_spiffe: actor_spiffe.clone(),
+            target_backend: req.target_backend,
+            target_tool: req.target_tool,
+            forwarder,
+            operation_binding: req.operation_binding,
+            window_anchor: next_window_anchor,
+        };
+        let direct_pop = (actor_proof == ActorProof::AgentProven).then_some(now);
+
+        let mut session = ActiveMintSession {
+            store: &mut self.store,
+            service_spiffe: &self.service_spiffe,
+            pending_meta,
+            merged_isolation,
+            direct_actor_pop_at: direct_pop,
+            recorded: None,
+        };
+
+        let issued = core_mint(
+            &verified_parent,
+            &core_req,
+            &inputs,
+            &working_key,
+            &mut session,
+            now,
+        )
+        .map_err(map_core_mint_error)?;
+
+        let mint_record = session
+            .recorded
+            .ok_or(MintError::InvalidParameter("missing recorded mint entry"))?;
 
         Ok(MintedToken {
-            compact_jws,
-            claims,
+            compact_jws: issued.token,
+            claims: issued.claims,
             mint_record,
         })
     }
 
-    /// Renews a token inside its delegation tree's 15-minute [`RENEWAL_WINDOW`] (`RMP-031`, `REV-013`).
+    /// Renews a live compact token within its delegation tree's 15-minute [`RENEWAL_WINDOW`]
+    /// (`RMP-031`, `REV-013`).
     ///
-    /// - In High-Assurance Mode (`high_assurance == true`), a direct actor with the signed pod and certificate binding is required.
-    /// - In Standard Mode, an authorized edge/PEP (`is_edge_initiator`) may renew while
-    ///   `now.since(token.renewal_window_started_at) <= RENEWAL_WINDOW` (`15 min`); past 15 minutes without
-    ///   direct actor authentication, renewal is refused with [`MintError::RenewalWindowExpired`]!
+    /// - Cryptographically verifies `req.current_token` via [`tatarus_token::verify`].
+    /// - Preserves the bound `target_tool` selector and forwarding-gateway binding (`ADR 0006`).
+    /// - Requires direct actor mTLS authentication when `high_assurance == true` or after the
+    ///   15-minute [`RENEWAL_WINDOW`] has elapsed.
     ///
     /// # Errors
-    /// Returns [`MintError`] if the tree expired, the 15-minute renewal window elapsed, `high_assurance`
-    /// lacks fresh PoP, or any selector in `revocations` matches (`REV-013`).
+    /// Returns [`MintError`] on invalid/expired compact token, expired tree/call budget, elapsed
+    /// 15-minute renewal window, missing PoP in high-assurance mode, or active revocation.
     pub fn renew(
         &mut self,
         req: RenewalRequest,
@@ -1129,36 +1577,51 @@ impl TokenService {
         let verified = verify_token_cryptography_and_profile(
             Some(&req.current_token),
             &self.issuer_uri,
+            &self.service_spiffe,
             &self.published_certs,
             roots,
             now,
         )?;
         let prev = verified.claims().clone();
+
+        let (prev_lineage, prev_meta) = self
+            .store
+            .lineages
+            .get(&prev.jti)
+            .cloned()
+            .ok_or(MintError::TreeExpiredOrExhausted)?;
+
         let actor_agent = self
             .catalog
-            .agent_by_spiffe(&prev.act)
-            .ok_or_else(|| MintError::UnregisteredEntry(prev.act.as_str().to_owned()))?
+            .agent_by_spiffe(&prev_meta.actor_spiffe)
+            .ok_or_else(|| {
+                MintError::UnregisteredEntry(prev_meta.actor_spiffe.as_str().to_owned())
+            })?
             .clone();
 
         let caller = &req.caller;
         let pod = peer_pod(caller, now)?;
         revocations.check_transport_peer(caller, pod)?;
-        let is_actor_itself = caller.spiffe_id() == &prev.act && prev.forwarder.is_none();
+
+        let is_actor_itself =
+            caller.spiffe_id() == &prev_meta.actor_spiffe && prev_meta.forwarder.is_none();
         let is_edge = self.catalog.is_edge_initiator(caller.spiffe_id());
         let is_forwarder =
-            prev.forwarder.is_some() && self.catalog.is_forwarding_gateway(caller.spiffe_id());
+            prev_meta.forwarder.is_some() && self.catalog.is_forwarding_gateway(caller.spiffe_id());
+
         if is_actor_itself
-            && (pod != &prev.pod_uid || *caller.certificate_thumbprint() != prev.cnf.x5t_s256)
+            && (pod != &prev.pod_uid
+                || Confirmation::SvidThumbprint(*caller.certificate_thumbprint()) != prev.cnf)
         {
             return Err(MintError::InvalidSubjectToken(
                 ResourceVerifyError::SenderConstraintMismatch,
             ));
         }
-        if let Some(forwarder) = &prev.forwarder
+        if let Some((fwd_spiffe, fwd_pod)) = &prev_meta.forwarder
             && (!is_forwarder
-                || caller.spiffe_id() != &forwarder.spiffe_id
-                || pod != &forwarder.pod_uid
-                || *caller.certificate_thumbprint() != prev.cnf.x5t_s256)
+                || caller.spiffe_id() != fwd_spiffe
+                || pod != fwd_pod
+                || Confirmation::SvidThumbprint(*caller.certificate_thumbprint()) != prev.cnf)
         {
             return Err(MintError::InvalidSubjectToken(
                 ResourceVerifyError::SenderConstraintMismatch,
@@ -1171,149 +1634,157 @@ impl TokenService {
             });
         }
 
-        let (target_ns, target_spiffe, target_uri, target_is_agentic) = self
+        let (target_ns, target_spiffe, target_uri, _) = self
             .catalog
             .resolve_target(&req.target_backend)
             .ok_or_else(|| MintError::UnregisteredEntry(req.target_backend.as_str().to_owned()))?;
-        if target_uri != prev.aud {
+        if target_uri != prev.aud || req.target_backend != prev_meta.target_backend {
             return Err(MintError::InvalidParameter(
-                "target_backend URI mismatch on renewal",
+                "target_backend mismatch on renewal",
             ));
-        }
-        let allowed_scopes = actor_agent
-            .allowed_targets
-            .get(&req.target_backend)
-            .ok_or_else(|| MintError::UnauthorizedScopes {
-                agent: actor_agent.name.clone(),
-                target: req.target_backend.clone(),
-            })?;
-        if prev.scope.is_empty() || !prev.scope.iter().all(|s| allowed_scopes.contains(s)) {
-            return Err(MintError::UnauthorizedScopes {
-                agent: actor_agent.name.clone(),
-                target: req.target_backend.clone(),
-            });
         }
 
-        let txn_rec = self
-            .txns
+        let is_self_entry = prev.act.is_none() && req.target_backend == actor_agent.name;
+        if !is_self_entry {
+            let allowed_scopes = actor_agent
+                .allowed_targets
+                .get(&req.target_backend)
+                .ok_or_else(|| MintError::UnauthorizedScopes {
+                    agent: actor_agent.name.clone(),
+                    target: req.target_backend.clone(),
+                })?;
+            if !prev.scope.names().all(|s| allowed_scopes.contains(s)) {
+                return Err(MintError::UnauthorizedScopes {
+                    agent: actor_agent.name,
+                    target: req.target_backend,
+                });
+            }
+        }
+
+        let (tree_snapshot, _, txn_rec) = self
+            .store
+            .trees
             .get(&prev.txn)
-            .ok_or(MintError::TreeExpiredOrExhausted)?
-            .clone();
-        if now >= txn_rec.expires_at || txn_rec.calls_minted >= CALLS_PER_TREE {
+            .cloned()
+            .ok_or(MintError::TreeExpiredOrExhausted)?;
+        if !tree_snapshot.is_live(now) || txn_rec.calls_minted >= CALLS_PER_TREE {
             return Err(MintError::TreeExpiredOrExhausted);
         }
-        if prev.sub != txn_rec.sub
-            || prev.client_id != txn_rec.client_id
-            || prev.session_started_at != txn_rec.session_started_at
-            || prev.advisory_label != txn_rec.advisory_label
-        {
-            return Err(MintError::InvalidParameter(
-                "renewal claims conflict with delegation tree record",
-            ));
-        }
-        if prev.hops_left > txn_rec.initial_hops.min(HOPS_CEILING)
-            || (!target_is_agentic && prev.hops_left != 0)
-        {
-            return Err(MintError::HopBudgetExhausted);
-        }
+
         let actor_isolation = actor_agent.effective_isolation();
-        if prev.state_isolation < actor_isolation || prev.state_isolation > txn_rec.state_isolation
-        {
-            return Err(MintError::StateIsolationViolation {
-                isolation: actor_isolation.max(txn_rec.state_isolation),
-                pod_uid: prev.pod_uid,
-            });
-        }
         self.enforce_pod_state_isolation(
-            &prev.act,
+            &prev_meta.actor_spiffe,
             &prev.pod_uid,
             actor_isolation,
             &prev.txn,
             &prev.sub,
         )?;
 
-        let high_assurance = prev.high_assurance || txn_rec.high_assurance;
-        if high_assurance && !is_actor_itself {
+        if txn_rec.high_assurance && !is_actor_itself {
             return Err(MintError::HighAssuranceRequiresFreshPop);
         }
-
-        // An actor proving its identity on a sibling branch must not extend this token's window.
-        // Older credentials carry no window anchor, so only the original tree window is available.
-        let window_start = prev.renewal_window_started_at.unwrap_or(txn_rec.started_at);
-        if !is_actor_itself && now.since(window_start) > RENEWAL_WINDOW {
+        if !is_actor_itself && now.since(prev_meta.window_anchor) > RENEWAL_WINDOW {
             return Err(MintError::RenewalWindowExpired);
         }
 
+        // Preserve `prev_meta.target_tool` so tool-level revocations apply on every renewal!
         revocations.check(&RevocationQuery {
             txn: &prev.txn,
             sub: &prev.sub,
-            session_started_at: prev.session_started_at,
-            actor_spiffe: &prev.act,
+            session_started_at: txn_rec.session_started_at,
+            actor_spiffe: &prev_meta.actor_spiffe,
             actor_ns: &actor_agent.namespace,
             actor_pod: &prev.pod_uid,
             target_backend: &req.target_backend,
             target_spiffe: &target_spiffe,
             target_ns: &target_ns,
-            target_tool: prev.target_tool.as_ref(),
-            advisory_label: prev.advisory_label.as_deref(),
+            target_tool: prev_meta.target_tool.as_ref(),
+            advisory_label: txn_rec.advisory_label.as_deref(),
         })?;
 
-        let scopes_wal = Scopes::new(prev.scope.clone())
-            .map_err(|_| MintError::InvalidParameter("too many scopes"))?;
-        let jti = Jti::from_random(random_array::<16>()?);
-
-        if let Some(rec) = self.txns.get_mut(&prev.txn) {
-            rec.calls_minted = rec.calls_minted.saturating_add(1);
-            if is_actor_itself {
-                rec.last_actor_pop_at = now;
-            }
+        let iat = now.as_secs();
+        let exp = now
+            .plus(TOKEN_MAX_TTL)
+            .min(tree_snapshot.ends_at())
+            .as_secs();
+        if UnixMillis::from_secs(exp).since(now) < MIN_TOKEN_LIFETIME {
+            return Err(MintError::TreeExpiredOrExhausted);
         }
 
-        let exp = now.plus(TOKEN_MAX_TTL).min(txn_rec.expires_at);
+        let jti = Jti::from_random(random_array::<16>()?);
         let claims = DelegationClaims {
             iss: self.issuer_uri.clone(),
             sub: prev.sub.clone(),
-            aud: prev.aud.clone(),
-            target_tool: prev.target_tool,
             client_id: prev.client_id,
-            act: prev.act.clone(),
+            aud: prev.aud.clone(),
+            iat,
+            exp,
+            jti: jti.clone(),
+            txn: prev.txn.clone(),
+            scope: prev.scope.clone(),
+            hops_left: prev.hops_left,
             pod_uid: prev.pod_uid,
             cnf: prev.cnf,
-            forwarder: prev.forwarder,
-            txn: prev.txn.clone(),
-            jti: jti.clone(),
-            iat: now,
-            nbf: now,
-            exp,
-            scope: prev.scope,
-            hops_left: prev.hops_left,
-            state_isolation: prev.state_isolation.max(txn_rec.state_isolation),
-            high_assurance,
-            renewal_window_started_at: Some(if is_actor_itself { now } else { window_start }),
-            advisory_label: prev.advisory_label,
-            operation_id: prev.operation_id.clone(),
-            request_digest: prev.request_digest,
-            session_started_at: prev.session_started_at,
+            act: prev.act,
+            approval: prev.approval,
         };
 
-        let compact_jws = sign_delegation_jws(&claims, &self.working_key)
+        let working_key = self.active_working_key(roots, now)?;
+        let compact_jws = core_sign(&claims, &self.issuer_uri, &working_key)
             .map_err(|e| MintError::KeyManagement(e.to_string()))?;
 
+        let scope_set: BTreeSet<ScopeName> = claims.scope.names().cloned().collect();
+        let scopes_wal =
+            Scopes::new(scope_set).map_err(|_| MintError::InvalidParameter("too many scopes"))?;
+        let (op_id, req_digest) = match &prev_meta.operation_binding {
+            Some((o, d)) => (Some(o.clone()), Some(*d)),
+            None => (None, None),
+        };
+
+        if let Some((_, ver, rec)) = self.store.trees.get_mut(&prev.txn) {
+            *ver = Version(ver.0.saturating_add(1));
+            rec.calls_minted = rec.calls_minted.saturating_add(1);
+            rec.state_isolation = rec.state_isolation.max(actor_isolation);
+            if is_actor_itself {
+                rec.last_actor_pop_at = rec.last_actor_pop_at.max(now);
+            }
+        }
+
+        let next_meta = IssuedTokenMeta {
+            window_anchor: if is_actor_itself {
+                now
+            } else {
+                prev_meta.window_anchor
+            },
+            ..prev_meta
+        };
+        let mut next_entries: BTreeMap<ResourceUri, Scope> = prev_lineage
+            .entries()
+            .map(|(u, s)| (u.clone(), s.clone()))
+            .collect();
+        next_entries.insert(claims.aud.clone(), claims.scope.clone());
+        let next_lineage = Lineage::new(jti.clone(), next_entries)
+            .map_err(|_| MintError::InvalidParameter("lineage capacity exceeded"))?;
+        self.store
+            .lineages
+            .insert(jti.clone(), (next_lineage, next_meta));
+
         let mint_record = MintRecord {
-            operation_id: prev.operation_id,
+            operation_id: op_id,
             jti,
             txn: prev.txn,
             node: self.service_spiffe.clone(),
             time: now,
             kind: MintKind::Renewal,
             sub: prev.sub,
-            actor: prev.act,
+            actor: actor_agent.spiffe_id,
             audience: prev.aud,
             scope: scopes_wal,
             hops_left: prev.hops_left,
-            approval_h: None,
-            request_digest: prev.request_digest,
+            approval_h: prev.approval,
+            request_digest: req_digest,
         };
+        self.store.mint_log.push(mint_record.clone());
 
         Ok(MintedToken {
             compact_jws,
@@ -1323,99 +1794,197 @@ impl TokenService {
     }
 }
 
-/// Measured latency and cryptographic-operation comparison between Standard Mode and
-/// High-Assurance Mode (`RMP-047`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HighAssuranceCostSample {
-    /// Number of iterations measured per mode.
-    pub iterations: u32,
-    /// Mean wall-clock microseconds per renewal/hop in Standard Mode (PEP-cached renewal inside 15m window).
-    pub standard_mean_micros: u64,
-    /// Mean wall-clock microseconds per renewal/hop in High-Assurance Mode (fresh Ed25519 actor PoP + JWS verification + MintRecord canonicalization).
-    pub high_assurance_mean_micros: u64,
-    /// Token JWS operations per standard renewal (verify the input and sign the output).
-    /// Certificate validation is common to both modes and counted separately from token operations.
-    pub standard_crypto_ops_per_hop: u8,
-    /// Token JWS operations plus the synthetic actor signature and verification per benchmark renewal.
-    pub high_assurance_crypto_ops_per_hop: u8,
+trait ReplayStoreAdapter {
+    fn verify(
+        &self,
+        source: &IdentitySource,
+        actor: &SpiffeId,
+        pod: &PodUid,
+        chain: &[CertificateDer<'_>],
+        compact: &str,
+        request: &ProofExchangeRequest<'_>,
+    ) -> Result<(), ProofError>;
 }
 
-/// The `peers` argument supplies the edge and actor authenticated for the standard and direct renewals.
-/// Runs a reproducible local benchmark comparing `iterations` renewals in Standard Mode vs
-/// High-Assurance Mode (including fresh Ed25519 actor proof-of-possession signature verification
-/// and canonical [`MintRecord`] serialization) to back `RMP-047`.
+impl<S: ReplayStore> ReplayStoreAdapter for &S {
+    fn verify(
+        &self,
+        source: &IdentitySource,
+        actor: &SpiffeId,
+        pod: &PodUid,
+        chain: &[CertificateDer<'_>],
+        compact: &str,
+        request: &ProofExchangeRequest<'_>,
+    ) -> Result<(), ProofError> {
+        verify_and_consume(source, actor, pod, chain, compact, request, *self)
+    }
+}
+
+fn scope_from_set(scopes: &BTreeSet<ScopeName>) -> Result<Scope, MintError> {
+    Scope::from_names(scopes.iter().cloned())
+        .map_err(|_| MintError::InvalidParameter("invalid scope set"))
+}
+
+fn map_tree_error(err: TreeError) -> MintError {
+    match err {
+        TreeError::HopBudgetTooHigh => MintError::HopBudgetExhausted,
+        TreeError::LifetimeOutOfRange
+        | TreeError::CallBudgetOutOfRange
+        | TreeError::SessionEnded => MintError::TreeExpiredOrExhausted,
+        TreeError::NoTargets
+        | TreeError::TooManyTargets
+        | TreeError::SessionRequired
+        | TreeError::WouldWiden => {
+            MintError::InvalidParameter("invalid delegation tree specification")
+        }
+    }
+}
+
+fn map_core_mint_error(err: CoreMintError) -> MintError {
+    match err {
+        CoreMintError::Refused(ExchangeError::HopBudgetExhausted) => MintError::HopBudgetExhausted,
+        CoreMintError::Refused(ExchangeError::AgentProofRequired) => {
+            MintError::HighAssuranceRequiresFreshPop
+        }
+        CoreMintError::Refused(
+            ExchangeError::TreeEnded
+            | ExchangeError::CallBudgetExhausted
+            | ExchangeError::ParentExpired,
+        ) => MintError::TreeExpiredOrExhausted,
+        other @ (CoreMintError::Refused(_)
+        | CoreMintError::OverLimit(_)
+        | CoreMintError::Unreservable
+        | CoreMintError::OperationReused
+        | CoreMintError::NoIntent
+        | CoreMintError::IntentMismatch(_)
+        | CoreMintError::TotalsNotServing
+        | CoreMintError::Unavailable(_)
+        | CoreMintError::TreeMissing
+        | CoreMintError::LineageMissing
+        | CoreMintError::Contended
+        | CoreMintError::JtiTaken
+        | CoreMintError::KeyUnavailable(_)
+        | CoreMintError::Unsignable(_)) => MintError::CoreMint(other),
+    }
+}
+
+/// Measured timing sample comparing Standard Mode vs High-Assurance Mode (`RMP-047`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HighAssuranceCostSample {
+    /// Iterations measured per mode.
+    pub iterations: u32,
+    /// Asymmetric signature/verify operations per hop in Standard Mode (verify parent + sign child = 2).
+    pub standard_crypto_ops_per_hop: u8,
+    /// Asymmetric signature/verify operations per hop in High-Assurance Mode (actor PoP sign/verify + verify parent + sign child = 4).
+    pub high_assurance_crypto_ops_per_hop: u8,
+    /// Median nanoseconds per renewal in Standard Mode (edge-vouched within 15m window).
+    pub standard_median_ns: u64,
+    /// 99th-percentile nanoseconds per renewal in Standard Mode.
+    pub standard_p99_ns: u64,
+    /// Median nanoseconds per renewal in High-Assurance Mode (fresh ES256 actor challenge + WAL record serialization).
+    pub high_assurance_median_ns: u64,
+    /// 99th-percentile nanoseconds per renewal in High-Assurance Mode.
+    pub high_assurance_p99_ns: u64,
+}
+
+/// Executes an in-process cryptographic microbenchmark comparing `iterations` renewals in
+/// Standard Mode vs High-Assurance Mode (`RMP-047`).
 ///
 /// # Errors
-/// Returns [`MintError`] if setup or renewal fails.
+/// Returns [`MintError`] if benchmark fixture setup or renewal fails.
 pub fn measure_assurance_cost(
-    service: &mut TokenService,
-    seed_root_req: RootMintRequest,
+    svc: &mut TokenService,
+    base_request: RootMintRequest,
     roots: &TrustRoots,
     peers: (&PeerIdentity, &PeerIdentity),
     revocations: &RevocationSet,
     now: UnixMillis,
     iterations: u32,
 ) -> Result<HighAssuranceCostSample, MintError> {
-    let rounds = iterations.clamp(1, 150);
-    let (edge, actor) = peers;
-    let target_backend = seed_root_req.target_backend.clone();
+    let (edge_peer, actor_peer) = peers;
+    let count = iterations.clamp(1, CALLS_PER_TREE.saturating_sub(2));
+    let target_backend = base_request.target_backend.clone();
 
-    let mut std_req = seed_root_req.clone();
+    let mut std_req = base_request.clone();
     std_req.high_assurance = false;
-    let std_root = service.mint_root(std_req, revocations, now)?;
+    let std_root = svc.mint_root(std_req, revocations, now)?;
 
-    let start_std = Instant::now();
-    for _ in 0..rounds {
-        let _ = service.renew(
+    let mut std_samples = Vec::with_capacity(count as usize);
+    let mut current_std = std_root.compact_jws;
+    for _ in 0..count {
+        let t0 = Instant::now();
+        let renewed = svc.renew(
             RenewalRequest {
-                current_token: std_root.compact_jws.clone(),
+                current_token: current_std,
                 target_backend: target_backend.clone(),
-                caller: edge.clone(),
+                caller: edge_peer.clone(),
             },
             roots,
             revocations,
-            now.plus(Duration::from_secs(30)),
+            now,
         )?;
+        std_samples.push(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        current_std = renewed.compact_jws;
     }
-    let std_elapsed_us = u64::try_from(start_std.elapsed().as_micros()).unwrap_or(u64::MAX);
 
-    let mut ha_req = seed_root_req;
+    let mut ha_req = base_request;
     ha_req.high_assurance = true;
-    let ha_root = service.mint_root(ha_req, revocations, now)?;
-    let actor_pop_key = SigningKey::generate(SignatureAlgorithm::Ed25519)
-        .map_err(|e| MintError::KeyManagement(e.to_string()))?;
-    let actor_pub = actor_pop_key.public_key();
+    ha_req.agent_pod_uid = peer_pod(actor_peer, now)?.clone();
+    ha_req.agent_cnf = Confirmation::SvidThumbprint(*actor_peer.certificate_thumbprint());
+    let ha_root = svc.mint_root(ha_req, revocations, now)?;
 
-    let start_ha = Instant::now();
-    for i in 0..rounds {
-        let challenge = format!("ha-pop-{i}");
-        let sig = actor_pop_key
-            .sign(challenge.as_bytes())
+    let ephemeral_actor_key = SigningKey::generate(SignatureAlgorithm::Es256)
+        .map_err(|e| MintError::KeyManagement(e.to_string()))?;
+    let ephemeral_actor_pub = ephemeral_actor_key.public_key();
+
+    let mut ha_samples = Vec::with_capacity(count as usize);
+    let mut current_ha = ha_root.compact_jws;
+    for i in 0..count {
+        let t0 = Instant::now();
+        let challenge = i.to_be_bytes();
+        let sig = tatarus_crypto::Signer::sign(&ephemeral_actor_key, &challenge)
             .map_err(|e| MintError::KeyManagement(e.to_string()))?;
-        actor_pub
-            .verify(challenge.as_bytes(), &sig)
+        ephemeral_actor_pub
+            .verify(&challenge, &sig)
             .map_err(|e| MintError::KeyManagement(e.to_string()))?;
-        let renewed = service.renew(
+        let renewed = svc.renew(
             RenewalRequest {
-                current_token: ha_root.compact_jws.clone(),
+                current_token: current_ha,
                 target_backend: target_backend.clone(),
-                caller: actor.clone(),
+                caller: actor_peer.clone(),
             },
             roots,
             revocations,
-            now.plus(Duration::from_secs(30)),
+            now,
         )?;
-        let _ = tatarus_canon::canonical_bytes_of(&renewed.mint_record)
-            .map_err(|e| MintError::KeyManagement(e.to_string()))?;
+        let _wal_bytes = tatarus_canon::canonical_bytes_of(&renewed.mint_record)
+            .map_err(|_| MintError::InvalidParameter("mint record encoding failed"))?;
+        ha_samples.push(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        current_ha = renewed.compact_jws;
     }
-    let ha_elapsed_us = u64::try_from(start_ha.elapsed().as_micros()).unwrap_or(u64::MAX);
 
-    let denom = u64::from(rounds);
+    std_samples.sort_unstable();
+    ha_samples.sort_unstable();
     Ok(HighAssuranceCostSample {
-        iterations: rounds,
-        standard_mean_micros: std_elapsed_us.checked_div(denom).unwrap_or(0),
-        high_assurance_mean_micros: ha_elapsed_us.checked_div(denom).unwrap_or(0),
+        iterations: count,
         standard_crypto_ops_per_hop: 2,
         high_assurance_crypto_ops_per_hop: 4,
+        standard_median_ns: percentile(&std_samples, 50),
+        standard_p99_ns: percentile(&std_samples, 99),
+        high_assurance_median_ns: percentile(&ha_samples, 50),
+        high_assurance_p99_ns: percentile(&ha_samples, 99),
     })
+}
+
+fn percentile(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = sorted
+        .len()
+        .saturating_mul(pct)
+        .div_ceil(100)
+        .saturating_sub(1)
+        .min(sorted.len().saturating_sub(1));
+    sorted.get(idx).copied().unwrap_or(0)
 }

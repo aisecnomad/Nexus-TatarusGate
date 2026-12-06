@@ -1,0 +1,917 @@
+//! Integration and adversarial security tests for SVID-attested enrolment, 1,000-receipt chains,
+//! cross-node and per-pod-replica isolation, historical key rotation, 10s checkpoints,
+//! Key-Manager countersigning, lag alerts, stream gaps, and verified spool recovery
+//! (`RMP-036`, `OBS-037..040`, `OBS-064..075`, `OBS-084..087`).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+mod common;
+
+use std::time::Duration;
+
+use common::{
+    AuditTestWorld, T0, default_pod_uid, sample_receipt_body, sample_receipt_body_for_pod, spiffe,
+};
+use tatarus_audit_ledger::chain::CHECKPOINT_SCHEMA;
+use tatarus_audit_ledger::{
+    AuditLedger, CheckpointPayload, CheckpointStatus, EnrolmentError, GapStatus, LedgerError,
+    MerkleTree, NodeInstanceId, SignedCheckpoint, SignedReceipt, VerifiedSvidAttestation,
+    enrol_node_audit_key, sign_enrolment_request, verify_consistency_proof, verify_inclusion_proof,
+};
+use tatarus_canon::{Limits, parse_as};
+use tatarus_core::{PodUid, Sha256Digest};
+use tatarus_crypto::{KeyManager, KeyManagerError, SignatureAlgorithm, SigningKey, sha256};
+
+#[test]
+fn enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_survives_svid_rotation()
+{
+    let world = AuditTestWorld::new();
+    let node_a = spiffe("gateway-a");
+    let svid_es256 = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let audit_ed25519 = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let seven_days = Duration::from_secs(7 * 24 * 60 * 60);
+
+    // 1. `OBS-069`: Non-Ed25519 audit key is rejected at request construction!
+    let wrong_alg_audit = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    assert_eq!(
+        sign_enrolment_request(
+            node_a.clone(),
+            None,
+            &svid_es256,
+            &wrong_alg_audit,
+            T0,
+            T0.plus(seven_days),
+        ),
+        Err(EnrolmentError::AuditKeyNotEd25519(
+            SignatureAlgorithm::Es256
+        ))
+    );
+
+    // 2. `OBS-071`: Reusing the SVID key itself as the receipt audit key is rejected!
+    let svid_ed25519 = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    assert_eq!(
+        sign_enrolment_request(
+            node_a.clone(),
+            None,
+            &svid_ed25519,
+            &svid_ed25519,
+            T0,
+            T0.plus(seven_days),
+        ),
+        Err(EnrolmentError::SvidKeyReusedAsAuditKey)
+    );
+
+    // 3. `OBS-070`: Missing SVID (`None`), expired SVID, and another workload's SVID are all refused!
+    let valid_req = sign_enrolment_request(
+        node_a.clone(),
+        None,
+        &svid_es256,
+        &audit_ed25519,
+        T0,
+        T0.plus(seven_days),
+    )
+    .unwrap();
+
+    assert_eq!(
+        enrol_node_audit_key(
+            &valid_req,
+            None,
+            &world.enrolment_signing_key,
+            &world.enrolment_cert,
+            &world.roots,
+            T0,
+        ),
+        Err(EnrolmentError::MissingSvidAttestation)
+    );
+
+    let expired_svid = VerifiedSvidAttestation {
+        spiffe_id: node_a.clone(),
+        svid_public_key: svid_es256.public_key(),
+        svid_not_before: T0,
+        svid_not_after: T0.plus(Duration::from_secs(60 * 60)),
+        pod_uid: None,
+    };
+    assert_eq!(
+        enrol_node_audit_key(
+            &valid_req,
+            Some(&expired_svid),
+            &world.enrolment_signing_key,
+            &world.enrolment_cert,
+            &world.roots,
+            T0.plus(Duration::from_secs(60 * 60)),
+        ),
+        Err(EnrolmentError::SvidExpiredOrNotYetValid)
+    );
+
+    let wrong_workload_svid = VerifiedSvidAttestation {
+        spiffe_id: spiffe("gateway-b"),
+        svid_public_key: svid_es256.public_key(),
+        svid_not_before: T0,
+        svid_not_after: T0.plus(Duration::from_secs(60 * 60)),
+        pod_uid: None,
+    };
+    assert_eq!(
+        enrol_node_audit_key(
+            &valid_req,
+            Some(&wrong_workload_svid),
+            &world.enrolment_signing_key,
+            &world.enrolment_cert,
+            &world.roots,
+            T0,
+        ),
+        Err(EnrolmentError::WorkloadIdentityMismatch)
+    );
+
+    // 4. Valid SVID enrols cleanly, AND receipts written before SVID rotation STILL verify 48 hours
+    //    later — after multiple 1-hour SVID rotations and after the 12-hour EnrolmentSigning key expired (`OBS-071`)!
+    let enrolled = enrol_node_audit_key(
+        &valid_req,
+        Some(&expired_svid),
+        &world.enrolment_signing_key,
+        &world.enrolment_cert,
+        &world.roots,
+        T0,
+    )
+    .unwrap();
+    assert_ne!(
+        enrolled.certified.public_key(),
+        &expired_svid.svid_public_key
+    );
+
+    let mut ledger = AuditLedger::new(world.ledger_id);
+    ledger
+        .register_node_chain(enrolled.chain, &world.roots, T0)
+        .unwrap();
+
+    let (r1, _) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(&node_a, None, 1, T0, None, None),
+        None,
+        &audit_ed25519,
+    )
+    .unwrap();
+
+    // Advance 48 hours (48 SVID rotations later, 36h past enrolment-signing key expiry):
+    let two_days_later = T0.plus(Duration::from_secs(48 * 60 * 60));
+    let (seq, _) = ledger
+        .append_receipt(&r1, &world.roots, two_days_later)
+        .unwrap();
+    assert_eq!(seq, 1);
+}
+
+#[test]
+fn thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts() {
+    let world = AuditTestWorld::new();
+    let (node_a, key_a, enrolled_a) = world.enrol_node("gateway-a", T0);
+    let (node_b, key_b, enrolled_b) = world.enrol_node("gateway-b", T0);
+
+    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    ledger
+        .register_node_chain(enrolled_a.chain, &world.roots, T0)
+        .unwrap();
+    ledger
+        .register_node_chain(enrolled_b.chain, &world.roots, T0)
+        .unwrap();
+
+    // 1. `OBS-037..039`: Build and verify a 1,000-receipt chain on `node_a`, checking canonical
+    //    RFC 8785 hash invariance, sequence contiguity, and `prev_receipt_hash` linkage!
+    let mut prev_link: Option<Sha256Digest> = None;
+    let mut all_signed = Vec::with_capacity(1_000);
+    for seq in 1..=1_000_u64 {
+        let ts = T0.plus(Duration::from_millis(seq.saturating_mul(10)));
+        let body = sample_receipt_body(&node_a, seq, ts, None, None);
+
+        // `OBS-039`: Re-ordering JSON keys / whitespace produces the exact same canonical hash!
+        let pretty = serde_json::to_vec_pretty(&body).unwrap();
+        let reparsed: tatarus_audit_ledger::ReceiptBody =
+            parse_as(&pretty, &Limits::DEFAULT).unwrap();
+        assert_eq!(
+            body.canonical_hash().unwrap(),
+            reparsed.canonical_hash().unwrap()
+        );
+
+        let (signed, link) = SignedReceipt::sign(body, prev_link, &key_a).unwrap();
+        let (accepted_seq, accepted_link) =
+            ledger.append_receipt(&signed, &world.roots, ts).unwrap();
+        assert_eq!(accepted_seq, seq);
+        assert_eq!(accepted_link, link);
+        prev_link = Some(link);
+        all_signed.push(signed);
+    }
+    assert_eq!(ledger.chain_len(&node_a), 1_000);
+
+    // 2. `OBS-037`, `OBS-038`, `OBS-074`: Removing a receipt (skipping seq 1001 -> sending 1002),
+    //    breaking `prev_receipt_hash`, or signing with an unenrolled key all fail with node + position diagnostics!
+    let (skipped_1002, _) = SignedReceipt::sign(
+        sample_receipt_body(&node_a, 1_002, T0.plus(Duration::from_secs(11)), None, None),
+        prev_link,
+        &key_a,
+    )
+    .unwrap();
+    assert_eq!(
+        ledger.append_receipt(
+            &skipped_1002,
+            &world.roots,
+            T0.plus(Duration::from_secs(11))
+        ),
+        Err(LedgerError::InvalidSequence {
+            expected: 1_001,
+            got: 1_002,
+        })
+    );
+    assert_eq!(all_signed.len(), 1_000);
+
+    // Broken `prev_receipt_hash` on seq 1001 fails with `BrokenHashChain { node_id, seq: 1001 }`:
+    let (bad_prev, _) = SignedReceipt::sign(
+        sample_receipt_body(&node_a, 1_001, T0.plus(Duration::from_secs(11)), None, None),
+        Some(sha256(b"wrong-prev-link")),
+        &key_a,
+    )
+    .unwrap();
+    assert_eq!(
+        ledger.append_receipt(&bad_prev, &world.roots, T0.plus(Duration::from_secs(11))),
+        Err(LedgerError::BrokenHashChain {
+            node_id: node_a.clone(),
+            seq: 1_001,
+        })
+    );
+
+    // 3. `OBS-068` & `OBS-087`: Cross-node isolation! `key_a` CANNOT submit receipts or checkpoints
+    //    claiming `node_b`, and `node_b`'s chain stays untouched at 0!
+    let (cross_node_forged, _) = SignedReceipt::sign(
+        sample_receipt_body(&node_b, 1, T0, None, None),
+        None,
+        &key_a,
+    )
+    .unwrap();
+    assert!(matches!(
+        ledger.append_receipt(&cross_node_forged, &world.roots, T0),
+        Err(LedgerError::InvalidSignature(_))
+    ));
+    assert_eq!(ledger.chain_len(&node_b), 0);
+
+    let (b1, b1_link) = SignedReceipt::sign(
+        sample_receipt_body(&node_b, 1, T0, None, None),
+        None,
+        &key_b,
+    )
+    .unwrap();
+    ledger.append_receipt(&b1, &world.roots, T0).unwrap();
+    assert_eq!(ledger.chain_len(&node_b), 1);
+    let _ = b1_link;
+
+    // 4. `OBS-072..075` & `RMP-036`: Node signs 10-second RFC 6962 checkpoint over 1,000 receipts;
+    //    Audit Ledger verifies root, countersigns via KeyManager (`RootKeyClass::LedgerCheckpoint`),
+    //    and verifies inclusion & consistency proofs!
+    let root_1000 = ledger.current_merkle_root(&node_a).unwrap();
+    let cp1_time = T0.plus(Duration::from_secs(10));
+    let cp1 = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: node_a.clone(),
+            pod_uid: Some(default_pod_uid()),
+            checkpoint_seq: 1,
+            tree_size: 1_000,
+            merkle_root: root_1000,
+            last_receipt_link_hash: prev_link,
+            signed_at: cp1_time,
+        },
+        &key_a,
+    )
+    .unwrap();
+
+    let cs1 = ledger
+        .submit_checkpoint(&cp1, &world.roots, &world.km, cp1_time)
+        .unwrap();
+    assert!(!cs1.arrived_late);
+    assert!(matches!(cs1.status, CheckpointStatus::Countersigned { .. }));
+    cs1.verify_signatures(&key_a.public_key(), &world.roots)
+        .unwrap();
+
+    // Inclusion proof for receipt #500 verifies against the countersigned checkpoint!
+    let (inc_proof, leaf_bytes) = ledger.receipt_inclusion_proof(&node_a, 500, 1_000).unwrap();
+    verify_inclusion_proof(&inc_proof, &leaf_bytes, &cs1.payload.merkle_root).unwrap();
+
+    // Unauthorized ledger identity is refused by KeyManager (`AccessDenied`):
+    let rogue_ledger = AuditLedger::new(spiffe("rogue-service"));
+    let _ = rogue_ledger;
+    assert_eq!(
+        world.km.sign_with_root(
+            tatarus_crypto::RootKeyClass::LedgerCheckpoint,
+            &spiffe("rogue-service"),
+            b"probe",
+        ),
+        Err(KeyManagerError::AccessDenied)
+    );
+
+    // 5. `OBS-075` note + `OBS-085`: While KeyManager is temporarily unavailable, receipts still
+    //    append and a delayed checkpoint (>20s after cp1 -> after next checkpoint was due!) is
+    //    accepted as `PendingCountersignature` with `arrived_late == true`, then countersigned once
+    //    KeyManager recovers!
+    world.km.set_unavailable(true);
+    let (r1001, link_1001) = SignedReceipt::sign(
+        sample_receipt_body(&node_a, 1_001, T0.plus(Duration::from_secs(15)), None, None),
+        prev_link,
+        &key_a,
+    )
+    .unwrap();
+    ledger
+        .append_receipt(&r1001, &world.roots, T0.plus(Duration::from_secs(15)))
+        .unwrap();
+
+    let root_1001 = ledger.current_merkle_root(&node_a).unwrap();
+    let cp2_signed = T0.plus(Duration::from_secs(20));
+    let cp2_received_late = T0.plus(Duration::from_secs(31)); // > cp1 (10s) + 2*10s (30s) -> late!
+    let cp2 = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: node_a.clone(),
+            pod_uid: Some(default_pod_uid()),
+            checkpoint_seq: 2,
+            tree_size: 1_001,
+            merkle_root: root_1001,
+            last_receipt_link_hash: Some(link_1001),
+            signed_at: cp2_signed,
+        },
+        &key_a,
+    )
+    .unwrap();
+
+    let cs2 = ledger
+        .submit_checkpoint(&cp2, &world.roots, &world.km, cp2_received_late)
+        .unwrap();
+    assert!(cs2.arrived_late);
+    assert_eq!(cs2.status, CheckpointStatus::PendingCountersignature);
+
+    // Consistency proof between checkpoint 1 (1000) and checkpoint 2 (1001) verifies!
+    let cproof = ledger
+        .checkpoint_consistency_proof(&node_a, 1_000, 1_001)
+        .unwrap();
+    verify_consistency_proof(&cproof, &root_1000, &root_1001).unwrap();
+
+    // KeyManager recovers -> pending checkpoint is countersigned!
+    world.km.set_unavailable(false);
+    let countersigned_now = ledger
+        .countersign_pending_checkpoints(&world.km, T0.plus(Duration::from_secs(32)))
+        .unwrap();
+    assert_eq!(countersigned_now, 1);
+    ledger.checkpoints(&node_a)[1]
+        .verify_signatures(&key_a.public_key(), &world.roots)
+        .unwrap();
+
+    // Split-view equivocation at same `tree_size = 1001` with different root is caught!
+    let equivocated = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: node_a.clone(),
+            pod_uid: Some(default_pod_uid()),
+            checkpoint_seq: 3,
+            tree_size: 1_001,
+            merkle_root: sha256(b"equivocated-root"),
+            last_receipt_link_hash: Some(link_1001),
+            signed_at: T0.plus(Duration::from_secs(33)),
+        },
+        &key_a,
+    )
+    .unwrap();
+    assert_eq!(
+        ledger.submit_checkpoint(
+            &equivocated,
+            &world.roots,
+            &world.km,
+            T0.plus(Duration::from_secs(33)),
+        ),
+        Err(LedgerError::SplitViewDetected {
+            node_id: node_a.clone(),
+            tree_size: 1_001,
+        })
+    );
+
+    // 6. `OBS-086`: Checkpoint lag alert fires strictly after 30s (`node_b` has had zero checkpoints
+    //    since T0, whereas `node_a` had cp2 at T0 + 31s)!
+    let alerts_at_30s = ledger.evaluate_checkpoint_lag(T0.plus(Duration::from_secs(30)));
+    assert!(alerts_at_30s.is_empty());
+
+    let alerts_at_31s = ledger.evaluate_checkpoint_lag(T0.plus(Duration::from_millis(30_001)));
+    assert_eq!(alerts_at_31s.len(), 1);
+    assert_eq!(alerts_at_31s[0].node_id, node_b);
+}
+
+#[test]
+fn stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery() {
+    let world = AuditTestWorld::new();
+    let (node_a, key_a, enrolled_a) = world.enrol_node("gateway-spool", T0);
+    let (_, key_other, _) = world.enrol_node("gateway-other", T0);
+
+    let mut ledger = AuditLedger::new(world.ledger_id);
+    ledger
+        .register_node_chain(enrolled_a.chain, &world.roots, T0)
+        .unwrap();
+
+    // Node produces 4 receipts locally and signs a checkpoint at `tree_size = 4`,
+    // then crashes after streaming only receipts 1 and 2 (`OBS-065..067`)!
+    let mut local_tree = MerkleTree::new();
+    let mut prev = None;
+    let mut spooled = Vec::new();
+    for seq in 1..=4_u64 {
+        let (signed, link) = SignedReceipt::sign(
+            sample_receipt_body(&node_a, seq, T0.plus(Duration::from_secs(seq)), None, None),
+            prev,
+            &key_a,
+        )
+        .unwrap();
+        local_tree.push_leaf(&signed.envelope.payload);
+        prev = Some(link);
+        spooled.push(signed);
+    }
+
+    // Stream receipts 1 and 2:
+    ledger
+        .append_receipt(&spooled[0], &world.roots, T0.plus(Duration::from_secs(1)))
+        .unwrap();
+    ledger
+        .append_receipt(&spooled[1], &world.roots, T0.plus(Duration::from_secs(2)))
+        .unwrap();
+
+    // Node's checkpoint covering `tree_size = 4` also arrives before stream drop:
+    let cp4 = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: node_a.clone(),
+            pod_uid: Some(default_pod_uid()),
+            checkpoint_seq: 1,
+            tree_size: 4,
+            merkle_root: local_tree.root(),
+            last_receipt_link_hash: prev,
+            signed_at: T0.plus(Duration::from_secs(5)),
+        },
+        &key_a,
+    )
+    .unwrap();
+    let mut wrong_link_ledger = ledger.clone();
+    let pending = ledger
+        .submit_checkpoint(
+            &cp4,
+            &world.roots,
+            &world.km,
+            T0.plus(Duration::from_secs(5)),
+        )
+        .unwrap();
+
+    assert_eq!(pending.status, CheckpointStatus::PendingReceiptVerification);
+    assert_eq!(
+        ledger
+            .countersign_pending_checkpoints(&world.km, T0.plus(Duration::from_secs(6)))
+            .unwrap(),
+        0
+    );
+
+    // A matching Merkle root alone cannot close a gap or authorize a signature.
+    let wrong_link = SignedCheckpoint::sign(
+        CheckpointPayload {
+            last_receipt_link_hash: Some(sha256(b"different receipt link")),
+            ..pending.payload.clone()
+        },
+        &key_a,
+    )
+    .unwrap();
+    let received = T0.plus(Duration::from_secs(5));
+    assert_eq!(
+        wrong_link_ledger
+            .submit_checkpoint(&wrong_link, &world.roots, &world.km, received)
+            .unwrap()
+            .status,
+        CheckpointStatus::PendingReceiptVerification
+    );
+    wrong_link_ledger
+        .mark_unflushed_disconnect(&node_a, received)
+        .unwrap();
+    assert!(matches!(
+        wrong_link_ledger.recover_spool_gap(&node_a, &spooled[2..], &world.roots, received),
+        Err(LedgerError::CheckpointRootMismatch { tree_size: 4, .. })
+    ));
+    assert_eq!(wrong_link_ledger.chain_len(&node_a), 2);
+    assert_eq!(wrong_link_ledger.gaps(&node_a)[0].status, GapStatus::Open);
+    assert_eq!(
+        wrong_link_ledger
+            .countersign_pending_checkpoints(&world.km, received)
+            .unwrap(),
+        0
+    );
+
+    // `OBS-065`: Stream drops without flush -> ledger marks gap after seq 2 (and repeated disconnect is idempotent)!
+    let gap = ledger
+        .mark_unflushed_disconnect(&node_a, T0.plus(Duration::from_secs(6)))
+        .unwrap();
+    let gap_dup = ledger
+        .mark_unflushed_disconnect(&node_a, T0.plus(Duration::from_secs(6)))
+        .unwrap();
+    assert_eq!(gap, gap_dup);
+    assert_eq!(ledger.gaps(&node_a).len(), 1);
+    assert_eq!(gap.after_seq, 2);
+    assert_eq!(gap.status, GapStatus::Open);
+
+    // `OBS-066`: Exported evidence pack lists the open gap naming `node_a`, `pod_uid`, and `after_seq: 2`!
+    let pack = ledger.export_evidence_pack(T0, T0.plus(Duration::from_secs(10)));
+    assert_eq!(pack.gaps.len(), 1);
+    assert_eq!(pack.gaps[0].node_id, node_a);
+    assert_eq!(pack.gaps[0].pod_uid, Some(default_pod_uid()));
+    assert_eq!(pack.gaps[0].after_seq, 2);
+    assert_eq!(pack.gaps[0].status, GapStatus::Open);
+
+    // `OBS-067` negative case A: Recovering spool receipts signed by another key fails and leaves gap Open!
+    let (forged_3, f3_link) = SignedReceipt::sign(
+        sample_receipt_body(&node_a, 3, T0.plus(Duration::from_secs(3)), None, None),
+        Some(sha256(&spooled[1].envelope.payload)),
+        &key_other,
+    )
+    .unwrap();
+    let (forged_4, _) = SignedReceipt::sign(
+        sample_receipt_body(&node_a, 4, T0.plus(Duration::from_secs(4)), None, None),
+        Some(f3_link),
+        &key_other,
+    )
+    .unwrap();
+    assert!(
+        ledger
+            .recover_spool_gap(
+                &node_a,
+                &[forged_3, forged_4],
+                &world.roots,
+                T0.plus(Duration::from_secs(7)),
+            )
+            .is_err()
+    );
+    assert_eq!(ledger.gaps(&node_a)[0].status, GapStatus::Open);
+
+    // `OBS-067` negative case B: Node's own key re-signs an altered receipt #3 (different timestamp ->
+    // valid hash chain, valid node signature, BUT disagrees with checkpoint `tree_size = 4`!) ->
+    // refused with `CheckpointRootMismatch` and gap stays Open!
+    let (altered_3, alt3_link) = SignedReceipt::sign(
+        sample_receipt_body(
+            &node_a,
+            3,
+            T0.plus(Duration::from_millis(3_500)),
+            None,
+            None,
+        ),
+        Some(sha256(&spooled[1].envelope.payload)),
+        &key_a,
+    )
+    .unwrap();
+    let (altered_4, _) = SignedReceipt::sign(
+        sample_receipt_body(&node_a, 4, T0.plus(Duration::from_secs(4)), None, None),
+        Some(alt3_link),
+        &key_a,
+    )
+    .unwrap();
+    assert_eq!(
+        ledger.recover_spool_gap(
+            &node_a,
+            &[altered_3, altered_4],
+            &world.roots,
+            T0.plus(Duration::from_secs(7)),
+        ),
+        Err(LedgerError::CheckpointRootMismatch {
+            node_id: node_a.clone(),
+            tree_size: 4,
+        })
+    );
+    assert_eq!(ledger.gaps(&node_a)[0].status, GapStatus::Open);
+    assert_eq!(ledger.chain_len(&node_a), 2);
+
+    // `OBS-067` positive case: Genuine recovered spool receipts [3, 4] match BOTH the hash chain
+    // and checkpoint `tree_size = 4` -> gap closes cleanly!
+    let closed = ledger
+        .recover_spool_gap(
+            &node_a,
+            &spooled[2..4],
+            &world.roots,
+            T0.plus(Duration::from_secs(8)),
+        )
+        .unwrap();
+    assert_eq!(
+        closed.status,
+        GapStatus::ClosedByVerifiedSpool {
+            recovered_through_seq: 4,
+            closed_at: T0.plus(Duration::from_secs(8)),
+        }
+    );
+    assert_eq!(ledger.chain_len(&node_a), 4);
+
+    assert_eq!(
+        ledger
+            .countersign_pending_checkpoints(&world.km, T0.plus(Duration::from_secs(9)))
+            .unwrap(),
+        1
+    );
+    let checkpoint = &ledger.checkpoints(&node_a)[0];
+    assert!(matches!(
+        checkpoint.status,
+        CheckpointStatus::Countersigned { .. }
+    ));
+    checkpoint
+        .verify_signatures(&key_a.public_key(), &world.roots)
+        .unwrap();
+    assert_eq!(
+        ledger
+            .countersign_pending_checkpoints(&world.km, T0.plus(Duration::from_secs(10)))
+            .unwrap(),
+        0
+    );
+
+    // `OBS-064`: Graceful flush closes the stream without opening any new gap!
+    ledger.close_stream_flushed(&node_a).unwrap();
+    assert_eq!(ledger.gaps(&node_a).len(), 1);
+}
+
+#[test]
+fn two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations() {
+    let world = AuditTestWorld::new();
+    let pod_1 = PodUid::parse("pod-00000000-0000-4000-8000-000000000101").unwrap();
+    let pod_2 = PodUid::parse("pod-00000000-0000-4000-8000-000000000102").unwrap();
+
+    // Two legitimate Kubernetes pod replicas sharing the exact same service-account `SpiffeId`!
+    let (shared_spiffe, key_1a, enrolled_1a) =
+        world.enrol_node_pod("gateway-shared", Some(pod_1.clone()), T0);
+    let (_, key_2, enrolled_2) = world.enrol_node_pod("gateway-shared", Some(pod_2.clone()), T0);
+
+    let inst_1 = NodeInstanceId::new(shared_spiffe.clone(), Some(pod_1.clone()));
+    let inst_2 = NodeInstanceId::new(shared_spiffe.clone(), Some(pod_2.clone()));
+
+    let mut ledger = AuditLedger::new(world.ledger_id.clone());
+    ledger
+        .register_node_chain(enrolled_1a.chain.clone(), &world.roots, T0)
+        .unwrap();
+    ledger
+        .register_node_chain(enrolled_2.chain, &world.roots, T0)
+        .unwrap();
+
+    // 1. Both replicas append independent `seq = 1, 2` receipt chains without colliding!
+    let (p1_r1, p1_link1) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(&shared_spiffe, Some(pod_1.clone()), 1, T0, None, None),
+        None,
+        &key_1a,
+    )
+    .unwrap();
+    let (p1_r2, p1_link2) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(
+            &shared_spiffe,
+            Some(pod_1.clone()),
+            2,
+            T0.plus(Duration::from_secs(1)),
+            None,
+            None,
+        ),
+        Some(p1_link1),
+        &key_1a,
+    )
+    .unwrap();
+    ledger.append_receipt(&p1_r1, &world.roots, T0).unwrap();
+    ledger
+        .append_receipt(&p1_r2, &world.roots, T0.plus(Duration::from_secs(1)))
+        .unwrap();
+
+    let (p2_r1, p2_link1) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(&shared_spiffe, Some(pod_2.clone()), 1, T0, None, None),
+        None,
+        &key_2,
+    )
+    .unwrap();
+    ledger.append_receipt(&p2_r1, &world.roots, T0).unwrap();
+
+    assert_eq!(ledger.chain_len_for_instance(&inst_1), 2);
+    assert_eq!(ledger.chain_len_for_instance(&inst_2), 1);
+
+    // 2. Cross-pod spoofing on the SAME `SpiffeId` is refused: `pod_1`'s key cannot sign for `pod_2`!
+    let (cross_pod_forged, _) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(
+            &shared_spiffe,
+            Some(pod_2.clone()),
+            2,
+            T0.plus(Duration::from_secs(2)),
+            None,
+            None,
+        ),
+        Some(p2_link1),
+        &key_1a,
+    )
+    .unwrap();
+    assert!(matches!(
+        ledger.append_receipt(
+            &cross_pod_forged,
+            &world.roots,
+            T0.plus(Duration::from_secs(2))
+        ),
+        Err(LedgerError::InvalidSignature(_))
+    ));
+    assert_eq!(ledger.chain_len_for_instance(&inst_2), 1);
+
+    // 3. `pod_1` submits checkpoint #1 (`tree_size = 2`) under `key_1a`; `pod_2` submits checkpoint #1 (`tree_size = 1`) under `key_2`.
+    let p1_cp1 = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: shared_spiffe.clone(),
+            pod_uid: Some(pod_1.clone()),
+            checkpoint_seq: 1,
+            tree_size: 2,
+            merkle_root: ledger.current_merkle_root_for_instance(&inst_1).unwrap(),
+            last_receipt_link_hash: Some(p1_link2),
+            signed_at: T0.plus(Duration::from_secs(3)),
+        },
+        &key_1a,
+    )
+    .unwrap();
+    ledger
+        .submit_checkpoint(
+            &p1_cp1,
+            &world.roots,
+            &world.km,
+            T0.plus(Duration::from_secs(3)),
+        )
+        .unwrap();
+
+    let p2_cp1 = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: shared_spiffe.clone(),
+            pod_uid: Some(pod_2.clone()),
+            checkpoint_seq: 1,
+            tree_size: 1,
+            merkle_root: ledger.current_merkle_root_for_instance(&inst_2).unwrap(),
+            last_receipt_link_hash: Some(p2_link1),
+            signed_at: T0.plus(Duration::from_secs(3)),
+        },
+        &key_2,
+    )
+    .unwrap();
+    ledger
+        .submit_checkpoint(
+            &p2_cp1,
+            &world.roots,
+            &world.km,
+            T0.plus(Duration::from_secs(3)),
+        )
+        .unwrap();
+
+    // 4. Ambiguous bare `&SpiffeId` disconnect fails closed when multiple pods share `shared_spiffe`!
+    assert_eq!(
+        ledger.mark_unflushed_disconnect(&shared_spiffe, T0.plus(Duration::from_secs(4))),
+        Err(LedgerError::AmbiguousNodeInstance(shared_spiffe.clone()))
+    );
+
+    // Instance-scoped disconnect isolates the gap to `pod_1`, while `pod_2` keeps streaming live (`seq = 2`)!
+    ledger
+        .mark_unflushed_disconnect_instance(&inst_1, T0.plus(Duration::from_secs(4)))
+        .unwrap();
+
+    let (p2_r2, _) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(
+            &shared_spiffe,
+            Some(pod_2),
+            2,
+            T0.plus(Duration::from_secs(5)),
+            None,
+            None,
+        ),
+        Some(p2_link1),
+        &key_2,
+    )
+    .unwrap();
+    ledger
+        .append_receipt(&p2_r2, &world.roots, T0.plus(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(ledger.chain_len_for_instance(&inst_2), 2);
+
+    // 5. Audit-key rotation on `pod_1` (`key_1a` -> `key_1b`):
+    //    - `pod_1` spooled receipt #3 under `key_1a` before rotating to `key_1b` at `T0 + 6s`,
+    //    - then enrolled `key_1b` on `pod_1`, spooled receipt #4 under `key_1b`, and signed checkpoint #2 (`tree_size = 4`) under `key_1b`.
+    let (p1_r3_old_key, p1_link3) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(
+            &shared_spiffe,
+            Some(pod_1.clone()),
+            3,
+            T0.plus(Duration::from_secs(5)),
+            None,
+            None,
+        ),
+        Some(p1_link2),
+        &key_1a,
+    )
+    .unwrap();
+
+    let (_, key_1b, enrolled_1b) = world.enrol_node_pod(
+        "gateway-shared",
+        Some(pod_1.clone()),
+        T0.plus(Duration::from_secs(6)),
+    );
+    ledger
+        .register_node_chain(
+            enrolled_1b.chain.clone(),
+            &world.roots,
+            T0.plus(Duration::from_secs(6)),
+        )
+        .unwrap();
+
+    // Retries and delayed registrations must retain the live key and the open spool gap.
+    let now = T0.plus(Duration::from_secs(7));
+    ledger
+        .register_node_chain(enrolled_1b.chain, &world.roots, now)
+        .unwrap();
+    assert_eq!(
+        ledger.register_node_chain(enrolled_1a.chain, &world.roots, now),
+        Err(LedgerError::InvalidKeyRotation)
+    );
+    let (_, _, delayed) = world.enrol_node_pod("gateway-shared", Some(pod_1.clone()), T0);
+    assert_eq!(
+        ledger.register_node_chain(delayed.chain, &world.roots, now),
+        Err(LedgerError::InvalidKeyRotation)
+    );
+    assert!(matches!(
+        ledger.append_receipt(&p1_r3_old_key, &world.roots, now),
+        Err(LedgerError::InvalidSignature(_))
+    ));
+
+    let (p1_r4_new_key, p1_link4) = SignedReceipt::sign(
+        sample_receipt_body_for_pod(
+            &shared_spiffe,
+            Some(pod_1.clone()),
+            4,
+            T0.plus(Duration::from_secs(7)),
+            None,
+            None,
+        ),
+        Some(p1_link3),
+        &key_1b,
+    )
+    .unwrap();
+
+    let mut local_p1_tree = MerkleTree::new();
+    for env_bytes in [
+        &p1_r1.envelope.payload,
+        &p1_r2.envelope.payload,
+        &p1_r3_old_key.envelope.payload,
+        &p1_r4_new_key.envelope.payload,
+    ] {
+        local_p1_tree.push_leaf(env_bytes);
+    }
+
+    let p1_cp2 = SignedCheckpoint::sign(
+        CheckpointPayload {
+            schema: CHECKPOINT_SCHEMA.to_owned(),
+            node_id: shared_spiffe,
+            pod_uid: Some(pod_1),
+            checkpoint_seq: 2,
+            tree_size: 4,
+            merkle_root: local_p1_tree.root(),
+            last_receipt_link_hash: Some(p1_link4),
+            signed_at: T0.plus(Duration::from_secs(8)),
+        },
+        &key_1b,
+    )
+    .unwrap();
+    ledger
+        .submit_checkpoint(
+            &p1_cp2,
+            &world.roots,
+            &world.km,
+            T0.plus(Duration::from_secs(8)),
+        )
+        .unwrap();
+
+    // Historical checkpoint #1 (signed by `key_1a`) AND checkpoint #2 (signed by `key_1b`) BOTH verify!
+    ledger
+        .verify_stored_checkpoint(&inst_1, 1, &world.roots)
+        .unwrap();
+    ledger
+        .verify_stored_checkpoint(&inst_1, 2, &world.roots)
+        .unwrap();
+
+    // Mixed pre-rotation (`key_1a`) + post-rotation (`key_1b`) spool batch recovers cleanly!
+    let closed = ledger
+        .recover_spool_gap_instance(
+            &inst_1,
+            &[p1_r3_old_key, p1_r4_new_key],
+            &world.roots,
+            T0.plus(Duration::from_secs(9)),
+        )
+        .unwrap();
+    assert_eq!(
+        closed.status,
+        GapStatus::ClosedByVerifiedSpool {
+            recovered_through_seq: 4,
+            closed_at: T0.plus(Duration::from_secs(9)),
+        }
+    );
+    assert_eq!(ledger.chain_len_for_instance(&inst_1), 4);
+
+    // Exported EvidencePack preserves BOTH pod replicas losslessly!
+    let pack = ledger.export_evidence_pack(T0, T0.plus(Duration::from_secs(10)));
+    assert_eq!(pack.receipts_by_instance.get(&inst_1).unwrap().len(), 4);
+    assert_eq!(pack.receipts_by_instance.get(&inst_2).unwrap().len(), 2);
+    assert_eq!(pack.checkpoints_by_instance.get(&inst_1).unwrap().len(), 2);
+    assert_eq!(pack.checkpoints_by_instance.get(&inst_2).unwrap().len(), 1);
+}

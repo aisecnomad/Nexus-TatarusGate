@@ -83,7 +83,7 @@ def classify(events, commit_ns, head):
     return {"outcome": before}
 
 
-def measure(binary, gateway_count, tls_fixture=None):
+def measure(binary, gateway_count, tls_fixture=None, workload_api=None):
     run_id = uuid.uuid4().hex
     schema = MTLS_SCHEMA if tls_fixture else SCHEMA
     sample = {"schema": schema, "run": run_id, "unix_ms": time.time_ns() // 1_000_000}
@@ -106,7 +106,8 @@ def measure(binary, gateway_count, tls_fixture=None):
                 with socket.socket() as reservation:
                     reservation.bind(("127.0.0.1", 0))
                     port = reservation.getsockname()[1]
-                    run_cli(tls_fixture, directory, port, gateway_count)
+                    identity = ["--workload-api", *workload_api] if workload_api else []
+                    run_cli(tls_fixture, directory, port, gateway_count, *identity)
                 serve_route = [*route, "--network-config", directory / "server.json"]
                 watch_routes = [
                     ["--network-config", directory / f"reader-{index}.json", "--cluster", "local-drill"]
@@ -238,10 +239,14 @@ def main():
     parser.add_argument("--interval", type=float, default=60, help="Seconds between rounds")
     parser.add_argument("--evidence", type=Path, help="Append round evidence to this JSONL file")
     parser.add_argument("--tls-fixture", type=Path, help="Use the revocation_fixture executable for SPIFFE mTLS")
+    parser.add_argument("--fixture-workload-api", nargs=2, metavar=("SOCKET", "TRUST_DOMAIN"),
+                        help="Have the mTLS fixture load enrolled identities from the given local SPIRE agent")
     args = parser.parse_args()
     if (not 1 <= args.gateways <= 64 or (args.rounds is not None and args.rounds <= 0)
             or not math.isfinite(args.interval) or args.interval < 0):
         parser.error("use 1–64 gateways, positive rounds, and a finite nonnegative interval")
+    if args.fixture_workload_api and not args.tls_fixture:
+        parser.error("--fixture-workload-api requires --tls-fixture")
 
     complete = True
     completed = 0
@@ -254,7 +259,7 @@ def main():
             recent = load_evidence(evidence, now_ms, schema) if evidence is not None else []
             while args.rounds is None or completed < args.rounds:
                 started = time.monotonic()
-                sample = measure(binary, args.gateways, fixture)
+                sample = measure(binary, args.gateways, fixture, args.fixture_workload_api)
                 if evidence is not None:
                     evidence.write(json.dumps(sample, separators=(",", ":")) + "\n")
                     evidence.flush()

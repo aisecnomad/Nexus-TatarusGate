@@ -46,6 +46,11 @@ class RuleR(unittest.TestCase):
         self.assertEqual(canonicalize("[-0]"), b"[0]")
         self.assertEqual(canonicalize("[-0.0]"), b"[0]")
 
+    def test_non_ascii_digits_are_refused(self):
+        for raw in ("٠", "١", "[1٠]", "[1.٠]", "[1e٠]", "[1e+٠]", "[²]", "[१]"):
+            with self.subTest(raw=raw), self.assertRaises(CanonError):
+                canonicalize(raw)
+
 
 if __name__ == "__main__":
     unittest.main()

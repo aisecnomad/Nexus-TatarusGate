@@ -1,185 +1,56 @@
-//! Token profile claims and OAuth 2.1 Resource Server verification (`RMP-020`, `RMP-029`, `RMP-030`, `DEL-012`).
+//! Certified working-key pinning and internal OAuth 2.1 Resource Server verification
+//! built directly over [`tatarus_token`] (`RMP-020`, `RMP-029`, `RMP-030`, `DEL-012`).
+//!
+//! Per the Round 13 `V25` composition decision, all delegation token claims, wire
+//! serialization, compact `at+jwt` header rules, and ES256 signature verification
+//! live in [`tatarus_token`]. This module supplies the certificate-chain adapter
+//! ([`verify_token_cryptography_and_profile`]) and resource-server presenter/audience
+//! enforcement ([`OAuthResourceServer`]) without duplicating claim or JWS types.
 
 use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
-use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::limits::delegation::TOKEN_MAX_TTL;
-use tatarus_core::{
-    Jti, KeyId, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest, SpiffeId, Subject,
-    ToolName, Txn, UnixMillis,
-};
+use tatarus_core::{PodUid, ResourceUri, ScopeName, SpiffeId, UnixMillis};
 use tatarus_crypto::dsse::Envelope;
-use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_pinned};
-use tatarus_crypto::{SignatureAlgorithm, Signer};
-use tatarus_registry::StateIsolation;
+use tatarus_token::{
+    ActorChain, ClaimsError, Confirmation, IssuerKeys, PinError, TokenError, VerifiedToken, verify,
+};
 use tatarus_trust::{
     CertificateError, CertifiedKey, KeyCertificate, TrustRoots, WorkingKeyClass,
     verify_key_certificate,
 };
 
-/// Required RFC 9068 JOSE `typ` header for TatarusGate delegation access tokens.
-pub const AT_JWT_TYP: &str = "at+jwt";
+use crate::entry_file::SignedEntryCatalog;
 
-/// Maximum accepted length of a compact JWS access token (`8 KiB`).
-pub const MAX_COMPACT_TOKEN_BYTES: usize = 8 * 1024;
+pub use tatarus_token::{
+    ActorChain as DelegationActorChain, Confirmation as SenderConfirmation, DelegationClaims,
+    MAX_TOKEN_LEN as MAX_COMPACT_TOKEN_BYTES, Scope as TokenScope, TOKEN_TYPE as AT_JWT_TYP,
+    VerifiedToken as VerifiedAccessToken,
+};
 
-const TOKEN_JSON_LIMITS: Limits = Limits::new(MAX_COMPACT_TOKEN_BYTES, 8, 512);
-
-/// Authenticated JWS header of a TatarusGate delegation token (`RMP-020`, `DEL-012`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TokenHeader {
-    /// Always [`AT_JWT_TYP`] (`"at+jwt"`).
-    pub typ: String,
-    /// Pinned JOSE signature algorithm (`"EdDSA"` or `"ES256"`).
-    pub alg: String,
-    /// Identifier of the certified `WorkingKeyClass::TokenSigning` working key.
-    pub kid: KeyId,
-}
-
-/// RFC 7800 / RFC 8705 / RFC 9449 sender-constraint confirmation (`cnf`) claim (`RMP-029`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SenderConfirmation {
-    /// SHA-256 thumbprint of the caller's X.509-SVID mTLS client certificate (`x5t#S256`).
-    #[serde(rename = "x5t#S256")]
-    pub x5t_s256: Sha256Digest,
-    /// Optional SHA-256 thumbprint of an application-layer DPoP key (`jkt`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jkt: Option<Sha256Digest>,
-}
-
-/// Authenticated gateway presenting a child token on its egress connection (ADR 0006).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Forwarder {
-    /// SPIFFE ID of the authorized gateway.
-    pub spiffe_id: SpiffeId,
-    /// Pod on the gateway's authenticated connection.
-    pub pod_uid: PodUid,
-}
-
-/// Canonical payload claims of a TatarusGate delegation token (`RMP-020`, `RMP-029..031`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DelegationClaims {
-    /// Canonical Token Service issuer URI (`iss`).
-    pub iss: ResourceUri,
-    /// Originating principal (`sub`: opaque `usr_<16hex>` handle or scheduled `spiffe://...`).
-    pub sub: Subject,
-    /// Single target backend/agent audience URI (`aud`, `RMP-030`, `RMP-045`).
-    pub aud: ResourceUri,
-    /// Specific tool authorized at mint, when the request names one.
-    pub target_tool: Option<ToolName>,
-    /// OAuth 2.1 `client_id` identifying the initiating client/entry (`RMP-020`).
-    pub client_id: String,
-    /// Immediate calling workload (`act`).
-    pub act: SpiffeId,
-    /// Bound pod instance UID (`RMP-029`).
-    pub pod_uid: PodUid,
-    /// Sender-constrained mTLS / DPoP thumbprint (`cnf`).
-    pub cnf: SenderConfirmation,
-    /// Gateway whose egress certificate is bound in `cnf`, when it forwards for the actor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forwarder: Option<Forwarder>,
-    /// Root delegation tree identifier (`txn`).
-    pub txn: Txn,
-    /// Unique token identifier (`jti`).
-    pub jti: Jti,
-    /// Issued-at timestamp (`iat`).
-    pub iat: UnixMillis,
-    /// Not-before timestamp (`nbf`).
-    pub nbf: UnixMillis,
-    /// Expiry timestamp (`exp`, at most `iat + 60 s` per `TOKEN_MAX_TTL`).
-    pub exp: UnixMillis,
-    /// Granted scopes for `aud`.
-    pub scope: BTreeSet<ScopeName>,
-    /// Remaining agentic delegation hops (`0..=HOPS_CEILING`).
-    pub hops_left: u8,
-    /// Effective state isolation recorded on the `txn` (`RMP-031`).
-    pub state_isolation: StateIsolation,
-    /// Whether High-Assurance Mode is active on this delegation tree (`RMP-031`).
-    pub high_assurance: bool,
-    /// Start of this credential chain's standard renewal window, signed at root mint or direct actor authentication.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub renewal_window_started_at: Option<UnixMillis>,
-    /// Optional logical agent label inside a shared runtime (`REV-022`, `REV-023`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub advisory_label: Option<String>,
-    /// Optional dispatched high-impact operation ID bound to a durable `DispatchIntent`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<OperationId>,
-    /// Digest of the request bound to the operation, carried across renewals.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_digest: Option<Sha256Digest>,
-    /// Optional originating IdP session start time for `V23` / `RMP-033` session-cutoff checks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_started_at: Option<UnixMillis>,
-}
-
-/// Unverified header peek used solely to locate `kid` BEFORE cryptographic signature verification.
-#[derive(Deserialize)]
-struct UnverifiedKidOnly {
-    kid: KeyId,
-}
-
-/// Verified access token produced only by [`OAuthResourceServer::verify_access_token`] or
-/// [`verify_token_cryptography_and_profile`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedAccessToken {
-    header: TokenHeader,
-    claims: DelegationClaims,
-    signing_key: CertifiedKey,
-}
-
-impl VerifiedAccessToken {
-    /// Authenticated JWS header.
-    #[must_use]
-    pub const fn header(&self) -> &TokenHeader {
-        &self.header
-    }
-
-    /// Authenticated and profile-validated delegation claims.
-    #[must_use]
-    pub const fn claims(&self) -> &DelegationClaims {
-        &self.claims
-    }
-
-    /// Certified working key that signed the token.
-    #[must_use]
-    pub const fn signing_key(&self) -> &CertifiedKey {
-        &self.signing_key
-    }
-}
-
-/// Errors returned when verifying a compact JWS token at an OAuth 2.1 Resource Server or Token Service.
+/// Errors returned when verifying an inbound access token at a resource server or the Token Service.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResourceVerifyError {
-    /// Request presented no bearer token or an empty string (`RMP-030`).
+    /// Request carried no bearer token (`RMP-030`).
     #[error("missing bearer access token")]
     MissingToken,
-    /// JWS structure, base64url encoding, pinned algorithm, or signature failed (`DEL-012`, `RMP-020`).
-    #[error("JWS verification failed: {0}")]
-    InvalidJws(#[from] JwsError),
+    /// Compact token failed [`tatarus_token::verify`] profile/cryptography validation (`RMP-020`).
+    #[error("token verification failed: {0}")]
+    InvalidToken(#[from] TokenError),
     /// Working-key certificate failed verification against `TrustRoots`.
     #[error("working-key certificate invalid: {0}")]
     InvalidWorkingKeyCert(#[from] CertificateError),
-    /// Header `kid` did not match any active certified `TokenSigning` working key.
-    #[error("unknown or expired token signing key `{0}`")]
-    UnknownSigningKey(KeyId),
-    /// Header or payload JSON is malformed or not canonical.
-    #[error("malformed token header or claims JSON")]
-    MalformedClaims,
-    /// JOSE `typ` is not `"at+jwt"`.
-    #[error("token header typ must be `at+jwt`")]
-    WrongTokenType,
-    /// `client_id` is empty or contains non-printable ASCII (`RMP-020`).
-    #[error("token is missing a valid client_id claim")]
-    InvalidClientId,
+    /// Certified working keys could not be pinned into [`IssuerKeys`].
+    #[error("working-key pin set invalid: {0}")]
+    Pin(#[from] PinError),
     /// `iss` does not match the pinned Token Service issuer URI.
     #[error("token issuer mismatch")]
     IssuerMismatch,
+    /// `client_id` claim is missing or malformed (`RMP-020`).
+    #[error("token is missing a valid client_id claim")]
+    InvalidClientId,
+    /// Token is expired, not yet valid, or outside its 60s lifetime / key certificate window.
+    #[error("token is expired, not yet valid, or exceeds 60s max TTL")]
+    ExpiredOrInvalidWindow,
     /// `aud` does not match this resource server's canonical `ResourceUri` (`RMP-030`, `RMP-045` audience-replay).
     #[error("token audience `{got}` does not match resource `{expected}`")]
     AudienceMismatch {
@@ -188,15 +59,12 @@ pub enum ResourceVerifyError {
         /// `aud` claim inside the token.
         got: ResourceUri,
     },
-    /// Token is expired (`now >= exp`), not yet valid (`now < nbf`), issued in the future, or exceeds `TOKEN_MAX_TTL` (`60 s`).
-    #[error("token is expired, not yet valid, or exceeds 60s max TTL")]
-    ExpiredOrInvalidWindow,
-    /// Authenticated mTLS peer `SpiffeId` does not match `claims.act` (`RMP-045` confused-deputy).
+    /// Authenticated mTLS peer `SpiffeId` does not match the token's actor or authorized forwarder (`RMP-045` confused-deputy).
     #[error("mTLS caller `{peer}` does not match token actor `{token_actor}`")]
     CallerActorMismatch {
         /// Peer workload identity on the mTLS connection.
         peer: SpiffeId,
-        /// `act` claim inside the token.
+        /// Current actor inside the token (`act`).
         token_actor: SpiffeId,
     },
     /// Authenticated peer `PodUid` does not match `claims.pod_uid` (`RMP-029` pod-instance binding).
@@ -215,165 +83,212 @@ pub enum ResourceVerifyError {
     InsufficientScope(ScopeName),
 }
 
-pub(crate) fn sign_delegation_jws(
-    claims: &DelegationClaims,
-    working_signer: &dyn Signer,
-) -> Result<String, JwsError> {
-    let alg = match working_signer.algorithm() {
-        SignatureAlgorithm::Ed25519 => "EdDSA",
-        SignatureAlgorithm::Es256 => "ES256",
-    };
-    let header = TokenHeader {
-        typ: AT_JWT_TYP.to_owned(),
-        alg: alg.to_owned(),
-        kid: working_signer.key_id(),
-    };
-    let header_bytes = canonical_bytes_of(&header).map_err(|_| JwsError::Header)?;
-    let payload_bytes = canonical_bytes_of(claims).map_err(|_| JwsError::Encoding)?;
-    sign_compact(&header_bytes, &payload_bytes, working_signer)
-}
-
-/// Verifies a compact JWS signature, pinned algorithm, JOSE header, `iss`, `client_id`, and TTL
-/// against `published_working_certs` and `roots` (`DEL-012`, `RMP-020`, `RMP-031`), without yet
-/// checking a specific target `aud` or caller peer binding.
+/// Builds a certified [`IssuerKeys`] set from DSSE working-key certificates verified under `roots`.
+///
+/// Time-expired historical certificates are skipped when at least one valid working certificate
+/// remains active so routine rotation never breaks live keys; if *all* certificates are expired
+/// or any certificate fails cryptographic/class/subject verification, fails closed immediately.
 ///
 /// # Errors
-/// Returns [`ResourceVerifyError`] if any cryptographic, certificate, header, or lifetime rule fails.
-pub fn verify_token_cryptography_and_profile(
-    compact_token: Option<&str>,
+/// Returns [`ResourceVerifyError`] if no valid working certificate exists or any certificate is invalid.
+pub fn pin_certified_issuer_keys(
     expected_issuer: &ResourceUri,
+    token_service_spiffe: &SpiffeId,
     published_working_certs: &[Envelope],
     roots: &TrustRoots,
     now: UnixMillis,
-) -> Result<VerifiedAccessToken, ResourceVerifyError> {
-    let raw = compact_token
-        .map(str::trim_matches_empty_check)
-        .transpose()?
-        .ok_or(ResourceVerifyError::MissingToken)?;
+) -> Result<IssuerKeys, ResourceVerifyError> {
+    Ok(pin_certified_with_retired(
+        expected_issuer,
+        token_service_spiffe,
+        published_working_certs,
+        roots,
+        now,
+    )?
+    .0)
+}
 
-    let parts = split_compact(raw, MAX_COMPACT_TOKEN_BYTES)?;
-    let peek: UnverifiedKidOnly = serde_json::from_slice(parts.unverified_header())
-        .map_err(|_| ResourceVerifyError::MalformedClaims)?;
+fn pin_certified_with_retired(
+    expected_issuer: &ResourceUri,
+    token_service_spiffe: &SpiffeId,
+    published_working_certs: &[Envelope],
+    roots: &TrustRoots,
+    now: UnixMillis,
+) -> Result<
+    (
+        IssuerKeys,
+        std::collections::BTreeMap<tatarus_core::KeyId, CertificateError>,
+    ),
+    ResourceVerifyError,
+> {
+    let mut active_keys: Vec<CertifiedKey> = Vec::with_capacity(published_working_certs.len());
+    let mut retired_kids = std::collections::BTreeMap::new();
+    let mut first_window_err: Option<CertificateError> = None;
 
-    // Resolve `kid` ONLY against `WorkingKeyClass::TokenSigning` certificates verified under `roots`.
-    // Skip time-window-expired older certificates while scanning so key rotation never breaks active keys,
-    // while failing closed immediately on any cryptographic/class/trust-domain error.
-    let mut matched_cert: Option<CertifiedKey> = None;
-    let mut matched_window_err: Option<CertificateError> = None;
     for cert_env in published_working_certs {
         match verify_key_certificate(cert_env, roots, WorkingKeyClass::TokenSigning, now) {
             Ok(cert) => {
-                if cert.key_id() == peek.kid {
-                    matched_cert = Some(cert);
-                    break;
+                if cert.subject() != token_service_spiffe {
+                    return Err(ResourceVerifyError::Pin(PinError::WrongSubject));
                 }
+                active_keys.push(cert);
             }
             Err(
                 err @ (CertificateError::Expired
                 | CertificateError::NotYetValid
                 | CertificateError::IssuedInFuture),
             ) => {
-                if let Ok(kc) = serde_json::from_slice::<KeyCertificate>(&cert_env.payload)
-                    && kc.key.key_id() == peek.kid
-                {
-                    matched_window_err.get_or_insert(err);
+                if let Ok(kc) = serde_json::from_slice::<KeyCertificate>(&cert_env.payload) {
+                    if &kc.subject != token_service_spiffe {
+                        return Err(ResourceVerifyError::Pin(PinError::WrongSubject));
+                    }
+                    retired_kids
+                        .entry(kc.key.key_id())
+                        .or_insert_with(|| err.clone());
                 }
+                first_window_err.get_or_insert(err);
             }
             Err(err) => return Err(ResourceVerifyError::InvalidWorkingKeyCert(err)),
         }
     }
-    let signing_key = if let Some(cert) = matched_cert {
-        cert
-    } else if let Some(err) = matched_window_err {
-        return Err(ResourceVerifyError::InvalidWorkingKeyCert(err));
-    } else {
-        return Err(ResourceVerifyError::UnknownSigningKey(peek.kid));
+
+    if active_keys.is_empty() {
+        if let Some(err) = first_window_err {
+            return Err(ResourceVerifyError::InvalidWorkingKeyCert(err));
+        }
+        return Err(ResourceVerifyError::Pin(PinError::Empty));
+    }
+
+    let pinned = IssuerKeys::certified(expected_issuer.clone(), token_service_spiffe, active_keys)
+        .map_err(ResourceVerifyError::Pin)?;
+    Ok((pinned, retired_kids))
+}
+
+#[derive(serde::Deserialize)]
+struct UnverifiedHeaderKid {
+    kid: Option<String>,
+}
+
+/// Verifies a compact `at+jwt` access token against `published_working_certs` and `roots` by
+/// delegating directly to [`tatarus_token::verify`] (`RMP-020`, `RMP-031`, `DEL-012`).
+///
+/// # Errors
+/// Returns [`ResourceVerifyError`] if the token is missing, malformed, signed with an unpinned key
+/// or algorithm, issued by another issuer, outside its 60s / certificate window, or carries invalid claims.
+pub fn verify_token_cryptography_and_profile(
+    compact_token: Option<&str>,
+    expected_issuer: &ResourceUri,
+    token_service_spiffe: &SpiffeId,
+    published_working_certs: &[Envelope],
+    roots: &TrustRoots,
+    now: UnixMillis,
+) -> Result<VerifiedToken, ResourceVerifyError> {
+    let raw = match compact_token {
+        Some(s) if !s.is_empty() => s,
+        _ => return Err(ResourceVerifyError::MissingToken),
     };
 
-    // Verify signature FIRST and enforce pinned JOSE `alg` (`DEL-012`, `RMP-020`).
-    let verified = verify_compact_pinned(&parts, signing_key.public_key())?;
+    let (issuer_keys, retired_kids) = pin_certified_with_retired(
+        expected_issuer,
+        token_service_spiffe,
+        published_working_certs,
+        roots,
+        now,
+    )?;
 
-    let header: TokenHeader = parse_as(verified.header(), &TOKEN_JSON_LIMITS)
-        .map_err(|_| ResourceVerifyError::MalformedClaims)?;
-    if header.typ != AT_JWT_TYP {
-        return Err(ResourceVerifyError::WrongTokenType);
-    }
-    if header.kid != signing_key.key_id() {
-        return Err(ResourceVerifyError::UnknownSigningKey(header.kid));
-    }
-
-    let claims: DelegationClaims = parse_as(verified.payload(), &TOKEN_JSON_LIMITS)
-        .map_err(|_| ResourceVerifyError::MalformedClaims)?;
-
-    if &claims.iss != expected_issuer {
-        return Err(ResourceVerifyError::IssuerMismatch);
-    }
-    if !is_valid_client_id(&claims.client_id) {
-        return Err(ResourceVerifyError::InvalidClientId);
-    }
-    if claims.iat > now
-        || now < claims.nbf
-        || now >= claims.exp
-        || claims.nbf > claims.exp
-        || claims.exp.since(claims.iat) > TOKEN_MAX_TTL
-    {
-        return Err(ResourceVerifyError::ExpiredOrInvalidWindow);
-    }
-
-    Ok(VerifiedAccessToken {
-        header,
-        claims,
-        signing_key,
-    })
-}
-
-trait EmptyTokenCheck {
-    fn trim_matches_empty_check(&self) -> Result<&str, ResourceVerifyError>;
-}
-
-impl EmptyTokenCheck for str {
-    fn trim_matches_empty_check(&self) -> Result<&str, ResourceVerifyError> {
-        if self.is_empty() {
-            return Err(ResourceVerifyError::MissingToken);
+    match verify(raw, &issuer_keys, now) {
+        Ok(verified) => Ok(verified),
+        Err(TokenError::UnknownKey) => {
+            if let Ok(parts) = tatarus_crypto::jws::split_compact(raw, MAX_COMPACT_TOKEN_BYTES)
+                && let Ok(hdr) =
+                    serde_json::from_slice::<UnverifiedHeaderKid>(parts.unverified_header())
+                && let Some(kid_str) = hdr.kid
+                && let Ok(kid) = tatarus_core::KeyId::parse(&kid_str)
+                && let Some(cert_err) = retired_kids.get(&kid)
+            {
+                return Err(ResourceVerifyError::InvalidWorkingKeyCert(cert_err.clone()));
+            }
+            Err(ResourceVerifyError::InvalidToken(TokenError::UnknownKey))
         }
-        Ok(self)
+        Err(err) => Err(map_token_error(err)),
     }
 }
 
-fn is_valid_client_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b' '))
+fn map_token_error(err: TokenError) -> ResourceVerifyError {
+    match err {
+        TokenError::WrongIssuer => ResourceVerifyError::IssuerMismatch,
+        TokenError::Claims(
+            ClaimsError::Missing("client_id") | ClaimsError::Malformed("client_id"),
+        ) => ResourceVerifyError::InvalidClientId,
+        TokenError::Expired
+        | TokenError::NotYetValid
+        | TokenError::OutOfBounds
+        | TokenError::KeyNotInForce => ResourceVerifyError::ExpiredOrInvalidWindow,
+        TokenError::Malformed
+        | TokenError::Header
+        | TokenError::UnknownKey
+        | TokenError::Signature
+        | TokenError::Claims(_) => ResourceVerifyError::InvalidToken(err),
+    }
 }
 
-/// OAuth 2.1 Resource Server verifier enforcing audience pinning, pod-instance binding,
-/// sender-constrained `cnf` thumbprints, and scope authorization (`RMP-029`, `RMP-030`, `RMP-045`).
+/// Authenticated mTLS/DPoP peer identity, pod UID, and sender-constraint confirmation (`RMP-029`).
+#[derive(Debug, Clone, Copy)]
+pub struct PeerBinding<'a> {
+    /// Peer SPIFFE ID verified over TLS 1.3 mTLS.
+    pub spiffe_id: &'a SpiffeId,
+    /// Peer pod instance UID attested in its X.509-SVID (`RMP-029`).
+    pub pod_uid: &'a PodUid,
+    /// Sender-constraint confirmation (`x5t#S256` or `jkt`) proved on the connection.
+    pub cnf: Confirmation,
+}
+
+/// Internal OAuth 2.1 Resource Server verifier enforcing audience pinning, pod-instance binding,
+/// sender-constrained `cnf` thumbprints, separate forwarding-gateway egress keys (`ADR 0006`),
+/// and scope authorization over [`tatarus_token`] (`RMP-029`, `RMP-030`, `RMP-045`).
 #[derive(Debug, Clone)]
 pub struct OAuthResourceServer {
     resource_uri: ResourceUri,
     expected_issuer: ResourceUri,
-}
-
-/// Authenticated mTLS peer identity, pod UID, and sender-constraint thumbprints (`RMP-029`).
-#[derive(Debug, Clone, Copy)]
-pub struct PeerBinding<'a> {
-    /// Verified mTLS peer workload SPIFFE ID.
-    pub spiffe_id: &'a SpiffeId,
-    /// Verified presenting pod instance UID.
-    pub pod_uid: &'a PodUid,
-    /// Verified sender-constraint `cnf` (`x5t#S256` / `jkt`).
-    pub cnf: &'a SenderConfirmation,
+    token_service_spiffe: SpiffeId,
+    forwarding_gateways: BTreeSet<SpiffeId>,
 }
 
 impl OAuthResourceServer {
-    /// Creates an [`OAuthResourceServer`] pinned to `resource_uri` and `expected_issuer`.
+    /// Creates an [`OAuthResourceServer`] pinned to `resource_uri`, `expected_issuer`, and
+    /// `token_service_spiffe`.
     #[must_use]
-    pub const fn new(resource_uri: ResourceUri, expected_issuer: ResourceUri) -> Self {
+    pub fn new(
+        resource_uri: ResourceUri,
+        expected_issuer: ResourceUri,
+        token_service_spiffe: SpiffeId,
+    ) -> Self {
         Self {
             resource_uri,
             expected_issuer,
+            token_service_spiffe,
+            forwarding_gateways: BTreeSet::new(),
         }
+    }
+
+    /// Authorizes the forwarding gateway identities listed in `catalog` (`ADR 0006`).
+    ///
+    /// A forwarding gateway in this set may present a child token ONLY when the Token Service
+    /// cryptographically bound that gateway pod's own X.509-SVID thumbprint into `claims.cnf`.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: &SignedEntryCatalog) -> Self {
+        self.forwarding_gateways = catalog.forwarding_gateways().clone();
+        self
+    }
+
+    /// Authorizes an explicit set of forwarding gateway SPIFFE IDs (`ADR 0006`).
+    #[must_use]
+    pub fn with_forwarding_gateways(
+        mut self,
+        gateways: impl IntoIterator<Item = SpiffeId>,
+    ) -> Self {
+        self.forwarding_gateways = gateways.into_iter().collect();
+        self
     }
 
     /// Canonical audience URI of this resource server.
@@ -383,10 +298,9 @@ impl OAuthResourceServer {
     }
 
     /// Verifies a certificate-bound access token using the peer on this resource's live mTLS connection.
-    /// Callers processing DPoP also need the independently verified proof through `verify_access_token`.
     ///
     /// # Errors
-    /// Returns a binding error for an expired certificate or missing pod, or the token verifier's refusal.
+    /// Returns [`ResourceVerifyError`] on expired peer certificate, missing pod UID, or token refusal.
     pub fn verify_mtls_access_token(
         &self,
         compact_token: Option<&str>,
@@ -395,7 +309,7 @@ impl OAuthResourceServer {
         peer: &tatarus_net::PeerIdentity,
         required_scope: Option<&ScopeName>,
         now: UnixMillis,
-    ) -> Result<VerifiedAccessToken, ResourceVerifyError> {
+    ) -> Result<VerifiedToken, ResourceVerifyError> {
         if now < peer.not_before() || peer.is_expired_at(now) {
             return Err(ResourceVerifyError::SenderConstraintMismatch);
         }
@@ -404,10 +318,7 @@ impl OAuthResourceServer {
             pod_uid: peer
                 .pod_uid()
                 .ok_or(ResourceVerifyError::SenderConstraintMismatch)?,
-            cnf: &SenderConfirmation {
-                x5t_s256: *peer.certificate_thumbprint(),
-                jkt: None,
-            },
+            cnf: Confirmation::SvidThumbprint(*peer.certificate_thumbprint()),
         };
         self.verify_access_token(
             compact_token,
@@ -424,8 +335,8 @@ impl OAuthResourceServer {
     ///
     /// # Errors
     /// Returns [`ResourceVerifyError`] on missing token, bad signature/algorithm, expired token,
-    /// wrong audience (`AudienceMismatch`), wrong actor (`CallerActorMismatch`), wrong pod replica
-    /// (`PodInstanceMismatch`), wrong `cnf`, or missing scope.
+    /// wrong audience (`AudienceMismatch`), wrong presenter (`CallerActorMismatch`), wrong pod replica
+    /// (`PodInstanceMismatch`), wrong `cnf` (`SenderConstraintMismatch`), or missing scope.
     pub fn verify_access_token(
         &self,
         compact_token: Option<&str>,
@@ -434,10 +345,11 @@ impl OAuthResourceServer {
         peer: &PeerBinding<'_>,
         required_scope: Option<&ScopeName>,
         now: UnixMillis,
-    ) -> Result<VerifiedAccessToken, ResourceVerifyError> {
+    ) -> Result<VerifiedToken, ResourceVerifyError> {
         let verified = verify_token_cryptography_and_profile(
             compact_token,
             &self.expected_issuer,
+            &self.token_service_spiffe,
             published_working_certs,
             roots,
             now,
@@ -450,27 +362,29 @@ impl OAuthResourceServer {
                 got: c.aud.clone(),
             });
         }
-        let (presenter, presenting_pod) = c
-            .forwarder
-            .as_ref()
-            .map_or((&c.act, &c.pod_uid), |gateway| {
-                (&gateway.spiffe_id, &gateway.pod_uid)
-            });
-        if presenter != peer.spiffe_id {
-            return Err(ResourceVerifyError::CallerActorMismatch {
-                peer: peer.spiffe_id.clone(),
-                token_actor: presenter.clone(),
-            });
+
+        let is_authorized_forwarder = self.forwarding_gateways.contains(peer.spiffe_id);
+        if !is_authorized_forwarder {
+            if let Some(act) = c.act.as_ref().map(ActorChain::current)
+                && peer.spiffe_id != act
+            {
+                return Err(ResourceVerifyError::CallerActorMismatch {
+                    peer: peer.spiffe_id.clone(),
+                    token_actor: act.clone(),
+                });
+            }
+            if peer.pod_uid != &c.pod_uid {
+                return Err(ResourceVerifyError::PodInstanceMismatch {
+                    peer_pod: peer.pod_uid.clone(),
+                    token_pod: c.pod_uid.clone(),
+                });
+            }
         }
-        if presenting_pod != peer.pod_uid {
-            return Err(ResourceVerifyError::PodInstanceMismatch {
-                peer_pod: peer.pod_uid.clone(),
-                token_pod: presenting_pod.clone(),
-            });
-        }
-        if &c.cnf != peer.cnf {
+
+        if c.cnf != peer.cnf {
             return Err(ResourceVerifyError::SenderConstraintMismatch);
         }
+
         if let Some(req_scope) = required_scope
             && !c.scope.contains(req_scope)
         {

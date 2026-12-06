@@ -8,25 +8,34 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use http::Method;
 use proptest::prelude::*;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tatarus_canon::canonical_bytes_of;
 use tatarus_core::{
-    BackendName, KeyCustody, Namespace, PersonId, PodUid, ResourceUri, ScopeName, SpiffeId,
-    Subject, ToolName, TrustDomain, UnixMillis,
+    BackendName, Jti, KeyCustody, ManualClock, Namespace, PersonId, PodUid, ResourceUri, ScopeName,
+    SpiffeId, Subject, ToolName, TrustDomain, UnixMillis,
 };
 use tatarus_crypto::{
     AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
     sha256,
 };
+use tatarus_exchange_proof::{
+    ExchangeRequest as ProofExchangeRequest, ReplayError, ReplayStore, sign as sign_exchange_proof,
+};
+use tatarus_net::{IdentitySource, WorkloadIdentity};
 use tatarus_registry::StateIsolation;
 use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
 use tatarus_token_service::{
-    CatalogError, ExchangeCaller, ExchangeRequest, MinimalAgentEntry, MinimalBackendEntry,
-    MinimalEntryCatalogDoc, MintError, OAuthResourceServer, PeerBinding, RenewalRequest,
-    ResourceVerifyError, RevocationSelector, RevocationSet, RootMintRequest, SenderConfirmation,
-    SignedEntryCatalog, TokenService, measure_assurance_cost, sign_minimal_entry_catalog,
+    ActorChain, CatalogError, Confirmation, ExchangeCaller, ExchangeRequest, ForwardedProof,
+    MinimalAgentEntry, MinimalBackendEntry, MinimalEntryCatalogDoc, MintError, OAuthResourceServer,
+    PeerBinding, RenewalRequest, ResourceVerifyError, RevocationSelector, RevocationSet,
+    RootMintRequest, Scope, SignedEntryCatalog, TokenService, measure_assurance_cost,
+    sign_minimal_entry_catalog,
 };
 use tatarus_trust::{
     Role, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner,
@@ -60,11 +69,8 @@ fn spiffe(ns: &str, sa: &str) -> SpiffeId {
     SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/{ns}/sa/{sa}")).unwrap()
 }
 
-fn cnf_for(tag: &[u8]) -> SenderConfirmation {
-    SenderConfirmation {
-        x5t_s256: sha256(tag),
-        jkt: None,
-    }
+fn cnf_for(tag: &[u8]) -> Confirmation {
+    Confirmation::SvidThumbprint(sha256(tag))
 }
 
 fn tls_peer(ca: &tatarus_devpki::DevCa, id: &SpiffeId, pod: &PodUid) -> tatarus_net::PeerIdentity {
@@ -308,7 +314,7 @@ impl Phase1World {
         TokenService::new(
             self.token_svc_spiffe.clone(),
             self.issuer_uri.clone(),
-            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::Es256,
             &self.km,
             catalog,
             T0,
@@ -435,7 +441,7 @@ fn audience_replay() {
                 session_started_at: None,
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod_a.clone(),
-                agent_cnf: cnf_a.clone(),
+                agent_cnf: cnf_a,
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
                 target_tool: None,
                 requested_scopes: BTreeSet::from([read_scope.clone()]),
@@ -453,22 +459,24 @@ fn audience_replay() {
     let ledger_rs = OAuthResourceServer::new(
         ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
         world.issuer_uri.clone(),
+        world.token_svc_spiffe.clone(),
     );
     let payments_rs = OAuthResourceServer::new(
         ResourceUri::parse("https://payments.internal/mcp").unwrap(),
         world.issuer_uri.clone(),
+        world.token_svc_spiffe.clone(),
     );
     let certs = svc.published_working_certificates();
 
     let peer_a = PeerBinding {
         spiffe_id: &planner_spiffe,
         pod_uid: &pod_a,
-        cnf: &cnf_a,
+        cnf: cnf_a,
     };
     let peer_b = PeerBinding {
         spiffe_id: &planner_spiffe,
         pod_uid: &pod_b,
-        cnf: &cnf_a,
+        cnf: cnf_a,
     };
 
     // Legitimate call to `ledger-mcp` from `pod_a` succeeds:
@@ -602,7 +610,7 @@ fn idp_termination() {
                 session_started_at: Some(T0),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod.clone(),
-                agent_cnf: cnf.clone(),
+                agent_cnf: cnf,
                 target_backend: BackendName::parse("specialist-agent").unwrap(),
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
@@ -768,7 +776,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
     let mut svc = TokenService::new(
         world.token_svc_spiffe.clone(),
         world.issuer_uri.clone(),
-        SignatureAlgorithm::Ed25519,
+        SignatureAlgorithm::Es256,
         &world.km,
         catalog,
         T0,
@@ -806,7 +814,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
             T0,
         )
         .unwrap();
-    assert!(tree_a1.claims.exp.since(tree_a1.claims.iat) <= Duration::from_secs(60));
+    assert!(tree_a1.claims.exp - tree_a1.claims.iat <= 60);
 
     let tree_a2 = svc
         .mint_root(
@@ -847,15 +855,11 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         .unwrap();
 
     assert_eq!(
-        renewed_once.claims.operation_id,
-        tree_a1.claims.operation_id
-    );
-    assert_eq!(
         renewed_once.mint_record.operation_id,
         tree_a1.mint_record.operation_id
     );
     assert_eq!(
-        renewed_once.claims.request_digest,
+        renewed_once.mint_record.request_digest,
         Some(sha256(b"operation request"))
     );
     assert_eq!(
@@ -1562,10 +1566,7 @@ fn hop_budget() {
             session_started_at: None,
             entry_agent: BackendName::parse("specialist-agent").unwrap(),
             agent_pod_uid: bench_actor_pod,
-            agent_cnf: SenderConfirmation {
-                x5t_s256: *bench_actor.certificate_thumbprint(),
-                jkt: None,
-            },
+            agent_cnf: Confirmation::SvidThumbprint(*bench_actor.certificate_thumbprint()),
             target_backend: BackendName::parse("payments-mcp").unwrap(),
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
@@ -1593,6 +1594,20 @@ fn hop_budget() {
 #[test]
 fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithms() {
     let world = Phase1World::new();
+    let (_, catalog_for_ed) = world.sign_and_load_catalog(&world.default_catalog_doc());
+    // `tatarus-token` pins ES256 exclusively for `WorkingKeyClass::TokenSigning`:
+    assert!(
+        TokenService::new(
+            world.token_svc_spiffe.clone(),
+            world.issuer_uri.clone(),
+            SignatureAlgorithm::Ed25519,
+            &world.km,
+            catalog_for_ed,
+            T0,
+        )
+        .is_err()
+    );
+
     let mut svc = world.new_service();
     let rev = RevocationSet::new();
 
@@ -1602,6 +1617,7 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
     let rs = OAuthResourceServer::new(
         ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
         world.issuer_uri.clone(),
+        world.token_svc_spiffe.clone(),
     );
 
     let valid = svc
@@ -1613,7 +1629,7 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
                 session_started_at: Some(T0),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod.clone(),
-                agent_cnf: cnf.clone(),
+                agent_cnf: cnf,
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse("ledger:read").unwrap()]),
@@ -1631,10 +1647,10 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
     let peer = PeerBinding {
         spiffe_id: &planner,
         pod_uid: &pod,
-        cnf: &cnf,
+        cnf,
     };
 
-    // Valid profile passes:
+    // Valid ES256 profile passes:
     let verified_ok = rs
         .verify_access_token(
             Some(&valid.compact_jws),
@@ -1659,7 +1675,7 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
                 session_started_at: Some(T0),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000052").unwrap(),
-                agent_cnf: cnf.clone(),
+                agent_cnf: cnf,
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse("ledger:read").unwrap()]),
@@ -1675,27 +1691,29 @@ fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithm
         .is_err()
     );
 
-    // 3. Forged `alg: none` and `alg: HS256` tokens naming the real `kid` are refused!
+    // 3. Forged `alg: none`, `alg: HS256`, and `alg: EdDSA` tokens naming the real `kid` are refused!
     let parts: Vec<&str> = valid.compact_jws.split('.').collect();
-    let fake_hs256_hdr = test_b64url_encode(
-        format!(
-            r#"{{"alg":"HS256","kid":"{}","typ":"at+jwt"}}"#,
-            verified_ok.header().kid
-        )
-        .as_bytes(),
-    );
-    let forged_hs256 = format!("{fake_hs256_hdr}.{}.{}", parts[1], parts[2]);
-    assert!(
-        rs.verify_access_token(
-            Some(&forged_hs256),
-            svc.published_working_certificates(),
-            &world.roots,
-            &peer,
-            None,
-            T0,
-        )
-        .is_err()
-    );
+    for bad_alg in ["HS256", "EdDSA", "none"] {
+        let fake_hdr = test_b64url_encode(
+            format!(
+                r#"{{"alg":"{bad_alg}","kid":"{}","typ":"at+jwt"}}"#,
+                verified_ok.key_id()
+            )
+            .as_bytes(),
+        );
+        let forged = format!("{fake_hdr}.{}.{}", parts[1], parts[2]);
+        assert!(
+            rs.verify_access_token(
+                Some(&forged),
+                svc.published_working_certificates(),
+                &world.roots,
+                &peer,
+                None,
+                T0,
+            )
+            .is_err()
+        );
+    }
 
     let forged_none = format!("{}.{}.", parts[0], parts[1]);
     assert!(
@@ -1774,7 +1792,7 @@ proptest! {
             let tok = second.unwrap();
             prop_assert!(tok.claims.hops_left <= root.claims.hops_left);
             if !call_agentic_second {
-                prop_assert_eq!(tok.claims.hops_left, 0);
+                prop_assert_eq!(tok.claims.hops_left, root.claims.hops_left);
             }
         }
     }
@@ -1794,11 +1812,12 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
     let ledger_rs = OAuthResourceServer::new(
         ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
         world.issuer_uri.clone(),
+        world.token_svc_spiffe.clone(),
     );
     let peer = PeerBinding {
         spiffe_id: &planner,
         pod_uid: &pod_a,
-        cnf: &cnf_a,
+        cnf: cnf_a,
     };
 
     // 1. Mint token under first working key at T0, capture BOTH certs including an expired first cert,
@@ -1814,7 +1833,7 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
                 session_started_at: Some(T0),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod_a.clone(),
-                agent_cnf: cnf_a.clone(),
+                agent_cnf: cnf_a,
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
                 target_tool: None,
                 requested_scopes: BTreeSet::from([read_scope.clone()]),
@@ -1832,11 +1851,9 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
     // Advance past WORKING_KEY_TTL (12h) and still within root trust lifetime (100d).
     let after_key_expiry = T0.plus(Duration::from_secs(12 * 3600 + 10));
     let new_cert = svc
-        .rotate_working_key(SignatureAlgorithm::Ed25519, &world.km, after_key_expiry)
+        .rotate_working_key(SignatureAlgorithm::Es256, &world.km, after_key_expiry)
         .unwrap();
 
-    // Renewal with a valid tree? Wait: old_tok's tree is still live at `after_key_expiry` only for 1h,
-    // so verify rotation using a fresh tree minted at `after_key_expiry` AND pass `[old_cert, new_cert]`.
     let fresh_tok = svc
         .mint_root(
             RootMintRequest {
@@ -1846,7 +1863,7 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
                 session_started_at: Some(T0),
                 entry_agent: BackendName::parse("planner-agent").unwrap(),
                 agent_pod_uid: pod_b,
-                agent_cnf: cnf_a.clone(),
+                agent_cnf: cnf_a,
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
                 target_tool: None,
                 requested_scopes: BTreeSet::from([read_scope]),
@@ -1864,7 +1881,7 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
     let planner_peer_b = PeerBinding {
         spiffe_id: &planner,
         pod_uid: &fresh_tok.claims.pod_uid,
-        cnf: &cnf_a,
+        cnf: cnf_a,
     };
     ledger_rs
         .verify_access_token(
@@ -1891,24 +1908,14 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
     ));
 
     let mut changed_scope = fresh_tok.claims.clone();
-    changed_scope
-        .scope
-        .insert(ScopeName::parse("payments:refund").unwrap());
+    changed_scope.scope = Scope::parse("ledger:read payments:refund").unwrap();
     let mut changed_subject = fresh_tok.claims.clone();
     changed_subject.sub = Subject::parse("usr_ffffffffffffffff").unwrap();
     let mut changed_hops = fresh_tok.claims.clone();
-    changed_hops.hops_left = 1;
-    let mut changed_isolation = fresh_tok.claims.clone();
-    changed_isolation.state_isolation = StateIsolation::PerRequest;
+    changed_hops.hops_left = 2;
     let parts: Vec<_> = fresh_tok.compact_jws.split('.').collect();
-    for changed_claims in [
-        changed_scope,
-        changed_subject,
-        changed_hops,
-        changed_isolation,
-    ] {
-        let payload =
-            test_b64url_encode(&tatarus_canon::canonical_bytes_of(&changed_claims).unwrap());
+    for changed_claims in [changed_scope, changed_subject, changed_hops] {
+        let payload = test_b64url_encode(&changed_claims.to_json().unwrap());
         let request = RenewalRequest {
             current_token: format!("{}.{payload}.{}", parts[0], parts[2]),
             target_backend: BackendName::parse("ledger-mcp").unwrap(),
@@ -1917,7 +1924,7 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
         assert!(matches!(
             svc.renew(request, &world.roots, &rev, after_key_expiry),
             Err(MintError::InvalidSubjectToken(
-                ResourceVerifyError::InvalidJws(_)
+                ResourceVerifyError::InvalidToken(_)
             ))
         ));
     }
@@ -1962,10 +1969,7 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         session_started_at: None,
         entry_agent: name.clone(),
         agent_pod_uid: pod,
-        agent_cnf: SenderConfirmation {
-            x5t_s256: *actor.certificate_thumbprint(),
-            jkt: None,
-        },
+        agent_cnf: Confirmation::SvidThumbprint(*actor.certificate_thumbprint()),
         target_backend: name.clone(),
         target_tool: None,
         requested_scopes: BTreeSet::from([invoke]),
@@ -2008,9 +2012,20 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
             T0,
         )
         .unwrap();
-    assert_eq!(&child.claims.act, actor.spiffe_id());
-    assert_eq!(&child.claims.cnf.x5t_s256, gateway.certificate_thumbprint());
-    let rs = OAuthResourceServer::new(child.claims.aud.clone(), world.issuer_uri.clone());
+    assert_eq!(
+        child.claims.act.as_ref().map(ActorChain::current),
+        Some(actor.spiffe_id())
+    );
+    assert_eq!(
+        child.claims.cnf,
+        Confirmation::SvidThumbprint(*gateway.certificate_thumbprint())
+    );
+    let rs = OAuthResourceServer::new(
+        child.claims.aud.clone(),
+        world.issuer_uri.clone(),
+        world.token_svc_spiffe.clone(),
+    )
+    .with_catalog(svc.catalog());
     let verify = |peer| {
         rs.verify_mtls_access_token(
             Some(&child.compact_jws),
@@ -2131,9 +2146,170 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
     let direct_child = svc
         .exchange(direct, &world.roots, &revocations, T0)
         .unwrap();
-    assert_eq!(direct_child.claims.forwarder, None);
     assert_eq!(
-        &direct_child.claims.cnf.x5t_s256,
-        actor.certificate_thumbprint()
+        direct_child.claims.cnf,
+        Confirmation::SvidThumbprint(*actor.certificate_thumbprint())
     );
+}
+
+#[derive(Default)]
+struct InMemoryNonceStore(Mutex<BTreeSet<(SpiffeId, Jti)>>);
+
+impl ReplayStore for InMemoryNonceStore {
+    fn consume(
+        &self,
+        actor: &SpiffeId,
+        nonce: &Jti,
+        _expires_at: UnixMillis,
+    ) -> Result<(), ReplayError> {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .insert((actor.clone(), nonce.clone()))
+        {
+            Ok(())
+        } else {
+            Err(ReplayError::AlreadyUsed)
+        }
+    }
+}
+
+#[test]
+fn forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let mut doc = world.default_catalog_doc();
+    doc.version += 1;
+    let name = BackendName::parse("specialist-agent").unwrap();
+    let invoke = ScopeName::parse("a2a:invoke").unwrap();
+    doc.agents
+        .iter_mut()
+        .find(|entry| entry.name == name)
+        .unwrap()
+        .allowed_targets
+        .insert(name.clone(), BTreeSet::from([invoke.clone()]));
+    svc.update_catalog(world.sign_and_load_catalog(&doc).1)
+        .unwrap();
+
+    let actor_spiffe = spiffe("finance", "specialist-agent");
+    let actor_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000081").unwrap();
+    let actor_issued = world
+        .transport_ca
+        .issue_workload(
+            &actor_spiffe,
+            Some(&actor_pod),
+            Duration::from_secs(3600),
+            T0,
+        )
+        .unwrap();
+    let actor_leaf = CertificateDer::from(actor_issued.certificate_der().to_vec());
+    let actor_pkcs8 =
+        PrivatePkcs8KeyDer::from_pem_slice(actor_issued.private_key_pem().as_bytes()).unwrap();
+    let actor_signer =
+        SigningKey::from_pkcs8(SignatureAlgorithm::Es256, actor_pkcs8.secret_pkcs8_der()).unwrap();
+    let actor_peer = tls_peer(&world.transport_ca, &actor_spiffe, &actor_pod);
+
+    let gateway_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000082").unwrap();
+    let gateway_peer = tls_peer(
+        &world.transport_ca,
+        &spiffe("tatarus-system", "gateway-egress"),
+        &gateway_pod,
+    );
+
+    let server_issued = world
+        .transport_ca
+        .issue_workload(&world.token_svc_spiffe, None, Duration::from_secs(3600), T0)
+        .unwrap();
+    let server_workload = WorkloadIdentity::from_pem(
+        server_issued.cert_chain_pem().as_bytes(),
+        server_issued.private_key_pem().as_bytes(),
+        world.transport_ca.bundle_pem().as_bytes(),
+    )
+    .unwrap();
+    let identity_source = IdentitySource::fixed(server_workload, Arc::new(ManualClock::new(T0)));
+    let replay_store = InMemoryNonceStore::default();
+    let rev = RevocationSet::new();
+
+    let ha_root = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "ha-gateway-client".to_owned(),
+                sub: Subject::Service(spiffe("finance", "scheduler")),
+                session_started_at: None,
+                entry_agent: name.clone(),
+                agent_pod_uid: actor_pod,
+                agent_cnf: Confirmation::SvidThumbprint(*actor_peer.certificate_thumbprint()),
+                target_backend: name,
+                target_tool: None,
+                requested_scopes: BTreeSet::from([invoke]),
+                requested_hops: Some(2),
+                requested_tree_ttl: None,
+                high_assurance: true,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .unwrap();
+
+    let target_uri = ResourceUri::parse("https://payments.internal/mcp").unwrap();
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#.to_vec();
+    let proof_req =
+        ProofExchangeRequest::new(&target_uri, &Method::POST, &body, &ha_root.compact_jws).unwrap();
+    let compact_proof = sign_exchange_proof(&actor_signer, &actor_leaf, &proof_req, T0).unwrap();
+
+    let req = ExchangeRequest {
+        subject_token: ha_root.compact_jws.clone(),
+        caller: ExchangeCaller::GatewayWithProof {
+            peer: gateway_peer.clone(),
+            actor: actor_peer.clone(),
+            proof: ForwardedProof {
+                chain: vec![actor_leaf],
+                compact_proof,
+                method: Method::POST,
+                body,
+            },
+        },
+        target_backend: BackendName::parse("payments-mcp").unwrap(),
+        target_tool: None,
+        requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+        operation_binding: None,
+    };
+
+    // Calling `exchange` without a replay store fails closed:
+    assert_eq!(
+        svc.exchange(req.clone(), &world.roots, &rev, T0)
+            .unwrap_err(),
+        MintError::HighAssuranceRequiresFreshPop
+    );
+
+    // First call with `exchange_with_proof` verifies the SVID-bound proof, consumes the nonce,
+    // binds `act` to `specialist-agent`, and binds `cnf` to the gateway's separate egress SVID!
+    let child = svc
+        .exchange_with_proof(
+            req.clone(),
+            &world.roots,
+            &rev,
+            &identity_source,
+            &replay_store,
+            T0,
+        )
+        .unwrap();
+    assert_eq!(
+        child.claims.act.as_ref().map(ActorChain::current),
+        Some(&actor_spiffe)
+    );
+    assert_eq!(
+        child.claims.cnf,
+        Confirmation::SvidThumbprint(*gateway_peer.certificate_thumbprint())
+    );
+
+    // Replaying the exact same proof a second time is refused!
+    assert!(matches!(
+        svc.exchange_with_proof(req, &world.roots, &rev, &identity_source, &replay_store, T0,),
+        Err(MintError::InvalidActorProof(_))
+    ));
 }

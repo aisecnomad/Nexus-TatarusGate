@@ -163,15 +163,11 @@ pub struct Allowed<P> {
     /// validated request. The freshness ladder is applied to this before the
     /// call is sent.
     ///
-    /// A model request that enables a registered provider-hosted tool is
-    /// not a plain model route, because a registered hosted tool is a tool.
-    /// The Engine resolves such a request to [`TargetKind::Tool`](crate::TargetKind::Tool),
-    /// in the classes of the route and of every hosted tool the request
-    /// enables together, with the most damaging of their effects. Resolved
-    /// as a model route it would take the ladder's exception for model
-    /// routes, and the provider would run a high-impact tool on behalf of a
-    /// node that can no longer hear a kill. This crate cannot check the
-    /// resolution: it sees only the target the Engine names.
+    /// For a model request that enables a registered provider-hosted tool,
+    /// the Engine resolves this to [`TargetKind::Tool`](crate::TargetKind::Tool).
+    /// The target carries the combined classes of the route and every
+    /// enabled hosted tool, with the most consequential of their effects.
+    /// The ladder relies on the Engine to supply these Registry facts.
     pub target: Target,
     /// What to send.
     pub payload: P,

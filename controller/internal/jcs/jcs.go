@@ -242,7 +242,14 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 	case float64:
 		return writeCanonicalFloat(buf, val)
 	case float32:
-		return writeCanonicalFloat(buf, float64(val))
+		if math.IsNaN(float64(val)) || math.IsInf(float64(val), 0) {
+			return ErrNonFiniteNumber
+		}
+		normalized, err := strconv.ParseFloat(strconv.FormatFloat(float64(val), 'e', -1, 32), 64)
+		if err != nil {
+			return err
+		}
+		return writeCanonicalFloat(buf, normalized)
 	case int:
 		return writeSafeInt(buf, int64(val))
 	case int64:

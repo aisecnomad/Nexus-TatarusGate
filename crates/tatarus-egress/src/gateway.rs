@@ -1,0 +1,647 @@
+//! Egress enforcement point gateway: pinned-origin credential injection,
+//! break-glass origin preservation, immediate kill enforcement, trace baggage
+//! stripping, untrusted-tier pool isolation, and exactly-one injection receipts
+//! (`SUP-056`, `OPS-030`, `IDN-139`, `IDN-140`, `IDN-142`, `OBS-008`,
+//! `OBS-126`, `DEL-080`, `REV-032`, `DEP-035`, `RMP-055`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use http::HeaderName;
+use serde::{Deserialize, Serialize};
+use tatarus_core::{Reason, SpiffeId, TrustTier, Txn, UnixMillis};
+use tatarus_crypto::Signer;
+use thiserror::Error;
+use zeroize::Zeroize;
+
+use crate::origin::{OriginError, PinnedOrigin, validate_resolved_ips};
+use crate::partner::{
+    PartnerMessage, PartnerMessageSignature, PartnerSignatureError, sign_partner_message,
+    valid_request_target,
+};
+
+/// Pool tier of the egress enforcement point (`DEP-034`, `DEP-035`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressPool {
+    /// High-assurance / trusted enforcement pool.
+    Trusted,
+    /// Untrusted-tier pool (`TrustTier = 3`): forbidden from reaching internal backends (`DEP-035`).
+    UntrustedTier,
+}
+
+impl EgressPool {
+    /// Constructs an egress pool classification from a [`TrustTier`].
+    #[must_use]
+    pub const fn from_trust_tier(tier: TrustTier) -> Self {
+        if tier.get() >= 3 {
+            Self::UntrustedTier
+        } else {
+            Self::Trusted
+        }
+    }
+}
+
+/// Destination classification registered in egress routing (`DEL-080`, `DEP-035`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationClass {
+    /// External third-party SaaS / remote MCP backend (`SUP-056`).
+    ExternalRemoteSaas,
+    /// External partner agent/API requiring partner message signatures (`RMP-055`).
+    ExternalPartner,
+    /// Internal mesh or corporate backend unreachable from untrusted-tier pools (`DEP-035`).
+    InternalBackend,
+}
+
+/// Kind of egress traffic (`DEL-080`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressTrafficKind {
+    /// Standard tool call.
+    ToolCall,
+    /// Model provider inference route (`DEL-080` requires caller registered as agentic).
+    ModelRoute,
+    /// Agent-to-agent route (`DEL-080` requires caller registered as agentic).
+    AgentRoute,
+}
+
+/// Registered allowlist entry for an outbound destination (`SUP-056`, `DEL-080`, `REL-074`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressRoutePolicy {
+    /// Canonical pinned HTTPS origin.
+    pub origin: PinnedOrigin,
+    /// Destination classification (external SaaS, partner, or internal).
+    pub class: DestinationClass,
+    /// Partner ID used to sign outbound requests when `class == ExternalPartner` (`RMP-055`).
+    pub partner_id: Option<String>,
+}
+
+/// Short-lived brokered credential pinned to a single [`PinnedOrigin`] (`SUP-056`, `OPS-030`).
+///
+/// - Zeroizes its secret value in memory on `Drop`.
+/// - Redacts its secret value in `Debug`.
+/// - Implements neither `Display` nor `Serialize`.
+pub struct PinnedEgressCredential {
+    pinned_origin: PinnedOrigin,
+    header_name: String,
+    header_prefix: String,
+    secret: String,
+    provider_ttl: Duration,
+    expires_at: UnixMillis,
+}
+
+impl Drop for PinnedEgressCredential {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+impl fmt::Debug for PinnedEgressCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedEgressCredential")
+            .field("pinned_origin", &self.pinned_origin)
+            .field("header_name", &self.header_name)
+            .field("secret", &"<redacted>")
+            .field("provider_ttl", &self.provider_ttl)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Errors returned when constructing a [`PinnedEgressCredential`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PinnedCredentialError {
+    /// Header name or prefix contained invalid or control characters.
+    #[error("credential header name or prefix is invalid")]
+    InvalidHeader,
+    /// Secret value is empty or contains CR/LF/NUL/control bytes.
+    #[error("credential secret value is invalid")]
+    InvalidSecret,
+    /// Credential is already expired.
+    #[error("credential is already expired")]
+    Expired,
+}
+
+impl PinnedEgressCredential {
+    /// Constructs a credential pinned exclusively to `pinned_origin` (`SUP-056`).
+    ///
+    /// # Errors
+    /// Returns [`PinnedCredentialError`] if header/secret validation fails or `expires_at <= now`.
+    pub fn new(
+        pinned_origin: PinnedOrigin,
+        header_name: &str,
+        header_prefix: &str,
+        secret: String,
+        expires_at: UnixMillis,
+        now: UnixMillis,
+    ) -> Result<Self, PinnedCredentialError> {
+        let header = HeaderName::from_bytes(header_name.as_bytes())
+            .map_err(|_| PinnedCredentialError::InvalidHeader)?;
+        let lower_header = header.as_str().to_owned();
+        if reserved_header(&lower_header.replace('_', "-"))
+            || header_prefix.bytes().any(|b| !(0x20..=0x7e).contains(&b))
+        {
+            return Err(PinnedCredentialError::InvalidHeader);
+        }
+        if secret.is_empty() || !secret.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(PinnedCredentialError::InvalidSecret);
+        }
+        if expires_at.0 <= now.0 {
+            return Err(PinnedCredentialError::Expired);
+        }
+        let provider_ttl = expires_at.since(now);
+        Ok(Self {
+            pinned_origin,
+            header_name: lower_header,
+            header_prefix: header_prefix.to_owned(),
+            secret,
+            provider_ttl,
+            expires_at,
+        })
+    }
+
+    /// The sole origin to which this credential may ever be attached (`SUP-056`, `OPS-030`).
+    #[must_use]
+    pub const fn pinned_origin(&self) -> &PinnedOrigin {
+        &self.pinned_origin
+    }
+
+    /// Provider-honoured credential validity window recorded in receipts (`IDN-139`).
+    #[must_use]
+    pub const fn provider_ttl(&self) -> Duration {
+        self.provider_ttl
+    }
+
+    /// Expiration timestamp.
+    #[must_use]
+    pub const fn expires_at(&self) -> UnixMillis {
+        self.expires_at
+    }
+
+    fn formatted_value(&self) -> String {
+        if self.header_prefix.is_empty() {
+            self.secret.clone()
+        } else {
+            format!("{} {}", self.header_prefix, self.secret)
+        }
+    }
+
+    /// Defense-in-depth scrubber ensuring an upstream echoing the injected secret
+    /// never delivers it back to an agent.
+    #[must_use]
+    pub fn scrub_response_text(&self, text: &str) -> String {
+        if self.secret.is_empty() || !text.contains(&self.secret) {
+            return text.to_owned();
+        }
+        text.replace(&self.secret, "[REDACTED_EGRESS_CREDENTIAL]")
+    }
+}
+
+/// Audit receipt emitted for every single brokered credential injection
+/// (`IDN-139`, `IDN-142`, `OBS-008`). Never carries raw secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialInjectionReceipt {
+    /// Tenant owning the request.
+    pub tenant_id: String,
+    /// Calling workload SPIFFE ID.
+    pub workload: SpiffeId,
+    /// Delegation tree identifier.
+    pub txn: Txn,
+    /// Canonical pinned origin that received the credential.
+    pub pinned_origin: String,
+    /// Lowercase header name populated on the outbound request.
+    pub header_name: String,
+    /// Remaining lifetime (seconds) the provider will honour this credential (`IDN-139`).
+    pub provider_ttl_secs: u64,
+    /// Injection timestamp.
+    pub injected_at: UnixMillis,
+}
+
+/// Specific reason an outbound request was refused by [`EgressGateway`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EgressDenyReason {
+    /// Calling workload was killed and blocked at egress (`REV-032`).
+    WorkloadKilled,
+    /// Delegation tree was killed; brokered credential stopped immediately (`IDN-140`).
+    TreeKilled,
+    /// Destination origin is not on the default-deny allowlist (`REL-074`).
+    DestinationNotAllowlisted,
+    /// Resolved IP set was empty or contained a private/loopback/metadata IP (SSRF defense).
+    SsrfBlocked(OriginError),
+    /// Untrusted-tier pool attempted to reach an internal backend (`DEP-035`).
+    UntrustedPoolInternalBackendForbidden,
+    /// Calling workload requested a model or agent route without agentic registration (`DEL-080`).
+    ServerNotRegisteredAsAgentic,
+    /// Brokered credential's pinned origin did not match request origin (`SUP-056`, `OPS-030`).
+    CredentialOriginMismatch,
+    /// Brokered credential was already expired at egress time.
+    CredentialExpired,
+    /// Outbound partner route required a signer or failed message signing (`RMP-055`).
+    PartnerSigningFailed(String),
+    /// Upstream returned a redirect to a different origin (`SUP-056`).
+    CrossOriginRedirectForbidden,
+    /// Method or request target is not a valid origin-form request.
+    InvalidRequestTarget,
+    /// An inbound header name or value was invalid.
+    InvalidInboundHeader,
+}
+
+/// Outbound request submitted to [`EgressGateway::prepare_outbound`].
+pub struct EgressRequest<'a> {
+    /// Tenant identifier.
+    pub tenant_id: &'a str,
+    /// Calling workload SPIFFE ID.
+    pub workload: &'a SpiffeId,
+    /// Delegation tree (`Txn`) identifier.
+    pub txn: &'a Txn,
+    /// Egress pool serving this request (`DEP-035`).
+    pub pool: EgressPool,
+    /// Traffic kind (`ToolCall`, `ModelRoute`, or `AgentRoute`).
+    pub traffic_kind: EgressTrafficKind,
+    /// HTTP method (`GET`, `POST`, etc.).
+    pub method: &'a str,
+    /// Target HTTPS [`PinnedOrigin`].
+    pub destination: &'a PinnedOrigin,
+    /// Request path and optional query string starting with `'/'`.
+    pub path_and_query: &'a str,
+    /// DNS-resolved IP addresses for `destination` checked before connecting.
+    pub resolved_ips: &'a [IpAddr],
+    /// Inbound request headers (will be sanitized: `baggage` and caller `authorization` stripped).
+    pub inbound_headers: &'a [(String, String)],
+    /// Request body bytes.
+    pub body: &'a [u8],
+    /// Optional brokered credential to inject strictly for its pinned origin (`SUP-056`).
+    pub credential: Option<&'a PinnedEgressCredential>,
+    /// Optional partner-route signing nonce (required on `ExternalPartner` routes).
+    pub partner_nonce: Option<&'a str>,
+    /// Break-glass bypass flag (`OPS-030`: NEVER widens pinned-origin or lifts kills!).
+    pub break_glass_bypass: bool,
+}
+
+/// Approved outbound request ready for wire transmission.
+///
+/// Header values may hold injected credentials, so `Debug` redacts sensitive
+/// header values to prevent accidental logging.
+pub struct ApprovedEgressRequest {
+    /// Target origin.
+    pub destination: PinnedOrigin,
+    /// Sanitized outbound headers (zero `baggage` on external routes; credential injected if applicable).
+    pub headers: Vec<(String, String)>,
+    /// Optional partner-route signature envelope (`RMP-055`).
+    pub partner_signature: Option<PartnerMessageSignature>,
+    /// Exactly one receipt if a credential was injected (`IDN-142`, `OBS-008`), else `None`.
+    pub injection_receipt: Option<CredentialInjectionReceipt>,
+    /// Number of `baggage` headers stripped (`OBS-126`).
+    pub stripped_baggage_count: usize,
+}
+
+impl fmt::Debug for ApprovedEgressRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovedEgressRequest")
+            .field("destination", &self.destination)
+            .field("header_count", &self.headers.len())
+            .field("has_partner_signature", &self.partner_signature.is_some())
+            .field("injection_receipt", &self.injection_receipt)
+            .field("stripped_baggage_count", &self.stripped_baggage_count)
+            .finish()
+    }
+}
+
+/// Outcome of [`EgressGateway::prepare_outbound`].
+#[derive(Debug)]
+pub enum EgressOutcome {
+    /// Request cleared all egress invariants and is ready to dispatch.
+    Allow(Box<ApprovedEgressRequest>),
+    /// Request was refused fail-closed.
+    Deny {
+        /// HTTP status code (`403` or `502`).
+        http_status: u16,
+        /// Canonical [`Reason`].
+        reason: Reason,
+        /// Detailed egress refusal reason.
+        detail: EgressDenyReason,
+    },
+}
+
+/// Stateful egress enforcement point (`egress` component).
+#[derive(Debug, Default)]
+pub struct EgressGateway {
+    routes: BTreeMap<PinnedOrigin, EgressRoutePolicy>,
+    agentic_callers: BTreeSet<SpiffeId>,
+    killed_workloads: BTreeSet<String>,
+    killed_trees: BTreeSet<String>,
+    receipt_log: Vec<CredentialInjectionReceipt>,
+}
+
+impl EgressGateway {
+    /// Creates a new default-deny [`EgressGateway`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an explicitly allowlisted destination route (`REL-074`).
+    pub fn register_route(&mut self, policy: EgressRoutePolicy) {
+        self.routes.insert(policy.origin.clone(), policy);
+    }
+
+    /// Updates caller registration from the trusted Registry snapshot (`DEL-080`).
+    pub fn set_agentic_caller(&mut self, workload: SpiffeId, registered: bool) {
+        if registered {
+            self.agentic_callers.insert(workload);
+        } else {
+            self.agentic_callers.remove(&workload);
+        }
+    }
+
+    /// Applies a workload kill blocking that workload at egress immediately,
+    /// even without a token (`REV-032`).
+    pub fn kill_workload(&mut self, workload: &SpiffeId) {
+        self.killed_workloads.insert(workload.as_str().to_owned());
+    }
+
+    /// Applies a tree kill stopping all brokered credential usage immediately (`IDN-140`).
+    pub fn kill_tree(&mut self, txn: &Txn) {
+        self.killed_trees.insert(txn.as_str().to_owned());
+    }
+
+    /// All [`CredentialInjectionReceipt`] records written by this gateway (`OBS-008`, `IDN-142`).
+    #[must_use]
+    pub fn injection_receipts(&self) -> &[CredentialInjectionReceipt] {
+        &self.receipt_log
+    }
+
+    /// Evaluates an HTTP redirect target against the original pinned origin (`SUP-056`, `OPS-030`).
+    ///
+    /// Redirects may only reuse the original allowlisted origin. A different
+    /// origin requires a new request through the complete egress policy.
+    ///
+    /// # Errors
+    /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on any origin change
+    /// or malformed redirect origin.
+    pub fn validate_redirect_target(
+        &self,
+        original_origin: &PinnedOrigin,
+        redirect_raw_origin: &str,
+        _credential_was_injected: bool,
+    ) -> Result<(), EgressDenyReason> {
+        let Ok(target) = PinnedOrigin::parse(redirect_raw_origin) else {
+            return Err(EgressDenyReason::CrossOriginRedirectForbidden);
+        };
+        if &target != original_origin {
+            return Err(EgressDenyReason::CrossOriginRedirectForbidden);
+        }
+        if !self.routes.contains_key(&target) {
+            return Err(EgressDenyReason::CrossOriginRedirectForbidden);
+        }
+        Ok(())
+    }
+
+    /// Enforces all egress invariants and prepares an outbound request.
+    ///
+    /// Order of fail-closed checks:
+    /// 1. Workload kill (`REV-032`) — enforced even without a token or under break-glass.
+    /// 2. Tree kill (`IDN-140`) — stops brokered credential use immediately.
+    /// 3. Default-deny destination allowlist (`REL-074`).
+    /// 4. Untrusted-tier pool isolation (`DEP-035`).
+    /// 5. Non-agentic model/agent route refusal (`DEL-080`).
+    /// 6. SSRF check on resolved IP addresses for external destinations.
+    /// 7. Pinned-origin credential verification (`SUP-056`, `OPS-030` — immune to bypass!).
+    /// 8. Header sanitization: strip `baggage` on external destinations (`OBS-126`) and
+    ///    caller `authorization` when injecting brokered credentials. Pin the authority.
+    /// 9. Partner-route outbound cryptographic signature (`RMP-055`).
+    /// 10. Exactly-one receipt emission per credential injection (`IDN-142`, `OBS-008`).
+    pub fn prepare_outbound(
+        &mut self,
+        req: &EgressRequest<'_>,
+        partner_signer: Option<&dyn Signer>,
+        now: UnixMillis,
+    ) -> EgressOutcome {
+        // 1. Workload kill blocks at egress immediately, even with no token (`REV-032`).
+        if self.killed_workloads.contains(req.workload.as_str()) {
+            return EgressOutcome::Deny {
+                http_status: 403,
+                reason: Reason::Revoked,
+                detail: EgressDenyReason::WorkloadKilled,
+            };
+        }
+
+        // 2. Tree kill stops brokered credential use immediately (`IDN-140`).
+        if self.killed_trees.contains(req.txn.as_str()) {
+            return EgressOutcome::Deny {
+                http_status: 403,
+                reason: Reason::Revoked,
+                detail: EgressDenyReason::TreeKilled,
+            };
+        }
+
+        // 3. Default-deny destination allowlist (`REL-074`).
+        let Some(route) = self.routes.get(req.destination) else {
+            return EgressOutcome::Deny {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: EgressDenyReason::DestinationNotAllowlisted,
+            };
+        };
+
+        // 4. Untrusted-tier pool cannot reach an internal backend (`DEP-035`).
+        if req.pool == EgressPool::UntrustedTier && route.class == DestinationClass::InternalBackend
+        {
+            return EgressOutcome::Deny {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: EgressDenyReason::UntrustedPoolInternalBackendForbidden,
+            };
+        }
+
+        // 5. Model and agent routes require a server registered as agentic (`DEL-080`).
+        if matches!(
+            req.traffic_kind,
+            EgressTrafficKind::ModelRoute | EgressTrafficKind::AgentRoute
+        ) && !self.agentic_callers.contains(req.workload)
+        {
+            return EgressOutcome::Deny {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: EgressDenyReason::ServerNotRegisteredAsAgentic,
+            };
+        }
+
+        if !valid_request_target(req.method, req.path_and_query) {
+            return EgressOutcome::Deny {
+                http_status: 403,
+                reason: Reason::PolicyError,
+                detail: EgressDenyReason::InvalidRequestTarget,
+            };
+        }
+
+        // 6. External destinations MUST resolve strictly to globally routable IPs (SSRF defense).
+        let is_external = matches!(
+            route.class,
+            DestinationClass::ExternalRemoteSaas | DestinationClass::ExternalPartner
+        );
+        if is_external && let Err(e) = validate_resolved_ips(req.resolved_ips) {
+            return EgressOutcome::Deny {
+                http_status: 403,
+                reason: Reason::PolicyDenied,
+                detail: EgressDenyReason::SsrfBlocked(e),
+            };
+        }
+
+        // 7. Pinned-origin credential check (`SUP-056`, `OPS-030`).
+        //    Notice `req.break_glass_bypass` is deliberately NOT allowed to relax this check!
+        let _bypass_cannot_widen_origin = req.break_glass_bypass;
+        if let Some(cred) = req.credential {
+            if cred.pinned_origin() != req.destination {
+                return EgressOutcome::Deny {
+                    http_status: 403,
+                    reason: Reason::PolicyDenied,
+                    detail: EgressDenyReason::CredentialOriginMismatch,
+                };
+            }
+            if cred.expires_at().0 <= now.0 {
+                return EgressOutcome::Deny {
+                    http_status: 403,
+                    reason: Reason::PolicyDenied,
+                    detail: EgressDenyReason::CredentialExpired,
+                };
+            }
+        }
+
+        // 8. Sanitize outbound headers: reject CRLF/control-byte header injection,
+        //    strip `baggage` for external destinations (`OBS-126`), strip caller-supplied
+        //    authority and signature fields on every route, and strip caller-supplied
+        //    credential header before injection.
+        let mut headers = Vec::with_capacity(req.inbound_headers.len().saturating_add(2));
+        let mut stripped_baggage_count: usize = 0;
+        let injected_header_name = req.credential.map(|c| c.header_name.as_str());
+        let authority = format!("{}:{}", req.destination.host(), req.destination.port());
+        headers.push(("host".to_owned(), authority));
+
+        for (k, v) in req.inbound_headers {
+            let lower = k.to_ascii_lowercase();
+            if HeaderName::from_bytes(k.as_bytes()).is_err()
+                || v.bytes().any(|b| b != b'\t' && !(0x20..=0x7e).contains(&b))
+            {
+                return EgressOutcome::Deny {
+                    http_status: 403,
+                    reason: Reason::PolicyError,
+                    detail: EgressDenyReason::InvalidInboundHeader,
+                };
+            }
+            if is_external && lower == "baggage" {
+                stripped_baggage_count = stripped_baggage_count.saturating_add(1);
+                continue;
+            }
+            let folded = lower.replace('_', "-");
+            if reserved_header(&folded) {
+                continue;
+            }
+            if let Some(target_hdr) = injected_header_name
+                && folded == target_hdr.replace('_', "-")
+            {
+                continue;
+            }
+            if is_external && lower == "authorization" && req.credential.is_some() {
+                continue;
+            }
+            headers.push((lower, v.clone()));
+        }
+
+        // 9. Partner-route outbound cryptographic message signature (`RMP-055`).
+        let partner_signature = if route.class == DestinationClass::ExternalPartner {
+            let Some(signer) = partner_signer else {
+                return EgressOutcome::Deny {
+                    http_status: 502,
+                    reason: Reason::DependencyUnavailable,
+                    detail: EgressDenyReason::PartnerSigningFailed(
+                        "partner route requires a configured signing key".to_owned(),
+                    ),
+                };
+            };
+            let Some(partner_id) = route.partner_id.as_deref() else {
+                return EgressOutcome::Deny {
+                    http_status: 502,
+                    reason: Reason::DependencyUnavailable,
+                    detail: EgressDenyReason::PartnerSigningFailed(
+                        "partner route missing configured partner_id".to_owned(),
+                    ),
+                };
+            };
+            let Some(nonce) = req.partner_nonce else {
+                return EgressOutcome::Deny {
+                    http_status: 403,
+                    reason: Reason::PolicyDenied,
+                    detail: EgressDenyReason::PartnerSigningFailed(
+                        "partner route requires a fresh signing nonce".to_owned(),
+                    ),
+                };
+            };
+            let pmsg = PartnerMessage {
+                method: req.method,
+                origin: req.destination,
+                path_and_query: req.path_and_query,
+                body: req.body,
+            };
+            match sign_partner_message(
+                signer,
+                partner_id,
+                &pmsg,
+                nonce,
+                now,
+                crate::partner::DEFAULT_MAX_SIGNATURE_TTL,
+            ) {
+                Ok(sig) => {
+                    headers.extend(sig.headers());
+                    Some(sig)
+                }
+                Err(e) => {
+                    return EgressOutcome::Deny {
+                        http_status: 502,
+                        reason: Reason::DependencyUnavailable,
+                        detail: EgressDenyReason::PartnerSigningFailed(format_sig_err(&e)),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
+        // 10. Inject brokered credential and emit EXACTLY ONE receipt (`IDN-139`, `IDN-142`, `OBS-008`).
+        let injection_receipt = if let Some(cred) = req.credential {
+            headers.push((cred.header_name.clone(), cred.formatted_value()));
+            let receipt = CredentialInjectionReceipt {
+                tenant_id: req.tenant_id.to_owned(),
+                workload: req.workload.clone(),
+                txn: req.txn.clone(),
+                pinned_origin: cred.pinned_origin().canonical_string(),
+                header_name: cred.header_name.clone(),
+                provider_ttl_secs: cred.provider_ttl().as_secs(),
+                injected_at: now,
+            };
+            self.receipt_log.push(receipt.clone());
+            Some(receipt)
+        } else {
+            None
+        };
+
+        EgressOutcome::Allow(Box::new(ApprovedEgressRequest {
+            destination: req.destination.clone(),
+            headers,
+            partner_signature,
+            injection_receipt,
+            stripped_baggage_count,
+        }))
+    }
+}
+
+fn reserved_header(name: &str) -> bool {
+    matches!(
+        name,
+        "host" | "signature" | "signature-input" | "content-digest"
+    ) || name.starts_with("x-tatarus-partner-")
+}
+
+fn format_sig_err(err: &PartnerSignatureError) -> String {
+    err.to_string()
+}
