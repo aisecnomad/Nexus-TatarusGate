@@ -24,23 +24,30 @@ components:
     - tatarus-mcp
     - tatarus-net
     - tatarus-schema
-    note: No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries.
+    - tatarus-edge-auth
+    note: 'No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries,
+      and so do gates 1 and 2 for a user''s token at the edge (tatarus-edge-auth, ADR 0025): RFC 9068
+      tokens against pinned issuers, DPoP proofs with the replay cache and the session hold, requireDpop,
+      maxAuthAge, the challenges and the RFC 9728 metadata. The level stays primitives: the workload side
+      of gate 1, the other gates and a running enforcement point are not here.'
   token-service:
     level: primitives
     crates:
     - tatarus-trust
     - tatarus-crypto
     - tatarus-net
-    - tatarus-exchange-proof
-    - tatarus-postgres-replay
+    - tatarus-idp-session
     elsewhere:
     - branch: claude/zealous-bardeen-biriqv
       crates:
       - tatarus-token
-    note: ADR 0001 places the Token Service in Rust. The shared exchange-proof library signs with an agent
-      SVID and verifies the request against a one-use nonce. The native database adapter authenticates
-      the PostgreSQL server and waits for synchronous remote apply. The production mint endpoint still
-      requires integration with the exchange kernel.
+    - branch: claude/zealous-bardeen-phase1
+      crates:
+      - tatarus-token
+    note: 'Signed statements, JWS and mutual TLS exist, and the session rules of the second and third
+      identity-provider signals (tatarus-idp-session, ADR 0024: the session check, the expiry rule and
+      the private_key_jwt client assertion, as a library with ports). Delegation tokens, the exchange
+      and the mint are on the other branches and not on this one.'
   approval-verifier:
     level: primitives
     crates:
@@ -58,8 +65,11 @@ components:
     - tatarus-revocation
     - tatarus-revocation-state
     - tatarus-revocation-api
-    note: Signed journal, retained checkpoints, freshness ladder and authenticated pull and push. Deployment,
-      continuous drill and global distribution need separate evidence.
+    - tatarus-idp-events
+    note: Signed journal, retained checkpoints, freshness ladder, authenticated pull and push (tatarus-revocation-api),
+      and the identity-provider event receiver checking pushed security event tokens against pinned issuers
+      (tatarus-idp-events, ADR 0023). Deployment, continuous drill and global distribution need separate
+      evidence.
   registry:
     level: library
     crates:

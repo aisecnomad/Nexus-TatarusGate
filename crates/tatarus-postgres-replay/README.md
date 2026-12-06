@@ -29,3 +29,18 @@ Rust 1.100.0, PostgreSQL 17.12, AMD EPYC 9V74, four-vCPU effective quota. All th
 | 1 | 31.47 / 50.80 / 71.66 | 1.026 / 1.660 / 3.439 |
 | 2 | 30.71 / 44.25 / 142.68 | 1.066 / 1.858 / 3.432 |
 | 3 | 32.15 / 53.48 / 69.47 | 1.057 / 1.421 / 1.921 |
+
+### Fenced promotion rehearsal
+
+The same test records the durable nonce set and collection watermark on the primary. It observes the candidate applying at least the primary's flushed WAL position, stops the old postmaster with immediate shutdown, checks that its listener is down, moves its data directory aside and verifies that its original start command fails. Only then does it promote the candidate. The new primary must have the entire recorded state, including individual expiry values.
+
+The native service refuses a promoted writer without synchronous replication. With one of two required standbys present, the 50 ms deadline prevents a fresh proof from being accepted. The surviving standby follows the promoted timeline. A new base backup rebuilds a read-only standby at the former writer address. A synchronously applied barrier and independent reads from both replicas establish that both can acknowledge work again. The service authenticates the promoted writer, rejects two previously committed proofs and accepts a fresh one. Finally, all three copies must have identical nonce rows and collection watermarks.
+
+The recorded interval starts before capturing the watermark and ends after the first fresh proof succeeds on the new writer. The test uses a monotonic clock for this measurement and a controlled credential clock to keep the original proofs eligible for the replay check throughout the drill. Each trial used a fresh, disk-backed PostgreSQL 17.12 deployment on the four-vCPU host described above.
+
+| Build | Trials | Persisted nonce rows retained in each trial | Recovery time through fresh admission |
+| --- | ---: | ---: | --- |
+| Debug | 3 | 3 | 1.414 s, 1.446 s, 1.501 s |
+| Release | 1 | 1,103 | 1.373 s |
+
+These runs exercise the local process fence, PostgreSQL promotion and authenticated replay admission. Production acceptance still requires a fault-independent fencing controller, three availability zones, storage encryption and recovery under concurrent traffic on the reference deployment. [Regional database requirements](../../docs/spec/architecture.md#state-stores)
