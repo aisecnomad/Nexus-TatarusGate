@@ -55,6 +55,25 @@
 //! JSON parser reads from the same bodies. The reference implementation
 //! itself has been read, not run: ADR 0026 says what that leaves open.
 //!
+//! # Ownership, cards and push notifications
+//!
+//! * [`Directory`] issues the gateway's own task and context keys, remembers
+//!   who owns each, and refuses every identifier a request names that is not
+//!   the caller's, with one answer for "unknown" and "not yours" (MED-111 to
+//!   MED-113).
+//! * [`AgentCard`] reads a card strictly, pins it by the digest of its
+//!   canonical bytes, verifies its signatures under pinned keys only and
+//!   never follows a key URL, builds the card the gateway serves in its place
+//!   and says which payload types the card declares (MED-115 to MED-123,
+//!   MED-125, MED-127, MED-147).
+//! * [`PushPolicy`] keeps webhooks off unless enabled, accepts only a webhook
+//!   the Registry recorded, and describes each delivery as a send to an
+//!   external sink that is decided again when it is made (MED-128 to
+//!   MED-131).
+//!
+//! None of them is wired into a gate yet: this crate is the part of the
+//! mediation that has no I/O, and ADR 0026 says what is and is not shown.
+//!
 //! # What a caller is never told
 //!
 //! Every error type here has fixed messages and holds no text from the input

@@ -378,6 +378,7 @@ fn a_malformed_signatures_member_is_refused() {
         json!([{"protected": "a", "signature": "b", "extra": 1}]),
         json!(vec![json!({"protected": "a", "signature": "b"}); 5]),
         json!([{"protected": "x".repeat(2049), "signature": "b"}]),
+        json!([{"protected": "a", "signature": "x".repeat(2049)}]),
     ] {
         let mut card = current_card();
         card["signatures"] = signatures.clone();

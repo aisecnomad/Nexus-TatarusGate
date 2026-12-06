@@ -77,6 +77,19 @@ development CA signs any pod UID, so the cap is not a security control there.
 | W11 | Info | There is no multi-replica reader that merges all replicas for `reconcile`. Callers page through `MtlsTransport::read_page`. | None. | Add the union reader. |
 | W12 | Info | Closed by review: a writer could pad the signature list of the enrolment and node certificates of its chain, and a page of such records outgrew the node budget of `read_page`. The node certificate now carries exactly one signature (`verify_node_chain`) and the client's budget is the most a page of entries the store admits can hold. The enrolment certificate may still carry the signatures of several roots, and padding it costs verification time in proportion to the 16-signature cap. | None. | None. |
 
+## tatarus-a2a
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| A1 | Medium | The task directory is in memory. It is not persisted and not shared between replicas: after a restart, or on a replica that did not issue a key, every task is unknown and refused (fail closed). MED-112's cross-replica case is not shown. | Run one replica per route, or route a caller to the replica that issued its keys, and tell callers that a restart ends their tasks. | A directory backed by the WAL or a shared store, with the tree's lifetime as the retention. |
+| A2 | Info | "The same user from a later tree" is read strictly: a task made in one delegation tree is not reachable from a later tree of the same user (MED-Q18 does not say). | A caller that needs it starts the follow-up inside the original tree. | Decide MED-Q18, then relax one rule in `Directory::authorise`. |
+| A3 | Low | A `ListTasks` page token is the agent's own and is forwarded as written. An agent that encodes another tenant's task identifier in it tells the caller that identifier. The tasks in the page are cut to the caller's. | Do not route agents that put identifiers in page tokens. | Wrap page tokens in a gateway-issued, caller-bound token. |
+| A4 | Info | The reply for an unknown and for a foreign task is the same bytes. The time to produce it is not equalised. | None. | Constant-work lookup, if timing ever matters here. |
+| A5 | Medium | Nothing calls this crate: no gate, route or adapter applies `classify`, `Directory`, `AgentCard` or `PushPolicy`. Every requirement it supports is partial for that reason. | Do not claim a route is protected by it. | The A2A gate adapter of Phase 2. |
+| A6 | Low | The reference implementation was read, not run, so "the agent reads what the gateway read" rests on the SDK's source and on this reader being stricter, not on a differential run. | A reviewer who may run the SDKs adds the comparison. | A differential harness over a generated corpus, as `tools/differential` does for canonical JSON. |
+| A7 | Low | In a served card only the endpoints are rewritten. Other URLs (security schemes, extensions, documentation, icons) stay as the origin wrote them, so an origin address can still appear in one. A text part's own `mediaType` is not examined against the card. | Review a card for such URLs when it is pinned. | Rewrite or refuse every URL of a served card that is not on an allow-list. |
+| A8 | Info | A webhook "matches the Registry" only if the URL is recorded exactly (MED-Q20 does not say what is recorded). | Record each webhook URL that is meant. | Decide MED-Q20. |
+
 ## tatarus-registry
 
 | # | Severity | Limit | Do now | Structural fix |

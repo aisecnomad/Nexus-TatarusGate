@@ -271,6 +271,11 @@ fn the_registry_records_removes_and_counts() {
     assert!(registry.record(url(KNOWN)));
     assert!(!registry.record(url(KNOWN)));
     assert_eq!(registry.len(), 1);
+    assert!(!registry.is_empty());
+    assert!(registry.record(url("https://hooks.example.com/second")));
+    assert_eq!(registry.len(), 2);
+    assert!(registry.remove(&url("https://hooks.example.com/second")));
+    assert_eq!(registry.len(), 1);
     assert!(registry.contains(&url(KNOWN)));
     assert!(!registry.contains(&url("https://hooks.example.com/b")));
     assert!(registry.remove(&url(KNOWN)));

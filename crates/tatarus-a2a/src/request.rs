@@ -64,8 +64,8 @@ const LISTABLE_STATES: [&str; 8] = [
 
 /// An A2A request that has been read and found well formed.
 ///
-/// A value of this type has the properties listed in the [module
-/// documentation](self), and it cannot be built any other way than by
+/// A value of this type has the properties listed in the crate
+/// documentation, and it cannot be built any other way than by
 /// [`classify`].
 ///
 /// `Debug` shows the identifiers and the operation. It does not show the

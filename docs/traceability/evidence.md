@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 38 of 3,889 requirements have an entry (32 of 2,757 security-critical): 1 full and 37 partial, over 130 named tests.
+Branch `claude/confident-mayer-zdjd86`. 68 of 3,889 requirements have an entry (59 of 2,757 security-critical): 1 full and 67 partial, over 264 named tests.
 
 ## By section
 
@@ -19,12 +19,12 @@ Branch `claude/confident-mayer-zdjd86`. 38 of 3,889 requirements have an entry (
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 2 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 2 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
-| Request lifecycle | LIFE | 236 | 0 | 16 |
-| Identity and trust | IDN | 152 | 0 | 0 |
+| Request lifecycle | LIFE | 236 | 0 | 17 |
+| Identity and trust | IDN | 152 | 0 | 1 |
 | Delegation | DEL | 124 | 0 | 2 |
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 7 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 32 |
 | Inspection | INS | 248 | 0 | 0 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
@@ -32,7 +32,7 @@ Branch `claude/confident-mayer-zdjd86`. 38 of 3,889 requirements have an entry (
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 2 |
 | Revocation and kill switch | REV | 151 | 0 | 0 |
 | Key management | KEY | 146 | 0 | 1 |
-| Threat model | THR | 218 | 0 | 0 |
+| Threat model | THR | 218 | 0 | 3 |
 | Observability and audit | OBS | 171 | 0 | 0 |
 | Deployment, availability and performance | DEP | 310 | 0 | 1 |
 | Operations | OPS | 122 | 0 | 0 |
@@ -209,6 +209,21 @@ Tests:
 - `tatarus-canon::rfc8785::members_sort_by_utf16_code_units_as_in_rfc_8785_section_3_2_3`
 - `tatarus-canon::rfc8785::strings_are_escaped_as_in_section_3_2_2_2`
 
+### LIFE-043: Gate 4 verifies the Agent Card signature
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A card signed outside the crate, from the canonical bytes an independent canonicaliser (serde_json) writes, verifies under the key pinned for it. The same card with one URL changed after signing does not verify, nor does a signature whose key is not pinned. A partner's card with no signature is refused, and the key offered inside the header (jku, jwk, x5u, x5c) decides nothing.
+
+**Does not show.** Gate 4: there is no gate, no request path and no Registry to hold the pinned keys, so nothing verifies a card at a gate. Only ES256 and Ed25519 are exercised.
+
+Tests:
+- `tatarus-a2a::card::a_signature_made_outside_the_crate_verifies_under_the_pinned_key`
+- `tatarus-a2a::card::a_card_changed_after_it_was_signed_does_not_verify`
+- `tatarus-a2a::card::a_signature_that_is_not_pinned_verifies_nothing`
+- `tatarus-a2a::card::a_partner_card_needs_a_verifying_signature`
+- `tatarus-a2a::card::jku_jwk_x5u_and_x5c_in_the_header_are_not_followed_or_trusted`
+
 ### LIFE-044: Gate 4 verifies the destination address
 
 Partial; security-critical; components at level primitives.
@@ -371,6 +386,19 @@ Partial; security-critical; components at level primitives.
 Tests:
 - `tatarus-core::lib::refusal::tests::wire_form_has_no_free_text`
 - `tatarus-pep::fail_closed::only_what_fits_the_reason_survives_from_an_engine_refusal`
+
+### IDN-025: A partner agent presents a signed Agent Card and an OAuth client pinned in the Registry
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The card half of the requirement: a partner's Agent Card is admitted for review only with a signature that verifies under a key pinned for that partner, and a signature made with another key that names the pinned key's kid verifies nothing.
+
+**Does not show.** The OAuth client pinned in the Registry, and the presentation of the partner's token: nothing here reads a token or knows a client. The Registry's pinning of the partner's key is the caller's input.
+
+Tests:
+- `tatarus-a2a::card::a_partner_card_needs_a_verifying_signature`
+- `tatarus-a2a::card::a_signature_that_is_not_pinned_verifies_nothing`
+- `tatarus-a2a::card::a_kid_cannot_pick_a_key_it_does_not_belong_to`
 
 ### DEL-012: Issuer algorithm and keys are pinned; other, symmetric or none algorithms are refused
 
@@ -554,6 +582,396 @@ Tests:
 - `tatarus-net::loopback::egress::what_the_guard_returns_is_cut_at_the_limit_and_carries_the_callers_port`
 - `tatarus-net::loopback::egress::the_guard_refuses_a_metadata_address_at_the_limit_itself`
 
+### MED-104: A2A 1.0 is supported on the JSON-RPC binding
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** A request for each of the eleven operations of the 1.0 form, with every member the specification gives it, is read, and what is read (task, context, references, tenant, registration) is what an independent JSON parser finds at the places a second reader names. Generated and edited bodies are read as the independent parser reads them or refused, and no byte string makes the reader panic. The body limit (2 MiB) and the node limit (400,000 values and members) are pinned to the byte and to the value.
+
+**Does not show.** A running gateway route: nothing serves a request. The 1.0 specification was read from the SDK's source and not from a live agent, and the SDK was not run. gRPC and HTTP+JSON are not read (MED-105 defers them).
+
+Tests:
+- `tatarus-a2a::classify::a_well_formed_request_is_classified_and_its_pieces_are_there`
+- `tatarus-a2a::classify::every_operation_is_classified_in_every_form_it_has`
+- `tatarus-a2a::classify::the_version_header_must_agree_with_the_form_of_the_method`
+- `tatarus-a2a::classify::the_size_limit_is_two_mebibytes_to_the_byte`
+- `tatarus-a2a::classify::the_node_limit_is_four_hundred_thousand_to_the_value`
+- `tatarus-a2a::templates::every_full_request_is_accepted_and_read_as_the_independent_reader_reads_it`
+- `tatarus-a2a::properties::an_accepted_request_is_read_as_an_independent_parser_reads_it`
+- `tatarus-a2a::properties::it_never_panics_on_any_bytes`
+
+### MED-106: A2A requests in the older 0.3 form are passed through
+
+Partial; not security-critical; components at level primitives.
+
+**Shows.** A request in the 0.3 form (slash method names, an absent or `0.3` version header, `user` as the role, `kind` on a part) is read, not refused for its version, and is read as the same operation and the same identifiers as the equivalent 1.0 request.
+
+**Does not show.** Passing the request through to a backend: the crate classifies and rewrites, it does not forward. The 0.3 member lists were taken from the SDK's source (0.3.26) and not from a run.
+
+Tests:
+- `tatarus-a2a::classify::every_operation_is_classified_in_every_form_it_has`
+- `tatarus-a2a::classify::the_legacy_operations_read_their_members`
+- `tatarus-a2a::classify::the_legacy_form_has_no_tenant_and_no_current_member_names`
+- `tatarus-a2a::lib::version::tests::the_two_values_and_none_are_read`
+- `tatarus-a2a::templates::parameters_that_both_forms_accept_mean_the_same_thing_in_both`
+
+### MED-107: A2A 0.3 method names are mapped to the same operations for authorization
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Each of the ten 0.3 method names maps to the operation of the same meaning as its 1.0 name, so a rule written for `CancelTask` governs `tasks/cancel`, and `Operation::name` is the one name that policy, rate limits and receipts use whichever spelling arrived.
+
+**Does not show.** The authorisation that uses the name: this crate decides no policy. The table comes from the reference implementation's dispatch tables as read, not run (MED-Q17 says the mapping has to come from outside the specification).
+
+Tests:
+- `tatarus-a2a::lib::operation::tests::every_legacy_name_is_the_operation_it_should_be`
+- `tatarus-a2a::lib::operation::tests::every_current_name_is_the_operation_it_should_be`
+- `tatarus-a2a::lib::operation::tests::a_name_is_matched_exactly_and_nothing_near_it_is_an_operation`
+- `tatarus-a2a::lib::operation::tests::display_and_method_agree_with_the_name`
+- `tatarus-a2a::classify::every_operation_is_classified_in_every_form_it_has`
+
+### MED-108: An A2A 0.3 request that maps to none of the operations is refused
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A method that is none of the operations is refused with the request's own id and a fixed reason; the match is byte for byte, so a different case, a trailing space or a neighbouring spelling is not an operation; and `tasks/list`, which 0.3 does not have, is refused in the 0.3 form.
+
+**Does not show.** The audit record of the refusal and the status a gateway puts on the wire: the crate gives the JSON-RPC reply only.
+
+Tests:
+- `tatarus-a2a::lib::operation::tests::a_name_is_matched_exactly_and_nothing_near_it_is_an_operation`
+- `tatarus-a2a::lib::operation::tests::the_older_form_has_no_way_to_list_tasks`
+- `tatarus-a2a::classify::a_method_that_is_none_of_the_operations_is_refused_with_its_id`
+- `tatarus-a2a::classify::the_method_must_be_a_string`
+
+### MED-109: Each A2A operation is authorized on its own
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Every request is classified as exactly one of eleven operations, each with its own name and its own access class (starts, reads, lists, changes, none), including the four webhook operations and the extended card, so that authorisation for one operation can be decided without granting another.
+
+**Does not show.** The authorisation itself: no policy is evaluated here, so that a permission for one operation does not grant another is a property the caller must keep, and nothing here shows it does.
+
+Tests:
+- `tatarus-a2a::lib::operation::tests::each_operation_is_in_exactly_one_access_class_and_the_classes_are_right`
+- `tatarus-a2a::lib::operation::tests::all_lists_each_operation_once_and_the_names_are_all_different`
+- `tatarus-a2a::lib::operation::tests::streaming_and_push_configuration_flags_are_exact`
+- `tatarus-a2a::classify::every_operation_is_classified_in_every_form_it_has`
+
+### MED-111: Reading, listing, cancelling and subscribing to a task are authorized against its creating user and tree
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Every operation that reads, lists, cancels, subscribes to or changes the webhooks of a task reaches it only for a caller that matches the owner on tenant, subject and delegation tree, on the backend the request is routed to. A caller that differs on any axis is refused, and so is a request that should name a task and names none. The tasks a message refers to and the context it joins are held to the same rule, and a list is cut to the caller's own. A model written separately, run over random sequences of registrations, endings, sweeps and requests, agrees with the directory, and a second test shows the model reaches both outcomes.
+
+**Does not show.** The reading of 'the same user from a later tree': it is refused (MED-Q18 does not say). The owner is built by the caller from claims it has verified, so nothing here shows that the claims are right. No gate calls the directory.
+
+Tests:
+- `tatarus-a2a::directory::every_operation_that_names_a_task_reaches_it_for_its_owner_and_only_then`
+- `tatarus-a2a::directory::the_first_axis_that_differs_is_the_one_reported_and_all_of_them_are_refused`
+- `tatarus-a2a::directory::a_list_is_cut_down_to_what_the_caller_owns_on_the_route`
+- `tatarus-a2a::directory::an_operation_on_a_task_that_names_none_is_refused`
+- `tatarus-a2a::directory::a_context_the_client_chose_is_refused`
+- `tatarus-a2a::directory::every_task_a_message_refers_to_must_be_the_callers_and_is_renamed`
+- `tatarus-a2a::lib::directory::tests::an_operation_that_reads_or_changes_a_task_and_names_none_is_refused`
+- `tatarus-a2a::directory_model::the_directory_agrees_with_the_model`
+- `tatarus-a2a::directory_model::the_model_is_not_idle`
+
+### MED-112: The gateway keeps the mapping from its own task ID to tenant, owner and agent instance
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** The gateway issues its own 128-bit identifier for each task and context and keeps, for each, the tenant, the owner, the delegation tree, the backend (and the pod when there is one) and the agent's own identifier. An identifier is never reused or rebound to another owner; a source of randomness that fails or repeats registers nothing; two agents may use the same identifier of their own for different tasks; the directory is bounded in total and per tree and refuses instead of forgetting; ended tasks are kept for a retention period and then swept.
+
+**Does not show.** Persistence and sharing: the directory is in memory. After a restart or on a second replica it knows no task and refuses every one, so the requirement's mapping across replicas is not shown. Retention (24 hours by default) is this crate's choice, as MED-Q18 gives none.
+
+Tests:
+- `tatarus-a2a::directory::a_context_and_a_task_get_keys_of_their_own_kind_and_the_same_key_when_registered_again`
+- `tatarus-a2a::directory::an_instance_is_kept_and_a_task_that_moves_is_followed`
+- `tatarus-a2a::directory::the_agents_identifier_is_never_rebound_to_another_owner`
+- `tatarus-a2a::directory::the_agents_identifier_must_be_one_the_directory_can_keep`
+- `tatarus-a2a::directory::two_agents_may_use_the_same_identifier_for_different_tasks`
+- `tatarus-a2a::directory::the_directory_is_bounded_and_refuses_instead_of_forgetting`
+- `tatarus-a2a::directory::one_tree_cannot_use_up_the_directory_for_everyone`
+- `tatarus-a2a::directory::an_ended_task_is_kept_for_a_while_and_then_forgotten`
+- `tatarus-a2a::directory::a_swept_tree_gets_its_quota_back`
+- `tatarus-a2a::directory::a_key_that_is_already_in_use_is_never_issued_again`
+- `tatarus-a2a::directory::a_source_that_fails_registers_nothing`
+- `tatarus-a2a::lib::keys::tests::a_key_is_its_prefix_and_the_unpadded_base64url_of_sixteen_bytes`
+- `tatarus-a2a::lib::keys::tests::the_system_source_gives_different_bytes_each_time`
+
+### MED-113: A task ID that was guessed or learned elsewhere opens nothing
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A key learned elsewhere (another tenant's, another tree's, another backend's) opens nothing; an identifier that the gateway did not issue, including the agent's own name for a task, is refused; the refusal sent to the caller is the same bytes whether the task is unknown or someone else's; the denial prints no key and no name. A key has exactly one spelling: 22 characters of unpadded base64url whose last character has the two data bits and no other.
+
+**Does not show.** Timing: the time taken to refuse an unknown key and a foreign one is not made equal. A page token of the agent's own is forwarded as the agent wrote it, so an agent that puts another tenant's task identifier in one tells the caller.
+
+Tests:
+- `tatarus-a2a::directory::a_task_key_that_was_learned_elsewhere_opens_nothing`
+- `tatarus-a2a::directory::what_is_not_a_key_this_gateway_issued_is_refused_and_the_agents_own_name_is_among_it`
+- `tatarus-a2a::directory::a_refusal_is_the_same_bytes_whatever_was_wrong`
+- `tatarus-a2a::directory::a_denial_prints_no_key_and_no_name`
+- `tatarus-a2a::directory::a_task_and_a_context_that_are_not_a_pair_are_refused`
+- `tatarus-a2a::directory::a_context_a_task_names_must_be_the_owners_and_on_the_same_backend`
+- `tatarus-a2a::lib::keys::tests::nothing_but_the_canonical_spelling_is_a_key`
+- `tatarus-a2a::lib::keys::tests::the_last_character_cannot_carry_padding_bits`
+- `tatarus-a2a::lib::keys::tests::a_key_reads_back_as_itself`
+
+### MED-114: A kill's task cancellations are authorized by the kill itself, with a token good for CancelTask alone
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The directory can list the live tasks of one delegation tree whoever asks, in the same order each time, so that a kill knows what to cancel, and the end of a tree ends its tasks and contexts and no one else's.
+
+**Does not show.** The kill, the token that is good for `CancelTask` alone and the cancellations: none of them is here. This is the lookup a kill would use, and nothing more.
+
+Tests:
+- `tatarus-a2a::directory::a_kill_lists_the_live_tasks_of_a_tree_whoever_is_asking`
+- `tatarus-a2a::directory::the_tasks_of_a_tree_come_in_the_same_order_every_time`
+- `tatarus-a2a::directory::the_end_of_a_tree_ends_its_tasks_and_contexts_and_no_one_elses`
+
+### MED-115: An Agent Card must be approved and pinned
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A card is pinned by the SHA-256 of its canonical bytes without its signatures. The card that was pinned passes; any change to any member, including one the gateway does not read, is a different pin; a card re- signed with the same content keeps its pin.
+
+**Does not show.** Approval, and the storage of the pin: the Registry holds neither. That only a pinned card is served is the caller's to enforce, and nothing here does.
+
+Tests:
+- `tatarus-a2a::card::the_pinned_card_passes_and_any_other_is_a_mismatch`
+- `tatarus-a2a::card::a_card_with_one_field_changed_has_another_pin`
+- `tatarus-a2a::card::a_resigned_card_with_the_same_content_still_matches_its_pin`
+- `tatarus-a2a::card::members_the_gateway_does_not_read_are_kept_and_pinned`
+- `tatarus-a2a::card::the_gateway_card_has_a_pin_of_its_own`
+
+### MED-116: A partner agent's Agent Card must carry the origin's signature
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A card from a partner is admitted for review only with a signature that verifies under the partner's pinned key; an unsigned card is refused as such; a tampered card or a signature of an unpinned key verifies nothing.
+
+**Does not show.** Where the partner's key comes from and who pinned it: the caller passes the keys in.
+
+Tests:
+- `tatarus-a2a::card::a_partner_card_needs_a_verifying_signature`
+- `tatarus-a2a::card::a_card_changed_after_it_was_signed_does_not_verify`
+- `tatarus-a2a::card::a_signature_that_is_not_pinned_verifies_nothing`
+
+### MED-117: An unsigned Agent Card is accepted from inside the organisation under Registry review and pin
+
+Partial; security-critical; components at level library.
+
+**Shows.** An internal card with no signature is admitted for review as unsigned, and an internal card whose signatures are there and do not verify is refused rather than treated as unsigned.
+
+**Does not show.** The review, the counter-signature and the pin that the requirement says make an unsigned card trustworthy: who counter-signs, and with which key, is open (MED-Q19), and none of it is here.
+
+Tests:
+- `tatarus-a2a::card::an_internal_card_may_be_unsigned_but_not_wrongly_signed`
+- `tatarus-a2a::card::a_card_with_no_signature_is_unsigned`
+
+### MED-118: An Agent Card is fetched from /.well-known/agent-card.json
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** The crate names one path, `/.well-known/agent-card.json`.
+
+**Does not show.** A fetch: nothing here requests the path, refuses another, or fetches at all. The fetch client is Phase 3a.
+
+Tests:
+- `tatarus-a2a::card::the_card_path_is_the_one_well_known_path`
+
+### MED-119: A fetched Agent Card is canonicalised under RFC 8785
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A card is read as strict JSON (no duplicate member, no trailing text, no byte order mark, no lone surrogate, no number beyond a double) within 256 KiB, depth 16 and 20,000 values, and written as canonical bytes that equal what an independent canonicaliser writes for the test documents. Two renderings of one card with other member order and whitespace have one pin.
+
+**Does not show.** RFC 8785's hard cases (number formatting, non-ASCII ordering): the independent check here is serde_json on ASCII documents. Those cases are covered by the fixtures and differential tools of tatarus-canon, not by this crate's tests.
+
+Tests:
+- `tatarus-a2a::card::the_canonical_bytes_are_what_an_independent_canonicaliser_writes`
+- `tatarus-a2a::card::the_pin_is_the_digest_of_the_canonical_bytes`
+- `tatarus-a2a::card::two_renderings_of_one_card_have_one_pin`
+- `tatarus-a2a::card::a_card_that_is_not_strict_json_is_refused`
+- `tatarus-a2a::card::a_card_nested_deeper_than_the_limit_is_refused`
+- `tatarus-a2a::card::a_card_with_more_members_than_the_limit_is_refused`
+- `tatarus-a2a::card::a_card_over_the_size_limit_is_refused`
+- `tatarus-a2a::card::a_card_of_exactly_the_size_limit_is_read`
+
+### MED-120: A signed Agent Card is verified under RFC 7515 against keys pinned in the Registry
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A signature of a card is a JWS over the canonical card; it verifies only under a key that is pinned, whose thumbprint is the `kid`. A header that names another algorithm (none, HS256, RS256, the other curve), lists a critical extension, repeats a member, has no usable `kid` or is not an object verifies nothing; a signature made with one key that names another's `kid` verifies nothing; the unprotected header is not read; a card with signatures of which none verifies is refused, not called unsigned. Signatures made outside the crate verify, for ES256 and Ed25519, and a card of the largest size still does.
+
+**Does not show.** The provenance of the pinned keys, a check against a second JWS implementation (the crate's own verifier is used for both directions), and algorithms other than ES256 and Ed25519.
+
+Tests:
+- `tatarus-a2a::card::a_signature_made_outside_the_crate_verifies_under_the_pinned_key`
+- `tatarus-a2a::card::an_ed25519_signature_verifies_under_its_pinned_key`
+- `tatarus-a2a::card::a_card_changed_after_it_was_signed_does_not_verify`
+- `tatarus-a2a::card::a_kid_cannot_pick_a_key_it_does_not_belong_to`
+- `tatarus-a2a::card::a_header_with_the_wrong_algorithm_does_not_verify`
+- `tatarus-a2a::card::a_header_with_a_critical_extension_does_not_verify`
+- `tatarus-a2a::card::a_header_with_no_kid_or_a_bad_one_verifies_nothing`
+- `tatarus-a2a::card::a_header_that_is_not_an_object_or_repeats_a_member_verifies_nothing`
+- `tatarus-a2a::card::a_signature_that_is_not_base64url_verifies_nothing`
+- `tatarus-a2a::card::one_verifying_signature_among_bad_ones_is_enough_and_names_its_key`
+- `tatarus-a2a::card::two_pinned_signers_are_both_reported`
+- `tatarus-a2a::card::the_unprotected_header_of_a_signature_is_not_read`
+- `tatarus-a2a::card::a_malformed_signatures_member_is_refused`
+- `tatarus-a2a::card::a_signed_card_of_the_largest_size_still_verifies`
+
+### MED-121: A key URL inside an Agent Card is never followed
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A card whose header offers the signer's key by jku, jwk, x5u and x5c verifies only if the same key is pinned: the key came from the pin, not from the header. The crate does no I/O, so nothing is followed.
+
+**Does not show.** That no caller fetches such a URL: the property is that this crate provides no way to, not that none exists elsewhere.
+
+Tests:
+- `tatarus-a2a::card::jku_jwk_x5u_and_x5c_in_the_header_are_not_followed_or_trusted`
+
+### MED-122: The Agent Card the gateway serves has its URLs rewritten to point at the gateway
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** In the card the gateway serves, every JSON-RPC endpoint (1.0 interfaces; 0.3 `url` and additional interfaces) names the gateway, every endpoint of another binding is dropped, the origin's signatures are dropped, and nothing else changes. A card whose main endpoint is not JSON-RPC, or that has none, is refused rather than served with the origin's address. The binding name is matched exactly.
+
+**Does not show.** URLs that are not endpoints (security scheme URLs, extension URLs, documentation and icon URLs) are left as the origin wrote them, so an origin address can still appear in such a member. The gateway URL is chosen by the caller for each route.
+
+Tests:
+- `tatarus-a2a::card::the_gateway_card_leads_to_the_gateway_and_drops_other_bindings`
+- `tatarus-a2a::card::the_gateway_card_keeps_everything_else`
+- `tatarus-a2a::card::the_gateway_card_has_no_signature_of_the_origin`
+- `tatarus-a2a::card::a_legacy_card_is_rewritten_in_every_endpoint_and_other_transports_are_dropped`
+- `tatarus-a2a::card::a_legacy_card_with_no_preferred_transport_is_json_rpc`
+- `tatarus-a2a::card::a_legacy_card_whose_main_endpoint_is_not_json_rpc_is_refused`
+- `tatarus-a2a::card::a_card_with_no_json_rpc_endpoint_is_refused`
+- `tatarus-a2a::card::a_binding_name_is_matched_exactly`
+
+### MED-123: The gateway signs the Agent Card it serves
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The served card is the canonical bytes of the card with one signature whose protected header names the key's algorithm and thumbprint; it verifies under that key, covers exactly the canonical card, and re-reads to the same pin.
+
+**Does not show.** The key and the signing path: which key class signs, and whether cards are signed ahead of time or per request, is open (MED-Q19), and the signer here is any `Signer` the caller gives.
+
+Tests:
+- `tatarus-a2a::card::the_card_the_gateway_signs_verifies_under_its_key_and_is_the_canonical_card`
+- `tatarus-a2a::card::the_card_the_gateway_signs_names_the_algorithm_and_key_in_its_header`
+- `tatarus-a2a::card::the_signature_covers_the_canonical_card_and_nothing_else`
+
+### MED-125: The public Agent Card is minimal
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A minimal card keeps only the members it is told to keep, and none of what the extended card adds unless named.
+
+**Does not show.** Which members the minimal card has: the specification does not list them (MED-Q19), so the caller names them, and nothing here shows a sensible list.
+
+Tests:
+- `tatarus-a2a::card::only_the_named_members_survive_in_the_minimal_card`
+- `tatarus-a2a::card::the_minimal_card_leaks_nothing_it_was_not_asked_for`
+
+### MED-127: Agent Card skills are masked per caller
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A card can be reduced to the skills a caller may use, which also narrows the input types it declares; a card with no skills is unchanged.
+
+**Does not show.** The permission lookup (which skills a caller may use) and the private cache scope of the response: both are the caller's. Nothing here serves a card per caller.
+
+Tests:
+- `tatarus-a2a::card::skills_are_masked_to_the_permitted_ones`
+- `tatarus-a2a::card::masking_the_skills_of_a_card_with_none_changes_nothing`
+- `tatarus-a2a::card::masking_does_not_widen_the_declared_input_types`
+
+### MED-128: A2A push notifications are off by default
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** With the default policy each of the four webhook operations, in both forms, is refused, and so is a send (both forms, both streaming and not) that carries a push configuration; requests that have nothing to do with webhooks are not touched; the refusal is the same whichever URL it names; and the operation family the policy guards is exactly the four webhook operations.
+
+**Does not show.** That no webhook is stored or called: nothing here stores or calls one, and no route applies the policy. The refusal is a value; the status code and the reply a gateway sends are the caller's.
+
+Tests:
+- `tatarus-a2a::webhook::push_notifications_are_off_by_default`
+- `tatarus-a2a::webhook::with_the_feature_off_every_push_configuration_operation_is_refused`
+- `tatarus-a2a::webhook::with_the_feature_off_a_send_that_carries_a_registration_is_refused`
+- `tatarus-a2a::webhook::with_the_feature_off_other_requests_are_not_touched`
+- `tatarus-a2a::webhook::the_refusal_with_the_feature_off_does_not_depend_on_the_webhook`
+- `tatarus-a2a::webhook::every_push_operation_is_in_the_family_the_policy_guards`
+
+### MED-129: An enabled push-notification webhook URL must match the Registry
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With push notifications enabled, a registration (a create, or a send's push configuration, in both forms) is accepted only for a webhook URL the Registry recorded, compared exactly: a longer path, another port, a subdomain and another host are all refused. An empty Registry accepts none, and a URL that is not in the one canonical form of a resource URI is refused before the policy sees it.
+
+**Does not show.** What the Registry records: the text does not say (MED-Q20), and this is the narrowest reading, an exact URL. There is no Registry here, so the set of recorded URLs is the caller's argument.
+
+Tests:
+- `tatarus-a2a::webhook::an_enabled_route_accepts_a_registered_webhook_and_refuses_another`
+- `tatarus-a2a::webhook::a_send_with_a_registration_is_held_to_the_registry_too`
+- `tatarus-a2a::webhook::the_match_is_exact_and_not_a_prefix_a_host_or_a_pattern`
+- `tatarus-a2a::webhook::an_enabled_route_with_an_empty_registry_accepts_no_webhook`
+- `tatarus-a2a::webhook::reading_listing_and_removing_registrations_carry_no_url_and_pass_the_policy`
+- `tatarus-a2a::webhook::the_registry_records_removes_and_counts`
+- `tatarus-a2a::lib::push::tests::the_webhook_url_must_be_a_canonical_resource_uri`
+
+### MED-130: A push-notification webhook counts as an external sink
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A delivery is described as an action of the external-sink class with the webhook as its destination, and carries neither the token nor the credentials of the registration; the secrets of a registration are not shown by Debug.
+
+**Does not show.** The decision record and the rule that a tainted tree that has read sensitive data needs approval to deliver: the engine decides a delivery, and the tree-level taint rule is Phase 3b. Nothing here is a decision.
+
+Tests:
+- `tatarus-a2a::webhook::a_delivery_is_an_external_sink_to_the_registered_webhook`
+- `tatarus-a2a::webhook::a_delivery_describes_the_destination_and_not_the_registrations_secrets`
+- `tatarus-a2a::lib::push::tests::the_secrets_are_not_shown_by_debug`
+
+### MED-131: Each push-notification delivery is authorized again when it is sent
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A stored registration is checked again at delivery against the policy as it is then: a delivery is refused if the feature has since been turned off or the webhook has since left the Registry.
+
+**Does not show.** The authorisation of the delivery by the engine at send time, and the delivery: this crate makes no request and keeps no clock.
+
+Tests:
+- `tatarus-a2a::webhook::a_delivery_is_refused_when_the_feature_has_been_turned_off_since`
+- `tatarus-a2a::webhook::a_delivery_is_refused_when_the_webhook_has_left_the_registry_since`
+- `tatarus-a2a::webhook::a_delivery_is_an_external_sink_to_the_registered_webhook`
+
+### MED-147: Payload types the target's Agent Card does not declare are rejected
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The types a card declares are its default input modes and its skills' input modes; output modes declare nothing; a card that declares nothing accepts no part; text is `text/plain`, data is `application/json` and a file is the type it names, and a file that names none is refused; parameters and case are not compared; a wildcard counts only if the card declares it; the first undeclared part is named by its position and nothing of what the client sent.
+
+**Does not show.** The `mediaType` that a text part may carry is not examined, the content of a part is not inspected, and nothing applies the check to a request on a route.
+
+Tests:
+- `tatarus-a2a::card::declared_types_are_the_defaults_and_the_skills_inputs`
+- `tatarus-a2a::card::output_modes_do_not_declare_input`
+- `tatarus-a2a::card::a_card_that_declares_nothing_accepts_no_part`
+- `tatarus-a2a::card::parameters_and_case_do_not_matter_when_comparing_types`
+- `tatarus-a2a::card::a_wildcard_is_declared_only_when_the_card_declares_it`
+- `tatarus-a2a::card::a_message_is_allowed_when_every_part_is_declared`
+- `tatarus-a2a::card::the_first_part_that_is_not_declared_is_named_by_its_position`
+- `tatarus-a2a::card::a_file_is_checked_by_the_type_it_names_and_one_that_names_none_is_refused`
+- `tatarus-a2a::card::the_undeclared_type_error_names_the_position_and_nothing_the_client_sent`
+- `tatarus-a2a::card::wildcard_modes_are_read`
+- `tatarus-a2a::card::malformed_modes_are_refused`
+
 ### SUP-022: Grants carry a version number that only rises
 
 Partial; security-critical; components at level library.
@@ -592,6 +1010,48 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-crypto::lib::keymanager::tests::each_key_is_usable_by_exactly_its_own_workload`
+
+### THR-038: A partner agent is admitted only with a signed Agent Card
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The card half of the control: a partner's card with no signature, a tampered card, a signature of an unpinned key and a signature that names a pinned key it was not made with are each refused for admission.
+
+**Does not show.** The OAuth client pinned in the Registry and the admission itself: no Registry and no admission step exist, so a partner is admitted by nothing here.
+
+Tests:
+- `tatarus-a2a::card::a_partner_card_needs_a_verifying_signature`
+- `tatarus-a2a::card::a_card_changed_after_it_was_signed_does_not_verify`
+- `tatarus-a2a::card::a_signature_that_is_not_pinned_verifies_nothing`
+- `tatarus-a2a::card::a_kid_cannot_pick_a_key_it_does_not_belong_to`
+
+### THR-162: A2A push notifications are off by default
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** On the default policy a request that registers a push webhook is refused in every form this crate reads; with the feature on, a webhook that the Registry has not recorded is still refused, and near misses (prefix, port, subdomain) are too.
+
+**Does not show.** That no outbound request is ever made to the URL: this crate makes none, and no route applies the policy, so this shows the decision and not the absence of traffic.
+
+Tests:
+- `tatarus-a2a::webhook::push_notifications_are_off_by_default`
+- `tatarus-a2a::webhook::with_the_feature_off_every_push_configuration_operation_is_refused`
+- `tatarus-a2a::webhook::with_the_feature_off_a_send_that_carries_a_registration_is_refused`
+- `tatarus-a2a::webhook::an_enabled_route_accepts_a_registered_webhook_and_refuses_another`
+- `tatarus-a2a::webhook::the_match_is_exact_and_not_a_prefix_a_host_or_a_pattern`
+
+### THR-163: An A2A push notification counts as an external sink
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A delivery is described as a call to an external sink, to a destination the policy re-checked at the time of the delivery.
+
+**Does not show.** The decision on a tainted tree holding sensitive data (held or refused as the sink rules require), which the engine and Phase 3b make: nothing here knows a tree's taint.
+
+Tests:
+- `tatarus-a2a::webhook::a_delivery_is_an_external_sink_to_the_registered_webhook`
+- `tatarus-a2a::webhook::a_delivery_is_refused_when_the_feature_has_been_turned_off_since`
+- `tatarus-a2a::webhook::a_delivery_is_refused_when_the_webhook_has_left_the_registry_since`
 
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 
