@@ -34,6 +34,12 @@ impl Subscriptions {
         }
     }
 
+    fn watch_new_commits(&self) -> watch::Receiver<()> {
+        let mut updates = self.updates.clone();
+        updates.mark_unchanged();
+        updates
+    }
+
     pub(super) async fn open(
         &self,
         authority: &Arc<Mutex<Authority>>,
@@ -43,6 +49,9 @@ impl Subscriptions {
         let Ok(permit) = self.slots.clone().try_acquire_owned() else {
             return refuse(Reason::Overloaded, Stage::Admit);
         };
+        // The initial journal read covers earlier commits. Keep notifications
+        // that arrive during cursor validation or while we drain the journal.
+        let updates = self.watch_new_commits();
         let cursor = head.sequence;
         let check = {
             let authority = authority.clone();
@@ -59,7 +68,6 @@ impl Subscriptions {
 
         let (sender, body) = channel::Channel::new(1);
         let mut closed = self.closed.clone();
-        let updates = self.updates.clone();
         let authority = authority.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -140,4 +148,26 @@ fn encode(event: &StreamEvent) -> Option<Bytes> {
     frame.extend(json);
     frame.push(b'\n');
     Some(Bytes::from(frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_subscription_wakes_only_for_commits_after_it_opens() {
+        let (changes, updates) = watch::channel(());
+        let (_shutdown, closed) = watch::channel(());
+        let subscriptions = Subscriptions::new(updates, closed);
+
+        changes.send_replace(());
+        let first = subscriptions.watch_new_commits();
+        assert!(matches!(first.has_changed(), Ok(false)));
+        changes.send_replace(());
+        let second = subscriptions.watch_new_commits();
+        assert!(matches!(first.has_changed(), Ok(true)));
+        assert!(matches!(second.has_changed(), Ok(false)));
+        changes.send_replace(());
+        assert!(matches!(second.has_changed(), Ok(true)));
+    }
 }
