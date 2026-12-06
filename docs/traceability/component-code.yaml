@@ -39,12 +39,12 @@ components:
       Held for the ruling on the trust-service language. Signed statements, JWS and mutual TLS exist;
       delegation tokens and exchange do not on this branch.
   approval-verifier:
-    level: primitives
-    crates: [tatarus-trust, tatarus-crypto]
-    elsewhere:
-      - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-approval] }
+    level: library
+    crates: [tatarus-approval, tatarus-registry, tatarus-trust, tatarus-crypto]
     note: >-
-      Thresholds of distinct people exist in tatarus-trust. WebAuthn, tickets and the verifier do not.
+      WebAuthn Level 2 assertion verification, challenge derivation, single-use tickets, signing-page
+      view rendering and bidirectional/control-character sanitisation exist as a library. No HTTP server
+      or browser HTML frontend is built.
   revocation:
     level: primitives
     crates: [tatarus-trust]
@@ -88,7 +88,13 @@ components:
     note: tatarusctl is held for the ruling.
   fast-path: { level: none }
   deep-path: { level: none }
-  approval-broker: { level: none }
+  approval-broker:
+    level: library
+    crates: [tatarus-approval, tatarus-registry]
+    note: >-
+      Priority lanes, lower-lane shedding, duplicate and 15-minute denial suppression, rota on-duty
+      eligibility checks, group health metrics and approval-pressure alerts exist as a library. No
+      network daemon or external chat/pager transport is built.
   vault: { level: none }
   relationship-store: { level: none }
   policy-advisor: { level: none }

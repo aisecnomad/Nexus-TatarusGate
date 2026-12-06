@@ -1925,6 +1925,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-approval"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-policy",
+ "tatarus-registry",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-canon"
 version = "0.1.0"
 dependencies = [

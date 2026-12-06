@@ -1,0 +1,392 @@
+//! Integration and adversarial tests for signing-page/notice sanitization and approval throughput governance.
+#![cfg(test)]
+
+mod common;
+
+use std::time::Duration;
+
+use tatarus_approval::{
+    AdmissionOutcome, ArgumentMetadata, AuditorVerdict, CodeMode, CumulativeSpendSummary,
+    DisplayInput, EntryCodeKey, ExclusionContext, Lane, NoticeCode, PressureKind, PreviewBanner,
+    PreviewBinding, ResolutionKind, SigningPageCode, ThroughputGovernor, ThroughputLimits,
+    ThroughputRefusal, Ticket, render_views, sanitize_display_text,
+};
+use tatarus_canon::{Limits, parse};
+use tatarus_core::{
+    ActionClass, ActionClasses, DataZone, Effect, GroupName, Namespace, Reason, SpiffeId, Subject,
+    TaintFlags, TicketId, Txn, UserHandle,
+};
+use tatarus_crypto::{Secret, sha256};
+
+use crate::common::{T0, TestWorld, group_hold, self_hold};
+
+#[test]
+fn sanitizer_neutralizes_bidi_controls_zero_width_and_truncates_safely() {
+    let hostile = "Pay \u{202E}000,09$ to attacker\u{202C}\x1b[31m\u{200B}\nnow";
+    let clean = sanitize_display_text(hostile, 64);
+    assert_eq!(clean.replaced_dangerous_chars(), 5);
+    assert!(!clean.truncated());
+    assert!(!clean.as_str().contains('\u{202E}'));
+    assert!(!clean.as_str().contains('\x1b'));
+    assert!(!clean.as_str().contains('\u{200B}'));
+    assert!(!clean.as_str().contains('\n'));
+
+    // Multi-byte UTF-8 boundary truncation never panics.
+    let multi = "🔐".repeat(20);
+    let trunc = sanitize_display_text(&multi, 5);
+    assert!(trunc.truncated());
+    assert_eq!(trunc.as_str().chars().count(), 5);
+}
+
+#[test]
+fn signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels()
+ {
+    let world = TestWorld::new();
+    let exclusions = ExclusionContext::default();
+    let master = Secret::new(&[0x21; 32]);
+    let entry_key =
+        EntryCodeKey::derive(&master, &Namespace::parse("finance").unwrap(), 20_400).unwrap();
+
+    // 1. Entry-mode ticket with unattributed + pasted arguments, un-enforced commit preview, spend, and auditor verdict.
+    let hold = group_hold(
+        "finance::wire_hold",
+        "finance-approvers",
+        "finance-oncall",
+        tatarus_approval::ApproverCount::Two,
+    );
+    let mut spec = world.default_spec(vec![hold]);
+    spec.subject.arguments = parse(
+        br#"{"amount_minor":250000,"memo":"Urgent\u202Eoverride","unattributed_arg":"raw"}"#,
+        &Limits::DEFAULT,
+    )
+    .unwrap();
+    spec.subject.preview = PreviewBinding::Digest {
+        digest: sha256(b"preview-v1"),
+        enforced_at_commit: false,
+    };
+    let ticket = Ticket::register(spec, &world.registry, &exclusions).unwrap();
+    let secret_code_str = entry_key.code_for(ticket.h()).expose().to_owned();
+
+    let display_in = DisplayInput {
+        argument_metadata: vec![
+            ArgumentMetadata {
+                name: "amount_minor".to_owned(),
+                referenced_record_name: Some("Operating Account #991".to_owned()),
+                source_label: "user_prompt".to_owned(),
+                zones: vec![DataZone::Zone2],
+                pasted_or_unattested: false,
+            },
+            ArgumentMetadata {
+                name: "memo".to_owned(),
+                referenced_record_name: None,
+                source_label: "mcp:web-search".to_owned(),
+                zones: vec![DataZone::Zone3, DataZone::Zone2, DataZone::Zone3],
+                pasted_or_unattested: true,
+            },
+        ],
+        tree_taint: TaintFlags::ALL,
+        cumulative_spend: Some(CumulativeSpendSummary {
+            running_total_minor: 500_000,
+            call_amount_minor: 250_000,
+            ceiling_minor: 1_000_000,
+        }),
+        preview_summary: Some("Debit acct_001 -> Credit acct_991 ($2,500.00)".to_owned()),
+        auditor_verdict: Some(AuditorVerdict::PromptInjectionSuspected),
+    };
+
+    let (page, notice) = render_views(&ticket, &display_in, Some(&entry_key)).unwrap();
+
+    // Entry code appears ONLY in the independent notice, NEVER anywhere on the signing page (`APR-067`).
+    assert_eq!(page.code_widget, SigningPageCode::PromptForEntryCode);
+    let page_debug = format!("{page:?}");
+    assert!(!page_debug.contains(&secret_code_str));
+
+    match &notice.code {
+        NoticeCode::Entry(code) => assert_eq!(code.expose(), secret_code_str),
+        NoticeCode::Compare(_) => panic!("expected Entry code in notice"),
+    }
+    let notice_debug = format!("{notice:?}");
+    assert!(
+        !notice_debug.contains(&secret_code_str),
+        "Debug formatting of IndependentNoticeView must redact EntryCode"
+    );
+
+    // BiDi character inside `memo` was neutralized and counted.
+    assert!(page.total_sanitized_chars >= 1);
+    let memo_row = page
+        .arguments
+        .iter()
+        .find(|a| a.name.as_str() == "memo")
+        .unwrap();
+    assert!(!memo_row.canonical_value.as_str().contains('\u{202E}'));
+    assert_eq!(memo_row.zones, vec![DataZone::Zone2, DataZone::Zone3]);
+    assert!(memo_row.pasted_or_unattested);
+
+    // Unattributed argument fails closed to `[Zone3]` and `pasted_or_unattested = true`.
+    let unattr_row = page
+        .arguments
+        .iter()
+        .find(|a| a.name.as_str() == "unattributed_arg")
+        .unwrap();
+    assert_eq!(unattr_row.zones, vec![DataZone::Zone3]);
+    assert!(unattr_row.pasted_or_unattested);
+
+    // Tree taint & cumulative spend projected total (`500_000 + 250_000 = 750_000`).
+    assert!(page.tree_taint.is_exfiltration_risk());
+    assert_eq!(
+        page.cumulative_spend.unwrap().projected_total_minor(),
+        750_000
+    );
+
+    // Unenforced-at-commit preview emits explicit post-dispatch warning (`APR-083`).
+    assert!(matches!(
+        page.preview,
+        PreviewBanner::UnenforcedAfterDispatchWarning { .. }
+    ));
+
+    // Auditor verdict emits static fixed label (`APR-030`).
+    assert_eq!(
+        page.auditor_finding_label,
+        Some("auditor_finding:prompt_injection_suspected")
+    );
+
+    // 2. `Aligned` and `Unsure` auditor verdicts are suppressed (`None`), and `PreviewBinding::NotSupported`
+    //    states no live preview exists (`APR-084`), while Compare mode shows matching CompareCodes.
+    let mut cmp_spec = world.default_spec(vec![self_hold("finance::note", CodeMode::Compare)]);
+    cmp_spec.action_classes = ActionClasses::try_from(vec![ActionClass::InternalRecord]).unwrap();
+    cmp_spec.effect = Effect::Additive;
+    cmp_spec.subject.preview = PreviewBinding::NotSupported;
+    let cmp_ticket = Ticket::register(cmp_spec, &world.registry, &exclusions).unwrap();
+
+    for suppressed in [AuditorVerdict::Aligned, AuditorVerdict::Unsure] {
+        let (cmp_page, cmp_notice) = render_views(
+            &cmp_ticket,
+            &DisplayInput {
+                auditor_verdict: Some(suppressed),
+                ..DisplayInput::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(cmp_page.auditor_finding_label.is_none());
+        assert!(matches!(
+            cmp_page.preview,
+            PreviewBanner::NoLivePreviewExists { .. }
+        ));
+        let SigningPageCode::CompareOnly(p_code) = cmp_page.code_widget else {
+            panic!("expected CompareOnly");
+        };
+        let NoticeCode::Compare(n_code) = cmp_notice.code else {
+            panic!("expected Compare notice code");
+        };
+        assert_eq!(p_code, n_code);
+    }
+}
+
+#[test]
+fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_pressure_alerts() {
+    let limits = ThroughputLimits {
+        per_tree_pending: 3,
+        denials_to_suspend_tree: 3,
+        per_agent_hour: 4,
+        per_user_hour: 5,
+        per_team_hour: 10,
+        per_group_pending: 2,
+        denial_memory: Duration::from_secs(15 * 60),
+        group_retry_after_secs: 60,
+        source_dominance_min_pending: 2,
+        source_dominance_pct: 50,
+        expired_shed_min_resolved: 2,
+        expired_shed_alert_pct: 50,
+        group_hourly_arrival_band_max: 3,
+    };
+    let mut gov = ThroughputGovernor::new(limits);
+
+    let agent_a = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/agent-a").unwrap();
+    let agent_b = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/agent-b").unwrap();
+    let user_1 = Subject::User(UserHandle::from_bytes([0x01; 8]));
+    let user_2 = Subject::User(UserHandle::from_bytes([0x02; 8]));
+    let team = Namespace::parse("finance").unwrap();
+    let group = GroupName::parse("finance-approvers").unwrap();
+    let txn_1 = Txn::from_random([0x10; 16]);
+    let txn_2 = Txn::from_random([0x20; 16]);
+
+    let make_req =
+        |seed: u8, key_tag: &[u8], txn: &Txn, agent: &SpiffeId, sub: &Subject, lane: Lane| {
+            tatarus_approval::ApprovalRequest {
+                ticket_id: TicketId::from_random([seed; 16]),
+                request_key: sha256(key_tag),
+                txn: txn.clone(),
+                agent: agent.clone(),
+                sub: sub.clone(),
+                team: team.clone(),
+                group: Some(group.clone()),
+                lane,
+            }
+        };
+
+    // 1. Admit a Batch ticket, then duplicate request_key joins it (`APR-110`).
+    let o1 = gov.admit(
+        make_req(1, b"req-1", &txn_1, &agent_a, &user_1, Lane::Batch),
+        T0,
+    );
+    assert!(matches!(
+        o1,
+        AdmissionOutcome::Admitted {
+            shed_ticket: None,
+            ..
+        }
+    ));
+    let dup = gov.admit(
+        make_req(
+            99,
+            b"req-1",
+            &txn_2,
+            &agent_b,
+            &user_2,
+            Lane::InteractiveGroup,
+        ),
+        T0.plus(Duration::from_secs(1)),
+    );
+    assert_eq!(
+        dup,
+        AdmissionOutcome::JoinedExisting {
+            ticket_id: TicketId::from_random([1; 16])
+        }
+    );
+
+    // 2. Admit a second Batch ticket from `agent_a` -> fills group queue (2/2) AND triggers
+    //    `SingleSourceDominatesQueue` (2 of 2 = 100% > 50% from `agent_a`, `APR-121`, `APR-122`)!
+    let AdmissionOutcome::Admitted { alerts, .. } = gov.admit(
+        make_req(2, b"req-2", &txn_1, &agent_a, &user_1, Lane::Batch),
+        T0.plus(Duration::from_secs(2)),
+    ) else {
+        panic!("expected admit");
+    };
+    assert!(alerts.iter().any(|a| {
+        a.kind == PressureKind::SingleSourceDominatesQueue && a.source_agent == agent_a
+    }));
+
+    // 3. Third Batch arrival when group queue is full -> refused with 503 + Retry-After (`APR-108`)!
+    let AdmissionOutcome::Refused {
+        refusal,
+        alerts: cap_alerts,
+    } = gov.admit(
+        make_req(3, b"req-3", &txn_2, &agent_b, &user_2, Lane::Batch),
+        T0.plus(Duration::from_secs(3)),
+    )
+    else {
+        panic!("expected GroupQueueFull");
+    };
+    assert_eq!(
+        refusal,
+        ThroughputRefusal::GroupQueueFull {
+            retry_after_secs: 60
+        }
+    );
+    assert_eq!(refusal.http_status(), 503);
+    assert_eq!(refusal.reason(), Reason::ApprovalCapacity);
+
+    // 4. InteractiveGroup arrival evicts oldest Batch ticket (`ticket 1`, `APR-109`)
+    //    and triggers `ArrivalBandExceeded` (4th arrival > band max 3, `APR-119`)!
+    let AdmissionOutcome::Admitted {
+        shed_ticket,
+        alerts: band_alerts,
+        ..
+    } = gov.admit(
+        make_req(
+            4,
+            b"req-4",
+            &txn_2,
+            &agent_b,
+            &user_2,
+            Lane::InteractiveGroup,
+        ),
+        T0.plus(Duration::from_secs(4)),
+    )
+    else {
+        panic!("expected InteractiveGroup to shed Batch");
+    };
+    assert_eq!(shed_ticket, Some(TicketId::from_random([1; 16])));
+    assert!(
+        band_alerts
+            .iter()
+            .any(|a| a.kind == PressureKind::ArrivalBandExceeded)
+    );
+    let _ = cap_alerts;
+
+    // 5. Resolve ticket 2 as Denied:
+    //    - Repeating `req-2` within 15m is suppressed without asking (`APR-111`)!
+    //    - Repeating `req-2` after 15m + 1s is admitted again!
+    let _ = gov.resolve(
+        &TicketId::from_random([2; 16]),
+        ResolutionKind::Denied,
+        T0.plus(Duration::from_secs(10)),
+    );
+    assert_eq!(
+        gov.admit(
+            make_req(
+                5,
+                b"req-2",
+                &txn_1,
+                &agent_a,
+                &user_1,
+                Lane::InteractiveGroup
+            ),
+            T0.plus(Duration::from_secs(60)),
+        ),
+        AdmissionOutcome::SuppressedRecentDenial {
+            denied_ticket_id: TicketId::from_random([2; 16])
+        }
+    );
+
+    // Resolve ticket 4 as Expired -> expired_or_shed_count is now 2 out of 3 resolved >= 50% -> ExpiredOrShedShareHigh!
+    let exp_alerts = gov.resolve(
+        &TicketId::from_random([4; 16]),
+        ResolutionKind::Expired,
+        T0.plus(Duration::from_secs(20)),
+    );
+    assert!(
+        exp_alerts
+            .iter()
+            .any(|a| a.kind == PressureKind::ExpiredOrShedShareHigh)
+    );
+
+    // 6. Three denials on `txn_1` suspend `txn_1` (`APR-103` -> `TreeSuspended` 403).
+    // (`txn_1` already has 1 denial from ticket 2; add 2 more after advancing > 1 hour so rate windows clear.)
+    let t_later = T0.plus(Duration::from_secs(7_200));
+    for (idx, tag) in [(10_u8, b"d2".as_slice()), (11_u8, b"d3".as_slice())] {
+        let out = gov.admit(
+            make_req(idx, tag, &txn_1, &agent_a, &user_1, Lane::InteractiveGroup),
+            t_later,
+        );
+        assert!(matches!(out, AdmissionOutcome::Admitted { .. }));
+        let _ = gov.resolve(
+            &TicketId::from_random([idx; 16]),
+            ResolutionKind::Denied,
+            t_later.plus(Duration::from_secs(5)),
+        );
+    }
+    assert!(gov.is_tree_suspended(&txn_1));
+    let AdmissionOutcome::Refused { refusal: susp, .. } = gov.admit(
+        make_req(
+            12,
+            b"after-susp",
+            &txn_1,
+            &agent_a,
+            &user_1,
+            Lane::InteractivePersonal,
+        ),
+        t_later.plus(Duration::from_secs(10)),
+    ) else {
+        panic!("expected TreeSuspended");
+    };
+    assert_eq!(susp, ThroughputRefusal::TreeSuspended);
+    assert_eq!(susp.http_status(), 403);
+    assert_eq!(susp.reason(), Reason::TreeSuspended);
+
+    let metrics = gov.group_metrics(&group).unwrap();
+    assert!(metrics.arrivals >= 6);
+    assert_eq!(metrics.decisions, 3);
+    assert!(metrics.mean_decision_ms().is_some());
+}

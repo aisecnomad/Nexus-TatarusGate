@@ -1,0 +1,605 @@
+//! Approval capacity, priority lanes, duplicate suppression, and pressure alerts
+//! (`APR-101..111`, `APR-117..122`).
+//!
+//! Approvers are a finite human resource: an attacker who cannot bypass a policy
+//! gate may try to flood queues until approvers rubber-stamp or legitimate work
+//! starves. [`ThroughputGovernor`] enforces deterministic per-tree, per-agent,
+//! per-user, per-team, and per-group bounds, suppresses duplicates and recent
+//! denials, publishes the four per-group health measures, and emits security
+//! alerts naming the offending source when queue pressure becomes anomalous.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
+
+use tatarus_core::{
+    GroupName, Namespace, Reason, Sha256Digest, SpiffeId, Subject, TicketId, Txn, UnixMillis,
+};
+
+const ONE_HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// Priority lanes served by the Approval Broker (`APR-109`), ordered lowest to highest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Lane {
+    /// Asynchronous background/batch work nobody is blocking on interactively.
+    Batch,
+    /// Interactive call waiting on a named approver group.
+    InteractiveGroup,
+    /// Interactive call waiting on the requesting user in `sub` themselves.
+    InteractivePersonal,
+}
+
+/// Tunable capacity and fatigue thresholds; [`Default`] matches the specification (`APR-102..111`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThroughputLimits {
+    /// Maximum concurrent pending tickets on one delegation tree (`3`, `APR-102`).
+    pub per_tree_pending: usize,
+    /// Denials on one tree that suspend the tree (`3`, `APR-103`).
+    pub denials_to_suspend_tree: u32,
+    /// Maximum new approval tickets per hour from one requesting agent (`12`, `APR-104`).
+    pub per_agent_hour: usize,
+    /// Maximum new approval tickets per hour from one principal (`12`, `APR-105`).
+    pub per_user_hour: usize,
+    /// Maximum new approval tickets per hour from one tenant/team (`60`, `APR-106`).
+    pub per_team_hour: usize,
+    /// Maximum concurrent pending tickets in one approver group (`10`, `APR-107`).
+    pub per_group_pending: usize,
+    /// Window during which a denied `request_key` is auto-denied without re-asking (`15m`, `APR-111`).
+    pub denial_memory: Duration,
+    /// `Retry-After` seconds returned with HTTP 503 when a group queue sheds/refuses (`APR-108`).
+    pub group_retry_after_secs: u32,
+    /// Minimum group queue occupancy before checking single-source dominance (`APR-121`).
+    pub source_dominance_min_pending: usize,
+    /// Numerator/denominator percentage (`> 50%`, i.e., strict majority) for single-source dominance (`APR-121`).
+    pub source_dominance_pct: u8,
+    /// Minimum resolved tickets in a group before checking expired/shed share (`APR-120`).
+    pub expired_shed_min_resolved: u64,
+    /// Percentage (`0..=100`) of expired+shed resolutions that triggers a pressure alert (`APR-120`).
+    pub expired_shed_alert_pct: u8,
+    /// Hourly arrival ceiling per group above which an arrival-band alert fires (`APR-119`).
+    pub group_hourly_arrival_band_max: usize,
+}
+
+impl Default for ThroughputLimits {
+    fn default() -> Self {
+        Self {
+            per_tree_pending: 3,
+            denials_to_suspend_tree: 3,
+            per_agent_hour: 12,
+            per_user_hour: 12,
+            per_team_hour: 60,
+            per_group_pending: 10,
+            denial_memory: Duration::from_secs(15 * 60),
+            group_retry_after_secs: 60,
+            source_dominance_min_pending: 4,
+            source_dominance_pct: 50,
+            expired_shed_min_resolved: 5,
+            expired_shed_alert_pct: 40,
+            group_hourly_arrival_band_max: 30,
+        }
+    }
+}
+
+/// Verified identities and routing attributes of an incoming approval request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// Candidate ticket ID to assign if admitted as a new ticket.
+    pub ticket_id: TicketId,
+    /// Logical request identity ([`crate::ApprovalSubject::request_key`]).
+    pub request_key: Sha256Digest,
+    /// Delegation tree (`txn`).
+    pub txn: Txn,
+    /// Requesting agent (`SpiffeId`).
+    pub agent: SpiffeId,
+    /// Originating principal (`sub`).
+    pub sub: Subject,
+    /// Owning team / tenant namespace.
+    pub team: Namespace,
+    /// Target approver group, if any holding rule names a group.
+    pub group: Option<GroupName>,
+    /// Priority lane.
+    pub lane: Lane,
+}
+
+/// Why a request was refused before creating a ticket (`APR-102..108`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThroughputRefusal {
+    /// Delegation tree was suspended after repeated denials (`403`, [`Reason::TreeSuspended`]).
+    TreeSuspended,
+    /// Tree already holds `per_tree_pending` pending tickets (`429`, [`Reason::ApprovalLimit`]).
+    TreePendingCap,
+    /// Requesting agent exceeded `per_agent_hour` (`429`, [`Reason::ApprovalLimit`]).
+    AgentHourlyRate,
+    /// User/subject exceeded `per_user_hour` (`429`, [`Reason::ApprovalLimit`]).
+    UserHourlyRate,
+    /// Team exceeded `per_team_hour` (`429`, [`Reason::ApprovalLimit`]).
+    TeamHourlyRate,
+    /// Approver group queue is full and no lower-priority ticket could be shed (`503`, [`Reason::ApprovalCapacity`]).
+    GroupQueueFull {
+        /// Recommended `Retry-After` header in seconds.
+        retry_after_secs: u32,
+    },
+}
+
+impl ThroughputRefusal {
+    /// Maps this capacity outcome to its canonical [`Reason`].
+    #[must_use]
+    pub const fn reason(self) -> Reason {
+        match self {
+            Self::TreeSuspended => Reason::TreeSuspended,
+            Self::TreePendingCap
+            | Self::AgentHourlyRate
+            | Self::UserHourlyRate
+            | Self::TeamHourlyRate => Reason::ApprovalLimit,
+            Self::GroupQueueFull { .. } => Reason::ApprovalCapacity,
+        }
+    }
+
+    /// HTTP status code (`403` suspended, `429` requester throttle, `503` group capacity outage).
+    #[must_use]
+    pub const fn http_status(self) -> u16 {
+        self.reason().http_status()
+    }
+}
+
+/// Result of submitting an [`ApprovalRequest`] to [`ThroughputGovernor::admit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionOutcome {
+    /// Admitted as a brand-new pending ticket; `shed_ticket` names a lower-lane
+    /// ticket evicted to make room when the group queue was full (`APR-108`, `APR-109`).
+    Admitted {
+        /// Assigned ticket ID.
+        ticket_id: TicketId,
+        /// Evicted lower-lane ticket ID, if one gave way.
+        shed_ticket: Option<TicketId>,
+        /// Security pressure alerts triggered by this arrival (`APR-119..122`).
+        alerts: Vec<ApprovalPressureAlert>,
+    },
+    /// Identical `request_key` is already pending; caller joins it without creating a second ticket (`APR-110`).
+    JoinedExisting {
+        /// Existing pending ticket ID.
+        ticket_id: TicketId,
+    },
+    /// Identical `request_key` was denied within `denial_memory`; denied immediately without asking (`APR-111`).
+    SuppressedRecentDenial {
+        /// Previously denied ticket ID.
+        denied_ticket_id: TicketId,
+    },
+    /// Refused by a rate, tree, or group-queue limit.
+    Refused {
+        /// Specific refusal cause.
+        refusal: ThroughputRefusal,
+        /// Security pressure alerts triggered by this refusal (`APR-119..122`).
+        alerts: Vec<ApprovalPressureAlert>,
+    },
+}
+
+/// Terminal disposition reported back to [`ThroughputGovernor::resolve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionKind {
+    /// Ticket was approved by all required approvers.
+    Approved {
+        /// Whether any approver decided faster than human reading speed (`APR-118`).
+        fast_decision: bool,
+    },
+    /// Ticket was explicitly denied by an approver.
+    Denied,
+    /// Ticket expired without collecting approvals.
+    Expired,
+    /// Ticket was voided (for example preview drift or wrong entry codes).
+    Voided,
+}
+
+/// Published per-group operational and security health metrics (`APR-117`, `APR-118`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupMetrics {
+    /// Total requests targeting this group (admitted + shed/refused at group cap).
+    pub arrivals: u64,
+    /// Completed human decisions (`Approved` + `Denied`).
+    pub decisions: u64,
+    /// Sum of decision latencies in milliseconds across completed human decisions.
+    pub total_decision_ms: u64,
+    /// Number of approved tickets.
+    pub approved_count: u64,
+    /// Number of tickets that expired or were shed/refused at group capacity.
+    pub expired_or_shed_count: u64,
+    /// Number of approvals flagged as faster than human reading speed (`APR-118`).
+    pub fast_decisions: u64,
+}
+
+impl GroupMetrics {
+    /// Mean time to human decision in milliseconds, or `None` when `decisions == 0`.
+    #[must_use]
+    pub const fn mean_decision_ms(&self) -> Option<u64> {
+        self.total_decision_ms.checked_div(self.decisions)
+    }
+}
+
+/// Kind of anomalous approval-queue pressure (`APR-119..122`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PressureKind {
+    /// Group hourly arrivals exceeded `group_hourly_arrival_band_max` (`APR-119`).
+    ArrivalBandExceeded,
+    /// Share of expired or shed tickets crossed `expired_shed_alert_pct` (`APR-120`).
+    ExpiredOrShedShareHigh,
+    /// A single requesting agent accounts for most of the group's pending queue (`APR-121`).
+    SingleSourceDominatesQueue,
+}
+
+/// Security signal naming the workload and principal driving anomalous queue pressure (`APR-122`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalPressureAlert {
+    /// Affected approver group.
+    pub group: GroupName,
+    /// Specific pressure condition triggered.
+    pub kind: PressureKind,
+    /// Offending or dominant requesting workload (`APR-122`, `APR-123`).
+    pub source_agent: SpiffeId,
+    /// Originating principal (`sub`) associated with the offending source.
+    pub source_sub: Subject,
+}
+
+#[derive(Debug, Clone)]
+struct PendingEntry {
+    ticket_id: TicketId,
+    request_key: Sha256Digest,
+    txn: Txn,
+    agent: SpiffeId,
+    sub: Subject,
+    group: Option<GroupName>,
+    lane: Lane,
+    created_at: UnixMillis,
+}
+
+#[derive(Debug, Clone)]
+struct DenialMemoryEntry {
+    ticket_id: TicketId,
+    denied_at: UnixMillis,
+}
+
+/// Deterministic approval throughput, duplicate-suppression, and pressure-alert governor.
+#[derive(Debug, Default)]
+pub struct ThroughputGovernor {
+    limits: ThroughputLimits,
+    pending: BTreeMap<TicketId, PendingEntry>,
+    pending_by_request_key: BTreeMap<Sha256Digest, TicketId>,
+    recent_denials: BTreeMap<Sha256Digest, DenialMemoryEntry>,
+    tree_denials: BTreeMap<Txn, u32>,
+    suspended_trees: BTreeSet<Txn>,
+    agent_arrivals: BTreeMap<SpiffeId, VecDeque<UnixMillis>>,
+    user_arrivals: BTreeMap<Subject, VecDeque<UnixMillis>>,
+    team_arrivals: BTreeMap<Namespace, VecDeque<UnixMillis>>,
+    group_arrivals_window: BTreeMap<GroupName, VecDeque<UnixMillis>>,
+    group_metrics: BTreeMap<GroupName, GroupMetrics>,
+}
+
+impl ThroughputGovernor {
+    /// Creates a governor with explicit [`ThroughputLimits`].
+    #[must_use]
+    pub fn new(limits: ThroughputLimits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+
+    /// Configured limits.
+    #[must_use]
+    pub const fn limits(&self) -> &ThroughputLimits {
+        &self.limits
+    }
+
+    /// Whether `txn` has been suspended after repeated approval denials (`APR-103`).
+    #[must_use]
+    pub fn is_tree_suspended(&self, txn: &Txn) -> bool {
+        self.suspended_trees.contains(txn)
+    }
+
+    /// Published metrics for `group` (`APR-117`).
+    #[must_use]
+    pub fn group_metrics(&self, group: &GroupName) -> Option<&GroupMetrics> {
+        self.group_metrics.get(group)
+    }
+
+    /// Evaluates capacity, duplicate suppression, and priority-lane shedding for `req`.
+    pub fn admit(&mut self, req: ApprovalRequest, now: UnixMillis) -> AdmissionOutcome {
+        self.prune_denials(now);
+
+        if self.suspended_trees.contains(&req.txn) {
+            return AdmissionOutcome::Refused {
+                refusal: ThroughputRefusal::TreeSuspended,
+                alerts: Vec::new(),
+            };
+        }
+
+        // 1. Recent denial suppression (`APR-111`) runs before bothering any queue.
+        if let Some(denied) = self.recent_denials.get(&req.request_key) {
+            return AdmissionOutcome::SuppressedRecentDenial {
+                denied_ticket_id: denied.ticket_id.clone(),
+            };
+        }
+
+        // 2. Duplicate suppression (`APR-110`): join an identical pending ticket.
+        if let Some(existing_id) = self.pending_by_request_key.get(&req.request_key) {
+            return AdmissionOutcome::JoinedExisting {
+                ticket_id: existing_id.clone(),
+            };
+        }
+
+        // 3. Per-tree pending cap (`APR-102`).
+        let tree_pending = self.pending.values().filter(|e| e.txn == req.txn).count();
+        if tree_pending >= self.limits.per_tree_pending {
+            return AdmissionOutcome::Refused {
+                refusal: ThroughputRefusal::TreePendingCap,
+                alerts: Vec::new(),
+            };
+        }
+
+        // 4. Sliding 1-hour rate limits per agent, user, and team (`APR-104..106`).
+        if window_len(
+            self.agent_arrivals.entry(req.agent.clone()).or_default(),
+            now,
+            ONE_HOUR,
+        ) >= self.limits.per_agent_hour
+        {
+            return AdmissionOutcome::Refused {
+                refusal: ThroughputRefusal::AgentHourlyRate,
+                alerts: Vec::new(),
+            };
+        }
+        if window_len(
+            self.user_arrivals.entry(req.sub.clone()).or_default(),
+            now,
+            ONE_HOUR,
+        ) >= self.limits.per_user_hour
+        {
+            return AdmissionOutcome::Refused {
+                refusal: ThroughputRefusal::UserHourlyRate,
+                alerts: Vec::new(),
+            };
+        }
+        if window_len(
+            self.team_arrivals.entry(req.team.clone()).or_default(),
+            now,
+            ONE_HOUR,
+        ) >= self.limits.per_team_hour
+        {
+            return AdmissionOutcome::Refused {
+                refusal: ThroughputRefusal::TeamHourlyRate,
+                alerts: Vec::new(),
+            };
+        }
+
+        // 5. Approver group queue cap & priority-lane eviction (`APR-107..109`).
+        let mut shed_ticket: Option<TicketId> = None;
+        if let Some(group) = &req.group {
+            let metrics = self.group_metrics.entry(group.clone()).or_default();
+            metrics.arrivals = metrics.arrivals.saturating_add(1);
+            let grp_window = self.group_arrivals_window.entry(group.clone()).or_default();
+            let _ = window_len(grp_window, now, ONE_HOUR);
+            grp_window.push_back(now);
+
+            let group_pending_count = self
+                .pending
+                .values()
+                .filter(|e| e.group.as_ref() == Some(group))
+                .count();
+            if group_pending_count >= self.limits.per_group_pending {
+                // Find oldest pending ticket in this group with strictly lower priority lane.
+                let candidate = self
+                    .pending
+                    .values()
+                    .filter(|e| e.group.as_ref() == Some(group) && e.lane < req.lane)
+                    .min_by_key(|e| (e.lane, e.created_at))
+                    .map(|e| e.ticket_id.clone());
+
+                if let Some(victim_id) = candidate {
+                    if let Some(victim) = self.pending.remove(&victim_id) {
+                        let _ = self.pending_by_request_key.remove(&victim.request_key);
+                    }
+                    let m = self.group_metrics.entry(group.clone()).or_default();
+                    m.expired_or_shed_count = m.expired_or_shed_count.saturating_add(1);
+                    shed_ticket = Some(victim_id);
+                } else {
+                    let m = self.group_metrics.entry(group.clone()).or_default();
+                    m.expired_or_shed_count = m.expired_or_shed_count.saturating_add(1);
+                    let alerts = self.evaluate_group_pressure(group, &req.agent, &req.sub, now);
+                    return AdmissionOutcome::Refused {
+                        refusal: ThroughputRefusal::GroupQueueFull {
+                            retry_after_secs: self.limits.group_retry_after_secs,
+                        },
+                        alerts,
+                    };
+                }
+            }
+        }
+
+        // Commit arrival into sliding windows and pending table.
+        self.agent_arrivals
+            .entry(req.agent.clone())
+            .or_default()
+            .push_back(now);
+        self.user_arrivals
+            .entry(req.sub.clone())
+            .or_default()
+            .push_back(now);
+        self.team_arrivals
+            .entry(req.team)
+            .or_default()
+            .push_back(now);
+
+        let ticket_id = req.ticket_id.clone();
+        let group_opt = req.group.clone();
+        let source_agent = req.agent.clone();
+        let source_sub = req.sub.clone();
+
+        self.pending_by_request_key
+            .insert(req.request_key, ticket_id.clone());
+        self.pending.insert(
+            ticket_id.clone(),
+            PendingEntry {
+                ticket_id: ticket_id.clone(),
+                request_key: req.request_key,
+                txn: req.txn,
+                agent: req.agent,
+                sub: req.sub,
+                group: req.group,
+                lane: req.lane,
+                created_at: now,
+            },
+        );
+
+        let alerts = match &group_opt {
+            Some(group) => self.evaluate_group_pressure(group, &source_agent, &source_sub, now),
+            None => Vec::new(),
+        };
+
+        AdmissionOutcome::Admitted {
+            ticket_id,
+            shed_ticket,
+            alerts,
+        }
+    }
+
+    /// Records completion/expiry of a pending ticket, updating metrics, denial memory,
+    /// tree suspension, and returning any triggered [`ApprovalPressureAlert`]s.
+    pub fn resolve(
+        &mut self,
+        ticket_id: &TicketId,
+        kind: ResolutionKind,
+        now: UnixMillis,
+    ) -> Vec<ApprovalPressureAlert> {
+        let Some(entry) = self.pending.remove(ticket_id) else {
+            return Vec::new();
+        };
+        let _ = self.pending_by_request_key.remove(&entry.request_key);
+        let latency_ms = u64::try_from(now.since(entry.created_at).as_millis()).unwrap_or(u64::MAX);
+
+        match kind {
+            ResolutionKind::Approved { fast_decision } => {
+                if let Some(group) = &entry.group {
+                    let m = self.group_metrics.entry(group.clone()).or_default();
+                    m.decisions = m.decisions.saturating_add(1);
+                    m.approved_count = m.approved_count.saturating_add(1);
+                    m.total_decision_ms = m.total_decision_ms.saturating_add(latency_ms);
+                    if fast_decision {
+                        m.fast_decisions = m.fast_decisions.saturating_add(1);
+                    }
+                }
+            }
+            ResolutionKind::Denied => {
+                self.recent_denials.insert(
+                    entry.request_key,
+                    DenialMemoryEntry {
+                        ticket_id: entry.ticket_id,
+                        denied_at: now,
+                    },
+                );
+                let count = self.tree_denials.entry(entry.txn.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+                if *count >= self.limits.denials_to_suspend_tree {
+                    self.suspended_trees.insert(entry.txn);
+                }
+                if let Some(group) = &entry.group {
+                    let m = self.group_metrics.entry(group.clone()).or_default();
+                    m.decisions = m.decisions.saturating_add(1);
+                    m.total_decision_ms = m.total_decision_ms.saturating_add(latency_ms);
+                }
+            }
+            ResolutionKind::Expired => {
+                if let Some(group) = &entry.group {
+                    let m = self.group_metrics.entry(group.clone()).or_default();
+                    m.expired_or_shed_count = m.expired_or_shed_count.saturating_add(1);
+                }
+            }
+            ResolutionKind::Voided => {}
+        }
+
+        match &entry.group {
+            Some(group) => self.evaluate_group_pressure(group, &entry.agent, &entry.sub, now),
+            None => Vec::new(),
+        }
+    }
+
+    fn prune_denials(&mut self, now: UnixMillis) {
+        let ttl = self.limits.denial_memory;
+        self.recent_denials
+            .retain(|_, d| now >= d.denied_at && now.since(d.denied_at) < ttl);
+    }
+
+    fn evaluate_group_pressure(
+        &mut self,
+        group: &GroupName,
+        fallback_agent: &SpiffeId,
+        fallback_sub: &Subject,
+        now: UnixMillis,
+    ) -> Vec<ApprovalPressureAlert> {
+        let mut alerts = Vec::new();
+
+        // 1. Hourly arrival band check (`APR-119`).
+        let arrivals_in_hour = self
+            .group_arrivals_window
+            .get_mut(group)
+            .map_or(0, |q| window_len(q, now, ONE_HOUR));
+        if arrivals_in_hour > self.limits.group_hourly_arrival_band_max {
+            alerts.push(ApprovalPressureAlert {
+                group: group.clone(),
+                kind: PressureKind::ArrivalBandExceeded,
+                source_agent: fallback_agent.clone(),
+                source_sub: fallback_sub.clone(),
+            });
+        }
+
+        // 2. Expired or shed share check (`APR-120`).
+        if let Some(m) = self.group_metrics.get(group) {
+            let resolved_total = m.decisions.saturating_add(m.expired_or_shed_count);
+            if resolved_total >= self.limits.expired_shed_min_resolved
+                && m.expired_or_shed_count.saturating_mul(100)
+                    >= resolved_total.saturating_mul(u64::from(self.limits.expired_shed_alert_pct))
+            {
+                alerts.push(ApprovalPressureAlert {
+                    group: group.clone(),
+                    kind: PressureKind::ExpiredOrShedShareHigh,
+                    source_agent: fallback_agent.clone(),
+                    source_sub: fallback_sub.clone(),
+                });
+            }
+        }
+
+        // 3. Single-source queue dominance check (`APR-121`, `APR-122`).
+        let mut by_agent: BTreeMap<&SpiffeId, (usize, &Subject)> = BTreeMap::new();
+        let mut group_pending_total: usize = 0;
+        for entry in self.pending.values() {
+            if entry.group.as_ref() == Some(group) {
+                group_pending_total = group_pending_total.saturating_add(1);
+                let slot = by_agent.entry(&entry.agent).or_insert((0, &entry.sub));
+                slot.0 = slot.0.saturating_add(1);
+            }
+        }
+        if group_pending_total >= self.limits.source_dominance_min_pending
+            && let Some((&top_agent, &(top_count, top_sub))) =
+                by_agent.iter().max_by_key(|(_, (cnt, _))| *cnt)
+            && top_count.saturating_mul(100)
+                > group_pending_total.saturating_mul(usize::from(self.limits.source_dominance_pct))
+        {
+            alerts.push(ApprovalPressureAlert {
+                group: group.clone(),
+                kind: PressureKind::SingleSourceDominatesQueue,
+                source_agent: top_agent.clone(),
+                source_sub: top_sub.clone(),
+            });
+        }
+
+        alerts
+    }
+}
+
+fn window_len(queue: &mut VecDeque<UnixMillis>, now: UnixMillis, window: Duration) -> usize {
+    while let Some(&front) = queue.front() {
+        if now >= front && now.since(front) >= window {
+            let _ = queue.pop_front();
+        } else {
+            break;
+        }
+    }
+    queue.len()
+}
