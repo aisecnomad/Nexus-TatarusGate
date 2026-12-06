@@ -188,6 +188,7 @@ fn is_globally_routable_v4(v4: Ipv4Addr) -> bool {
         || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 RFC 1918
         || (a == 192 && b == 168) // 192.168.0.0/16 RFC 1918
         || (a == 192 && b == 0 && (c == 0 || c == 2)) // IETF protocol / TEST-NET-1
+        || (a == 192 && b == 88 && c == 99) // deprecated 6to4 relays
         || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
         || (a == 198 && b == 51 && c == 100) // TEST-NET-2
         || (a == 203 && b == 0 && c == 113) // TEST-NET-3
@@ -215,8 +216,15 @@ fn is_globally_routable_v6(v6: Ipv6Addr) -> bool {
     if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xffc0) == 0xfec0 {
         return false;
     }
-    // Documentation 2001:db8::/32.
-    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+    // Tunnel, benchmark, ORCHID/ORCHIDv2 and documentation prefixes.
+    if segs[0] == 0x2002
+        || (segs[0] == 0x2001
+            && (segs[1] == 0
+                || (segs[1] == 2 && segs[2] == 0)
+                || (0x10..=0x2f).contains(&segs[1])
+                || segs[1] == 0xdb8))
+        || (segs[0] == 0x3fff && segs[1] <= 0xfff)
+    {
         return false;
     }
     // IPv4-compatible ::a.b.c.d (deprecated, high SSRF bypass risk).
@@ -289,6 +297,13 @@ mod tests {
     #[test]
     fn blocks_all_ssrf_ip_ranges_including_ipv4_mapped_and_nat64() {
         let blocked = [
+            "192.88.99.1",
+            "2002::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:1f::1",
+            "2001:2f::1",
+            "3fff::1",
             "127.0.0.1",
             "10.0.0.1",
             "172.16.0.1",

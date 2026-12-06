@@ -9,6 +9,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use http::HeaderName;
 use serde::{Deserialize, Serialize};
 use tatarus_core::{Reason, SpiffeId, TrustTier, Txn, UnixMillis};
 use tatarus_crypto::Signer;
@@ -18,6 +19,7 @@ use zeroize::Zeroize;
 use crate::origin::{OriginError, PinnedOrigin, validate_resolved_ips};
 use crate::partner::{
     PartnerMessage, PartnerMessageSignature, PartnerSignatureError, sign_partner_message,
+    valid_request_target,
 };
 
 /// Pool tier of the egress enforcement point (`DEP-034`, `DEP-035`).
@@ -57,9 +59,9 @@ pub enum DestinationClass {
 pub enum EgressTrafficKind {
     /// Standard tool call.
     ToolCall,
-    /// Model provider inference route (`DEL-080` requires destination registered as agentic).
+    /// Model provider inference route (`DEL-080` requires caller registered as agentic).
     ModelRoute,
-    /// Agent-to-agent route (`DEL-080` requires destination registered as agentic).
+    /// Agent-to-agent route (`DEL-080` requires caller registered as agentic).
     AgentRoute,
 }
 
@@ -70,8 +72,6 @@ pub struct EgressRoutePolicy {
     pub origin: PinnedOrigin,
     /// Destination classification (external SaaS, partner, or internal).
     pub class: DestinationClass,
-    /// Whether this server is explicitly registered as agentic (`DEL-080`).
-    pub registered_as_agentic: bool,
     /// Partner ID used to sign outbound requests when `class == ExternalPartner` (`RMP-055`).
     pub partner_id: Option<String>,
 }
@@ -135,18 +135,15 @@ impl PinnedEgressCredential {
         expires_at: UnixMillis,
         now: UnixMillis,
     ) -> Result<Self, PinnedCredentialError> {
-        let lower_header = header_name.trim().to_ascii_lowercase();
-        if lower_header.is_empty()
-            || lower_header
-                .bytes()
-                .any(|b| b <= 0x20 || b == 0x7F || b == b':')
+        let header = HeaderName::from_bytes(header_name.as_bytes())
+            .map_err(|_| PinnedCredentialError::InvalidHeader)?;
+        let lower_header = header.as_str().to_owned();
+        if reserved_header(&lower_header.replace('_', "-"))
+            || header_prefix.bytes().any(|b| !(0x20..=0x7e).contains(&b))
         {
             return Err(PinnedCredentialError::InvalidHeader);
         }
-        if header_prefix.bytes().any(|b| b < 0x20 || b == 0x7F) {
-            return Err(PinnedCredentialError::InvalidHeader);
-        }
-        if secret.is_empty() || secret.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        if secret.is_empty() || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(PinnedCredentialError::InvalidSecret);
         }
         if expires_at.0 <= now.0 {
@@ -233,7 +230,7 @@ pub enum EgressDenyReason {
     SsrfBlocked(OriginError),
     /// Untrusted-tier pool attempted to reach an internal backend (`DEP-035`).
     UntrustedPoolInternalBackendForbidden,
-    /// Model or agent route targeted a server not registered as agentic (`DEL-080`).
+    /// Calling workload requested a model or agent route without agentic registration (`DEL-080`).
     ServerNotRegisteredAsAgentic,
     /// Brokered credential's pinned origin did not match request origin (`SUP-056`, `OPS-030`).
     CredentialOriginMismatch,
@@ -243,7 +240,9 @@ pub enum EgressDenyReason {
     PartnerSigningFailed(String),
     /// Upstream returned a redirect to a different origin (`SUP-056`).
     CrossOriginRedirectForbidden,
-    /// Inbound header name or value contained CRLF, NUL, or disallowed control bytes.
+    /// Method or request target is not a valid origin-form request.
+    InvalidRequestTarget,
+    /// An inbound header name or value was invalid.
     InvalidInboundHeader,
 }
 
@@ -328,6 +327,7 @@ pub enum EgressOutcome {
 #[derive(Debug, Default)]
 pub struct EgressGateway {
     routes: BTreeMap<PinnedOrigin, EgressRoutePolicy>,
+    agentic_callers: BTreeSet<SpiffeId>,
     killed_workloads: BTreeSet<String>,
     killed_trees: BTreeSet<String>,
     receipt_log: Vec<CredentialInjectionReceipt>,
@@ -343,6 +343,15 @@ impl EgressGateway {
     /// Registers an explicitly allowlisted destination route (`REL-074`).
     pub fn register_route(&mut self, policy: EgressRoutePolicy) {
         self.routes.insert(policy.origin.clone(), policy);
+    }
+
+    /// Updates caller registration from the trusted Registry snapshot (`DEL-080`).
+    pub fn set_agentic_caller(&mut self, workload: SpiffeId, registered: bool) {
+        if registered {
+            self.agentic_callers.insert(workload);
+        } else {
+            self.agentic_callers.remove(&workload);
+        }
     }
 
     /// Applies a workload kill blocking that workload at egress immediately,
@@ -364,8 +373,8 @@ impl EgressGateway {
 
     /// Evaluates an HTTP redirect target against the original pinned origin (`SUP-056`, `OPS-030`).
     ///
-    /// Cross-origin redirects are ALWAYS refused when credentials were injected or
-    /// the redirect target leaves the allowlisted pinned origin.
+    /// Redirects may only reuse the original allowlisted origin. A different
+    /// origin requires a new request through the complete egress policy.
     ///
     /// # Errors
     /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on any origin change
@@ -374,12 +383,12 @@ impl EgressGateway {
         &self,
         original_origin: &PinnedOrigin,
         redirect_raw_origin: &str,
-        credential_was_injected: bool,
+        _credential_was_injected: bool,
     ) -> Result<(), EgressDenyReason> {
         let Ok(target) = PinnedOrigin::parse(redirect_raw_origin) else {
             return Err(EgressDenyReason::CrossOriginRedirectForbidden);
         };
-        if credential_was_injected && &target != original_origin {
+        if &target != original_origin {
             return Err(EgressDenyReason::CrossOriginRedirectForbidden);
         }
         if !self.routes.contains_key(&target) {
@@ -399,7 +408,7 @@ impl EgressGateway {
     /// 6. SSRF check on resolved IP addresses for external destinations.
     /// 7. Pinned-origin credential verification (`SUP-056`, `OPS-030` — immune to bypass!).
     /// 8. Header sanitization: strip `baggage` on external destinations (`OBS-126`) and
-    ///    caller `authorization` when injecting brokered credentials.
+    ///    caller `authorization` when injecting brokered credentials. Pin the authority.
     /// 9. Partner-route outbound cryptographic signature (`RMP-055`).
     /// 10. Exactly-one receipt emission per credential injection (`IDN-142`, `OBS-008`).
     pub fn prepare_outbound(
@@ -449,12 +458,20 @@ impl EgressGateway {
         if matches!(
             req.traffic_kind,
             EgressTrafficKind::ModelRoute | EgressTrafficKind::AgentRoute
-        ) && !route.registered_as_agentic
+        ) && !self.agentic_callers.contains(req.workload)
         {
             return EgressOutcome::Deny {
                 http_status: 403,
                 reason: Reason::PolicyDenied,
                 detail: EgressDenyReason::ServerNotRegisteredAsAgentic,
+            };
+        }
+
+        if !valid_request_target(req.method, req.path_and_query) {
+            return EgressOutcome::Deny {
+                http_status: 403,
+                reason: Reason::PolicyError,
+                detail: EgressDenyReason::InvalidRequestTarget,
             };
         }
 
@@ -493,18 +510,18 @@ impl EgressGateway {
 
         // 8. Sanitize outbound headers: reject CRLF/control-byte header injection,
         //    strip `baggage` for external destinations (`OBS-126`), strip caller-supplied
-        //    `x-tatarus-partner-*` headers on partner routes, and strip caller-supplied
+        //    authority and signature fields on every route, and strip caller-supplied
         //    credential header before injection.
         let mut headers = Vec::with_capacity(req.inbound_headers.len().saturating_add(2));
         let mut stripped_baggage_count: usize = 0;
         let injected_header_name = req.credential.map(|c| c.header_name.as_str());
-        let is_partner = route.class == DestinationClass::ExternalPartner;
+        let authority = format!("{}:{}", req.destination.host(), req.destination.port());
+        headers.push(("host".to_owned(), authority));
 
         for (k, v) in req.inbound_headers {
-            let lower = k.trim().to_ascii_lowercase();
-            if lower.is_empty()
-                || lower.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b':')
-                || v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
+            let lower = k.to_ascii_lowercase();
+            if HeaderName::from_bytes(k.as_bytes()).is_err()
+                || v.bytes().any(|b| b != b'\t' && !(0x20..=0x7e).contains(&b))
             {
                 return EgressOutcome::Deny {
                     http_status: 403,
@@ -516,11 +533,12 @@ impl EgressGateway {
                 stripped_baggage_count = stripped_baggage_count.saturating_add(1);
                 continue;
             }
-            if is_partner && lower.starts_with("x-tatarus-partner-") {
+            let folded = lower.replace('_', "-");
+            if reserved_header(&folded) {
                 continue;
             }
             if let Some(target_hdr) = injected_header_name
-                && lower == target_hdr
+                && folded == target_hdr.replace('_', "-")
             {
                 continue;
             }
@@ -574,15 +592,7 @@ impl EgressGateway {
                 crate::partner::DEFAULT_MAX_SIGNATURE_TTL,
             ) {
                 Ok(sig) => {
-                    headers.push(("x-tatarus-partner-id".to_owned(), sig.partner_id.clone()));
-                    headers.push((
-                        "x-tatarus-partner-key-id".to_owned(),
-                        sig.key_id.as_str().to_owned(),
-                    ));
-                    headers.push((
-                        "x-tatarus-partner-sig".to_owned(),
-                        sig.signature_b64.clone(),
-                    ));
+                    headers.extend(sig.headers());
                     Some(sig)
                 }
                 Err(e) => {
@@ -623,6 +633,13 @@ impl EgressGateway {
             stripped_baggage_count,
         }))
     }
+}
+
+fn reserved_header(name: &str) -> bool {
+    matches!(
+        name,
+        "host" | "signature" | "signature-input" | "content-digest"
+    ) || name.starts_with("x-tatarus-partner-")
 }
 
 fn format_sig_err(err: &PartnerSignatureError) -> String {

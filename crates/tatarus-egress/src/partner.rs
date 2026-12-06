@@ -1,9 +1,8 @@
 //! Cryptographic message signatures on partner routes (`RMP-055`).
 //!
-//! Outgoing requests on a partner route are signed over a domain-separated,
-//! length-framed canonical transcript covering the sender partner ID, key ID,
-//! HTTP method, canonical [`PinnedOrigin`], path+query, creation and expiry
-//! timestamps, replay nonce, and SHA-256 digest of the exact request body.
+//! The RFC 9421 profile covers `@method`, `@target-uri` and `content-digest`.
+//! The signed parameters bind creation, expiry, a nonce and a partner-scoped
+//! key identifier. The signature label is `sig1`.
 //!
 //! Inbound partner messages are verified against pinned [`PublicKey`] material
 //! (algorithm chosen strictly from the trusted key, never from untrusted
@@ -17,18 +16,17 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tatarus_core::{KeyId, Sha256Digest, UnixMillis};
 use tatarus_crypto::{
-    PublicKey, SignError, SignatureError, Signer, b64url_decode_strict, b64url_encode,
-    frame_fields, sha256,
+    PublicKey, SignError, SignatureError, Signer, b64_decode_strict, b64_encode, sha256,
 };
 use thiserror::Error;
 
 use crate::origin::PinnedOrigin;
 
-/// Explicit domain separator for partner-route HTTP message signatures (`RMP-055`).
-pub const PARTNER_SIGNATURE_DOMAIN: &[u8] = b"tatarus.partner.message.sig.v1";
+// A fixed, ordered profile permits both peers to reconstruct the exact signature base.
+const COVERED: &str = r#"("@method" "@target-uri" "content-digest")"#;
 
-/// Default maximum validity lifetime of a signed partner message (5 minutes).
-pub const DEFAULT_MAX_SIGNATURE_TTL: Duration = Duration::from_secs(300);
+/// Maximum validity lifetime of a signed partner message (60 seconds).
+pub const DEFAULT_MAX_SIGNATURE_TTL: Duration = Duration::from_secs(60);
 
 /// Default maximum tolerated forward clock skew (30 seconds).
 pub const DEFAULT_MAX_CLOCK_SKEW: Duration = Duration::from_secs(30);
@@ -83,14 +81,14 @@ pub struct PartnerMessageSignature {
     pub nonce: String,
     /// SHA-256 digest of the exact message body bytes.
     pub body_digest: Sha256Digest,
-    /// Base64url (unpadded) 64-byte Ed25519 or ES256 fixed signature.
+    /// Standard padded Base64 of the 64-byte Ed25519 or ES256 fixed signature.
     pub signature_b64: String,
 }
 
 /// Canonical components of a partner-route HTTP request covered by [`PartnerMessageSignature`].
 #[derive(Debug, Clone)]
 pub struct PartnerMessage<'a> {
-    /// HTTP method (normalized uppercase ASCII, e.g. `"POST"`).
+    /// HTTP method as transmitted (RFC 9110 methods are case-sensitive).
     pub method: &'a str,
     /// Canonical destination [`PinnedOrigin`].
     pub origin: &'a PinnedOrigin,
@@ -147,60 +145,148 @@ impl PartnerKeyRing {
     }
 }
 
-/// Computes the length-framed canonical signing transcript (`RMP-055`).
-fn build_signing_transcript(
-    partner_id: &str,
-    key_id: &KeyId,
-    msg: &PartnerMessage<'_>,
-    created_at: UnixMillis,
-    expires_at: UnixMillis,
-    nonce: &str,
-    body_digest: Sha256Digest,
-) -> Result<Vec<u8>, PartnerSignatureError> {
-    if partner_id.is_empty()
-        || partner_id.len() > 128
-        || partner_id.bytes().any(|b| b <= 0x20 || b == 0x7F)
-    {
-        return Err(PartnerSignatureError::MalformedMetadata);
-    }
-    if msg.method.is_empty()
-        || msg.method.len() > 16
-        || !msg.method.bytes().all(|b| b.is_ascii_alphabetic())
-    {
-        return Err(PartnerSignatureError::MalformedMetadata);
-    }
-    if !msg.path_and_query.starts_with('/')
-        || msg.path_and_query.len() > 4_096
-        || msg.path_and_query.bytes().any(|b| b < 0x21 || b == 0x7F)
-    {
-        return Err(PartnerSignatureError::MalformedMetadata);
-    }
-    if nonce.len() < 16
-        || nonce.len() > 128
-        || !nonce
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(PartnerSignatureError::MalformedMetadata);
+/// Validates the method and origin-form request target before routing or signing.
+pub(crate) fn valid_request_target(method: &str, target: &str) -> bool {
+    http::Method::from_bytes(method.as_bytes()).is_ok()
+        && target.starts_with('/')
+        && !target.starts_with("//")
+        && !target.contains(['\\', '#'])
+        && target.len() <= 4_096
+        && target.bytes().all(|b| b.is_ascii_graphic())
+        && http::uri::PathAndQuery::try_from(target).is_ok()
+}
+
+impl PartnerMessageSignature {
+    fn signature_params(&self) -> String {
+        format!(
+            r#"{COVERED};created={};expires={};nonce="{}";keyid="{}/{}""#,
+            self.created_at.0.div_euclid(1000),
+            self.expires_at.0.div_euclid(1000),
+            self.nonce,
+            self.partner_id,
+            self.key_id.as_str(),
+        )
     }
 
-    let method_upper = msg.method.to_ascii_uppercase();
-    let origin_str = msg.origin.canonical_string();
-    let created_be = created_at.0.to_be_bytes();
-    let expires_be = expires_at.0.to_be_bytes();
+    fn content_digest(&self) -> String {
+        format!("sha-256=:{}:", b64_encode(self.body_digest.as_bytes()))
+    }
 
-    Ok(frame_fields(&[
-        PARTNER_SIGNATURE_DOMAIN,
-        partner_id.as_bytes(),
-        key_id.as_str().as_bytes(),
-        method_upper.as_bytes(),
-        origin_str.as_bytes(),
-        msg.path_and_query.as_bytes(),
-        &created_be,
-        &expires_be,
-        nonce.as_bytes(),
-        body_digest.as_bytes(),
-    ]))
+    fn validate_metadata(&self) -> Result<(), PartnerSignatureError> {
+        let valid_id = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+        if self.partner_id.is_empty()
+            || self.partner_id.len() > 128
+            || !self.partner_id.bytes().all(valid_id)
+            || !(16..=128).contains(&self.nonce.len())
+            || !self.nonce.bytes().all(valid_id)
+            || [self.created_at, self.expires_at].iter().any(|time| {
+                time.0 < 0
+                    || time.0.rem_euclid(1000) != 0
+                    || time.0.div_euclid(1000) > 999_999_999_999_999
+            })
+        {
+            return Err(PartnerSignatureError::MalformedMetadata);
+        }
+        Ok(())
+    }
+
+    fn signing_input(&self, msg: &PartnerMessage<'_>) -> Result<String, PartnerSignatureError> {
+        self.validate_metadata()?;
+        if !valid_request_target(msg.method, msg.path_and_query) {
+            return Err(PartnerSignatureError::MalformedMetadata);
+        }
+        Ok(format!(
+            "\"@method\": {}\n\"@target-uri\": {}{}\n\"content-digest\": {}\n\"@signature-params\": {}",
+            msg.method,
+            msg.origin,
+            msg.path_and_query,
+            self.content_digest(),
+            self.signature_params()
+        ))
+    }
+
+    /// The three wire fields for this single-signature RFC 9421 profile.
+    #[must_use]
+    pub fn headers(&self) -> [(String, String); 3] {
+        [
+            ("content-digest".into(), self.content_digest()),
+            (
+                "signature-input".into(),
+                format!("sig1={}", self.signature_params()),
+            ),
+            ("signature".into(), format!("sig1=:{}:", self.signature_b64)),
+        ]
+    }
+
+    /// Reads the single-signature profile emitted by [`Self::headers`].
+    ///
+    /// # Errors
+    /// Missing, duplicate, noncanonical or malformed fields are refused.
+    pub fn from_headers(headers: &[(String, String)]) -> Result<Self, PartnerSignatureError> {
+        let malformed = PartnerSignatureError::MalformedMetadata;
+        let field = |name: &str| {
+            let mut found = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name));
+            let value = &found
+                .next()
+                .ok_or(PartnerSignatureError::MissingSignature)?
+                .1;
+            if found.next().is_some() || value.len() > 1024 {
+                return Err(PartnerSignatureError::MalformedMetadata);
+            }
+            Ok(value.as_str())
+        };
+        let input = field("signature-input")?;
+        let parts = input
+            .strip_prefix("sig1=")
+            .and_then(|s| s.strip_prefix(COVERED))
+            .and_then(|s| s.strip_prefix(";created="))
+            .ok_or(malformed.clone())?;
+        let (created, parts) = parts.split_once(";expires=").ok_or(malformed.clone())?;
+        let (expires, parts) = parts.split_once(";nonce=\"").ok_or(malformed.clone())?;
+        let (nonce, key) = parts.split_once("\";keyid=\"").ok_or(malformed.clone())?;
+        let (partner, key_id) = key
+            .strip_suffix('"')
+            .and_then(|k| k.split_once('/'))
+            .ok_or(malformed.clone())?;
+        let time = |text: &str| {
+            text.parse::<i64>()
+                .ok()
+                .and_then(|sec| sec.checked_mul(1000))
+                .map(UnixMillis)
+                .ok_or(PartnerSignatureError::MalformedMetadata)
+        };
+        let digest = field("content-digest")?
+            .strip_prefix("sha-256=:")
+            .and_then(|value| value.strip_suffix(':'))
+            .ok_or(malformed.clone())?;
+        let body_digest = b64_decode_strict(digest)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .map(Sha256Digest::from_bytes)
+            .ok_or(malformed.clone())?;
+        let sig = field("signature")?
+            .strip_prefix("sig1=:")
+            .and_then(|value| value.strip_suffix(':'))
+            .ok_or(malformed.clone())?;
+        let result = Self {
+            partner_id: partner.to_owned(),
+            key_id: KeyId::parse(key_id).map_err(|_| malformed.clone())?,
+            created_at: time(created)?,
+            expires_at: time(expires)?,
+            nonce: nonce.to_owned(),
+            body_digest,
+            signature_b64: sig.to_owned(),
+        };
+        result.validate_metadata()?;
+        if b64_decode_strict(sig).map_err(|_| malformed.clone())?.len() != 64 {
+            return Err(malformed);
+        }
+        // A different serialization of the input has a different signature base.
+        if input != format!("sig1={}", result.signature_params()) {
+            return Err(malformed);
+        }
+        Ok(result)
+    }
 }
 
 /// Signs an outgoing partner-route HTTP request (`RMP-055`).
@@ -216,32 +302,22 @@ pub fn sign_partner_message(
     now: UnixMillis,
     ttl: Duration,
 ) -> Result<PartnerMessageSignature, PartnerSignatureError> {
-    if ttl.is_zero() || ttl > DEFAULT_MAX_SIGNATURE_TTL {
+    if ttl.as_secs() == 0 || ttl > DEFAULT_MAX_SIGNATURE_TTL {
         return Err(PartnerSignatureError::ExpiredOrSkewed);
     }
-    let expires_at = now.plus(ttl);
-    let body_digest = sha256(msg.body);
-    let key_id = signer.key_id().clone();
-    let transcript = build_signing_transcript(
-        partner_id,
-        &key_id,
-        msg,
-        now,
-        expires_at,
-        nonce,
-        body_digest,
-    )?;
-    let sig_bytes = signer.sign(&transcript)?;
-
-    Ok(PartnerMessageSignature {
+    let created_at = UnixMillis(now.0.saturating_sub(now.0.rem_euclid(1000)));
+    let expires_at = created_at.plus(Duration::from_secs(ttl.as_secs()));
+    let mut result = PartnerMessageSignature {
         partner_id: partner_id.to_owned(),
-        key_id,
-        created_at: now,
+        key_id: signer.key_id().clone(),
+        created_at,
         expires_at,
         nonce: nonce.to_owned(),
-        body_digest,
-        signature_b64: b64url_encode(&sig_bytes),
-    })
+        body_digest: sha256(msg.body),
+        signature_b64: String::new(),
+    };
+    result.signature_b64 = b64_encode(&signer.sign(result.signing_input(msg)?.as_bytes())?);
+    Ok(result)
 }
 
 /// Verifier for inbound partner-route messages with explicit clock checks and
@@ -270,7 +346,7 @@ impl PartnerMessageVerifier {
     #[must_use]
     pub fn new(max_ttl: Duration, max_clock_skew: Duration, replay_capacity: usize) -> Self {
         Self {
-            max_ttl,
+            max_ttl: max_ttl.min(DEFAULT_MAX_SIGNATURE_TTL),
             max_clock_skew,
             replay_capacity: replay_capacity.max(1),
             replay_expiry: BTreeSet::new(),
@@ -337,27 +413,19 @@ impl PartnerMessageVerifier {
         };
 
         // 4. Reconstruct canonical transcript and verify cryptographic signature.
-        let transcript = build_signing_transcript(
-            &sig.partner_id,
-            &sig.key_id,
-            msg,
-            sig.created_at,
-            sig.expires_at,
-            &sig.nonce,
-            sig.body_digest,
-        )?;
-        let raw_sig = b64url_decode_strict(&sig.signature_b64)
+        let transcript = sig.signing_input(msg)?;
+        let raw_sig = b64_decode_strict(&sig.signature_b64)
             .map_err(|_| PartnerSignatureError::InvalidSignature)?;
-        public_key
-            .verify(&transcript, &raw_sig)
-            .map_err(|e: SignatureError| match e {
+        public_key.verify(transcript.as_bytes(), &raw_sig).map_err(
+            |e: SignatureError| match e {
                 SignatureError::InvalidLength
                 | SignatureError::WrongAlgorithm
                 | SignatureError::Invalid => PartnerSignatureError::InvalidSignature,
-            })?;
+            },
+        )?;
 
         // 5. Anti-replay keyed on SHA-256 of transcript (never malleable signature bytes).
-        let transcript_digest = sha256(&transcript);
+        let transcript_digest = sha256(transcript.as_bytes());
         self.evict_expired(now);
         if let Some(prev_exp) = self.replay_seen.get(&transcript_digest)
             && prev_exp.0 > now.0

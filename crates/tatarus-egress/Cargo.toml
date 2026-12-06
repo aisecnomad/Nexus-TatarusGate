@@ -12,6 +12,7 @@ description = "Phase 2 egress enforcement point: SSRF-safe pinned-origin routing
 workspace = true
 
 [dependencies]
+http.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 serde.workspace = true

@@ -1977,6 +1977,7 @@ dependencies = [
 name = "tatarus-egress"
 version = "0.1.0"
 dependencies = [
+ "http",
  "proptest",
  "serde",
  "tatarus-core",

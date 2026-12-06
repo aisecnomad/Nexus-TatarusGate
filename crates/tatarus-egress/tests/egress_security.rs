@@ -11,8 +11,8 @@ use tatarus_core::{Reason, SpiffeId, TrustTier, Txn, UnixMillis};
 use tatarus_crypto::{SignatureAlgorithm, SigningKey, b64url_encode, random};
 use tatarus_egress::{
     DestinationClass, EgressDenyReason, EgressGateway, EgressOutcome, EgressPool, EgressRequest,
-    EgressRoutePolicy, EgressTrafficKind, PartnerKeyRing, PartnerMessage, PartnerMessageVerifier,
-    PartnerSignatureError, PinnedEgressCredential, PinnedOrigin,
+    EgressRoutePolicy, EgressTrafficKind, PartnerKeyRing, PartnerMessage, PartnerMessageSignature,
+    PartnerMessageVerifier, PartnerSignatureError, PinnedEgressCredential, PinnedOrigin,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -44,11 +44,11 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
     gw.register_route(EgressRoutePolicy {
         origin: partner_origin.clone(),
         class: DestinationClass::ExternalPartner,
-        registered_as_agentic: true,
         partner_id: Some("partner-acme".to_owned()),
     });
 
     let workload = spiffe("spiffe://corp.example/ns/agents/sa/billing-agent");
+    gw.set_agentic_caller(workload.clone(), true);
     let tree = txn("del-00000000-0000-4000-8000-000000000001");
     let body = br#"{"action":"invoice.sync","amount":42}"#;
     let ips = public_ip();
@@ -85,9 +85,34 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
     assert_eq!(approved.stripped_baggage_count, 1);
     assert!(!approved.headers.iter().any(|(k, _)| k == "baggage"));
 
-    let sig = approved
-        .partner_signature
-        .expect("partner route must carry signature");
+    let sig = PartnerMessageSignature::from_headers(&approved.headers).unwrap();
+    assert_eq!(Some(&sig), approved.partner_signature.as_ref());
+    let mut repeated = approved.headers.clone();
+    repeated.push(("Signature".into(), "duplicate".into()));
+    assert!(PartnerMessageSignature::from_headers(&repeated).is_err());
+
+    // Reconstruct the HTTP signature base from its wire fields independently.
+    let digest = tatarus_crypto::b64_encode(tatarus_crypto::sha256(body).as_bytes());
+    let key = signer.key_id();
+    let expected_base = format!(
+        concat!(
+            "\"@method\": POST\n",
+            "\"@target-uri\": https://partner.example.com:443/v1/partner/events?tenant=a\n",
+            "\"content-digest\": sha-256=:{digest}:\n",
+            "\"@signature-params\": (\"@method\" \"@target-uri\" \"content-digest\");",
+            "created=1800000000;expires=1800000060;nonce=\"{nonce}\";keyid=\"partner-acme/{key}\"",
+        ),
+        digest = digest,
+        nonce = nonce_one,
+        key = key,
+    );
+    signer
+        .public_key()
+        .verify(
+            expected_base.as_bytes(),
+            &tatarus_crypto::b64_decode_strict(&sig.signature_b64).unwrap(),
+        )
+        .unwrap();
 
     // 2. Receiver verifies the inbound partner message (`RMP-055`).
     let mut keyring = PartnerKeyRing::new();
@@ -170,7 +195,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
             &inbound,
             Some(&sig),
             &keyring,
-            T0.plus(Duration::from_secs(600))
+            T0.plus(Duration::from_secs(60))
         ),
         Err(PartnerSignatureError::ExpiredOrSkewed)
     );
@@ -227,13 +252,11 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
     gw.register_route(EgressRoutePolicy {
         origin: saas_a.clone(),
         class: DestinationClass::ExternalRemoteSaas,
-        registered_as_agentic: false,
         partner_id: None,
     });
     gw.register_route(EgressRoutePolicy {
         origin: saas_b.clone(),
         class: DestinationClass::ExternalRemoteSaas,
-        registered_as_agentic: false,
         partner_id: None,
     });
 
@@ -276,6 +299,9 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
                     "Bearer caller-token-must-strip".to_owned(),
                 ),
                 ("Baggage".to_owned(), "trace_secret=do_not_leak".to_owned()),
+                ("Host".into(), "caller.example".into()),
+                ("X_Tatarus_Partner_Id".into(), "caller".into()),
+                ("Signature_Input".into(), "caller".into()),
             ],
             body: b"",
             credential: Some(&cred_for_a),
@@ -290,6 +316,16 @@ fn pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_canno
 
     assert_eq!(approved.stripped_baggage_count, 1);
     assert!(!approved.headers.iter().any(|(k, _)| k == "baggage"));
+    assert!(!approved.headers.iter().any(|(_, value)| value == "caller"));
+    assert_eq!(
+        approved
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "host")
+            .map(|(_, v)| v.as_str())
+            .collect::<Vec<_>>(),
+        ["api.saas-a.example:443"]
+    );
     let auth_headers: Vec<&str> = approved
         .headers
         .iter()
@@ -356,13 +392,11 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
     gw.register_route(EgressRoutePolicy {
         origin: saas.clone(),
         class: DestinationClass::ExternalRemoteSaas,
-        registered_as_agentic: false,
         partner_id: None,
     });
     gw.register_route(EgressRoutePolicy {
         origin: internal.clone(),
         class: DestinationClass::InternalBackend,
-        registered_as_agentic: true,
         partner_id: None,
     });
 
@@ -398,7 +432,7 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
         }
     ));
 
-    // 2. Model route to a server not registered as agentic is refused (`DEL-080`).
+    // 2. A caller without agentic registration cannot use a model route (`DEL-080`).
     assert!(matches!(
         gw.prepare_outbound(
             &EgressRequest {
@@ -426,6 +460,62 @@ fn enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration() {
         }
     ));
 
+    assert_eq!(
+        gw.validate_redirect_target(&saas, &internal.to_string(), false),
+        Err(EgressDenyReason::CrossOriginRedirectForbidden)
+    );
+    for path in [
+        "relative",
+        "//other.example",
+        "/path with space",
+        "/path#fragment",
+    ] {
+        let outcome = gw.prepare_outbound(
+            &EgressRequest {
+                tenant_id: "tenant-a",
+                workload: &workload,
+                txn: &tree,
+                pool: EgressPool::Trusted,
+                traffic_kind: EgressTrafficKind::ToolCall,
+                method: "GET",
+                destination: &saas,
+                path_and_query: path,
+                resolved_ips: &ips,
+                inbound_headers: &[],
+                body: &[],
+                credential: None,
+                partner_nonce: None,
+                break_glass_bypass: false,
+            },
+            None,
+            T0,
+        );
+        assert!(matches!(
+            outcome,
+            EgressOutcome::Deny {
+                detail: EgressDenyReason::InvalidRequestTarget,
+                ..
+            }
+        ));
+    }
+    for (name, prefix, secret) in [
+        (" host ", "", "value"),
+        ("host", "", "value"),
+        ("authorization", "bad\r", "value"),
+        ("authorization", "", "é"),
+    ] {
+        assert!(
+            PinnedEgressCredential::new(
+                saas.clone(),
+                name,
+                prefix,
+                secret.into(),
+                T0.plus(Duration::from_secs(30)),
+                T0
+            )
+            .is_err()
+        );
+    }
     // 3. DNS rebinding to cloud metadata IP 169.254.169.254 is blocked (SSRF).
     let imds_ips: Vec<IpAddr> = vec!["169.254.169.254".parse().unwrap()];
     assert!(matches!(
@@ -547,7 +637,7 @@ fn partner_replay_cache_evicts_earliest_expiring_entry_without_head_of_line_bloc
         &msg,
         &fresh_nonce(),
         T0,
-        Duration::from_secs(300),
+        Duration::from_secs(60),
     )
     .unwrap();
     let short_ttl = sign_partner_message(
@@ -599,11 +689,11 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
     gw.register_route(EgressRoutePolicy {
         origin: partner_origin.clone(),
         class: DestinationClass::ExternalPartner,
-        registered_as_agentic: true,
         partner_id: Some("partner-acme".to_owned()),
     });
 
     let workload = spiffe("spiffe://corp.example/ns/agents/sa/hdr-agent");
+    gw.set_agentic_caller(workload.clone(), true);
     let tree = txn("del-00000000-0000-4000-8000-000000000005");
     let ips = public_ip();
 
@@ -665,19 +755,16 @@ fn gateway_rejects_crlf_inbound_headers_and_strips_spoofed_partner_headers() {
     ) else {
         panic!("expected Allow with spoofed partner headers stripped");
     };
-    let partner_ids: Vec<&str> = approved
-        .headers
-        .iter()
-        .filter(|(k, _)| k == "x-tatarus-partner-id")
-        .map(|(_, v)| v.as_str())
-        .collect();
-    assert_eq!(partner_ids, vec!["partner-acme"]);
-    let partner_sigs: Vec<&str> = approved
-        .headers
-        .iter()
-        .filter(|(k, _)| k == "x-tatarus-partner-sig")
-        .map(|(_, v)| v.as_str())
-        .collect();
-    assert_eq!(partner_sigs.len(), 1);
-    assert_ne!(partner_sigs[0], "forged-sig");
+    assert!(
+        !approved
+            .headers
+            .iter()
+            .any(|(k, _)| k.starts_with("x-tatarus-partner-"))
+    );
+    for name in ["signature", "signature-input", "content-digest"] {
+        assert_eq!(
+            approved.headers.iter().filter(|(k, _)| k == name).count(),
+            1
+        );
+    }
 }
