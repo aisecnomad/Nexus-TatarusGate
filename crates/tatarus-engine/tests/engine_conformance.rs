@@ -1,0 +1,555 @@
+//! Phase 2 Local Decision Engine conformance and adversarial security tests
+//! (`RMP-048`, `RMP-050`, `RMP-053`, `RMP-062`, `LIFE-147`, `LIFE-199`,
+//! `MED-166`, `MED-167`, `DEP-031`, `DEP-154`, `DEP-246`, `KEY-101`,
+//! `KEY-102`, `KEY-106`, `KEY-114`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeSet;
+
+use serde_json::json;
+use tatarus_core::{
+    ActionClass, ActionClasses, AutonomyLevel, BackendName, Effect, EnforcementMode, KeyCustody,
+    Namespace, OperationId, Reason, RuleId, ScopeName, SpiffeId, Subject, TaintFlags, TaintView,
+    TicketId, ToolName, TraceId, TrustDomain, TrustTier, Txn, UnixMillis,
+};
+use tatarus_crypto::{SignatureAlgorithm, SigningKey};
+use tatarus_engine::{
+    AdvisorFailure, AdvisorVerdict, BudgetDenyReason, BudgetKey, BudgetLedger, BudgetPolicy,
+    BudgetStateError, DEFAULT_TXN_CALL_CAP, DecisionEngine, EngineCallRequest, EngineDecision,
+    NoOpAdvisor, OutageShare, PolicyAdvisorPort, RecordedOutcome, StreamBudgetVerdict,
+    sign_consume_event, sign_window_reset_event,
+};
+use tatarus_pep::{Target, TargetKind};
+use tatarus_policy::{
+    ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleOwner, BundleSource, BundleVersion, DecisionInput,
+    PlatformFloor, PolicyAction, PolicySchema, PolicyStore, Principal, TeamPolicy, Tool,
+    VerifiedApprovals, compile_rules,
+};
+use tatarus_schema::{CompiledSchema, Limits as SchemaLimits, compile, policy_type, to_cedar_type};
+
+const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+fn refund_schema() -> CompiledSchema {
+    let raw = br#"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["amount_usd"],
+        "properties": {
+            "amount_usd": { "type": "number", "minimum": 0 }
+        }
+    }"#;
+    let val = tatarus_canon::parse(raw, &tatarus_canon::Limits::DEFAULT).unwrap();
+    compile(&val, &SchemaLimits::DEFAULT).unwrap()
+}
+
+fn build_policy_store(schema: &CompiledSchema) -> PolicyStore {
+    let ptype = policy_type(schema);
+    let cedar_type = to_cedar_type(&ptype);
+    let schema_text = BASE_SCHEMA
+        .replace("input: {},", &format!("input: {cedar_type},"))
+        .replace("arg_zones: {},", "arg_zones: { amount_usd?: Long },");
+    let pschema = PolicySchema::parse(&schema_text).unwrap();
+    let ns = Namespace::parse("payments").unwrap();
+
+    // Platform floor forbids any refund over 10,000 USD unconditionally (`RMP-048`).
+    let floor_text = r#"
+@id("platform.floor-max-refund")
+forbid (
+    principal is Tatarus::Agent,
+    action == Tatarus::Action::"tools/call",
+    resource is Tatarus::Tool
+)
+when {
+    resource.classes.contains("financial_transaction") &&
+    context.input.amount_usd.greaterThan(decimal("10000.0000"))
+};
+"#;
+    let floor = PlatformFloor::load(&BundleSource {
+        policies: floor_text,
+        version: BundleVersion(1),
+        schema: &pschema,
+        annotation_semantics: ANNOTATION_SEMANTICS,
+    })
+    .unwrap();
+
+    // Team policy combines Cedar rules AND JSON rules compiled by `compile_rules` (`RMP-048`).
+    let json_rules_text = r#"[
+        {
+            "id": "team-json-hold-large",
+            "action_class": "financial_transaction",
+            "match": { "tool": "issue_refund" },
+            "when": { "arguments.amount_usd": { "gt": 1000 } },
+            "effect": "require_approval",
+            "approvers": { "group": "finance-leads", "rota": "finance-oncall" }
+        }
+    ]"#;
+    let compiled_json_cedar =
+        compile_rules(&BundleOwner::Team(ns.clone()), json_rules_text).unwrap();
+
+    let team_cedar = format!(
+        r#"
+@id("payments.team-permit-refund")
+permit (
+    principal is Tatarus::Agent,
+    action == Tatarus::Action::"tools/call",
+    resource is Tatarus::Tool
+)
+when {{
+    context.scope.contains("payments:write")
+}};
+
+{compiled_json_cedar}
+"#
+    );
+    let team_policy = TeamPolicy::load(
+        ns,
+        &BundleSource {
+            policies: &team_cedar,
+            version: BundleVersion(1),
+            schema: &pschema,
+            annotation_semantics: ANNOTATION_SEMANTICS,
+        },
+    )
+    .unwrap();
+
+    let td = TrustDomain::parse("corp.example").unwrap();
+    PolicyStore::new(td, floor, [team_policy]).unwrap()
+}
+
+fn single_class(class: ActionClass) -> ActionClasses {
+    ActionClasses::from_recorded(Some(&[class]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_request<'a>(
+    schema: &'a CompiledSchema,
+    trace: &'a TraceId,
+    txn: &'a Txn,
+    sub: &str,
+    tenant: &'a str,
+    raw_args: &'a [u8],
+    classes: ActionClasses,
+    effect: Effect,
+    consult_advisor: bool,
+) -> EngineCallRequest<'a> {
+    let mut scope = BTreeSet::new();
+    scope.insert(ScopeName::parse("payments:write").unwrap());
+    EngineCallRequest {
+        tenant_id: tenant,
+        trace_id: trace,
+        txn,
+        principal: Principal {
+            id: SpiffeId::parse("spiffe://corp.example/ns/payments/sa/billing-agent").unwrap(),
+            entry: BackendName::parse("billing-agent").unwrap(),
+            trust_tier: TrustTier::new(1).unwrap(),
+            autonomy_level: AutonomyLevel::L3,
+        },
+        action: PolicyAction::ToolsCall,
+        tool: Tool {
+            namespace: Namespace::parse("payments").unwrap(),
+            backend: BackendName::parse("stripe-mcp").unwrap(),
+            name: ToolName::parse("issue_refund").unwrap(),
+            classes: classes.clone(),
+            effect,
+            server_trust_tier: TrustTier::new(1).unwrap(),
+            agentic: false,
+        },
+        schema,
+        raw_arguments_json: raw_args,
+        arg_zones: json!({"amount_usd": 1}),
+        sub: Subject::parse(sub).unwrap(),
+        pod: None,
+        scope,
+        tree_taint: TaintView::Known(TaintFlags::CLEAN),
+        record_in_task_scope: true,
+        mode: EnforcementMode::Gateway,
+        high_assurance: false,
+        hops_left: 2,
+        key_custody: KeyCustody::Hardware,
+        approved_rules: VerifiedApprovals::none(),
+        estimated_budget_units: 100,
+        outage_share: OutageShare::CONNECTED,
+        consult_advisor,
+        operation_id: OperationId::parse("op-00000000-0000-4000-8000-000000000001").unwrap(),
+        target: Target {
+            kind: TargetKind::Tool,
+            classes,
+            effect,
+        },
+        hold_ticket_id: Some(TicketId::parse("apr-00000000-0000-4000-8000-000000000001").unwrap()),
+    }
+}
+
+struct ScriptedAdvisor {
+    next: Result<AdvisorVerdict, AdvisorFailure>,
+}
+
+impl PolicyAdvisorPort for ScriptedAdvisor {
+    fn consult(&mut self, _input: &DecisionInput) -> Result<AdvisorVerdict, AdvisorFailure> {
+        self.next.clone()
+    }
+}
+
+#[test]
+fn engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny() {
+    let schema = refund_schema();
+    let store = build_policy_store(&schema);
+    let mut engine = DecisionEngine::new(store, BudgetLedger::default());
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000010").unwrap();
+    let mut noop = NoOpAdvisor;
+
+    // 1. Valid small refund (250.50) -> Allow with unforgeable Permit covering exact input (`RMP-048`).
+    let req_ok = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 250.50}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    let out = engine.evaluate_call(&req_ok, &mut noop, T0);
+    assert_eq!(out.record.outcome, RecordedOutcome::Allow);
+    assert!(
+        out.record
+            .action_classes
+            .contains(ActionClass::FinancialTransaction)
+    );
+    match out.decision {
+        EngineDecision::Allow(allowed) => {
+            assert!(allowed.permit.covers(&allowed.decision_input));
+            assert!(engine.settle_call(allowed.reservation, 90));
+        }
+        EngineDecision::Deny { .. }
+        | EngineDecision::Hold { .. }
+        | EngineDecision::BudgetDenied { .. }
+        | EngineDecision::Outage { .. } => panic!("expected Allow"),
+    }
+
+    // 2. JSON-compiled team rule (> 1000.00) -> RequireApproval Hold (`RMP-048`).
+    let req_hold = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 2500.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    let out_hold = engine.evaluate_call(&req_hold, &mut noop, T0);
+    assert_eq!(out_hold.record.outcome, RecordedOutcome::Hold);
+    assert!(matches!(out_hold.decision, EngineDecision::Hold { .. }));
+
+    // 3. Platform floor (> 10,000.00) overrides team permit -> Deny (`RMP-048`).
+    let req_floor = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 25000.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    let out_floor = engine.evaluate_call(&req_floor, &mut noop, T0);
+    assert_eq!(out_floor.record.outcome, RecordedOutcome::Deny);
+    assert!(matches!(out_floor.decision, EngineDecision::Deny { .. }));
+
+    // 4. Wrong argument type (string instead of number) rejected at Gate 4 (`RMP-048`).
+    let req_bad_type = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": "not-a-number"}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    let out_bad = engine.evaluate_call(&req_bad_type, &mut noop, T0);
+    assert_eq!(out_bad.record.outcome, RecordedOutcome::Deny);
+    assert!(matches!(
+        out_bad.decision,
+        EngineDecision::Deny { ref refusal, .. } if refusal.reason == Reason::InvalidArguments
+    ));
+
+    // 5. Foreign trust domain -> evaluation error denies (`RMP-048`).
+    let mut req_foreign = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 10.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req_foreign.principal.id =
+        SpiffeId::parse("spiffe://evil.example/ns/payments/sa/attacker").unwrap();
+    let out_foreign = engine.evaluate_call(&req_foreign, &mut noop, T0);
+    assert_eq!(out_foreign.record.outcome, RecordedOutcome::Deny);
+
+    // 6. Restrict-only OPA advisor narrows an allowed call to Deny (`RMP-048`).
+    let req_adv = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        true,
+    );
+    let mut deny_adv = ScriptedAdvisor {
+        next: Ok(AdvisorVerdict::RestrictDeny {
+            rule_id: RuleId::parse("opa::sanctions-deny").unwrap(),
+        }),
+    };
+    let out_adv_deny = engine.evaluate_call(&req_adv, &mut deny_adv, T0);
+    assert_eq!(out_adv_deny.record.outcome, RecordedOutcome::Deny);
+
+    // 7. Advisor outage fails closed (`Outage`, 503 + Retry-After).
+    let mut fail_adv = ScriptedAdvisor {
+        next: Err(AdvisorFailure::Timeout),
+    };
+    let out_adv_outage = engine.evaluate_call(&req_adv, &mut fail_adv, T0);
+    assert_eq!(out_adv_outage.record.outcome, RecordedOutcome::Outage);
+}
+
+#[test]
+fn decision_record_captures_every_high_impact_action_class() {
+    let schema = refund_schema();
+    let store = build_policy_store(&schema);
+    let mut engine = DecisionEngine::new(store, BudgetLedger::default());
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000011").unwrap();
+    let mut noop = NoOpAdvisor;
+
+    for class in ActionClass::HIGH_IMPACT {
+        let req = make_request(
+            &schema,
+            &trace,
+            &txn,
+            "usr_0000000000000003",
+            "tenant-a",
+            br#"{"amount_usd": 10.00}"#,
+            single_class(class),
+            Effect::Additive,
+            false,
+        );
+        let out = engine.evaluate_call(&req, &mut noop, T0);
+        assert!(
+            out.record.action_classes.contains(class),
+            "receipt must record {class:?}"
+        );
+    }
+}
+
+#[test]
+fn identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage()
+ {
+    let mut ledger = BudgetLedger::new(BudgetPolicy {
+        unit_cap: 1_000,
+        txn_call_cap: DEFAULT_TXN_CALL_CAP,
+        window_secs: 60,
+    });
+    let alice = BudgetKey {
+        tenant_id: "tenant-a".to_owned(),
+        subject: Subject::parse("usr_0000000000000001").unwrap(),
+        pod: None,
+    };
+    let bob = BudgetKey {
+        tenant_id: "tenant-a".to_owned(),
+        subject: Subject::parse("usr_0000000000000002").unwrap(),
+        pod: None,
+    };
+    let alice_tenant_b = BudgetKey {
+        tenant_id: "tenant-b".to_owned(),
+        subject: Subject::parse("usr_0000000000000001").unwrap(),
+        pod: None,
+    };
+    let txn_a = Txn::parse("del-00000000-0000-4000-8000-000000000020").unwrap();
+    let txn_b = Txn::parse("del-00000000-0000-4000-8000-000000000021").unwrap();
+
+    // 1. Exhaust Alice's budget in tenant-a (`RMP-053`).
+    let r1 = ledger
+        .reserve(&alice, &txn_a, 1_000, OutageShare::CONNECTED, T0)
+        .unwrap();
+    assert!(ledger.settle(r1, 1_000));
+
+    // Alice's next call is refused with HTTP 429 + Retry-After (`LIFE-199`).
+    let err = ledger
+        .reserve(&alice, &txn_a, 1, OutageShare::CONNECTED, T0)
+        .unwrap_err();
+    assert_eq!(err.http_status(), 429);
+    assert!(err.retry_after_secs() >= 1);
+    assert!(matches!(
+        err,
+        BudgetDenyReason::IdentityBudgetExhausted { .. }
+    ));
+
+    // Bob on the same route and tenant STILL succeeds (`RMP-053`)!
+    let r_bob = ledger
+        .reserve(&bob, &txn_b, 500, OutageShare::CONNECTED, T0)
+        .unwrap();
+    // Alice in tenant-b ALSO succeeds (`DEP-031`)!
+    let r_tb = ledger
+        .reserve(&alice_tenant_b, &txn_b, 500, OutageShare::CONNECTED, T0)
+        .unwrap();
+
+    // 2. Rejected call releases reservation (`LIFE-147`) and double release is idempotent.
+    assert!(ledger.release(r_tb));
+    assert!(!ledger.release(r_tb));
+    assert_eq!(ledger.total_used(&alice_tenant_b), 0);
+
+    // 3. Streaming budget cut (`MED-166`) + Gate 8 exact settlement (`MED-167`).
+    assert_eq!(
+        ledger.check_stream_usage(r_bob, 900, OutageShare::CONNECTED),
+        StreamBudgetVerdict::Continue
+    );
+    assert!(matches!(
+        ledger.check_stream_usage(r_bob, 1_001, OutageShare::CONNECTED),
+        StreamBudgetVerdict::Cut { .. }
+    ));
+    assert!(ledger.settle(r_bob, 320));
+    assert_eq!(ledger.total_used(&bob), 320);
+
+    // 4. Valkey outage splits global cap across N nodes so sum <= global_cap (`DEP-154`).
+    let outage = OutageShare {
+        valkey_down: true,
+        cluster_nodes: 4,
+    };
+    assert_eq!(outage.effective_cap(1_000), 250);
+    let r_out = ledger
+        .reserve(&alice_tenant_b, &txn_b, 250, outage, T0)
+        .unwrap();
+    assert!(
+        ledger
+            .reserve(&alice_tenant_b, &txn_b, 1, outage, T0)
+            .is_err()
+    );
+    assert!(ledger.release(r_out));
+
+    // 5. Default 200-call cap per delegation tree (`DEP-246`).
+    let txn_loop = Txn::parse("del-00000000-0000-4000-8000-000000000099").unwrap();
+    for _ in 0..DEFAULT_TXN_CALL_CAP {
+        let r = ledger
+            .reserve(&alice_tenant_b, &txn_loop, 0, OutageShare::CONNECTED, T0)
+            .unwrap();
+        assert!(ledger.settle(r, 0));
+    }
+    assert!(matches!(
+        ledger.reserve(&alice_tenant_b, &txn_loop, 0, OutageShare::CONNECTED, T0),
+        Err(BudgetDenyReason::TxnCallCapExhausted { .. })
+    ));
+}
+
+#[test]
+fn asymmetric_state_authority_prevents_compromised_node_from_resetting_budget() {
+    let authority = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let node_a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+
+    let mut ledger = BudgetLedger::default();
+    ledger.set_authority_key(authority.public_key().clone());
+    ledger.enroll_node(node_a.public_key().clone());
+
+    let key = BudgetKey {
+        tenant_id: "tenant-a".to_owned(),
+        subject: Subject::parse("usr_0000000000000004").unwrap(),
+        pod: None,
+    };
+
+    // 1. Enrolled node CAN sign restrictive budget consumption (`KEY-101`).
+    let consume_evt = sign_consume_event(&node_a, key.clone(), 4_500, T0).unwrap();
+    ledger.apply_signed_consume(&consume_evt).unwrap();
+    assert_eq!(ledger.total_used(&key), 4_500);
+
+    // 2. Compromised enrolled node CANNOT sign a permissive budget window reset (`KEY-102`, `KEY-106`).
+    let forged_reset = sign_window_reset_event(&node_a, key.clone(), T0).unwrap();
+    assert_eq!(
+        ledger.apply_signed_window_reset(&forged_reset),
+        Err(BudgetStateError::PermissiveRequiresAuthority)
+    );
+    assert_eq!(ledger.total_used(&key), 4_500);
+
+    // 3. Revoking compromised node rejects future events from it while KEEPING its prior consumption (`KEY-114`).
+    ledger.revoke_node(&node_a.key_id());
+    assert_eq!(ledger.total_used(&key), 4_500);
+    let post_revoke_consume = sign_consume_event(&node_a, key.clone(), 100, T0).unwrap();
+    assert_eq!(
+        ledger.apply_signed_consume(&post_revoke_consume),
+        Err(BudgetStateError::UntrustedSigner)
+    );
+    assert_eq!(ledger.total_used(&key), 4_500);
+
+    // 4. Token Service authority CAN sign a permissive window reset (`KEY-102`).
+    let auth_reset = sign_window_reset_event(&authority, key.clone(), T0).unwrap();
+    ledger.apply_signed_window_reset(&auth_reset).unwrap();
+    assert_eq!(ledger.total_used(&key), 0);
+}
+
+#[test]
+fn cedar_policy_evaluation_latency_measured_for_phase_2_gate() {
+    let schema = refund_schema();
+    let store = build_policy_store(&schema);
+    let mut engine = DecisionEngine::new(
+        store,
+        BudgetLedger::new(BudgetPolicy {
+            unit_cap: u64::MAX,
+            txn_call_cap: 10_000,
+            window_secs: 60,
+        }),
+    );
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000055").unwrap();
+    let mut noop = NoOpAdvisor;
+    let req = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000005",
+        "tenant-bench",
+        br#"{"amount_usd": 42.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+
+    // Warmup + 100 measured evaluations (`RMP-062`).
+    for _ in 0..10 {
+        let out = engine.evaluate_call(&req, &mut noop, T0);
+        if let EngineDecision::Allow(a) = out.decision {
+            let _ = engine.release_rejected_call(a.reservation);
+        }
+    }
+    let mut samples_us = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let out = engine.evaluate_call(&req, &mut noop, T0);
+        samples_us.push(out.record.policy_eval_micros);
+        if let EngineDecision::Allow(a) = out.decision {
+            let _ = engine.release_rejected_call(a.reservation);
+        }
+    }
+    samples_us.sort_unstable();
+    let p50 = samples_us.get(50).copied().unwrap_or(u64::MAX);
+    // In optimized (--release) builds, enforce the RMP-062 < 100 us gate strictly.
+    #[cfg(not(debug_assertions))]
+    assert!(
+        p50 < 100,
+        "RMP-062 policy evaluation p50 was {p50} us (limit < 100 us)"
+    );
+    // In debug builds, assert evaluation succeeded and produced bounded latency readings.
+    #[cfg(debug_assertions)]
+    assert!(p50 < 50_000, "unexpectedly slow debug eval: {p50} us");
+}

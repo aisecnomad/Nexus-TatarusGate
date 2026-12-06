@@ -1,0 +1,549 @@
+//! Identity-keyed, multi-tenant budgets with reservation/settlement, streaming
+//! budget cut, Valkey outage per-node cap shares, and asymmetric state signing
+//! authority (`RMP-053`, `LIFE-147`, `LIFE-199`, `MED-166`, `MED-167`,
+//! `DEP-031`, `DEP-154`, `DEP-246`, `KEY-101`, `KEY-102`, `KEY-106`,
+//! `KEY-114`, `THR-176`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tatarus_core::{KeyId, PodUid, Subject, Txn, UnixMillis};
+use tatarus_crypto::{PublicKey, SignError, Signer, frame_fields};
+use tatarus_pep::Reservation;
+use thiserror::Error;
+
+/// Default maximum calls a single delegation tree (`Txn`) may make (`DEP-246`).
+pub const DEFAULT_TXN_CALL_CAP: u64 = 200;
+
+/// Domain tag for signed restrictive budget consumption events (`KEY-101`).
+pub const RESTRICTIVE_CONSUME_DOMAIN: &[u8] = b"tatarus.budget.consume.v1";
+
+/// Domain tag for signed permissive budget window resets (`KEY-102`).
+pub const PERMISSIVE_RESET_DOMAIN: &[u8] = b"tatarus.budget.reset.v1";
+
+/// Identity-keyed budget scope (`RMP-053`, `DEP-031`, `IDN-039`, `DEP-246`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BudgetKey {
+    /// Tenant isolation boundary (`DEP-031`).
+    pub tenant_id: String,
+    /// Principal identity whose budget is metered (`RMP-053`).
+    pub subject: Subject,
+    /// Optional pod-instance scoping (`IDN-039`).
+    pub pod: Option<PodUid>,
+}
+
+/// Configured budget limits for a single identity (`RMP-053`, `DEP-246`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetPolicy {
+    /// Maximum usage units (e.g. micro-dollars or tokens) per window.
+    pub unit_cap: u64,
+    /// Maximum calls per delegation tree (`Txn`, default `200`, `DEP-246`).
+    pub txn_call_cap: u64,
+    /// Rolling window duration in seconds (used to compute `Retry-After`).
+    pub window_secs: u32,
+}
+
+impl Default for BudgetPolicy {
+    fn default() -> Self {
+        Self {
+            unit_cap: 100_000,
+            txn_call_cap: DEFAULT_TXN_CALL_CAP,
+            window_secs: 60,
+        }
+    }
+}
+
+/// Per-node outage fallback calculation when Valkey security instance is down (`DEP-154`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutageShare {
+    /// Whether the Valkey security instance is currently degraded/unreachable.
+    pub valkey_down: bool,
+    /// Total active nodes sharing the global cap (`>= 1`).
+    pub cluster_nodes: u64,
+}
+
+impl OutageShare {
+    /// Connected mode (full cap enforced via shared Valkey security instance).
+    pub const CONNECTED: Self = Self {
+        valkey_down: false,
+        cluster_nodes: 1,
+    };
+
+    /// Computes this node's safe cap share (`DEP-154`): integer floor division
+    /// ensures `per_node_share * cluster_nodes <= global_cap`.
+    #[must_use]
+    pub const fn effective_cap(self, global_cap: u64) -> u64 {
+        if !self.valkey_down {
+            return global_cap;
+        }
+        let nodes = if self.cluster_nodes == 0 {
+            1
+        } else {
+            self.cluster_nodes
+        };
+        match global_cap.checked_div(nodes) {
+            Some(share) => share,
+            None => 0,
+        }
+    }
+}
+
+/// Reason a budget reservation was refused (`LIFE-199`: HTTP `429` + `Retry-After`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetDenyReason {
+    /// Identity's unit budget is exhausted (`RMP-053`).
+    IdentityBudgetExhausted {
+        /// Suggested `Retry-After` delay in seconds (`>= 1`, `LIFE-199`).
+        retry_after_secs: u32,
+    },
+    /// Delegation tree exceeded its call cap (`DEP-246`, default 200).
+    TxnCallCapExhausted {
+        /// Suggested `Retry-After` delay in seconds (`>= 1`, `LIFE-199`).
+        retry_after_secs: u32,
+    },
+}
+
+impl BudgetDenyReason {
+    /// HTTP status code required by `LIFE-199`.
+    #[must_use]
+    pub const fn http_status(self) -> u16 {
+        429
+    }
+
+    /// Non-zero `Retry-After` seconds (`LIFE-199`).
+    #[must_use]
+    pub const fn retry_after_secs(self) -> u32 {
+        match self {
+            Self::IdentityBudgetExhausted { retry_after_secs }
+            | Self::TxnCallCapExhausted { retry_after_secs } => {
+                if retry_after_secs == 0 {
+                    1
+                } else {
+                    retry_after_secs
+                }
+            }
+        }
+    }
+}
+
+/// Verdict returned while metering a response stream (`MED-166`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamBudgetVerdict {
+    /// Cumulative usage stays within the identity's remaining budget.
+    Continue,
+    /// Cumulative usage crossed the remaining budget; the stream MUST be cut (`MED-166`).
+    Cut {
+        /// Units consumed when the cut fired.
+        consumed: u64,
+        /// Effective cap that was crossed.
+        cap: u64,
+    },
+}
+
+/// Errors returned by signed state updates (`KEY-101`, `KEY-102`, `KEY-106`, `KEY-114`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BudgetStateError {
+    /// Underlying cryptographic signing failed.
+    #[error("budget state signing failed: {0}")]
+    Sign(#[from] SignError),
+    /// Signer key is unknown or revoked.
+    #[error("signer key is not enrolled or has been revoked")]
+    UntrustedSigner,
+    /// Enrolled node attempted a permissive operation reserved solely for the Token Service (`KEY-102`).
+    #[error("permissive budget reset requires Token Service authority key (KEY-102)")]
+    PermissiveRequiresAuthority,
+    /// Cryptographic signature did not verify.
+    #[error("budget state signature invalid")]
+    InvalidSignature,
+}
+
+/// Signed restrictive event: any enrolled node may consume budget (`KEY-101`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedConsumeEvent {
+    /// Tenant + identity key.
+    pub key: BudgetKey,
+    /// Additional units consumed (monotonic).
+    pub delta_units: u64,
+    /// Timestamp of consumption.
+    pub recorded_at: UnixMillis,
+    /// Key ID of the enrolled node that signed this restrictive record.
+    pub signer_key_id: KeyId,
+    /// Signature bytes over framed fields.
+    pub signature: Vec<u8>,
+}
+
+/// Signed permissive event: ONLY the Token Service authority may reset a budget window (`KEY-102`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedWindowResetEvent {
+    /// Tenant + identity key.
+    pub key: BudgetKey,
+    /// New window start timestamp.
+    pub new_window_start: UnixMillis,
+    /// Key ID of the signer (MUST match the Token Service authority key).
+    pub signer_key_id: KeyId,
+    /// Signature bytes over framed fields.
+    pub signature: Vec<u8>,
+}
+
+fn consume_transcript(key: &BudgetKey, delta_units: u64, recorded_at: UnixMillis) -> Vec<u8> {
+    let pod_bytes = key.pod.as_ref().map_or(&[][..], |p| p.as_str().as_bytes());
+    frame_fields(&[
+        RESTRICTIVE_CONSUME_DOMAIN,
+        key.tenant_id.as_bytes(),
+        key.subject.as_str().as_bytes(),
+        pod_bytes,
+        &delta_units.to_be_bytes(),
+        &recorded_at.0.to_be_bytes(),
+    ])
+}
+
+fn reset_transcript(key: &BudgetKey, new_window_start: UnixMillis) -> Vec<u8> {
+    let pod_bytes = key.pod.as_ref().map_or(&[][..], |p| p.as_str().as_bytes());
+    frame_fields(&[
+        PERMISSIVE_RESET_DOMAIN,
+        key.tenant_id.as_bytes(),
+        key.subject.as_str().as_bytes(),
+        pod_bytes,
+        &new_window_start.0.to_be_bytes(),
+    ])
+}
+
+/// Signs a restrictive budget-consumption record using an enrolled node key (`KEY-101`).
+///
+/// # Errors
+/// Returns [`BudgetStateError::Sign`] if signing fails.
+pub fn sign_consume_event(
+    node_signer: &dyn Signer,
+    key: BudgetKey,
+    delta_units: u64,
+    recorded_at: UnixMillis,
+) -> Result<SignedConsumeEvent, BudgetStateError> {
+    let transcript = consume_transcript(&key, delta_units, recorded_at);
+    let signature = node_signer.sign(&transcript)?;
+    Ok(SignedConsumeEvent {
+        key,
+        delta_units,
+        recorded_at,
+        signer_key_id: node_signer.key_id(),
+        signature,
+    })
+}
+
+/// Signs a permissive budget window reset (`KEY-102`). Only accepted when signed
+/// by the Token Service authority key.
+///
+/// # Errors
+/// Returns [`BudgetStateError::Sign`] if signing fails.
+pub fn sign_window_reset_event(
+    signer: &dyn Signer,
+    key: BudgetKey,
+    new_window_start: UnixMillis,
+) -> Result<SignedWindowResetEvent, BudgetStateError> {
+    let transcript = reset_transcript(&key, new_window_start);
+    let signature = signer.sign(&transcript)?;
+    Ok(SignedWindowResetEvent {
+        key,
+        new_window_start,
+        signer_key_id: signer.key_id(),
+        signature,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IdentityLedger {
+    settled_units: u64,
+    reserved_units: u64,
+    window_start: UnixMillis,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveReservation {
+    key: BudgetKey,
+    txn_key: (String, String),
+    reserved_units: u64,
+}
+
+/// Multi-tenant, identity-keyed budget ledger (`RMP-053`, `DEP-031`, `DEP-154`,
+/// `DEP-246`, `LIFE-147`, `LIFE-199`, `MED-166`, `MED-167`, `KEY-101..114`).
+#[derive(Debug)]
+pub struct BudgetLedger {
+    default_policy: BudgetPolicy,
+    overrides: BTreeMap<BudgetKey, BudgetPolicy>,
+    identities: BTreeMap<BudgetKey, IdentityLedger>,
+    txn_calls: BTreeMap<(String, String), u64>,
+    reservations: BTreeMap<u64, ActiveReservation>,
+    next_reservation_id: u64,
+    authority_key: Option<PublicKey>,
+    enrolled_nodes: BTreeMap<KeyId, PublicKey>,
+    revoked_nodes: BTreeSet<KeyId>,
+}
+
+impl Default for BudgetLedger {
+    fn default() -> Self {
+        Self::new(BudgetPolicy::default())
+    }
+}
+
+impl BudgetLedger {
+    /// Creates a new [`BudgetLedger`] with a default [`BudgetPolicy`].
+    #[must_use]
+    pub fn new(default_policy: BudgetPolicy) -> Self {
+        Self {
+            default_policy,
+            overrides: BTreeMap::new(),
+            identities: BTreeMap::new(),
+            txn_calls: BTreeMap::new(),
+            reservations: BTreeMap::new(),
+            next_reservation_id: 1,
+            authority_key: None,
+            enrolled_nodes: BTreeMap::new(),
+            revoked_nodes: BTreeSet::new(),
+        }
+    }
+
+    /// Sets the Token Service authority public key (`KEY-102`).
+    pub fn set_authority_key(&mut self, key: PublicKey) {
+        self.authority_key = Some(key);
+    }
+
+    /// Enrolls a node public key authorized to emit restrictive records (`KEY-101`).
+    pub fn enroll_node(&mut self, key: PublicKey) {
+        let kid = key.key_id().clone();
+        self.enrolled_nodes.insert(kid, key);
+    }
+
+    /// Revokes a compromised node key (`KEY-114`): rejects future events from
+    /// that key while KEEPING all already-applied restrictive consumption records.
+    pub fn revoke_node(&mut self, key_id: &KeyId) {
+        self.revoked_nodes.insert(key_id.clone());
+    }
+
+    /// Configures a custom [`BudgetPolicy`] for a specific identity (`RMP-053`).
+    pub fn set_policy(&mut self, key: BudgetKey, policy: BudgetPolicy) {
+        self.overrides.insert(key, policy);
+    }
+
+    fn policy_for(&self, key: &BudgetKey) -> BudgetPolicy {
+        self.overrides
+            .get(key)
+            .copied()
+            .unwrap_or(self.default_policy)
+    }
+
+    /// Total settled + currently reserved units for `key`.
+    #[must_use]
+    pub fn total_used(&self, key: &BudgetKey) -> u64 {
+        self.identities
+            .get(key)
+            .map_or(0, |l| l.settled_units.saturating_add(l.reserved_units))
+    }
+
+    /// Calls counted so far for `(tenant_id, txn)`.
+    #[must_use]
+    pub fn txn_call_count(&self, tenant_id: &str, txn: &Txn) -> u64 {
+        self.txn_calls
+            .get(&(tenant_id.to_owned(), txn.as_str().to_owned()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Reserves `estimated_units` and 1 delegation-tree call (`RMP-053`, `DEP-246`, `DEP-154`).
+    ///
+    /// # Errors
+    /// Returns [`BudgetDenyReason`] (HTTP `429` + `Retry-After`, `LIFE-199`) if
+    /// the identity's effective budget or the tree's call cap would be exceeded.
+    pub fn reserve(
+        &mut self,
+        key: &BudgetKey,
+        txn: &Txn,
+        estimated_units: u64,
+        outage: OutageShare,
+        now: UnixMillis,
+    ) -> Result<Reservation, BudgetDenyReason> {
+        let policy = self.policy_for(key);
+        let eff_unit_cap = outage.effective_cap(policy.unit_cap);
+        let eff_call_cap = outage.effective_cap(policy.txn_call_cap);
+
+        let txn_key = (key.tenant_id.clone(), txn.as_str().to_owned());
+        let current_calls = self.txn_calls.get(&txn_key).copied().unwrap_or(0);
+        if current_calls.saturating_add(1) > eff_call_cap {
+            return Err(BudgetDenyReason::TxnCallCapExhausted {
+                retry_after_secs: policy.window_secs.max(1),
+            });
+        }
+
+        let ledger = self
+            .identities
+            .entry(key.clone())
+            .or_insert(IdentityLedger {
+                settled_units: 0,
+                reserved_units: 0,
+                window_start: now,
+            });
+
+        // Compute remaining seconds in the current window for Retry-After.
+        let window_end = ledger
+            .window_start
+            .plus(Duration::from_secs(u64::from(policy.window_secs)));
+        let retry_after = if window_end.0 > now.0 {
+            let rem_secs = window_end.since(now).as_secs();
+            u32::try_from(rem_secs.clamp(1, u64::from(u32::MAX))).unwrap_or(1)
+        } else {
+            policy.window_secs.max(1)
+        };
+
+        let projected = ledger
+            .settled_units
+            .saturating_add(ledger.reserved_units)
+            .saturating_add(estimated_units);
+        if projected > eff_unit_cap {
+            return Err(BudgetDenyReason::IdentityBudgetExhausted {
+                retry_after_secs: retry_after,
+            });
+        }
+
+        ledger.reserved_units = ledger.reserved_units.saturating_add(estimated_units);
+        self.txn_calls
+            .insert(txn_key.clone(), current_calls.saturating_add(1));
+
+        let id = self.next_reservation_id;
+        self.next_reservation_id = self.next_reservation_id.saturating_add(1);
+        self.reservations.insert(
+            id,
+            ActiveReservation {
+                key: key.clone(),
+                txn_key,
+                reserved_units: estimated_units,
+            },
+        );
+        Ok(Reservation(id))
+    }
+
+    /// Releases a reservation after a rejected/unsent call (`LIFE-147`).
+    /// Idempotent: releasing an already-released or already-settled handle is a safe no-op.
+    pub fn release(&mut self, reservation: Reservation) -> bool {
+        let Some(active) = self.reservations.remove(&reservation.0) else {
+            return false;
+        };
+        if let Some(ledger) = self.identities.get_mut(&active.key) {
+            ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
+        }
+        if let Some(calls) = self.txn_calls.get_mut(&active.txn_key) {
+            *calls = calls.saturating_sub(1);
+        }
+        true
+    }
+
+    /// Settles exact usage at Gate 8 (`MED-167`), replacing the reservation with
+    /// the exact settled cost.
+    pub fn settle(&mut self, reservation: Reservation, actual_units: u64) -> bool {
+        let Some(active) = self.reservations.remove(&reservation.0) else {
+            return false;
+        };
+        if let Some(ledger) = self.identities.get_mut(&active.key) {
+            ledger.reserved_units = ledger.reserved_units.saturating_sub(active.reserved_units);
+            ledger.settled_units = ledger.settled_units.saturating_add(actual_units);
+        }
+        true
+    }
+
+    /// Checks whether a live response stream's `cumulative_stream_units` crosses
+    /// the remaining budget (`MED-166`).
+    #[must_use]
+    pub fn check_stream_usage(
+        &self,
+        reservation: Reservation,
+        cumulative_stream_units: u64,
+        outage: OutageShare,
+    ) -> StreamBudgetVerdict {
+        let Some(active) = self.reservations.get(&reservation.0) else {
+            return StreamBudgetVerdict::Cut {
+                consumed: cumulative_stream_units,
+                cap: 0,
+            };
+        };
+        let policy = self.policy_for(&active.key);
+        let cap = outage.effective_cap(policy.unit_cap);
+        let base_without_this = self.identities.get(&active.key).map_or(0, |l| {
+            l.settled_units
+                .saturating_add(l.reserved_units.saturating_sub(active.reserved_units))
+        });
+        let total = base_without_this.saturating_add(cumulative_stream_units);
+        if total > cap {
+            StreamBudgetVerdict::Cut {
+                consumed: total,
+                cap,
+            }
+        } else {
+            StreamBudgetVerdict::Continue
+        }
+    }
+
+    /// Applies a signed restrictive budget consumption record from ANY enrolled,
+    /// non-revoked node (`KEY-101`, `KEY-114`, `THR-176`).
+    ///
+    /// # Errors
+    /// Returns [`BudgetStateError`] if the signer is unknown, revoked, or the signature fails.
+    pub fn apply_signed_consume(
+        &mut self,
+        event: &SignedConsumeEvent,
+    ) -> Result<(), BudgetStateError> {
+        if self.revoked_nodes.contains(&event.signer_key_id) {
+            return Err(BudgetStateError::UntrustedSigner);
+        }
+        let Some(pk) = self.enrolled_nodes.get(&event.signer_key_id) else {
+            return Err(BudgetStateError::UntrustedSigner);
+        };
+        let transcript = consume_transcript(&event.key, event.delta_units, event.recorded_at);
+        pk.verify(&transcript, &event.signature)
+            .map_err(|_| BudgetStateError::InvalidSignature)?;
+
+        let ledger = self
+            .identities
+            .entry(event.key.clone())
+            .or_insert(IdentityLedger {
+                settled_units: 0,
+                reserved_units: 0,
+                window_start: event.recorded_at,
+            });
+        ledger.settled_units = ledger.settled_units.saturating_add(event.delta_units);
+        Ok(())
+    }
+
+    /// Applies a signed permissive budget window reset (`KEY-102`, `KEY-106`, `THR-176`).
+    ///
+    /// ONLY accepted when signed by the Token Service authority key. An enrolled
+    /// node key is ALWAYS rejected even if its signature is cryptographically valid!
+    ///
+    /// # Errors
+    /// Returns [`BudgetStateError`] if the authority key is unset, the signer is
+    /// not the authority, or the signature fails verification.
+    pub fn apply_signed_window_reset(
+        &mut self,
+        event: &SignedWindowResetEvent,
+    ) -> Result<(), BudgetStateError> {
+        let Some(authority_pk) = &self.authority_key else {
+            return Err(BudgetStateError::PermissiveRequiresAuthority);
+        };
+        if authority_pk.key_id() != event.signer_key_id {
+            return Err(BudgetStateError::PermissiveRequiresAuthority);
+        }
+        let transcript = reset_transcript(&event.key, event.new_window_start);
+        authority_pk
+            .verify(&transcript, &event.signature)
+            .map_err(|_| BudgetStateError::InvalidSignature)?;
+
+        let ledger = self
+            .identities
+            .entry(event.key.clone())
+            .or_insert(IdentityLedger {
+                settled_units: 0,
+                reserved_units: 0,
+                window_start: event.new_window_start,
+            });
+        ledger.settled_units = 0;
+        ledger.window_start = event.new_window_start;
+        Ok(())
+    }
+}
