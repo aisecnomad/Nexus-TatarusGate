@@ -44,6 +44,7 @@
 //! caller does those first and passes the results in as typed values; see
 //! [`VerifiedApprovals`].
 
+pub mod action_class;
 mod approval;
 mod bundle;
 mod decision;
@@ -54,6 +55,7 @@ mod rules;
 mod schema;
 mod text;
 
+pub use action_class::{ActionClass, ActionClassification, ActionPolicy, classify_action};
 pub use approval::*;
 pub use bundle::*;
 pub use decision::*;

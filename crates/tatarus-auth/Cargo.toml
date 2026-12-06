@@ -1,0 +1,24 @@
+[package]
+name = "tatarus-auth"
+description = "OAuth 2.1 resource server for Nexus TatarusGate Gate 1 (Authenticate): bearer token extraction, verification and RFC 6750 challenges."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-token.workspace = true
+http.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tatarus-canon.workspace = true
+
+[lints]
+workspace = true

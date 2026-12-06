@@ -1937,6 +1937,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-auth"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-token",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-bundle"
 version = "0.1.0"
 dependencies = [
@@ -2051,6 +2063,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-oauth"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "http",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-pep"
 version = "0.1.0"
 dependencies = [
@@ -2136,6 +2160,7 @@ dependencies = [
 name = "tatarus-token"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "proptest",
  "serde",
  "serde_json",
