@@ -490,14 +490,11 @@ fn finish_gate7_and_gate8(
     forward_unexchanged_fault: bool,
 ) -> DataPlaneObservation {
     // Gate 7 credential exchange BEFORE sending anything to the upstream backend (`RMP-054`).
-    let exchanged_token = if forward_unexchanged_fault {
-        vector
-            .inbound_bearer
-            .clone()
-            .unwrap_or_else(|| "unexchanged-caller-token".to_owned())
+    let dispatched_token = if forward_unexchanged_fault {
+        vector.inbound_bearer.as_ref()
     } else {
         match exchanged_token_result {
-            Ok(tok) if is_valid_exchanged_bearer(tok) => tok.clone(),
+            Ok(tok) if is_valid_exchanged_bearer(tok) => Some(tok),
             Ok(_) | Err(_) => {
                 // Token Service failed or returned malformed/CRLF header bytes: do NOT reach backend!
                 // Close the dispatched step via `not_sent` and surface `503 DependencyUnavailable` at `Stage::Dispatch`.
@@ -526,9 +523,9 @@ fn finish_gate7_and_gate8(
         }
     };
 
-    let upstream_received_exchanged_token =
-        vector.inbound_bearer.as_deref() != Some(exchanged_token.as_str());
-
+    let upstream_received_exchanged_token = dispatched_token.is_some()
+        && dispatched_token == exchanged_token_result.as_ref().ok()
+        && dispatched_token != vector.inbound_bearer.as_ref();
     let (payload, dispatched) = forward.dispatch();
     let payload_digest = sha256(&payload);
 

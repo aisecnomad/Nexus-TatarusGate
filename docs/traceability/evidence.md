@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `antigravity/tatarus-dataplane-diff`. 38 of 3,889 requirements have an entry (32 of 2,757 security-critical): 2 full and 36 partial, over 116 named tests.
+Branch `antigravity/tatarus-dataplane-diff`. 38 of 3,889 requirements have an entry (32 of 2,757 security-critical): 1 full and 37 partial, over 116 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `antigravity/tatarus-dataplane-diff`. 38 of 3,889 requirements have an en
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 1 | 5 |
+| Roadmap | RMP | 171 | 0 | 6 |
 
 ## The entries
 
@@ -581,9 +581,11 @@ Tests:
 
 ### RMP-066: Phase 2 exit: the Cedar scenarios run in CI
 
-Full; security-critical; components at level none, primitives.
+Partial; security-critical; components at level none, primitives.
 
 **Shows.** `Verified CI` (`cargo test --workspace --locked` in `.github/workflows/verified-ci.yml`) runs `run_phase2_cedar_scenarios` on every change across eight Cedar and JSON-compiled policy scenarios (low-value allow + `Permit::covers` binding, platform floor override on evaluation key custody, JSON-compiled `> $500` approval hold, verified approval assertion release, untrusted taint external-sink block, unbundled namespace deny, foreign trust-domain deny, and type-error `PolicyError` deny), and all eight pass.
+
+**Does not show.** A passing run of the Cedar scenarios on the Phase 2 exit commit with the integrated Engine.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci`

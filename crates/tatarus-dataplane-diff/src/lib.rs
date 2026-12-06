@@ -1,12 +1,12 @@
 //! Phase 2 Cross-Data-Plane Conformance, Pin-Drift Gate & Cedar Scenarios
 //! (`RMP-056`, `RMP-063`, `RMP-064`, `RMP-066`).
 //!
-//! This crate closes four Phase 2 exit gates inside the workspace CI test suite:
+//! The workspace CI suite exercises four Phase 2 requirements through this crate.
 //!
 //! 1. **Differential Replay & Two-Row Data-Plane Conformance Matrix** ([`replay`], `RMP-056`,
 //!    `RMP-064`): Replays identical recorded MCP (`tools/list`, `tools/call`), A2A, and model
 //!    traffic vectors across both the synchronous `agentgateway` fork hook ([`tatarus_pep::decide`])
-//!    and the unmodified Envoy 1.40+ split-filter (`ext_authz` + `ext_proc`) pipeline, reporting
+//!    and a model of the Envoy 1.40+ split-filter (`ext_authz` + `ext_proc`) pipeline, reporting
 //!    every field-level divergence and failing deterministically whenever any single-plane
 //!    difference is introduced or any supported data plane lacks a passing conformance row.
 //! 2. **Changed Tool Definition Gateway Gate** ([`pin_gate`], `RMP-063`): Wires

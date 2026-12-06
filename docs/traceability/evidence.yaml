@@ -826,7 +826,7 @@ evidence:
       Live containerized Envoy 1.40+ and `agentgateway` binary smoke runs on a Kubernetes cluster.
 
   - requirement: RMP-066
-    covers: full
+    covers: partial
     tests:
       - tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci
     shows: >
@@ -836,6 +836,8 @@ evidence:
       custody, JSON-compiled `> $500` approval hold, verified approval assertion release, untrusted
       taint external-sink block, unbundled namespace deny, foreign trust-domain deny, and type-error
       `PolicyError` deny), and all eight pass.
+    not_shown: >
+      A passing run of the Cedar scenarios on the Phase 2 exit commit with the integrated Engine.
 
   - requirement: RMP-161
     covers: partial

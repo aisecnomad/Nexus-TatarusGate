@@ -24,7 +24,7 @@ use tatarus_dataplane_diff::{
     ObservedVerdictKind, PinGateError, PlainEnvoyFaultInjection, RecordedBackendOutcome,
     RecordedEngineDecision, RecordedTrafficVector, SUPPORTED_DATA_PLANES, TrafficProtocol,
     evaluate_conformance_matrix, mediate_tool_call, mediate_tools_list, run_differential_replay,
-    run_phase2_cedar_scenarios,
+    run_fork_dataplane, run_phase2_cedar_scenarios,
 };
 use tatarus_mcp::Era;
 use tatarus_pep::{
@@ -336,6 +336,26 @@ fn differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_
         )
         .is_err()
     );
+}
+
+#[test]
+fn an_edge_user_without_an_inbound_bearer_still_requires_exchange() {
+    let mut request = base_vector("edge_user", TrafficProtocol::McpToolsCall);
+    request.caller = Some(Caller::EdgeUser {
+        subject: Subject::parse("usr_0123456789abcdef").unwrap(),
+    });
+    request.inbound_bearer = None;
+    request.token_answer = None;
+    let settings = EnvoyFilterSettings::hardened_default();
+    let corpus = [request];
+    let clean = run_fork_dataplane(&corpus[0]);
+    assert!(clean.dispatched_payload_digest.is_some());
+    assert!(clean.upstream_received_exchanged_token);
+    assert!(matches!(
+        run_differential_replay(&corpus, &settings, PlainEnvoyFaultInjection::ForwardUnexchangedCallerToken),
+        Err(DifferentialFailure::DivergenceDetected { divergences, .. }) if
+            divergences[0].differing_fields.contains(&DivergenceField::UpstreamReceivedExchangedToken)
+    ));
 }
 
 #[test]
