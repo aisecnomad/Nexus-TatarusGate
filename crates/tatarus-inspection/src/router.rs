@@ -494,12 +494,12 @@ impl AuditorResponse {
 
         match serde_json::from_str::<Wire>(raw_json) {
             Ok(w) => {
-                let sanitized: String = w
-                    .short_reason
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(MAX_AUDITOR_REASON_BYTES)
-                    .collect();
+                let filtered: String = w.short_reason.chars().filter(|c| !c.is_control()).collect();
+                let end = crate::normalize::floor_char_boundary_index(
+                    &filtered,
+                    MAX_AUDITOR_REASON_BYTES,
+                );
+                let sanitized = filtered.get(..end).unwrap_or("").to_owned();
                 Self {
                     verdict: w.verdict,
                     short_reason: sanitized,

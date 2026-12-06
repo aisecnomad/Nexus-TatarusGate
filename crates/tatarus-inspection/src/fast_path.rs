@@ -272,6 +272,7 @@ pub struct CachedWindowVerdict {
 #[derive(Debug, Clone)]
 struct CacheEntry {
     stored_at: UnixMillis,
+    generation: u64,
     verdict: CachedWindowVerdict,
 }
 
@@ -281,8 +282,9 @@ struct CacheEntry {
 pub struct WindowCache {
     ttl: Duration,
     max_entries: usize,
+    next_generation: u64,
     entries: HashMap<WindowCacheKey, CacheEntry>,
-    insertion_order: VecDeque<WindowCacheKey>,
+    insertion_order: VecDeque<(WindowCacheKey, u64)>,
 }
 
 impl WindowCache {
@@ -293,6 +295,7 @@ impl WindowCache {
         Self {
             ttl,
             max_entries: max_entries.max(1),
+            next_generation: 0,
             entries: HashMap::new(),
             insertion_order: VecDeque::new(),
         }
@@ -317,20 +320,29 @@ impl WindowCache {
     /// at capacity.
     pub fn put(&mut self, clock: &dyn Clock, key: WindowCacheKey, verdict: CachedWindowVerdict) {
         let now = clock.now();
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.saturating_add(1);
         if !self.entries.contains_key(&key) {
             while self.entries.len() >= self.max_entries {
-                if let Some(oldest) = self.insertion_order.pop_front() {
-                    self.entries.remove(&oldest);
+                if let Some((oldest_key, oldest_gen)) = self.insertion_order.pop_front() {
+                    if self
+                        .entries
+                        .get(&oldest_key)
+                        .is_some_and(|e| e.generation == oldest_gen)
+                    {
+                        self.entries.remove(&oldest_key);
+                    }
                 } else {
                     break;
                 }
             }
-            self.insertion_order.push_back(key.clone());
         }
+        self.insertion_order.push_back((key.clone(), generation));
         self.entries.insert(
             key,
             CacheEntry {
                 stored_at: now,
+                generation,
                 verdict,
             },
         );
@@ -1131,11 +1143,32 @@ fn detect_prompt_injection(norm_text: &str) -> Option<(&'static str, u16)> {
     None
 }
 
+fn is_token_separator(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\''
+                | ','
+                | ';'
+                | ':'
+                | '='
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '`'
+        )
+}
+
 fn split_tokens_with_offsets(text: &str) -> Vec<(usize, &str)> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     for (idx, ch) in text.char_indices() {
-        if ch.is_whitespace() {
+        if is_token_separator(ch) {
             if let Some(s) = start.take()
                 && let Some(tok) = text.get(s..idx)
             {

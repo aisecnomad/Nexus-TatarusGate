@@ -174,6 +174,16 @@ impl StreamFilter {
                 self.terminated = Some(finding.clone());
                 return self.terminal_action(finding);
             }
+            if self.link_tail.len() > LINK_TAIL_MAX_BYTES
+                && has_oversized_unresolved_link(&self.link_tail)
+            {
+                let finding = StreamFindingKind::DisallowedLink {
+                    host_or_scheme: "oversized_unclosed_link".to_owned(),
+                };
+                self.pending.clear();
+                self.terminated = Some(finding.clone());
+                return self.terminal_action(finding);
+            }
             trim_front_to_max(&mut self.link_tail, LINK_TAIL_MAX_BYTES);
         }
 
@@ -259,6 +269,18 @@ impl StreamFilter {
                 return Some(StreamFindingKind::DisallowedLink {
                     host_or_scheme: disallowed,
                 });
+            }
+        }
+        if !is_eof {
+            for partial in extract_unclosed_urls(text) {
+                if partial_ready_for_check(&partial)
+                    && let Some(disallowed) =
+                        classify_disallowed_url(&partial, &self.config.allowed_link_hosts)
+                {
+                    return Some(StreamFindingKind::DisallowedLink {
+                        host_or_scheme: disallowed,
+                    });
+                }
             }
         }
         None
@@ -401,21 +423,130 @@ pub(crate) fn extract_candidate_urls(text: &str, is_eof: bool) -> Vec<String> {
     urls
 }
 
+fn extract_unclosed_urls(text: &str) -> Vec<String> {
+    let mut partials = Vec::new();
+
+    // 1. Unclosed Markdown inline link: trailing `](...` with no closing `)`
+    if let Some(pos) = text.rfind("](") {
+        let after = text.get(pos.saturating_add(2)..).unwrap_or("");
+        if !after.contains(')') {
+            let trimmed = after.trim_start();
+            let raw = trimmed.strip_prefix('<').unwrap_or(trimmed);
+            let candidate = raw.split_whitespace().next().unwrap_or("");
+            if !candidate.is_empty() {
+                partials.push(candidate.to_owned());
+            }
+        }
+    }
+
+    // 2. Unclosed Markdown reference definition on trailing incomplete line
+    let last_line = text.rsplit('\n').next().unwrap_or(text).trim_start();
+    if last_line.starts_with('[')
+        && let Some(colon_pos) = last_line.find("]:")
+    {
+        let after = last_line
+            .get(colon_pos.saturating_add(2)..)
+            .unwrap_or("")
+            .trim_start();
+        let raw = after.strip_prefix('<').unwrap_or(after);
+        let candidate = raw.split_whitespace().next().unwrap_or("");
+        if !candidate.is_empty() {
+            partials.push(candidate.to_owned());
+        }
+    }
+
+    // 3. Unclosed HTML `href=` / `src=`
+    let lower = text.to_ascii_lowercase();
+    for attr in ["href=", "src="] {
+        if let Some(pos) = lower.rfind(attr) {
+            let left_ok = pos == 0
+                || !lower
+                    .as_bytes()
+                    .get(pos.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(b' ')
+                    .is_ascii_alphanumeric();
+            if left_ok && let Some(val_slice) = text.get(pos.saturating_add(attr.len())..) {
+                let trimmed = val_slice.trim_start();
+                let unclosed = if let Some(after_q) = trimmed.strip_prefix('"') {
+                    (!after_q.contains('"')).then_some(after_q)
+                } else if let Some(after_q) = trimmed.strip_prefix('\'') {
+                    (!after_q.contains('\'')).then_some(after_q)
+                } else if !trimmed.chars().any(|c| c.is_whitespace() || c == '>') {
+                    Some(trimmed)
+                } else {
+                    None
+                };
+                if let Some(candidate) = unclosed.map(str::trim).filter(|s| !s.is_empty()) {
+                    partials.push(candidate.to_owned());
+                }
+            }
+        }
+    }
+
+    partials
+}
+
+fn partial_ready_for_check(partial: &str) -> bool {
+    let compact_lower: String = partial
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if compact_lower.starts_with("javascript:")
+        || compact_lower.starts_with("data:")
+        || compact_lower.starts_with("vbscript:")
+    {
+        return true;
+    }
+    if let Some(rest) = compact_lower
+        .strip_prefix("https://")
+        .or_else(|| compact_lower.strip_prefix("http://"))
+        .or_else(|| compact_lower.strip_prefix("//"))
+    {
+        return rest.contains('/') || rest.contains('?') || rest.contains('#');
+    }
+    false
+}
+
+fn has_oversized_unresolved_link(text: &str) -> bool {
+    extract_unclosed_urls(text)
+        .into_iter()
+        .any(|partial| !partial_ready_for_check(&partial))
+}
+
 fn classify_disallowed_url(raw_url: &str, allowed_hosts: &BTreeSet<String>) -> Option<String> {
     let trimmed = raw_url.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('/') {
+    if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("javascript:")
-        || lower.starts_with("data:")
-        || lower.starts_with("vbscript:")
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        return None;
+    }
+    let compact_lower: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if compact_lower.starts_with("javascript:")
+        || compact_lower.starts_with("data:")
+        || compact_lower.starts_with("vbscript:")
     {
-        let scheme = lower.split(':').next().unwrap_or("unsafe").to_owned();
+        let scheme = compact_lower
+            .split(':')
+            .next()
+            .unwrap_or("unsafe")
+            .to_owned();
         return Some(scheme);
     }
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        let Ok(canon) = normalize_url(trimmed) else {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || trimmed.starts_with("//") {
+        let to_norm = if trimmed.starts_with("//") {
+            format!("https:{trimmed}")
+        } else {
+            trimmed.to_owned()
+        };
+        let Ok(canon) = normalize_url(&to_norm) else {
             return Some("malformed_url".to_owned());
         };
         let after_scheme = canon.split_once("://").map_or("", |(_, r)| r);
