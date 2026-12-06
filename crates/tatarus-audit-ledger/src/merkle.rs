@@ -168,6 +168,11 @@ impl MerkleTree {
         (idx, leaf_hash)
     }
 
+    /// Removes the last appended leaf when rolling back an uncommitted candidate append.
+    pub(crate) fn pop_leaf(&mut self) -> Option<Sha256Digest> {
+        self.leaf_hashes.pop()
+    }
+
     /// Current number of leaves in the tree.
     #[must_use]
     pub fn len(&self) -> u64 {

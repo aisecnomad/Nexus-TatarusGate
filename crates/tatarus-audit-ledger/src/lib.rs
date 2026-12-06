@@ -41,8 +41,8 @@ pub mod reconcile_bridge;
 
 pub use chain::{
     AuditLedger, ChainGap, CheckpointPayload, CheckpointStatus, CountersignedCheckpoint,
-    EvidencePack, GapStatus, LagAlert, LedgerError, NodeStreamState, ReceiptBody, ReceiptDecision,
-    ReceiptEnvelopePayload, SignedCheckpoint, SignedReceipt,
+    EvidencePack, GapStatus, LagAlert, LedgerError, NodeInstanceId, NodeStreamState, ReceiptBody,
+    ReceiptDecision, ReceiptEnvelopePayload, SignedCheckpoint, SignedReceipt,
 };
 pub use enrolment::{
     AuditKeyEnrolmentRequest, EnrolledNodeAuditKey, EnrolmentError, VerifiedSvidAttestation,

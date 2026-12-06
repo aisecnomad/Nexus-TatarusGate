@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 58 of 3,889 requirements have an entry (52 of 2,757 security-critical): 1 full and 57 partial, over 115 named tests.
+Branch `claude/confident-mayer-zdjd86`. 58 of 3,889 requirements have an entry (52 of 2,757 security-critical): 1 full and 57 partial, over 116 named tests.
 
 ## By section
 
@@ -597,12 +597,13 @@ Tests:
 
 Partial; security-critical; components at level primitives.
 
-**Shows.** Two enrolled nodes (`gateway-a` and `gateway-b`) sign independent chains with distinct Ed25519 keys, and a receipt signed by `gateway-a`'s key claiming `gateway-b` is rejected.
+**Shows.** Enrolled nodes across distinct workloads (`gateway-a` vs `gateway-b`) and multiple pod replicas sharing one service-account `SpiffeId` (`pod-101` vs `pod-102`) maintain isolated Ed25519 receipt and checkpoint streams, preserve historical rotated keys per `(SpiffeId, PodUid)`, and reject cross-node and cross-replica forgery.
 
 **Does not show.** Deployed multi-node gateway pods.
 
 Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+- `tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations`
 
 ### OBS-069: An enforcement point enrols an Ed25519 audit key at start-up
 
@@ -774,12 +775,13 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** Submitting a receipt signed by `gateway-a`'s audit key claiming `gateway-b` fails signature verification against `gateway-b`'s enrolled `NodeChain` and leaves `gateway-b`'s chain unchanged.
+**Shows.** Submitting a receipt signed by `gateway-a`'s audit key claiming `gateway-b`, or signed by `pod-101`'s audit key claiming `pod-102` on the same service-account `SpiffeId`, fails signature verification against the target replica's enrolled `NodeChain` and leaves its chain unchanged.
 
 **Does not show.** mTLS peer-identity enforcement at the network socket layer.
 
 Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+- `tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations`
 
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 

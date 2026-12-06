@@ -173,8 +173,16 @@ impl AuditTestWorld {
         sa_name: &str,
         at: UnixMillis,
     ) -> (SpiffeId, SigningKey, EnrolledNodeAuditKey) {
+        self.enrol_node_pod(sa_name, Some(default_pod_uid()), at)
+    }
+
+    pub(crate) fn enrol_node_pod(
+        &self,
+        sa_name: &str,
+        pod: Option<PodUid>,
+        at: UnixMillis,
+    ) -> (SpiffeId, SigningKey, EnrolledNodeAuditKey) {
         let node_id = spiffe(sa_name);
-        let pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000001").ok();
         let svid_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
         let audit_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
 
@@ -210,8 +218,30 @@ impl AuditTestWorld {
     }
 }
 
+pub(crate) fn default_pod_uid() -> PodUid {
+    PodUid::parse("pod-00000000-0000-4000-8000-000000000001").unwrap()
+}
+
 pub(crate) fn sample_receipt_body(
     node_id: &SpiffeId,
+    seq: u64,
+    timestamp: UnixMillis,
+    operation_id: Option<OperationId>,
+    minted_jti: Option<Jti>,
+) -> ReceiptBody {
+    sample_receipt_body_for_pod(
+        node_id,
+        Some(default_pod_uid()),
+        seq,
+        timestamp,
+        operation_id,
+        minted_jti,
+    )
+}
+
+pub(crate) fn sample_receipt_body_for_pod(
+    node_id: &SpiffeId,
+    pod_uid: Option<PodUid>,
     seq: u64,
     timestamp: UnixMillis,
     operation_id: Option<OperationId>,
@@ -222,6 +252,7 @@ pub(crate) fn sample_receipt_body(
     ReceiptBody {
         schema: "nexus-symbiote/runtime-receipt/v1".to_owned(),
         node_id: node_id.clone(),
+        pod_uid,
         seq,
         timestamp,
         trace_id: TraceId::parse(&trace_hex).unwrap(),

@@ -821,9 +821,12 @@ evidence:
     covers: partial
     tests:
       - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+      - tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations
     shows: >
-      Two enrolled nodes (`gateway-a` and `gateway-b`) sign independent chains with distinct Ed25519 keys,
-      and a receipt signed by `gateway-a`'s key claiming `gateway-b` is rejected.
+      Enrolled nodes across distinct workloads (`gateway-a` vs `gateway-b`) and multiple pod replicas
+      sharing one service-account `SpiffeId` (`pod-101` vs `pod-102`) maintain isolated Ed25519 receipt
+      and checkpoint streams, preserve historical rotated keys per `(SpiffeId, PodUid)`, and reject
+      cross-node and cross-replica forgery.
     not_shown: >
       Deployed multi-node gateway pods.
 
@@ -986,9 +989,11 @@ evidence:
     covers: partial
     tests:
       - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+      - tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations
     shows: >
-      Submitting a receipt signed by `gateway-a`'s audit key claiming `gateway-b` fails signature
-      verification against `gateway-b`'s enrolled `NodeChain` and leaves `gateway-b`'s chain unchanged.
+      Submitting a receipt signed by `gateway-a`'s audit key claiming `gateway-b`, or signed by
+      `pod-101`'s audit key claiming `pod-102` on the same service-account `SpiffeId`, fails signature
+      verification against the target replica's enrolled `NodeChain` and leaves its chain unchanged.
     not_shown: >
       mTLS peer-identity enforcement at the network socket layer.
 

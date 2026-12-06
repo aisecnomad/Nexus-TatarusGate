@@ -1,15 +1,16 @@
-//! Per-node receipt chains, RFC 6962 Merkle checkpoints, Key-Manager countersigning,
+//! Per-instance receipt chains, RFC 6962 Merkle checkpoints, Key-Manager countersigning,
 //! stream gap tracking, spool recovery, and evidence-pack export (`RMP-036`, `OBS-037..040`,
 //! `OBS-064..068`, `OBS-072..075`, `OBS-084..087`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::limits::audit::{CHECKPOINT_INTERVAL, CHECKPOINT_LAG_ALERT};
 use tatarus_core::{
-    BackendName, EnforcementMode, Jti, KeyId, OperationId, Outcome, Reason, RuleId, Sha256Digest,
-    SpiffeId, Subject, ToolName, TraceId, Txn, UnixMillis,
+    BackendName, EnforcementMode, Jti, KeyId, OperationId, Outcome, PodUid, Reason, RuleId,
+    Sha256Digest, SpiffeId, Subject, ToolName, TraceId, Txn, UnixMillis,
 };
 use tatarus_crypto::dsse::{self, Envelope};
 use tatarus_crypto::{
@@ -36,6 +37,47 @@ pub const MAX_AUDIT_ENVELOPE_BYTES: usize = 64 * 1024;
 
 const JSON_LIMITS: Limits = Limits::new(MAX_AUDIT_ENVELOPE_BYTES, 12, 2048);
 
+/// Uniquely identifies an enrolled node replica's receipt and checkpoint stream (`OBS-068`, `OBS-070`, `OBS-087`).
+///
+/// Replicas of a Kubernetes deployment share a service-account [`SpiffeId`] while holding distinct
+/// SPIRE-attested [`PodUid`]s; keying ledger state by `(node_id, pod_uid)` guarantees each pod
+/// replica maintains an isolated sequence, Merkle tree, checkpoint stream, gap history, and key set.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeInstanceId {
+    /// Workload SPIFFE ID of the node.
+    pub node_id: SpiffeId,
+    /// Attested pod instance UID, when bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<PodUid>,
+}
+
+impl NodeInstanceId {
+    /// Creates a [`NodeInstanceId`] from `node_id` and optional `pod_uid`.
+    #[must_use]
+    pub const fn new(node_id: SpiffeId, pod_uid: Option<PodUid>) -> Self {
+        Self { node_id, pod_uid }
+    }
+
+    /// Creates a [`NodeInstanceId`] with `pod_uid: None` (for non-Kubernetes hosts without pod UIDs).
+    #[must_use]
+    pub const fn unbound(node_id: SpiffeId) -> Self {
+        Self {
+            node_id,
+            pod_uid: None,
+        }
+    }
+}
+
+impl fmt::Display for NodeInstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.pod_uid {
+            Some(pod) => write!(f, "{}#{pod}", self.node_id),
+            None => write!(f, "{}", self.node_id),
+        }
+    }
+}
+
 /// Decision outcome recorded inside a receipt (`OBS-004..011`, `OBS-028`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,9 +102,12 @@ pub enum ReceiptDecision {
 pub struct ReceiptBody {
     /// Always [`RUNTIME_RECEIPT_SCHEMA`] (`OBS-040`).
     pub schema: String,
-    /// Enforcement point or Engine node that produced the receipt (`OBS-068`).
+    /// Enforcement point or Engine node workload that produced the receipt (`OBS-068`).
     pub node_id: SpiffeId,
-    /// Strictly increasing 1-based sequence number within `node_id`'s chain (`OBS-037`).
+    /// Attested pod instance UID of the producing replica, when bound (`OBS-070`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<PodUid>,
+    /// Strictly increasing 1-based sequence number within `(node_id, pod_uid)`'s chain (`OBS-037`).
     pub seq: u64,
     /// Decision timestamp (`OBS-012`).
     pub timestamp: UnixMillis,
@@ -100,6 +145,9 @@ pub struct ReceiptBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_reason: Option<Reason>,
     /// Dispatched high-impact operation ID joining to the Receipt WAL and mint log (`OBS-031`, `OBS-077`).
+    ///
+    /// Populated (`Some`) **only** when a Receipt WAL `DispatchIntent` was opened for this call;
+    /// requests denied before Gate 7 intent commit must leave `operation_id: None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
     /// Dispatched call outcome, when applicable (`OBS-031`).
@@ -113,6 +161,15 @@ pub struct ReceiptBody {
 }
 
 impl ReceiptBody {
+    /// Returns the [`NodeInstanceId`] (`(node_id, pod_uid)`) of this receipt's producing stream.
+    #[must_use]
+    pub fn instance_id(&self) -> NodeInstanceId {
+        NodeInstanceId {
+            node_id: self.node_id.clone(),
+            pod_uid: self.pod_uid.clone(),
+        }
+    }
+
     /// Computes the SHA-256 digest of this receipt body's RFC 8785 canonical JSON (`OBS-039`).
     ///
     /// # Errors
@@ -149,11 +206,11 @@ pub struct SignedReceipt {
 }
 
 impl SignedReceipt {
-    /// Signs `body` as the next receipt in a node's chain (`prev_receipt_hash` is `None` iff `body.seq == 1`).
+    /// Signs `body` as the next receipt in a node replica's chain (`prev_receipt_hash` is `None` iff `body.seq == 1`).
     ///
     /// Returns `(SignedReceipt, chain_link_hash)` where `chain_link_hash` is `SHA-256(envelope.payload)`
     /// (the value the next receipt records in `prev_receipt_hash`, and the leaf bytes hashed with
-    /// `0x00` into the node's RFC 6962 Merkle tree).
+    /// `0x00` into the replica's RFC 6962 Merkle tree).
     ///
     /// # Errors
     /// Returns [`LedgerError`] if `seq == 0`, `prev_receipt_hash` disagrees with `seq`, or signing fails.
@@ -198,9 +255,12 @@ impl SignedReceipt {
 pub struct CheckpointPayload {
     /// Always [`CHECKPOINT_SCHEMA`].
     pub schema: String,
-    /// Node whose receipt chain this checkpoint covers.
+    /// Node workload whose receipt chain this checkpoint covers.
     pub node_id: SpiffeId,
-    /// Monotonically increasing 1-based checkpoint sequence number for this node.
+    /// Attested pod instance UID of the replica whose chain this checkpoint covers, when bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<PodUid>,
+    /// Monotonically increasing 1-based checkpoint sequence number for this node replica.
     pub checkpoint_seq: u64,
     /// Number of contiguous receipts (`1..=tree_size`) covered by `merkle_root`.
     pub tree_size: u64,
@@ -211,6 +271,17 @@ pub struct CheckpointPayload {
     pub last_receipt_link_hash: Option<Sha256Digest>,
     /// Timestamp when the node signed the checkpoint.
     pub signed_at: UnixMillis,
+}
+
+impl CheckpointPayload {
+    /// Returns the [`NodeInstanceId`] (`(node_id, pod_uid)`) of this checkpoint's stream.
+    #[must_use]
+    pub fn instance_id(&self) -> NodeInstanceId {
+        NodeInstanceId {
+            node_id: self.node_id.clone(),
+            pod_uid: self.pod_uid.clone(),
+        }
+    }
 }
 
 /// Node-signed checkpoint envelope (`payload_type::CHECKPOINT`).
@@ -341,7 +412,7 @@ impl CountersignedCheckpoint {
     }
 }
 
-/// Lifecycle state of a node's stream to the Audit Ledger (`OBS-064`, `OBS-065`).
+/// Lifecycle state of a node replica's stream to the Audit Ledger (`OBS-064`, `OBS-065`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeStreamState {
@@ -368,11 +439,14 @@ pub enum GapStatus {
     },
 }
 
-/// Record of an unflushed stream disconnect in a node's receipt chain (`OBS-065`, `OBS-066`).
+/// Record of an unflushed stream disconnect in a node replica's receipt chain (`OBS-065`, `OBS-066`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainGap {
-    /// Node whose stream ended without a graceful flush.
+    /// Node workload whose stream ended without a graceful flush.
     pub node_id: SpiffeId,
+    /// Attested pod UID of the replica whose stream dropped, when bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<PodUid>,
     /// Last contiguous sequence number the ledger held when the stream dropped (`0` if none).
     pub after_seq: u64,
     /// Timestamp when the unflushed disconnect was detected.
@@ -381,38 +455,68 @@ pub struct ChainGap {
     pub status: GapStatus,
 }
 
-/// Alert raised when a node's checkpoint lag exceeds [`CHECKPOINT_LAG_ALERT`] (`30 s`, `OBS-086`).
+impl ChainGap {
+    /// Returns the [`NodeInstanceId`] (`(node_id, pod_uid)`) of this gap.
+    #[must_use]
+    pub fn instance_id(&self) -> NodeInstanceId {
+        NodeInstanceId {
+            node_id: self.node_id.clone(),
+            pod_uid: self.pod_uid.clone(),
+        }
+    }
+}
+
+/// Alert raised when a node replica's checkpoint lag exceeds [`CHECKPOINT_LAG_ALERT`] (`30 s`, `OBS-086`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LagAlert {
-    /// Lagging node identity.
+    /// Lagging node workload identity.
     pub node_id: SpiffeId,
+    /// Attested pod UID of the lagging replica, when bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<PodUid>,
     /// Measured lag in milliseconds since the last checkpoint (or enrolment if none arrived yet).
     pub lag_ms: u64,
-    /// Highest contiguous receipt sequence held for `node_id`.
+    /// Highest contiguous receipt sequence held for this replica.
     pub highest_receipt_seq: u64,
 }
 
-/// Exportable evidence pack for a time window (`OBS-066`).
+impl LagAlert {
+    /// Returns the [`NodeInstanceId`] (`(node_id, pod_uid)`) of the lagging stream.
+    #[must_use]
+    pub fn instance_id(&self) -> NodeInstanceId {
+        NodeInstanceId {
+            node_id: self.node_id.clone(),
+            pod_uid: self.pod_uid.clone(),
+        }
+    }
+}
+
+/// Exportable evidence pack for a time window (`OBS-066`), keyed losslessly per [`NodeInstanceId`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidencePack {
     /// Start of the export window (inclusive).
     pub window_start: UnixMillis,
     /// End of the export window (inclusive).
     pub window_end: UnixMillis,
-    /// Verified receipts per node whose decision timestamp lies inside `[window_start, window_end]`.
-    pub receipts_by_node: BTreeMap<SpiffeId, Vec<ReceiptEnvelopePayload>>,
-    /// Checkpoints per node received or signed inside `[window_start, window_end]`.
-    pub checkpoints_by_node: BTreeMap<SpiffeId, Vec<CountersignedCheckpoint>>,
-    /// Every [`ChainGap`] recorded for any node up through `window_end` (`OBS-066`).
+    /// Verified receipts per `(node_id, pod_uid)` replica whose decision timestamp lies inside `[window_start, window_end]`.
+    pub receipts_by_instance: BTreeMap<NodeInstanceId, Vec<ReceiptEnvelopePayload>>,
+    /// Checkpoints per `(node_id, pod_uid)` replica received inside `[window_start, window_end]`.
+    pub checkpoints_by_instance: BTreeMap<NodeInstanceId, Vec<CountersignedCheckpoint>>,
+    /// Every [`ChainGap`] recorded for any replica up through `window_end` (`OBS-066`).
     pub gaps: Vec<ChainGap>,
 }
 
 /// Errors returned by [`AuditLedger`] operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LedgerError {
-    /// Unknown or unenrolled node SPIFFE ID (`OBS-074`, `OBS-087`).
+    /// Unknown or unenrolled node SPIFFE ID / replica (`OBS-074`, `OBS-087`).
     #[error("node `{0}` has no enrolled audit key in the Audit Ledger")]
     UnenrolledNode(SpiffeId),
+    /// Multiple pod replicas share `SpiffeId`, so the caller must pass an explicit [`NodeInstanceId`].
+    #[error(
+        "multiple pod replicas are enrolled for `{0}`; specify NodeInstanceId (SpiffeId + PodUid)"
+    )]
+    AmbiguousNodeInstance(SpiffeId),
     /// Node certificate chain failed verification against `TrustRoots`.
     #[error("node certificate chain failed verification: {0}")]
     InvalidNodeChain(#[from] CertificateError),
@@ -422,7 +526,7 @@ pub enum LedgerError {
     /// DSSE payload type does not match `RECEIPT` or `CHECKPOINT`.
     #[error("unexpected DSSE payload type")]
     WrongPayloadType,
-    /// Envelope does not carry a single valid signature from the node's enrolled audit key (`OBS-068`, `OBS-087`).
+    /// Envelope does not carry a single valid signature from the replica's enrolled audit key (`OBS-068`, `OBS-087`).
     #[error("signature verification failed: {0}")]
     InvalidSignature(String),
     /// Ledger checkpoint countersignature failed verification or `AccessDenied` in `KeyManager`.
@@ -464,10 +568,10 @@ pub enum LedgerError {
         /// Sequence number whose `prev_receipt_hash` failed.
         seq: u64,
     },
-    /// Node has an open unflushed gap (`OBS-065`) that must be resolved via `recover_spool_gap` before appending further live receipts.
+    /// Replica has an open unflushed gap (`OBS-065`) that must be resolved via `recover_spool_gap` before appending further live receipts.
     #[error("node `{0}` has an open chain gap awaiting spool recovery")]
     OpenGapBlocksLiveAppend(SpiffeId),
-    /// No open chain gap exists for `node_id`.
+    /// No open chain gap exists for the replica.
     #[error("node `{0}` has no open chain gap to recover")]
     NoOpenGap(SpiffeId),
     /// Checkpoint sequence number is not strictly contiguous.
@@ -478,7 +582,7 @@ pub enum LedgerError {
         /// Received `checkpoint_seq`.
         got: u64,
     },
-    /// Checkpoint `merkle_root` or `last_receipt_link_hash` disagrees with the node's verified chain (`OBS-073`, `OBS-067`).
+    /// Checkpoint `merkle_root` or `last_receipt_link_hash` disagrees with the replica's verified chain (`OBS-073`, `OBS-067`).
     #[error("checkpoint root mismatch for `{node_id}` at tree_size {tree_size}")]
     CheckpointRootMismatch {
         /// Node identity.
@@ -508,9 +612,12 @@ struct VerifiedStoredReceipt {
 
 #[derive(Debug, Clone)]
 struct NodeLedgerState {
-    chain: NodeChain,
     enrolled_at: UnixMillis,
-    public_key: PublicKey,
+    active_key_id: KeyId,
+    /// Preserves both the active `NodeChain` and every historical rotated `NodeChain` for this
+    /// exact `(node_id, pod_uid)` instance so historical checkpoints and pre-rotation spooled
+    /// receipts continue to verify cleanly.
+    chains_by_kid: BTreeMap<KeyId, NodeChain>,
     stream_state: NodeStreamState,
     receipts: Vec<VerifiedStoredReceipt>,
     merkle: MerkleTree,
@@ -518,11 +625,22 @@ struct NodeLedgerState {
     gaps: Vec<ChainGap>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyUsageMode {
+    /// Live receipt or checkpoint arrival: must be signed by this replica's currently active key
+    /// and valid at `as_of`.
+    LiveActiveOnly,
+    /// Spool recovery or historical verification: may be signed by either the active key or a
+    /// previously enrolled historical key of this exact `(node_id, pod_uid)` replica, verified at
+    /// the record's signed timestamp (bounded by `<= as_of`).
+    AllowHistoricalRotation,
+}
+
 /// Stateful, fail-closed Audit Ledger (`RMP-036`, `OBS-037..040`, `OBS-064..075`, `OBS-084..087`).
 #[derive(Debug, Clone)]
 pub struct AuditLedger {
     ledger_identity: SpiffeId,
-    nodes: BTreeMap<SpiffeId, NodeLedgerState>,
+    nodes: BTreeMap<NodeInstanceId, NodeLedgerState>,
 }
 
 impl AuditLedger {
@@ -536,7 +654,9 @@ impl AuditLedger {
         }
     }
 
-    /// Registers or rotates a node's verified [`NodeChain`] (`WorkingKeyClass::NodeAudit`, Ed25519).
+    /// Registers an initial [`NodeChain`] for a `(SpiffeId, Option<PodUid>)` replica, or rotates
+    /// the active Ed25519 audit key for that exact replica while preserving all historical
+    /// verification keys, receipts, checkpoints, Merkle leaves, and gap records.
     ///
     /// # Errors
     /// Returns [`LedgerError`] if `chain` fails [`verify_node_chain`] against `roots` at `as_of`
@@ -553,24 +673,29 @@ impl AuditLedger {
         {
             return Err(LedgerError::WrongKeyAlgorithm);
         }
-        let subject = certified.subject().clone();
-        let pub_key = certified.public_key().clone();
+        let instance = NodeInstanceId {
+            node_id: certified.subject().clone(),
+            pod_uid: certified.pod_uid().cloned(),
+        };
+        let kid = certified.key_id();
 
-        match self.nodes.get_mut(&subject) {
+        match self.nodes.get_mut(&instance) {
             Some(existing) => {
-                existing.chain = chain;
-                existing.public_key = pub_key;
+                existing.active_key_id = kid.clone();
+                existing.chains_by_kid.insert(kid, chain);
                 if existing.stream_state == NodeStreamState::FlushedClosed {
                     existing.stream_state = NodeStreamState::Connected;
                 }
             }
             None => {
+                let mut chains_by_kid = BTreeMap::new();
+                chains_by_kid.insert(kid.clone(), chain);
                 self.nodes.insert(
-                    subject,
+                    instance,
                     NodeLedgerState {
-                        chain,
                         enrolled_at: as_of,
-                        public_key: pub_key,
+                        active_key_id: kid,
+                        chains_by_kid,
                         stream_state: NodeStreamState::Connected,
                         receipts: Vec::new(),
                         merkle: MerkleTree::new(),
@@ -583,26 +708,47 @@ impl AuditLedger {
         Ok(certified)
     }
 
-    /// Verifies and appends one [`SignedReceipt`] to its node's chain (`OBS-037..039`, `OBS-068`, `OBS-074`, `OBS-087`).
+    fn resolve_single_instance(&self, node_id: &SpiffeId) -> Result<NodeInstanceId, LedgerError> {
+        let mut iter = self.nodes.keys().filter(|k| &k.node_id == node_id);
+        let Some(first) = iter.next() else {
+            return Err(LedgerError::UnenrolledNode(node_id.clone()));
+        };
+        if iter.next().is_some() {
+            return Err(LedgerError::AmbiguousNodeInstance(node_id.clone()));
+        }
+        Ok(first.clone())
+    }
+
+    /// Verifies and appends one [`SignedReceipt`] to its `(node_id, pod_uid)` replica's chain
+    /// (`OBS-037..039`, `OBS-068`, `OBS-074`, `OBS-087`).
     ///
-    /// Returns `(seq, link_hash)` on success. Notice that `verify_node_chain` is evaluated as of
-    /// `as_of`, which succeeds across 1-hour SVID rotations for the full node-certificate lifetime (`OBS-071`).
+    /// Runs in $O(1)$ amortized time on ordinary receipt appends (single leaf hash + push, zero
+    /// leaf-vector clones); computes a full Merkle root only when a pre-existing checkpoint at
+    /// `tree_size == body.seq` requires immediate root verification, rolling back the leaf if it
+    /// disagrees.
     ///
     /// # Errors
-    /// Returns [`LedgerError`] and mutates nothing if the node is unenrolled, has an open gap,
-    /// uses another node's key, breaks `seq` or `prev_receipt_hash`, or fails canonical/hash checks.
+    /// Returns [`LedgerError`] and mutates nothing if the replica is unenrolled, has an open gap,
+    /// uses another replica's or node's key, breaks `seq` or `prev_receipt_hash`, or fails
+    /// canonical/hash checks.
     pub fn append_receipt(
         &mut self,
         signed: &SignedReceipt,
         roots: &TrustRoots,
         as_of: UnixMillis,
     ) -> Result<(u64, Sha256Digest), LedgerError> {
-        let parsed = self.verify_receipt_against_enrolled_node(signed, roots, as_of)?;
-        let node_id = parsed.payload.body.node_id.clone();
+        let parsed = self.verify_receipt_against_enrolled_instance(
+            signed,
+            roots,
+            as_of,
+            KeyUsageMode::LiveActiveOnly,
+        )?;
+        let instance = parsed.payload.body.instance_id();
+        let node_id = instance.node_id.clone();
 
         let state = self
             .nodes
-            .get_mut(&node_id)
+            .get_mut(&instance)
             .ok_or_else(|| LedgerError::UnenrolledNode(node_id.clone()))?;
 
         if state
@@ -631,58 +777,96 @@ impl AuditLedger {
             });
         }
 
-        // If a checkpoint covering >= expected_seq was already recorded, verify consistency with it!
-        let mut candidate_tree = state.merkle.clone();
-        candidate_tree.push_leaf(&parsed.canonical_payload_bytes);
-        for cp in &state.checkpoints {
-            if cp.payload.tree_size == expected_seq
-                && (candidate_tree.root() != cp.payload.merkle_root
-                    || cp.payload.last_receipt_link_hash != Some(parsed.link_hash))
-            {
-                return Err(LedgerError::CheckpointRootMismatch {
-                    node_id,
-                    tree_size: expected_seq,
-                });
+        let has_cp_at_seq = state
+            .checkpoints
+            .iter()
+            .any(|cp| cp.payload.tree_size == expected_seq);
+        state.merkle.push_leaf(&parsed.canonical_payload_bytes);
+
+        if has_cp_at_seq {
+            let root_now = state.merkle.root();
+            for cp in &state.checkpoints {
+                if cp.payload.tree_size == expected_seq
+                    && (root_now != cp.payload.merkle_root
+                        || cp.payload.last_receipt_link_hash != Some(parsed.link_hash))
+                {
+                    state.merkle.pop_leaf();
+                    return Err(LedgerError::CheckpointRootMismatch {
+                        node_id,
+                        tree_size: expected_seq,
+                    });
+                }
             }
         }
 
         let link_hash = parsed.link_hash;
-        state.merkle = candidate_tree;
         state.receipts.push(parsed);
         state.stream_state = NodeStreamState::Connected;
         Ok((expected_seq, link_hash))
     }
 
-    fn verify_receipt_against_enrolled_node(
+    fn verify_receipt_against_enrolled_instance(
         &self,
         signed: &SignedReceipt,
         roots: &TrustRoots,
         as_of: UnixMillis,
+        mode: KeyUsageMode,
     ) -> Result<VerifiedStoredReceipt, LedgerError> {
         if signed.envelope.payload_type != payload_type::RECEIPT {
             return Err(LedgerError::WrongPayloadType);
         }
-        if signed.envelope.signatures.len() != 1 {
+        let [only_sig] = signed.envelope.signatures.as_slice() else {
             return Err(LedgerError::InvalidSignature(
                 "receipt envelope must carry exactly 1 signature".to_owned(),
             ));
-        }
+        };
 
-        // Parse strictly first only to locate the claimed `node_id`, then verify signature BEFORE trusting any field.
+        // Parse strictly first only to locate the claimed `(node_id, pod_uid)`, then verify
+        // cryptographic signature BEFORE trusting any field.
         let untrusted_payload: ReceiptEnvelopePayload =
             parse_as(&signed.envelope.payload, &JSON_LIMITS)
                 .map_err(|_| LedgerError::NonCanonicalPayload)?;
-        let node_id = &untrusted_payload.body.node_id;
+        let instance = untrusted_payload.body.instance_id();
 
         let state = self
             .nodes
-            .get(node_id)
-            .ok_or_else(|| LedgerError::UnenrolledNode(node_id.clone()))?;
+            .get(&instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
 
-        let certified = verify_node_chain(&state.chain, roots, as_of)?;
-        if certified.subject() != node_id {
+        if mode == KeyUsageMode::LiveActiveOnly && only_sig.keyid != state.active_key_id {
             return Err(LedgerError::InvalidSignature(
-                "node chain subject mismatch".to_owned(),
+                "receipt keyid does not match replica's active enrolled audit key".to_owned(),
+            ));
+        }
+
+        let chain_for_kid = state.chains_by_kid.get(&only_sig.keyid).ok_or_else(|| {
+            LedgerError::InvalidSignature(
+                "receipt keyid is not enrolled for this (node_id, pod_uid) replica".to_owned(),
+            )
+        })?;
+
+        let check_at = match mode {
+            KeyUsageMode::LiveActiveOnly => as_of,
+            KeyUsageMode::AllowHistoricalRotation => {
+                if untrusted_payload.body.timestamp > as_of {
+                    return Err(LedgerError::InvalidNodeChain(
+                        CertificateError::IssuedInFuture,
+                    ));
+                }
+                if only_sig.keyid == state.active_key_id {
+                    as_of
+                } else {
+                    untrusted_payload.body.timestamp
+                }
+            }
+        };
+
+        let certified = verify_node_chain(chain_for_kid, roots, check_at)?;
+        if certified.subject() != &instance.node_id
+            || certified.pod_uid() != instance.pod_uid.as_ref()
+        {
+            return Err(LedgerError::InvalidSignature(
+                "node chain (subject, pod_uid) binding mismatch".to_owned(),
             ));
         }
 
@@ -700,7 +884,7 @@ impl AuditLedger {
         let recomputed_body_hash = untrusted_payload.body.canonical_hash()?;
         if untrusted_payload.receipt_hash != recomputed_body_hash {
             return Err(LedgerError::ReceiptHashMismatch {
-                node_id: node_id.clone(),
+                node_id: instance.node_id,
                 seq: untrusted_payload.body.seq,
             });
         }
@@ -713,13 +897,10 @@ impl AuditLedger {
         })
     }
 
-    /// Verifies a node-signed RFC 6962 Merkle checkpoint, checks consistency against prior
-    /// checkpoints and stored receipts, marks late arrival (`OBS-085`), and countersigns with
-    /// [`RootKeyClass::LedgerCheckpoint`] via `key_manager` (`OBS-072..075`).
-    ///
-    /// If `key_manager` returns [`KeyManagerError::Unavailable`], the verified checkpoint is stored
-    /// as [`CheckpointStatus::PendingCountersignature`] and can be countersigned when the Key
-    /// Manager recovers via [`Self::countersign_pending_checkpoints`] (`OBS-075` note).
+    /// Verifies a node-signed RFC 6962 Merkle checkpoint for its `(node_id, pod_uid)` replica,
+    /// checks consistency against prior checkpoints and stored receipts, marks late arrival
+    /// (`OBS-085`), and countersigns with [`RootKeyClass::LedgerCheckpoint`] via `key_manager`
+    /// (`OBS-072..075`).
     ///
     /// # Errors
     /// Returns [`LedgerError`] on invalid signature, non-canonical JSON, split-view equivocation,
@@ -734,25 +915,45 @@ impl AuditLedger {
         if checkpoint.envelope.payload_type != payload_type::CHECKPOINT {
             return Err(LedgerError::WrongPayloadType);
         }
-        if checkpoint.envelope.signatures.len() != 1 {
+        let [only_sig] = checkpoint.envelope.signatures.as_slice() else {
             return Err(LedgerError::InvalidSignature(
                 "checkpoint envelope must carry exactly 1 node signature".to_owned(),
             ));
-        }
+        };
 
         let parsed: CheckpointPayload = parse_as(&checkpoint.envelope.payload, &JSON_LIMITS)
             .map_err(|_| LedgerError::NonCanonicalPayload)?;
         if parsed.schema != CHECKPOINT_SCHEMA {
             return Err(LedgerError::InvalidSchema);
         }
-        let node_id = parsed.node_id.clone();
+        let instance = parsed.instance_id();
+        let node_id = instance.node_id.clone();
 
         let state = self
             .nodes
-            .get(&node_id)
+            .get(&instance)
             .ok_or_else(|| LedgerError::UnenrolledNode(node_id.clone()))?;
 
-        let certified = verify_node_chain(&state.chain, roots, received_at)?;
+        if only_sig.keyid != state.active_key_id {
+            return Err(LedgerError::InvalidSignature(
+                "checkpoint keyid does not match replica's active enrolled audit key".to_owned(),
+            ));
+        }
+        let chain_for_kid = state.chains_by_kid.get(&only_sig.keyid).ok_or_else(|| {
+            LedgerError::InvalidSignature(
+                "checkpoint keyid is not enrolled for this replica".to_owned(),
+            )
+        })?;
+
+        let certified = verify_node_chain(chain_for_kid, roots, received_at)?;
+        if certified.subject() != &instance.node_id
+            || certified.pod_uid() != instance.pod_uid.as_ref()
+        {
+            return Err(LedgerError::InvalidSignature(
+                "checkpoint certificate (subject, pod_uid) mismatch".to_owned(),
+            ));
+        }
+
         let expected_kid = certified.key_id();
         let resolve = |id: &KeyId| (*id == expected_kid).then(|| certified.public_key().clone());
         let verified = dsse::verify(&checkpoint.envelope, &resolve, MAX_AUDIT_ENVELOPE_BYTES)
@@ -774,7 +975,7 @@ impl AuditLedger {
             });
         }
 
-        // Split-view & monotonic tree_size check against prior checkpoints.
+        // Split-view & monotonic tree_size check against prior checkpoints of this replica.
         if let Some(prev_cp) = state.checkpoints.last() {
             if parsed.tree_size < prev_cp.payload.tree_size {
                 return Err(LedgerError::SplitViewDetected {
@@ -792,7 +993,7 @@ impl AuditLedger {
             }
         }
 
-        // Verify against our local Merkle tree whenever the ledger already holds `>= tree_size` receipts!
+        // Verify against this replica's Merkle tree whenever the ledger holds `>= tree_size` receipts.
         let current_len = state.merkle.len();
         if parsed.tree_size <= current_len {
             let expected_root = state.merkle.root_at(parsed.tree_size)?;
@@ -814,7 +1015,6 @@ impl AuditLedger {
                     tree_size: parsed.tree_size,
                 });
             }
-            // Also verify RFC 6962 consistency proof from previous checkpoint when both <= current_len!
             if let Some(prev_cp) = state.checkpoints.last()
                 && prev_cp.payload.tree_size <= parsed.tree_size
             {
@@ -833,9 +1033,6 @@ impl AuditLedger {
             }
         }
 
-        // `OBS-085`: A checkpoint is late when `received_at` arrives after the NEXT checkpoint was due
-        // (`reference_time + 2 * CHECKPOINT_INTERVAL` for the first checkpoint after enrolment, or
-        // `prev_cp.signed_at + 2 * CHECKPOINT_INTERVAL`, i.e., strictly after `due + CHECKPOINT_INTERVAL`).
         let prev_time = state
             .checkpoints
             .last()
@@ -858,10 +1055,53 @@ impl AuditLedger {
 
         let state_mut = self
             .nodes
-            .get_mut(&node_id)
+            .get_mut(&instance)
             .ok_or(LedgerError::UnenrolledNode(node_id))?;
         state_mut.checkpoints.push(record.clone());
         Ok(record)
+    }
+
+    /// Re-verifies a stored checkpoint (including checkpoints signed by historical rotated keys on
+    /// `instance`) against `roots` and its preserved `NodeChain`.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] if `instance` or `checkpoint_seq` is missing or any signature fails.
+    pub fn verify_stored_checkpoint(
+        &self,
+        instance: &NodeInstanceId,
+        checkpoint_seq: u64,
+        roots: &TrustRoots,
+    ) -> Result<(), LedgerError> {
+        let state = self
+            .nodes
+            .get(instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
+        if checkpoint_seq == 0 {
+            return Err(LedgerError::InvalidCheckpointSequence {
+                expected: 1,
+                got: 0,
+            });
+        }
+        let idx = usize::try_from(checkpoint_seq.saturating_sub(1)).unwrap_or(usize::MAX);
+        let cp = state
+            .checkpoints
+            .get(idx)
+            .ok_or(LedgerError::InvalidCheckpointSequence {
+                expected: u64::try_from(state.checkpoints.len()).unwrap_or(u64::MAX),
+                got: checkpoint_seq,
+            })?;
+        let [only_sig] = cp.node_envelope.signatures.as_slice() else {
+            return Err(LedgerError::InvalidSignature(
+                "stored checkpoint missing node signature".to_owned(),
+            ));
+        };
+        let chain_for_kid = state.chains_by_kid.get(&only_sig.keyid).ok_or_else(|| {
+            LedgerError::InvalidSignature(
+                "stored checkpoint keyid missing from replica key history".to_owned(),
+            )
+        })?;
+        let certified = verify_node_chain(chain_for_kid, roots, cp.payload.signed_at)?;
+        cp.verify_signatures(certified.public_key(), roots)
     }
 
     /// Retries countersigning any checkpoints in [`CheckpointStatus::PendingCountersignature`] once
@@ -896,66 +1136,110 @@ impl AuditLedger {
         Ok(count)
     }
 
-    /// Marks a node's stream as cleanly flushed and closed (`OBS-064`). Records zero gaps.
+    /// Marks `instance`'s stream as cleanly flushed and closed (`OBS-064`). Records zero gaps.
     ///
     /// # Errors
-    /// Returns [`LedgerError::UnenrolledNode`] if `node_id` is unknown, or
+    /// Returns [`LedgerError::UnenrolledNode`] if `instance` is unknown, or
     /// [`LedgerError::OpenGapBlocksLiveAppend`] if an open gap already exists.
-    pub fn close_stream_flushed(&mut self, node_id: &SpiffeId) -> Result<(), LedgerError> {
+    pub fn close_stream_flushed_instance(
+        &mut self,
+        instance: &NodeInstanceId,
+    ) -> Result<(), LedgerError> {
         let state = self
             .nodes
-            .get_mut(node_id)
-            .ok_or_else(|| LedgerError::UnenrolledNode(node_id.clone()))?;
+            .get_mut(instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
         if state
             .gaps
             .iter()
             .any(|g| matches!(g.status, GapStatus::Open))
         {
-            return Err(LedgerError::OpenGapBlocksLiveAppend(node_id.clone()));
+            return Err(LedgerError::OpenGapBlocksLiveAppend(
+                instance.node_id.clone(),
+            ));
         }
         state.stream_state = NodeStreamState::FlushedClosed;
         Ok(())
     }
 
-    /// Marks a node's stream as ended without a flush, recording an open [`ChainGap`] after its
-    /// last received receipt (`OBS-065`).
+    /// Convenience wrapper for [`Self::close_stream_flushed_instance`] when a single replica of
+    /// `node_id` is enrolled. Fails closed with [`LedgerError::AmbiguousNodeInstance`] if multiple
+    /// pod replicas share `node_id`.
     ///
     /// # Errors
-    /// Returns [`LedgerError::UnenrolledNode`] if `node_id` is unknown.
+    /// Returns [`LedgerError`] on unknown, ambiguous, or open-gap node streams.
+    pub fn close_stream_flushed(&mut self, node_id: &SpiffeId) -> Result<(), LedgerError> {
+        let instance = self.resolve_single_instance(node_id)?;
+        self.close_stream_flushed_instance(&instance)
+    }
+
+    /// Marks `instance`'s stream as ended without a flush, recording an open [`ChainGap`] after its
+    /// last received receipt (`OBS-065`). Idempotent when an `Open` gap already exists at the same
+    /// `after_seq`.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError::UnenrolledNode`] if `instance` is unknown.
+    pub fn mark_unflushed_disconnect_instance(
+        &mut self,
+        instance: &NodeInstanceId,
+        detected_at: UnixMillis,
+    ) -> Result<ChainGap, LedgerError> {
+        let state = self
+            .nodes
+            .get_mut(instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
+        let after_seq = u64::try_from(state.receipts.len()).unwrap_or(u64::MAX);
+        state.stream_state = NodeStreamState::DisconnectedWithGap;
+
+        if let Some(existing) = state
+            .gaps
+            .iter()
+            .rev()
+            .find(|g| matches!(g.status, GapStatus::Open) && g.after_seq == after_seq)
+        {
+            return Ok(existing.clone());
+        }
+
+        let gap = ChainGap {
+            node_id: instance.node_id.clone(),
+            pod_uid: instance.pod_uid.clone(),
+            after_seq,
+            detected_at,
+            status: GapStatus::Open,
+        };
+        state.gaps.push(gap.clone());
+        Ok(gap)
+    }
+
+    /// Convenience wrapper for [`Self::mark_unflushed_disconnect_instance`] when a single replica
+    /// of `node_id` is enrolled. Fails closed with [`LedgerError::AmbiguousNodeInstance`] when
+    /// multiple pod replicas share `node_id`.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] if `node_id` is unknown or ambiguous.
     pub fn mark_unflushed_disconnect(
         &mut self,
         node_id: &SpiffeId,
         detected_at: UnixMillis,
     ) -> Result<ChainGap, LedgerError> {
-        let state = self
-            .nodes
-            .get_mut(node_id)
-            .ok_or_else(|| LedgerError::UnenrolledNode(node_id.clone()))?;
-        let after_seq = u64::try_from(state.receipts.len()).unwrap_or(u64::MAX);
-        let gap = ChainGap {
-            node_id: node_id.clone(),
-            after_seq,
-            detected_at,
-            status: GapStatus::Open,
-        };
-        state.stream_state = NodeStreamState::DisconnectedWithGap;
-        state.gaps.push(gap.clone());
-        Ok(gap)
+        let instance = self.resolve_single_instance(node_id)?;
+        self.mark_unflushed_disconnect_instance(&instance, detected_at)
     }
 
-    /// Closes an open [`ChainGap`] using receipts recovered from the node's local spool **only**
-    /// if every receipt verifies against the node's enrolled key, continues `seq` and
-    /// `prev_receipt_hash` without holes, AND matches every stored node checkpoint (`OBS-067`).
+    /// Closes open [`ChainGap`]s on `instance` using receipts recovered from the replica's local
+    /// spool **only** if every receipt verifies against `instance`'s enrolled active or historical
+    /// rotated keys, continues `seq` and `prev_receipt_hash` without holes, AND matches every
+    /// stored checkpoint on `instance` (`OBS-067`).
     ///
-    /// Atomic: if any receipt or checkpoint root check fails, the ledger's chain and open gap
+    /// Atomic: if any receipt or checkpoint root check fails, the replica's chain and open gaps
     /// remain completely unchanged.
     ///
     /// # Errors
     /// Returns [`LedgerError`] on missing open gap, signature/hash/sequence failure, or checkpoint
     /// root mismatch.
-    pub fn recover_spool_gap(
+    pub fn recover_spool_gap_instance(
         &mut self,
-        node_id: &SpiffeId,
+        instance: &NodeInstanceId,
         recovered_receipts: &[SignedReceipt],
         roots: &TrustRoots,
         as_of: UnixMillis,
@@ -967,13 +1251,18 @@ impl AuditLedger {
             });
         }
 
-        // Verify all recovered receipts first without mutating state.
         let mut verified_batch = Vec::with_capacity(recovered_receipts.len());
         for signed in recovered_receipts {
-            let parsed = self.verify_receipt_against_enrolled_node(signed, roots, as_of)?;
-            if &parsed.payload.body.node_id != node_id {
+            let parsed = self.verify_receipt_against_enrolled_instance(
+                signed,
+                roots,
+                as_of,
+                KeyUsageMode::AllowHistoricalRotation,
+            )?;
+            if &parsed.payload.body.instance_id() != instance {
                 return Err(LedgerError::InvalidSignature(
-                    "recovered receipt belongs to a different node".to_owned(),
+                    "recovered receipt belongs to a different (node_id, pod_uid) replica"
+                        .to_owned(),
                 ));
             }
             verified_batch.push(parsed);
@@ -981,15 +1270,15 @@ impl AuditLedger {
 
         let state = self
             .nodes
-            .get_mut(node_id)
-            .ok_or_else(|| LedgerError::UnenrolledNode(node_id.clone()))?;
+            .get_mut(instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
 
         let has_open_gap = state
             .gaps
             .iter()
             .any(|g| matches!(g.status, GapStatus::Open));
         if !has_open_gap {
-            return Err(LedgerError::NoOpenGap(node_id.clone()));
+            return Err(LedgerError::NoOpenGap(instance.node_id.clone()));
         }
 
         let mut next_seq = u64::try_from(state.receipts.len())
@@ -1007,7 +1296,7 @@ impl AuditLedger {
             }
             if item.payload.prev_receipt_hash != prev_link {
                 return Err(LedgerError::BrokenHashChain {
-                    node_id: node_id.clone(),
+                    node_id: instance.node_id.clone(),
                     seq: next_seq,
                 });
             }
@@ -1016,54 +1305,67 @@ impl AuditLedger {
             next_seq = next_seq.saturating_add(1);
         }
 
-        // Check every checkpoint covered by the recovered prefix (`OBS-067`)!
         let new_total = candidate_tree.len();
         for cp in &state.checkpoints {
             if cp.payload.tree_size <= new_total {
                 let root_at_cp = candidate_tree.root_at(cp.payload.tree_size)?;
                 if root_at_cp != cp.payload.merkle_root {
                     return Err(LedgerError::CheckpointRootMismatch {
-                        node_id: node_id.clone(),
+                        node_id: instance.node_id.clone(),
                         tree_size: cp.payload.tree_size,
                     });
                 }
             } else {
-                // Recovered spool stopped short of a checkpoint the node already signed!
                 return Err(LedgerError::CheckpointRootMismatch {
-                    node_id: node_id.clone(),
+                    node_id: instance.node_id.clone(),
                     tree_size: cp.payload.tree_size,
                 });
             }
         }
 
-        // Commit atomically!
         state.merkle = candidate_tree;
         state.receipts.extend(verified_batch);
         state.stream_state = NodeStreamState::Connected;
 
         let recovered_through_seq = new_total;
-        let mut closed_gap = None;
-        for gap in state.gaps.iter_mut().rev() {
-            if matches!(gap.status, GapStatus::Open) {
+        let mut last_closed = None;
+        for gap in &mut state.gaps {
+            if matches!(gap.status, GapStatus::Open) && gap.after_seq <= recovered_through_seq {
                 gap.status = GapStatus::ClosedByVerifiedSpool {
                     recovered_through_seq,
                     closed_at: as_of,
                 };
-                closed_gap = Some(gap.clone());
-                break;
+                last_closed = Some(gap.clone());
             }
         }
-        closed_gap.ok_or_else(|| LedgerError::NoOpenGap(node_id.clone()))
+        last_closed.ok_or_else(|| LedgerError::NoOpenGap(instance.node_id.clone()))
     }
 
-    /// Evaluates checkpoint lag across all enrolled nodes (`OBS-084`, `OBS-086`), emitting a
-    /// [`LagAlert`] for every node whose lag since its last checkpoint (or enrolment) strictly
-    /// exceeds [`CHECKPOINT_LAG_ALERT`] (`30 s`).
+    /// Convenience wrapper for [`Self::recover_spool_gap_instance`] when a single replica of
+    /// `node_id` is enrolled. Fails closed with [`LedgerError::AmbiguousNodeInstance`] if multiple
+    /// pod replicas share `node_id`.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] on unknown/ambiguous node or failed recovery verification.
+    pub fn recover_spool_gap(
+        &mut self,
+        node_id: &SpiffeId,
+        recovered_receipts: &[SignedReceipt],
+        roots: &TrustRoots,
+        as_of: UnixMillis,
+    ) -> Result<ChainGap, LedgerError> {
+        let instance = self.resolve_single_instance(node_id)?;
+        self.recover_spool_gap_instance(&instance, recovered_receipts, roots, as_of)
+    }
+
+    /// Evaluates checkpoint lag across all enrolled `(node_id, pod_uid)` replicas (`OBS-084`,
+    /// `OBS-086`), emitting a [`LagAlert`] for every replica whose lag strictly exceeds
+    /// [`CHECKPOINT_LAG_ALERT`] (`30 s`).
     #[must_use]
     pub fn evaluate_checkpoint_lag(&self, now: UnixMillis) -> Vec<LagAlert> {
         let threshold_ms = u64::try_from(CHECKPOINT_LAG_ALERT.as_millis()).unwrap_or(30_000);
         let mut alerts = Vec::new();
-        for (node_id, state) in &self.nodes {
+        for (instance, state) in &self.nodes {
             let last_cp_time = state
                 .checkpoints
                 .last()
@@ -1072,7 +1374,8 @@ impl AuditLedger {
             let lag_ms = u64::try_from(lag_dur.as_millis()).unwrap_or(u64::MAX);
             if lag_ms > threshold_ms {
                 alerts.push(LagAlert {
-                    node_id: node_id.clone(),
+                    node_id: instance.node_id.clone(),
+                    pod_uid: instance.pod_uid.clone(),
                     lag_ms,
                     highest_receipt_seq: u64::try_from(state.receipts.len()).unwrap_or(u64::MAX),
                 });
@@ -1081,20 +1384,20 @@ impl AuditLedger {
         alerts
     }
 
-    /// Builds an RFC 6962 [`InclusionProof`] for 1-based receipt `seq` of `node_id` at `tree_size`.
+    /// Builds an RFC 6962 [`InclusionProof`] for 1-based receipt `seq` of `instance` at `tree_size`.
     ///
     /// # Errors
-    /// Returns [`LedgerError`] if `node_id` is unknown or `seq` / `tree_size` is out of bounds.
-    pub fn receipt_inclusion_proof(
+    /// Returns [`LedgerError`] if `instance` is unknown or `seq` / `tree_size` is out of bounds.
+    pub fn receipt_inclusion_proof_for_instance(
         &self,
-        node_id: &SpiffeId,
+        instance: &NodeInstanceId,
         seq: u64,
         tree_size: u64,
     ) -> Result<(InclusionProof, Vec<u8>), LedgerError> {
         let state = self
             .nodes
-            .get(node_id)
-            .ok_or_else(|| LedgerError::UnenrolledNode(node_id.clone()))?;
+            .get(instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
         if seq == 0 {
             return Err(LedgerError::Merkle(MerkleError::LeafOutOfBounds {
                 leaf_index: 0,
@@ -1120,36 +1423,66 @@ impl AuditLedger {
         Ok((proof, leaf_bytes))
     }
 
-    /// Builds an RFC 6962 [`ConsistencyProof`] between `first_size` and `second_size` for `node_id`.
+    /// Convenience wrapper for [`Self::receipt_inclusion_proof_for_instance`] when a single replica
+    /// of `node_id` is enrolled.
     ///
     /// # Errors
-    /// Returns [`LedgerError`] if `node_id` is unknown or sizes are out of range.
+    /// Returns [`LedgerError`] if `node_id` is unknown/ambiguous or `seq` / `tree_size` is out of bounds.
+    pub fn receipt_inclusion_proof(
+        &self,
+        node_id: &SpiffeId,
+        seq: u64,
+        tree_size: u64,
+    ) -> Result<(InclusionProof, Vec<u8>), LedgerError> {
+        let instance = self.resolve_single_instance(node_id)?;
+        self.receipt_inclusion_proof_for_instance(&instance, seq, tree_size)
+    }
+
+    /// Builds an RFC 6962 [`ConsistencyProof`] between `first_size` and `second_size` for `instance`.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] if `instance` is unknown or sizes are out of range.
+    pub fn checkpoint_consistency_proof_for_instance(
+        &self,
+        instance: &NodeInstanceId,
+        first_size: u64,
+        second_size: u64,
+    ) -> Result<ConsistencyProof, LedgerError> {
+        let state = self
+            .nodes
+            .get(instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
+        Ok(state.merkle.consistency_proof(first_size, second_size)?)
+    }
+
+    /// Convenience wrapper for [`Self::checkpoint_consistency_proof_for_instance`] when a single
+    /// replica of `node_id` is enrolled.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] if `node_id` is unknown/ambiguous or sizes are out of range.
     pub fn checkpoint_consistency_proof(
         &self,
         node_id: &SpiffeId,
         first_size: u64,
         second_size: u64,
     ) -> Result<ConsistencyProof, LedgerError> {
-        let state = self
-            .nodes
-            .get(node_id)
-            .ok_or_else(|| LedgerError::UnenrolledNode(node_id.clone()))?;
-        Ok(state.merkle.consistency_proof(first_size, second_size)?)
+        let instance = self.resolve_single_instance(node_id)?;
+        self.checkpoint_consistency_proof_for_instance(&instance, first_size, second_size)
     }
 
     /// Exports an [`EvidencePack`] covering `[window_start, window_end]`, including every recorded
-    /// [`ChainGap`] (`OBS-066`).
+    /// [`ChainGap`] (`OBS-066`) keyed losslessly per [`NodeInstanceId`].
     #[must_use]
     pub fn export_evidence_pack(
         &self,
         window_start: UnixMillis,
         window_end: UnixMillis,
     ) -> EvidencePack {
-        let mut receipts_by_node = BTreeMap::new();
-        let mut checkpoints_by_node = BTreeMap::new();
+        let mut receipts_by_instance = BTreeMap::new();
+        let mut checkpoints_by_instance = BTreeMap::new();
         let mut gaps = Vec::new();
 
-        for (node_id, state) in &self.nodes {
+        for (instance, state) in &self.nodes {
             let matching_receipts: Vec<ReceiptEnvelopePayload> = state
                 .receipts
                 .iter()
@@ -1160,7 +1493,7 @@ impl AuditLedger {
                 .map(|r| r.payload.clone())
                 .collect();
             if !matching_receipts.is_empty() {
-                receipts_by_node.insert(node_id.clone(), matching_receipts);
+                receipts_by_instance.insert(instance.clone(), matching_receipts);
             }
 
             let matching_cps: Vec<CountersignedCheckpoint> = state
@@ -1170,7 +1503,7 @@ impl AuditLedger {
                 .cloned()
                 .collect();
             if !matching_cps.is_empty() {
-                checkpoints_by_node.insert(node_id.clone(), matching_cps);
+                checkpoints_by_instance.insert(instance.clone(), matching_cps);
             }
 
             for gap in &state.gaps {
@@ -1183,27 +1516,46 @@ impl AuditLedger {
         EvidencePack {
             window_start,
             window_end,
-            receipts_by_node,
-            checkpoints_by_node,
+            receipts_by_instance,
+            checkpoints_by_instance,
             gaps,
         }
     }
 
-    /// Returns the number of verified contiguous receipts currently stored for `node_id`.
+    /// Returns the number of verified contiguous receipts currently stored for `instance`.
     #[must_use]
-    pub fn chain_len(&self, node_id: &SpiffeId) -> u64 {
+    pub fn chain_len_for_instance(&self, instance: &NodeInstanceId) -> u64 {
         self.nodes
-            .get(node_id)
+            .get(instance)
             .map_or(0, |s| u64::try_from(s.receipts.len()).unwrap_or(u64::MAX))
     }
 
-    /// Computes the current RFC 6962 Merkle root of `node_id`'s stored receipt chain.
+    /// Returns the number of verified contiguous receipts when a single replica of `node_id` is
+    /// enrolled (`0` if unenrolled or ambiguous; use [`Self::chain_len_for_instance`] for multi-replica workloads).
     #[must_use]
-    pub fn current_merkle_root(&self, node_id: &SpiffeId) -> Option<Sha256Digest> {
-        self.nodes.get(node_id).map(|s| s.merkle.root())
+    pub fn chain_len(&self, node_id: &SpiffeId) -> u64 {
+        self.resolve_single_instance(node_id)
+            .map_or(0, |inst| self.chain_len_for_instance(&inst))
     }
 
-    /// Returns all [`OperationId`]s referenced by verified receipts across all nodes.
+    /// Computes the current RFC 6962 Merkle root of `instance`'s stored receipt chain.
+    #[must_use]
+    pub fn current_merkle_root_for_instance(
+        &self,
+        instance: &NodeInstanceId,
+    ) -> Option<Sha256Digest> {
+        self.nodes.get(instance).map(|s| s.merkle.root())
+    }
+
+    /// Computes the current RFC 6962 Merkle root when a single replica of `node_id` is enrolled.
+    #[must_use]
+    pub fn current_merkle_root(&self, node_id: &SpiffeId) -> Option<Sha256Digest> {
+        self.resolve_single_instance(node_id)
+            .ok()
+            .and_then(|inst| self.current_merkle_root_for_instance(&inst))
+    }
+
+    /// Returns all [`OperationId`]s referenced by verified receipts across all replicas.
     #[must_use]
     pub fn recorded_operation_ids(&self) -> BTreeSet<OperationId> {
         let mut out = BTreeSet::new();
@@ -1217,7 +1569,7 @@ impl AuditLedger {
         out
     }
 
-    /// Returns all minted token [`Jti`]s recorded in verified receipts across all nodes.
+    /// Returns all minted token [`Jti`]s recorded in verified receipts across all replicas.
     #[must_use]
     pub fn recorded_minted_jtis(&self) -> BTreeSet<Jti> {
         let mut out = BTreeSet::new();
@@ -1231,18 +1583,39 @@ impl AuditLedger {
         out
     }
 
-    /// Returns all stored checkpoints for `node_id`.
+    /// Returns all stored checkpoints for `instance`.
     #[must_use]
-    pub fn checkpoints(&self, node_id: &SpiffeId) -> &[CountersignedCheckpoint] {
+    pub fn checkpoints_for_instance(
+        &self,
+        instance: &NodeInstanceId,
+    ) -> &[CountersignedCheckpoint] {
         self.nodes
-            .get(node_id)
+            .get(instance)
             .map_or(&[], |s| s.checkpoints.as_slice())
     }
 
-    /// Returns all recorded gaps for `node_id`.
+    /// Returns all stored checkpoints when a single replica of `node_id` is enrolled.
+    #[must_use]
+    pub fn checkpoints(&self, node_id: &SpiffeId) -> &[CountersignedCheckpoint] {
+        match self.resolve_single_instance(node_id) {
+            Ok(inst) => self.checkpoints_for_instance(&inst),
+            Err(_) => &[],
+        }
+    }
+
+    /// Returns all recorded gaps for `instance`.
+    #[must_use]
+    pub fn gaps_for_instance(&self, instance: &NodeInstanceId) -> &[ChainGap] {
+        self.nodes.get(instance).map_or(&[], |s| s.gaps.as_slice())
+    }
+
+    /// Returns all recorded gaps when a single replica of `node_id` is enrolled.
     #[must_use]
     pub fn gaps(&self, node_id: &SpiffeId) -> &[ChainGap] {
-        self.nodes.get(node_id).map_or(&[], |s| s.gaps.as_slice())
+        match self.resolve_single_instance(node_id) {
+            Ok(inst) => self.gaps_for_instance(&inst),
+            Err(_) => &[],
+        }
     }
 }
 
