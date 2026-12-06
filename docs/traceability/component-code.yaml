@@ -46,11 +46,11 @@ components:
     note: >-
       Thresholds of distinct people exist in tatarus-trust. WebAuthn, tickets and the verifier do not.
   revocation:
-    level: primitives
-    crates: [tatarus-trust]
-    elsewhere:
-      - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-revocation] }
-    note: Rollback protection for signed state exists. The list, the heartbeat and the ladder do not.
+    level: library
+    crates: [tatarus-revocation, tatarus-revocation-state, tatarus-revocation-api]
+    note: >-
+      Signed journal, retained checkpoints, freshness ladder and an authenticated pull listener.
+      Deployment, continuous drill and global distribution need separate evidence.
   registry:
     level: library
     crates: [tatarus-registry]
@@ -91,25 +91,15 @@ components:
   approval-broker: { level: none }
   vault: { level: none }
   relationship-store: { level: none }
-  policy-advisor:
-    level: library
-    crates: [tatarus-pap, tatarus-policy]
+  policy-advisor: { level: none }
+  pap: { level: none }
+  controller:
+    level: none
     note: >-
-      Restrict-only external OPA policy advisor port, fixed DecisionInput contract, 5 ms local /
-      <= 50 ms remote deadlines, fail-closed HTTP 503 with Retry-After on outage, and type-enforced
-      inability to forge a Cedar Permit. Live HTTP/mTLS client wiring to an external OPA instance
-      is separate.
-  pap:
-    level: library
-    crates: [tatarus-pap, tatarus-policy, tatarus-schema, tatarus-trust]
-    note: >-
-      Cedar schema generation from approved tool inputSchemas, signed DSSE policy bundles with
-      two-person PolicySigner threshold on the platform floor, re-signed higher-version rollback,
-      Engine anti-rollback monotonicity, publish-time unmatchable/overridden-permit linting,
-      shadow evaluation diffing, staged canary rollout with automatic rollback, and Engine
-      rollout-window convergence tracking. Running PAP HTTP service and persistent storage are
-      separate.
-  controller: { level: none, note: "Held: a Go controller would be the Go side of the pending decision." }
+      Go stdlib-only off-path control plane reconciler exists at controller/pkg/reconcile (ADR-M001:
+      fail-closed Envoy/Gateway API route admission, two-reviewer Registry admission & quarantine,
+      policy canary rollback & Engine convergence). Held at level: none in this Rust crate map
+      until coverage.py indexes Go packages alongside crates.
   sandbox: { level: none }
   shim: { level: none }
   hook-daemon: { level: none }
