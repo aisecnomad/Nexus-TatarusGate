@@ -138,7 +138,7 @@ impl PostgresReplay {
 
     fn valid_session(&self) -> Result<UnixMillis, ReplayError> {
         let now = self.source.clock().now();
-        if !Arc::ptr_eq(&self.identity, &self.source.current())
+        if !self.source.is_presentable_generation(&self.identity)
             || now < self.connected_at
             || now < self.identity.not_before()
             || now >= self.identity.not_after()

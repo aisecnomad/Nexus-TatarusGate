@@ -405,6 +405,17 @@ impl IdentitySource {
         self.current.subscribe()
     }
 
+    /// Whether an established transport may still use this exact local identity generation.
+    /// This consults the same presentation decision as a new TLS handshake. A transport
+    /// also checks its peer and its protocol-specific time bounds before accepting work.
+    #[must_use]
+    pub fn is_presentable_generation(&self, established: &WorkloadIdentity) -> bool {
+        std::ptr::eq(established, self.current().as_ref())
+            && self
+                .presentable()
+                .is_some_and(|key| Arc::ptr_eq(&key, &established.certified_key))
+    }
+
     /// The clock certificates are judged against.
     #[must_use]
     pub fn clock(&self) -> &Arc<dyn Clock> {
