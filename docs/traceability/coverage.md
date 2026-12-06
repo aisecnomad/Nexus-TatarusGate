@@ -54,7 +54,7 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | Component | Level on this branch | Crates here | Elsewhere | Requirements naming it |
 | --- | --- | --- | --- | ---: |
 | `registry` | library | `tatarus-registry` | `claude/zealous-bardeen-biriqv`: `tatarus-pin` | 398 |
-| `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarus-idp-events` | none | 314 |
+| `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarus-idp-events`, `tatarus-revocation-global` | none | 314 |
 | `state-store` | library | `tatarus-state-store`, `tatarus-node-state` | none | 234 |
 | `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto` | none | 200 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |

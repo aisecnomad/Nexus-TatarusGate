@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 123 of 3,889 requirements have an entry (110 of 2,757 security-critical): 1 full and 122 partial, over 264 named tests.
+Branch `claude/confident-mayer-zdjd86`. 136 of 3,889 requirements have an entry (123 of 2,757 security-critical): 1 full and 135 partial, over 269 named tests.
 
 ## By section
 
@@ -33,12 +33,12 @@ Branch `claude/confident-mayer-zdjd86`. 123 of 3,889 requirements have an entry 
 | Revocation and kill switch | REV | 151 | 0 | 6 |
 | Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
-| Observability and audit | OBS | 171 | 0 | 24 |
-| Deployment, availability and performance | DEP | 310 | 0 | 19 |
-| Operations | OPS | 122 | 0 | 0 |
+| Observability and audit | OBS | 171 | 0 | 25 |
+| Deployment, availability and performance | DEP | 310 | 0 | 26 |
+| Operations | OPS | 122 | 0 | 3 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 14 |
+| Roadmap | RMP | 171 | 0 | 16 |
 
 ## The entries
 
@@ -1278,6 +1278,17 @@ Tests:
 - `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
 - `tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations`
 
+### OBS-161: Declaring partition mode needs two people
+
+Partial; security-critical; components at level library.
+
+**Shows.** PartitionModeController requires two distinct authorized PersonId signatures to declare partition mode and rejects single or duplicate signers.
+
+**Does not show.** Live multi-cluster operator workflow and hardware-backed approver authentication.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
+
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 
 Partial; security-critical; components at level library.
@@ -1304,6 +1315,29 @@ Partial; security-critical; components at level library, none.
 
 Tests:
 - `tatarus-state-store::state_store_security::enforces_three_zone_postgres_day_zero_encryption_and_valkey_separation`
+
+### DEP-072: In Enterprise the global tier also holds the authoritative copy of a revocation entry
+
+Partial; security-critical; components at level library.
+
+**Shows.** GlobalRevocationTier commits signed revocation entries across a multi-region quorum as an authoritative global copy.
+
+**Does not show.** Live PostgreSQL cluster database and cross-region network replication.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+
+### DEP-074: A revocation entry is kept by the global tier when a region is lost
+
+Partial; security-critical; components at level library.
+
+**Shows.** Simulating whole-region loss preserves every globally committed revocation entry in surviving regions and other clusters.
+
+**Does not show.** Live multi-region cloud infrastructure failover drill.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+- `tatarus-revocation-global::property_invariants::losing_any_single_region_preserves_all_committed_kills`
 
 ### DEP-076: Consumed approvals, the taint watermark and high-impact running totals are written in the mint transaction
 
@@ -1498,6 +1532,97 @@ Partial; security-critical; components at level library, primitives.
 Tests:
 - `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
 
+### DEP-206: The global revocation tier runs in at least three regions
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** GlobalRevocationTier refuses construction with fewer than three distinct regions.
+
+**Does not show.** Live three-region deployment topology check.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+
+### DEP-207: Loss of a region loses no revocation-list data and needs no restore
+
+Partial; security-critical; components at level library.
+
+**Shows.** Losing any single region loses zero committed revocation entries and serves authoritative entries immediately with no restore step.
+
+**Does not show.** Live multi-region production failover measurement.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+- `tatarus-revocation-global::property_invariants::losing_any_single_region_preserves_all_committed_kills`
+
+### DEP-233: A kill that a lost cluster had forwarded is in the global list
+
+Partial; security-critical; components at level library.
+
+**Shows.** A kill forwarded to the global tier survives loss of the originating region and syncs to other clusters.
+
+**Does not show.** Live multi-cluster network transport and persistent replica storage.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+
+### DEP-234: A kill that was not yet global was flagged as such to the operator who issued it
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A kill accepted while partitioned from the global tier returns KillPropagationStatus::LocalOnlyNotYetGlobal to the operator at issue time.
+
+**Does not show.** Operator CLI/console warning presentation and retry reconciliation.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+
+### DEP-268: A kill propagates across clusters within 5 seconds
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** CrossClusterKillDrill evaluates per-cluster kill latency against the 5-second ceiling and fails when any sample exceeds 5,000 ms.
+
+**Does not show.** Measured network propagation across live multi-region clusters.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles`
+- `tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling`
+
+### OPS-026: A bypass cannot lift a revocation
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** ClusterRevocationNode::is_revoked continues returning true for revoked targets even when break_glass_bypass is true.
+
+**Does not show.** End-to-end break-glass policy evaluation across all gateway gates.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+
+### OPS-086: The cross-cluster kill drill runs every 60 seconds and proves the kill figure
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** CrossClusterKillDrill enforces the 60-second schedule, evicts samples older than 30 days, and computes rolling p50/p95/p99 percentiles.
+
+**Does not show.** Continuous scheduled execution against live remote clusters.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles`
+- `tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling`
+
+### OPS-121: Every use of partition mode is reviewed by the incident commander and security
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Every partition-mode activation records a PartitionReviewRecord that remains incomplete until both incident commander and security sign off.
+
+**Does not show.** External ticketing/audit workflow integration.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
+
 ### CMP-067: The map from sub to a person is a single record that can be erased
 
 Partial; not security-critical; components at level library, primitives.
@@ -1666,6 +1791,30 @@ Partial; security-critical; components at level library, none, primitives.
 
 Tests:
 - `tatarus-node-state::node_state_and_compromise::compromised_node_key_revocation_rejects_old_state_resigns_active_trees_and_records_duration`
+
+### RMP-059: Phase 2 delivers the global revocation tier and partition mode
+
+Partial; security-critical; components at level library.
+
+**Shows.** GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs two-person entry into partition mode.
+
+**Does not show.** Live multi-cluster Enterprise deployment and network transport.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
+- `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
+
+### RMP-065: Phase 2 exit: a kill reaches every cluster within 5 seconds
+
+Partial; security-critical; components at level library.
+
+**Shows.** CrossClusterKillDrill enforces the 5-second cross-cluster kill propagation gate across recorded cluster samples.
+
+**Does not show.** Measured propagation in the multi-cluster reference deployment.
+
+Tests:
+- `tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles`
+- `tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 

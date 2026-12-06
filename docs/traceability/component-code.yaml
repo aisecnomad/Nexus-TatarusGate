@@ -68,10 +68,12 @@ components:
     - tatarus-revocation-state
     - tatarus-revocation-api
     - tatarus-idp-events
+    - tatarus-revocation-global
     note: Signed journal, retained checkpoints, freshness ladder, authenticated pull and push (tatarus-revocation-api),
-      and the identity-provider event receiver checking pushed security event tokens against pinned issuers
-      (tatarus-idp-events, ADR 0023). Deployment, continuous drill and global distribution need separate
-      evidence.
+      identity-provider event receiver checking pushed security event tokens against pinned issuers
+      (tatarus-idp-events, ADR 0023), and Enterprise global revocation tier, region partition-mode
+      enforcement, and continuous drill verification (tatarus-revocation-global). Live multi-region
+      deployment still needs separate operational evidence.
   registry:
     level: library
     crates:
