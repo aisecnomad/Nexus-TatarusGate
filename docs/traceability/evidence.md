@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 86 of 3,889 requirements have an entry (74 of 2,757 security-critical): 5 full and 81 partial, over 222 named tests.
+Branch `claude/confident-mayer-zdjd86`. 89 of 3,889 requirements have an entry (77 of 2,757 security-critical): 5 full and 84 partial, over 228 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 86 of 3,889 requirements have an entry (
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 1 |
+| Roadmap | RMP | 171 | 0 | 4 |
 
 ## The entries
 
@@ -1250,6 +1250,48 @@ Tests:
 - `tatarus-wal::suite::e2e::a_write_is_durable_on_a_quorum_and_reaches_every_replica`
 - `tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped`
 - `tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin`
+
+### RMP-029: Phase 1 binds tokens to the pod instance
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Every exchanged delegation token cryptographically binds the caller's attested `pod_uid` and key confirmation (`cnf.x5t#S256`) inside the signed `at+jwt` claims, and the wire round-trip verifies both claims.
+
+**Does not show.** Live SPIRE pod-UID attestation and runtime mTLS peer extraction at an enforcement point or network Token Service endpoint are not built in this crate.
+
+Tests:
+- `tatarus-token::phase1_attack_suite::state_isolation`
+- `tatarus-token::token_profile::every_mintable_token_round_trips`
+
+### RMP-031: Phase 1 delivers the Token Service with its Phase 1 feature set
+
+Partial; security-critical; components at level library.
+
+**Shows.** The Token Service's Phase 1 exchange rules, ES256 certified working-key signing and verification, scope attenuation across lineages, hop/call budgets, atomic mint transactions, and cumulative running-total reservations are verified at the library level.
+
+**Does not show.** The networked Token Service HTTP/mTLS server, PostgreSQL/Valkey storage adapters, RS256 signing, approval-ticket binding at mint, and live IdP federation endpoints are separate.
+
+Tests:
+- `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
+- `tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves`
+- `tatarus-token::running_totals::a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves`
+- `tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified`
+
+### RMP-045: Phase 1 exit: six identity and delegation attack tests pass
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** All six named Phase 1 exit identity and delegation attack tests (`confused_deputy`, `audience_replay`, `registration_spoofing`, `idp_termination`, `state_isolation`, `hop`) execute and pass without skipping against `tatarus-token`'s exchange and verification rules.
+
+**Does not show.** End-to-end execution across live SPIRE, IdP, enforcement point, and networked Token Service deployments is outside this library test suite.
+
+Tests:
+- `tatarus-token::phase1_attack_suite::confused_deputy`
+- `tatarus-token::phase1_attack_suite::audience_replay`
+- `tatarus-token::phase1_attack_suite::registration_spoofing`
+- `tatarus-token::phase1_attack_suite::idp_termination`
+- `tatarus-token::phase1_attack_suite::state_isolation`
+- `tatarus-token::phase1_attack_suite::hop`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 

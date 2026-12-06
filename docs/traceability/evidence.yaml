@@ -1782,6 +1782,51 @@ evidence:
       replicas can hold a record the third lacks, and no test shows that a later read sees a record
       that only a quorum acknowledged. The Receipt WAL as a service of the platform is not built.
 
+  - requirement: RMP-029
+    covers: partial
+    tests:
+      - tatarus-token::phase1_attack_suite::state_isolation
+      - tatarus-token::token_profile::every_mintable_token_round_trips
+    shows: >
+      Every exchanged delegation token cryptographically binds the caller's attested `pod_uid` and
+      key confirmation (`cnf.x5t#S256`) inside the signed `at+jwt` claims, and the wire round-trip
+      verifies both claims.
+    not_shown: >
+      Live SPIRE pod-UID attestation and runtime mTLS peer extraction at an enforcement point or
+      network Token Service endpoint are not built in this crate.
+
+  - requirement: RMP-031
+    covers: partial
+    tests:
+      - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+      - tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves
+      - tatarus-token::running_totals::a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves
+      - tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified
+    shows: >
+      The Token Service's Phase 1 exchange rules, ES256 certified working-key signing and
+      verification, scope attenuation across lineages, hop/call budgets, atomic mint transactions,
+      and cumulative running-total reservations are verified at the library level.
+    not_shown: >
+      The networked Token Service HTTP/mTLS server, PostgreSQL/Valkey storage adapters, RS256
+      signing, approval-ticket binding at mint, and live IdP federation endpoints are separate.
+
+  - requirement: RMP-045
+    covers: partial
+    tests:
+      - tatarus-token::phase1_attack_suite::confused_deputy
+      - tatarus-token::phase1_attack_suite::audience_replay
+      - tatarus-token::phase1_attack_suite::registration_spoofing
+      - tatarus-token::phase1_attack_suite::idp_termination
+      - tatarus-token::phase1_attack_suite::state_isolation
+      - tatarus-token::phase1_attack_suite::hop
+    shows: >
+      All six named Phase 1 exit identity and delegation attack tests (`confused_deputy`,
+      `audience_replay`, `registration_spoofing`, `idp_termination`, `state_isolation`, `hop`)
+      execute and pass without skipping against `tatarus-token`'s exchange and verification rules.
+    not_shown: >
+      End-to-end execution across live SPIRE, IdP, enforcement point, and networked Token Service
+      deployments is outside this library test suite.
+
   - requirement: RMP-161
     covers: partial
     tests:
@@ -1796,3 +1841,4 @@ evidence:
       word only in `pin.rs`), but an absence is not a test. That the two signers are two different
       people who each reviewed the entry: a signature is a key, and the test world assigns the roles. The process (who reviews, what they look at, the release it
       ends in) is not something a test can show.
+
