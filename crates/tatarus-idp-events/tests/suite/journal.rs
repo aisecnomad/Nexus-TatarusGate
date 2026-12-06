@@ -4,7 +4,7 @@
 //!
 //! REV-137 asks that "a sub entry is on the list when the endpoint responds".
 //! These tests reopen the journal from disk after the `202`, and replay it
-//! into a replica that verifies every record under the authority's key.
+//! into a replica that verifies every record under the authority's entry key.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -21,22 +21,30 @@ use tatarus_revocation_state::signing_key_from_seed;
 use crate::common::*;
 
 const CLUSTER: &str = "cluster-a";
-const SEED: [u8; 32] = [0x5a; 32];
+/// The authority signs entries and heartbeats with two different keys
+/// (REV-062), so that a component that can publish entries cannot vouch that
+/// the list is current.
+const ENTRY_SEED: [u8; 32] = [0x5a; 32];
+const FRESHNESS_SEED: [u8; 32] = [0xa5; 32];
 
-/// The authority's key. A signing key cannot be cloned, so it is made again
-/// from the same seed wherever it is needed.
-fn authority_key() -> SigningKey {
-    signing_key_from_seed(&SEED).unwrap()
+/// A signing key cannot be cloned, so each is made again from its seed
+/// wherever it is needed.
+fn entry_key() -> SigningKey {
+    signing_key_from_seed(&ENTRY_SEED).unwrap()
+}
+
+fn freshness_key() -> SigningKey {
+    signing_key_from_seed(&FRESHNESS_SEED).unwrap()
 }
 
 /// The one place that opens the journal and builds a replica, so a change to
 /// those constructors touches two lines here.
 fn open_authority(path: &Path) -> Authority {
-    Authority::open(path, CLUSTER, authority_key()).unwrap()
+    Authority::open(path, CLUSTER, entry_key(), freshness_key()).unwrap()
 }
 
-fn replica(key: &PublicKey) -> Replica {
-    Replica::new(CLUSTER, key.clone()).unwrap()
+fn replica(entry: &PublicKey, freshness: &PublicKey) -> Replica {
+    Replica::new(CLUSTER, entry.clone(), freshness.clone()).unwrap()
 }
 
 /// The Revocation service's side of the port: a user entry, owned by the
@@ -112,7 +120,7 @@ fn an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user(
 
     // A gateway's replica verifies the record and refuses the user, while
     // another user of the same tenant is not listed.
-    let mut gateway = replica(&authority_key().public_key());
+    let mut gateway = replica(&entry_key().public_key(), &freshness_key().public_key());
     gateway.apply_entry(record).unwrap();
     let view = gateway
         .view(
