@@ -334,7 +334,7 @@ fn confused_deputy() {
     // Attack 1b: Non-agentic backend `ledger-mcp` tries to exchange the token it received!
     let non_agentic_attempt = svc.exchange(
         ExchangeRequest {
-            subject_token: root.compact_jws,
+            subject_token: root.compact_jws.clone(),
             caller_spiffe: spiffe("finance", "ledger-mcp"),
             caller_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000009").unwrap(),
             caller_cnf: cnf_for(b"ledger-svid"),
@@ -571,7 +571,7 @@ fn idp_termination() {
     assert_eq!(
         svc.exchange(
             ExchangeRequest {
-                subject_token: root.compact_jws,
+                subject_token: root.compact_jws.clone(),
                 caller_spiffe: spiffe("finance", "specialist-agent"),
                 caller_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000022").unwrap(),
                 caller_cnf: cnf_for(b"pod-22"),
@@ -594,11 +594,12 @@ fn idp_termination() {
     assert_eq!(
         svc.renew(
             RenewalRequest {
-                current_claims: root.claims,
+                current_token: root.compact_jws,
                 target_backend: BackendName::parse("specialist-agent").unwrap(),
                 caller_spiffe: world.edge_spiffe.clone(),
                 fresh_actor_pop: false,
             },
+            &world.roots,
             &rev,
             T0.plus(Duration::from_secs(6)),
         )
@@ -643,11 +644,12 @@ fn idp_termination() {
     assert_eq!(
         svc.renew(
             RenewalRequest {
-                current_claims: fresh_login.claims,
+                current_token: fresh_login.compact_jws,
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
                 caller_spiffe: world.edge_spiffe.clone(),
                 fresh_actor_pop: false,
             },
+            &world.roots,
             &rev,
             T0.plus(Duration::from_secs(11)),
         )
@@ -739,7 +741,10 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 requested_tree_ttl: None,
                 high_assurance: false,
                 advisory_label: Some("label-alpha".to_owned()),
-                operation_binding: None,
+                operation_binding: Some((
+                    tatarus_core::OperationId::from_random([23; 16]),
+                    sha256(b"operation request"),
+                )),
             },
             &empty_rev,
             T0,
@@ -758,7 +763,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
                 agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000102").unwrap(),
                 agent_cnf: cnf_for(b"p102"),
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
-                target_tool: None,
+                target_tool: Some(ToolName::parse("drop_ledger").unwrap()),
                 requested_scopes: BTreeSet::from([read_scope.clone()]),
                 requested_hops: Some(1),
                 requested_tree_ttl: None,
@@ -775,15 +780,33 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
     let renewed_once = svc
         .renew(
             RenewalRequest {
-                current_claims: tree_a1.claims.clone(),
+                current_token: tree_a1.compact_jws.clone(),
                 target_backend: BackendName::parse("specialist-agent").unwrap(),
                 caller_spiffe: world.edge_spiffe.clone(),
                 fresh_actor_pop: false,
             },
+            &world.roots,
             &empty_rev,
             T0.plus(Duration::from_secs(10)),
         )
         .unwrap();
+
+    assert_eq!(
+        renewed_once.claims.operation_id,
+        tree_a1.claims.operation_id
+    );
+    assert_eq!(
+        renewed_once.mint_record.operation_id,
+        tree_a1.mint_record.operation_id
+    );
+    assert_eq!(
+        renewed_once.claims.request_digest,
+        Some(sha256(b"operation request"))
+    );
+    assert_eq!(
+        renewed_once.mint_record.request_digest,
+        tree_a1.mint_record.request_digest
+    );
 
     // 1. `REV-015` + `REV-013`: Revoke `tree_a1` by `Txn` -> `tree_a1` exchange & second renewal refused; `tree_a2` continues!
     let mut rev_txn = RevocationSet::new();
@@ -791,11 +814,12 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
     assert_eq!(
         svc.renew(
             RenewalRequest {
-                current_claims: renewed_once.claims,
+                current_token: renewed_once.compact_jws,
                 target_backend: BackendName::parse("specialist-agent").unwrap(),
                 caller_spiffe: world.edge_spiffe.clone(),
                 fresh_actor_pop: false,
             },
+            &world.roots,
             &rev_txn,
             T0.plus(Duration::from_secs(20)),
         )
@@ -808,11 +832,12 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
     assert!(
         svc.renew(
             RenewalRequest {
-                current_claims: tree_a2.claims.clone(),
+                current_token: tree_a2.compact_jws.clone(),
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
                 caller_spiffe: world.edge_spiffe.clone(),
                 fresh_actor_pop: false,
             },
+            &world.roots,
             &rev_txn,
             T0.plus(Duration::from_secs(20)),
         )
@@ -937,11 +962,12 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
     assert_eq!(
         svc.renew(
             RenewalRequest {
-                current_claims: tree_a2.claims.clone(),
+                current_token: tree_a2.compact_jws.clone(),
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
                 caller_spiffe: world.edge_spiffe.clone(),
                 fresh_actor_pop: false,
             },
+            &world.roots,
             &rev_sub,
             T0,
         )
@@ -961,6 +987,24 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
     rev_tool_and_backend.insert(RevocationSelector::Backend(
         BackendName::parse("payments-mcp").unwrap(),
     ));
+    assert_eq!(
+        svc.renew(
+            RenewalRequest {
+                current_token: tree_a2.compact_jws.clone(),
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &world.roots,
+            &rev_tool_and_backend,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "tool",
+            advisory: false
+        }
+    );
     assert_eq!(
         svc.mint_root(
             RootMintRequest {
@@ -1112,11 +1156,12 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
     assert_eq!(
         svc.renew(
             RenewalRequest {
-                current_claims: tree_a1.claims,
+                current_token: tree_a1.compact_jws,
                 target_backend: BackendName::parse("specialist-agent").unwrap(),
                 caller_spiffe: world.edge_spiffe.clone(),
                 fresh_actor_pop: false,
             },
+            &world.roots,
             &rev_lbl,
             T0,
         )
@@ -1129,11 +1174,12 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
     assert!(
         svc.renew(
             RenewalRequest {
-                current_claims: tree_a2.claims,
+                current_token: tree_a2.compact_jws,
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
                 caller_spiffe: world.edge_spiffe,
                 fresh_actor_pop: false,
             },
+            &world.roots,
             &rev_lbl,
             T0,
         )
@@ -1367,7 +1413,7 @@ fn hop_budget() {
     assert_eq!(
         svc.exchange(
             ExchangeRequest {
-                subject_token: root.compact_jws,
+                subject_token: root.compact_jws.clone(),
                 caller_spiffe: spiffe("finance", "specialist-agent"),
                 caller_pod_uid: spec_pod,
                 caller_cnf: spec_cnf,
@@ -1385,29 +1431,43 @@ fn hop_budget() {
         MintError::HopBudgetExhausted
     );
 
-    // 15-minute renewal window (`RMP-031`): inside 15m (`14m59s`) succeeds; outside (`15m01s`) fails!
-    svc.renew(
-        RenewalRequest {
-            current_claims: root.claims.clone(),
-            target_backend: BackendName::parse("specialist-agent").unwrap(),
-            caller_spiffe: world.edge_spiffe.clone(),
-            fresh_actor_pop: false,
-        },
-        &rev,
-        T0.plus(Duration::from_secs(14 * 60 + 59)),
-    )
-    .unwrap();
-
+    // An active tree cannot renew an expired credential. An edge can keep renewing
+    // valid credentials up to the independent fifteen-minute actor proof deadline.
+    let renewal = |current_token| RenewalRequest {
+        current_token,
+        target_backend: BackendName::parse("specialist-agent").unwrap(),
+        caller_spiffe: world.edge_spiffe.clone(),
+        fresh_actor_pop: false,
+    };
+    assert!(matches!(
+        svc.renew(
+            renewal(root.compact_jws.clone()),
+            &world.roots,
+            &rev,
+            T0.plus(Duration::from_secs(60))
+        ),
+        Err(MintError::InvalidSubjectToken(
+            ResourceVerifyError::ExpiredOrInvalidWindow
+        ))
+    ));
+    let mut current = root.compact_jws;
+    for seconds in (50..=900).step_by(50) {
+        current = svc
+            .renew(
+                renewal(current),
+                &world.roots,
+                &rev,
+                T0.plus(Duration::from_secs(seconds)),
+            )
+            .unwrap()
+            .compact_jws;
+    }
     assert_eq!(
         svc.renew(
-            RenewalRequest {
-                current_claims: root.claims,
-                target_backend: BackendName::parse("specialist-agent").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
-            },
+            renewal(current),
+            &world.roots,
             &rev,
-            T0.plus(Duration::from_secs(15 * 60 + 1)),
+            T0.plus(Duration::from_secs(901))
         )
         .unwrap_err(),
         MintError::RenewalWindowExpired
@@ -1434,14 +1494,15 @@ fn hop_budget() {
             advisory_label: None,
             operation_binding: None,
         },
+        &world.roots,
         &rev,
         T0,
         50,
     )
     .unwrap();
     assert_eq!(sample.iterations, 50);
-    assert_eq!(sample.standard_crypto_ops_per_hop, 1);
-    assert_eq!(sample.high_assurance_crypto_ops_per_hop, 3);
+    assert_eq!(sample.standard_crypto_ops_per_hop, 2);
+    assert_eq!(sample.high_assurance_crypto_ops_per_hop, 4);
 }
 
 // ============================================================================
@@ -1613,7 +1674,7 @@ proptest! {
 
         let second = svc.exchange(
             ExchangeRequest {
-                subject_token: root.compact_jws,
+                subject_token: root.compact_jws.clone(),
                 caller_spiffe: spiffe("finance", "specialist-agent"),
                 caller_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000062").unwrap(),
                 caller_cnf: cnf_for(b"p62"),
@@ -1750,75 +1811,36 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
         Err(ResourceVerifyError::InvalidWorkingKeyCert(_))
     ));
 
-    // 2. Claim-tampering attacks against `TokenService::renew` MUST all fail closed:
-    //    (a) Escalating scopes beyond agent grants
-    let mut bad_scope_claims = old_tok.claims.clone();
-    bad_scope_claims
+    let mut changed_scope = fresh_tok.claims.clone();
+    changed_scope
         .scope
         .insert(ScopeName::parse("payments:refund").unwrap());
-    assert!(matches!(
-        svc.renew(
-            RenewalRequest {
-                current_claims: bad_scope_claims,
-                target_backend: BackendName::parse("ledger-mcp").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
-            },
-            &rev,
-            T0.plus(Duration::from_secs(30)),
-        ),
-        Err(MintError::UnauthorizedScopes { .. })
-    ));
-
-    //    (b) Tampering `sub` / `session_started_at` / clearing `advisory_label` to dodge revocation
-    let mut bad_sub_claims = old_tok.claims.clone();
-    bad_sub_claims.sub = Subject::parse("usr_ffffffffffffffff").unwrap();
-    assert!(matches!(
-        svc.renew(
-            RenewalRequest {
-                current_claims: bad_sub_claims,
-                target_backend: BackendName::parse("ledger-mcp").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
-            },
-            &rev,
-            T0.plus(Duration::from_secs(30)),
-        ),
-        Err(MintError::InvalidParameter(_))
-    ));
-
-    //    (c) Inflating `hops_left` on a non-agentic tool token
-    let mut bad_hops_claims = old_tok.claims.clone();
-    bad_hops_claims.hops_left = 1;
-    assert_eq!(
-        svc.renew(
-            RenewalRequest {
-                current_claims: bad_hops_claims,
-                target_backend: BackendName::parse("ledger-mcp").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
-            },
-            &rev,
-            T0.plus(Duration::from_secs(30)),
-        )
-        .unwrap_err(),
-        MintError::HopBudgetExhausted
-    );
-
-    //    (d) Downgrading `state_isolation` from `PerTxnPod` to `PerRequest`
-    let mut bad_iso_claims = old_tok.claims;
-    bad_iso_claims.state_isolation = StateIsolation::PerRequest;
-    assert!(matches!(
-        svc.renew(
-            RenewalRequest {
-                current_claims: bad_iso_claims,
-                target_backend: BackendName::parse("ledger-mcp").unwrap(),
-                caller_spiffe: world.edge_spiffe,
-                fresh_actor_pop: false,
-            },
-            &rev,
-            T0.plus(Duration::from_secs(30)),
-        ),
-        Err(MintError::StateIsolationViolation { .. })
-    ));
+    let mut changed_subject = fresh_tok.claims.clone();
+    changed_subject.sub = Subject::parse("usr_ffffffffffffffff").unwrap();
+    let mut changed_hops = fresh_tok.claims.clone();
+    changed_hops.hops_left = 1;
+    let mut changed_isolation = fresh_tok.claims.clone();
+    changed_isolation.state_isolation = StateIsolation::PerRequest;
+    let parts: Vec<_> = fresh_tok.compact_jws.split('.').collect();
+    for changed_claims in [
+        changed_scope,
+        changed_subject,
+        changed_hops,
+        changed_isolation,
+    ] {
+        let payload =
+            test_b64url_encode(&tatarus_canon::canonical_bytes_of(&changed_claims).unwrap());
+        let request = RenewalRequest {
+            current_token: format!("{}.{payload}.{}", parts[0], parts[2]),
+            target_backend: BackendName::parse("ledger-mcp").unwrap(),
+            caller_spiffe: world.edge_spiffe.clone(),
+            fresh_actor_pop: false,
+        };
+        assert!(matches!(
+            svc.renew(request, &world.roots, &rev, after_key_expiry),
+            Err(MintError::InvalidSubjectToken(
+                ResourceVerifyError::InvalidJws(_)
+            ))
+        ));
+    }
 }

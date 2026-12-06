@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::limits::delegation::TOKEN_MAX_TTL;
 use tatarus_core::{
-    Jti, KeyId, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest, SpiffeId, Subject, Txn,
-    UnixMillis,
+    Jti, KeyId, OperationId, PodUid, ResourceUri, ScopeName, Sha256Digest, SpiffeId, Subject,
+    ToolName, Txn, UnixMillis,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::jws::{JwsError, sign_compact, split_compact, verify_compact_pinned};
@@ -60,6 +60,8 @@ pub struct DelegationClaims {
     pub sub: Subject,
     /// Single target backend/agent audience URI (`aud`, `RMP-030`, `RMP-045`).
     pub aud: ResourceUri,
+    /// Specific tool authorized at mint, when the request names one.
+    pub target_tool: Option<ToolName>,
     /// OAuth 2.1 `client_id` identifying the initiating client/entry (`RMP-020`).
     pub client_id: String,
     /// Immediate calling workload (`act`).
@@ -92,6 +94,9 @@ pub struct DelegationClaims {
     /// Optional dispatched high-impact operation ID bound to a durable `DispatchIntent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
+    /// Digest of the request bound to the operation, carried across renewals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_digest: Option<Sha256Digest>,
     /// Optional originating IdP session start time for `V23` / `RMP-033` session-cutoff checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_started_at: Option<UnixMillis>,

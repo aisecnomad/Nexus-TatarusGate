@@ -324,9 +324,9 @@ pub struct ExchangeRequest {
 /// Token renewal request within a tree's 15-minute [`RENEWAL_WINDOW`] (`RMP-031`).
 #[derive(Debug, Clone)]
 pub struct RenewalRequest {
-    /// Previous token (`txn`, `act`, `aud`, `scope`, `pod_uid`, `cnf`) being renewed.
-    pub current_claims: DelegationClaims,
-    /// Target backend name corresponding to `current_claims.aud`.
+    /// Original compact access token. Its signature, issuer and lifetime are verified on every renewal.
+    pub current_token: String,
+    /// Target backend name corresponding to the signed token audience.
     pub target_backend: BackendName,
     /// Verified caller `SpiffeId` (either the actor itself with `fresh_actor_pop = true` or an approved edge/PEP inside the 15-minute window).
     pub caller_spiffe: SpiffeId,
@@ -764,6 +764,7 @@ impl TokenService {
             iss: self.issuer_uri.clone(),
             sub: req.sub.clone(),
             aud: target_uri.clone(),
+            target_tool: req.target_tool,
             client_id: req.client_id,
             act: agent.spiffe_id.clone(),
             pod_uid: req.agent_pod_uid,
@@ -779,6 +780,7 @@ impl TokenService {
             high_assurance: req.high_assurance,
             advisory_label: req.advisory_label,
             operation_id: op_id.clone(),
+            request_digest: req_digest,
             session_started_at: req.session_started_at,
         };
 
@@ -979,6 +981,7 @@ impl TokenService {
             iss: self.issuer_uri.clone(),
             sub: parent.sub.clone(),
             aud: target_uri.clone(),
+            target_tool: req.target_tool,
             client_id: parent.client_id.clone(),
             act: req.caller_spiffe.clone(),
             pod_uid: req.caller_pod_uid,
@@ -994,6 +997,7 @@ impl TokenService {
             high_assurance: effective_high_assurance,
             advisory_label: parent.advisory_label.clone(),
             operation_id: op_id.clone(),
+            request_digest: req_digest,
             session_started_at: parent.session_started_at,
         };
 
@@ -1036,15 +1040,18 @@ impl TokenService {
     pub fn renew(
         &mut self,
         req: RenewalRequest,
+        roots: &TrustRoots,
         revocations: &RevocationSet,
         now: UnixMillis,
     ) -> Result<MintedToken, MintError> {
-        let prev = req.current_claims;
-        if prev.iss != self.issuer_uri {
-            return Err(MintError::InvalidSubjectToken(
-                ResourceVerifyError::IssuerMismatch,
-            ));
-        }
+        let verified = verify_token_cryptography_and_profile(
+            Some(&req.current_token),
+            &self.issuer_uri,
+            &self.published_certs,
+            roots,
+            now,
+        )?;
+        let prev = verified.claims().clone();
         let actor_agent = self
             .catalog
             .agent_by_spiffe(&prev.act)
@@ -1140,7 +1147,7 @@ impl TokenService {
             target_backend: &req.target_backend,
             target_spiffe: &target_spiffe,
             target_ns: &target_ns,
-            target_tool: None,
+            target_tool: prev.target_tool.as_ref(),
             advisory_label: prev.advisory_label.as_deref(),
         })?;
 
@@ -1160,6 +1167,7 @@ impl TokenService {
             iss: self.issuer_uri.clone(),
             sub: prev.sub.clone(),
             aud: prev.aud.clone(),
+            target_tool: prev.target_tool,
             client_id: prev.client_id,
             act: prev.act.clone(),
             pod_uid: prev.pod_uid,
@@ -1174,7 +1182,8 @@ impl TokenService {
             state_isolation: prev.state_isolation.max(txn_rec.state_isolation),
             high_assurance,
             advisory_label: prev.advisory_label,
-            operation_id: None,
+            operation_id: prev.operation_id.clone(),
+            request_digest: prev.request_digest,
             session_started_at: prev.session_started_at,
         };
 
@@ -1182,7 +1191,7 @@ impl TokenService {
             .map_err(|e| MintError::KeyManagement(e.to_string()))?;
 
         let mint_record = MintRecord {
-            operation_id: None,
+            operation_id: prev.operation_id,
             jti,
             txn: prev.txn,
             node: self.service_spiffe.clone(),
@@ -1194,7 +1203,7 @@ impl TokenService {
             scope: scopes_wal,
             hops_left: prev.hops_left,
             approval_h: None,
-            request_digest: None,
+            request_digest: prev.request_digest,
         };
 
         Ok(MintedToken {
@@ -1215,9 +1224,10 @@ pub struct HighAssuranceCostSample {
     pub standard_mean_micros: u64,
     /// Mean wall-clock microseconds per renewal/hop in High-Assurance Mode (fresh Ed25519 actor PoP + JWS verification + MintRecord canonicalization).
     pub high_assurance_mean_micros: u64,
-    /// Signature verifications executed per hop in Standard renewal (`1`: JWS sign only).
+    /// Token JWS operations per standard renewal (verify the input and sign the output).
+    /// Certificate validation is common to both modes and counted separately from token operations.
     pub standard_crypto_ops_per_hop: u8,
-    /// Signature + PoP + canonicalization operations executed per hop in High-Assurance Mode (`3`: actor PoP sign/verify + subject JWS verify + child JWS sign).
+    /// Token JWS operations plus the synthetic actor signature and verification per benchmark renewal.
     pub high_assurance_crypto_ops_per_hop: u8,
 }
 
@@ -1230,6 +1240,7 @@ pub struct HighAssuranceCostSample {
 pub fn measure_assurance_cost(
     service: &mut TokenService,
     seed_root_req: RootMintRequest,
+    roots: &TrustRoots,
     revocations: &RevocationSet,
     now: UnixMillis,
     iterations: u32,
@@ -1246,11 +1257,12 @@ pub fn measure_assurance_cost(
     for _ in 0..rounds {
         let _ = service.renew(
             RenewalRequest {
-                current_claims: std_root.claims.clone(),
+                current_token: std_root.compact_jws.clone(),
                 target_backend: target_backend.clone(),
                 caller_spiffe: edge_caller.clone(),
                 fresh_actor_pop: false,
             },
+            roots,
             revocations,
             now.plus(Duration::from_secs(30)),
         )?;
@@ -1275,11 +1287,12 @@ pub fn measure_assurance_cost(
             .map_err(|e| MintError::KeyManagement(e.to_string()))?;
         let renewed = service.renew(
             RenewalRequest {
-                current_claims: ha_root.claims.clone(),
+                current_token: ha_root.compact_jws.clone(),
                 target_backend: target_backend.clone(),
                 caller_spiffe: ha_root.claims.act.clone(),
                 fresh_actor_pop: true,
             },
+            roots,
             revocations,
             now.plus(Duration::from_secs(30)),
         )?;
@@ -1293,7 +1306,7 @@ pub fn measure_assurance_cost(
         iterations: rounds,
         standard_mean_micros: std_elapsed_us.checked_div(denom).unwrap_or(0),
         high_assurance_mean_micros: ha_elapsed_us.checked_div(denom).unwrap_or(0),
-        standard_crypto_ops_per_hop: 1,
-        high_assurance_crypto_ops_per_hop: 3,
+        standard_crypto_ops_per_hop: 2,
+        high_assurance_crypto_ops_per_hop: 4,
     })
 }

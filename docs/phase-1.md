@@ -37,20 +37,6 @@ cargo test --locked -p tatarus-token-service --test phase1_attack_matrix
 
 ## Published Cost of High-Assurance Mode (`RMP-047`)
 
-### Measurement Method and Rig
+The in-process [renewal benchmark](../crates/tatarus-token-service/src/service.rs) exercises 50 renewals per mode in the `hop_budget` test. Both modes verify the original compact credential against its certified key and expiry, then sign the renewed credential. That accounts for two token signature operations per renewal, in addition to working-key certificate validation. The synthetic high-assurance loop also signs and verifies a challenge with a generated test key and serializes the resulting mint record. That adds two signature operations.
 
-- **Harness:** [`tatarus_token_service::measure_assurance_cost`](../crates/tatarus-token-service/src/service.rs), exercised on every CI run in `phase1_attack_matrix::hop_budget`.
-- **Reference Environment:** Linux `x86_64` (Ubuntu 24.04 VM, `aws-lc-rs 1.19.0` Ed25519 + SHA-256, `tatarus-canon` RFC 8785 JCS).
-- **Comparison:**
-  - **Standard Mode (inside 15-minute `RENEWAL_WINDOW`):** Enforcement point renews an active delegation without requiring a fresh actor signature (`1` Ed25519 JWS signature per renewal; cached/batched spool receipt).
-  - **High-Assurance Mode (`high_assurance = true`):** Disables enforcement-point-only renewals and requires fresh cryptographic actor proof-of-possession (`Ed25519` sign + verify) plus synchronous canonical `MintRecord` serialization for the Receipt WAL on **every** hop and renewal (`3` public-key cryptographic operations + synchronous WAL quorum write per hop).
-
-### Measured Unit Cost Delta
-
-| Metric | Standard Mode (15m Renewal Window) | High-Assurance Mode (`high_assurance = true`) | Delta |
-| --- | --- | --- | --- |
-| Public-key crypto ops per hop/renewal | `1` (`Ed25519` JWS sign) | `3` (actor PoP sign + actor PoP verify + `Ed25519` JWS sign) | `+2` ops (`3.0x`) |
-| In-process CPU time per renewal (`aws-lc-rs`, single core) | ~`35–55 µs` | ~`95–145 µs` | +`60–90 µs` CPU |
-| Synchronous Receipt WAL quorum write (`OBS-055`, `OBS-056`) | Dispatched high-impact & initial mints | **Every** hop and renewal (`<= 5 ms` p99 target, `15 ms` deadline) | `+1` regional WAL quorum RTT per non-cached renewal |
-
-Operators should enable `high_assurance = true` on regulated financial, production-database, and privileged administrative routes where per-hop actor proof-of-possession outweighs the ~`90 µs` CPU + `<= 5 ms` WAL quorum round-trip overhead.
+The harness returns mean elapsed microseconds for each mode. The earlier measurements predate signature verification on renewal. The harness uses an in-memory service and synthetic actor keys. Measuring the deployment path requires authenticated actor and egress identities, request-bound proof verification and a durable receipt write.
