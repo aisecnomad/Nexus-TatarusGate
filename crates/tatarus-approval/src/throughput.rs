@@ -523,7 +523,7 @@ impl ThroughputGovernor {
     fn prune_denials(&mut self, now: UnixMillis) {
         let ttl = self.limits.denial_memory;
         self.recent_denials
-            .retain(|_, d| now >= d.denied_at && now.since(d.denied_at) < ttl);
+            .retain(|_, d| now < d.denied_at || now.since(d.denied_at) < ttl);
     }
 
     fn evaluate_group_pressure(

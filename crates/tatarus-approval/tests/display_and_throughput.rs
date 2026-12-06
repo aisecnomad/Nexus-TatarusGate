@@ -323,22 +323,24 @@ fn throughput_governor_enforces_caps_lanes_duplicate_and_denial_suppression_and_
         ResolutionKind::Denied,
         T0.plus(Duration::from_secs(10)),
     );
-    assert_eq!(
-        gov.admit(
-            make_req(
-                5,
-                b"req-2",
-                &txn_1,
-                &agent_a,
-                &user_1,
-                Lane::InteractiveGroup
+    for attempt in [T0, T0.plus(Duration::from_secs(60))] {
+        assert_eq!(
+            gov.admit(
+                make_req(
+                    5,
+                    b"req-2",
+                    &txn_1,
+                    &agent_a,
+                    &user_1,
+                    Lane::InteractiveGroup
+                ),
+                attempt,
             ),
-            T0.plus(Duration::from_secs(60)),
-        ),
-        AdmissionOutcome::SuppressedRecentDenial {
-            denied_ticket_id: TicketId::from_random([2; 16])
-        }
-    );
+            AdmissionOutcome::SuppressedRecentDenial {
+                denied_ticket_id: TicketId::from_random([2; 16])
+            }
+        );
+    }
 
     // Resolve ticket 4 as Expired -> expired_or_shed_count is now 2 out of 3 resolved >= 50% -> ExpiredOrShedShareHigh!
     let exp_alerts = gov.resolve(

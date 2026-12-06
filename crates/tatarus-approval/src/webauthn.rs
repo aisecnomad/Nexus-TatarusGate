@@ -81,6 +81,7 @@ impl RelyingParty {
                 if port.is_empty()
                     || port.starts_with('0')
                     || port.len() > 5
+                    || !port.bytes().all(|byte| byte.is_ascii_digit())
                     || port.parse::<u16>().is_err()
                 {
                     return Err(AssertionError::InvalidRelyingParty(

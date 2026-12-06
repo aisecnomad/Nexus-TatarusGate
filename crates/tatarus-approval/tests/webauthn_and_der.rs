@@ -29,6 +29,7 @@ fn relying_party_enforces_https_origin_and_domain_suffix_rules() {
         ("https://approve.eval.example#frag", "approve.eval.example"),
         ("https://user@approve.eval.example", "approve.eval.example"),
         ("https://APPROVE.eval.example", "approve.eval.example"),
+        ("https://approve.eval.example:+443", "approve.eval.example"),
         ("https://approve.eval.example:0", "approve.eval.example"),
         ("https://approve.eval.example:0443", "approve.eval.example"),
         ("https://approve.eval.example:99999", "approve.eval.example"),
