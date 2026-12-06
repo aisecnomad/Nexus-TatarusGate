@@ -19,10 +19,13 @@ use crate::approval::{
     ApproverEntry, Credential, CredentialId, GroupEntry, RotaEntry, RotaSchedule,
 };
 use crate::backend::{BackendEntry, RouteEntry, ToolEntry};
-use crate::error::RegistryError;
+use crate::error::{EntryKind, RegistryError};
 use crate::file::RegistryFile;
 use crate::pin::pinned_members;
+use crate::remote::RemoteSaasMcpEntry;
+use crate::review::ReviewAlert;
 use crate::rules::{Callee, Index, build};
+use crate::spire::{SpireRegistration, SpireRegistrationError};
 
 /// The payload type of a signed Registry file: `application/vnd.tatarusgate.registry.v1+json`.
 ///
@@ -63,6 +66,8 @@ pub enum Audience<'a> {
     Agent(&'a AgentEntry),
     /// A backend (tool server).
     Backend(&'a BackendEntry),
+    /// A third-party-hosted MCP server on the `remote_saas_mcp` track (`RMP-051`).
+    RemoteSaasMcp(&'a RemoteSaasMcpEntry),
 }
 
 /// A Registry that two reviewers signed, that is for this trust domain, that breaks no
@@ -259,9 +264,9 @@ impl Registry {
             .and_then(|position| self.file.backends.get(*position))
     }
 
-    /// The one agent or backend whose token audience is exactly `resource`: "the registered
-    /// identity of the token's aud" (Architecture specification, "Delegation", exchange rule
-    /// 2).
+    /// The one agent, backend, or `remote_saas_mcp` server whose token audience is
+    /// exactly `resource`: "the registered identity of the token's aud" (Architecture
+    /// specification, "Delegation", exchange rule 2).
     ///
     /// The match is on the whole text. A resource that differs in any way, by a character, a
     /// case, a port or a trailing path, is not registered and gets `None`.
@@ -270,7 +275,179 @@ impl Registry {
         match self.index.callees.get(resource)? {
             Callee::Agent(position) => self.file.agents.get(*position).map(Audience::Agent),
             Callee::Backend(position) => self.file.backends.get(*position).map(Audience::Backend),
+            Callee::RemoteSaasMcp(position) => self
+                .file
+                .remote_saas_mcp
+                .get(*position)
+                .map(Audience::RemoteSaasMcp),
         }
+    }
+
+    /// All third-party-hosted MCP servers admitted on the `remote_saas_mcp` track (`RMP-051`).
+    #[must_use]
+    pub fn remote_saas_mcp(&self) -> &[RemoteSaasMcpEntry] {
+        &self.file.remote_saas_mcp
+    }
+
+    /// The `remote_saas_mcp` entry named `name`, if registered.
+    #[must_use]
+    pub fn remote_saas_mcp_by_name(&self, name: &BackendName) -> Option<&RemoteSaasMcpEntry> {
+        self.index
+            .remote_by_name
+            .get(name)
+            .and_then(|position| self.file.remote_saas_mcp.get(*position))
+    }
+
+    /// The tool `tool` of `remote_saas_mcp` server `remote`, as the reviewers approved it.
+    #[must_use]
+    pub fn remote_tool(&self, remote: &BackendName, tool: &ToolName) -> Option<&ToolEntry> {
+        let position = *self.index.remote_by_name.get(remote)?;
+        let tool_position = *self.index.remote_tools.get(position)?.get(tool)?;
+        self.file
+            .remote_saas_mcp
+            .get(position)?
+            .tools
+            .get(tool_position)
+    }
+
+    /// Emits SPIRE workload registrations carrying each workload entry's OCI image digest
+    /// (`SUP-047`, `SUP-048`, `RMP-051`).
+    ///
+    /// Every agent and backend (workload track) MUST carry an `image_digest`; a workload
+    /// entry lacking one causes this call to fail closed with
+    /// [`SpireRegistrationError::MissingImageDigest`]. `remote_saas_mcp` entries hold no
+    /// workload identity (`SUP-048`) and are never emitted.
+    ///
+    /// # Errors
+    /// Returns [`SpireRegistrationError::MissingImageDigest`] if any workload-track entry
+    /// omits its OCI image digest.
+    pub fn spire_registrations(&self) -> Result<Vec<SpireRegistration>, SpireRegistrationError> {
+        let mut out = Vec::with_capacity(
+            self.file
+                .agents
+                .len()
+                .saturating_add(self.file.backends.len()),
+        );
+        for agent in &self.file.agents {
+            let Some(digest) = agent.image_digest else {
+                return Err(SpireRegistrationError::MissingImageDigest {
+                    kind: EntryKind::Agent,
+                    name: agent.name.as_str().to_owned(),
+                });
+            };
+            out.push(SpireRegistration::for_workload(
+                EntryKind::Agent,
+                agent.name.clone(),
+                agent.spiffe_id.clone(),
+                digest,
+            ));
+        }
+        for backend in &self.file.backends {
+            let Some(digest) = backend.image_digest else {
+                return Err(SpireRegistrationError::MissingImageDigest {
+                    kind: EntryKind::Backend,
+                    name: backend.name.as_str().to_owned(),
+                });
+            };
+            out.push(SpireRegistration::for_workload(
+                EntryKind::Backend,
+                backend.name.clone(),
+                backend.spiffe_id.clone(),
+                digest,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Emits the SPIRE registration for a single workload `spiffe_id` for deployment/upgrade
+    /// at `now`, refusing entries whose review date has elapsed (`MED-023`, `MED-026`,
+    /// `MED-027`) or that lack an OCI image digest (`SUP-047`).
+    ///
+    /// # Errors
+    /// Returns [`SpireRegistrationError`] if the SPIFFE ID is unknown, the entry's review
+    /// blocks deployments/upgrades, or the entry lacks an OCI image digest.
+    pub fn spire_registration_for(
+        &self,
+        spiffe_id: &SpiffeId,
+        now: UnixMillis,
+    ) -> Result<SpireRegistration, SpireRegistrationError> {
+        if let Some(agent) = self.agent_by_spiffe_id(spiffe_id) {
+            if !agent.review_status(now).deployments_allowed() {
+                return Err(SpireRegistrationError::DeploymentBlockedByReview {
+                    kind: EntryKind::Agent,
+                    name: agent.name.as_str().to_owned(),
+                });
+            }
+            let Some(digest) = agent.image_digest else {
+                return Err(SpireRegistrationError::MissingImageDigest {
+                    kind: EntryKind::Agent,
+                    name: agent.name.as_str().to_owned(),
+                });
+            };
+            return Ok(SpireRegistration::for_workload(
+                EntryKind::Agent,
+                agent.name.clone(),
+                agent.spiffe_id.clone(),
+                digest,
+            ));
+        }
+        if let Some(backend) = self
+            .file
+            .backends
+            .iter()
+            .find(|entry| &entry.spiffe_id == spiffe_id)
+        {
+            if !backend.review_status(now).deployments_allowed() {
+                return Err(SpireRegistrationError::DeploymentBlockedByReview {
+                    kind: EntryKind::Backend,
+                    name: backend.name.as_str().to_owned(),
+                });
+            }
+            let Some(digest) = backend.image_digest else {
+                return Err(SpireRegistrationError::MissingImageDigest {
+                    kind: EntryKind::Backend,
+                    name: backend.name.as_str().to_owned(),
+                });
+            };
+            return Ok(SpireRegistration::for_workload(
+                EntryKind::Backend,
+                backend.name.clone(),
+                backend.spiffe_id.clone(),
+                digest,
+            ));
+        }
+        Err(SpireRegistrationError::UnknownWorkload {
+            spiffe_id: spiffe_id.as_str().to_owned(),
+        })
+    }
+
+    /// Collects all pre-expiry owner alerts due at `now` across agents, backends, and
+    /// `remote_saas_mcp` entries (`MED-022`).
+    #[must_use]
+    pub fn review_alerts(&self, now: UnixMillis) -> Vec<(BackendName, ReviewAlert)> {
+        let mut alerts = Vec::new();
+        for agent in &self.file.agents {
+            if let Some(review) = &agent.review {
+                for alert in review.alerts_due(now) {
+                    alerts.push((agent.name.clone(), alert));
+                }
+            }
+        }
+        for backend in &self.file.backends {
+            if let Some(review) = &backend.review {
+                for alert in review.alerts_due(now) {
+                    alerts.push((backend.name.clone(), alert));
+                }
+            }
+        }
+        for remote in &self.file.remote_saas_mcp {
+            if let Some(review) = &remote.review {
+                for alert in review.alerts_due(now) {
+                    alerts.push((remote.name.clone(), alert));
+                }
+            }
+        }
+        alerts
     }
 
     /// The tool `tool` of `backend`, as the reviewers approved it.
@@ -408,6 +585,11 @@ impl Registry {
         match self.entry_by_resource(resource) {
             Some(Audience::Agent(_)) | None => true,
             Some(Audience::Backend(backend)) => backend.agentic(),
+            // Third-party SaaS MCP servers execute outside the cluster trust
+            // boundary and may invoke upstream models/agents; fail closed by
+            // charging a delegation hop (consistent with `BackendEntry::agentic`
+            // defaulting to `true`).
+            Some(Audience::RemoteSaasMcp(_)) => true,
         }
     }
 

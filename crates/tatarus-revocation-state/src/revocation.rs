@@ -1,12 +1,12 @@
 //! Signed local revocation statements and the gateway freshness ladder.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tatarus_crypto::{PublicKey, SigningKey};
 
@@ -21,11 +21,74 @@ pub use tatarus_revocation::{Freshness, Operation, RevocationView};
 const RECORD_DOMAIN: &str = "nexus-tatarusgate/revocation-entry/v1";
 const HEARTBEAT_DOMAIN: &str = "nexus-tatarusgate/revocation-heartbeat/v1";
 const ACK_DOMAIN: &str = "nexus-tatarusgate/revocation-ack/v1";
-const MAX_ENTRIES: usize = 10_000;
+/// Maximum total signed revocation records retained in one local journal.
+pub const MAX_ENTRIES: usize = 10_000;
+/// Default journal slots reserved exclusively for manual operator kills (V22).
+pub const DEFAULT_OPERATOR_RESERVE: usize = 2_000;
+/// Default per-tenant cap on automated revocation entries (V22).
+pub const DEFAULT_PER_TENANT_AUTOMATED_CAP: usize = 1_000;
 const MAX_CLOCK_SKEW_MS: u64 = 500;
 
 /// Maximum number of signed records returned by one pull.
 pub const PULL_PAGE_ENTRIES: usize = 64;
+
+/// Admission capacity policy separating manual operator kills from automated tenant bursts (V22).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuthorityCapacity {
+    /// Maximum total entries the journal may hold (`1..=MAX_ENTRIES`).
+    pub max_entries: usize,
+    /// Entries reserved exclusively for [`KillOrigin::Operator`] kills (`<= max_entries`).
+    pub operator_reserve: usize,
+    /// Maximum [`KillOrigin::Automated`] entries any single tenant may occupy.
+    pub per_tenant_automated_cap: usize,
+}
+
+impl AuthorityCapacity {
+    /// Production default capacity: 10,000 total, 2,000 operator-reserved, 1,000 per-tenant automated cap.
+    pub const DEFAULT: Self = Self {
+        max_entries: MAX_ENTRIES,
+        operator_reserve: DEFAULT_OPERATOR_RESERVE,
+        per_tenant_automated_cap: DEFAULT_PER_TENANT_AUTOMATED_CAP,
+    };
+
+    /// Validate and build a custom capacity policy.
+    pub fn new(
+        max_entries: usize,
+        operator_reserve: usize,
+        per_tenant_automated_cap: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=MAX_ENTRIES).contains(&max_entries),
+            "max_entries must be within 1..={MAX_ENTRIES}"
+        );
+        ensure!(
+            operator_reserve <= max_entries,
+            "operator_reserve cannot exceed max_entries"
+        );
+        let automated_pool = max_entries.saturating_sub(operator_reserve);
+        ensure!(
+            per_tenant_automated_cap <= automated_pool,
+            "per_tenant_automated_cap cannot exceed automated pool capacity"
+        );
+        Ok(Self {
+            max_entries,
+            operator_reserve,
+            per_tenant_automated_cap,
+        })
+    }
+
+    /// Maximum combined entries available to [`KillOrigin::Automated`] writes across all tenants.
+    #[must_use]
+    pub const fn automated_pool_limit(self) -> usize {
+        self.max_entries.saturating_sub(self.operator_reserve)
+    }
+}
+
+impl Default for AuthorityCapacity {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// Resume a pull from a verified journal head and bind its freshness proof
 /// to a challenge generated for this request.
@@ -60,6 +123,21 @@ pub enum PullEnd {
     /// Pull again from the last record of this page.
     More,
     /// A freshness statement for the final head and this pull's challenge.
+    Heartbeat(Heartbeat),
+}
+
+/// One signed journal record or freshness statement on a subscription.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(
+    tag = "type",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum StreamEvent {
+    /// The next contiguous journal record.
+    Entry(Record<Kill>),
+    /// A freshness statement for the verified end of the journal.
     Heartbeat(Heartbeat),
 }
 
@@ -109,23 +187,135 @@ impl Selector {
     }
 }
 
+/// Write origin class governing journal admission quotas (V22).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillOrigin {
+    /// Manual operator kill drawing from the full journal including the reserved operator pool.
+    #[default]
+    Operator,
+    /// Automated IdP or tenant-triggered revocation subject to shared-pool and per-tenant caps.
+    Automated,
+}
+
+impl KillOrigin {
+    const fn is_operator(&self) -> bool {
+        matches!(self, Self::Operator)
+    }
+}
+
 /// Revocation statement committed by the local authority.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Kill {
     /// Identity covered by the revocation.
     pub selector: Selector,
-    /// Operator identifier recorded with the statement.
+    /// Operator or issuer identifier recorded with the statement.
     pub owner: String,
-    /// Stable operator-supplied reason.
+    /// Stable operator- or issuer-supplied reason.
     pub reason_code: String,
+    /// Write origin class governing journal admission quotas (V22).
+    /// Omitted on the wire when [`KillOrigin::Operator`] to preserve canonical compatibility.
+    #[serde(default, skip_serializing_if = "KillOrigin::is_operator")]
+    pub origin: KillOrigin,
+    /// Optional session-ending cutoff timestamp in Unix milliseconds (V23).
+    ///
+    /// - `None`: persistent revocation (account deactivation or manual operator kill;
+    ///   blocks all calls regardless of tree start time until explicitly lifted).
+    /// - `Some(cutoff_unix_ms)`: session-ending IdP cutoff (`Kind::User` only); blocks
+    ///   trees/tokens started at or before `cutoff_unix_ms` (or with unverified start time)
+    ///   while allowing freshly authenticated sessions started strictly after `cutoff_unix_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cutoff_unix_ms: Option<u64>,
 }
 
 impl Kill {
+    /// Construct a persistent manual operator kill.
+    #[must_use]
+    pub fn operator(
+        selector: Selector,
+        owner: impl Into<String>,
+        reason_code: impl Into<String>,
+    ) -> Self {
+        Self {
+            selector,
+            owner: owner.into(),
+            reason_code: reason_code.into(),
+            origin: KillOrigin::Operator,
+            session_cutoff_unix_ms: None,
+        }
+    }
+
+    /// Construct a persistent automated kill (e.g., IdP account deactivation).
+    #[must_use]
+    pub fn automated(
+        selector: Selector,
+        owner: impl Into<String>,
+        reason_code: impl Into<String>,
+    ) -> Self {
+        Self {
+            selector,
+            owner: owner.into(),
+            reason_code: reason_code.into(),
+            origin: KillOrigin::Automated,
+            session_cutoff_unix_ms: None,
+        }
+    }
+
+    /// Construct an automated session-cutoff revocation for a user (V23).
+    #[must_use]
+    pub fn session_cutoff(
+        tenant: impl Into<String>,
+        user: impl Into<String>,
+        owner: impl Into<String>,
+        reason_code: impl Into<String>,
+        cutoff_unix_ms: u64,
+    ) -> Self {
+        Self {
+            selector: Selector {
+                tenant: tenant.into(),
+                kind: Kind::User,
+                value: user.into(),
+            },
+            owner: owner.into(),
+            reason_code: reason_code.into(),
+            origin: KillOrigin::Automated,
+            session_cutoff_unix_ms: Some(cutoff_unix_ms),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         self.selector.validate()?;
         validate_id(&self.owner)?;
-        validate_id(&self.reason_code)
+        validate_id(&self.reason_code)?;
+        if let Some(cutoff) = self.session_cutoff_unix_ms {
+            ensure!(
+                self.selector.kind == Kind::User,
+                "session cutoff is only valid for user selectors"
+            );
+            ensure!(
+                (1..=MAX_SAFE_INTEGER).contains(&cutoff),
+                "invalid session cutoff timestamp"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn record_covers_request(committed: &Kill, requested: &Kill) -> bool {
+    if committed.selector != requested.selector {
+        return false;
+    }
+    match (
+        committed.session_cutoff_unix_ms,
+        requested.session_cutoff_unix_ms,
+    ) {
+        // A persistent kill is strictly stronger than any persistent or cutoff request.
+        (None, _) => true,
+        // A session cutoff never satisfies a persistent-kill request.
+        (Some(_), None) => false,
+        // A newer or equal cutoff covers an older or equal cutoff request.
+        (Some(committed_cutoff), Some(requested_cutoff)) => committed_cutoff >= requested_cutoff,
     }
 }
 
@@ -191,7 +381,7 @@ impl KillAcknowledgment {
         ensure!(
             self.body.committed_sequence == self.record.body.sequence
                 && self.body.committed_hash == self.record.hash
-                && self.record.body.payload.selector == request.kill.selector,
+                && record_covers_request(&self.record.body.payload, &request.kill),
             "revocation acknowledgment does not match the commit"
         );
         self.record.body.payload.validate()?;
@@ -231,13 +421,28 @@ pub fn unix_ms() -> Result<u64> {
         .try_into()?)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EffectiveKill {
+    Persistent,
+    SessionCutoff(u64),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SelectorState {
+    effective: EffectiveKill,
+    record_index: usize,
+}
+
 /// Single writer that replays, persists and signs the local revocation list.
 pub struct Authority {
     cluster: String,
     journal: Journal<Kill>,
     freshness_key: SigningKey,
+    capacity: AuthorityCapacity,
     entries: Vec<Record<Kill>>,
-    revoked: HashSet<Selector>,
+    revoked: HashMap<Selector, SelectorState>,
+    automated_total: usize,
+    automated_by_tenant: HashMap<String, usize>,
 }
 
 /// Result of a verified repair of the local revocation journal.
@@ -249,12 +454,34 @@ pub struct RepairReport {
     pub removed_bytes: u64,
 }
 
-fn verify_distinct_kill(record: &Record<Kill>, revoked: &mut HashSet<Selector>) -> Result<()> {
-    record.body.payload.validate()?;
-    ensure!(
-        revoked.insert(record.body.payload.selector.clone()),
-        "duplicate kill in journal"
-    );
+fn next_effective_kill(existing: Option<EffectiveKill>, payload: &Kill) -> Result<EffectiveKill> {
+    payload.validate()?;
+    let incoming = match payload.session_cutoff_unix_ms {
+        None => EffectiveKill::Persistent,
+        Some(cutoff) => EffectiveKill::SessionCutoff(cutoff),
+    };
+    match (existing, incoming) {
+        (None, next) => Ok(next),
+        (Some(EffectiveKill::Persistent), _) => {
+            bail!("duplicate or downgrade kill for persistent selector in journal")
+        }
+        (Some(EffectiveKill::SessionCutoff(_)), EffectiveKill::Persistent) => {
+            Ok(EffectiveKill::Persistent)
+        }
+        (Some(EffectiveKill::SessionCutoff(prev)), EffectiveKill::SessionCutoff(next)) => {
+            ensure!(next > prev, "non-increasing session cutoff in journal");
+            Ok(EffectiveKill::SessionCutoff(next))
+        }
+    }
+}
+
+fn verify_kill_transition(
+    record: &Record<Kill>,
+    revoked: &mut HashMap<Selector, EffectiveKill>,
+) -> Result<()> {
+    let existing = revoked.get(&record.body.payload.selector).copied();
+    let next = next_effective_kill(existing, &record.body.payload)?;
+    revoked.insert(record.body.payload.selector.clone(), next);
     Ok(())
 }
 
@@ -302,7 +529,7 @@ impl Authority {
         key: &PublicKey,
         checkpoint: &Head,
     ) -> Result<RepairReport> {
-        let mut revoked = HashSet::new();
+        let mut revoked = HashMap::new();
         let (head, removed_bytes) = repair_torn_tail(
             path,
             RECORD_DOMAIN,
@@ -310,7 +537,7 @@ impl Authority {
             key,
             MAX_ENTRIES,
             checkpoint,
-            |record| verify_distinct_kill(&record, &mut revoked),
+            |record| verify_kill_transition(&record, &mut revoked),
         )?;
         Ok(RepairReport {
             head,
@@ -318,14 +545,21 @@ impl Authority {
         })
     }
 
-    /// Open an initialized journal using distinct entry and freshness keys.
+    /// Open an initialized journal using distinct entry and freshness keys and default V22 capacity.
     pub fn open(
         path: &Path,
         cluster: &str,
         entry_key: SigningKey,
         freshness_key: SigningKey,
     ) -> Result<Self> {
-        Self::open_with_checkpoint(path, cluster, entry_key, freshness_key, None)
+        Self::open_with_checkpoint_and_capacity(
+            path,
+            cluster,
+            entry_key,
+            freshness_key,
+            None,
+            AuthorityCapacity::DEFAULT,
+        )
     }
 
     /// Verify the journal includes an independently trusted head before serving.
@@ -337,24 +571,68 @@ impl Authority {
         freshness_key: SigningKey,
         checkpoint: Option<&Head>,
     ) -> Result<Self> {
+        Self::open_with_checkpoint_and_capacity(
+            path,
+            cluster,
+            entry_key,
+            freshness_key,
+            checkpoint,
+            AuthorityCapacity::DEFAULT,
+        )
+    }
+
+    /// Open an initialized journal with explicit V22 admission capacity bounds.
+    pub fn open_with_checkpoint_and_capacity(
+        path: &Path,
+        cluster: &str,
+        entry_key: SigningKey,
+        freshness_key: SigningKey,
+        checkpoint: Option<&Head>,
+        capacity: AuthorityCapacity,
+    ) -> Result<Self> {
+        let capacity = AuthorityCapacity::new(
+            capacity.max_entries,
+            capacity.operator_reserve,
+            capacity.per_tenant_automated_cap,
+        )?;
         require_distinct_keys(&entry_key.public_key(), &freshness_key.public_key())?;
         if let Some(checkpoint) = checkpoint {
             ensure!(
-                checkpoint.is_checkpoint(MAX_ENTRIES),
+                checkpoint.is_checkpoint(capacity.max_entries),
                 "invalid revocation checkpoint"
             );
         }
         let mut entries = Vec::new();
-        let mut revoked = HashSet::new();
+        let mut revoked: HashMap<Selector, SelectorState> = HashMap::new();
+        let mut automated_total: usize = 0;
+        let mut automated_by_tenant: HashMap<String, usize> = HashMap::new();
         let journal = Journal::open(
             path,
             RECORD_DOMAIN,
             cluster,
             entry_key,
-            MAX_ENTRIES,
+            capacity.max_entries,
             false,
             |record: Record<Kill>| {
-                verify_distinct_kill(&record, &mut revoked)?;
+                let existing = revoked
+                    .get(&record.body.payload.selector)
+                    .map(|state| state.effective);
+                let next = next_effective_kill(existing, &record.body.payload)?;
+                let record_index = entries.len();
+                if record.body.payload.origin == KillOrigin::Automated {
+                    automated_total = automated_total.saturating_add(1);
+                    let count = automated_by_tenant
+                        .entry(record.body.payload.selector.tenant.clone())
+                        .or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+                revoked.insert(
+                    record.body.payload.selector.clone(),
+                    SelectorState {
+                        effective: next,
+                        record_index,
+                    },
+                );
                 entries.push(record);
                 Ok(())
             },
@@ -369,12 +647,72 @@ impl Authority {
             cluster: cluster.into(),
             journal,
             freshness_key,
+            capacity,
             entries,
             revoked,
+            automated_total,
+            automated_by_tenant,
         })
     }
 
-    /// Returns the existing commit for repeated submission of the same selector.
+    /// Return the configured V22 capacity policy for this authority.
+    #[must_use]
+    pub const fn capacity(&self) -> AuthorityCapacity {
+        self.capacity
+    }
+
+    /// Return remaining journal slots available to [`KillOrigin::Operator`] kills.
+    #[must_use]
+    pub fn remaining_operator_slots(&self) -> usize {
+        self.capacity.max_entries.saturating_sub(self.entries.len())
+    }
+
+    /// Return remaining automated slots available to `tenant` under V22 pool and per-tenant caps.
+    #[must_use]
+    pub fn remaining_automated_slots_for_tenant(&self, tenant: &str) -> usize {
+        let total_remaining = self.capacity.max_entries.saturating_sub(self.entries.len());
+        let pool_remaining = self
+            .capacity
+            .automated_pool_limit()
+            .saturating_sub(self.automated_total);
+        let tenant_used = self.automated_by_tenant.get(tenant).copied().unwrap_or(0);
+        let tenant_remaining = self
+            .capacity
+            .per_tenant_automated_cap
+            .saturating_sub(tenant_used);
+        total_remaining.min(pool_remaining).min(tenant_remaining)
+    }
+
+    fn check_admission(&self, kill: &Kill) -> Result<()> {
+        ensure!(
+            self.entries.len() < self.capacity.max_entries,
+            "revocation journal capacity exhausted"
+        );
+        match kill.origin {
+            KillOrigin::Operator => Ok(()),
+            KillOrigin::Automated => {
+                ensure!(
+                    self.automated_total < self.capacity.automated_pool_limit(),
+                    "automated revocation pool exhausted; remaining capacity reserved for operator kills"
+                );
+                let tenant_used = self
+                    .automated_by_tenant
+                    .get(&kill.selector.tenant)
+                    .copied()
+                    .unwrap_or(0);
+                ensure!(
+                    tenant_used < self.capacity.per_tenant_automated_cap,
+                    "per-tenant automated revocation capacity exhausted"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Commit a revocation statement, enforcing V22 quotas and V23 monotonic cutoff rules.
+    ///
+    /// Returns the existing commit idempotently when the selector is already persistently
+    /// revoked or already covered by an equal or newer session cutoff.
     pub fn kill(&mut self, kill: Kill) -> Result<Record<Kill>> {
         self.commit_entry(kill, false).map(|(record, _)| record)
     }
@@ -382,17 +720,45 @@ impl Authority {
     fn commit_entry(&mut self, kill: Kill, measure: bool) -> Result<(Record<Kill>, Option<u64>)> {
         kill.validate()?;
         self.journal.require_healthy()?;
-        if self.revoked.contains(&kill.selector) {
-            return self
-                .entries
-                .iter()
-                .find(|record| record.body.payload.selector == kill.selector)
-                .cloned()
-                .map(|record| (record, None))
-                .ok_or_else(|| anyhow::anyhow!("revocation index mismatch"));
+        if let Some(&state) = self.revoked.get(&kill.selector) {
+            let already_covered = match (state.effective, kill.session_cutoff_unix_ms) {
+                // Never downgrade a persistent revocation to a session cutoff or re-emit it.
+                (EffectiveKill::Persistent, _) => true,
+                (EffectiveKill::SessionCutoff(existing), Some(requested)) => requested <= existing,
+                // Strictly advancing cutoff or upgrading to persistent appends a new record.
+                (EffectiveKill::SessionCutoff(_), None) => false,
+            };
+            if already_covered {
+                return self
+                    .entries
+                    .get(state.record_index)
+                    .cloned()
+                    .map(|record| (record, None))
+                    .ok_or_else(|| anyhow::anyhow!("revocation index mismatch"));
+            }
         }
+        self.check_admission(&kill)?;
+        let next_effective = match kill.session_cutoff_unix_ms {
+            None => EffectiveKill::Persistent,
+            Some(cutoff) => EffectiveKill::SessionCutoff(cutoff),
+        };
         let (record, committed_at) = self.journal.append_with_timing(kill, measure)?;
-        self.revoked.insert(record.body.payload.selector.clone());
+        let record_index = self.entries.len();
+        if record.body.payload.origin == KillOrigin::Automated {
+            self.automated_total = self.automated_total.saturating_add(1);
+            let count = self
+                .automated_by_tenant
+                .entry(record.body.payload.selector.tenant.clone())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        self.revoked.insert(
+            record.body.payload.selector.clone(),
+            SelectorState {
+                effective: next_effective,
+                record_index,
+            },
+        );
         self.entries.push(record.clone());
         Ok((record, committed_at))
     }
@@ -454,6 +820,28 @@ impl Authority {
             "subscriber cursor is ahead of the journal"
         );
         Ok(self.entries.get(offset))
+    }
+
+    /// Copy the next subscription event and its heartbeat time. The caller
+    /// validates the initial cursor with [`Self::can_resume`] before streaming.
+    /// `None` means the subscriber is caught up and the clock has not advanced
+    /// past its last heartbeat. A journal record preserves that prior time.
+    pub fn stream_event_after(
+        &self,
+        cursor: u64,
+        last_heartbeat_ms: u64,
+    ) -> Result<Option<(StreamEvent, u64)>> {
+        if let Some(record) = self.entry_after(cursor)? {
+            return Ok(Some((
+                StreamEvent::Entry(record.clone()),
+                last_heartbeat_ms,
+            )));
+        }
+        let now = unix_ms()?;
+        if now <= last_heartbeat_ms {
+            return Ok(None);
+        }
+        Ok(Some((StreamEvent::Heartbeat(self.heartbeat(now)?), now)))
     }
 
     /// Copy the next bounded page and, at the end of the journal, sign its
@@ -537,7 +925,7 @@ pub struct Replica {
     freshness_key: PublicKey,
     head: Head,
     history: Vec<String>,
-    revoked: HashSet<Selector>,
+    revoked: HashMap<Selector, EffectiveKill>,
     last_signed_time: u64,
     accepted: Option<AcceptedHeartbeat>,
     pending_checkpoint: Option<Head>,
@@ -570,7 +958,7 @@ impl Replica {
             freshness_key,
             head: Head::default(),
             history: Vec::new(),
-            revoked: HashSet::new(),
+            revoked: HashMap::new(),
             last_signed_time: 0,
             accepted: None,
             pending_checkpoint: checkpoint,
@@ -604,13 +992,13 @@ impl Replica {
     /// Authenticate and apply the next contiguous kill record.
     pub fn apply_entry(&mut self, record: &Record<Kill>) -> Result<()> {
         self.accepted = None;
-        record.body.payload.validate()?;
         ensure!(
-            self.revoked.len() < MAX_ENTRIES,
+            self.history.len() < MAX_ENTRIES,
             "replica record limit reached"
         );
         let selector = &record.body.payload.selector;
-        ensure!(!self.revoked.contains(selector), "duplicate kill");
+        let next_effective =
+            next_effective_kill(self.revoked.get(selector).copied(), &record.body.payload)?;
         let mut next = self.head.clone();
         next.advance(record, RECORD_DOMAIN, &self.cluster, &self.entry_key)?;
         if let Some(checkpoint) = &self.pending_checkpoint
@@ -624,7 +1012,7 @@ impl Replica {
         }
         self.head = next;
         self.history.push(record.hash.clone());
-        self.revoked.insert(selector.clone());
+        self.revoked.insert(selector.clone(), next_effective);
         Ok(())
     }
 
@@ -709,7 +1097,7 @@ impl Replica {
         tree_started_unix_ms: Option<u64>,
         now: Instant,
     ) -> Result<RevocationView, Block> {
-        let listed = self.listed(selectors)?;
+        let listed = self.listed_at(selectors, tree_started_unix_ms)?;
         let freshness = self.freshness(now);
         let tree_predates_heartbeat = freshness != Freshness::Unverified
             && self
@@ -724,14 +1112,35 @@ impl Replica {
         })
     }
 
-    fn listed(&self, selectors: &[Selector]) -> Result<bool, Block> {
+    fn effective_match(effective: EffectiveKill, tree_started_unix_ms: Option<u64>) -> bool {
+        match effective {
+            EffectiveKill::Persistent => true,
+            // V23: fail closed if tree start time is absent, zero, or at/before cutoff.
+            EffectiveKill::SessionCutoff(cutoff) => {
+                tree_started_unix_ms.is_none_or(|start| start == 0 || start <= cutoff)
+            }
+        }
+    }
+
+    fn listed_at(
+        &self,
+        selectors: &[Selector],
+        tree_started_unix_ms: Option<u64>,
+    ) -> Result<bool, Block> {
         if selectors.iter().any(|selector| {
-            self.revoked.contains(selector)
-                || self.revoked.contains(&Selector {
+            let direct_revoked = self
+                .revoked
+                .get(selector)
+                .is_some_and(|&eff| Self::effective_match(eff, tree_started_unix_ms));
+            let tenant_revoked = self
+                .revoked
+                .get(&Selector {
                     tenant: selector.tenant.clone(),
                     kind: Kind::Tenant,
                     value: selector.tenant.clone(),
                 })
+                .is_some_and(|&eff| Self::effective_match(eff, tree_started_unix_ms));
+            direct_revoked || tenant_revoked
         }) {
             return Ok(true);
         }
@@ -746,6 +1155,10 @@ impl Replica {
     }
 
     /// Success only passes this revocation gate. It grants no application permission.
+    ///
+    /// Fails closed on any session-cutoff kill ([`Kill::session_cutoff_unix_ms`]) because no
+    /// verified tree start time is provided; callers with a verified tree start timestamp should
+    /// call [`Self::check_with_tree_start`] or [`Self::view`].
     pub fn check(
         &self,
         selectors: &[Selector],
@@ -753,7 +1166,23 @@ impl Replica {
         live_tree: bool,
         now: Instant,
     ) -> Result<(), Block> {
-        if self.listed(selectors)? {
+        self.check_with_tree_start(selectors, None, operation, live_tree, now)
+    }
+
+    /// Evaluate the revocation gate with an authenticated tree/token start timestamp (V23).
+    ///
+    /// Persistent kills always return [`Block::Revoked`]. Session-cutoff kills return
+    /// [`Block::Revoked`] whenever `tree_started_unix_ms` is `None`, `0`, or `<= cutoff`,
+    /// while permitting freshly authenticated sessions started strictly after `cutoff`.
+    pub fn check_with_tree_start(
+        &self,
+        selectors: &[Selector],
+        tree_started_unix_ms: Option<u64>,
+        operation: Operation,
+        live_tree: bool,
+        now: Instant,
+    ) -> Result<(), Block> {
+        if self.listed_at(selectors, tree_started_unix_ms)? {
             return Err(Block::Revoked);
         }
         if self.freshness(now).permits(operation, live_tree) {

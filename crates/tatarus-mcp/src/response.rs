@@ -415,10 +415,23 @@ impl Collector<'_> {
         }
         if let Some(method) = object.remove("method") {
             // A request or a notification from the server. Its content is
-            // not read: only the method is counted.
+            // not read: only the method is counted. Its shape is still held
+            // to a request's: a frame that also carries `result` or `error`
+            // would be dropped here as a request while a laxer reader of
+            // the same stream took it for the response, so the gateway
+            // would let through a response it never inspected.
             let Value::String(method) = method else {
                 return Err(ResponseError::BadMethod);
             };
+            for (name, _) in &object {
+                match name {
+                    "jsonrpc" | "id" | "params" => {}
+                    _ => return Err(ResponseError::UnknownMember),
+                }
+            }
+            if let Some(id) = object.get("id") {
+                RequestId::from_value(id).map_err(|_| ResponseError::BadId)?;
+            }
             self.dropped.record(&method);
             return Ok(());
         }
@@ -788,6 +801,45 @@ mod tests {
     fn an_event_of_another_type_is_refused() {
         let stream = format!("event: other\ndata: {RESULT}\n\n");
         assert_eq!(read(SSE, &stream).unwrap_err(), ResponseError::NotAnObject);
+    }
+
+    #[test]
+    fn a_server_request_that_also_carries_a_response_is_refused() {
+        // A frame is dropped as a server request only if it is shaped like
+        // one; otherwise a laxer reader could take it for the response the
+        // gateway never inspected.
+        let cases = [
+            (
+                r#"{"jsonrpc":"2.0","id":3,"method":"x","result":{"content":[]}}"#,
+                ResponseError::UnknownMember,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":3,"method":"x","error":{"code":1,"message":"x"}}"#,
+                ResponseError::UnknownMember,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"notifications/message","extra":1}"#,
+                ResponseError::UnknownMember,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":null,"method":"roots/list"}"#,
+                ResponseError::BadId,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":{},"method":"roots/list"}"#,
+                ResponseError::BadId,
+            ),
+        ];
+        for (frame, expected) in cases {
+            let stream = format!("data: {frame}\n\ndata: {RESULT}\n\n");
+            assert_eq!(read(SSE, &stream).unwrap_err(), expected, "{frame}");
+        }
+        // A well-formed request with params and an id is still dropped.
+        let stream = format!(
+            "data: {}\n\ndata: {RESULT}\n\n",
+            r#"{"jsonrpc":"2.0","id":"s-1","method":"roots/list","params":{}}"#
+        );
+        assert!(read(SSE, &stream).is_ok());
     }
 
     #[test]

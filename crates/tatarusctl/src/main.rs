@@ -6,6 +6,8 @@
     reason = "the CLI emits command results on stdout and operator diagnostics on stderr"
 )]
 
+mod network;
+mod policy;
 mod transport;
 mod watch;
 
@@ -63,7 +65,7 @@ enum Command {
         #[arg(long)]
         checkpoint: PathBuf,
     },
-    /// Start the single-host revocation authority on private Unix sockets.
+    /// Start the revocation authority with a private Unix operator socket.
     Serve {
         #[arg(long)]
         dir: PathBuf,
@@ -80,6 +82,9 @@ enum Command {
         /// Require replay to include this independently retained JSON head.
         #[arg(long)]
         checkpoint: Option<PathBuf>,
+        /// Enable the optional read-only mTLS listener using a signed reader policy.
+        #[arg(long)]
+        network_config: Option<PathBuf>,
         /// Emit local monotonic timestamps for newly durable kill commits.
         #[arg(long)]
         drill_timing: bool,
@@ -102,8 +107,11 @@ enum Command {
     },
     /// Watch push and pull feeds for a synthetic transaction's revocation state.
     Watch {
-        #[arg(long)]
-        dir: PathBuf,
+        #[arg(long, required_unless_present = "network_config")]
+        dir: Option<PathBuf>,
+        /// Watch a pinned mTLS authority using a workload SVID.
+        #[arg(long, conflicts_with = "dir")]
+        network_config: Option<PathBuf>,
         #[arg(long)]
         cluster: String,
         /// Pinned public key for revocation entries.
@@ -162,6 +170,11 @@ enum Command {
         #[arg(long)]
         expected_head: Option<PathBuf>,
     },
+    /// Policy bundle administration commands (`rollback`, `verify`).
+    Policy {
+        #[command(subcommand)]
+        action: policy::PolicyCommand,
+    },
 }
 
 #[derive(Clone, clap::Args)]
@@ -206,7 +219,7 @@ impl From<SelectorArgs> for Selector {
     }
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -217,7 +230,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn signing_key(path: &Path) -> Result<SigningKey> {
+pub(crate) fn signing_key(path: &Path) -> Result<SigningKey> {
     let mut file = local_file::open_trusted_read(path)?;
     let metadata = file.metadata()?;
     ensure!(
@@ -309,6 +322,7 @@ async fn main() -> Result<()> {
             key,
             freshness_key,
             checkpoint,
+            network_config,
             drill_timing,
         } => {
             let checkpoint: Option<Head> =
@@ -320,7 +334,14 @@ async fn main() -> Result<()> {
                 signing_key(&freshness_key).context("load freshness signing key")?,
                 checkpoint.as_ref(),
             )?;
-            transport::serve(&dir, authority, drill_timing).await?;
+            transport::serve(
+                &dir,
+                authority,
+                drill_timing,
+                network_config.as_deref(),
+                &cluster,
+            )
+            .await?;
         }
         Command::Kill {
             dir,
@@ -338,11 +359,7 @@ async fn main() -> Result<()> {
                     .as_bytes()
                     .try_into()
                     .context("invalid Ed25519 key length")?,
-                kill: Kill {
-                    selector: selector.into(),
-                    owner,
-                    reason_code,
-                },
+                kill: Kill::operator(selector.into(), owner, reason_code),
                 challenge,
             };
             let mut io = BufReader::new(transport::connect(&dir, Endpoint::Operator).await?);
@@ -355,6 +372,7 @@ async fn main() -> Result<()> {
         }
         Command::Watch {
             dir,
+            network_config,
             cluster,
             key,
             freshness_key,
@@ -363,8 +381,17 @@ async fn main() -> Result<()> {
             drill_timing,
         } => {
             let checkpoint = checkpoint.as_deref().map(read_checkpoint).transpose()?;
+            let client = match network_config.as_deref() {
+                Some(config) => Some(network::client(config).await?),
+                None => None,
+            };
+            let source = match (dir.as_deref(), client.as_ref()) {
+                (Some(dir), None) => watch::Source::Unix(dir),
+                (None, Some(client)) => watch::Source::Network(client),
+                _ => bail!("choose one revocation authority transport"),
+            };
             watch::run(
-                &dir,
+                source,
                 &cluster,
                 verifying_key(&key)?,
                 verifying_key(&freshness_key).context("load freshness verification key")?,
@@ -425,6 +452,7 @@ async fn main() -> Result<()> {
             let head = receipt::verify(&spool, &node, &verifying_key(&key)?, expected.as_ref())?;
             println!("{}", serde_json::to_string(&head)?);
         }
+        Command::Policy { action } => policy::run(action)?,
     }
     Ok(())
 }

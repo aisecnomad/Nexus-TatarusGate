@@ -1,0 +1,20 @@
+[package]
+name = "tatarus-relationship"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "OpenFGA/ReBAC relationship and task-scope adapter for Nexus TatarusGate."
+
+[lints]
+workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

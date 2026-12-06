@@ -1,0 +1,29 @@
+//! Phase 1 identity-provider and cloud STS federation adapters (`RMP-032`, `RMP-034`).
+//!
+//! Converts cryptographically verified external credentials from Microsoft Entra
+//! ID (including Entra Agent ID & On-Behalf-Of), Okta / Ping, Keycloak, AWS STS,
+//! and Google Cloud STS into a normalized, tenant-isolated [`FederatedIdentity`]
+//! and [`ExchangeBootstrap`] ready for the Token Service's RFC 8693 exchange.
+//!
+//! # Security invariants
+//! - **Zero ambient trust:** the caller selects a configured [`ProviderKind`]
+//!   explicitly; keys are looked up strictly by pinned `(provider, kid)` and
+//!   verified via [`tatarus_crypto::jws::verify_compact_pinned`].
+//! - **Strict flow separation:** two-legged (app / agent / workload) tokens
+//!   cannot be replayed as three-legged (delegated user) sessions, and every
+//!   three-legged flow requires a non-empty user subject and session binding.
+//! - **Tenant & audience isolation:** Entra `tid`, Okta/Keycloak realm issuer,
+//!   AWS account/role allowlist, and GCP project/pool binding are checked
+//!   fail-closed before returning an [`ExchangeBootstrap`].
+
+pub mod adapters;
+pub mod types;
+
+pub use adapters::{
+    AwsStsAdapter, AwsStsConfig, EntraAdapter, EntraConfig, FederationRouter, GcpStsAdapter,
+    GcpStsConfig, KeycloakAdapter, KeycloakConfig, OktaAdapter, OktaConfig,
+};
+pub use types::{
+    AuthFlow, ExchangeBootstrap, FederatedIdentity, FederationError, MAX_CREDENTIAL_BYTES,
+    MAX_FEDERATED_LIFETIME_SECS, PinnedKeySet, ProviderKind,
+};

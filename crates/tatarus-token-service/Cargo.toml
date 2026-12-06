@@ -1,0 +1,36 @@
+[package]
+name = "tatarus-token-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Phase 1 Token Service and resource-server adapters over tatarus-token: minimal signed entry catalog, revocation & session-cutoff set, state isolation, 15-minute renewal, and SVID-bound high-assurance exchange."
+
+[dependencies]
+http.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-exchange-proof = { path = "../tatarus-exchange-proof", version = "0.1.0" }
+tatarus-net.workspace = true
+tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
+tatarus-token = { path = "../tatarus-token", version = "0.1.0" }
+tatarus-trust.workspace = true
+tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
+
+[dev-dependencies]
+tatarus-devpki.workspace = true
+tokio.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

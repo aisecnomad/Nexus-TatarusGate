@@ -1,0 +1,2387 @@
+//! Publish-time proofs and static lint built on [`tatarus_policy`] (`POL-053`, `POL-060..065`,
+//! `POL-070`, `POL-123`, `POL-136..137`, `RMP-049`).
+//!
+//! No policy bundle may be signed by the Policy Administration Point unless the
+//! proofs in this module hold:
+//! - **Proof 1 (`POL-061`)**: Every team `permit` is confined to that team's own
+//!   principals (`principal.namespace == "<team>"` or `SpiffeId` in `<team>`) and
+//!   resources (`resource.namespace == "<team>"` or a backend owned by `<team>`).
+//! - **Proof 2 (`POL-062`)**: Every request that a previous [`PlatformFloor`]
+//!   denied or held is still denied or held with at least equal strength by the
+//!   new floor, unless two distinct [`tatarus_trust::Role::PolicySigner`] signers
+//!   explicitly list the loosened/removed rule in `floor_exceptions`.
+//! - **Proof 3 (`POL-055`, `POL-056`, `POL-063`, `POL-070`, `POL-123`)**: Every
+//!   forbid guards every optional attribute it reads without `||` bypasses, never
+//!   compares an unqualified `amount` without testing an ISO 4217 `currency` code,
+//!   and pairs financial per-call thresholds with Registry velocity limits.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use cedar_policy::{
+    ActionConstraint, Effect as CedarEffect, Policy, PolicySet, PrincipalConstraint,
+    ResourceConstraint,
+};
+use serde_json::{Map, Value, json};
+use tatarus_core::{
+    ActionClass, ActionClasses, AutonomyLevel, BackendName, Effect, EnforcementMode, KeyCustody,
+    Namespace, Reason, RuleId, SpiffeId, Subject, TaintFlags, TaintView, ToolName, TrustDomain,
+    TrustTier,
+};
+use tatarus_policy::{
+    ANNOTATION_SEMANTICS, ApproverCount, BundleOwner, BundleSource, BundleVersion, CallContext,
+    CodeMode, Decision, DecisionInput, FindingKind, Hold, LoadError, MAX_POLICY_DEPTH,
+    PlatformFloor, PolicyAction, PolicySchema, PolicyStore, Principal, TeamPolicy, Tool,
+    VerifiedApprovals, evaluate, lint,
+};
+use tatarus_registry::BackendEntry;
+
+/// Deepest Cedar JSON AST expression followed by PAP static checks.
+const MAX_AST_DEPTH: usize = 256;
+
+/// Known ISO 4217 3-letter currency codes accepted in currency guards and suffixes (`POL-070`).
+const ISO_4217_CODES: [&str; 36] = [
+    "AED", "ARS", "AUD", "BRL", "CAD", "CHF", "CLP", "CNY", "COP", "CZK", "DKK", "EUR", "GBP",
+    "HKD", "HUF", "IDR", "ILS", "INR", "JPY", "KRW", "MXN", "MYR", "NOK", "NZD", "PEN", "PHP",
+    "PLN", "RON", "SAR", "SEK", "SGD", "THB", "TRY", "TWD", "USD", "ZAR",
+];
+
+/// Optional Registry-backed ownership facts for a team's principals and backends.
+#[derive(Debug, Clone, Default)]
+pub struct TeamInventory {
+    /// Backends owned by each team namespace.
+    pub backends_by_team: BTreeMap<Namespace, BTreeSet<BackendName>>,
+    /// Approved Registry backend entries used to check cumulative velocity limits (`POL-123`)
+    /// and synthesize realistic probe requests.
+    pub backends: Vec<BackendEntry>,
+}
+
+impl TeamInventory {
+    /// Builds a [`TeamInventory`] from approved [`BackendEntry`] items tagged with their owner namespaces.
+    #[must_use]
+    pub fn from_owned_backends(items: impl IntoIterator<Item = (Namespace, BackendEntry)>) -> Self {
+        let mut backends_by_team: BTreeMap<Namespace, BTreeSet<BackendName>> = BTreeMap::new();
+        let mut backends = Vec::new();
+        for (ns, entry) in items {
+            backends_by_team
+                .entry(ns)
+                .or_default()
+                .insert(entry.name.clone());
+            backends.push(entry);
+        }
+        Self {
+            backends_by_team,
+            backends,
+        }
+    }
+
+    fn owns_backend(&self, team: &Namespace, backend: &str) -> bool {
+        BackendName::parse(backend).is_ok_and(|parsed| {
+            self.backends_by_team
+                .get(team)
+                .is_some_and(|set| set.contains(&parsed))
+        })
+    }
+}
+
+/// Which confinement axis a team permit failed to restrict (`POL-061`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinementAxis {
+    /// The permit can match an agent (`principal`) outside the team's namespace.
+    Principal,
+    /// The permit can match a tool (`resource`) outside the team's namespace.
+    Resource,
+}
+
+/// Counterexample showing how an unconfined team permit reaches outside its team (`POL-061`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfinementCounterexample {
+    /// Team namespace whose bundle was checked.
+    pub team: Namespace,
+    /// Offending permit rule identifier.
+    pub rule: RuleId,
+    /// Axis (`Principal` or `Resource`) that was not confined to `team`.
+    pub axis: ConfinementAxis,
+    /// Principal SPIFFE ID used in the counterexample probe.
+    pub probe_principal: SpiffeId,
+    /// Resource namespace used in the counterexample probe.
+    pub probe_resource_namespace: Namespace,
+    /// Resource `<backend>/<tool>` used in the counterexample probe.
+    pub probe_tool: String,
+    /// Whether [`tatarus_policy::evaluate`] itself matched `rule` on the synthesized probe.
+    pub confirmed_by_engine: bool,
+}
+
+/// Summary of a [`Decision`] for counterexamples and shadow diffs, without uncloneable [`tatarus_policy::Permit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutcomeSummary {
+    /// Policy permitted the call under the named sorted permit rules.
+    Allow {
+        /// Matching permit rules.
+        matching_permits: Vec<RuleId>,
+    },
+    /// Policy denied the call with `reason` and optional `deciding_rule`.
+    Deny {
+        /// Stable denial reason.
+        reason: Reason,
+        /// Deciding forbid rule, when a single rule caused the denial.
+        deciding_rule: Option<RuleId>,
+    },
+    /// Policy held the call for human approval on the named rules.
+    RequireApproval {
+        /// Sorted `(rule_id, approver_count, code_mode)` tuples.
+        holds: Vec<(RuleId, ApproverCount, CodeMode)>,
+    },
+}
+
+impl OutcomeSummary {
+    /// Summarizes a [`tatarus_policy::Decision`].
+    #[must_use]
+    pub fn from_decision(decision: &Decision) -> Self {
+        match decision {
+            Decision::Allow(permit) => Self::Allow {
+                matching_permits: permit.rules().to_vec(),
+            },
+            Decision::Deny(denial) => Self::Deny {
+                reason: denial.reason(),
+                deciding_rule: denial.deciding_rule().cloned(),
+            },
+            Decision::RequireApproval(holds) => Self::RequireApproval {
+                holds: holds
+                    .iter()
+                    .map(|h| (h.rule().clone(), h.approver_count(), h.code_mode()))
+                    .collect(),
+            },
+        }
+    }
+}
+
+/// Counterexample showing a request whose floor restriction was loosened (`POL-062`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FloorCounterexample {
+    /// Floor rule in the previous bundle whose restriction was removed or weakened.
+    pub weakened_rule: RuleId,
+    /// Summary of the previous floor's decision on the probe request (or structural witness).
+    pub previous_outcome: OutcomeSummary,
+    /// Summary of the candidate floor's decision on the probe request.
+    pub candidate_outcome: OutcomeSummary,
+    /// Human-readable description of the probe request (`principal -> backend/tool`).
+    pub probe_description: String,
+}
+
+/// Why a bundle failed publish-time verification (`POL-060..064`, `POL-070`, `POL-123`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProofError {
+    /// [`tatarus_policy`] rejected the bundle during load/strict validation (includes `POL-039`, `POL-063`).
+    #[error("engine loader rejected bundle `{owner}`: {error}")]
+    EngineLoad {
+        /// Owner of the bundle (`platform` or team namespace).
+        owner: String,
+        /// Underlying [`tatarus_policy::LoadError`].
+        error: LoadError,
+    },
+    /// Proof 1 (`POL-061`): A team permit is not confined to the team's own principals and resources.
+    #[error(
+        "team `{}` permit `{}` is not confined on {:?} (probe {} -> {})",
+        .0.team,
+        .0.rule,
+        .0.axis,
+        .0.probe_principal,
+        .0.probe_tool
+    )]
+    TeamConfinementViolation(Box<ConfinementCounterexample>),
+    /// Proof 2 (`POL-062`): A floor change removed or loosened a prior deny/hold without a valid two-signer exception.
+    #[error(
+        "candidate floor weakens rule `{}` without a two-signer exception ({})",
+        .0.weakened_rule,
+        .0.probe_description
+    )]
+    FloorMonotonicityViolation(Box<FloorCounterexample>),
+    /// Proof 2 (`POL-062`): Floor exceptions were named without at least two distinct signers.
+    #[error("floor exceptions require at least 2 distinct policy signers; {signer_count} provided")]
+    FloorExceptionNeedsTwoSigners {
+        /// Number of signers provided.
+        signer_count: usize,
+    },
+    /// Proof 2 (`POL-062`): A declared floor exception does not belong to `platform` or did not exist in the prior floor.
+    #[error("declared floor exception `{rule}` is not a rule of the previous platform floor")]
+    UnknownFloorException {
+        /// Invalid exception rule identifier.
+        rule: RuleId,
+    },
+    /// Proof 3 (`POL-056`, `POL-063`): A forbid combines a `has` presence guard with `||`.
+    #[error("forbid rule `{rule}` combines an attribute presence guard (`has`) with `||`")]
+    DisjunctiveGuardInForbid {
+        /// Offending rule identifier.
+        rule: RuleId,
+    },
+    /// `POL-070`: A rule compares an unqualified `amount` attribute without testing an ISO 4217 currency code.
+    #[error(
+        "rule `{rule}` compares unqualified `{attribute}` without testing an ISO 4217 `currency` attribute"
+    )]
+    UnqualifiedAmountWithoutCurrency {
+        /// Offending rule identifier.
+        rule: RuleId,
+        /// Unqualified attribute name.
+        attribute: String,
+    },
+    /// `POL-123`: A rule applies a per-call threshold to a financial tool that has no cumulative velocity limit.
+    #[error(
+        "rule `{rule}` sets a per-call threshold on financial tool `{backend}/{tool}` which has no velocity limit"
+    )]
+    ThresholdWithoutVelocityLimit {
+        /// Offending rule identifier.
+        rule: RuleId,
+        /// Backend name.
+        backend: BackendName,
+        /// Tool name.
+        tool: ToolName,
+    },
+    /// A policy could not be converted to Cedar JSON AST for structural proof inspection.
+    #[error("policy structure could not be inspected: {0}")]
+    UninspectablePolicy(String),
+}
+
+/// Summary of which publish-time proofs ran and passed (`POL-064`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofReport {
+    /// Whether Proof 1 (team confinement) ran and passed for every team bundle.
+    pub team_confinement_proved: bool,
+    /// Whether Proof 2 (floor monotonicity) ran and passed against a prior floor.
+    pub floor_monotonicity_proved: bool,
+    /// Whether Proof 3 (non-skippable guarded forbids + currency/velocity invariants) ran and passed.
+    pub non_skippable_forbids_proved: bool,
+    /// Number of team bundles verified.
+    pub verified_team_count: usize,
+}
+
+/// Static lint finding kinds beyond fatal load/proof errors (`POL-136`, `POL-137`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PapLintKind {
+    /// `POL-136`: The rule's scope/conditions are contradictory so it can never match any request.
+    UnmatchableRule,
+    /// `POL-137`: Every request matched by this `permit` is also matched by `overriding_forbid`.
+    PermitAlwaysOverridden {
+        /// Plain `forbid` rule that covers this permit.
+        overriding_forbid: RuleId,
+    },
+    /// Underlying [`tatarus_policy::lint`] finding.
+    EngineFinding(FindingKind),
+}
+
+/// One static lint report item emitted by [`lint_bundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PapLintFinding {
+    /// Rule identifier when the policy has a valid `@id`.
+    pub rule: Option<RuleId>,
+    /// What lint found.
+    pub kind: PapLintKind,
+}
+
+/// Runs PAP static lint on a Cedar bundle (`POL-136` unmatchable rules, `POL-137` overridden permits,
+/// plus all [`tatarus_policy::lint`] findings).
+#[must_use]
+pub fn lint_bundle(
+    owner: &BundleOwner,
+    source: &BundleSource<'_>,
+    floor_cedar_for_override_check: Option<&str>,
+) -> Vec<PapLintFinding> {
+    let engine_findings = lint(owner, source);
+    let mut out = Vec::new();
+    let mut unmatchable_reported = BTreeSet::new();
+
+    for finding in engine_findings {
+        let rule = match &finding.policy {
+            Some(tatarus_policy::PolicyRef::Rule(r)) => Some(r.clone()),
+            Some(tatarus_policy::PolicyRef::Position(_)) | None => None,
+        };
+        if let FindingKind::ValidationWarning(msg) = &finding.kind
+            && msg.to_ascii_lowercase().contains("impossible")
+            && let Some(r) = &rule
+        {
+            unmatchable_reported.insert(r.clone());
+            out.push(PapLintFinding {
+                rule: Some(r.clone()),
+                kind: PapLintKind::UnmatchableRule,
+            });
+            continue;
+        }
+        out.push(PapLintFinding {
+            rule,
+            kind: PapLintKind::EngineFinding(finding.kind),
+        });
+    }
+
+    let Ok(parsed) = PolicySet::from_str_with_depth_limit(source.policies, MAX_POLICY_DEPTH) else {
+        return out;
+    };
+
+    let mut parsed_policies: Vec<(RuleId, &Policy, Value)> = Vec::new();
+    for policy in parsed.policies() {
+        let Some(raw_id) = policy.annotation("id") else {
+            continue;
+        };
+        let qualified = qualify_id(owner, raw_id);
+        let Ok(rule_id) = RuleId::parse(&qualified) else {
+            continue;
+        };
+        let Ok(json_ast) = policy.to_json() else {
+            continue;
+        };
+        parsed_policies.push((rule_id, policy, json_ast));
+    }
+    parsed_policies.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // POL-136: Contradictory conditions (`when { false }`, `unless { true }`, `x == a && x == b`, `x == a && x != a`, `x > 10 && x < 5`, `e && !e`).
+    for (rule_id, _, json_ast) in &parsed_policies {
+        if !unmatchable_reported.contains(rule_id) && is_contradictory_policy(json_ast) {
+            unmatchable_reported.insert(rule_id.clone());
+            out.push(PapLintFinding {
+                rule: Some(rule_id.clone()),
+                kind: PapLintKind::UnmatchableRule,
+            });
+        }
+    }
+
+    // Collect plain forbids (without `@effect("require_approval")`) from this bundle and optional floor.
+    let mut plain_forbids: Vec<(RuleId, Policy, Value)> = Vec::new();
+    for (rule_id, policy, json_ast) in &parsed_policies {
+        if policy.effect() == CedarEffect::Forbid && policy.annotation("effect").is_none() {
+            plain_forbids.push((rule_id.clone(), (*policy).clone(), json_ast.clone()));
+        }
+    }
+    if let Some(floor_text) = floor_cedar_for_override_check
+        && let Ok(floor_set) = PolicySet::from_str_with_depth_limit(floor_text, MAX_POLICY_DEPTH)
+    {
+        for policy in floor_set.policies() {
+            if policy.effect() == CedarEffect::Forbid
+                && policy.annotation("effect").is_none()
+                && let Some(raw_id) = policy.annotation("id")
+                && let Ok(rule_id) = RuleId::parse(&qualify_id(&BundleOwner::Platform, raw_id))
+                && let Ok(json_ast) = policy.to_json()
+            {
+                plain_forbids.push((rule_id, policy.clone(), json_ast));
+            }
+        }
+    }
+    plain_forbids.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // POL-137: Report every permit completely covered (subsumed) by a plain forbid.
+    for (permit_id, permit_policy, permit_json) in &parsed_policies {
+        if permit_policy.effect() != CedarEffect::Permit {
+            continue;
+        }
+        for (forbid_id, forbid_policy, forbid_json) in &plain_forbids {
+            if policy_subsumes(
+                forbid_policy,
+                forbid_json,
+                permit_policy,
+                permit_json,
+                source.schema,
+            ) {
+                out.push(PapLintFinding {
+                    rule: Some(permit_id.clone()),
+                    kind: PapLintKind::PermitAlwaysOverridden {
+                        overriding_forbid: forbid_id.clone(),
+                    },
+                });
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+/// Proves a standalone team bundle (`POL-061`, `POL-063`, `POL-064`, `POL-070`, `POL-123`).
+///
+/// # Errors
+/// Returns [`ProofError`] if Engine loading fails, if any permit can match outside
+/// `namespace`, or if any forbid/currency/velocity invariant fails.
+pub fn prove_team_bundle(
+    trust_domain: &TrustDomain,
+    namespace: &Namespace,
+    version: BundleVersion,
+    schema: &PolicySchema,
+    team_cedar: &str,
+    inventory: &TeamInventory,
+) -> Result<(TeamPolicy, ProofReport), ProofError> {
+    let source = BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version,
+        schema,
+        policies: team_cedar,
+    };
+    let loaded =
+        TeamPolicy::load(namespace.clone(), &source).map_err(|error| ProofError::EngineLoad {
+            owner: namespace.as_str().to_owned(),
+            error,
+        })?;
+
+    let owner = BundleOwner::Team(namespace.clone());
+    prove_non_skippable_and_value_rules(&owner, team_cedar, inventory)?;
+    prove_team_confinement_internal(
+        trust_domain,
+        namespace,
+        schema,
+        team_cedar,
+        &loaded,
+        inventory,
+    )?;
+
+    Ok((
+        loaded,
+        ProofReport {
+            team_confinement_proved: true,
+            floor_monotonicity_proved: false,
+            non_skippable_forbids_proved: true,
+            verified_team_count: 1,
+        },
+    ))
+}
+
+/// Parameters for proving a platform bundle (`PlatformFloor` + optional team policies).
+pub struct PlatformProofInput<'a> {
+    /// Deployment trust domain.
+    pub trust_domain: &'a TrustDomain,
+    /// Candidate bundle version.
+    pub version: BundleVersion,
+    /// Validated Cedar [`PolicySchema`].
+    pub schema: &'a PolicySchema,
+    /// Candidate platform floor Cedar text.
+    pub floor_cedar: &'a str,
+    /// Team `(Namespace, cedar_text)` entries included in the platform bundle.
+    pub teams: &'a [(Namespace, String)],
+    /// Previous `(floor_cedar, floor_schema)` when proving a floor change (`POL-062`, `POL-064`).
+    pub previous_floor: Option<(&'a str, &'a PolicySchema)>,
+    /// Floor rule exceptions explicitly named in the signed payload (`POL-062`).
+    pub floor_exceptions: &'a [RuleId],
+    /// Number of distinct [`tatarus_trust::Role::PolicySigner`] people co-signing the bundle.
+    pub distinct_signer_count: usize,
+    /// Optional Registry-backed team backend ownership and cumulative limit metadata.
+    pub inventory: &'a TeamInventory,
+    /// Optional recorded [`DecisionInput`] corpus evaluated alongside the synthetic probe set.
+    pub recorded_corpus: &'a [DecisionInput],
+}
+
+/// Proves a platform bundle (`POL-060..064`, `POL-070`, `POL-123`, `RMP-049`) and returns the
+/// verified [`PolicyStore`] + [`ProofReport`].
+///
+/// # Errors
+/// Returns [`ProofError`] if any Engine load, non-skippable forbid, team confinement,
+/// or floor monotonicity check fails.
+pub fn prove_platform_bundle(
+    input: &PlatformProofInput<'_>,
+) -> Result<(PolicyStore, ProofReport), ProofError> {
+    let floor_source = BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version: input.version,
+        schema: input.schema,
+        policies: input.floor_cedar,
+    };
+    let floor = PlatformFloor::load(&floor_source).map_err(|error| ProofError::EngineLoad {
+        owner: RuleId::PLATFORM.to_owned(),
+        error,
+    })?;
+
+    prove_non_skippable_and_value_rules(
+        &BundleOwner::Platform,
+        input.floor_cedar,
+        input.inventory,
+    )?;
+
+    let mut loaded_teams = Vec::with_capacity(input.teams.len());
+    for (namespace, cedar) in input.teams {
+        let (team_policy, _) = prove_team_bundle(
+            input.trust_domain,
+            namespace,
+            input.version,
+            input.schema,
+            cedar,
+            input.inventory,
+        )?;
+        loaded_teams.push(team_policy);
+    }
+
+    let floor_monotonicity_proved = if let Some((prev_cedar, prev_schema)) = input.previous_floor {
+        prove_floor_monotonicity(
+            input.trust_domain,
+            prev_cedar,
+            prev_schema,
+            input.floor_cedar,
+            input.schema,
+            input.floor_exceptions,
+            input.distinct_signer_count,
+            input.recorded_corpus,
+        )?;
+        true
+    } else {
+        if !input.floor_exceptions.is_empty() {
+            let first =
+                input.floor_exceptions.first().cloned().ok_or_else(|| {
+                    ProofError::UninspectablePolicy("empty exceptions".to_owned())
+                })?;
+            return Err(ProofError::UnknownFloorException { rule: first });
+        }
+        false
+    };
+
+    let store = PolicyStore::new(input.trust_domain.clone(), floor, loaded_teams).map_err(|e| {
+        ProofError::UninspectablePolicy(format!("store assembly failed after load: {e}"))
+    })?;
+
+    Ok((
+        store,
+        ProofReport {
+            team_confinement_proved: true,
+            floor_monotonicity_proved,
+            non_skippable_forbids_proved: true,
+            verified_team_count: input.teams.len(),
+        },
+    ))
+}
+
+fn qualify_id(owner: &BundleOwner, raw_id: &str) -> String {
+    if raw_id.contains("::") {
+        raw_id.to_owned()
+    } else {
+        format!("{}::{raw_id}", owner.segment())
+    }
+}
+
+/// Proof 3 (`POL-056`, `POL-063`) + `POL-070` (currency pairing) + `POL-123` (velocity limit pairing).
+fn prove_non_skippable_and_value_rules(
+    owner: &BundleOwner,
+    cedar_text: &str,
+    inventory: &TeamInventory,
+) -> Result<(), ProofError> {
+    let parsed = PolicySet::from_str_with_depth_limit(cedar_text, MAX_POLICY_DEPTH)
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+
+    let mut rules: Vec<(RuleId, &Policy)> = Vec::new();
+    for policy in parsed.policies() {
+        let raw_id = policy
+            .annotation("id")
+            .ok_or_else(|| ProofError::UninspectablePolicy("missing @id".to_owned()))?;
+        let rule_id = RuleId::parse(&qualify_id(owner, raw_id))
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        rules.push((rule_id, policy));
+    }
+    rules.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rule_id, policy) in rules {
+        let json_ast = policy
+            .to_json()
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        let Some(conditions) = json_ast.get("conditions").and_then(Value::as_array) else {
+            return Err(ProofError::UninspectablePolicy(
+                "missing conditions array".to_owned(),
+            ));
+        };
+
+        // POL-056: Reject any forbid whose `when`/`unless` uses `||` directly combining a `has` test.
+        if policy.effect() == CedarEffect::Forbid {
+            for cond in conditions {
+                if let Some(body) = cond.get("body")
+                    && contains_disjunctive_has_guard(body, 0)?
+                {
+                    return Err(ProofError::DisjunctiveGuardInForbid { rule: rule_id });
+                }
+            }
+        }
+
+        // POL-070: Any comparison of an unqualified `context.input.amount` (without `_<iso4217>`)
+        // must also test `context.input.currency == "<ISO4217>"`.
+        let mut compared_attrs = BTreeSet::new();
+        let mut has_valid_iso_currency_eq = false;
+        for cond in conditions {
+            if cond.get("kind").and_then(Value::as_str) == Some("when")
+                && let Some(body) = cond.get("body")
+            {
+                collect_input_comparisons(
+                    body,
+                    &mut compared_attrs,
+                    &mut has_valid_iso_currency_eq,
+                    0,
+                )?;
+            }
+        }
+        for attr in &compared_attrs {
+            if is_unqualified_amount_attr(attr) && !has_valid_iso_currency_eq {
+                return Err(ProofError::UnqualifiedAmountWithoutCurrency {
+                    rule: rule_id,
+                    attribute: attr.clone(),
+                });
+            }
+        }
+
+        // POL-123: If Registry backends are supplied and a rule compares a numeric/decimal
+        // threshold on a specific financial tool, that tool must declare `cumulative_limit`.
+        if !compared_attrs.is_empty() && !inventory.backends.is_empty() {
+            let referenced_tools = extract_referenced_tool_names(&json_ast);
+            for backend in &inventory.backends {
+                for tool in &backend.tools {
+                    let matches_tool = referenced_tools.is_empty()
+                        || referenced_tools.contains(tool.name.as_str());
+                    if matches_tool
+                        && !referenced_tools.is_empty()
+                        && tool
+                            .action_classes()
+                            .contains(ActionClass::FinancialTransaction)
+                        && tool.cumulative_limit.is_none()
+                        && compared_attrs.iter().any(|a| is_monetary_attr(a))
+                    {
+                        return Err(ProofError::ThresholdWithoutVelocityLimit {
+                            rule: rule_id,
+                            backend: backend.name.clone(),
+                            tool: tool.name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn contains_disjunctive_has_guard(expr: &Value, depth: usize) -> Result<bool, ProofError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(ProofError::UninspectablePolicy(
+            "expression exceeds maximum proof depth".to_owned(),
+        ));
+    }
+    let Some(obj) = expr.as_object() else {
+        return Ok(false);
+    };
+    if obj.len() == 1
+        && let Some(or_body) = obj.get("||").and_then(Value::as_object)
+    {
+        let left = or_body.get("left");
+        let right = or_body.get("right");
+        if left.is_some_and(subtree_contains_has) || right.is_some_and(subtree_contains_has) {
+            return Ok(true);
+        }
+    }
+    for val in obj.values() {
+        match val {
+            Value::Object(_) => {
+                if contains_disjunctive_has_guard(val, depth.saturating_add(1))? {
+                    return Ok(true);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if contains_disjunctive_has_guard(item, depth.saturating_add(1))? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    Ok(false)
+}
+
+fn subtree_contains_has(expr: &Value) -> bool {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Object(map) => {
+                if map.len() == 1 && map.contains_key("has") {
+                    return true;
+                }
+                stack.extend(map.values());
+            }
+            Value::Array(items) => stack.extend(items.iter()),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    false
+}
+
+fn collect_input_comparisons(
+    expr: &Value,
+    compared_attrs: &mut BTreeSet<String>,
+    has_valid_iso_currency_eq: &mut bool,
+    depth: usize,
+) -> Result<(), ProofError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(ProofError::UninspectablePolicy(
+            "expression exceeds maximum proof depth".to_owned(),
+        ));
+    }
+    let Some(obj) = expr.as_object() else {
+        return Ok(());
+    };
+    if obj.len() == 1
+        && let Some((op, body)) = obj.iter().next()
+    {
+        match op.as_str() {
+            "==" => {
+                if let Some(map) = body.as_object() {
+                    check_currency_equality(
+                        map.get("left"),
+                        map.get("right"),
+                        has_valid_iso_currency_eq,
+                    );
+                    check_currency_equality(
+                        map.get("right"),
+                        map.get("left"),
+                        has_valid_iso_currency_eq,
+                    );
+                    record_input_attr(map.get("left"), compared_attrs);
+                    record_input_attr(map.get("right"), compared_attrs);
+                }
+            }
+            "!=" | "<" | "<=" | ">" | ">=" => {
+                if let Some(map) = body.as_object() {
+                    record_input_attr(map.get("left"), compared_attrs);
+                    record_input_attr(map.get("right"), compared_attrs);
+                }
+            }
+            "lessThan" | "lessThanOrEqual" | "greaterThan" | "greaterThanOrEqual" => match body {
+                Value::Array(args) => {
+                    for arg in args {
+                        record_input_attr(Some(arg), compared_attrs);
+                    }
+                }
+                Value::Object(map) => {
+                    record_input_attr(map.get("left"), compared_attrs);
+                    if let Some(Value::Array(args)) = map.get("args") {
+                        for arg in args {
+                            record_input_attr(Some(arg), compared_attrs);
+                        }
+                    }
+                }
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            },
+            _ => {}
+        }
+    }
+    for val in obj.values() {
+        match val {
+            Value::Object(_) => {
+                collect_input_comparisons(
+                    val,
+                    compared_attrs,
+                    has_valid_iso_currency_eq,
+                    depth.saturating_add(1),
+                )?;
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect_input_comparisons(
+                        item,
+                        compared_attrs,
+                        has_valid_iso_currency_eq,
+                        depth.saturating_add(1),
+                    )?;
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_currency_equality(
+    attr_side: Option<&Value>,
+    lit_side: Option<&Value>,
+    has_valid_iso_currency_eq: &mut bool,
+) {
+    if let (Some(path), Some(lit)) = (attr_side.and_then(attr_path), scalar_string(lit_side))
+        && path.len() == 3
+        && path.first().map(String::as_str) == Some("context")
+        && path.get(1).map(String::as_str) == Some("input")
+        && matches!(
+            path.get(2).map(String::as_str),
+            Some("currency" | "currency_code")
+        )
+        && ISO_4217_CODES.contains(&lit)
+    {
+        *has_valid_iso_currency_eq = true;
+    }
+}
+
+fn record_input_attr(node: Option<&Value>, compared_attrs: &mut BTreeSet<String>) {
+    if let Some(path) = node.and_then(attr_path)
+        && path.len() >= 3
+        && path.first().map(String::as_str) == Some("context")
+        && path.get(1).map(String::as_str) == Some("input")
+        && let Some(leaf) = path.get(2)
+    {
+        compared_attrs.insert(leaf.clone());
+    }
+}
+
+fn is_unqualified_amount_attr(attr: &str) -> bool {
+    matches!(
+        attr,
+        "amount" | "amount_minor" | "minor_units" | "total_amount" | "payment_amount"
+    )
+}
+
+fn is_monetary_attr(attr: &str) -> bool {
+    if is_unqualified_amount_attr(attr) {
+        return true;
+    }
+    if let Some(suffix) = attr.strip_prefix("amount_") {
+        let upper = suffix.to_ascii_uppercase();
+        return ISO_4217_CODES.contains(&upper.as_str());
+    }
+    false
+}
+
+/// Proof 1 (`POL-061`): Proves every `permit` in `team_cedar` is confined to `team`'s own
+/// principals and resources, or synthesizes a concrete counterexample verified on `tatarus_policy::evaluate`.
+fn prove_team_confinement_internal(
+    trust_domain: &TrustDomain,
+    team: &Namespace,
+    schema: &PolicySchema,
+    team_cedar: &str,
+    loaded_team: &TeamPolicy,
+    inventory: &TeamInventory,
+) -> Result<(), ProofError> {
+    let parsed = PolicySet::from_str_with_depth_limit(team_cedar, MAX_POLICY_DEPTH)
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+
+    let mut permits: Vec<(RuleId, &Policy)> = Vec::new();
+    for policy in parsed.policies() {
+        if policy.effect() != CedarEffect::Permit {
+            continue;
+        }
+        let raw_id = policy
+            .annotation("id")
+            .ok_or_else(|| ProofError::UninspectablePolicy("missing @id".to_owned()))?;
+        let rule_id = RuleId::parse(&qualify_id(&BundleOwner::Team(team.clone()), raw_id))
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        permits.push((rule_id, policy));
+    }
+    permits.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rule_id, policy) in permits {
+        let json_ast = policy
+            .to_json()
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+
+        if !is_principal_confined_to_team(trust_domain, team, policy, &json_ast)? {
+            let cx = build_confinement_counterexample(
+                trust_domain,
+                team,
+                &rule_id,
+                ConfinementAxis::Principal,
+                policy,
+                &json_ast,
+                schema,
+                team_cedar,
+                loaded_team.version(),
+            )?;
+            return Err(ProofError::TeamConfinementViolation(Box::new(cx)));
+        }
+
+        if !is_resource_confined_to_team(team, policy, &json_ast, inventory)? {
+            let cx = build_confinement_counterexample(
+                trust_domain,
+                team,
+                &rule_id,
+                ConfinementAxis::Resource,
+                policy,
+                &json_ast,
+                schema,
+                team_cedar,
+                loaded_team.version(),
+            )?;
+            return Err(ProofError::TeamConfinementViolation(Box::new(cx)));
+        }
+    }
+
+    Ok(())
+}
+
+fn is_principal_confined_to_team(
+    trust_domain: &TrustDomain,
+    team: &Namespace,
+    policy: &Policy,
+    json_ast: &Value,
+) -> Result<bool, ProofError> {
+    // 1. Scope-level confinement: `principal == Tatarus::Agent::"spiffe://<td >/ns/<team>/sa/..."`
+    //    (or `in` / `is ... in`, since Agent entities have no parent hierarchy).
+    let scope_confined = match policy.principal_constraint() {
+        PrincipalConstraint::Any | PrincipalConstraint::Is(_) => false,
+        PrincipalConstraint::Eq(euid)
+        | PrincipalConstraint::In(euid)
+        | PrincipalConstraint::IsIn(_, euid) => {
+            let raw: &str = euid.id().as_ref();
+            SpiffeId::parse(raw).is_ok_and(|spiffe| {
+                spiffe.trust_domain() == trust_domain.as_str()
+                    && spiffe.namespace().as_ref() == Some(team)
+            })
+        }
+    };
+    if scope_confined {
+        return Ok(true);
+    }
+
+    // 2. Condition-level confinement: under abstract environment where `principal.namespace`
+    //    is a foreign namespace `!= team`, the policy must evaluate to guaranteed `false`.
+    let env = ForeignEnv::ForeignPrincipal { team };
+    policy_guaranteed_not_matching(json_ast, &env)
+}
+
+fn is_resource_confined_to_team(
+    team: &Namespace,
+    policy: &Policy,
+    json_ast: &Value,
+    inventory: &TeamInventory,
+) -> Result<bool, ProofError> {
+    let scope_confined = match policy.resource_constraint() {
+        ResourceConstraint::Any | ResourceConstraint::Is(_) => false,
+        ResourceConstraint::Eq(euid)
+        | ResourceConstraint::In(euid)
+        | ResourceConstraint::IsIn(_, euid) => {
+            let raw: &str = euid.id().as_ref();
+            raw.split_once('/')
+                .is_some_and(|(backend, _)| inventory.owns_backend(team, backend))
+        }
+    };
+    if scope_confined {
+        return Ok(true);
+    }
+
+    let env = ForeignEnv::ForeignResource { team, inventory };
+    policy_guaranteed_not_matching(json_ast, &env)
+}
+
+enum ForeignEnv<'a> {
+    ForeignPrincipal {
+        team: &'a Namespace,
+    },
+    ForeignResource {
+        team: &'a Namespace,
+        inventory: &'a TeamInventory,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+impl TriBool {
+    const fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    const fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, Self::True) => Self::True,
+            _ => Self::Unknown,
+        }
+    }
+
+    const fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, Self::False) => Self::False,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Returns `Ok(true)` iff for every foreign entity described by `env`, at least one
+/// `when` body is guaranteed `false` or at least one `unless` body is guaranteed `true`.
+fn policy_guaranteed_not_matching(
+    json_ast: &Value,
+    env: &ForeignEnv<'_>,
+) -> Result<bool, ProofError> {
+    let Some(conditions) = json_ast.get("conditions").and_then(Value::as_array) else {
+        return Err(ProofError::UninspectablePolicy(
+            "missing conditions list".to_owned(),
+        ));
+    };
+    for cond in conditions {
+        let Some(body) = cond.get("body") else {
+            return Err(ProofError::UninspectablePolicy(
+                "condition missing body".to_owned(),
+            ));
+        };
+        match cond.get("kind").and_then(Value::as_str) {
+            Some("when") => {
+                if eval_foreign_tri(body, env, 0)? == TriBool::False {
+                    return Ok(true);
+                }
+            }
+            Some("unless") => {
+                if eval_foreign_tri(body, env, 0)? == TriBool::True {
+                    return Ok(true);
+                }
+            }
+            Some(_) | None => {
+                return Err(ProofError::UninspectablePolicy(
+                    "unknown condition kind".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn eval_foreign_tri(
+    expr: &Value,
+    env: &ForeignEnv<'_>,
+    depth: usize,
+) -> Result<TriBool, ProofError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(ProofError::UninspectablePolicy(
+            "expression exceeds maximum proof depth".to_owned(),
+        ));
+    }
+    let Some(obj) = expr.as_object() else {
+        return Ok(TriBool::Unknown);
+    };
+    if obj.len() != 1 {
+        return Ok(TriBool::Unknown);
+    };
+    let Some((op, body)) = obj.iter().next() else {
+        return Ok(TriBool::Unknown);
+    };
+    let next = depth.saturating_add(1);
+    Ok(match op.as_str() {
+        "Value" => match body.as_bool() {
+            Some(true) => TriBool::True,
+            Some(false) => TriBool::False,
+            None => TriBool::Unknown,
+        },
+        "!" => match body.get("arg") {
+            Some(arg) => eval_foreign_tri(arg, env, next)?.not(),
+            None => TriBool::Unknown,
+        },
+        "&&" => match (body.get("left"), body.get("right")) {
+            (Some(l), Some(r)) => {
+                eval_foreign_tri(l, env, next)?.and(eval_foreign_tri(r, env, next)?)
+            }
+            _ => TriBool::Unknown,
+        },
+        "||" => match (body.get("left"), body.get("right")) {
+            (Some(l), Some(r)) => {
+                eval_foreign_tri(l, env, next)?.or(eval_foreign_tri(r, env, next)?)
+            }
+            _ => TriBool::Unknown,
+        },
+        "if-then-else" => match (body.get("if"), body.get("then"), body.get("else")) {
+            (Some(c), Some(t), Some(e)) => {
+                let cv = eval_foreign_tri(c, env, next)?;
+                let tv = eval_foreign_tri(t, env, next)?;
+                let ev = eval_foreign_tri(e, env, next)?;
+                match cv {
+                    TriBool::True => tv,
+                    TriBool::False => ev,
+                    TriBool::Unknown => {
+                        if tv == ev {
+                            tv
+                        } else {
+                            TriBool::Unknown
+                        }
+                    }
+                }
+            }
+            _ => TriBool::Unknown,
+        },
+        "==" | "!=" => {
+            let eq = eval_foreign_equality(body.get("left"), body.get("right"), env);
+            if op == "==" { eq } else { eq.not() }
+        }
+        _ => TriBool::Unknown,
+    })
+}
+
+fn eval_foreign_equality(
+    left: Option<&Value>,
+    right: Option<&Value>,
+    env: &ForeignEnv<'_>,
+) -> TriBool {
+    if let (Some(l_lit), Some(r_lit)) = (scalar_value(left), scalar_value(right)) {
+        return if l_lit == r_lit {
+            TriBool::True
+        } else {
+            TriBool::False
+        };
+    }
+    check_path_vs_literal_foreign(left, right, env)
+        .or_else(|| check_path_vs_literal_foreign(right, left, env))
+        .unwrap_or(TriBool::Unknown)
+}
+
+fn check_path_vs_literal_foreign(
+    path_side: Option<&Value>,
+    lit_side: Option<&Value>,
+    env: &ForeignEnv<'_>,
+) -> Option<TriBool> {
+    let path = attr_path(path_side?)?;
+    let lit = scalar_string(Some(lit_side?))?;
+    match env {
+        ForeignEnv::ForeignPrincipal { team } => {
+            if path.len() == 2
+                && path.first().map(String::as_str) == Some("principal")
+                && path.get(1).map(String::as_str) == Some("namespace")
+                && lit == team.as_str()
+            {
+                return Some(TriBool::False);
+            }
+            None
+        }
+        ForeignEnv::ForeignResource { team, inventory } => {
+            if path.len() == 2 && path.first().map(String::as_str) == Some("resource") {
+                match path.get(1).map(String::as_str) {
+                    Some("namespace") if lit == team.as_str() => return Some(TriBool::False),
+                    Some("backend") if inventory.owns_backend(team, lit) => {
+                        return Some(TriBool::False);
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "counterexample synthesis threads both the offending policy AST and the store context"
+)]
+fn build_confinement_counterexample(
+    trust_domain: &TrustDomain,
+    team: &Namespace,
+    rule_id: &RuleId,
+    axis: ConfinementAxis,
+    policy: &Policy,
+    json_ast: &Value,
+    schema: &PolicySchema,
+    team_cedar: &str,
+    version: BundleVersion,
+) -> Result<ConfinementCounterexample, ProofError> {
+    let foreign_ns_name = if team.as_str() == "tatarus-foreign" {
+        "tatarus-other"
+    } else {
+        "tatarus-foreign"
+    };
+    let foreign_ns = Namespace::parse(foreign_ns_name)
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+
+    let (principal_ns, resource_ns) = match axis {
+        ConfinementAxis::Principal => (&foreign_ns, team),
+        ConfinementAxis::Resource => (team, &foreign_ns),
+    };
+
+    let mut hints = LiteralHints::default();
+    collect_literal_hints(json_ast, &mut hints);
+
+    let scoped_spiffe = match (axis, policy.principal_constraint()) {
+        (
+            ConfinementAxis::Resource,
+            PrincipalConstraint::Eq(euid)
+            | PrincipalConstraint::In(euid)
+            | PrincipalConstraint::IsIn(_, euid),
+        ) => {
+            let raw: &str = euid.id().as_ref();
+            SpiffeId::parse(raw).ok()
+        }
+        _ => None,
+    };
+    let principal_id = match scoped_spiffe {
+        Some(id) => id,
+        None => SpiffeId::parse(&format!(
+            "spiffe://{trust_domain}/ns/{principal_ns}/sa/probe-agent"
+        ))
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?,
+    };
+
+    let (backend_name, tool_name) = extract_scope_or_hint_tool(policy, &hints)?;
+    let action = match policy.action_constraint() {
+        ActionConstraint::Eq(euid) => {
+            let raw: &str = euid.id().as_ref();
+            if raw == "tools/list" {
+                PolicyAction::ToolsList
+            } else {
+                PolicyAction::ToolsCall
+            }
+        }
+        ActionConstraint::Any | ActionConstraint::In(_) => PolicyAction::ToolsCall,
+    };
+
+    let probe_input = build_probe_decision_input(
+        schema,
+        principal_id.clone(),
+        action,
+        resource_ns.clone(),
+        backend_name.clone(),
+        tool_name.clone(),
+        &hints,
+    )?;
+
+    // Evaluate on `tatarus_policy::evaluate` (`RMP-049`) with an empty floor and a permissive
+    // foreign peer bundle so we verify directly via the Engine's own evaluator when `probe_input` triggers `rule_id`.
+    let confirmed_by_engine = confirm_team_match_with_engine(
+        trust_domain,
+        team,
+        &foreign_ns,
+        version,
+        schema,
+        team_cedar,
+        rule_id,
+        &probe_input,
+    );
+
+    Ok(ConfinementCounterexample {
+        team: team.clone(),
+        rule: rule_id.clone(),
+        axis,
+        probe_principal: principal_id,
+        probe_resource_namespace: resource_ns.clone(),
+        probe_tool: format!("{backend_name}/{tool_name}"),
+        confirmed_by_engine,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builds minimal two-team PolicyStore to evaluate the synthesized cross-team probe"
+)]
+fn confirm_team_match_with_engine(
+    trust_domain: &TrustDomain,
+    team: &Namespace,
+    foreign_ns: &Namespace,
+    version: BundleVersion,
+    schema: &PolicySchema,
+    team_cedar: &str,
+    rule_id: &RuleId,
+    probe_input: &DecisionInput,
+) -> bool {
+    let empty_floor_src = BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version,
+        schema,
+        policies: "",
+    };
+    let team_src = BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version,
+        schema,
+        policies: team_cedar,
+    };
+    let peer_cedar = format!(
+        "@id(\"peer-probe\")\npermit (\n  principal,\n  action,\n  resource\n) when {{ principal.namespace == \"{}\" || resource.namespace == \"{}\" }};",
+        foreign_ns.as_str(),
+        foreign_ns.as_str()
+    );
+    let peer_src = BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version,
+        schema,
+        policies: &peer_cedar,
+    };
+    let (Ok(floor), Ok(team_pol), Ok(peer_pol)) = (
+        PlatformFloor::load(&empty_floor_src),
+        TeamPolicy::load(team.clone(), &team_src),
+        TeamPolicy::load(foreign_ns.clone(), &peer_src),
+    ) else {
+        return false;
+    };
+    let Ok(store) = PolicyStore::new(trust_domain.clone(), floor, [team_pol, peer_pol]) else {
+        return false;
+    };
+    match evaluate(&store, probe_input) {
+        Decision::Allow(permit) => permit.rules().contains(rule_id),
+        Decision::Deny(_) | Decision::RequireApproval(_) => false,
+    }
+}
+
+/// Proof 2 (`POL-062`, `POL-064`, `RMP-049`): Proves `candidate_floor_cedar` is at least as
+/// restrictive as `prev_floor_cedar` unless two distinct policy signers declare each loosened
+/// rule in `floor_exceptions`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "floor monotonicity proof compares previous and candidate floors across schemas, signers, and corpus"
+)]
+fn prove_floor_monotonicity(
+    trust_domain: &TrustDomain,
+    prev_floor_cedar: &str,
+    prev_schema: &PolicySchema,
+    candidate_floor_cedar: &str,
+    candidate_schema: &PolicySchema,
+    floor_exceptions: &[RuleId],
+    distinct_signer_count: usize,
+    recorded_corpus: &[DecisionInput],
+) -> Result<(), ProofError> {
+    if !floor_exceptions.is_empty() && distinct_signer_count < 2 {
+        return Err(ProofError::FloorExceptionNeedsTwoSigners {
+            signer_count: distinct_signer_count,
+        });
+    }
+
+    let prev_source = BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version: BundleVersion(1),
+        schema: prev_schema,
+        policies: prev_floor_cedar,
+    };
+    let prev_floor = PlatformFloor::load(&prev_source).map_err(|error| ProofError::EngineLoad {
+        owner: RuleId::PLATFORM.to_owned(),
+        error,
+    })?;
+
+    let cand_source = BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version: BundleVersion(2),
+        schema: candidate_schema,
+        policies: candidate_floor_cedar,
+    };
+    let cand_floor = PlatformFloor::load(&cand_source).map_err(|error| ProofError::EngineLoad {
+        owner: RuleId::PLATFORM.to_owned(),
+        error,
+    })?;
+
+    let prev_rule_set: BTreeSet<RuleId> = prev_floor.rule_ids().cloned().collect();
+    let exceptions: BTreeSet<RuleId> = floor_exceptions.iter().cloned().collect();
+    for exc in &exceptions {
+        if exc.owner() != RuleId::PLATFORM || !prev_rule_set.contains(exc) {
+            return Err(ProofError::UnknownFloorException { rule: exc.clone() });
+        }
+    }
+
+    // Build filtered previous floor excluding explicitly two-signer-excepted rules so that
+    // `tatarus_policy::evaluate` directly compares non-excepted floor behaviour (`RMP-049`).
+    let prev_non_excepted_cedar = filter_floor_cedar_excluding(prev_floor_cedar, &exceptions)?;
+    let prev_filtered_src = BundleSource {
+        annotation_semantics: ANNOTATION_SEMANTICS,
+        version: BundleVersion(1),
+        schema: prev_schema,
+        policies: &prev_non_excepted_cedar,
+    };
+    let prev_filtered_floor =
+        PlatformFloor::load(&prev_filtered_src).map_err(|error| ProofError::EngineLoad {
+            owner: RuleId::PLATFORM.to_owned(),
+            error,
+        })?;
+
+    let probe_ns =
+        Namespace::parse("probe").map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+    let probe_team_cedar = "@id(\"allow-probe\")\npermit (principal, action, resource) when { principal.namespace == \"probe\" };";
+
+    let prev_team = TeamPolicy::load(
+        probe_ns.clone(),
+        &BundleSource {
+            annotation_semantics: ANNOTATION_SEMANTICS,
+            version: BundleVersion(1),
+            schema: prev_schema,
+            policies: probe_team_cedar,
+        },
+    )
+    .map_err(|error| ProofError::EngineLoad {
+        owner: probe_ns.as_str().to_owned(),
+        error,
+    })?;
+    let cand_team = TeamPolicy::load(
+        probe_ns.clone(),
+        &BundleSource {
+            annotation_semantics: ANNOTATION_SEMANTICS,
+            version: BundleVersion(2),
+            schema: candidate_schema,
+            policies: probe_team_cedar,
+        },
+    )
+    .map_err(|error| ProofError::EngineLoad {
+        owner: probe_ns.as_str().to_owned(),
+        error,
+    })?;
+
+    let prev_store = PolicyStore::new(trust_domain.clone(), prev_filtered_floor, [prev_team])
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+    let cand_store = PolicyStore::new(trust_domain.clone(), cand_floor, [cand_team])
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+
+    // Layer A: Evaluate synthesized boundary probes + caller's recorded corpus through
+    // `tatarus_policy::evaluate` (`RMP-049`).
+    let mut probes = synthesize_floor_probes(
+        trust_domain,
+        &probe_ns,
+        prev_schema,
+        &prev_non_excepted_cedar,
+        candidate_floor_cedar,
+    )?;
+    probes.extend(recorded_corpus.iter().cloned());
+
+    for probe in &probes {
+        let old_dec = evaluate(&prev_store, probe);
+        let new_dec = evaluate(&cand_store, probe);
+        if let Some(weakened_rule) = floor_decision_weakened(&old_dec, &new_dec) {
+            return Err(ProofError::FloorMonotonicityViolation(Box::new(
+                FloorCounterexample {
+                    weakened_rule,
+                    previous_outcome: OutcomeSummary::from_decision(&old_dec),
+                    candidate_outcome: OutcomeSummary::from_decision(&new_dec),
+                    probe_description: format!(
+                        "{} -> {}/{} ({:?})",
+                        probe.principal.id,
+                        probe.resource.backend,
+                        probe.resource.name,
+                        probe.action
+                    ),
+                },
+            )));
+        }
+    }
+
+    // Layer B: Sound canonical subsumption check over every non-excepted rule of `prev_floor`,
+    // catching rules whose narrow string literals were not hit by synthetic probes.
+    let prev_set = PolicySet::from_str_with_depth_limit(&prev_non_excepted_cedar, MAX_POLICY_DEPTH)
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+    let cand_set = PolicySet::from_str_with_depth_limit(candidate_floor_cedar, MAX_POLICY_DEPTH)
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+
+    let mut cand_rules: Vec<(RuleId, &Policy, Value)> = Vec::new();
+    for cp in cand_set.policies() {
+        let raw_id = cp
+            .annotation("id")
+            .ok_or_else(|| ProofError::UninspectablePolicy("missing @id".to_owned()))?;
+        let rid = RuleId::parse(&qualify_id(&BundleOwner::Platform, raw_id))
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        let json_ast = cp
+            .to_json()
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        cand_rules.push((rid, cp, json_ast));
+    }
+
+    let mut prev_rules: Vec<(RuleId, &Policy)> = Vec::new();
+    for pp in prev_set.policies() {
+        let raw_id = pp
+            .annotation("id")
+            .ok_or_else(|| ProofError::UninspectablePolicy("missing @id".to_owned()))?;
+        let rid = RuleId::parse(&qualify_id(&BundleOwner::Platform, raw_id))
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        prev_rules.push((rid, pp));
+    }
+    prev_rules.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (old_id, old_policy) in prev_rules {
+        let old_json = old_policy
+            .to_json()
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        let covered = cand_rules.iter().any(|(_, cand_policy, cand_json)| {
+            floor_rule_at_least_as_strong(
+                cand_policy,
+                cand_json,
+                old_policy,
+                &old_json,
+                prev_schema,
+            )
+        });
+        if !covered {
+            let mut hints = LiteralHints::default();
+            collect_literal_hints(&old_json, &mut hints);
+            let (backend_name, tool_name) = extract_scope_or_hint_tool(old_policy, &hints)?;
+            let spiffe =
+                SpiffeId::parse(&format!("spiffe://{trust_domain}/ns/{probe_ns}/sa/probe"))
+                    .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+            let witness = build_probe_decision_input(
+                prev_schema,
+                spiffe,
+                PolicyAction::ToolsCall,
+                probe_ns.clone(),
+                backend_name.clone(),
+                tool_name.clone(),
+                &hints,
+            )?;
+            let old_dec = evaluate(&prev_store, &witness);
+            let new_dec = evaluate(&cand_store, &witness);
+            return Err(ProofError::FloorMonotonicityViolation(Box::new(
+                FloorCounterexample {
+                    weakened_rule: old_id.clone(),
+                    previous_outcome: OutcomeSummary::from_decision(&old_dec),
+                    candidate_outcome: OutcomeSummary::from_decision(&new_dec),
+                    probe_description: format!(
+                        "non-excepted floor rule `{old_id}` removed or narrowed ({backend_name}/{tool_name})"
+                    ),
+                },
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn filter_floor_cedar_excluding(
+    floor_cedar: &str,
+    exceptions: &BTreeSet<RuleId>,
+) -> Result<String, ProofError> {
+    if exceptions.is_empty() {
+        return Ok(floor_cedar.to_owned());
+    }
+    let parsed = PolicySet::from_str_with_depth_limit(floor_cedar, MAX_POLICY_DEPTH)
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+    let mut kept = Vec::new();
+    for policy in parsed.policies() {
+        let raw_id = policy
+            .annotation("id")
+            .ok_or_else(|| ProofError::UninspectablePolicy("missing @id".to_owned()))?;
+        let rid = RuleId::parse(&qualify_id(&BundleOwner::Platform, raw_id))
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        if !exceptions.contains(&rid) {
+            kept.push(policy.to_string());
+        }
+    }
+    Ok(kept.join("\n"))
+}
+
+fn floor_decision_weakened(old_dec: &Decision, new_dec: &Decision) -> Option<RuleId> {
+    match (old_dec, new_dec) {
+        (Decision::Allow(_), _) => None,
+        (Decision::Deny(old_denial), Decision::Deny(_)) => {
+            let _ = old_denial;
+            None
+        }
+        (Decision::Deny(old_denial), Decision::Allow(_) | Decision::RequireApproval(_)) => {
+            old_denial
+                .deciding_rule()
+                .cloned()
+                .or_else(|| RuleId::parse("platform::floor-deny").ok())
+        }
+        (Decision::RequireApproval(_), Decision::Deny(_)) => None,
+        (Decision::RequireApproval(old_holds), Decision::Allow(_)) => {
+            old_holds.iter().next().map(|h| h.rule().clone())
+        }
+        (Decision::RequireApproval(old_holds), Decision::RequireApproval(new_holds)) => {
+            for old_h in old_holds.iter() {
+                if old_h.rule().owner() != RuleId::PLATFORM {
+                    continue;
+                }
+                let satisfied = new_holds
+                    .iter()
+                    .any(|new_h| hold_at_least_as_strong(new_h, old_h));
+                if !satisfied {
+                    return Some(old_h.rule().clone());
+                }
+            }
+            None
+        }
+    }
+}
+
+fn hold_at_least_as_strong(new_h: &Hold, old_h: &Hold) -> bool {
+    new_h.approver_count() >= old_h.approver_count()
+        && new_h.code_mode() >= old_h.code_mode()
+        && new_h.approvers() == old_h.approvers()
+}
+
+fn floor_rule_at_least_as_strong(
+    cand: &Policy,
+    cand_json: &Value,
+    old: &Policy,
+    old_json: &Value,
+    schema: &PolicySchema,
+) -> bool {
+    let cand_is_hold = cand.annotation("effect") == Some("require_approval");
+    let old_is_hold = old.annotation("effect") == Some("require_approval");
+    match (old_is_hold, cand_is_hold) {
+        (false, true) => return false, // Plain forbid downgraded to require_approval!
+        (true, true) => {
+            let cand_count = cand.annotation("approver_count").unwrap_or("1");
+            let old_count = old.annotation("approver_count").unwrap_or("1");
+            if cand_count < old_count {
+                return false;
+            }
+            let cand_mode = if cand_count == "2" {
+                "entry"
+            } else {
+                cand.annotation("code_mode").unwrap_or("compare")
+            };
+            let old_mode = if old_count == "2" {
+                "entry"
+            } else {
+                old.annotation("code_mode").unwrap_or("compare")
+            };
+            if cand_mode == "compare" && old_mode == "entry" {
+                return false;
+            }
+            if cand.annotation("approvers") != old.annotation("approvers")
+                || cand.annotation("rota") != old.annotation("rota")
+            {
+                return false;
+            }
+        }
+        (false | true, false) => {} // Plain forbid is at least as strong as either plain forbid or hold.
+    }
+    policy_subsumes(cand, cand_json, old, old_json, schema)
+}
+
+/// Conservative structural subsumption: returns `true` when every request matched by
+/// `narrow` (`old` or `permit`) is guaranteed to be matched by `broad` (`cand` or `forbid`),
+/// stripping approval `unless { context.approved_rules.contains(...) }` clauses when comparing holds.
+fn policy_subsumes(
+    broad: &Policy,
+    broad_json: &Value,
+    narrow: &Policy,
+    narrow_json: &Value,
+    _schema: &PolicySchema,
+) -> bool {
+    if !principal_subsumes(broad.principal_constraint(), narrow.principal_constraint())
+        || !action_subsumes(&broad.action_constraint(), &narrow.action_constraint())
+        || !resource_subsumes(broad.resource_constraint(), narrow.resource_constraint())
+    {
+        return false;
+    }
+
+    let (Some(b_conds), Some(n_conds)) = (
+        broad_json.get("conditions").and_then(Value::as_array),
+        narrow_json.get("conditions").and_then(Value::as_array),
+    ) else {
+        return false;
+    };
+
+    let b_when = collect_conjuncts_for_kind(b_conds, "when");
+    let n_when = collect_conjuncts_for_kind(n_conds, "when");
+    for req in &b_when {
+        if !is_constant_true(req) && !n_when.iter().any(|given| expr_implies(given, req)) {
+            return false;
+        }
+    }
+
+    let b_unless = collect_non_approval_unless(b_conds);
+    let n_unless = collect_non_approval_unless(n_conds);
+    for exc in &b_unless {
+        if !n_unless.contains(exc) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn principal_subsumes(broad: PrincipalConstraint, narrow: PrincipalConstraint) -> bool {
+    match broad {
+        PrincipalConstraint::Any | PrincipalConstraint::Is(_) => true,
+        PrincipalConstraint::Eq(_) | PrincipalConstraint::In(_) | PrincipalConstraint::IsIn(..) => {
+            broad == narrow
+        }
+    }
+}
+
+fn action_subsumes(broad: &ActionConstraint, narrow: &ActionConstraint) -> bool {
+    match broad {
+        ActionConstraint::Any => true,
+        ActionConstraint::Eq(b_act) => match narrow {
+            ActionConstraint::Eq(n_act) => b_act == n_act,
+            ActionConstraint::In(n_set) => n_set.len() == 1 && n_set.contains(b_act),
+            ActionConstraint::Any => false,
+        },
+        ActionConstraint::In(b_set) => match narrow {
+            ActionConstraint::Eq(n_act) => b_set.contains(n_act),
+            ActionConstraint::In(n_set) => n_set.iter().all(|a| b_set.contains(a)),
+            ActionConstraint::Any => b_set.len() >= 2,
+        },
+    }
+}
+
+fn resource_subsumes(broad: ResourceConstraint, narrow: ResourceConstraint) -> bool {
+    match broad {
+        ResourceConstraint::Any | ResourceConstraint::Is(_) => true,
+        ResourceConstraint::Eq(_) | ResourceConstraint::In(_) | ResourceConstraint::IsIn(..) => {
+            broad == narrow
+        }
+    }
+}
+
+fn collect_conjuncts_for_kind<'a>(conds: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    let mut out = Vec::new();
+    for cond in conds {
+        if cond.get("kind").and_then(Value::as_str) == Some(kind)
+            && let Some(body) = cond.get("body")
+        {
+            flatten_and(body, &mut out);
+        }
+    }
+    out
+}
+
+fn flatten_and<'a>(expr: &'a Value, out: &mut Vec<&'a Value>) {
+    if let Some(obj) = expr.as_object()
+        && obj.len() == 1
+        && let Some(and_body) = obj.get("&&").and_then(Value::as_object)
+        && let (Some(l), Some(r)) = (and_body.get("left"), and_body.get("right"))
+    {
+        flatten_and(l, out);
+        flatten_and(r, out);
+        return;
+    }
+    out.push(expr);
+}
+
+fn collect_non_approval_unless(conds: &[Value]) -> Vec<&Value> {
+    let mut out = Vec::new();
+    for cond in conds {
+        if cond.get("kind").and_then(Value::as_str) == Some("unless")
+            && let Some(body) = cond.get("body")
+            && !is_approved_rules_contains(body)
+        {
+            out.push(body);
+        }
+    }
+    out
+}
+
+fn is_approved_rules_contains(body: &Value) -> bool {
+    let Some(obj) = body.as_object() else {
+        return false;
+    };
+    let Some(contains) = obj.get("contains").and_then(Value::as_object) else {
+        return false;
+    };
+    contains
+        .get("left")
+        .and_then(attr_path)
+        .is_some_and(|p| p == ["context", "approved_rules"])
+}
+
+fn is_constant_true(expr: &Value) -> bool {
+    expr.as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("Value"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// Checks whether `given` implies `req` (exact AST equality, guarded `if has x then ... else true`
+/// threshold tightening, or integer comparison tightening).
+fn expr_implies(given: &Value, req: &Value) -> bool {
+    if given == req {
+        return true;
+    }
+    // Unwrap matching `if context.input has x then <inner> else true` guards.
+    if let (Some((g_cond, g_then, g_else)), Some((r_cond, r_then, r_else))) =
+        (as_if_then_else(given), as_if_then_else(req))
+        && g_cond == r_cond
+        && g_else == r_else
+    {
+        return expr_implies(g_then, r_then);
+    }
+    // Numeric comparison tightening: e.g., `x > 500` implies `x > 100`.
+    if let (Some((g_path, g_op, g_val)), Some((r_path, r_op, r_val))) =
+        (as_int_cmp(given), as_int_cmp(req))
+        && g_path == r_path
+    {
+        return match (g_op, r_op) {
+            (">", ">") | (">=", ">=") | (">", ">=") => g_val >= r_val,
+            (">=", ">") => g_val > r_val,
+            ("<", "<") | ("<=", "<=") | ("<", "<=") => g_val <= r_val,
+            ("<=", "<") => g_val < r_val,
+            ("==", ">") => g_val > r_val,
+            ("==", ">=") => g_val >= r_val,
+            ("==", "<") => g_val < r_val,
+            ("==", "<=") => g_val <= r_val,
+            _ => false,
+        };
+    }
+    false
+}
+
+fn as_if_then_else(expr: &Value) -> Option<(&Value, &Value, &Value)> {
+    let ite = expr
+        .as_object()
+        .filter(|o| o.len() == 1)?
+        .get("if-then-else")?
+        .as_object()?;
+    Some((ite.get("if")?, ite.get("then")?, ite.get("else")?))
+}
+
+fn as_int_cmp(expr: &Value) -> Option<(Vec<String>, &str, i64)> {
+    let obj = expr.as_object().filter(|o| o.len() == 1)?;
+    let (op, body) = obj.iter().next()?;
+    let map = body.as_object()?;
+    match op.as_str() {
+        ">" | ">=" | "<" | "<=" | "==" => {
+            let path = attr_path(map.get("left")?)?;
+            let val = scalar_value(map.get("right"))?.as_i64()?;
+            Some((path, op.as_str(), val))
+        }
+        _ => None,
+    }
+}
+
+/// Checks if a policy's `when`/`unless` clauses contain a direct contradiction (`POL-136`).
+fn is_contradictory_policy(json_ast: &Value) -> bool {
+    let Some(conds) = json_ast.get("conditions").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut eq_map: BTreeMap<Vec<String>, Value> = BTreeMap::new();
+    let mut neq_map: BTreeMap<Vec<String>, Vec<Value>> = BTreeMap::new();
+    let mut lower_exclusive: BTreeMap<Vec<String>, i64> = BTreeMap::new();
+    let mut upper_exclusive: BTreeMap<Vec<String>, i64> = BTreeMap::new();
+    let mut positive_atoms: Vec<Value> = Vec::new();
+    let mut negative_atoms: Vec<Value> = Vec::new();
+
+    for cond in conds {
+        let Some(body) = cond.get("body") else {
+            continue;
+        };
+        match cond.get("kind").and_then(Value::as_str) {
+            Some("unless") => {
+                if is_constant_true(body) {
+                    return true;
+                }
+                negative_atoms.push(body.clone());
+            }
+            Some("when") => {
+                let mut conjuncts = Vec::new();
+                flatten_and(body, &mut conjuncts);
+                for c in conjuncts {
+                    if c.as_object()
+                        .filter(|o| o.len() == 1)
+                        .and_then(|o| o.get("Value"))
+                        .and_then(Value::as_bool)
+                        == Some(false)
+                    {
+                        return true;
+                    }
+                    if let Some(neg) = c
+                        .as_object()
+                        .filter(|o| o.len() == 1)
+                        .and_then(|o| o.get("!"))
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get("arg"))
+                    {
+                        negative_atoms.push(neg.clone());
+                    } else {
+                        positive_atoms.push(c.clone());
+                    }
+                    if let Some(obj) = c.as_object().filter(|o| o.len() == 1)
+                        && let Some((op, b)) = obj.iter().next()
+                        && let Some(m) = b.as_object()
+                    {
+                        match op.as_str() {
+                            "==" => {
+                                if let (Some(p), Some(v)) = (
+                                    m.get("left").and_then(attr_path),
+                                    scalar_value(m.get("right")),
+                                ) {
+                                    if let Some(prev) = eq_map.get(&p)
+                                        && prev != v
+                                    {
+                                        return true;
+                                    }
+                                    eq_map.insert(p, v.clone());
+                                }
+                            }
+                            "!=" => {
+                                if let (Some(p), Some(v)) = (
+                                    m.get("left").and_then(attr_path),
+                                    scalar_value(m.get("right")),
+                                ) {
+                                    neq_map.entry(p).or_default().push(v.clone());
+                                }
+                            }
+                            ">" => {
+                                if let (Some(p), Some(v)) = (
+                                    m.get("left").and_then(attr_path),
+                                    scalar_value(m.get("right")).and_then(Value::as_i64),
+                                ) {
+                                    let entry = lower_exclusive.entry(p).or_insert(v);
+                                    *entry = (*entry).max(v);
+                                }
+                            }
+                            "<" => {
+                                if let (Some(p), Some(v)) = (
+                                    m.get("left").and_then(attr_path),
+                                    scalar_value(m.get("right")).and_then(Value::as_i64),
+                                ) {
+                                    let entry = upper_exclusive.entry(p).or_insert(v);
+                                    *entry = (*entry).min(v);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (path, eq_val) in &eq_map {
+        if neq_map
+            .get(path)
+            .is_some_and(|neqs| neqs.iter().any(|n| n == eq_val))
+        {
+            return true;
+        }
+    }
+    for (path, lo) in &lower_exclusive {
+        if let Some(hi) = upper_exclusive.get(path)
+            && hi <= &(lo.saturating_add(1))
+        {
+            return true;
+        }
+    }
+    positive_atoms.iter().any(|p| negative_atoms.contains(p))
+}
+
+#[derive(Default)]
+struct LiteralHints {
+    tools: BTreeSet<String>,
+    backends: BTreeSet<String>,
+    effects: BTreeSet<String>,
+    classes: BTreeSet<String>,
+    input_strings: BTreeMap<String, String>,
+    input_ints: BTreeMap<String, i64>,
+    input_decimals: BTreeMap<String, String>,
+}
+
+fn collect_literal_hints(expr: &Value, hints: &mut LiteralHints) {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Object(map) => {
+                if map.len() == 1
+                    && let Some((op, body)) = map.iter().next()
+                {
+                    if let Some(bmap) = body.as_object() {
+                        match op.as_str() {
+                            "==" | ">" | ">=" | "<" | "<=" => {
+                                harvest_cmp_hint(bmap.get("left"), bmap.get("right"), op, hints);
+                            }
+                            "contains" => {
+                                if bmap
+                                    .get("left")
+                                    .and_then(attr_path)
+                                    .is_some_and(|p| p == ["resource", "classes"])
+                                    && let Some(s) = scalar_string(bmap.get("right"))
+                                {
+                                    hints.classes.insert(s.to_owned());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Catch decimal extension calls in either EST array form `[recv, arg]` or object form `{left, args}`.
+                    if matches!(
+                        op.as_str(),
+                        "greaterThan" | "greaterThanOrEqual" | "lessThan" | "lessThanOrEqual"
+                    ) {
+                        let pair = match body {
+                            Value::Array(items) => Some((items.first(), items.get(1))),
+                            Value::Object(bmap) => Some((
+                                bmap.get("left"),
+                                bmap.get("args")
+                                    .and_then(Value::as_array)
+                                    .and_then(|a| a.first()),
+                            )),
+                            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                                None
+                            }
+                        };
+                        if let Some((Some(recv), Some(arg_node))) = pair
+                            && let Some(p) = attr_path(recv)
+                            && p.len() == 3
+                            && p.first().map(String::as_str) == Some("context")
+                            && p.get(1).map(String::as_str) == Some("input")
+                            && let Some(attr_name) = p.get(2)
+                            && let Some(dec_str) = extract_decimal_literal(arg_node)
+                        {
+                            let adjusted = nudge_decimal_for_op(&dec_str, op);
+                            hints.input_decimals.insert(attr_name.clone(), adjusted);
+                        }
+                    }
+                }
+                stack.extend(map.values());
+            }
+            Value::Array(items) => stack.extend(items.iter()),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+}
+
+fn harvest_cmp_hint(
+    left: Option<&Value>,
+    right: Option<&Value>,
+    op: &str,
+    hints: &mut LiteralHints,
+) {
+    let Some(path) = left.and_then(attr_path) else {
+        return;
+    };
+    if path == ["resource", "name"]
+        && let Some(s) = scalar_string(right)
+    {
+        hints.tools.insert(s.to_owned());
+    } else if path == ["resource", "backend"]
+        && let Some(s) = scalar_string(right)
+    {
+        hints.backends.insert(s.to_owned());
+    } else if path == ["resource", "effect"]
+        && let Some(s) = scalar_string(right)
+    {
+        hints.effects.insert(s.to_owned());
+    } else if path.len() == 3
+        && path.first().map(String::as_str) == Some("context")
+        && path.get(1).map(String::as_str) == Some("input")
+        && let Some(attr) = path.get(2)
+    {
+        if let Some(s) = scalar_string(right) {
+            hints.input_strings.insert(attr.clone(), s.to_owned());
+        } else if let Some(n) = scalar_value(right).and_then(Value::as_i64) {
+            let probe_val = match op {
+                ">" => n.saturating_add(1),
+                "<" => n.saturating_sub(1),
+                _ => n,
+            };
+            hints.input_ints.insert(attr.clone(), probe_val);
+        }
+    }
+}
+
+fn extract_decimal_literal(node: &Value) -> Option<String> {
+    let obj = node.as_object()?;
+    let dec_val = obj.get("decimal")?;
+    match dec_val {
+        Value::Array(items) => scalar_string(items.first()).map(str::to_owned),
+        Value::Object(map) => {
+            let dec_args = map.get("args")?.as_array()?;
+            scalar_string(dec_args.first()).map(str::to_owned)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => None,
+    }
+}
+
+fn nudge_decimal_for_op(dec_str: &str, op: &str) -> String {
+    let Some(units) = parse_decimal_ten_thousandths(dec_str) else {
+        return dec_str.to_owned();
+    };
+    let nudged = match op {
+        "greaterThan" => units.saturating_add(1),
+        "lessThan" => units.saturating_sub(1),
+        _ => units,
+    };
+    tatarus_canon::Decimal4::from_ten_thousandths(nudged).to_string()
+}
+
+fn parse_decimal_ten_thousandths(dec_str: &str) -> Option<i64> {
+    let (neg, rest) = match dec_str.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, dec_str),
+    };
+    let (whole_str, frac_str) = match rest.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (rest, "0000"),
+    };
+    if frac_str.len() > 4 {
+        return None;
+    }
+    let whole: i64 = whole_str.parse().ok()?;
+    let mut padded = frac_str.to_owned();
+    while padded.len() < 4 {
+        padded.push('0');
+    }
+    let frac: i64 = padded.parse().ok()?;
+    let mag = whole.checked_mul(10_000)?.checked_add(frac)?;
+    if neg { mag.checked_neg() } else { Some(mag) }
+}
+
+fn extract_referenced_tool_names(json_ast: &Value) -> BTreeSet<String> {
+    let mut hints = LiteralHints::default();
+    collect_literal_hints(json_ast, &mut hints);
+    hints.tools
+}
+
+fn extract_scope_or_hint_tool(
+    policy: &Policy,
+    hints: &LiteralHints,
+) -> Result<(BackendName, ToolName), ProofError> {
+    if let ResourceConstraint::Eq(euid)
+    | ResourceConstraint::In(euid)
+    | ResourceConstraint::IsIn(_, euid) = policy.resource_constraint()
+    {
+        let raw: &str = euid.id().as_ref();
+        if let Some((b, t)) = raw.split_once('/')
+            && let (Ok(bn), Ok(tn)) = (BackendName::parse(b), ToolName::parse(t))
+        {
+            return Ok((bn, tn));
+        }
+    }
+    let backend = match hints
+        .backends
+        .iter()
+        .find_map(|b| BackendName::parse(b).ok())
+    {
+        Some(b) => b,
+        None => BackendName::parse("probe-backend")
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?,
+    };
+    let tool = match hints.tools.iter().find_map(|t| ToolName::parse(t).ok()) {
+        Some(t) => t,
+        None => ToolName::parse("probe_tool")
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?,
+    };
+    Ok((backend, tool))
+}
+
+fn build_probe_decision_input(
+    schema: &PolicySchema,
+    principal_id: SpiffeId,
+    action: PolicyAction,
+    resource_ns: Namespace,
+    backend: BackendName,
+    tool: ToolName,
+    hints: &LiteralHints,
+) -> Result<DecisionInput, ProofError> {
+    let effect = hints
+        .effects
+        .iter()
+        .find_map(|e| match e.as_str() {
+            "read_only" => Some(Effect::ReadOnly),
+            "additive" => Some(Effect::Additive),
+            "destructive" => Some(Effect::Destructive),
+            _ => None,
+        })
+        .unwrap_or(Effect::Destructive);
+
+    let mut classes_vec = Vec::new();
+    for c in &hints.classes {
+        let parsed = match c.as_str() {
+            "code_execution" => Some(ActionClass::CodeExecution),
+            "financial_transaction" => Some(ActionClass::FinancialTransaction),
+            "production_filesystem" => Some(ActionClass::ProductionFilesystem),
+            "production_database" => Some(ActionClass::ProductionDatabase),
+            "external_sink" => Some(ActionClass::ExternalSink),
+            "internal_record" => Some(ActionClass::InternalRecord),
+            _ => None,
+        };
+        if let Some(ac) = parsed {
+            classes_vec.push(ac);
+        }
+    }
+    let classes = if classes_vec.is_empty() {
+        ActionClasses::from_recorded(None)
+    } else {
+        ActionClasses::from_recorded(Some(&classes_vec))
+    };
+
+    let input_obj = synthesize_schema_conforming_input(schema, hints);
+    let entry_backend = BackendName::parse("probe-backend")
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+    let tier_1 = TrustTier::new(1).map_err(|e| ProofError::UninspectablePolicy(e.to_owned()))?;
+    let sub = Subject::parse("usr_0123456789abcdef")
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+
+    Ok(DecisionInput {
+        principal: Principal {
+            id: principal_id,
+            entry: entry_backend,
+            trust_tier: tier_1,
+            autonomy_level: AutonomyLevel::L4,
+        },
+        action,
+        resource: Tool {
+            namespace: resource_ns,
+            backend,
+            name: tool,
+            classes,
+            effect,
+            server_trust_tier: tier_1,
+            agentic: false,
+        },
+        context: CallContext {
+            sub,
+            scope: BTreeSet::new(),
+            tree: TaintView::Known(TaintFlags {
+                untrusted_content: true,
+                sensitive_data: true,
+            }),
+            input: Value::Object(input_obj),
+            arg_zones: json!({}),
+            record_in_task_scope: true,
+            mode: EnforcementMode::Gateway,
+            high_assurance: false,
+            hops_left: 2,
+            key_custody: KeyCustody::Hardware,
+            approved_rules: VerifiedApprovals::none(),
+        },
+    })
+}
+
+/// Reads declared required & hinted attributes of `type CallContext { input: { ... } }`
+/// from `schema.text()` so synthesized probes always pass Cedar schema validation!
+fn synthesize_schema_conforming_input(
+    schema: &PolicySchema,
+    hints: &LiteralHints,
+) -> Map<String, Value> {
+    let mut map = Map::new();
+    let declared = parse_schema_input_fields(schema.text());
+    for (name, (cedar_ty, is_required)) in declared {
+        if let Some(s) = hints.input_strings.get(&name)
+            && cedar_ty == "String"
+        {
+            map.insert(name, Value::String(s.clone()));
+        } else if let Some(n) = hints.input_ints.get(&name)
+            && cedar_ty == "Long"
+        {
+            map.insert(name, json!(*n));
+        } else if let Some(d) = hints.input_decimals.get(&name)
+            && cedar_ty == "decimal"
+        {
+            map.insert(name, json!({ "__extn": { "fn": "decimal", "arg": d } }));
+        } else if is_required {
+            let default_val = match cedar_ty.as_str() {
+                "String" => Value::String("USD".to_owned()),
+                "Long" => json!(1),
+                "Bool" => Value::Bool(true),
+                "decimal" => json!({ "__extn": { "fn": "decimal", "arg": "1.0000" } }),
+                _ if cedar_ty.starts_with("Set<") => json!([]),
+                _ => continue,
+            };
+            map.insert(name, default_val);
+        }
+    }
+    map
+}
+
+fn parse_schema_input_fields(schema_text: &str) -> BTreeMap<String, (String, bool)> {
+    let mut out = BTreeMap::new();
+    let Some(idx) = schema_text.find("input:") else {
+        return out;
+    };
+    let after = schema_text.get(idx..).unwrap_or("");
+    let Some(open) = after.find('{') else {
+        return out;
+    };
+    let inside_start = after.get(open.saturating_add(1)..).unwrap_or("");
+    let mut depth: usize = 1;
+    let mut end_pos = 0;
+    for (i, ch) in inside_start.char_indices() {
+        if ch == '{' {
+            depth = depth.saturating_add(1);
+        } else if ch == '}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                end_pos = i;
+                break;
+            }
+        }
+    }
+    let body = inside_start.get(..end_pos).unwrap_or("").trim();
+    if body.is_empty() {
+        return out;
+    }
+    for part in body.split(',') {
+        let trimmed = part.trim();
+        let Some((raw_name, raw_ty)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let raw_name = raw_name.trim();
+        let (clean_name, required) = match raw_name.strip_suffix('?') {
+            Some(stripped) => (stripped.trim(), false),
+            None => (raw_name, true),
+        };
+        if !clean_name.is_empty() {
+            out.insert(clean_name.to_owned(), (raw_ty.trim().to_owned(), required));
+        }
+    }
+    out
+}
+
+fn synthesize_floor_probes(
+    trust_domain: &TrustDomain,
+    probe_ns: &Namespace,
+    schema: &PolicySchema,
+    prev_cedar: &str,
+    cand_cedar: &str,
+) -> Result<Vec<DecisionInput>, ProofError> {
+    let mut probes = Vec::new();
+    let spiffe = SpiffeId::parse(&format!("spiffe://{trust_domain}/ns/{probe_ns}/sa/probe"))
+        .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+
+    for text in [prev_cedar, cand_cedar] {
+        let parsed = PolicySet::from_str_with_depth_limit(text, MAX_POLICY_DEPTH)
+            .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+        for policy in parsed.policies() {
+            let json_ast = policy
+                .to_json()
+                .map_err(|e| ProofError::UninspectablePolicy(e.to_string()))?;
+            let mut hints = LiteralHints::default();
+            collect_literal_hints(&json_ast, &mut hints);
+            let (backend, tool) = extract_scope_or_hint_tool(policy, &hints)?;
+            for (taint_u, taint_s) in [(false, false), (true, false), (false, true), (true, true)] {
+                for effect in [Effect::ReadOnly, Effect::Additive, Effect::Destructive] {
+                    let mut p = build_probe_decision_input(
+                        schema,
+                        spiffe.clone(),
+                        PolicyAction::ToolsCall,
+                        probe_ns.clone(),
+                        backend.clone(),
+                        tool.clone(),
+                        &hints,
+                    )?;
+                    p.resource.effect = effect;
+                    p.context.tree = TaintView::Known(TaintFlags {
+                        untrusted_content: taint_u,
+                        sensitive_data: taint_s,
+                    });
+                    probes.push(p);
+                }
+            }
+            // Also probe with optional arguments omitted (empty `input` when all input fields are optional).
+            let mut empty_hints = LiteralHints::default();
+            empty_hints.backends.clone_from(&hints.backends);
+            empty_hints.tools.clone_from(&hints.tools);
+            probes.push(build_probe_decision_input(
+                schema,
+                spiffe.clone(),
+                PolicyAction::ToolsCall,
+                probe_ns.clone(),
+                backend,
+                tool,
+                &empty_hints,
+            )?);
+        }
+    }
+    Ok(probes)
+}
+
+fn attr_path(expr: &Value) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut current = expr;
+    loop {
+        let node = current.as_object()?;
+        if node.len() != 1 {
+            return None;
+        }
+        if let Some(Value::String(var)) = node.get("Var") {
+            let mut path = vec![var.clone()];
+            path.extend(names.into_iter().rev());
+            return Some(path);
+        }
+        let dot = node.get(".")?.as_object()?;
+        names.push(dot.get("attr")?.as_str()?.to_owned());
+        current = dot.get("left")?;
+    }
+}
+
+fn scalar_value(expr: Option<&Value>) -> Option<&Value> {
+    let obj = expr?.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    match obj.get("Value")? {
+        v @ (Value::Bool(_) | Value::Number(_) | Value::String(_)) => Some(v),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+fn scalar_string(expr: Option<&Value>) -> Option<&str> {
+    scalar_value(expr)?.as_str()
+}

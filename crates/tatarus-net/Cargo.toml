@@ -23,6 +23,7 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 http.workspace = true
 bytes.workspace = true
+prost.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zeroize.workspace = true

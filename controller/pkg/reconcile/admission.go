@@ -117,8 +117,8 @@ type EnvoyXdsRoute struct {
 	RequestHeadersToRemove   []string `json:"request_headers_to_remove"`
 }
 
-// RequiredInspectionDeadlineMS returns the minimum Envoy ext_proc message
-// timeout required by MODE-077..079.
+// RequiredInspectionDeadlineMS returns the sum of inspection deadlines an
+// explicit buffered message timeout must exceed (MODE-077..079).
 func RequiredInspectionDeadlineMS(useInlineDeepPath bool) uint64 {
 	if useInlineDeepPath {
 		return FastPathDeadlineMS + InlineDeepPathDeadlineMS
@@ -252,13 +252,13 @@ func ValidateAndEmitEnvoyRoute(spec RouteSpec, activeBackends map[string]bool) (
 			violations = append(violations, AdmissionViolation{
 				Requirement: "MODE-079",
 				Field:       "message_timeout_ms",
-				Message:     fmt.Sprintf("must set explicit message_timeout_ms >= %d (cannot inherit Envoy 200 ms default)", required),
+				Message:     fmt.Sprintf("must set explicit message_timeout_ms > %d (cannot inherit Envoy 200 ms default)", required),
 			})
-		} else if spec.MessageTimeoutMS < required {
+		} else if spec.MessageTimeoutMS <= required {
 			violations = append(violations, AdmissionViolation{
 				Requirement: "MODE-079",
 				Field:       "message_timeout_ms",
-				Message:     fmt.Sprintf("message_timeout_ms %d is shorter than required inspection deadline %d ms", spec.MessageTimeoutMS, required),
+				Message:     fmt.Sprintf("message_timeout_ms %d must exceed the selected inspection deadlines (%d ms)", spec.MessageTimeoutMS, required),
 			})
 		}
 	}
@@ -329,6 +329,9 @@ func isSafePathPrefix(s string) bool {
 		return false
 	}
 	if strings.Contains(s, "..") || strings.Contains(s, "//") || strings.Contains(s, "\\") {
+		return false
+	}
+	if strings.ContainsAny(s, "%?#;") || strings.Contains(s, "/./") || strings.HasSuffix(s, "/.") {
 		return false
 	}
 	for i := 0; i < len(s); i++ {

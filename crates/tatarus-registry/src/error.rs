@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use tatarus_canon::ParseAsError;
 #[cfg(unix)]
 use tatarus_trust::RollbackError;
@@ -10,7 +11,8 @@ use tatarus_trust::StatementError;
 use crate::pin::PinError;
 
 /// The kind of entry an error is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EntryKind {
     /// An agent.
     Agent,
@@ -18,6 +20,8 @@ pub enum EntryKind {
     Edge,
     /// A backend (tool server).
     Backend,
+    /// A third-party-hosted MCP server on the `remote_saas_mcp` track.
+    RemoteSaasMcp,
     /// A route.
     Route,
     /// An approver.
@@ -36,6 +40,7 @@ impl EntryKind {
             Self::Agent => "agent",
             Self::Edge => "edge",
             Self::Backend => "backend",
+            Self::RemoteSaasMcp => "remote_saas_mcp",
             Self::Route => "route",
             Self::Approver => "approver",
             Self::Group => "group",
@@ -418,6 +423,51 @@ pub enum ValidationError {
         rota: String,
         /// The person.
         person: String,
+    },
+    /// A `remote_saas_mcp` entry's pinned origin is not a valid `https://<dns-name>[:<port>]`
+    /// origin without path, query, fragment, userinfo, or IP literal (`SUP-046`).
+    #[error("remote_saas_mcp {name}: pinned origin must be a valid HTTPS DNS origin")]
+    RemoteOriginInvalid {
+        /// The remote server name.
+        name: String,
+    },
+    /// A `remote_saas_mcp` entry lacks both a pinned TLS public key digest and a pinned
+    /// OAuth issuer (`SUP-046`).
+    #[error(
+        "remote_saas_mcp {name}: requires a pinned TLS public key digest or a pinned OAuth issuer"
+    )]
+    RemotePinMissing {
+        /// The remote server name.
+        name: String,
+    },
+    /// A `remote_saas_mcp` entry's pinned OAuth issuer is not an HTTPS DNS URL (`SUP-046`).
+    #[error("remote_saas_mcp {name}: pinned OAuth issuer must use HTTPS with a DNS host")]
+    RemoteOAuthIssuerInvalid {
+        /// The remote server name.
+        name: String,
+    },
+    /// A `remote_saas_mcp` entry's token audience URI does not belong to its pinned origin.
+    #[error("remote_saas_mcp {name}: resource URI does not belong to its pinned origin")]
+    RemoteResourceOriginMismatch {
+        /// The remote server name.
+        name: String,
+    },
+    /// A `remote_saas_mcp` entry was granted Trust Tier 0 or 1; only Tier 2 or 3 is allowed (`SUP-050`).
+    #[error("remote_saas_mcp {name}: trust tier {tier} is forbidden; only tier 2 or 3 is allowed")]
+    RemoteTrustTierTooHigh {
+        /// The remote server name.
+        name: String,
+        /// The forbidden tier (0 or 1).
+        tier: u8,
+    },
+    /// A tool on a `remote_saas_mcp` entry was granted Zone 1 or Zone 2 output; everything a
+    /// remote server returns must be Zone 3 (`SUP-051`).
+    #[error("remote_saas_mcp {name}, tool {tool}: output zone must be Zone 3")]
+    RemoteOutputZoneNotZone3 {
+        /// The remote server name.
+        name: String,
+        /// The tool name.
+        tool: String,
     },
 }
 

@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tatarus_crypto::PublicKey;
+use tatarus_revocation_api::{DistributionClient, ReadError};
 use tatarus_revocation_state::revocation::{
-    Block, Head, Operation, Replica, Selector, monotonic_ns, unix_ms,
+    Block, Head, Operation, PullEnd, Replica, Selector, StreamEvent, monotonic_ns, unix_ms,
 };
 use tokio::io::BufReader;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
@@ -15,6 +16,13 @@ use crate::transport::{
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const STREAM_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    Unix(&'a Path),
+    Network(&'a DistributionClient),
+}
 
 struct Watch {
     push: Replica,
@@ -97,7 +105,7 @@ impl Watch {
 }
 
 pub(crate) async fn run(
-    dir: &Path,
+    source: Source<'_>,
     cluster: &str,
     entry_key: PublicKey,
     freshness_key: PublicKey,
@@ -114,13 +122,17 @@ pub(crate) async fn run(
         drill_timing,
     )?);
     // Both futures run in this task and borrow state only between I/O operations.
-    tokio::join!(follow_push(dir, &state), poll_pull(dir, &state));
+    tokio::join!(follow_push(source, &state), poll_pull(source, &state));
     Ok(())
 }
 
-async fn follow_push(dir: &Path, state: &RefCell<Watch>) {
+async fn follow_push(source: Source<'_>, state: &RefCell<Watch>) {
     loop {
-        if let Err(error) = read_stream(dir, state).await {
+        let result = match source {
+            Source::Unix(dir) => read_stream(dir, state).await,
+            Source::Network(client) => read_network_stream(client, state).await,
+        };
+        if let Err(error) = result {
             state.borrow_mut().report();
             eprintln!("revocation stream disconnected: {error}");
         }
@@ -154,17 +166,39 @@ async fn read_stream(dir: &Path, state: &RefCell<Watch>) -> Result<()> {
     }
 }
 
-async fn poll_pull(dir: &Path, state: &RefCell<Watch>) {
+async fn read_network_stream(client: &DistributionClient, state: &RefCell<Watch>) -> Result<()> {
+    let head = state.borrow().push.head().clone();
+    let opened = client.subscribe(&head, deadline(PULL_TIMEOUT)).await;
+    let mut stream = check_network(opened, &mut state.borrow_mut().push)?;
+    loop {
+        let event = stream.next(deadline(STREAM_TIMEOUT)).await;
+        let mut watch = state.borrow_mut();
+        match check_network(event, &mut watch.push)? {
+            StreamEvent::Entry(entry) => watch.push.apply_entry(&entry)?,
+            StreamEvent::Heartbeat(heartbeat) => {
+                watch
+                    .push
+                    .apply_heartbeat(&heartbeat, unix_ms()?, Instant::now())?;
+            }
+        }
+        watch.report();
+    }
+}
+
+async fn poll_pull(source: Source<'_>, state: &RefCell<Watch>) {
     let mut polls = interval(REFRESH_INTERVAL);
     polls.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         polls.tick().await;
         // Each continuation must advance by a full page of verified records.
         loop {
-            let result = timeout(PULL_TIMEOUT, read_page(dir, state))
-                .await
-                .context("pull request timed out")
-                .and_then(|result| result);
+            let result = match source {
+                Source::Unix(dir) => timeout(PULL_TIMEOUT, read_page(dir, state))
+                    .await
+                    .context("pull request timed out")
+                    .and_then(|result| result),
+                Source::Network(client) => read_network_page(client, state).await,
+            };
             match result {
                 Ok(Page::More) => continue,
                 Ok(Page::Complete) => break,
@@ -184,11 +218,7 @@ enum Page {
 }
 
 async fn read_page(dir: &Path, state: &RefCell<Watch>) -> Result<Page> {
-    let challenge = tatarus_crypto::random::random_array().context("OS entropy unavailable")?;
-    let request = PullRequest {
-        head: state.borrow().pull.head().clone(),
-        challenge,
-    };
+    let request = pull_request(state)?;
     let mut io = BufReader::new(transport::connect(dir, Endpoint::Pull).await?);
     transport::write(io.get_mut(), &request).await?;
     let mut count = 0usize;
@@ -230,6 +260,52 @@ async fn read_page(dir: &Path, state: &RefCell<Watch>) -> Result<Page> {
     }
 }
 
+async fn read_network_page(client: &DistributionClient, state: &RefCell<Watch>) -> Result<Page> {
+    let request = pull_request(state)?;
+    let page = client.pull(&request, deadline(PULL_TIMEOUT)).await;
+    let mut watch = state.borrow_mut();
+    let page = check_network(page, &mut watch.pull)?;
+    for entry in &page.entries {
+        watch.pull.apply_entry(entry)?;
+        watch.report();
+    }
+    match page.end {
+        PullEnd::More => Ok(Page::More),
+        PullEnd::Heartbeat(heartbeat) => {
+            watch.pull.apply_pull_heartbeat(
+                &heartbeat,
+                unix_ms()?,
+                Instant::now(),
+                request.challenge,
+            )?;
+            watch.report();
+            Ok(Page::Complete)
+        }
+    }
+}
+
+fn pull_request(state: &RefCell<Watch>) -> Result<PullRequest> {
+    Ok(PullRequest {
+        head: state.borrow().pull.head().clone(),
+        challenge: tatarus_crypto::random::random_array().context("OS entropy unavailable")?,
+    })
+}
+
+fn deadline(after: Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now()
+        .checked_add(after)
+        .unwrap_or_else(tokio::time::Instant::now)
+}
+
+fn check_network<T>(received: Result<T, ReadError>, replica: &mut Replica) -> Result<T> {
+    if let Err(error) = &received
+        && error.invalidates_proof()
+    {
+        replica.require_fresh_heartbeat();
+    }
+    Ok(received?)
+}
+
 fn check_frame(received: Result<Frame, FrameReadError>, replica: &mut Replica) -> Result<Frame> {
     if let Err(error) = &received
         && error.invalidates_proof()
@@ -260,11 +336,7 @@ mod tests {
     }
 
     fn kill(value: &str) -> Kill {
-        Kill {
-            selector: selector(value),
-            owner: "test-operator".into(),
-            reason_code: "drill".into(),
-        }
+        Kill::operator(selector(value), "test-operator", "drill")
     }
 
     #[tokio::test]

@@ -471,6 +471,7 @@ class TheGatesRunWhole(unittest.TestCase):
         }
         expected = {name: [f"if: needs.inventory.outputs.has_{lane} == 'true'"] for name, lane in LANE_OF_JOB.items()}
         expected.update({"inventory": [], "workflows": [], "secrets": [], "verified-ci": ["if: always()"]})
+        expected["fork"] = ["if: needs.inventory.outputs.fork_mode != 'skip'"]
         self.assertEqual(conditions, expected)
 
     def test_the_workflow_environment_is_exactly_this(self):
@@ -488,14 +489,38 @@ class TheGatesRunWhole(unittest.TestCase):
             '  PIP_DISABLE_PIP_VERSION_CHECK: "1"',
         ])
 
-    def test_only_the_two_tool_jobs_change_the_compiler_flags(self):
+    def test_compiler_flag_overrides_are_scoped_to_their_jobs(self):
         # CARGO_ENCODED_RUSTFLAGS overrides RUSTFLAGS, and RUSTC, RUSTC_WRAPPER and
         # RUSTC_WORKSPACE_WRAPPER replace or wrap the compiler. deny builds cargo-deny and msrv
         # checks with an older compiler, so neither holds this repository's lints.
         for name in job_names(self.code):
             with self.subTest(job=name):
                 found = [line.strip() for line in job_lines(self.code, name) if "RUSTFLAGS" in line or "RUSTC" in line]
-                self.assertEqual(found, ['RUSTFLAGS: ""'] if name in ("deny", "msrv") else [])
+                expected = ['RUSTFLAGS: ""'] if name in ("deny", "msrv") else []
+                if name == "fork":
+                    # The external workspace sets tokio_unstable and its frame-pointer flag in
+                    # its pinned Cargo config. Its own Clippy invocation still denies warnings.
+                    expected = [
+                        "unset RUSTFLAGS NETWORK RUST_LOG LOG_FORMAT",
+                        "env -u RUSTFLAGS cargo +1.100.0 clippy --workspace --locked -- -D warnings",
+                        "env -u RUSTFLAGS cargo +1.100.0 install --locked --version 0.22.3 cargo-deny",
+                    ]
+                self.assertEqual(found, expected)
+
+    def test_fork_runs_isolated_snapshot_and_remaining_workspace_tests(self):
+        _, steps = job_parts(self.code, "fork")
+        step = next(s for s in steps if s[0].strip() == "- name: Test the locked workspace")
+        self.assertEqual([line.strip() for line in step[1:]], [
+            "run: |",
+            "set -euo pipefail",
+            'cd "$RUNNER_TEMP/fork-source"',
+            "unset RUSTFLAGS NETWORK RUST_LOG LOG_FORMAT",
+            "snapshot=tests::connect::incoming_connect_snapshots_request_for_cel_logging",
+            'cargo +1.100.0 test --locked -p agentgateway --test integration -- --exact "$snapshot" '
+            '--color never | tee "$RUNNER_TEMP/connect-snapshot.log"',
+            "grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' \"$RUNNER_TEMP/connect-snapshot.log\"",
+            'cargo +1.100.0 test --workspace --locked -- --exact --skip "$snapshot"',
+        ])
 
     def test_the_rust_lane_runs_its_gates_first_and_whole(self):
         header, steps = job_parts(self.code, "rust")

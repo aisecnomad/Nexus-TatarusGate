@@ -1,0 +1,59 @@
+name: Stock Envoy wire rehearsal
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/envoy-wire-baseline.yml'
+      - 'examples/envoy-baseline/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/envoy-wire-baseline.yml'
+      - 'examples/envoy-baseline/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: envoy-wire-baseline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  envoy:
+    name: Verify stock Envoy mTLS, buffered exchange and refusals
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GOTOOLCHAIN: local
+    defaults:
+      run:
+        shell: bash
+        working-directory: examples/envoy-baseline
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Download the pinned release
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --max-time 120 \
+            --output "$RUNNER_TEMP/envoy-linux-amd64" \
+            https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+      - name: Verify dependencies and exercise the stock filters
+        run: |
+          test -z "$(gofmt -l .)"
+          go mod tidy -diff
+          go mod verify
+          go vet -buildvcs=false -mod=readonly ./...
+          go run -buildvcs=false -race -mod=readonly . "$RUNNER_TEMP/envoy-linux-amd64" \
+            | tee "$RUNNER_TEMP/envoy-wire-baseline.json"
+      - name: Retain the wire evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: envoy-wire-baseline
+          path: ${{ runner.temp }}/envoy-wire-baseline.json
+          if-no-files-found: error
+          retention-days: 14

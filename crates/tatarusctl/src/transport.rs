@@ -11,7 +11,7 @@ use rustix::{io::Errno, process::geteuid};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tatarus_canon::{Limits, ParseAsError, parse_as};
 use tatarus_revocation_state::revocation::{
-    Authority, Head, Heartbeat, Kill, KillAcknowledgment, KillRequest, PullEnd, Record, unix_ms,
+    Authority, Head, Heartbeat, Kill, KillAcknowledgment, KillRequest, PullEnd, Record, StreamEvent,
 };
 pub(crate) use tatarus_revocation_state::revocation::{PULL_PAGE_ENTRIES, PullRequest};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -163,7 +163,13 @@ pub(crate) async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> R
     Ok(())
 }
 
-pub(crate) async fn serve(dir: &Path, authority: Authority, drill_timing: bool) -> Result<()> {
+pub(crate) async fn serve(
+    dir: &Path,
+    authority: Authority,
+    drill_timing: bool,
+    network_config: Option<&Path>,
+    cluster: &str,
+) -> Result<()> {
     let metadata = fs::symlink_metadata(dir)?;
     ensure!(
         metadata.is_dir()
@@ -176,6 +182,49 @@ pub(crate) async fn serve(dir: &Path, authority: Authority, drill_timing: bool) 
     let operator = Listener::bind(dir, Endpoint::Operator)?;
     let state = Arc::new(Mutex::new(authority));
     let updates = watch::Sender::new(());
+    let local = serve_unix(
+        subscriber,
+        puller,
+        operator,
+        state.clone(),
+        updates.clone(),
+        drill_timing,
+    );
+    let Some(config) = network_config else {
+        return local.await;
+    };
+    let listener = crate::network::Listener::open(config, dir, cluster).await?;
+    let (stopping, mut stopped) = watch::channel(());
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+        stopping.send_replace(());
+    };
+    let unix = async {
+        tokio::select! {
+            result = local => result,
+            _ = stopped.changed() => Ok(()),
+        }
+    };
+    let distribution = async {
+        listener.run(state, updates.subscribe(), shutdown).await;
+        Ok(())
+    };
+    tokio::try_join!(unix, distribution)?;
+    Ok(())
+}
+
+async fn serve_unix(
+    subscriber: Listener,
+    puller: Listener,
+    operator: Listener,
+    state: Arc<Mutex<Authority>>,
+    updates: watch::Sender<()>,
+    drill_timing: bool,
+) -> Result<()> {
     let subscribers = Arc::new(Semaphore::new(64));
     let pollers = Arc::new(Semaphore::new(64));
     let writers = Arc::new(Semaphore::new(8));
@@ -290,32 +339,25 @@ async fn stream_entries(
     loop {
         loop {
             let state = state.clone();
-            let frame = tokio::task::spawn_blocking(move || {
+            let event = tokio::task::spawn_blocking(move || {
                 let state = state
                     .lock()
                     .map_err(|_| anyhow::anyhow!("authority state unavailable"))?;
-                if let Some(record) = state.entry_after(cursor)? {
-                    return Ok::<_, anyhow::Error>((
-                        Some(Frame::Entry(record.clone())),
-                        last_signed_time,
-                    ));
-                }
-                let now = unix_ms()?;
-                if now <= last_signed_time {
-                    return Ok((None, last_signed_time));
-                }
-                Ok((Some(Frame::Heartbeat(state.heartbeat(now)?)), now))
+                state.stream_event_after(cursor, last_signed_time)
             })
             .await??;
-            let (frame, issued_at) = frame;
-            if let Some(frame) = frame {
-                write(io.get_mut(), &frame).await?;
-                if let Frame::Entry(entry) = frame {
+            match event {
+                Some((StreamEvent::Entry(entry), _)) => {
                     cursor = entry.body.sequence;
+                    write(io.get_mut(), &Frame::Entry(entry)).await?;
                     continue;
                 }
+                Some((StreamEvent::Heartbeat(heartbeat), issued_at)) => {
+                    last_signed_time = issued_at;
+                    write(io.get_mut(), &Frame::Heartbeat(heartbeat)).await?;
+                }
+                None => {}
             }
-            last_signed_time = issued_at;
             break;
         }
         tokio::select! {
@@ -384,15 +426,15 @@ mod tests {
         let mut authority =
             Authority::open(&path, "local", key, signing_key_from_seed(&[94; 32])?)?;
         for number in 0..=PULL_PAGE_ENTRIES {
-            authority.kill(Kill {
-                selector: Selector {
+            authority.kill(Kill::operator(
+                Selector {
                     tenant: "drill".into(),
                     kind: Kind::Transaction,
                     value: format!("txn-{number}"),
                 },
-                owner: "test-operator".into(),
-                reason_code: "drill".into(),
-            })?;
+                "test-operator",
+                "drill",
+            ))?;
         }
 
         let first = authority

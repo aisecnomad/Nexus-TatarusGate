@@ -16,15 +16,15 @@ use tatarus_net::{
     Address, Client, Destination, ExpectedServer, IdentitySource, ServerTlsPolicy, ShutdownReport,
     WorkloadIdentity, read_limited_within, server_config,
 };
-use tatarus_revocation_api::{PULL_PATH, serve_pull};
+use tatarus_revocation_api::{DistributionClient, PULL_PATH, ReadError, serve_distribution};
 use tatarus_revocation_state::revocation::{
-    Authority, Freshness, Head, Kill, Kind, PULL_PAGE_ENTRIES, PullEnd, PullPage, PullRequest,
-    Replica, Selector, unix_ms,
+    Authority, Block, Freshness, Head, Kill, Kind, Operation, PULL_PAGE_ENTRIES, PullEnd, PullPage,
+    PullRequest, Replica, Selector, StreamEvent, unix_ms,
 };
 use tatarus_revocation_state::signing_key_from_seed;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 const NOW: UnixMillis = UnixMillis(1_795_478_400_000);
@@ -65,6 +65,8 @@ struct Rig {
     unrelated: Client,
     address: Destination,
     replica: Replica,
+    authority: Arc<Mutex<Authority>>,
+    updates: watch::Sender<()>,
     shutdown: oneshot::Sender<()>,
     server: JoinHandle<ShutdownReport>,
 }
@@ -80,11 +82,7 @@ impl Rig {
         let mut authority = Authority::open(&journal, "local", entry, freshness).unwrap();
         for number in 0..entries {
             authority
-                .kill(Kill {
-                    selector: selector(number),
-                    owner: "test-operator".into(),
-                    reason_code: "drill".into(),
-                })
+                .kill(Kill::operator(selector(number), "test-operator", "drill"))
                 .unwrap();
         }
 
@@ -106,12 +104,15 @@ impl Rig {
             address: Address::from(listener.local_addr().unwrap()),
             expected: ExpectedServer::Exact(server_id),
         };
+        let authority = Arc::new(Mutex::new(authority));
+        let (updates, published) = watch::channel(());
         let (shutdown, done) = oneshot::channel();
-        let server = tokio::spawn(serve_pull(
+        let server = tokio::spawn(serve_distribution(
             listener,
             tls,
-            Arc::new(Mutex::new(authority)),
+            authority.clone(),
             [reader_id.clone()].into(),
+            published,
             async move {
                 let _shutdown = done.await;
             },
@@ -122,6 +123,8 @@ impl Rig {
             unrelated: Client::new(identity(&ca, &spiffe("other"), clock)),
             address,
             replica,
+            authority,
+            updates,
             shutdown,
             server,
         }
@@ -134,6 +137,18 @@ impl Rig {
             .unwrap()
             .unwrap();
     }
+
+    fn client(&self, reader: &Client) -> DistributionClient {
+        DistributionClient::new(
+            reader.clone(),
+            self.address.address.clone(),
+            spiffe("revocation"),
+        )
+    }
+}
+
+fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now().checked_add(PATIENCE).unwrap()
 }
 
 async fn request(
@@ -148,7 +163,7 @@ async fn request(
         .header("x-spiffe-id", spiffe("reader").as_str())
         .body(Full::new(body.into()))
         .unwrap();
-    let deadline = tokio::time::Instant::now().checked_add(PATIENCE).unwrap();
+    let deadline = deadline();
     let response = client.send_until(address, request, deadline).await.unwrap();
     let (parts, response_body) = response.into_parts();
     let bytes = read_limited_within(response_body, RESPONSE_LIMIT.max_bytes, deadline)
@@ -257,4 +272,91 @@ async fn authorization_uses_the_tls_identity_and_precedes_body_parsing() {
     let (status, _, _) = request(&rig.reader, &rig.address, vec![b' '; 8 * 1024 + 1]).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     rig.stop().await;
+}
+
+#[tokio::test]
+async fn subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown() {
+    let mut rig = Rig::start(0).await;
+    let client = rig.client(&rig.reader);
+    let mut subscription = client
+        .subscribe(rig.replica.head(), deadline())
+        .await
+        .unwrap();
+    let StreamEvent::Heartbeat(initial) = subscription.next(deadline()).await.unwrap() else {
+        panic!("expected an initial signed heartbeat");
+    };
+    rig.replica
+        .apply_heartbeat(&initial, unix_ms().unwrap(), Instant::now())
+        .unwrap();
+    let target = selector(1);
+    assert_eq!(
+        rig.replica.check(
+            std::slice::from_ref(&target),
+            Operation::HighImpact,
+            true,
+            Instant::now()
+        ),
+        Ok(()),
+    );
+    let entry = rig
+        .authority
+        .lock()
+        .unwrap()
+        .kill(Kill::operator(target.clone(), "test-operator", "drill"))
+        .unwrap();
+    rig.updates.send_replace(());
+    let StreamEvent::Entry(pushed) = subscription.next(deadline()).await.unwrap() else {
+        panic!("expected the committed record before any new heartbeat");
+    };
+    assert_eq!(pushed.body.sequence, entry.body.sequence);
+    rig.replica.apply_entry(&pushed).unwrap();
+    assert_eq!(
+        rig.replica
+            .check(&[target], Operation::HighImpact, true, Instant::now()),
+        Err(Block::Revoked)
+    );
+
+    let wrong_head = Head {
+        sequence: rig.replica.head().sequence,
+        hash: Some("0".repeat(64)),
+    };
+    let error = client
+        .subscribe(&wrong_head, deadline())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, ReadError::ResumeRejected));
+    assert!(error.invalidates_proof());
+    let unrelated = rig.client(&rig.unrelated);
+    assert!(matches!(
+        unrelated.subscribe(&Head::default(), deadline()).await,
+        Err(ReadError::Status(StatusCode::FORBIDDEN)),
+    ));
+    let mut resumed = client
+        .subscribe(rig.replica.head(), deadline())
+        .await
+        .unwrap();
+    let StreamEvent::Heartbeat(heartbeat) = resumed.next(deadline()).await.unwrap() else {
+        panic!("a valid cursor resumes after the already verified record");
+    };
+    rig.replica
+        .apply_heartbeat(&heartbeat, unix_ms().unwrap(), Instant::now())
+        .unwrap();
+    let page = client
+        .pull(
+            &PullRequest {
+                head: rig.replica.head().clone(),
+                challenge: [4; 32],
+            },
+            deadline(),
+        )
+        .await
+        .unwrap();
+    assert!(page.entries.is_empty());
+    assert!(matches!(page.end, PullEnd::Heartbeat(_)));
+    rig.stop().await;
+    assert!(matches!(
+        resumed.next(deadline()).await,
+        Err(ReadError::Closed)
+    ));
 }

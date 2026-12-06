@@ -219,13 +219,22 @@ func TestRangeProfileTypedNumbers(t *testing.T) {
 		}
 	}
 	accepted := map[any]string{
-		int64(jcs.MaxSafeInteger):  "9007199254740991",
-		uint64(jcs.MaxSafeInteger): "9007199254740991",
-		float64(1e21):              "1e+21",
+		int64(jcs.MaxSafeInteger):     "9007199254740991",
+		uint64(jcs.MaxSafeInteger):    "9007199254740991",
+		float64(1e21):                 "1e+21",
+		float32(0.1):                  "0.1",
+		float32(-0.1):                 "-0.1",
+		float32(1e21):                 "1e+21",
+		float32(math.Copysign(0, -1)): "0",
 	}
 	for v, want := range accepted {
 		if out, err := jcs.Canonicalize(v); err != nil || string(out) != want {
 			t.Errorf("%v (%T): out=%q err=%v, want %q", v, v, out, err, want)
+		}
+	}
+	for _, nonFinite := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+		if out, err := jcs.Canonicalize(nonFinite); !errors.Is(err, jcs.ErrNonFiniteNumber) {
+			t.Errorf("%v (float32): want ErrNonFiniteNumber, got out=%q err=%v", nonFinite, out, err)
 		}
 	}
 }

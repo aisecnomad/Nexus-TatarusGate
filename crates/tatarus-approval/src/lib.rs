@@ -1,0 +1,184 @@
+//! Human approval security kernel for Nexus TatarusGate (`ADR 0012`).
+//!
+//! When policy holds a high-impact or sensitive call for human approval, the
+//! agent that initiated the request is treated as untrusted: it may try to show
+//! an approver one request and execute another, replay a past approval, collude
+//! across linked delegation trees, flood approver queues into rubber-stamping,
+//! or smuggle control and bidirectional-override characters onto a signing page.
+//!
+//! This crate implements the deterministic cryptographic, state-machine,
+//! rendering, and capacity invariants that bind a human approver's hardware-
+//! backed WebAuthn signature to **one exact canonical request**:
+//!
+//! - [`digest`]: the canonical approval subject and `H = SHA-256(JCS(subject))`,
+//!   recomputed independently by the Engine, the Token Service, and the Token
+//!   Vault (`ADR 0012`), plus `request_key` for duplicate suppression and
+//!   `shape_digest` for dispatch-intent argument binding.
+//! - [`code`]: domain-separated 8-character Crockford Base32 confirmation codes:
+//!   keyed [`EntryCode`]s (HMAC-SHA-256 over `H` under a per-tenant, per-day
+//!   Token Service secret, never shown on the signing page) and public
+//!   [`CompareCode`]s, plus mandatory platform-floor escalation to entry mode.
+//! - [`webauthn`]: strict WebAuthn Level 2 assertion verification (`webauthn.get`,
+//!   exact HTTPS origin, no cross-origin framing, RP-ID hash, `UP` and `UV`
+//!   flags, backup-flag consistency, strict minimal DER ES256 and Ed25519
+//!   verification against [`tatarus_registry::Registry`] credentials, and
+//!   post-signature monotonic `signCount` clone detection).
+//! - [`ticket`]: single-use ticket lifecycle (`Pending -> Approved -> Redeemed`,
+//!   plus terminal `Denied`, `Expired`, `Void`), brute-force wrong-code voiding,
+//!   separation-of-duties and transitive linked-tree eligibility, rota on-duty
+//!   checks, mid-flight user deactivation, Engine `VerifiedApprovals` emission,
+//!   and Token Service single-use mint redemption emitting
+//!   [`tatarus_wal::statement::ApprovalUse`], plus protocol pause signals.
+//! - [`display`]: deterministic signing-page and independent-notice rendering
+//!   from one stored ticket representation, neutralizing control, zero-width,
+//!   and Unicode bidirectional-override characters, structurally excluding
+//!   [`EntryCode`] from the signing page, and emitting fixed static labels only
+//!   for deep-path auditor findings.
+//! - [`throughput`]: approval capacity governance across priority lanes,
+//!   per-tree/agent/user/team limits, repeated-denial tree suspension,
+//!   duplicate suppression, 15-minute denial memory, fast-decision flagging,
+//!   and approval-pressure security alerts.
+//!
+//! # Security invariants
+//!
+//! 1. **No ambient authority.** Nothing in this crate reads the system clock,
+//!    environment variables, files, or network sockets. Time enters as
+//!    [`UnixMillis`](tatarus_core::UnixMillis), randomness comes exclusively
+//!    from `tatarus-crypto`, and credentials come from a verified
+//!    [`Registry`](tatarus_registry::Registry).
+//! 2. **Unforgeable verification witnesses.** Only [`webauthn::verify_assertion`]
+//!    can construct a [`VerifiedAssertion`], only [`Ticket::verify_for_engine`]
+//!    and [`Ticket::redeem_at_mint`] construct [`VerifiedApprovals`], and
+//!    [`Ticket::redeem_at_mint`] transitions the ticket to `Redeemed` before
+//!    returning [`Redemption`], making double redemption impossible.
+//! 3. **Refusal vs outage separation.** Capacity exhaustion on an approver
+//!    group queue maps to [`Reason::ApprovalCapacity`] (HTTP 503 with
+//!    `Retry-After`), whereas policy holds, denials, expirations, voids, and
+//!    requester rate caps map to non-503 [`Reason`] codes.
+
+pub mod code;
+pub mod digest;
+pub mod display;
+pub mod throughput;
+pub mod ticket;
+pub mod webauthn;
+
+pub use code::{CompareCode, EntryCode, EntryCodeKey, effective_code_mode};
+pub use digest::{ApprovalSubject, PreviewBinding, shape_digest};
+pub use display::{
+    ArgumentDisplay, ArgumentMetadata, AuditorVerdict, CumulativeSpendSummary, DisplayInput,
+    IndependentNoticeView, MAX_DISPLAY_ARGUMENTS, MAX_DISPLAY_FIELD_CHARS, NoticeCode,
+    PreviewBanner, SanitizedText, SigningPageCode, SigningPageView, render_views,
+    sanitize_display_text,
+};
+pub use tatarus_policy::{ApproverCount, Approvers, CodeMode, Hold, VerifiedApprovals};
+pub use throughput::{
+    AdmissionOutcome, ApprovalPressureAlert, ApprovalRequest, GroupMetrics, Lane, PressureKind,
+    ResolutionKind, ThroughputGovernor, ThroughputLimits, ThroughputRefusal,
+};
+pub use ticket::{
+    CHALLENGE_TTL, ChallengeId, DEFAULT_MIN_READ_DURATION, DEFAULT_POLL_AFTER_MS, ExclusionContext,
+    HoldingRule, MAX_ASYNC_TTL, MAX_WRONG_CODE_ATTEMPTS, PauseSignal, ProtocolSurface,
+    RecordedApproval, Redemption, RetryCaller, SINGLE_APPROVER_TTL, TWO_APPROVER_TTL, Ticket,
+    TicketProgress, TicketSpec, TicketState, VoidReason, check_on_duty_availability,
+    pause_signal_for_ticket,
+};
+pub use webauthn::{
+    AssertionError, AssertionResponse, Ceremony, RelyingParty, VerifiedAssertion,
+    der_signature_to_fixed, derive_webauthn_challenge, encoded_webauthn_challenge,
+    verify_assertion,
+};
+
+use tatarus_core::Reason;
+
+/// Errors returned by human-approval operations.
+///
+/// Error messages never embed caller argument payloads, entry codes, or policy
+/// rule source text. Every variant maps deterministically to a caller-safe
+/// [`Reason`] via [`ApprovalError::reason`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ApprovalError {
+    /// A subject or ticket parameter violates structural bounds or invariants.
+    #[error("invalid approval input: {0}")]
+    Invalid(&'static str),
+    /// A `SelfUser` hold was requested on a tree whose `sub` is a workload service.
+    #[error("a service workload cannot approve a call as a human user")]
+    WorkloadCannotSelfApprove,
+    /// An agent in the actor chain or a linked tree is absent from the Registry,
+    /// so its accountable owner cannot be checked for separation of duties.
+    #[error("actor chain names an unregistered workload")]
+    UnknownActorInChain,
+    /// Nobody eligible to approve a group hold is currently on duty in its rota.
+    #[error("no eligible approver is currently on duty")]
+    ApproverUnavailable,
+    /// The ticket expired before all required approvals were collected or redeemed.
+    #[error("approval ticket has expired")]
+    Expired,
+    /// An operation requiring a pending ticket encountered another state.
+    #[error("approval ticket is not pending")]
+    NotPending,
+    /// An operation requiring a fully approved ticket encountered another state.
+    #[error("approval ticket does not yet hold all required approvals")]
+    NotApproved,
+    /// An approver explicitly rejected the held call.
+    #[error("approval request was denied by an approver")]
+    Denied,
+    /// The ticket was already redeemed for an operation; approvals are single-use.
+    #[error("approval ticket has already been redeemed")]
+    AlreadyRedeemed,
+    /// The ticket is permanently void (`PreviewChanged`, `TooManyWrongCodes`, etc.).
+    #[error("approval ticket is void: {0:?}")]
+    Void(VoidReason),
+    /// Recomputed `H` or assertion `H` does not match the ticket's pinned `H`.
+    #[error("recomputed request digest H does not match the ticket")]
+    DigestMismatch,
+    /// Retry caller `sub`, `actor`, or `txn` does not match the ticket's owner.
+    #[error("retry caller identity or delegation tree does not match the ticket")]
+    CallerMismatch,
+    /// The WebAuthn challenge is unknown to this ticket, expired, or already used.
+    #[error("approval challenge is unknown, expired, or already used")]
+    ChallengeInvalid,
+    /// The assertion's rule is not one of the rules holding this ticket.
+    #[error("assertion names a rule that does not hold this ticket")]
+    UnknownHoldingRule,
+    /// The approver is ineligible for this rule (self-approval, owner conflict,
+    /// linked-tree conflict, revoked, or outside the group).
+    #[error("approver is not eligible for this holding rule: {0}")]
+    NotEligible(&'static str),
+    /// The same person already recorded an approval for this holding rule.
+    #[error("approver has already signed for this holding rule")]
+    DuplicateApproverForRule,
+    /// Entry mode is required, and the typed code is missing or wrong, or no key was supplied.
+    #[error("entry confirmation code is missing or invalid")]
+    EntryCodeInvalid,
+    /// Cryptographic key derivation or random number generation failed.
+    #[error("cryptographic operation failed")]
+    Crypto,
+}
+
+impl ApprovalError {
+    /// Maps this error to the closed [`Reason`] vocabulary returned to callers.
+    #[must_use]
+    pub const fn reason(&self) -> Reason {
+        match self {
+            Self::ApproverUnavailable => Reason::ApproverUnavailable,
+            Self::Expired => Reason::ApprovalExpired,
+            Self::Denied => Reason::ApprovalDenied,
+            Self::AlreadyRedeemed
+            | Self::Void(_)
+            | Self::DigestMismatch
+            | Self::CallerMismatch
+            | Self::ChallengeInvalid
+            | Self::EntryCodeInvalid => Reason::ApprovalVoid,
+            Self::NotPending | Self::NotApproved => Reason::ApprovalRequired,
+            Self::Invalid(_)
+            | Self::WorkloadCannotSelfApprove
+            | Self::UnknownActorInChain
+            | Self::UnknownHoldingRule
+            | Self::NotEligible(_)
+            | Self::DuplicateApproverForRule => Reason::PolicyError,
+            Self::Crypto => Reason::DependencyUnavailable,
+        }
+    }
+}
