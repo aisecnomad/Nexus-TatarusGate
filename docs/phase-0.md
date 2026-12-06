@@ -4,6 +4,8 @@ This implementation is based on the supplied *TatarusGate — AI Agent Gateway A
 
 The maintainer selected MIT for TatarusGate. The supplied DOCX references separate Control matrix, Configuration reference, and Fork decision record tabs. The attachment contains the architecture narrative and six diagrams. Release acceptance criteria that depend on those tabs need the companion material. [License decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7383240070)
 
+Phase 0 covers capability 8 (OpenTelemetry, W3C Trace Context and signed receipts) and capability 11 (Envoy and agentgateway). The control inventory records what the pinned gateway supplies and which controls require deployment configuration or TatarusGate code. [Upstream control inventory](upstream-control-inventory.md)
+
 ## Run the local drill
 
 Install Rust with rustup and Python 3.11 or newer. The checkout pins Rust 1.100.0, matching agentgateway v1.8.1.
@@ -34,15 +36,78 @@ This drill measures a single host's reference revocation gate with disposable ke
 
 The gateway freshness ladder and revocation view live in `tatarus-revocation` and are used by the enforcement hook. The journal, replica and receipt spool live in `tatarus-revocation-state`, with the operator CLI in `tatarusctl`. The journal uses the workspace's `tatarus-crypto` and `tatarus-canon` crates. The CLI accepts the existing raw Ed25519 key files. Regression tests verify legacy receipts and replay and extend a revocation journal from PR #8's local binary against its retained checkpoint.
 
-The `tatarus-revocation-api` library serves `POST /v1/revocations/pull` over TLS
-1.3 with SPIFFE peer authentication. The service accepts the deployment's
-verified reader allowlist and checks it before parsing a request. Each page
-has at most 64 signed journal records. Only the final page carries a
-freshness heartbeat bound to the reader's challenge. The local Unix
-protocol uses the same page builder. The network integration tests replay
-the records against separate entry and freshness pins and verify reader
-authorization and cursor refusal. Wiring the network listener into the
-deployed authority and running the live push and kill drills remain open.
+The `tatarus-revocation-api` library serves `POST /v1/revocations/pull` and
+`POST /v1/revocations/stream` over TLS 1.3 with SPIFFE peer authentication.
+The service checks the deployment's verified reader allowlist before parsing
+a request. Pulls return up to 64 signed journal records. The final page has
+a freshness heartbeat bound to the reader's challenge. A stream resumes by
+sequence and hash and sends signed records and heartbeats as an RFC 7464
+JSON sequence. A durable commit wakes the subscriber. A periodic check
+also signs the current head once a second. Each subscriber has one buffered
+event and a bounded send time. The local Unix protocol uses the same journal
+read logic. The network integration tests verify reader authorization, cursor
+refusal, a live signed kill, and subscription shutdown.
+
+### Enable network distribution
+
+Add `--network-config FILE` to `tatarusctl serve` to enable the read-only
+listener alongside the private Unix operator socket. The file is strict JSON.
+Use the server's TLS files and deployment root pin in this shape.
+
+```json
+{
+  "bind": "127.0.0.1:9443",
+  "identity": {
+    "certificate_chain": "/run/revocation/svid.pem",
+    "private_key": "/run/revocation/key.pem",
+    "trust_bundle": "/run/revocation/bundle.pem"
+  },
+  "trust_roots": "/run/revocation/trust-roots.json",
+  "trust_roots_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "reader_policy": "/run/revocation/reader-policy.dsse.json"
+}
+```
+
+Replace the example digest with the SHA-256 of the trusted root file. The
+signed policy payload contains `version`, `cluster`, `authority`, and
+`readers`. Put the exact serving SPIFFE ID in `authority` and exact reader
+SPIFFE IDs in `readers`. Sign the RFC 8785 canonical payload as DSSE type
+`application/vnd.tatarusgate.revocation-readers.v1+json` with a valid
+`platform_admin` key from the pinned roots. The listener requires each
+reader's SVID to carry its pod UID. Keep the policy version state in the
+private socket directory on durable storage. Increase the signed version
+and restart the authority to change its reader policy. Certificate rotation
+reloads the PEM files for the same SPIFFE identity.
+
+On the watcher use `--network-config FILE` in place of `--dir`. The file
+contains `host`, `port`, `authority` (the server's exact SPIFFE ID), and
+`identity` with the same three PEM path fields for the watcher's own SVID.
+Pass both journal verification keys and the transaction selector as in the
+local drill. The watcher verifies the latest consistent push and pull heads
+independently. Keep any rollback checkpoint outside the authority journal.
+
+Exercise both binaries with disposable SPIFFE credentials and a signed
+policy before deploying the listener.
+
+```bash
+cargo build --locked -p tatarusctl
+cargo build --locked -p tatarusctl --example revocation_fixture
+python3 -B examples/revocation_latency.py --gateways 4 --rounds 25 --interval 0 \
+  --tls-fixture target/debug/examples/revocation_fixture --evidence ./mtls-drill.jsonl
+```
+
+The mTLS evidence file identifies the loopback transport. All processes use
+one host's monotonic clock. The watcher measurements start at the durable
+commit verified by the operator acknowledgment. The 6 December 2026 run
+recorded 100 verified denials over 25 rounds at p99 2.32 ms.
+
+The Kubernetes rehearsal uses the same binaries on restricted pods on two
+kind workers. Both watchers verify the signed journal head and reject the
+revoked fixture. Before timing, the rehearsal checks the executable digest
+and that the pods share the runner's monotonic clock. It binds disposable
+SPIFFE certificates to the actual test pod UIDs. The hosted run recorded
+both verified denials within one second. The Phase 0 exit still requires a
+rolling 30-day measurement from deployed enforcement points. [Hosted rehearsal](https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/47605731175)
 
 ## Implemented controls and evidence
 
