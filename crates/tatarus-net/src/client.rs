@@ -772,6 +772,9 @@ impl Client {
         deadline: Instant,
     ) -> Result<Response<Incoming>, ClientError> {
         let target = Target::of(&request, destination).map_err(ClientError::InvalidRequest)?;
+        if self.inner.source.presentable().is_none() {
+            return Err(ClientError::Handshake(HandshakeError::OwnIdentityExpired));
+        }
         let mut pooled = self.inner.checkout(destination);
         let mut request = request;
         loop {
@@ -883,6 +886,11 @@ impl Client {
         request: Request<RequestBody>,
         deadline: Instant,
     ) -> Result<Response<Incoming>, Failure> {
+        if self.inner.source.presentable().is_none() {
+            return Err(Failure::Final(ClientError::Handshake(
+                HandshakeError::OwnIdentityExpired,
+            )));
+        }
         let Connection {
             sender,
             link,
