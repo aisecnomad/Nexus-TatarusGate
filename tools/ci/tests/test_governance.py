@@ -501,11 +501,26 @@ class TheGatesRunWhole(unittest.TestCase):
                     # The external workspace sets tokio_unstable and its frame-pointer flag in
                     # its pinned Cargo config. Its own Clippy invocation still denies warnings.
                     expected = [
-                        "env -u RUSTFLAGS -u NETWORK -u RUST_LOG -u LOG_FORMAT cargo +1.100.0 test --workspace --locked",
+                        "unset RUSTFLAGS NETWORK RUST_LOG LOG_FORMAT",
                         "env -u RUSTFLAGS cargo +1.100.0 clippy --workspace --locked -- -D warnings",
                         "env -u RUSTFLAGS cargo +1.100.0 install --locked --version 0.22.3 cargo-deny",
                     ]
                 self.assertEqual(found, expected)
+
+    def test_fork_runs_isolated_snapshot_and_remaining_workspace_tests(self):
+        _, steps = job_parts(self.code, "fork")
+        step = next(s for s in steps if s[0].strip() == "- name: Test the locked workspace")
+        self.assertEqual([line.strip() for line in step[1:]], [
+            "run: |",
+            "set -euo pipefail",
+            'cd "$RUNNER_TEMP/fork-source"',
+            "unset RUSTFLAGS NETWORK RUST_LOG LOG_FORMAT",
+            "snapshot=tests::connect::incoming_connect_snapshots_request_for_cel_logging",
+            'cargo +1.100.0 test --locked -p agentgateway --test integration -- --exact "$snapshot" '
+            '--color never | tee "$RUNNER_TEMP/connect-snapshot.log"',
+            "grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' \"$RUNNER_TEMP/connect-snapshot.log\"",
+            'cargo +1.100.0 test --workspace --locked -- --exact --skip "$snapshot"',
+        ])
 
     def test_the_rust_lane_runs_its_gates_first_and_whole(self):
         header, steps = job_parts(self.code, "rust")
