@@ -142,6 +142,16 @@ with the run. The test exercises the shipped kind network policy controller
 while healthy. Production CNI fault behavior, the fork's performance
 comparison and deployed kill propagation require their own qualification.
 
+The hosted baseline also runs OpenTelemetry Collector 0.166.0 from its
+checksum-pinned release. Pass the Collector's Linux amd64 release archive
+as the third argument to run this check locally. The gateway exports to
+the collector over a namespace-restricted OTLP connection. The accepted
+fixture read carries a W3C traceparent. The report records the gateway
+server span beneath that parent and the gateway client span that the
+backend received. The check also confirms that the synthetic request
+header value stays out of the exported spans. The report retains IDs and
+outcomes. The collector and its detailed diagnostic logs are disposable.
+
 | Classification | Pinned upstream evidence and TatarusGate work |
 | --- | --- |
 | Inherited | HTTP routing and external authorization and processing adapters. The source exposes MCP guardrail interfaces and MCP transport tests. [HTTP filters](https://github.com/agentgateway/agentgateway/tree/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/agentgateway/src/http) · [MCP](https://github.com/agentgateway/agentgateway/tree/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/agentgateway/src/mcp) |
