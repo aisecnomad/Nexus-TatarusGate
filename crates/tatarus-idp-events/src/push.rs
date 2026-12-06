@@ -7,6 +7,7 @@
 //! | Body over [`MAX_TOKEN_LEN`] | `413`, no body |
 //! | `Content-Type` not `application/secevent+jwt` | `400`, `invalid_request` |
 //! | A token the receiver refuses | `400`, the RFC 8935 error object |
+//! | A token the receiver defers | `503`, `Retry-After` of the deferral, no body |
 //! | A dependency that cannot answer | `503`, `Retry-After: 5`, no body |
 //! | An accepted token | `202`, no body |
 //!
@@ -17,6 +18,8 @@
 //! The function takes a request whose body has already been read. The server
 //! must stop reading at [`MAX_TOKEN_LEN`] bytes (`tatarus_net::read_limited`
 //! does), so that an oversized body costs nothing beyond that.
+
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{ALLOW, CONTENT_TYPE, RETRY_AFTER};
@@ -79,14 +82,24 @@ pub fn respond(delivery: &Delivery) -> Response<Bytes> {
     match delivery {
         Delivery::Accepted(_) => status(StatusCode::ACCEPTED),
         Delivery::Rejected(rejection) => error_response(*rejection),
-        Delivery::Unavailable(_) => {
-            let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
-            response
-                .headers_mut()
-                .insert(RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECS));
-            response
-        }
+        Delivery::Deferred(deferral) => retry_later(retry_after_secs(deferral.retry_after)),
+        Delivery::Unavailable(_) => retry_later(RETRY_AFTER_SECS),
     }
+}
+
+/// Whole seconds for `Retry-After`: rounded up, at least one, at most an
+/// hour.
+fn retry_after_secs(wait: Duration) -> u32 {
+    let secs = wait.as_millis().div_ceil(1000).clamp(1, 3600);
+    u32::try_from(secs).unwrap_or(3600)
+}
+
+fn retry_later(secs: u32) -> Response<Bytes> {
+    let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from(secs));
+    response
 }
 
 /// The `400` response for a refusal, with the RFC 8935 error object.

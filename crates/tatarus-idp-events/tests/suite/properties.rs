@@ -56,19 +56,29 @@ proptest! {
         c["aud"] = json!(audiences);
         let delivery = h.receive(&sign(&keys().entra, &header(&keys().entra), &c));
 
+        // Accepted inside the window; deferred when at most five minutes
+        // beyond the one-minute skew, so the transmitter retries; refused
+        // beyond that, before the window, or when not addressed here.
         let expected = if !addressed {
-            Err(Rejection::WrongAudience)
+            Err(Err(Rejection::WrongAudience))
+        } else if offset > 60 + 300 {
+            Err(Err(Rejection::IssuedInFuture))
         } else if offset > 60 {
-            Err(Rejection::IssuedInFuture)
+            Err(Ok(std::time::Duration::from_secs(u64::try_from(offset - 60).unwrap())))
         } else if offset < -600 {
-            Err(Rejection::Stale)
+            Err(Err(Rejection::Stale))
         } else {
             Ok(())
         };
         match (delivery, expected) {
             (Delivery::Accepted(_), Ok(())) => prop_assert_eq!(h.sink.writes().len(), 1),
-            (Delivery::Rejected(got), Err(want)) => {
+            (Delivery::Rejected(got), Err(Err(want))) => {
                 prop_assert_eq!(got, want);
+                prop_assert!(h.sink.writes().is_empty());
+            }
+            (Delivery::Deferred(got), Err(Ok(wait))) => {
+                prop_assert_eq!(got.reason, tatarus_idp_events::DeferReason::IssuedAhead);
+                prop_assert_eq!(got.retry_after, wait);
                 prop_assert!(h.sink.writes().is_empty());
             }
             (got, want) => prop_assert!(false, "got {:?}, expected {:?}", got, want),
@@ -124,8 +134,10 @@ fn no_single_character_change_of_a_valid_token_is_accepted() {
                 let mut mutant = bytes.to_vec();
                 mutant[position] = substitute;
                 let delivery = h.receiver.receive(&mutant, now());
+                // Refused, or deferred (a changed kid names a key not
+                // pinned): never accepted, and nothing is written.
                 assert!(
-                    matches!(delivery, Delivery::Rejected(_)),
+                    matches!(delivery, Delivery::Rejected(_) | Delivery::Deferred(_)),
                     "position {position}, substitute {}: {delivery:?}",
                     char::from(substitute)
                 );

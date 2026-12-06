@@ -44,26 +44,35 @@ admits (`rsa::RsaPublicKey`, `jws::verify_compact_rs256_pinned`).
    providers it may name; the event types it may send; and its window for
    `iat`. The algorithm is the pinned key's. The authenticated header must
    carry `typ` `secevent+jwt`, `aud` must name the receiver, and `iat` must
-   fall inside the issuer's window (one hour by default, one minute to one
-   day) and at most a minute ahead (five at most). Keys are not fetched from a
+   fall inside the issuer's window (one day by default, one minute to one
+   week, so that it covers a transmitter's retries through an outage) and at most a minute ahead (five at most). Keys are not fetched from a
    JWKS endpoint at run time; a rotation is pinned with old and new keys
    overlapping. Transport client authentication stays a deployment option:
-   no event is believed without the signature.
+   no event is believed without the signature. `iat` may be an RFC 7519
+   NumericDate with a fraction. A `kid` is any 1 to 256 bytes of visible
+   ASCII, so identifiers in standard base64 can be pinned, and a key placed
+   in the ES256 variant that is not P-256 is refused at load.
 
 2. **Delivery is RFC 8935.** `202` with no body only after the revocation
    entry is durable. `400` with `{"err", "description"}` for a refused token,
    with the codes of RFC 8935 section 2.4 and a fixed description that never
-   quotes the token. `503` with `Retry-After: 5` when the subject mapping, the
-   list or the replay store cannot answer, with nothing acknowledged, so the
-   transmitter retries. `405`, `404` and `413` for a request that is not a
+   quotes the token. `503` with `Retry-After` when the token may be accepted
+   later, so that a genuine revocation is never lost to a condition that is
+   not the token's: a `kid` the issuer has not pinned yet (a rotation; five
+   minutes), an `iat` up to five minutes beyond the skew (until the clock
+   reaches it), or an issuer over its write budget (until a write is free).
+   `503` with `Retry-After: 5` when the subject mapping, the list or the
+   replay store cannot answer, with nothing acknowledged, so the transmitter
+   retries. `405`, `404` and `413` for a request that is not a
    delivery.
 
 3. **The tenant comes from configuration, never from the token.** Each issuer
    is pinned to one tenant. The subject must be an RFC 9493 `iss_sub`
    identifier, or a Shared Signals complex subject whose `user` member is
    one, and its `iss` must be an identity provider the issuer is pinned to
-   speak for. A subject named a second time (a JWT `sub` claim, or a `subject`
-   member in the event payload) is refused rather than reconciled.
+   speak for. A `subject` member in the event payload is refused rather than
+   reconciled, and a JWT `sub` claim is accepted only where it names the
+   same person: the same text, and the subject's issuer is the token's own.
 
 4. **Event types are an explicit list per issuer, matched as exact URIs**,
    each mapped to a cause (session revoked, user disabled, user deleted).
@@ -74,25 +83,42 @@ admits (`rsa::RsaPublicKey`, `jws::verify_compact_rs256_pinned`).
 5. **SCIM lifecycle hooks are accepted only as signed tokens (RFC 9967).** A
    raw SCIM request carries no signature and is not read.
 
-6. **Revocation only.** No event lifts an entry; lifting remains a two-person
-   act. Every cause revokes all the user's trees, as the specification says
-   for a revoked session.
+6. **Revocation only, and a session revocation is bounded.** No event lifts
+   an entry; lifting remains a two-person act. A disablement or a deletion
+   covers every tree of the user. A session revocation covers "every live
+   tree for that sub": the trees whose root access token was issued at or
+   before the event (its `event_timestamp` when given and not after `iat`,
+   else `iat`), carried as `UserRevocation::issued_before`. Writing an
+   unbounded user entry for it would refuse every later sign-in until two
+   people lift it, which turns each logout into a lockout. A list that cannot
+   express the bound writes the entry without it, which refuses more; the
+   Phase 0 journal is such a list (known limit I8).
 
 7. **Replay.** The receiver keys its memory on the issuer and the `jti`, and
    compares the digest of the signed bytes, not the token's text (an ES256
    signature has a second spelling). A repeat is answered `202` and writes
-   nothing; a `jti` reused for other bytes is refused. The store is consulted
-   before the write and updated only after it, so a failed write leaves the
-   retry to be processed in full.
+   nothing. A `jti` reused for other bytes is processed and reported: the
+   token is authentic and can only revoke, so refusing it would only lose a
+   revocation. The store is consulted before the write and updated only
+   after it, so a failed write leaves the retry to be processed in full. The
+   in-memory store gives each issuer its own share.
 
-8. **Ports, not links.** The receiver reaches the Token Service's subject
+8. **A write budget per issuer.** 600 entries a minute by default (1 to
+   100,000), as a token bucket. Beyond it the receiver defers, so a mass
+   revocation is slowed and not lost, and a stolen issuer key cannot fill
+   the list faster than the operator can unpin the issuer. A write that
+   fails gives its budget back. The list's own capacity per tenant is the
+   list's to guard (known limit I8).
+
+9. **Ports, not links.** The receiver reaches the Token Service's subject
    mapping through `SubjectResolver` and the list through `RevocationSink`.
    It reads no clock and holds no private key.
 
-9. **No personal data at rest.** Neither the token nor the identity
-   provider's subject is stored or logged. The replay store keeps digests,
-   the outcome carries the opaque handle, and `IdpSubject` prints its
-   subject's length only.
+10. **No personal data at rest.** Neither the token nor the identity
+    provider's subject is stored or logged. The replay store keeps digests,
+    the outcome carries the opaque handle and an event identifier hashed
+    from the issuer and the `jti` (not from the signed bytes, which hold the
+    subject), and `IdpSubject` prints its subject's length only.
 
 ## Consequences
 
@@ -100,10 +126,10 @@ admits (`rsa::RsaPublicKey`, `jws::verify_compact_rs256_pinned`).
   by issuer and subject, cannot use this endpoint. That is the intent: an
   unsigned or loosely named event is a lever to revoke any user, or a way to
   miss one.
-- A key rotation at an identity provider needs a configuration change before
-  the provider switches keys. A rotation not pinned in time shows as
-  `invalid_key` refusals at the transmitter, and the user's trees still end
-  by the other two signals.
+- A key rotation at an identity provider needs a configuration change. A
+  rotation not pinned in time is deferred (`503`, five minutes), so its
+  events are delivered once the key is pinned, as long as the transmitter
+  keeps retrying.
 - The replay memory in `MemoryReplayStore` is per process. A repeat that
   reaches another replica, or this one after a restart, is processed again.
   Writing an entry for a user who has one changes nothing, so the only effect
@@ -146,11 +172,40 @@ and are listed for a session with access to confirm:
 None of these is accepted by default: each is a constant that configuration
 must list for an issuer.
 
+## Review
+
+An adversarial read by a separate agent of the authoring session (not an
+independent session's review) found no way to a write without a pinned
+signature, no write into another tenant or for another user, no parser
+differential that changes a decision, no panic and no leak of the subject
+or the token. Its findings and what was done:
+
+| # | Severity | Finding | Done |
+| --- | --- | --- | --- |
+| R5 | High | One issuer can fill the shared Phase 0 journal (10,000 records for every tenant), after which other tenants' revocations and operator kills fail | A write budget per issuer (decision 8). The journal's global cap is the list's: known limit I8, reported on the ledger |
+| R2 | Medium | A genuine revocation ended in a final `400` after a receiver outage longer than the window, from a clock 61 s fast, or during a key rotation not yet pinned | The default window is one day (a week at most); an `iat` a little ahead and an unpinned `kid` are deferred with `503` (decision 2) |
+| R7 | Medium | A session revocation, even a user's own logout, became an unbounded user entry | Bounded by the event (decision 6), unbounded only where the list cannot express the bound |
+| R3 | Low | A `jti` reused for other bytes lost a genuine revocation | Processed and reported (decision 7) |
+| R4 | Low | One issuer could fill the shared replay store and switch off replay protection for the others | A share per issuer (decision 7) |
+| R1 | Low | An Ed25519 key placed in the public `Es256` variant was accepted at load, and with it EdDSA tokens | Refused at load |
+| R6 | Low | A NumericDate `iat` with a fraction was refused | Accepted, rounded down to whole seconds |
+| R8 | Info | A `kid` in standard base64 could not be pinned | Any printable `kid` up to 256 bytes |
+| R10 | Info | A `sub` naming the same person as `sub_id` was refused | Accepted when it names the same person of the token's issuer |
+
+Fixing R5 brought out one more defect, fixed with it: the first write budget
+counted in thousandths of a write and dropped the remainder of every refill,
+so a transmitter retrying every few milliseconds could stop the budget from
+ever refilling. It now counts in units that make each millisecond's refill
+exact. Each finding is pinned by a test.
+
 ## Residual risk
 
 - A compromised identity-provider signing key can revoke any user of that
-  provider in its tenant. It cannot reach another tenant, another identity
-  provider or another issuer's users, and it cannot lift anything.
+  provider in its tenant, at its write budget's rate. It cannot reach
+  another tenant's entries, another identity provider or another issuer's
+  users, and it cannot lift anything. On a list with one capacity for every
+  tenant, as the Phase 0 journal has, filling that capacity still affects
+  every tenant: the list must guard its capacity per tenant (I8).
 - The receiver trusts the Token Service's mapping. A mapping that differs
   from the one applied at the edge names handles no tree carries, and the
   push signal then fails silently for those users; the poll and expiry

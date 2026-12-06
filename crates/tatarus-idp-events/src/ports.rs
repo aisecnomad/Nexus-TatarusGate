@@ -15,7 +15,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use tatarus_core::{Namespace, UserHandle};
+use tatarus_core::{Namespace, UnixMillis, UserHandle};
 
 use crate::claims::IdpSubject;
 use crate::config::{Cause, IssuerName};
@@ -54,6 +54,15 @@ pub struct UserRevocation {
     pub cause: Cause,
     /// The issuer whose event caused the entry, by its configured name.
     pub issuer: IssuerName,
+    /// For a session revocation, the bound of the entry: it covers the
+    /// user's trees whose root access token was issued at or before this
+    /// time, so a later sign-in is not refused ("every live tree for that
+    /// sub is revoked"). `None` for a disablement or a deletion, which covers
+    /// every tree until two people lift it.
+    ///
+    /// A list that cannot express the bound must write the entry without it:
+    /// refusing more is the safe failure. The Phase 0 journal is such a list.
+    pub issued_before: Option<UnixMillis>,
 }
 
 impl fmt::Debug for UserRevocation {
@@ -63,6 +72,7 @@ impl fmt::Debug for UserRevocation {
             .field("user", &self.user.as_str())
             .field("cause", &self.cause)
             .field("issuer", &self.issuer.as_str())
+            .field("issued_before", &self.issued_before)
             .finish()
     }
 }

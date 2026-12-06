@@ -34,7 +34,7 @@ fn a_repeat_is_accepted_without_a_second_write() {
         second.user, None,
         "a repeat does not ask the Token Service again"
     );
-    assert_eq!(first.signed_digest, second.signed_digest);
+    assert_eq!(first.event_id, second.event_id);
     assert_eq!(h.sink.writes().len(), 1);
     assert_eq!(h.resolver.calls.load(Ordering::SeqCst), 1);
 }
@@ -80,7 +80,7 @@ fn the_second_spelling_of_an_es256_signature_is_the_same_delivery() {
     assert!(is_accepted(&h.receive(&token)));
     match h.receive(&twin) {
         Delivery::Accepted(accepted) => assert!(accepted.repeat),
-        other @ (Delivery::Rejected(_) | Delivery::Unavailable(_)) => {
+        other @ (Delivery::Rejected(_) | Delivery::Deferred(_) | Delivery::Unavailable(_)) => {
             panic!("the twin must be a repeat, got {other:?}")
         }
     }
@@ -117,7 +117,7 @@ fn a_resolver_that_cannot_answer_gives_503_and_the_retry_is_processed() {
     h.resolver.down.store(false, Ordering::SeqCst);
     match h.receive(&token) {
         Delivery::Accepted(accepted) => assert!(!accepted.repeat),
-        other @ (Delivery::Rejected(_) | Delivery::Unavailable(_)) => {
+        other @ (Delivery::Rejected(_) | Delivery::Deferred(_) | Delivery::Unavailable(_)) => {
             panic!("the retry must be processed in full, got {other:?}")
         }
     }
@@ -141,7 +141,7 @@ fn a_list_that_cannot_write_gives_503_and_the_retry_is_processed() {
     h.sink.down.store(false, Ordering::SeqCst);
     match h.receive(&token) {
         Delivery::Accepted(accepted) => assert!(!accepted.repeat),
-        other @ (Delivery::Rejected(_) | Delivery::Unavailable(_)) => {
+        other @ (Delivery::Rejected(_) | Delivery::Deferred(_) | Delivery::Unavailable(_)) => {
             panic!("the retry must be processed in full, got {other:?}")
         }
     }
@@ -159,7 +159,7 @@ fn a_full_replay_store_still_answers_202_after_the_write() {
             assert!(!accepted.replay_recorded);
             assert!(accepted.user.is_some());
         }
-        other @ (Delivery::Rejected(_) | Delivery::Unavailable(_)) => {
+        other @ (Delivery::Rejected(_) | Delivery::Deferred(_) | Delivery::Unavailable(_)) => {
             panic!("expected Accepted, got {other:?}")
         }
     }
@@ -224,4 +224,135 @@ fn a_refused_token_is_never_remembered_so_it_cannot_block_the_real_one() {
     assert!(is_accepted(
         &h.receive(&okta_session_revoked("00u-victim", "predicted-jti"))
     ));
+}
+
+#[test]
+fn a_kid_not_yet_pinned_is_deferred_and_accepted_once_it_is() {
+    // Review finding R2: during a key rotation that configuration has not
+    // caught up with, the transmitter is asked to retry instead of being
+    // told its revocation is wrong for good.
+    let rotated = Es256::new(Some("okta-2027-04"));
+    let token = sign(
+        &rotated,
+        &header(&rotated),
+        &claims(
+            OKTA,
+            tatarus_idp_events::event_types::CAEP_SESSION_REVOKED,
+            iss_sub(OKTA_USERS, "00u-rotation"),
+            "jti-rotation",
+        ),
+    );
+    let h = Harness::new();
+    assert_eq!(
+        h.receive(&token),
+        Delivery::Deferred(tatarus_idp_events::Deferral {
+            reason: tatarus_idp_events::DeferReason::KeyNotPinned,
+            retry_after: std::time::Duration::from_secs(300),
+        })
+    );
+    h.assert_untouched();
+
+    // The operator pins the new key; the retried token is accepted.
+    let mut spec = okta_spec();
+    spec.keys.push(rotated.pinned());
+    let config =
+        tatarus_idp_events::ReceiverConfig::new(AUDIENCE, vec![spec, entra_spec()]).unwrap();
+    let resolver = Resolver::default();
+    let sink = Sink::default();
+    let receiver = Receiver::new(config, &resolver, &sink, MemoryReplayStore::default());
+    assert!(is_accepted(&receiver.receive(token.as_bytes(), now())));
+}
+
+#[test]
+fn a_token_a_little_ahead_of_the_clock_is_deferred_then_accepted() {
+    // Review finding R2: a transmitter whose clock is 61 s fast retries and
+    // succeeds instead of losing the revocation.
+    let h = Harness::new();
+    let mut c = claims(
+        OKTA,
+        tatarus_idp_events::event_types::CAEP_SESSION_REVOKED,
+        iss_sub(OKTA_USERS, "00u-skew"),
+        "jti-skew",
+    );
+    c["iat"] = serde_json::json!(NOW_SECS + 61);
+    let token = sign(&keys().okta_current, &header(&keys().okta_current), &c);
+    assert_eq!(
+        h.receive(&token),
+        Delivery::Deferred(tatarus_idp_events::Deferral {
+            reason: tatarus_idp_events::DeferReason::IssuedAhead,
+            retry_after: std::time::Duration::from_secs(1),
+        })
+    );
+    h.assert_untouched();
+    assert!(is_accepted(
+        &h.receive_at(&token, UnixMillis::from_secs(NOW_SECS + 2))
+    ));
+}
+
+#[test]
+fn an_issuer_that_uses_its_budget_is_deferred_and_others_are_not() {
+    // Review finding R5: one issuer, honest or not, cannot write faster than
+    // its budget; the surplus is deferred, not lost, and other issuers are
+    // not affected.
+    let mut okta = okta_spec();
+    okta.writes_per_minute = Some(2);
+    let config =
+        tatarus_idp_events::ReceiverConfig::new(AUDIENCE, vec![okta, entra_spec()]).unwrap();
+    let resolver = Resolver::default();
+    let sink = Sink::default();
+    let receiver = Receiver::new(config, &resolver, &sink, MemoryReplayStore::default());
+    let receive = |token: &str, at: UnixMillis| receiver.receive(token.as_bytes(), at);
+
+    let first = okta_session_revoked("00u-1", "b-1");
+    assert!(is_accepted(&receive(&first, now())));
+    assert!(is_accepted(&receive(
+        &okta_session_revoked("00u-2", "b-2"),
+        now()
+    )));
+    let third = okta_session_revoked("00u-3", "b-3");
+    assert_eq!(
+        receive(&third, now()),
+        Delivery::Deferred(tatarus_idp_events::Deferral {
+            reason: tatarus_idp_events::DeferReason::WriteBudget,
+            retry_after: std::time::Duration::from_secs(30),
+        })
+    );
+    // A repeat costs nothing, and another issuer is untouched.
+    assert!(is_accepted(&receive(&first, now())));
+    assert!(is_accepted(&receive(
+        &entra_account_disabled("u-1", "e-b-1"),
+        now()
+    )));
+    // Thirty seconds later the deferred token goes through.
+    assert!(is_accepted(&receive(
+        &third,
+        UnixMillis::from_secs(NOW_SECS + 30)
+    )));
+    assert_eq!(sink.writes().len(), 4);
+}
+
+#[test]
+fn a_write_that_fails_gives_its_budget_back() {
+    let mut okta = okta_spec();
+    okta.writes_per_minute = Some(1);
+    let config =
+        tatarus_idp_events::ReceiverConfig::new(AUDIENCE, vec![okta, entra_spec()]).unwrap();
+    let resolver = Resolver::default();
+    let sink = Sink::default();
+    let receiver = Receiver::new(config, &resolver, &sink, MemoryReplayStore::default());
+    let token = okta_session_revoked("00u-refund", "jti-refund");
+    sink.down.store(true, Ordering::SeqCst);
+    assert_eq!(
+        receiver.receive(token.as_bytes(), now()),
+        Delivery::Unavailable(Dependency::RevocationList)
+    );
+    resolver.down.store(true, Ordering::SeqCst);
+    sink.down.store(false, Ordering::SeqCst);
+    assert_eq!(
+        receiver.receive(token.as_bytes(), now()),
+        Delivery::Unavailable(Dependency::SubjectResolver)
+    );
+    resolver.down.store(false, Ordering::SeqCst);
+    // The one write a minute is still there for the retry.
+    assert!(is_accepted(&receiver.receive(token.as_bytes(), now())));
 }

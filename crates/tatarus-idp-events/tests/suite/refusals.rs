@@ -160,11 +160,6 @@ fn cases() -> Vec<Case> {
         ),
         ("no iat", || without_claim("iat"), MalformedClaims),
         (
-            "an iat with a fraction",
-            || with_claim("iat", json!(1_800_000_000.5)),
-            MalformedClaims,
-        ),
-        (
             "an iat as text",
             || with_claim("iat", json!("1800000000")),
             MalformedClaims,
@@ -204,14 +199,9 @@ fn cases() -> Vec<Case> {
             UnknownIssuer,
         ),
         (
-            "a kid the issuer did not pin",
-            || with_header("kid", json!("okta-1999")),
-            UnknownKey,
-        ),
-        (
             "no kid where the issuer pins two keys",
             || without_header("kid"),
-            UnknownKey,
+            KidMissing,
         ),
         // 6. The signature.
         (
@@ -288,14 +278,14 @@ fn cases() -> Vec<Case> {
         ),
         // 8. Time.
         (
-            "issued an hour and a second ago",
-            || with_claim("iat", json!(NOW_SECS - 3601)),
+            "issued a day and a second ago",
+            || with_claim("iat", json!(NOW_SECS - 86_401)),
             Stale,
         ),
         ("issued before 1970", || with_claim("iat", json!(-1)), Stale),
         (
-            "issued 61 seconds ahead",
-            || with_claim("iat", json!(NOW_SECS + 61)),
+            "issued more than the skew and five minutes ahead",
+            || with_claim("iat", json!(NOW_SECS + 60 + 301)),
             IssuedInFuture,
         ),
         // 9. The event.
@@ -426,32 +416,53 @@ fn a_body_that_is_not_utf8_is_not_compact() {
 }
 
 #[test]
-fn a_reused_jti_with_other_bytes_is_refused_and_writes_nothing_more() {
+fn a_reused_jti_with_other_bytes_is_processed_and_reported() {
+    // Review finding R3: refusing a validly signed token because its jti was
+    // used before (two feeds of one transmitter, or a decoy sent first by a
+    // holder of the issuer's key) only loses a revocation. It is processed,
+    // and the reuse is reported for an alert.
     let h = Harness::new();
     assert!(matches!(
-        h.receive(&okta_session_revoked("00u-a", "same-jti")),
+        h.receive(&okta_session_revoked("00u-alice", "1001")),
         Delivery::Accepted(_)
     ));
-    let other = okta_session_revoked("00u-b", "same-jti");
-    assert_eq!(
-        h.receive(&other),
-        Delivery::Rejected(Rejection::ReplayConflict)
+    let bob = sign(
+        &keys().okta_current,
+        &okta_header(),
+        &claims(
+            OKTA,
+            tatarus_idp_events::event_types::RISC_ACCOUNT_DISABLED,
+            iss_sub(OKTA_USERS, "00u-bob"),
+            "1001",
+        ),
     );
-    assert_eq!(h.sink.writes().len(), 1);
-    assert_eq!(
-        h.resolver.calls.load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+    match h.receive(&bob) {
+        Delivery::Accepted(accepted) => {
+            assert!(accepted.jti_reused);
+            assert!(!accepted.repeat);
+        }
+        other @ (Delivery::Rejected(_) | Delivery::Deferred(_) | Delivery::Unavailable(_)) => {
+            panic!("bob's deactivation was not processed: {other:?}")
+        }
+    }
+    let bob_handle = handle_of(OKTA_TENANT, OKTA_USERS, "00u-bob");
+    assert!(h.sink.writes().iter().any(|w| w.user == bob_handle));
+    assert_eq!(h.sink.writes().len(), 2);
+    // The newer token is what the store now holds: its repeat is a repeat.
+    match h.receive(&bob) {
+        Delivery::Accepted(accepted) => assert!(accepted.repeat),
+        other @ (Delivery::Rejected(_) | Delivery::Deferred(_) | Delivery::Unavailable(_)) => {
+            panic!("{other:?}")
+        }
+    }
 }
 
 #[test]
 fn the_cases_reach_every_refusal() {
-    let mut reached: BTreeSet<String> = cases()
+    let reached: BTreeSet<String> = cases()
         .into_iter()
         .map(|(_, _, rejection)| format!("{rejection:?}"))
         .collect();
-    // Reached by its own test above, which needs two deliveries.
-    reached.insert(format!("{:?}", Rejection::ReplayConflict));
     let all: BTreeSet<String> = Rejection::ALL.iter().map(|r| format!("{r:?}")).collect();
     assert_eq!(reached, all);
 }

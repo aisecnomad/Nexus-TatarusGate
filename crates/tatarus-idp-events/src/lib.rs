@@ -25,8 +25,9 @@
 //!   `typ: secevent+jwt`, so an ID token or an access token the same key
 //!   signed is not read as an event (RFC 8417 section 2.3).
 //! * **Addressed here, and fresh.** `aud` must name this receiver, and `iat`
-//!   must fall inside the issuer's window (one hour by default, at most one
-//!   day) and at most a minute ahead of the receiver's clock.
+//!   must fall inside the issuer's window (one day by default, at most a
+//!   week) and at most a minute ahead of the receiver's clock. A token a few
+//!   minutes ahead is deferred, not refused.
 //! * **Bound to one tenant and to named identity providers.** A token never
 //!   names its tenant: the tenant is the one configuration pins for the
 //!   issuer. The subject must be an RFC 9493 `iss_sub` identifier (or a
@@ -44,17 +45,23 @@
 //! |---|---|---|---|
 //! | 1 | A compact JWS of at most 16 KiB in its canonical spelling | [`Rejection::NotCompact`] | `invalid_request` |
 //! | 2 | The unauthenticated `iss` names a pinned issuer | [`Rejection::UnknownIssuer`] | `invalid_issuer` |
-//! | 3 | The unauthenticated `kid` names one of its keys | [`Rejection::UnknownKey`] | `invalid_key` |
+//! | 3 | The unauthenticated `kid` names one of its keys (a `kid` not yet pinned is deferred) | [`Rejection::KidMissing`] | `invalid_key` |
 //! | 4 | The signature verifies; the header names the pinned algorithm and no `crit` | [`Rejection::BadSignature`], [`Rejection::AlgorithmNotPinned`], [`Rejection::CriticalHeader`] | `invalid_key`, `invalid_request` |
 //! | 5 | `typ` is `secevent+jwt` | [`Rejection::NotTyped`] | `invalid_request` |
 //! | 6 | The authenticated `iss` is the same; `jti` and `iat` are present and well-formed | [`Rejection::MalformedClaims`] | `invalid_request` |
 //! | 7 | `aud` names this receiver | [`Rejection::WrongAudience`] | `invalid_audience` |
-//! | 8 | `iat` is inside the window | [`Rejection::Stale`], [`Rejection::IssuedInFuture`] | `invalid_request` |
+//! | 8 | `iat` is inside the window (a few minutes ahead is deferred) | [`Rejection::Stale`], [`Rejection::IssuedInFuture`] | `invalid_request` |
 //! | 9 | Exactly one event, of a type configured for the issuer | [`Rejection::EventCount`], [`Rejection::EventTypeNotAccepted`] | `invalid_request` |
-//! | 10 | The subject is named once: in `sub_id`, not also in `sub` or the event | [`Rejection::AmbiguousSubject`] | `invalid_request` |
+//! | 10 | The subject is named once: in `sub_id`, not also in the event, and a `sub` beside it names the same person | [`Rejection::AmbiguousSubject`] | `invalid_request` |
 //! | 11 | `sub_id` is an accepted format | [`Rejection::SubjectFormatNotAccepted`] | `invalid_request` |
 //! | 12 | The subject's identity provider is one the issuer speaks for | [`Rejection::SubjectIssuerNotAllowed`] | `access_denied` |
-//! | 13 | The `jti` was not used before for other bytes | [`Rejection::ReplayConflict`] | `invalid_request` |
+//!
+//! A refusal is final: `400`, and the transmitter does not retry. Three
+//! conditions are not the token's fault and are deferred instead, with `503`
+//! and `Retry-After`, so that a genuine revocation is never lost to them: a
+//! `kid` the issuer has not pinned yet (a rotation), an `iat` up to five
+//! minutes ahead of the receiver's clock, and an issuer that has used its
+//! write budget ([`DeferReason`]).
 //!
 //! An event type is accepted only if configuration lists its exact URI for
 //! the issuer. A type that is not listed is refused with `400`, never
@@ -69,7 +76,25 @@
 //! subject mapping, the list or the replay store cannot answer, the receiver
 //! answers `503` with `Retry-After` and has acknowledged nothing, so the
 //! transmitter's retry is processed in full. A repeat of a token already
-//! accepted is answered `202` and writes nothing.
+//! accepted is answered `202` and writes nothing. A `jti` reused for other
+//! bytes is processed (the token is authentic and can only revoke) and
+//! reported.
+//!
+//! # How much an issuer may write
+//!
+//! Each issuer has a write budget, 600 entries a minute by default, as a
+//! token bucket. Beyond it the receiver defers, so a mass revocation is
+//! slowed and not lost, and a stolen issuer key cannot fill the list faster
+//! than the operator can unpin the issuer. The list's own capacity per tenant
+//! is the list's to guard.
+//!
+//! # What a session revocation covers
+//!
+//! A session revocation is written with a bound, [`UserRevocation::issued_before`]:
+//! the user's trees whose root access token was issued at or before the
+//! event. "Every live tree for that sub is revoked", and a later sign-in is
+//! not. A disablement or a deletion has no bound. A list that cannot express
+//! the bound writes the entry without it, which refuses more.
 //!
 //! # What it never does
 //!
@@ -105,18 +130,20 @@ mod token;
 
 pub use claims::IdpSubject;
 pub use config::{
-    Cause, ConfigError, DEFAULT_FUTURE_SKEW, DEFAULT_MAX_AGE, Issuer, IssuerKey, IssuerName,
-    IssuerSpec, MAX_EVENT_TYPE_LEN, MAX_EVENT_TYPES, MAX_FUTURE_SKEW, MAX_ISSUERS,
-    MAX_KEYS_PER_ISSUER, MAX_MAX_AGE, MAX_SUBJECT_ISSUERS, MAX_URI_LEN, MIN_MAX_AGE, PinnedKey,
-    ReceiverConfig,
+    Cause, ConfigError, DEFAULT_FUTURE_SKEW, DEFAULT_MAX_AGE, DEFAULT_WRITES_PER_MINUTE, Issuer,
+    IssuerKey, IssuerName, IssuerSpec, MAX_EVENT_TYPE_LEN, MAX_EVENT_TYPES, MAX_FUTURE_SKEW,
+    MAX_ISSUERS, MAX_KEYS_PER_ISSUER, MAX_KID_LEN, MAX_MAX_AGE, MAX_SUBJECT_ISSUERS, MAX_URI_LEN,
+    MAX_WRITES_PER_MINUTE, MIN_MAX_AGE, PinnedKey, ReceiverConfig,
 };
 pub use ports::{RevocationSink, SubjectResolver, Unavailable, UserRevocation};
 pub use receiver::{Accepted, Delivery, Dependency, Receiver};
-pub use rejection::{ErrorCode, Rejection};
+pub use rejection::{DeferReason, Deferral, ErrorCode, Rejection};
 pub use replay::{
     DEFAULT_CAPACITY, MemoryReplayStore, ReplayKey, ReplayStore, ReplayStoreError, Seen,
 };
-pub use token::{MAX_TOKEN_LEN, VerifiedEvent, verify};
+pub use token::{
+    KEY_NOT_PINNED_RETRY, MAX_DEFERRABLE_AHEAD, MAX_TOKEN_LEN, Refusal, VerifiedEvent, verify,
+};
 
 /// Well-known event type URIs.
 ///

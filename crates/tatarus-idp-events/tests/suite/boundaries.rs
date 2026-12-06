@@ -20,9 +20,20 @@ use crate::common::*;
 #[test]
 fn the_limits_have_their_documented_values() {
     assert_eq!(MAX_TOKEN_LEN, 16_384);
-    assert_eq!(DEFAULT_MAX_AGE, Duration::from_secs(3_600));
+    assert_eq!(DEFAULT_MAX_AGE, Duration::from_secs(86_400));
     assert_eq!(MIN_MAX_AGE, Duration::from_secs(60));
-    assert_eq!(MAX_MAX_AGE, Duration::from_secs(86_400));
+    assert_eq!(MAX_MAX_AGE, Duration::from_secs(604_800));
+    assert_eq!(tatarus_idp_events::DEFAULT_WRITES_PER_MINUTE, 600);
+    assert_eq!(tatarus_idp_events::MAX_WRITES_PER_MINUTE, 100_000);
+    assert_eq!(tatarus_idp_events::MAX_KID_LEN, 256);
+    assert_eq!(
+        tatarus_idp_events::MAX_DEFERRABLE_AHEAD,
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        tatarus_idp_events::KEY_NOT_PINNED_RETRY,
+        Duration::from_secs(300)
+    );
     assert_eq!(DEFAULT_FUTURE_SKEW, Duration::from_secs(60));
     assert_eq!(MAX_FUTURE_SKEW, Duration::from_secs(300));
     assert_eq!(MAX_ISSUERS, 64);
@@ -107,7 +118,7 @@ fn a_store_lent_by_reference_remembers_like_an_owned_one() {
     assert_eq!(store.len(), 1);
     match receiver.receive(token.as_bytes(), now()) {
         Delivery::Accepted(accepted) => assert!(accepted.repeat),
-        other @ (Delivery::Rejected(_) | Delivery::Unavailable(_)) => {
+        other @ (Delivery::Rejected(_) | Delivery::Deferred(_) | Delivery::Unavailable(_)) => {
             panic!("expected a repeat, got {other:?}")
         }
     }
@@ -121,6 +132,7 @@ fn what_is_printed_names_the_tenant_the_handle_the_cause_and_the_issuer() {
         user: handle_of(OKTA_TENANT, OKTA_USERS, "x"),
         cause: Cause::UserDisabled,
         issuer: IssuerName::parse("okta-prod").unwrap(),
+        issued_before: None,
     };
     let text = format!("{revocation:?}");
     for part in [

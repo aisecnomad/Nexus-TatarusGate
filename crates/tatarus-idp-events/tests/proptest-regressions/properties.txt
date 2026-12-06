@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 8e33b9f0cacb0bc1e66ed03e947b43153bf75e64ad26824d306083e48f00b428 # shrinks to offset = 0, addressed = false, extra_audiences = 0
+cc 8e9d90fc8835a74d113de758e6cb9612511e9eb208ecbbc7289dabeeb72c0fc5 # shrinks to offset = 61, addressed = true, extra_audiences = 0

@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use tatarus_core::KeyId;
 use tatarus_crypto::{SignatureAlgorithm, SigningKey};
 use tatarus_idp_events::event_types::CAEP_SESSION_REVOKED;
 use tatarus_idp_events::{
@@ -23,7 +22,8 @@ fn the_test_configuration_is_accepted() {
     let okta = config.issuer(OKTA).unwrap();
     assert_eq!(okta.name().as_str(), "okta-prod");
     assert_eq!(okta.tenant().as_str(), OKTA_TENANT);
-    assert_eq!(okta.max_age(), Duration::from_secs(3600));
+    assert_eq!(okta.max_age(), Duration::from_secs(86_400));
+    assert_eq!(okta.writes_per_minute(), 600);
     assert!(okta.speaks_for(OKTA_USERS));
     assert!(!okta.speaks_for(OKTA));
     assert_eq!(
@@ -127,7 +127,7 @@ fn keys_are_bounded_unique_and_named_when_there_are_several() {
     let mut nine = okta_spec();
     nine.keys = (0..9)
         .map(|i| PinnedKey {
-            kid: Some(KeyId::parse(&format!("k{i}")).unwrap()),
+            kid: Some(format!("k{i}")),
             key: IssuerKey::es256(
                 SigningKey::generate(SignatureAlgorithm::Es256)
                     .unwrap()
@@ -228,4 +228,50 @@ fn every_cause_has_its_own_reason_code() {
     assert_eq!(Cause::SessionRevoked.reason_code(), "idp_session_revoked");
     assert_eq!(Cause::UserDisabled.reason_code(), "idp_user_disabled");
     assert_eq!(Cause::UserDeleted.reason_code(), "idp_user_deleted");
+}
+
+#[test]
+fn an_ed25519_key_placed_in_the_es256_variant_is_refused_at_load() {
+    // Review finding R1: the variant is public, so a loader can put any
+    // PublicKey in it; the check at load is what keeps EdDSA tokens out.
+    let ed25519 = SigningKey::generate(SignatureAlgorithm::Ed25519)
+        .unwrap()
+        .public_key();
+    let mut spec = okta_spec();
+    spec.keys = vec![PinnedKey {
+        kid: None,
+        key: IssuerKey::Es256(ed25519),
+    }];
+    assert_eq!(refused(vec![spec]), ConfigError::KeyAlgorithm);
+}
+
+#[test]
+fn a_kid_is_any_short_printable_text_including_standard_base64() {
+    // Review finding R8: identifiers in standard base64 can be pinned.
+    for kid in ["wU3ifIIaLOUAReRB/FG6eM1P1QM=", "abc+def", &"k".repeat(256)] {
+        let mut spec = okta_spec();
+        spec.keys[0].kid = Some(kid.to_owned());
+        assert!(ReceiverConfig::new(AUDIENCE, vec![spec]).is_ok(), "{kid}");
+    }
+    for kid in ["", "has space", "tab\t", &"k".repeat(257), "ünï"] {
+        let mut spec = okta_spec();
+        spec.keys[0].kid = Some(kid.to_owned());
+        assert_eq!(refused(vec![spec]), ConfigError::Kid, "{kid:?}");
+    }
+}
+
+#[test]
+fn the_write_budget_is_bounded() {
+    for (budget, ok) in [(1, true), (100_000, true), (0, false), (100_001, false)] {
+        let mut spec = okta_spec();
+        spec.writes_per_minute = Some(budget);
+        assert_eq!(
+            ReceiverConfig::new(AUDIENCE, vec![spec]).is_ok(),
+            ok,
+            "{budget}"
+        );
+    }
+    let mut spec = okta_spec();
+    spec.writes_per_minute = Some(0);
+    assert_eq!(refused(vec![spec]), ConfigError::WriteBudget);
 }

@@ -544,16 +544,18 @@ evidence:
       - tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object
       - tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body
       - tatarus-idp-events::suite::isolation::a_key_of_one_issuer_cannot_sign_for_another
+      - tatarus-idp-events::suite::configuration::an_ed25519_key_placed_in_the_es256_variant_is_refused_at_load
       - tatarus-idp-events::suite::replay_and_outages::a_refused_token_is_never_remembered_so_it_cannot_block_the_real_one
       - tatarus-idp-events::suite::properties::arbitrary_bytes_are_never_accepted
       - tatarus-idp-events::suite::properties::no_single_character_change_of_a_valid_token_is_accepted
     shows: >
       The receiver's handler answers `POST /v1/revocations/idp-events`. A body that is not a security
       event token signed by a key pinned for its issuer is refused and nothing is written: the table of
-      58 cases covers an empty or non-canonical body, an issuer nobody pinned, a kid the issuer did not
-      pin, a token signed by an unpinned key under a pinned kid, one bit of the signature flipped, an
+      cases covers an empty or non-canonical body, an issuer nobody pinned, an issuer with two keys and
+      no kid, a token signed by an unpinned key under a pinned kid, one bit of the signature flipped, an
       ES256 signature for an issuer that pins RS256, a header naming ES384, none, HS256 or RS512, and a
-      key of one issuer signing for another. Each case asserts the refusal, that the revocation sink
+      key of one issuer signing for another. A kid the issuer has not pinned is deferred with 503 and
+      nothing is written, and an Ed25519 key placed in the ES256 variant is refused at load. Each case asserts the refusal, that the revocation sink
       received nothing, that the Token Service's resolver was never asked, and that the replay store
       kept nothing. 512 random byte strings and every single-character change of an ES256 and an RS256
       token (over 1,000 each) are refused with nothing written. A forged token carrying a jti the real
@@ -604,6 +606,7 @@ evidence:
       - tatarus-idp-events::suite::http::the_media_type_must_be_that_of_a_security_event_token
       - tatarus-idp-events::suite::http::only_post_on_the_path_is_a_delivery
       - tatarus-idp-events::suite::http::an_error_never_quotes_the_request
+      - tatarus-idp-events::suite::http::a_deferred_token_is_503_with_its_own_retry_after
       - tatarus-idp-events::suite::replay_and_outages::a_repeat_is_accepted_without_a_second_write
     shows: >
       A token POSTed as application/secevent+jwt is answered 202 with an empty body once it is written.
@@ -613,7 +616,8 @@ evidence:
       access_denied) and its body parses back to the fixed code and text, never quoting the request.
       Another media type, two Content-Type headers, or no Content-Type is refused; case and
       parameters of the media type are not. Methods other than POST are 405 with Allow: POST. A
-      dependency outage is 503 with Retry-After: 5. A repeat delivery is 202 and writes nothing.
+      dependency outage is 503 with Retry-After: 5, and a deferred token (a kid not yet pinned) 503
+      with Retry-After: 300. A repeat delivery is 202 and writes nothing.
     not_shown: >
       RFC 8935's text was not re-read in this environment (ADR 0023); the codes and status lines are
       from the author's reading. No transmitter's implementation was used.

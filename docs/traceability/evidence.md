@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 47 of 3,889 requirements have an entry (41 of 2,757 security-critical): 1 full and 46 partial, over 152 named tests.
+Branch `claude/confident-mayer-zdjd86`. 47 of 3,889 requirements have an entry (41 of 2,757 security-critical): 1 full and 46 partial, over 154 named tests.
 
 ## By section
 
@@ -372,7 +372,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** The receiver's handler answers `POST /v1/revocations/idp-events`. A body that is not a security event token signed by a key pinned for its issuer is refused and nothing is written: the table of 58 cases covers an empty or non-canonical body, an issuer nobody pinned, a kid the issuer did not pin, a token signed by an unpinned key under a pinned kid, one bit of the signature flipped, an ES256 signature for an issuer that pins RS256, a header naming ES384, none, HS256 or RS512, and a key of one issuer signing for another. Each case asserts the refusal, that the revocation sink received nothing, that the Token Service's resolver was never asked, and that the replay store kept nothing. 512 random byte strings and every single-character change of an ES256 and an RS256 token (over 1,000 each) are refused with nothing written. A forged token carrying a jti the real issuer later uses does not block the real token. The same event signed by the pinned key is answered 202 and written.
+**Shows.** The receiver's handler answers `POST /v1/revocations/idp-events`. A body that is not a security event token signed by a key pinned for its issuer is refused and nothing is written: the table of cases covers an empty or non-canonical body, an issuer nobody pinned, an issuer with two keys and no kid, a token signed by an unpinned key under a pinned kid, one bit of the signature flipped, an ES256 signature for an issuer that pins RS256, a header naming ES384, none, HS256 or RS512, and a key of one issuer signing for another. A kid the issuer has not pinned is deferred with 503 and nothing is written, and an Ed25519 key placed in the ES256 variant is refused at load. Each case asserts the refusal, that the revocation sink received nothing, that the Token Service's resolver was never asked, and that the replay store kept nothing. 512 random byte strings and every single-character change of an ES256 and an RS256 token (over 1,000 each) are refused with nothing written. A forged token carrying a jti the real issuer later uses does not block the real token. The same event signed by the pinned key is answered 202 and written.
 
 **Does not show.** "Authenticated" is read as signed by a key pinned for the issuer (ADR 0023); no transport credential (mutual TLS or a bearer token) is checked, which the ADR leaves to the deployment. No service hosts the handler and no TLS listener exists: the tests call the handler with in-memory requests. No real identity provider is used.
 
@@ -382,6 +382,7 @@ Tests:
 - `tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object`
 - `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
 - `tatarus-idp-events::suite::isolation::a_key_of_one_issuer_cannot_sign_for_another`
+- `tatarus-idp-events::suite::configuration::an_ed25519_key_placed_in_the_es256_variant_is_refused_at_load`
 - `tatarus-idp-events::suite::replay_and_outages::a_refused_token_is_never_remembered_so_it_cannot_block_the_real_one`
 - `tatarus-idp-events::suite::properties::arbitrary_bytes_are_never_accepted`
 - `tatarus-idp-events::suite::properties::no_single_character_change_of_a_valid_token_is_accepted`
@@ -410,7 +411,7 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A token POSTed as application/secevent+jwt is answered 202 with an empty body once it is written. A token with a signature that does not verify is answered 400 with Content-Type application/json and the body {"err":"invalid_key","description":...}, and revokes nothing; every refusal maps to one of the RFC 8935 codes (invalid_request, invalid_key, invalid_issuer, invalid_audience, access_denied) and its body parses back to the fixed code and text, never quoting the request. Another media type, two Content-Type headers, or no Content-Type is refused; case and parameters of the media type are not. Methods other than POST are 405 with Allow: POST. A dependency outage is 503 with Retry-After: 5. A repeat delivery is 202 and writes nothing.
+**Shows.** A token POSTed as application/secevent+jwt is answered 202 with an empty body once it is written. A token with a signature that does not verify is answered 400 with Content-Type application/json and the body {"err":"invalid_key","description":...}, and revokes nothing; every refusal maps to one of the RFC 8935 codes (invalid_request, invalid_key, invalid_issuer, invalid_audience, access_denied) and its body parses back to the fixed code and text, never quoting the request. Another media type, two Content-Type headers, or no Content-Type is refused; case and parameters of the media type are not. Methods other than POST are 405 with Allow: POST. A dependency outage is 503 with Retry-After: 5, and a deferred token (a kid not yet pinned) 503 with Retry-After: 300. A repeat delivery is 202 and writes nothing.
 
 **Does not show.** RFC 8935's text was not re-read in this environment (ADR 0023); the codes and status lines are from the author's reading. No transmitter's implementation was used.
 
@@ -422,6 +423,7 @@ Tests:
 - `tatarus-idp-events::suite::http::the_media_type_must_be_that_of_a_security_event_token`
 - `tatarus-idp-events::suite::http::only_post_on_the_path_is_a_delivery`
 - `tatarus-idp-events::suite::http::an_error_never_quotes_the_request`
+- `tatarus-idp-events::suite::http::a_deferred_token_is_503_with_its_own_retry_after`
 - `tatarus-idp-events::suite::replay_and_outages::a_repeat_is_accepted_without_a_second_write`
 
 ### IDN-147: An accepted IdP event writes the sub to the revocation list at once

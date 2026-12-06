@@ -10,16 +10,43 @@ use tatarus_crypto::jws::{
 use tatarus_crypto::sha256;
 
 use crate::claims::{
-    Claims, HeaderFacts, IdpSubject, IssuerOnly, SubjectError, acceptable_jti, parse_object,
+    Claims, HeaderFacts, IdpSubject, IssuerOnly, SubClaim, SubjectError, acceptable_jti,
+    parse_object,
 };
-use crate::config::{Cause, Issuer, IssuerKey, ReceiverConfig};
-use crate::rejection::Rejection;
+use crate::config::{Cause, Issuer, IssuerKey, KeySelection, ReceiverConfig};
+use crate::rejection::{DeferReason, Deferral, Rejection};
 
 /// The longest token accepted, in bytes. A security event token is a few
 /// hundred bytes of claims and one signature; 16 KiB leaves room for a
 /// 4096-bit RSA signature and generous claims, and caps the work an
 /// unauthenticated body can cause.
 pub const MAX_TOKEN_LEN: usize = 16 * 1024;
+
+/// How far beyond the allowed skew a token's `iat` may be ahead of the
+/// receiver's clock and still be deferred rather than refused. A transmitter
+/// whose clock is a little fast retries and succeeds; a token from further
+/// in the future is refused.
+pub const MAX_DEFERRABLE_AHEAD: Duration = Duration::from_secs(5 * 60);
+
+/// How long a transmitter is asked to wait when its token names a `kid` the
+/// issuer has not pinned, so that its events survive until the operator
+/// pins a rotated key.
+pub const KEY_NOT_PINNED_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// Why a token was not accepted now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// For good: nothing about the token can change.
+    Rejected(Rejection),
+    /// For now: the transmitter should send the same token again.
+    Deferred(Deferral),
+}
+
+impl From<Rejection> for Refusal {
+    fn from(rejection: Rejection) -> Self {
+        Self::Rejected(rejection)
+    }
+}
 
 /// An event whose token passed every check: signed by a key pinned for its
 /// issuer, typed as a security event token, addressed to this receiver,
@@ -32,6 +59,7 @@ pub struct VerifiedEvent<'c> {
     subject: IdpSubject,
     jti: String,
     issued_at: UnixMillis,
+    event_time: Option<UnixMillis>,
     signed_digest: Sha256Digest,
 }
 
@@ -66,6 +94,13 @@ impl<'c> VerifiedEvent<'c> {
         self.issued_at
     }
 
+    /// When the event happened at the identity provider, from the payload's
+    /// `event_timestamp` (CAEP), if it says so.
+    #[must_use]
+    pub fn event_time(&self) -> Option<UnixMillis> {
+        self.event_time
+    }
+
     /// The SHA-256 digest of the bytes the signature covers: the header
     /// segment, the dot and the payload segment, as they arrived. The
     /// signature is not part of it, so an ES256 token and its second
@@ -86,15 +121,17 @@ impl<'c> VerifiedEvent<'c> {
 /// be the same.
 ///
 /// # Errors
-/// Returns the [`Rejection`] of the first check that fails.
+/// The [`Refusal`] of the first check that fails: a rejection, or a deferral
+/// when the token may be accepted later (a `kid` not yet pinned, an `iat` a
+/// little ahead of the clock).
 pub fn verify<'c>(
     body: &[u8],
     config: &'c ReceiverConfig,
     now: UnixMillis,
-) -> Result<VerifiedEvent<'c>, Rejection> {
+) -> Result<VerifiedEvent<'c>, Refusal> {
     // 1. One canonical compact JWS of bounded length.
     if body.len() > MAX_TOKEN_LEN {
-        return Err(Rejection::NotCompact);
+        return Err(Rejection::NotCompact.into());
     }
     let text = std::str::from_utf8(body).map_err(|_| Rejection::NotCompact)?;
     let parts = split_compact(text, MAX_TOKEN_LEN).map_err(|_| Rejection::NotCompact)?;
@@ -109,9 +146,16 @@ pub fn verify<'c>(
     let issuer = config
         .issuer(&unverified_iss)
         .ok_or(Rejection::UnknownIssuer)?;
-    let key = issuer
-        .select_key(unverified_header.kid.as_deref())
-        .ok_or(Rejection::UnknownKey)?;
+    let key = match issuer.select_key(unverified_header.kid.as_deref()) {
+        KeySelection::Key(key) => key,
+        KeySelection::KidMissing => return Err(Rejection::KidMissing.into()),
+        KeySelection::NotPinned => {
+            return Err(Refusal::Deferred(Deferral {
+                reason: DeferReason::KeyNotPinned,
+                retry_after: KEY_NOT_PINNED_RETRY,
+            }));
+        }
+    };
 
     // 3. The signature, under the pinned key and its pinned algorithm.
     let verified = verify_signature(&parts, key)?;
@@ -119,21 +163,21 @@ pub fn verify<'c>(
     // 4. The authenticated header types the token.
     let header: HeaderFacts = parse_object(verified.header()).ok_or(Rejection::MalformedHeader)?;
     if !header.typed_as_set() {
-        return Err(Rejection::NotTyped);
+        return Err(Rejection::NotTyped.into());
     }
 
     // 5. The authenticated claims.
     let claims: Claims = parse_object(verified.payload()).ok_or(Rejection::MalformedClaims)?;
     if claims.iss.as_deref() != Some(issuer.issuer()) {
-        return Err(Rejection::MalformedClaims);
+        return Err(Rejection::MalformedClaims.into());
     }
     let audiences = claims.aud.ok_or(Rejection::WrongAudience)?;
     if !audiences.iter().any(|aud| aud == config.audience()) {
-        return Err(Rejection::WrongAudience);
+        return Err(Rejection::WrongAudience.into());
     }
     let jti = claims.jti.ok_or(Rejection::MalformedClaims)?;
     if !acceptable_jti(&jti) {
-        return Err(Rejection::MalformedClaims);
+        return Err(Rejection::MalformedClaims.into());
     }
     let iat = claims.iat.ok_or(Rejection::MalformedClaims)?;
     let issued_at = issued_at(iat, now, issuer.max_age(), config.future_skew())?;
@@ -142,16 +186,27 @@ pub fn verify<'c>(
     //    its subject a second time.
     let events = claims.events.ok_or(Rejection::MalformedClaims)?;
     let [event] = events.as_slice() else {
-        return Err(Rejection::EventCount);
+        return Err(Rejection::EventCount.into());
     };
     let cause = issuer
         .cause_of(&event.event_type)
         .ok_or(Rejection::EventTypeNotAccepted)?;
-    if event.names_subject || claims.sub {
-        return Err(Rejection::AmbiguousSubject);
+    if event.names_subject {
+        return Err(Rejection::AmbiguousSubject.into());
     }
+    let event_time = match event.event_timestamp {
+        Some(seconds) => Some(
+            seconds
+                .checked_mul(1000)
+                .map(UnixMillis)
+                .ok_or(Rejection::MalformedClaims)?,
+        ),
+        None => None,
+    };
 
-    // 7. The person, named by an identity provider the issuer speaks for.
+    // 7. The person, named by an identity provider the issuer speaks for,
+    //    and named once: a JWT `sub` beside `sub_id` must name the same
+    //    person of the same issuer.
     let subject = claims
         .sub_id
         .ok_or(Rejection::SubjectFormatNotAccepted)?
@@ -160,8 +215,16 @@ pub fn verify<'c>(
             SubjectError::Format => Rejection::SubjectFormatNotAccepted,
             SubjectError::Malformed => Rejection::MalformedClaims,
         })?;
+    match claims.sub {
+        None => {}
+        Some(SubClaim::Text(sub))
+            if sub == subject.subject() && subject.issuer() == issuer.issuer() => {}
+        Some(SubClaim::Text(_) | SubClaim::NotText) => {
+            return Err(Rejection::AmbiguousSubject.into());
+        }
+    }
     if !issuer.speaks_for(subject.issuer()) {
-        return Err(Rejection::SubjectIssuerNotAllowed);
+        return Err(Rejection::SubjectIssuerNotAllowed.into());
     }
 
     Ok(VerifiedEvent {
@@ -170,7 +233,8 @@ pub fn verify<'c>(
         subject,
         jti,
         issued_at,
-        signed_digest: sha256(signing_input(&parts)),
+        event_time,
+        signed_digest: sha256(parts.signing_input()),
     })
 }
 
@@ -195,28 +259,33 @@ fn verify_signature<'p>(
     })
 }
 
-/// The bytes the signature covers.
-fn signing_input(parts: &CompactParts) -> &[u8] {
-    parts.signing_input()
-}
-
 /// Checks `iat` (whole seconds) against the issuer's window and the allowed
-/// skew, and returns it as a time.
+/// skew, and returns it as a time. A token up to [`MAX_DEFERRABLE_AHEAD`]
+/// beyond the skew is deferred until the receiver's clock reaches it.
 fn issued_at(
     iat: i64,
     now: UnixMillis,
     max_age: Duration,
     future_skew: Duration,
-) -> Result<UnixMillis, Rejection> {
+) -> Result<UnixMillis, Refusal> {
     let issued = iat
         .checked_mul(1000)
         .map(UnixMillis)
         .ok_or(Rejection::MalformedClaims)?;
-    if issued > now.plus(future_skew) {
-        return Err(Rejection::IssuedInFuture);
+    let latest = now.plus(future_skew);
+    if issued > latest {
+        let ahead = issued.since(latest);
+        return Err(if ahead <= MAX_DEFERRABLE_AHEAD {
+            Refusal::Deferred(Deferral {
+                reason: DeferReason::IssuedAhead,
+                retry_after: ahead,
+            })
+        } else {
+            Refusal::Rejected(Rejection::IssuedInFuture)
+        });
     }
     if issued < now.minus(max_age) {
-        return Err(Rejection::Stale);
+        return Err(Rejection::Stale.into());
     }
     Ok(issued)
 }
@@ -228,17 +297,35 @@ mod tests {
     const HOUR: Duration = Duration::from_secs(3600);
     const MINUTE: Duration = Duration::from_secs(60);
 
+    fn deferred(ahead_secs: u64) -> Result<UnixMillis, Refusal> {
+        Err(Refusal::Deferred(Deferral {
+            reason: DeferReason::IssuedAhead,
+            retry_after: Duration::from_secs(ahead_secs),
+        }))
+    }
+
     #[test]
     fn the_window_is_closed_at_both_ends() {
         let now = UnixMillis::from_secs(1_800_000_000);
         let at = |secs: i64| issued_at(secs, now, HOUR, MINUTE);
         assert_eq!(at(1_800_000_000), Ok(now));
         assert!(at(1_800_000_000 + 60).is_ok());
-        assert_eq!(at(1_800_000_000 + 61), Err(Rejection::IssuedInFuture));
         assert!(at(1_800_000_000 - 3600).is_ok());
-        assert_eq!(at(1_800_000_000 - 3601), Err(Rejection::Stale));
-        assert_eq!(at(i64::MAX), Err(Rejection::MalformedClaims));
-        assert_eq!(at(i64::MIN), Err(Rejection::MalformedClaims));
-        assert_eq!(at(-1), Err(Rejection::Stale));
+        assert_eq!(at(1_800_000_000 - 3601), Err(Rejection::Stale.into()));
+        assert_eq!(at(i64::MAX), Err(Rejection::MalformedClaims.into()));
+        assert_eq!(at(i64::MIN), Err(Rejection::MalformedClaims.into()));
+        assert_eq!(at(-1), Err(Rejection::Stale.into()));
+    }
+
+    #[test]
+    fn a_token_a_little_ahead_is_deferred_and_one_far_ahead_is_refused() {
+        let now = UnixMillis::from_secs(1_800_000_000);
+        let at = |secs: i64| issued_at(secs, now, HOUR, MINUTE);
+        assert_eq!(at(1_800_000_000 + 61), deferred(1));
+        assert_eq!(at(1_800_000_000 + 60 + 300), deferred(300));
+        assert_eq!(
+            at(1_800_000_000 + 60 + 301),
+            Err(Rejection::IssuedInFuture.into())
+        );
     }
 }

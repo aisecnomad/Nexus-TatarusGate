@@ -58,15 +58,74 @@ fn string_member<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<St
     String::deserialize(deserializer).map(Some)
 }
 
-/// A member that must be a JSON integer when present: `1.0` and `1e3` are
-/// numbers with a fraction or an exponent and are refused.
-fn integer_member<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
-    i64::deserialize(deserializer).map(Some)
+/// A NumericDate (RFC 7519 section 2): seconds since the epoch, as a JSON
+/// number that may have a fraction or an exponent. It is read as whole
+/// seconds, rounded down. A value at or beyond 2^53 in size, or not a number,
+/// is refused.
+pub(crate) struct NumericDate(pub(crate) i64);
+
+impl<'de> Deserialize<'de> for NumericDate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NumericDateVisitor;
+
+        impl Visitor<'_> for NumericDateVisitor {
+            type Value = NumericDate;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a NumericDate")
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<NumericDate, E> {
+                Ok(NumericDate(value))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<NumericDate, E> {
+                i64::try_from(value)
+                    .map(NumericDate)
+                    .map_err(|_| E::custom("a NumericDate out of range"))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<NumericDate, E> {
+                // 2^53: below it every whole f64 is an integer that prints
+                // exactly, so the text of its floor parses back unchanged.
+                const LIMIT: f64 = 9_007_199_254_740_992.0;
+                if !value.is_finite() || value.abs() >= LIMIT {
+                    return Err(E::custom("a NumericDate out of range"));
+                }
+                format!("{:.0}", value.floor())
+                    .parse::<i64>()
+                    .map(NumericDate)
+                    .map_err(|_| E::custom("a NumericDate out of range"))
+            }
+        }
+
+        deserializer.deserialize_any(NumericDateVisitor)
+    }
 }
 
-/// Records that a member is present, whatever its value, and drops the value.
-fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    IgnoredAny::deserialize(deserializer).map(|_| true)
+fn numeric_date_member<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    NumericDate::deserialize(deserializer).map(|date| Some(date.0))
+}
+
+/// The JWT `sub` claim as it arrived: text, or anything else.
+pub(crate) enum SubClaim {
+    /// A string.
+    Text(String),
+    /// Any other JSON value, `null` included.
+    NotText,
+}
+
+fn sub_member<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SubClaim>, D::Error> {
+    Ok(Some(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) => SubClaim::Text(text),
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Object(_) => SubClaim::NotText,
+    }))
 }
 
 /// The header members this receiver reads: `kid` to choose among the
@@ -112,7 +171,7 @@ pub(crate) struct Claims {
     pub(crate) iss: Option<String>,
     #[serde(default, deserialize_with = "audience_member")]
     pub(crate) aud: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "integer_member")]
+    #[serde(default, deserialize_with = "numeric_date_member")]
     pub(crate) iat: Option<i64>,
     #[serde(default, deserialize_with = "string_member")]
     pub(crate) jti: Option<String>,
@@ -120,11 +179,10 @@ pub(crate) struct Claims {
     pub(crate) events: Option<Vec<Event>>,
     #[serde(default, deserialize_with = "subject_member")]
     pub(crate) sub_id: Option<RawSubject>,
-    /// The JWT `sub` claim. RFC 8417 allows it, but a token that names its
-    /// subject both here and in `sub_id` could name two people, so its
-    /// presence alone is refused.
-    #[serde(default, deserialize_with = "present")]
-    pub(crate) sub: bool,
+    /// The JWT `sub` claim. RFC 8417 allows it beside `sub_id`; it is
+    /// accepted only where it names the same person (see `token::verify`).
+    #[serde(default, deserialize_with = "sub_member")]
+    pub(crate) sub: Option<SubClaim>,
 }
 
 /// `aud`: one string, or an array of at most [`MAX_AUDIENCES`] strings
@@ -169,6 +227,9 @@ pub(crate) struct Event {
     /// Whether the payload has a `subject` member: the place where drafts of
     /// the Shared Signals profiles named the subject before `sub_id`.
     pub(crate) names_subject: bool,
+    /// The payload's `event_timestamp` (CAEP): when the event happened at
+    /// the identity provider.
+    pub(crate) event_timestamp: Option<i64>,
 }
 
 /// `events`: a JSON object whose every member's value is a JSON object
@@ -194,6 +255,7 @@ fn events_member<'de, D: Deserializer<'de>>(
                 events.push(Event {
                     event_type,
                     names_subject: payload.names_subject,
+                    event_timestamp: payload.event_timestamp,
                 });
             }
             Ok(events)
@@ -203,10 +265,12 @@ fn events_member<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(EventsVisitor).map(Some)
 }
 
-/// What the receiver reads of an event payload: whether it is an object, and
-/// whether it has a `subject` member. The rest is skipped.
+/// What the receiver reads of an event payload: whether it is an object,
+/// whether it has a `subject` member, and its `event_timestamp`, read once.
+/// The rest is skipped.
 struct PayloadFacts {
     names_subject: bool,
+    event_timestamp: Option<i64>,
 }
 
 impl<'de> Deserialize<'de> for PayloadFacts {
@@ -222,13 +286,26 @@ impl<'de> Deserialize<'de> for PayloadFacts {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PayloadFacts, A::Error> {
                 let mut names_subject = false;
+                let mut event_timestamp = None;
                 while let Some(key) = map.next_key::<String>()? {
-                    if key == "subject" {
-                        names_subject = true;
+                    match key.as_str() {
+                        "subject" => {
+                            names_subject = true;
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                        "event_timestamp" => {
+                            let NumericDate(seconds) = map.next_value()?;
+                            once(&mut event_timestamp, seconds, "event_timestamp")?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
                     }
-                    map.next_value::<IgnoredAny>()?;
                 }
-                Ok(PayloadFacts { names_subject })
+                Ok(PayloadFacts {
+                    names_subject,
+                    event_timestamp,
+                })
             }
         }
 
@@ -452,13 +529,37 @@ mod tests {
     }
 
     #[test]
-    fn null_is_not_a_string_and_a_fraction_is_not_an_integer() {
+    fn null_is_not_a_string_and_a_numericdate_may_have_a_fraction() {
         assert!(parse_object::<IssuerOnly>(br#"{"iss":null}"#).is_none());
         assert!(parse_object::<HeaderFacts>(br#"{"kid":null}"#).is_none());
-        for iat in ["1.0", "1e3", "\"1\"", "true", "18446744073709551616"] {
+        // RFC 7519 section 2: a NumericDate may be non-integer. It is read
+        // as whole seconds, rounded down.
+        for (iat, seconds) in [
+            ("1800000000", 1_800_000_000),
+            ("1800000000.25", 1_800_000_000),
+            ("1800000000.999", 1_800_000_000),
+            ("1.8e9", 1_800_000_000),
+            ("1.0", 1),
+            ("-1", -1),
+            ("-0.5", -1),
+            ("0", 0),
+        ] {
+            assert_eq!(
+                claims(&format!(r#"{{"iat":{iat}}}"#)).unwrap().iat,
+                Some(seconds),
+                "{iat}"
+            );
+        }
+        for iat in [
+            "\"1\"",
+            "true",
+            "null",
+            "18446744073709551616",
+            "1e300",
+            "9007199254740992.0",
+        ] {
             assert!(claims(&format!(r#"{{"iat":{iat}}}"#)).is_none(), "{iat}");
         }
-        assert_eq!(claims(r#"{"iat":-1}"#).unwrap().iat, Some(-1));
     }
 
     #[test]
@@ -492,14 +593,32 @@ mod tests {
     }
 
     #[test]
-    fn the_sub_claim_is_noticed_whatever_its_value() {
-        for value in ["\"x\"", "null", "{}", "1"] {
+    fn the_sub_claim_is_read_as_text_or_noticed_as_something_else() {
+        assert!(matches!(
+            claims(r#"{"sub":"x"}"#).unwrap().sub,
+            Some(SubClaim::Text(text)) if text == "x"
+        ));
+        for value in ["null", "{}", "1", "[]", "true"] {
             assert!(
-                claims(&format!(r#"{{"sub":{value}}}"#)).unwrap().sub,
+                matches!(
+                    claims(&format!(r#"{{"sub":{value}}}"#)).unwrap().sub,
+                    Some(SubClaim::NotText)
+                ),
                 "{value}"
             );
         }
-        assert!(!claims("{}").unwrap().sub);
+        assert!(claims("{}").unwrap().sub.is_none());
+        assert!(claims(r#"{"sub":"a","sub":"a"}"#).is_none());
+    }
+
+    #[test]
+    fn an_event_timestamp_is_read_once_from_the_payload() {
+        let c = claims(r#"{"events":{"e":{"event_timestamp":1800000000.5,"x":1}}}"#).unwrap();
+        assert_eq!(c.events.unwrap()[0].event_timestamp, Some(1_800_000_000));
+        assert!(claims(r#"{"events":{"e":{"event_timestamp":1,"event_timestamp":2}}}"#).is_none());
+        assert!(claims(r#"{"events":{"e":{"event_timestamp":"1"}}}"#).is_none());
+        let c = claims(r#"{"events":{"e":{}}}"#).unwrap();
+        assert_eq!(c.events.unwrap()[0].event_timestamp, None);
     }
 
     #[test]

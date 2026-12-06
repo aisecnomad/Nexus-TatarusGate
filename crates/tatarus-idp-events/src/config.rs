@@ -26,11 +26,22 @@ pub const MAX_URI_LEN: usize = 512;
 /// The longest event type URI, in bytes.
 pub const MAX_EVENT_TYPE_LEN: usize = 256;
 /// The window inside which a token's `iat` must fall unless the issuer sets
-/// its own: one hour, so that a transmitter's retries during a short outage
-/// of this receiver still land.
-pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
-/// The longest window an issuer may set.
-pub const MAX_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// its own: one day. A transmitter retries a delivery with the same token, so
+/// the window must cover its retry horizon and the longest outage of this
+/// receiver, its subject mapping or its list that a revocation should
+/// survive; a token refused as stale is a revocation lost.
+pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// The longest window an issuer may set: one week.
+pub const MAX_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The longest `kid` that can be pinned, in bytes.
+pub const MAX_KID_LEN: usize = 256;
+/// How many entries an issuer may write per minute unless configuration
+/// says otherwise. A burst of this size is absorbed at once; beyond it the
+/// receiver answers `503` and the transmitter retries, so a mass revocation
+/// is slowed, not lost, and a stolen issuer key cannot fill the list faster.
+pub const DEFAULT_WRITES_PER_MINUTE: u32 = 600;
+/// The most writes per minute an issuer may be allowed.
+pub const MAX_WRITES_PER_MINUTE: u32 = 100_000;
 /// The shortest window an issuer may set.
 pub const MIN_MAX_AGE: Duration = Duration::from_secs(60);
 /// How far in the future a token's `iat` may be, for clock skew, unless the
@@ -65,8 +76,15 @@ pub enum ConfigError {
     /// Two keys of one issuer share a `kid`, or one key is pinned twice.
     #[error("two keys of an issuer share a kid or are the same key")]
     DuplicateKey,
-    /// An elliptic-curve key that is not P-256. ADR 0004 admits RS256 and
-    /// ES256 for identity-provider tokens and nothing else.
+    /// A `kid` is empty, longer than 256 bytes, or not visible ASCII.
+    #[error("a kid is not a printable string of at most 256 bytes")]
+    Kid,
+    /// The write budget is zero or above [`MAX_WRITES_PER_MINUTE`].
+    #[error("an issuer's write budget must be between 1 and 100,000 a minute")]
+    WriteBudget,
+    /// A key that is not RS256 or ES256, including an Ed25519 key placed in
+    /// the `Es256` variant directly. ADR 0004 admits RS256 and ES256 for
+    /// identity-provider tokens and nothing else.
     #[error("an issuer key is neither RS256 nor ES256")]
     KeyAlgorithm,
     /// An issuer speaks for no identity provider, or for more than
@@ -78,8 +96,8 @@ pub enum ConfigError {
     /// listed twice.
     #[error("an issuer must accept between 1 and 16 distinct event types, each a printable string")]
     EventTypes,
-    /// The window for `iat` is outside one minute to one day.
-    #[error("an issuer's window for iat must be between one minute and one day")]
+    /// The window for `iat` is outside one minute to one week.
+    #[error("an issuer's window for iat must be between one minute and one week")]
     MaxAge,
     /// The allowed clock skew is more than five minutes.
     #[error("the allowed clock skew must be at most five minutes")]
@@ -209,10 +227,25 @@ impl IssuerKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedKey {
     /// The `kid` the issuer writes in the header of a token signed with this
-    /// key. Required when the issuer pins more than one key.
-    pub kid: Option<KeyId>,
+    /// key, exactly: 1 to 256 bytes of visible ASCII, so that identifiers in
+    /// standard base64 (with `/`, `+` and `=`) can be pinned. Required when
+    /// the issuer pins more than one key.
+    pub kid: Option<String>,
     /// The key.
     pub key: IssuerKey,
+}
+
+/// What a token's `kid` selects among an issuer's pinned keys.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum KeySelection<'k> {
+    /// The key to check the signature with.
+    Key(&'k IssuerKey),
+    /// The header names a `kid` the issuer has not pinned: a rotation the
+    /// configuration has not caught up with, or a forgery. Nothing is
+    /// believed; the transmitter is asked to retry.
+    NotPinned,
+    /// The issuer pins several keys and the header names none.
+    KidMissing,
 }
 
 /// One issuer as the operator writes it, before it is checked.
@@ -239,6 +272,9 @@ pub struct IssuerSpec {
     /// The window inside which a token's `iat` must fall, if not
     /// [`DEFAULT_MAX_AGE`].
     pub max_age: Option<Duration>,
+    /// How many entries the issuer may write per minute, if not
+    /// [`DEFAULT_WRITES_PER_MINUTE`].
+    pub writes_per_minute: Option<u32>,
 }
 
 /// An issuer that passed every check.
@@ -251,6 +287,7 @@ pub struct Issuer {
     subject_issuers: BTreeSet<String>,
     events: BTreeMap<String, Cause>,
     max_age: Duration,
+    writes_per_minute: u32,
 }
 
 impl Issuer {
@@ -278,6 +315,12 @@ impl Issuer {
         self.max_age
     }
 
+    /// How many entries the issuer may write per minute.
+    #[must_use]
+    pub fn writes_per_minute(&self) -> u32 {
+        self.writes_per_minute
+    }
+
     /// What an event of this type records, if the issuer may send it.
     #[must_use]
     pub fn cause_of(&self, event_type: &str) -> Option<Cause> {
@@ -296,17 +339,21 @@ impl Issuer {
     /// the header says, because there is no other to choose. Otherwise the
     /// header must carry a `kid`, and it must equal the `kid` of a pinned
     /// key.
-    pub(crate) fn select_key(&self, kid: Option<&str>) -> Option<&IssuerKey> {
+    pub(crate) fn select_key(&self, kid: Option<&str>) -> KeySelection<'_> {
         if let [only] = self.keys.as_slice()
             && only.kid.is_none()
         {
-            return Some(&only.key);
+            return KeySelection::Key(&only.key);
         }
-        let kid = kid?;
+        let Some(kid) = kid else {
+            return KeySelection::KidMissing;
+        };
         self.keys
             .iter()
-            .find(|pinned| pinned.kid.as_ref().is_some_and(|k| k.as_str() == kid))
-            .map(|pinned| &pinned.key)
+            .find(|pinned| pinned.kid.as_deref() == Some(kid))
+            .map_or(KeySelection::NotPinned, |pinned| {
+                KeySelection::Key(&pinned.key)
+            })
     }
 
     fn check(spec: IssuerSpec) -> Result<Self, ConfigError> {
@@ -322,10 +369,21 @@ impl Issuer {
         let mut kids = BTreeSet::new();
         let mut thumbprints = BTreeSet::new();
         for pinned in &spec.keys {
-            if let Some(kid) = &pinned.kid
-                && !kids.insert(kid.as_str().to_owned())
+            // The `Es256` variant is public, so a key placed in it directly
+            // is checked here too: an Ed25519 key would otherwise accept
+            // EdDSA tokens, which ADR 0004 does not admit.
+            if let IssuerKey::Es256(key) = &pinned.key
+                && key.algorithm() != SignatureAlgorithm::Es256
             {
-                return Err(ConfigError::DuplicateKey);
+                return Err(ConfigError::KeyAlgorithm);
+            }
+            if let Some(kid) = &pinned.kid {
+                if !printable(kid, MAX_KID_LEN) {
+                    return Err(ConfigError::Kid);
+                }
+                if !kids.insert(kid.clone()) {
+                    return Err(ConfigError::DuplicateKey);
+                }
             }
             if !thumbprints.insert(pinned.key.thumbprint().as_str().to_owned()) {
                 return Err(ConfigError::DuplicateKey);
@@ -356,6 +414,10 @@ impl Issuer {
         if !(MIN_MAX_AGE..=MAX_MAX_AGE).contains(&max_age) {
             return Err(ConfigError::MaxAge);
         }
+        let writes_per_minute = spec.writes_per_minute.unwrap_or(DEFAULT_WRITES_PER_MINUTE);
+        if !(1..=MAX_WRITES_PER_MINUTE).contains(&writes_per_minute) {
+            return Err(ConfigError::WriteBudget);
+        }
         Ok(Self {
             issuer: spec.issuer,
             name: spec.name,
@@ -364,6 +426,7 @@ impl Issuer {
             subject_issuers,
             events,
             max_age,
+            writes_per_minute,
         })
     }
 }

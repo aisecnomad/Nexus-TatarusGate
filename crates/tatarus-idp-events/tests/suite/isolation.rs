@@ -95,7 +95,13 @@ fn a_kid_is_scoped_to_its_issuer() {
             "jti-kid",
         ),
     );
-    assert_eq!(h.receive(&token), Delivery::Rejected(Rejection::UnknownKey));
+    assert!(matches!(
+        h.receive(&token),
+        Delivery::Deferred(tatarus_idp_events::Deferral {
+            reason: tatarus_idp_events::DeferReason::KeyNotPinned,
+            ..
+        })
+    ));
     h.assert_untouched();
 }
 

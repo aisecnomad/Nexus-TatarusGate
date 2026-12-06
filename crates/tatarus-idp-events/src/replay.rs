@@ -2,9 +2,10 @@
 //!
 //! RFC 8935 delivery retries: a transmitter that does not see the `202`
 //! sends the same token again. The receiver answers a repeat with `202` and
-//! writes nothing new. A `jti` that comes back with different signed bytes is
-//! a transmitter that reuses identifiers, or someone who holds its key, and is
-//! refused.
+//! writes nothing new. A `jti` that comes back with different signed bytes
+//! is processed like a new token and reported (`Accepted::jti_reused`): the
+//! token is authentic, and accepting it can only revoke, so refusing it would
+//! only lose a revocation.
 //!
 //! # Why the store is consulted twice
 //!
@@ -17,38 +18,63 @@
 //! # What a full store costs
 //!
 //! Only tokens that passed every check reach the store, so only the pinned
-//! issuers can fill it. If it is full the revocation has already been
-//! written, and the receiver still answers `202`. The cost is that a repeat
-//! of that token inside its window is processed again. Writing a user entry
-//! twice is harmless, because the list keeps one entry per user. The one
-//! harm is when the entry was lifted in between: the repeat then revokes the
-//! user again. That needs a lift and a replay inside the issuer's window,
-//! and it fails toward revoking.
+//! issuers can fill it, and the in-memory store gives each issuer its own
+//! share: one issuer cannot evict another's memory. If an issuer's share is
+//! full, the revocation has already been written and the receiver still
+//! answers `202`. The cost is that a repeat of that token inside its window
+//! is processed again. Writing a user entry twice is harmless, because the
+//! list keeps one entry per user. The one harm is when the entry was lifted
+//! in between: the repeat then revokes the user again. That needs a lift and
+//! a replay inside the issuer's window, and it fails toward revoking.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tatarus_core::{Sha256Digest, UnixMillis};
 use tatarus_crypto::{frame_fields, sha256};
 
-/// The default capacity of [`MemoryReplayStore`].
+/// The default number of tokens [`MemoryReplayStore`] remembers per issuer.
 pub const DEFAULT_CAPACITY: usize = 100_000;
 
 /// The identity of a token for the replay check: its issuer and its `jti`,
-/// hashed together with their boundaries framed, so the store holds 32
-/// bytes per token and nothing a reader could use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ReplayKey(Sha256Digest);
+/// hashed with their boundaries framed, so the store holds digests and
+/// nothing a reader could use. The issuer alone, hashed, names the share of
+/// the store the token counts against.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReplayKey {
+    issuer: Sha256Digest,
+    token: Sha256Digest,
+}
 
 impl ReplayKey {
     /// The key of the token with this issuer and this `jti`.
     #[must_use]
     pub fn new(issuer: &str, jti: &str) -> Self {
-        Self(sha256(&frame_fields(&[
-            b"tatarusgate/idp-events/replay-key/v1",
-            issuer.as_bytes(),
-            jti.as_bytes(),
-        ])))
+        Self {
+            issuer: sha256(&frame_fields(&[
+                b"tatarusgate/idp-events/replay-issuer/v1",
+                issuer.as_bytes(),
+            ])),
+            token: sha256(&frame_fields(&[
+                b"tatarusgate/idp-events/replay-key/v1",
+                issuer.as_bytes(),
+                jti.as_bytes(),
+            ])),
+        }
+    }
+
+    /// The digest that identifies the token: an event identifier for logs
+    /// that carries no claim of the token.
+    #[must_use]
+    pub fn token_digest(&self) -> &Sha256Digest {
+        &self.token
+    }
+}
+
+impl fmt::Debug for ReplayKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ReplayKey({})", self.token)
     }
 }
 
@@ -66,8 +92,9 @@ pub enum Seen {
 /// Why the store could not answer or could not remember.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ReplayStoreError {
-    /// The store is full of tokens still inside their windows.
-    #[error("the replay store is full")]
+    /// The issuer's share of the store is full of tokens still inside their
+    /// windows.
+    #[error("the replay store is full for this issuer")]
     Full,
     /// The store cannot be reached.
     #[error("the replay store is unavailable")]
@@ -90,7 +117,8 @@ pub trait ReplayStore: Send + Sync {
     ) -> Result<Seen, ReplayStoreError>;
 
     /// Remembers an accepted token until `until`, after which its `iat` is
-    /// outside the window and the age check refuses it anyway.
+    /// outside the window and the age check refuses it anyway. A token
+    /// already held under the same key is replaced.
     ///
     /// # Errors
     /// [`ReplayStoreError::Full`] or [`ReplayStoreError::Unavailable`]. The
@@ -153,7 +181,9 @@ struct Entry {
     until: UnixMillis,
 }
 
-/// A replay store in memory, bounded by a capacity.
+type Share = HashMap<Sha256Digest, Entry>;
+
+/// A replay store in memory, with a bounded share for each issuer.
 ///
 /// It forgets on restart and is not shared between replicas, so a repeat
 /// that reaches another replica, or this one after a restart, is processed
@@ -163,28 +193,32 @@ struct Entry {
 /// [`ReplayStore`].
 #[derive(Debug)]
 pub struct MemoryReplayStore {
-    entries: Mutex<HashMap<ReplayKey, Entry>>,
-    capacity: usize,
+    shares: Mutex<HashMap<Sha256Digest, Share>>,
+    capacity_per_issuer: usize,
 }
 
 impl MemoryReplayStore {
-    /// A store that holds at most `capacity` tokens.
+    /// A store that holds at most `capacity_per_issuer` tokens of each
+    /// issuer. Only tokens that passed every check reach it, so the number
+    /// of shares is at most the number of configured issuers.
     #[must_use]
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(capacity_per_issuer: usize) -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
-            capacity,
+            shares: Mutex::new(HashMap::new()),
+            capacity_per_issuer,
         }
     }
 
-    /// How many tokens the store holds now, expired ones included until the
-    /// next sweep.
+    /// How many tokens the store holds now across issuers, expired ones
+    /// included until the next sweep.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries
+        self.shares
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .len()
+            .values()
+            .map(HashMap::len)
+            .sum()
     }
 
     /// Whether the store holds no token.
@@ -209,8 +243,11 @@ impl ReplayStore for MemoryReplayStore {
     ) -> Result<Seen, ReplayStoreError> {
         // A poisoned lock means a panic elsewhere while it was held; the map
         // is a cache of digests and stays usable.
-        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(match entries.get(key) {
+        let shares = self.shares.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = shares
+            .get(&key.issuer)
+            .and_then(|share| share.get(&key.token));
+        Ok(match entry {
             Some(entry) if entry.until >= now => {
                 if entry.signed_digest == *signed_digest {
                     Seen::Same
@@ -229,15 +266,16 @@ impl ReplayStore for MemoryReplayStore {
         until: UnixMillis,
         now: UnixMillis,
     ) -> Result<(), ReplayStoreError> {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if !entries.contains_key(&key) && entries.len() >= self.capacity {
-            entries.retain(|_, entry| entry.until >= now);
-            if entries.len() >= self.capacity {
+        let mut shares = self.shares.lock().unwrap_or_else(PoisonError::into_inner);
+        let share = shares.entry(key.issuer).or_default();
+        if !share.contains_key(&key.token) && share.len() >= self.capacity_per_issuer {
+            share.retain(|_, entry| entry.until >= now);
+            if share.len() >= self.capacity_per_issuer {
                 return Err(ReplayStoreError::Full);
             }
         }
-        entries.insert(
-            key,
+        share.insert(
+            key.token,
             Entry {
                 signed_digest,
                 until,
@@ -260,6 +298,14 @@ mod tests {
         assert_ne!(ReplayKey::new("ab", "c"), ReplayKey::new("a", "bc"));
         assert_eq!(ReplayKey::new("a", "b"), ReplayKey::new("a", "b"));
         assert_ne!(ReplayKey::new("a", "b"), ReplayKey::new("b", "a"));
+        assert_eq!(
+            ReplayKey::new("a", "x").issuer,
+            ReplayKey::new("a", "y").issuer
+        );
+        assert_ne!(
+            ReplayKey::new("a", "x").issuer,
+            ReplayKey::new("b", "x").issuer
+        );
     }
 
     #[test]
@@ -281,10 +327,15 @@ mod tests {
             store.seen(&key, &digest(1), UnixMillis(2_001)),
             Ok(Seen::New)
         );
+        // Remembering again replaces the bytes held under the key.
+        store
+            .remember(key, digest(2), UnixMillis(3_000), now)
+            .unwrap();
+        assert_eq!(store.seen(&key, &digest(2), now), Ok(Seen::Same));
     }
 
     #[test]
-    fn a_full_store_sweeps_expired_entries_before_it_refuses() {
+    fn a_full_share_sweeps_expired_entries_before_it_refuses() {
         let store = MemoryReplayStore::new(2);
         let now = UnixMillis(0);
         store
@@ -315,5 +366,29 @@ mod tests {
             store.seen(&ReplayKey::new("i", "1"), &digest(1), UnixMillis(15)),
             Ok(Seen::New)
         );
+    }
+
+    #[test]
+    fn one_issuers_share_does_not_crowd_out_another() {
+        let store = MemoryReplayStore::new(2);
+        let now = UnixMillis(0);
+        let until = UnixMillis(1_000);
+        for jti in ["1", "2"] {
+            store
+                .remember(ReplayKey::new("a", jti), digest(1), until, now)
+                .unwrap();
+        }
+        assert_eq!(
+            store.remember(ReplayKey::new("a", "3"), digest(1), until, now),
+            Err(ReplayStoreError::Full)
+        );
+        store
+            .remember(ReplayKey::new("b", "1"), digest(2), until, now)
+            .unwrap();
+        assert_eq!(
+            store.seen(&ReplayKey::new("b", "1"), &digest(2), now),
+            Ok(Seen::Same)
+        );
+        assert_eq!(store.len(), 3);
     }
 }

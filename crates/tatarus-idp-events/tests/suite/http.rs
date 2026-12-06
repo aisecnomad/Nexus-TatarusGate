@@ -68,13 +68,12 @@ fn a_refused_event_is_400_with_the_rfc_8935_error_object() {
 fn each_refusal_reports_its_rfc_8935_code() {
     let expected = [
         (Rejection::UnknownIssuer, "invalid_issuer"),
-        (Rejection::UnknownKey, "invalid_key"),
+        (Rejection::KidMissing, "invalid_key"),
         (Rejection::BadSignature, "invalid_key"),
         (Rejection::AlgorithmNotPinned, "invalid_key"),
         (Rejection::WrongAudience, "invalid_audience"),
         (Rejection::SubjectIssuerNotAllowed, "access_denied"),
         (Rejection::Stale, "invalid_request"),
-        (Rejection::ReplayConflict, "invalid_request"),
     ];
     for (rejection, code) in expected {
         let response = tatarus_idp_events::push::error_response(rejection);
@@ -227,4 +226,28 @@ fn an_error_never_quotes_the_request() {
             .collect();
         assert!(body.is_empty() || fixed.contains(&body), "{body}");
     }
+}
+
+#[test]
+fn a_deferred_token_is_503_with_its_own_retry_after() {
+    let h = Harness::new();
+    // A kid issuer A has not pinned yet: five minutes.
+    let mut hdr = header(&keys().okta_current);
+    hdr["kid"] = serde_json::json!("okta-2027-04");
+    let token = sign(
+        &keys().okta_current,
+        &hdr,
+        &claims(
+            OKTA,
+            tatarus_idp_events::event_types::CAEP_SESSION_REVOKED,
+            iss_sub(OKTA_USERS, "00u-rotation"),
+            "jti-rotation",
+        ),
+    );
+    let (response, delivery) = handle(&h.receiver, &post(token), now());
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[RETRY_AFTER], "300");
+    assert!(response.body().is_empty());
+    assert!(matches!(delivery, Some(Delivery::Deferred(_))));
+    h.assert_untouched();
 }

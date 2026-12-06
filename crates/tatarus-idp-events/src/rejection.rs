@@ -70,10 +70,11 @@ pub enum Rejection {
     /// No issuer with this `iss` is pinned in configuration.
     #[error("the issuer is not one this receiver accepts")]
     UnknownIssuer,
-    /// The header's `kid` names no key pinned for the issuer, or the issuer
-    /// pins several keys and the header names none.
-    #[error("no key pinned for the issuer matches the token")]
-    UnknownKey,
+    /// The issuer pins several keys and the header names none. (A `kid` the
+    /// issuer has not pinned is not refused but deferred: see
+    /// [`Deferral`](crate::Deferral).)
+    #[error("the issuer pins several keys and the token names none")]
+    KidMissing,
     /// The signature does not verify under the pinned key.
     #[error("the signature does not verify under the key pinned for the issuer")]
     BadSignature,
@@ -91,7 +92,9 @@ pub enum Rejection {
     /// The token was issued longer ago than the issuer's window allows.
     #[error("the token was issued too long ago")]
     Stale,
-    /// The token was issued further in the future than clock skew explains.
+    /// The token was issued further in the future than clock skew and the
+    /// deferrable margin together explain. (A token just ahead of the
+    /// receiver's clock is deferred, not refused.)
     #[error("the token was issued in the future")]
     IssuedInFuture,
     /// The token does not carry exactly one event.
@@ -112,9 +115,6 @@ pub enum Rejection {
     /// for.
     #[error("the transmitter may not name subjects of this issuer")]
     SubjectIssuerNotAllowed,
-    /// The token's `jti` was seen before with different signed bytes.
-    #[error("the token identifier was used before for another token")]
-    ReplayConflict,
 }
 
 impl Rejection {
@@ -123,7 +123,7 @@ impl Rejection {
     pub const fn code(self) -> ErrorCode {
         match self {
             Self::UnknownIssuer => ErrorCode::InvalidIssuer,
-            Self::UnknownKey | Self::BadSignature | Self::AlgorithmNotPinned => {
+            Self::KidMissing | Self::BadSignature | Self::AlgorithmNotPinned => {
                 ErrorCode::InvalidKey
             }
             Self::WrongAudience => ErrorCode::InvalidAudience,
@@ -138,8 +138,7 @@ impl Rejection {
             | Self::EventCount
             | Self::EventTypeNotAccepted
             | Self::AmbiguousSubject
-            | Self::SubjectFormatNotAccepted
-            | Self::ReplayConflict => ErrorCode::InvalidRequest,
+            | Self::SubjectFormatNotAccepted => ErrorCode::InvalidRequest,
         }
     }
 
@@ -150,13 +149,13 @@ impl Rejection {
     }
 
     /// Every refusal, for code and tests that must cover all of them.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 17] = [
         Self::NotCompact,
         Self::MalformedHeader,
         Self::MalformedClaims,
         Self::NotTyped,
         Self::UnknownIssuer,
-        Self::UnknownKey,
+        Self::KidMissing,
         Self::BadSignature,
         Self::AlgorithmNotPinned,
         Self::CriticalHeader,
@@ -168,6 +167,45 @@ impl Rejection {
         Self::AmbiguousSubject,
         Self::SubjectFormatNotAccepted,
         Self::SubjectIssuerNotAllowed,
-        Self::ReplayConflict,
     ];
+}
+
+/// Why a token was not accepted yet. A deferral writes nothing and is
+/// answered `503` with `Retry-After`, so the transmitter sends the same token
+/// again: unlike a [`Rejection`], nothing about the token is wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeferReason {
+    /// The token's `iat` is a little ahead of the receiver's clock.
+    IssuedAhead,
+    /// The token names a `kid` the issuer has not pinned: a key rotation the
+    /// configuration has not caught up with, or a forgery. Nothing about the
+    /// token is believed. The operator is alerted to pin the key or to look
+    /// into the issuer.
+    KeyNotPinned,
+    /// The issuer has used its write budget for now
+    /// ([`IssuerSpec::writes_per_minute`](crate::IssuerSpec::writes_per_minute)).
+    /// A mass revocation is slowed, not lost; a stolen issuer key cannot fill
+    /// the list faster.
+    WriteBudget,
+}
+
+impl DeferReason {
+    /// A stable name for logs and alerts.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IssuedAhead => "issued_ahead",
+            Self::KeyNotPinned => "key_not_pinned",
+            Self::WriteBudget => "write_budget",
+        }
+    }
+}
+
+/// A token deferred, and how long the transmitter should wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Deferral {
+    /// Why.
+    pub reason: DeferReason,
+    /// How long until the same token may be accepted.
+    pub retry_after: std::time::Duration,
 }

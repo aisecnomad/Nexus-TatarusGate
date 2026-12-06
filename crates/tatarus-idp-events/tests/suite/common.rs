@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rcgen::{KeyPair, PKCS_RSA_SHA256, RsaKeySize, SigningKey as _};
 use serde_json::{Value, json};
-use tatarus_core::{KeyId, Namespace, UnixMillis, UserHandle};
+use tatarus_core::{Namespace, UnixMillis, UserHandle};
 use tatarus_crypto::{
     RsaPublicKey, SignatureAlgorithm, SigningKey, b64url_encode, frame_fields, sha256,
 };
@@ -81,7 +81,7 @@ impl Signer for Es256 {
 
     fn pinned(&self) -> PinnedKey {
         PinnedKey {
-            kid: self.kid.as_deref().map(|kid| KeyId::parse(kid).unwrap()),
+            kid: self.kid.clone(),
             key: IssuerKey::es256(self.key.public_key()).unwrap(),
         }
     }
@@ -122,7 +122,7 @@ impl Signer for Rs256 {
 
     fn pinned(&self) -> PinnedKey {
         PinnedKey {
-            kid: self.kid.as_deref().map(|kid| KeyId::parse(kid).unwrap()),
+            kid: self.kid.clone(),
             key: IssuerKey::Rs256(self.public.clone()),
         }
     }
@@ -193,6 +193,7 @@ pub fn okta_spec() -> IssuerSpec {
             (SCIM_DEACTIVATE.to_owned(), Cause::UserDisabled),
         ],
         max_age: None,
+        writes_per_minute: None,
     }
 }
 
@@ -209,6 +210,7 @@ pub fn entra_spec() -> IssuerSpec {
             (RISC_ACCOUNT_PURGED.to_owned(), Cause::UserDeleted),
         ],
         max_age: Some(Duration::from_secs(10 * 60)),
+        writes_per_minute: None,
     }
 }
 
