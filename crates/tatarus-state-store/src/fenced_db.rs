@@ -155,6 +155,9 @@ pub enum StateStoreError {
     /// Mint transaction tenant does not match the delegation tree owner (`DEP-086`).
     #[error("mint transaction tenant does not match delegation tree tenant")]
     TenantMismatch,
+    /// Delegation tree (`Txn`) already exists and cannot be overwritten (`DEP-086`).
+    #[error("delegation tree already exists and cannot be overwritten")]
+    DuplicateTxn,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -363,6 +366,14 @@ impl FencedTokenDatabase {
         observed_latency: Duration,
     ) -> Result<(), StateStoreError> {
         self.verify_write_lease(lease, observed_latency)?;
+        let primary_replica = self
+            .zones
+            .get(&self.active_lease.zone)
+            .filter(|r| r.online)
+            .ok_or(StateStoreError::ZoneUnavailable)?;
+        if primary_replica.txns.contains_key(&record.txn) {
+            return Err(StateStoreError::DuplicateTxn);
+        }
         for replica in self.zones.values_mut() {
             if replica.online {
                 replica.txns.insert(record.txn.clone(), record.clone());
@@ -417,7 +428,13 @@ impl FencedTokenDatabase {
             .get(&total_key)
             .copied()
             .unwrap_or(0);
-        let new_total = current.saturating_add(tx.spend_amount);
+        let Some(new_total) = current.checked_add(tx.spend_amount) else {
+            return Err(StateStoreError::HighImpactLimitExceeded {
+                current,
+                requested: tx.spend_amount,
+                limit: tx.hard_limit,
+            });
+        };
         if new_total > tx.hard_limit {
             return Err(StateStoreError::HighImpactLimitExceeded {
                 current,

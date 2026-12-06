@@ -34,6 +34,16 @@ This drill measures a single host's reference revocation gate with disposable ke
 
 The gateway freshness ladder and revocation view live in `tatarus-revocation` and are used by the enforcement hook. The journal, replica and receipt spool live in `tatarus-revocation-state`, with the operator CLI in `tatarusctl`. The journal uses the workspace's `tatarus-crypto` and `tatarus-canon` crates. The CLI accepts the existing raw Ed25519 key files. Regression tests verify legacy receipts and replay and extend a revocation journal from PR #8's local binary against its retained checkpoint.
 
+The `tatarus-revocation-api` library serves `POST /v1/revocations/pull` over TLS
+1.3 with SPIFFE peer authentication. The service accepts the deployment's
+verified reader allowlist and checks it before parsing a request. Each page
+has at most 64 signed journal records. Only the final page carries a
+freshness heartbeat bound to the reader's challenge. The local Unix
+protocol uses the same page builder. The network integration tests replay
+the records against separate entry and freshness pins and verify reader
+authorization and cursor refusal. Wiring the network listener into the
+deployed authority and running the live push and kill drills remain open.
+
 ## Implemented controls and evidence
 
 | Control | Implementation | Verification |
@@ -131,6 +141,16 @@ its own kubeconfig, and emits a JSON report. The hosted job saves that report
 with the run. The test exercises the shipped kind network policy controller
 while healthy. Production CNI fault behavior, the fork's performance
 comparison and deployed kill propagation require their own qualification.
+
+The hosted baseline also runs OpenTelemetry Collector 0.166.0 from its
+checksum-pinned release. Pass the Collector's Linux amd64 release archive
+as the third argument to run this check locally. The gateway exports to
+the collector over a namespace-restricted OTLP connection. The accepted
+fixture read carries a W3C traceparent. The report records the gateway
+server span beneath that parent and the gateway client span that the
+backend received. The check also confirms that the synthetic request
+header value stays out of the exported spans. The report retains IDs and
+outcomes. The collector and its detailed diagnostic logs are disposable.
 
 | Classification | Pinned upstream evidence and TatarusGate work |
 | --- | --- |

@@ -22,6 +22,9 @@ pub enum ReplayCacheError {
     /// Proof digest was already observed within its validity window.
     #[error("replay detected")]
     ReplayDetected,
+    /// Proof is already expired (`proof_expires_at <= now`).
+    #[error("proof is expired")]
+    ExpiredProof,
 }
 
 impl ReplayCacheError {
@@ -30,7 +33,7 @@ impl ReplayCacheError {
     pub const fn http_status(self) -> u16 {
         match self {
             Self::Unavailable503 => 503,
-            Self::PredatesFailoverRebuild | Self::ReplayDetected => 401,
+            Self::PredatesFailoverRebuild | Self::ReplayDetected | Self::ExpiredProof => 401,
         }
     }
 }
@@ -40,8 +43,8 @@ impl ReplayCacheError {
 /// - When unreachable or slower than 10 ms, refuses every proof with HTTP `503`
 ///   and NEVER accepts unchecked (`DEP-092`, `DEP-153`).
 /// - After any failover or rebuild (`rebuild_after_failover(now)`), clears volatile
-///   entries and advances `rebuilt_at = now` so ANY proof created before `rebuilt_at`
-///   is refused (`DEP-093`).
+///   entries and monotonically advances `rebuilt_at = max(rebuilt_at, now)` so ANY
+///   proof created before `rebuilt_at` is refused (`DEP-093`).
 #[derive(Debug)]
 pub struct VolatileReplayCache {
     reachable: bool,
@@ -66,11 +69,13 @@ impl VolatileReplayCache {
     }
 
     /// Simulates a failover or rebuild of the volatile replay cache (`DEP-093`):
-    /// clears prior volatile entries and sets `rebuilt_at = now` so any proof
-    /// created before `now` is refused.
+    /// clears prior volatile entries and monotonically advances `rebuilt_at`
+    /// so clock rollback cannot reopen pre-rebuild proofs.
     pub fn rebuild_after_failover(&mut self, now: UnixMillis) {
         self.seen.clear();
-        self.rebuilt_at = now;
+        if now.0 > self.rebuilt_at.0 {
+            self.rebuilt_at = now;
+        }
         self.reachable = true;
     }
 
@@ -84,7 +89,7 @@ impl VolatileReplayCache {
     ///
     /// # Errors
     /// Returns [`ReplayCacheError`] if unreachable/late (`503`), created before
-    /// `rebuilt_at`, or already seen.
+    /// `rebuilt_at`, expired (`proof_expires_at <= now`), or already seen.
     pub fn check_and_record(
         &mut self,
         proof_digest: Sha256Digest,
@@ -98,6 +103,9 @@ impl VolatileReplayCache {
         }
         if proof_created_at.0 < self.rebuilt_at.0 {
             return Err(ReplayCacheError::PredatesFailoverRebuild);
+        }
+        if proof_expires_at.0 <= now.0 {
+            return Err(ReplayCacheError::ExpiredProof);
         }
         // Evict expired entries lazily before inserting.
         self.seen.retain(|_, exp| exp.0 > now.0);
