@@ -56,7 +56,7 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | `registry` | library | `tatarus-registry` | `claude/zealous-bardeen-biriqv`: `tatarus-pin` | 398 |
 | `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api` | none | 314 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
-| `receipt-wal` | library | `tatarus-wal` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
+| `receipt-wal` | library | `tatarus-wal`, `tatarus-dispatch-record` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
 | `engine` | primitives | `tatarus-core`, `tatarus-canon`, `tatarus-schema`, `tatarus-mcp`, `tatarus-policy` | `claude/zealous-bardeen-biriqv`: `tatarus-engine`, `tatarus-dataflow`, `tatarus-pin`, `tatarus-policy` | 1,489 |
 | `pep` | primitives | `tatarus-mcp`, `tatarus-net`, `tatarus-schema` | none | 948 |
 | `token-service` | primitives | `tatarus-trust`, `tatarus-crypto`, `tatarus-net` | `claude/zealous-bardeen-biriqv`: `tatarus-token` | 716 |

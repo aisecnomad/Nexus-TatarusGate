@@ -67,12 +67,13 @@ components:
       schedule, so what it proves is the interface and the custody classes, not custody.
   receipt-wal:
     level: library
-    crates: [tatarus-wal]
+    crates: [tatarus-wal, tatarus-dispatch-record]
     elsewhere:
       - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-receipt] }
     note: >-
-      Framed log, signed statements, replica server, quorum client and reconciliation. Receipts as the
-      specification defines them (two layers, chain) are on the other branch.
+      Framed log, signed statements, replica server, quorum client, reconciliation, and the
+      dispatch-boundary recorder (intent durable before forward payload release, outcome after).
+      Receipts as the specification defines them (two layers, chain) are on the other branch.
   audit-ledger:
     level: primitives
     crates: [tatarus-wal]
