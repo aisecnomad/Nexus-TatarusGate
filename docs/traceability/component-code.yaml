@@ -98,7 +98,13 @@ components:
   relationship-store: { level: none }
   policy-advisor: { level: none }
   pap: { level: none }
-  controller: { level: none, note: "Held: a Go controller would be the Go side of the pending decision." }
+  controller:
+    level: none
+    note: >-
+      Go stdlib-only off-path control plane reconciler exists at controller/pkg/reconcile (ADR-M001:
+      fail-closed Envoy/Gateway API route admission, two-reviewer Registry admission & quarantine,
+      policy canary rollback & Engine convergence). Held at level: none in this Rust crate map
+      until coverage.py indexes Go packages alongside crates.
   sandbox: { level: none }
   shim: { level: none }
   hook-daemon: { level: none }

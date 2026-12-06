@@ -1,0 +1,113 @@
+# Automatic PR labeling configuration for actions/labeler (v5+ / v7).
+# Every key MUST match an existing label in the repository so the workflow
+# only requires `pull-requests: write` and never `issues: write`.
+
+architecture:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/adr/**"
+          - "docs/architecture.md"
+          - "docs/security-model.md"
+          - "docs/spec/**"
+
+ci:
+  - any:
+      - changed-files:
+          - any-glob-to-any-file:
+              - ".github/**"
+              - "tools/ci/**"
+              - "deny.toml"
+      - head-branch:
+          - "^ci/"
+
+github_actions:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/workflows/**"
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "Cargo.lock"
+          - "Cargo.toml"
+          - "deny.toml"
+          - "reference/requirements.txt"
+          - "tools/ci/requirements*.txt"
+          - "conformance/package*.json"
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "README.md"
+          - "CONTRIBUTING.md"
+          - "SECURITY.md"
+          - "docs/**"
+
+readme:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "README.md"
+
+conformance:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "conformance/**"
+          - "contracts/**"
+          - "tests/fixtures/contracts/**"
+          - "tests/check_contracts.py"
+
+reference:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "reference/**"
+
+revocation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/tatarus-revocation/**"
+          - "crates/tatarus-revocation-state/**"
+          - "crates/tatarusctl/**"
+
+security:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "SECURITY.md"
+          - ".gitleaks.toml"
+          - "deny.toml"
+          - "crates/**"
+          - "controller/**"
+          - "docs/security-invariants*.md"
+          - "docs/security-model.md"
+
+tool-pin:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/tatarus-pin/**"
+          - "tests/fixtures/contracts/symbiote-tool-pins/**"
+
+traceability:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/traceability/**"
+          - "tools/traceability/**"
+
+evidence:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/traceability/evidence.*"
+
+phase-0:
+  - any:
+      - changed-files:
+          - any-glob-to-any-file:
+              - "docs/phase-0*.md"
+      - head-branch:
+          - "^(codex|fix|feat|claude|cursor|antigravity)/phase-0"
+
+bug:
+  - head-branch:
+      - "^(fix/|codex/fix-|claude/fix-|cursor/fix-|antigravity/fix-)"
+
+enhancement:
+  - head-branch:
+      - "^(feat/|codex/feat-|claude/feat-|cursor/feat-|antigravity/feat-)"
