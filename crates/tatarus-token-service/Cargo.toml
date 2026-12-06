@@ -1,0 +1,29 @@
+[package]
+name = "tatarus-token-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Phase 1 Token Service and OAuth 2.1 resource-server verifier for Nexus TatarusGate: certified working keys, pod-bound sender-constrained tokens, RFC 8693 exchange, state isolation, hop budgets, revocation checks, and minimal signed entry catalog."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
+tatarus-trust.workspace = true
+tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

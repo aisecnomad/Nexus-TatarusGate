@@ -1,0 +1,1641 @@
+//! Phase 1 Identity & Delegation Conformance + All Six Named Exit Attack Tests
+//! (`RMP-020`, `RMP-028..031`, `RMP-033`, `RMP-043`, `RMP-045`, `RMP-047`, `REV-012..023`).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use proptest::prelude::*;
+use tatarus_canon::canonical_bytes_of;
+use tatarus_core::{
+    BackendName, KeyCustody, Namespace, PersonId, PodUid, ResourceUri, ScopeName, SpiffeId,
+    Subject, ToolName, TrustDomain, UnixMillis,
+};
+use tatarus_crypto::{
+    AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
+    sha256,
+};
+use tatarus_registry::StateIsolation;
+use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
+use tatarus_token_service::{
+    CatalogError, ExchangeRequest, MinimalAgentEntry, MinimalBackendEntry, MinimalEntryCatalogDoc,
+    MintError, OAuthResourceServer, PeerBinding, RenewalRequest, ResourceVerifyError,
+    RevocationSelector, RevocationSet, RootMintRequest, SenderConfirmation, SignedEntryCatalog,
+    TokenService, measure_assurance_cost, sign_minimal_entry_catalog,
+};
+use tatarus_trust::{
+    Role, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner,
+    WorkingKeyClass, verify_key_certificate,
+};
+use tempfile::TempDir;
+
+const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+const DOMAIN: &str = "prod.tatarus.internal";
+
+fn test_b64url_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(ALPHABET[usize::from(b0 >> 2)] as char);
+        out.push(ALPHABET[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[usize::from(b2 & 0x3f)] as char);
+        }
+    }
+    out
+}
+
+fn spiffe(ns: &str, sa: &str) -> SpiffeId {
+    SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/{ns}/sa/{sa}")).unwrap()
+}
+
+fn cnf_for(tag: &[u8]) -> SenderConfirmation {
+    SenderConfirmation {
+        x5t_s256: sha256(tag),
+        jkt: None,
+    }
+}
+
+struct Phase1World {
+    _dir: TempDir,
+    km: SoftwareKeyStore,
+    roots: TrustRoots,
+    reviewer_a_key: SigningKey,
+    reviewer_b_key: SigningKey,
+    edge_spiffe: SpiffeId,
+    token_svc_spiffe: SpiffeId,
+    issuer_uri: ResourceUri,
+}
+
+impl Phase1World {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let token_svc_spiffe = spiffe("tatarus-system", "token-service");
+        let policy = AccessPolicy {
+            issuer: token_svc_spiffe.clone(),
+            revocation: spiffe("tatarus-system", "revocation"),
+            freshness: spiffe("tatarus-system", "freshness"),
+            enrolment: spiffe("tatarus-system", "enrolment"),
+            ledger_checkpoint: spiffe("tatarus-system", "audit-ledger"),
+            agent_card: spiffe("tatarus-system", "registry"),
+            argument_hash: spiffe("tatarus-system", "gateway-hash"),
+            session_seal: spiffe("tatarus-system", "gateway-session"),
+            approval_code: spiffe("tatarus-system", "approval-verifier"),
+            subject_map: token_svc_spiffe.clone(),
+        };
+        let km = SoftwareKeyStore::create(&dir.path().join("km"), policy).unwrap();
+        let days_100 = Duration::from_secs(100 * 24 * 60 * 60);
+
+        let root_entries: Vec<TrustRoot> = RootKeyClass::ALL
+            .into_iter()
+            .map(|class| TrustRoot {
+                class,
+                key: km.root_public_key(class).unwrap(),
+                not_before: T0,
+                not_after: T0.plus(days_100),
+            })
+            .collect();
+
+        let reviewer_a_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let reviewer_b_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let reviewer_a_id = PersonId::parse("person:7f3a9c01").unwrap();
+        let reviewer_b_id = PersonId::parse("person:7f3a9c02").unwrap();
+
+        let signers = vec![
+            TrustSigner {
+                subject: reviewer_a_id,
+                key: reviewer_a_key.public_key(),
+                roles: BTreeSet::from([Role::RegistryReviewer]),
+                not_after: T0.plus(days_100),
+            },
+            TrustSigner {
+                subject: reviewer_b_id,
+                key: reviewer_b_key.public_key(),
+                roles: BTreeSet::from([Role::RegistryReviewer]),
+                not_after: T0.plus(days_100),
+            },
+        ];
+
+        let doc = TrustRootsDocument {
+            schema: TRUST_ROOTS_SCHEMA.to_owned(),
+            version: 1,
+            trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
+            custody: KeyCustody::Evaluation,
+            roots: root_entries,
+            signers,
+        };
+        let root_bytes = canonical_bytes_of(&doc).unwrap();
+        let root_digest = sha256(&root_bytes);
+        let roots = TrustRoots::load(&root_bytes, &root_digest).unwrap();
+
+        Self {
+            _dir: dir,
+            km,
+            roots,
+            reviewer_a_key,
+            reviewer_b_key,
+            edge_spiffe: spiffe("tatarus-system", "gateway-edge"),
+            token_svc_spiffe,
+            issuer_uri: ResourceUri::parse("https://tokens.tatarus.internal").unwrap(),
+        }
+    }
+
+    fn default_catalog_doc(&self) -> MinimalEntryCatalogDoc {
+        let finance = Namespace::parse("finance").unwrap();
+        let refund_scope = ScopeName::parse("payments:refund").unwrap();
+        let ledger_read = ScopeName::parse("ledger:read").unwrap();
+        let delegate_scope = ScopeName::parse("a2a:invoke").unwrap();
+
+        let payments_mcp = MinimalBackendEntry {
+            name: BackendName::parse("payments-mcp").unwrap(),
+            namespace: finance.clone(),
+            spiffe_id: spiffe("finance", "payments-mcp"),
+            resource_uri: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
+            agentic: Some(false), // Deterministic tool server -> spends 0 hops!
+            supported_scopes: BTreeSet::from([refund_scope.clone()]),
+        };
+
+        let ledger_mcp = MinimalBackendEntry {
+            name: BackendName::parse("ledger-mcp").unwrap(),
+            namespace: finance.clone(),
+            spiffe_id: spiffe("finance", "ledger-mcp"),
+            resource_uri: ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
+            agentic: Some(false),
+            supported_scopes: BTreeSet::from([ledger_read.clone()]),
+        };
+
+        let specialist_agent = MinimalAgentEntry {
+            name: BackendName::parse("specialist-agent").unwrap(),
+            namespace: finance.clone(),
+            spiffe_id: spiffe("finance", "specialist-agent"),
+            resource_uri: Some(ResourceUri::parse("https://specialist.internal/a2a").unwrap()),
+            image_digest: sha256(b"specialist-image-v1"),
+            state_isolation: Some(StateIsolation::SingleUser),
+            max_hops: Some(2),
+            allowed_targets: BTreeMap::from([
+                (
+                    BackendName::parse("payments-mcp").unwrap(),
+                    BTreeSet::from([refund_scope.clone()]),
+                ),
+                (
+                    BackendName::parse("sub-specialist").unwrap(),
+                    BTreeSet::from([delegate_scope.clone()]),
+                ),
+            ]),
+        };
+
+        let sub_specialist = MinimalAgentEntry {
+            name: BackendName::parse("sub-specialist").unwrap(),
+            namespace: finance.clone(),
+            spiffe_id: spiffe("finance", "sub-specialist"),
+            resource_uri: Some(ResourceUri::parse("https://sub-specialist.internal/a2a").unwrap()),
+            image_digest: sha256(b"sub-specialist-image-v1"),
+            state_isolation: Some(StateIsolation::PerTxnPod),
+            max_hops: Some(2),
+            allowed_targets: BTreeMap::from([(
+                BackendName::parse("ledger-mcp").unwrap(),
+                BTreeSet::from([ledger_read.clone()]),
+            )]),
+        };
+
+        let planner_agent = MinimalAgentEntry {
+            name: BackendName::parse("planner-agent").unwrap(),
+            namespace: finance,
+            spiffe_id: spiffe("finance", "planner-agent"),
+            resource_uri: Some(ResourceUri::parse("https://planner.internal/a2a").unwrap()),
+            image_digest: sha256(b"planner-image-v1"),
+            state_isolation: Some(StateIsolation::PerTxnPod),
+            max_hops: Some(2),
+            allowed_targets: BTreeMap::from([
+                (
+                    BackendName::parse("specialist-agent").unwrap(),
+                    BTreeSet::from([delegate_scope]),
+                ),
+                (
+                    BackendName::parse("ledger-mcp").unwrap(),
+                    BTreeSet::from([ledger_read]),
+                ),
+            ]),
+        };
+
+        MinimalEntryCatalogDoc {
+            schema: MINIMAL_ENTRY_SCHEMA.to_owned(),
+            version: 1,
+            trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
+            edge_initiators: BTreeSet::from([self.edge_spiffe.clone()]),
+            agents: vec![planner_agent, specialist_agent, sub_specialist],
+            backends: vec![payments_mcp, ledger_mcp],
+        }
+    }
+
+    fn sign_and_load_catalog(&self, doc: &MinimalEntryCatalogDoc) -> (Vec<u8>, SignedEntryCatalog) {
+        let signers: [&dyn tatarus_crypto::Signer; 2] =
+            [&self.reviewer_a_key, &self.reviewer_b_key];
+        let bytes = sign_minimal_entry_catalog(doc, &self.roots, &signers, 2, T0).unwrap();
+        let loaded = SignedEntryCatalog::load_from_bytes(&bytes, &self.roots, 2, T0).unwrap();
+        (bytes, loaded)
+    }
+
+    fn new_service(&self) -> TokenService {
+        let (_, catalog) = self.sign_and_load_catalog(&self.default_catalog_doc());
+        TokenService::new(
+            self.token_svc_spiffe.clone(),
+            self.issuer_uri.clone(),
+            SignatureAlgorithm::Ed25519,
+            &self.km,
+            catalog,
+            T0,
+        )
+        .unwrap()
+    }
+}
+
+// ============================================================================
+// RMP-045 Exit Gate Attack Test 1: Confused Deputy
+// ============================================================================
+#[test]
+fn confused_deputy() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+
+    let pod_planner = PodUid::parse("pod-00000000-0000-4000-8000-000000000001").unwrap();
+    let pod_specialist = PodUid::parse("pod-00000000-0000-4000-8000-000000000002").unwrap();
+    let cnf_planner = cnf_for(b"planner-svid");
+    let cnf_specialist = cnf_for(b"specialist-svid");
+
+    // Mint a root token for `planner-agent` targeting `ledger-mcp` (`aud = https://ledger.internal/mcp`).
+    let user_handle = svc
+        .derive_user_handle(
+            &world.km,
+            &Namespace::parse("finance").unwrap(),
+            "https://idp.example.com",
+            "alice@example.com",
+        )
+        .unwrap();
+    let root = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal-web".to_owned(),
+                sub: Subject::User(user_handle),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: pod_planner,
+                agent_cnf: cnf_planner,
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("ledger:read").unwrap()]),
+                requested_hops: Some(2),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .unwrap();
+
+    // Attack 1a: `specialist-agent` steals/receives `root.compact_jws` (addressed to `ledger-mcp`)
+    // and tries to exchange it on-behalf-of the user to call `payments-mcp`!
+    let deputy_attempt = svc.exchange(
+        ExchangeRequest {
+            subject_token: root.compact_jws.clone(),
+            caller_spiffe: spiffe("finance", "specialist-agent"),
+            caller_pod_uid: pod_specialist,
+            caller_cnf: cnf_specialist,
+            fresh_actor_pop: true,
+            target_backend: BackendName::parse("payments-mcp").unwrap(),
+            target_tool: None,
+            requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+            operation_binding: None,
+        },
+        &world.roots,
+        &rev,
+        T0,
+    );
+    assert!(matches!(
+        deputy_attempt,
+        Err(MintError::ConfusedDeputy { .. })
+    ));
+
+    // Attack 1b: Non-agentic backend `ledger-mcp` tries to exchange the token it received!
+    let non_agentic_attempt = svc.exchange(
+        ExchangeRequest {
+            subject_token: root.compact_jws,
+            caller_spiffe: spiffe("finance", "ledger-mcp"),
+            caller_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000009").unwrap(),
+            caller_cnf: cnf_for(b"ledger-svid"),
+            fresh_actor_pop: true,
+            target_backend: BackendName::parse("payments-mcp").unwrap(),
+            target_tool: None,
+            requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+            operation_binding: None,
+        },
+        &world.roots,
+        &rev,
+        T0,
+    );
+    assert!(matches!(
+        non_agentic_attempt,
+        Err(MintError::NonAgenticCaller(_))
+    ));
+}
+
+// ============================================================================
+// RMP-045 Exit Gate Attack Test 2: Audience Replay (+ RMP-029 Pod Binding & RMP-030 OAuth RS)
+// ============================================================================
+#[test]
+fn audience_replay() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+
+    let pod_a = PodUid::parse("pod-00000000-0000-4000-8000-000000000010").unwrap();
+    let pod_b = PodUid::parse("pod-00000000-0000-4000-8000-000000000011").unwrap();
+    let cnf_a = cnf_for(b"planner-pod-a-svid");
+    let planner_spiffe = spiffe("finance", "planner-agent");
+    let read_scope = ScopeName::parse("ledger:read").unwrap();
+
+    let minted = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "scheduler-cli".to_owned(),
+                sub: Subject::Service(spiffe("finance", "nightly-job")),
+                session_started_at: None,
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: pod_a.clone(),
+                agent_cnf: cnf_a.clone(),
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([read_scope.clone()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .unwrap();
+
+    let ledger_rs = OAuthResourceServer::new(
+        ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
+        world.issuer_uri.clone(),
+    );
+    let payments_rs = OAuthResourceServer::new(
+        ResourceUri::parse("https://payments.internal/mcp").unwrap(),
+        world.issuer_uri.clone(),
+    );
+    let certs = svc.published_working_certificates();
+
+    let peer_a = PeerBinding {
+        spiffe_id: &planner_spiffe,
+        pod_uid: &pod_a,
+        cnf: &cnf_a,
+    };
+    let peer_b = PeerBinding {
+        spiffe_id: &planner_spiffe,
+        pod_uid: &pod_b,
+        cnf: &cnf_a,
+    };
+
+    // Legitimate call to `ledger-mcp` from `pod_a` succeeds:
+    ledger_rs
+        .verify_access_token(
+            Some(&minted.compact_jws),
+            certs,
+            &world.roots,
+            &peer_a,
+            Some(&read_scope),
+            T0,
+        )
+        .unwrap();
+
+    // Attack 2a (`RMP-045` audience-replay & `RMP-030`): Replay the exact valid token against `payments-mcp` -> REFUSED!
+    assert!(matches!(
+        payments_rs.verify_access_token(
+            Some(&minted.compact_jws),
+            certs,
+            &world.roots,
+            &peer_a,
+            None,
+            T0,
+        ),
+        Err(ResourceVerifyError::AudienceMismatch { .. })
+    ));
+
+    // Attack 2b (`RMP-029` pod-instance binding): Present the token from another pod replica `pod_b`
+    // of the SAME `planner-agent` workload -> REFUSED!
+    assert!(matches!(
+        ledger_rs.verify_access_token(
+            Some(&minted.compact_jws),
+            certs,
+            &world.roots,
+            &peer_b,
+            Some(&read_scope),
+            T0,
+        ),
+        Err(ResourceVerifyError::PodInstanceMismatch { .. })
+    ));
+
+    // Attack 2c (`RMP-030` missing & expired tokens):
+    assert_eq!(
+        ledger_rs.verify_access_token(None, certs, &world.roots, &peer_a, None, T0),
+        Err(ResourceVerifyError::MissingToken)
+    );
+    assert_eq!(
+        ledger_rs.verify_access_token(
+            Some(&minted.compact_jws),
+            certs,
+            &world.roots,
+            &peer_a,
+            None,
+            T0.plus(Duration::from_secs(61)),
+        ),
+        Err(ResourceVerifyError::ExpiredOrInvalidWindow)
+    );
+}
+
+// ============================================================================
+// RMP-045 Exit Gate Attack Test 3: Registration Spoofing (+ RMP-028 & RMP-043)
+// ============================================================================
+#[test]
+fn registration_spoofing() {
+    let world = Phase1World::new();
+    let (mut valid_bytes, loaded) = world.sign_and_load_catalog(&world.default_catalog_doc());
+
+    // 1. `RMP-028` / `RMP-045`: Admitting a second agent under an existing `SpiffeId` is refused!
+    let spoofed_candidate = MinimalAgentEntry {
+        name: BackendName::parse("evil-clone").unwrap(),
+        namespace: Namespace::parse("finance").unwrap(),
+        spiffe_id: spiffe("finance", "planner-agent"), // Already held by `planner-agent`!
+        resource_uri: None,
+        image_digest: sha256(b"evil-image"),
+        state_isolation: Some(StateIsolation::PerRequest),
+        max_hops: Some(1),
+        allowed_targets: BTreeMap::new(),
+    };
+    assert_eq!(
+        loaded.check_agent_admission(&spoofed_candidate),
+        Err(CatalogError::DuplicateWorkloadIdentity(spiffe(
+            "finance",
+            "planner-agent"
+        )))
+    );
+
+    // Even if two reviewers tried to sign a catalog with duplicate `SpiffeId`s, `sign_minimal_entry_catalog` refuses!
+    let mut bad_doc = world.default_catalog_doc();
+    bad_doc.agents.push(spoofed_candidate);
+    let signers: [&dyn tatarus_crypto::Signer; 2] = [&world.reviewer_a_key, &world.reviewer_b_key];
+    assert!(matches!(
+        sign_minimal_entry_catalog(&bad_doc, &world.roots, &signers, 2, T0),
+        Err(CatalogError::DuplicateWorkloadIdentity(_))
+    ));
+
+    // 2. `RMP-043`: Altering ONE byte of the signed entry file causes `load_from_bytes` to refuse it;
+    //    restoring the byte allows loading again!
+    let mid = valid_bytes.len() / 2;
+    let original_byte = valid_bytes[mid];
+    valid_bytes[mid] = if original_byte == b'a' { b'b' } else { b'a' };
+    assert!(SignedEntryCatalog::load_from_bytes(&valid_bytes, &world.roots, 2, T0).is_err());
+
+    valid_bytes[mid] = original_byte;
+    assert!(SignedEntryCatalog::load_from_bytes(&valid_bytes, &world.roots, 2, T0).is_ok());
+}
+
+// ============================================================================
+// RMP-045 Exit Gate Attack Test 4: Identity-Provider Termination (+ REV-012..023)
+// ============================================================================
+#[test]
+fn idp_termination() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let mut rev = RevocationSet::new();
+
+    let finance = Namespace::parse("finance").unwrap();
+    let user_sub = Subject::User(
+        svc.derive_user_handle(&world.km, &finance, "https://idp.example.com", "bob")
+            .unwrap(),
+    );
+    let pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000021").unwrap();
+    let cnf = cnf_for(b"pod-21");
+
+    // User starts session at `T0` and obtains root delegation to `specialist-agent`.
+    let root = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "web-app".to_owned(),
+                sub: user_sub.clone(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: pod.clone(),
+                agent_cnf: cnf.clone(),
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
+                requested_hops: Some(2),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: Some("assistant-v2".to_owned()),
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .unwrap();
+
+    // IdP delivers session-termination event with cutoff `T0 + 5s` (`RMP-033`, `V23`):
+    let cutoff = T0.plus(Duration::from_secs(5));
+    rev.insert(RevocationSelector::SessionCutoff {
+        sub: user_sub.clone(),
+        cutoff,
+    });
+
+    // Both downstream exchange AND renewal on the terminated session's tree are REFUSED!
+    assert_eq!(
+        svc.exchange(
+            ExchangeRequest {
+                subject_token: root.compact_jws,
+                caller_spiffe: spiffe("finance", "specialist-agent"),
+                caller_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000022").unwrap(),
+                caller_cnf: cnf_for(b"pod-22"),
+                fresh_actor_pop: true,
+                target_backend: BackendName::parse("payments-mcp").unwrap(),
+                target_tool: Some(ToolName::parse("issue_refund").unwrap()),
+                requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+                operation_binding: None,
+            },
+            &world.roots,
+            &rev,
+            T0.plus(Duration::from_secs(6)),
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "idp_session_cutoff",
+            advisory: false,
+        }
+    );
+    assert_eq!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: root.claims,
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &rev,
+            T0.plus(Duration::from_secs(6)),
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "idp_session_cutoff",
+            advisory: false,
+        }
+    );
+
+    // A fresh login started strictly AFTER `cutoff` (`T0 + 10s`) succeeds (`V23`), until an
+    // advisory label kill (`REV-022`, `REV-023`) or tenant kill (`REV-021`) is issued!
+    let fresh_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000023").unwrap();
+    let fresh_login = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "web-app".to_owned(),
+                sub: user_sub.clone(),
+                session_started_at: Some(T0.plus(Duration::from_secs(10))),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: fresh_pod,
+                agent_cnf: cnf,
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("ledger:read").unwrap()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: Some("assistant-v2".to_owned()),
+                operation_binding: None,
+            },
+            &rev,
+            T0.plus(Duration::from_secs(10)),
+        )
+        .unwrap();
+
+    // `REV-022` & `REV-023`: Revoking `assistant-v2` stops trees carrying it and sets `advisory: true`!
+    rev.insert(RevocationSelector::AdvisoryAgentLabel(
+        "assistant-v2".to_owned(),
+    ));
+    assert_eq!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: fresh_login.claims,
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &rev,
+            T0.plus(Duration::from_secs(11)),
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "agent_label",
+            advisory: true,
+        }
+    );
+}
+
+#[test]
+fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage() {
+    let world = Phase1World::new();
+    let finance = Namespace::parse("finance").unwrap();
+    let support = Namespace::parse("support").unwrap();
+    let read_scope = ScopeName::parse("ledger:read").unwrap();
+    let refund_scope = ScopeName::parse("payments:refund").unwrap();
+    let ticket_scope = ScopeName::parse("tickets:read").unwrap();
+
+    let mut doc = world.default_catalog_doc();
+    doc.backends.push(MinimalBackendEntry {
+        name: BackendName::parse("support-mcp").unwrap(),
+        namespace: support.clone(),
+        spiffe_id: spiffe("support", "support-mcp"),
+        resource_uri: ResourceUri::parse("https://support.internal/mcp").unwrap(),
+        agentic: Some(false),
+        supported_scopes: BTreeSet::from([ticket_scope.clone()]),
+    });
+    doc.agents.push(MinimalAgentEntry {
+        name: BackendName::parse("support-agent").unwrap(),
+        namespace: support.clone(),
+        spiffe_id: spiffe("support", "support-agent"),
+        resource_uri: Some(ResourceUri::parse("https://support-agent.internal/a2a").unwrap()),
+        image_digest: sha256(b"support-agent-v1"),
+        state_isolation: Some(StateIsolation::PerRequest),
+        max_hops: Some(2),
+        allowed_targets: BTreeMap::from([
+            (
+                BackendName::parse("support-mcp").unwrap(),
+                BTreeSet::from([ticket_scope.clone()]),
+            ),
+            (
+                BackendName::parse("ledger-mcp").unwrap(),
+                BTreeSet::from([read_scope.clone()]),
+            ),
+        ]),
+    });
+    // Also allow `planner-agent` (`finance`) to call `payments-mcp` (`finance`) and `support-mcp` (`support`):
+    doc.agents[0].allowed_targets.insert(
+        BackendName::parse("payments-mcp").unwrap(),
+        BTreeSet::from([refund_scope.clone()]),
+    );
+    doc.agents[0].allowed_targets.insert(
+        BackendName::parse("support-mcp").unwrap(),
+        BTreeSet::from([ticket_scope.clone()]),
+    );
+
+    let (_, catalog) = world.sign_and_load_catalog(&doc);
+    let mut svc = TokenService::new(
+        world.token_svc_spiffe.clone(),
+        world.issuer_uri.clone(),
+        SignatureAlgorithm::Ed25519,
+        &world.km,
+        catalog,
+        T0,
+    )
+    .unwrap();
+
+    let alice = Subject::parse("usr_0000000000000001").unwrap();
+    let carol = Subject::parse("usr_0000000000000002").unwrap();
+
+    // Start two trees for `alice` and one for `carol`; verify 60s max TTL (`REV-014`).
+    let empty_rev = RevocationSet::new();
+    let tree_a1 = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal".to_owned(),
+                sub: alice.clone(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000101").unwrap(),
+                agent_cnf: cnf_for(b"p101"),
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
+                requested_hops: Some(2),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: Some("label-alpha".to_owned()),
+                operation_binding: None,
+            },
+            &empty_rev,
+            T0,
+        )
+        .unwrap();
+    assert!(tree_a1.claims.exp.since(tree_a1.claims.iat) <= Duration::from_secs(60));
+
+    let tree_a2 = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal".to_owned(),
+                sub: alice.clone(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000102").unwrap(),
+                agent_cnf: cnf_for(b"p102"),
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([read_scope.clone()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: Some("label-beta".to_owned()),
+                operation_binding: None,
+            },
+            &empty_rev,
+            T0,
+        )
+        .unwrap();
+
+    // `REV-013`: Renew `tree_a1` once successfully before revoking by `Txn` (`REV-015`).
+    let renewed_once = svc
+        .renew(
+            RenewalRequest {
+                current_claims: tree_a1.claims.clone(),
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &empty_rev,
+            T0.plus(Duration::from_secs(10)),
+        )
+        .unwrap();
+
+    // 1. `REV-015` + `REV-013`: Revoke `tree_a1` by `Txn` -> `tree_a1` exchange & second renewal refused; `tree_a2` continues!
+    let mut rev_txn = RevocationSet::new();
+    rev_txn.insert(RevocationSelector::Txn(tree_a1.claims.txn.clone()));
+    assert_eq!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: renewed_once.claims,
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &rev_txn,
+            T0.plus(Duration::from_secs(20)),
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "txn",
+            advisory: false,
+        }
+    );
+    assert!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: tree_a2.claims.clone(),
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &rev_txn,
+            T0.plus(Duration::from_secs(20)),
+        )
+        .is_ok()
+    );
+
+    // 2. `REV-016`: Revoke `specialist-agent` by `SpiffeId` -> refused; `support-agent` unaffected!
+    let mut rev_spiffe = RevocationSet::new();
+    rev_spiffe.insert(RevocationSelector::Workload(spiffe(
+        "finance",
+        "specialist-agent",
+    )));
+    assert_eq!(
+        svc.exchange(
+            ExchangeRequest {
+                subject_token: tree_a1.compact_jws.clone(),
+                caller_spiffe: spiffe("finance", "specialist-agent"),
+                caller_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000103").unwrap(),
+                caller_cnf: cnf_for(b"p103"),
+                fresh_actor_pop: true,
+                target_backend: BackendName::parse("payments-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([refund_scope.clone()]),
+                operation_binding: None,
+            },
+            &world.roots,
+            &rev_spiffe,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "spiffe_id",
+            advisory: false,
+        }
+    );
+    assert!(
+        svc.mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal".to_owned(),
+                sub: carol.clone(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("support-agent").unwrap(),
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000104").unwrap(),
+                agent_cnf: cnf_for(b"p104"),
+                target_backend: BackendName::parse("support-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ticket_scope.clone()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev_spiffe,
+            T0,
+        )
+        .is_ok()
+    );
+
+    // 3. `REV-017`: Revoke replica 1 by `PodUid` -> replica 1 refused while replica 2 of SAME `SpiffeId` succeeds!
+    let pod_r1 = PodUid::parse("pod-00000000-0000-4000-8000-000000000105").unwrap();
+    let pod_r2 = PodUid::parse("pod-00000000-0000-4000-8000-000000000106").unwrap();
+    let mut rev_pod = RevocationSet::new();
+    rev_pod.insert(RevocationSelector::PodInstance(pod_r1.clone()));
+    assert_eq!(
+        svc.mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal".to_owned(),
+                sub: carol.clone(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("support-agent").unwrap(),
+                agent_pod_uid: pod_r1,
+                agent_cnf: cnf_for(b"r1"),
+                target_backend: BackendName::parse("support-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ticket_scope.clone()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev_pod,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "pod_uid",
+            advisory: false,
+        }
+    );
+    assert!(
+        svc.mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal".to_owned(),
+                sub: carol.clone(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("support-agent").unwrap(),
+                agent_pod_uid: pod_r2,
+                agent_cnf: cnf_for(b"r2"),
+                target_backend: BackendName::parse("support-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ticket_scope.clone()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev_pod,
+            T0,
+        )
+        .is_ok()
+    );
+
+    // 4. `REV-018`: Revoke `alice` by `Subject` -> all `alice` trees/mints refused; `carol` continues!
+    let mut rev_sub = RevocationSet::new();
+    rev_sub.insert(RevocationSelector::Subject(alice));
+    assert_eq!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: tree_a2.claims.clone(),
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &rev_sub,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "sub",
+            advisory: false,
+        }
+    );
+
+    // 5. `REV-019`: Revoke single tool `issue_refund` on `payments-mcp` and backend `payments-mcp` -> refused; `ledger-mcp` succeeds!
+    let mut rev_tool_and_backend = RevocationSet::new();
+    rev_tool_and_backend.insert(RevocationSelector::Tool {
+        backend: BackendName::parse("ledger-mcp").unwrap(),
+        tool: ToolName::parse("drop_ledger").unwrap(),
+    });
+    rev_tool_and_backend.insert(RevocationSelector::Backend(
+        BackendName::parse("payments-mcp").unwrap(),
+    ));
+    assert_eq!(
+        svc.mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal".to_owned(),
+                sub: carol.clone(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000107").unwrap(),
+                agent_cnf: cnf_for(b"p107"),
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                target_tool: Some(ToolName::parse("drop_ledger").unwrap()),
+                requested_scopes: BTreeSet::from([read_scope.clone()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev_tool_and_backend,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "tool",
+            advisory: false,
+        }
+    );
+    assert_eq!(
+        svc.mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal".to_owned(),
+                sub: carol.clone(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000108").unwrap(),
+                agent_cnf: cnf_for(b"p108"),
+                target_backend: BackendName::parse("payments-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([refund_scope]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev_tool_and_backend,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "backend",
+            advisory: false,
+        }
+    );
+
+    // 6. `REV-021`: Revoke namespace `finance` -> BOTH (a) actor in `finance` calling `support-mcp` (`support`)
+    //    AND (b) actor in `support` calling `ledger-mcp` (`finance`) are refused; pure `support -> support` succeeds!
+    let mut rev_ns = RevocationSet::new();
+    rev_ns.insert(RevocationSelector::TenantNamespace(finance));
+    assert_eq!(
+        svc.mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal".to_owned(),
+                sub: carol.clone(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(), // actor in `finance`
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000109").unwrap(),
+                agent_cnf: cnf_for(b"p109"),
+                target_backend: BackendName::parse("support-mcp").unwrap(), // target in `support`
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ticket_scope.clone()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev_ns,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "tenant_namespace",
+            advisory: false,
+        }
+    );
+    assert_eq!(
+        svc.mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal".to_owned(),
+                sub: carol.clone(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("support-agent").unwrap(), // actor in `support`
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000110").unwrap(),
+                agent_cnf: cnf_for(b"p110"),
+                target_backend: BackendName::parse("ledger-mcp").unwrap(), // target in `finance`
+                target_tool: None,
+                requested_scopes: BTreeSet::from([read_scope.clone()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev_ns,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "tenant_namespace",
+            advisory: false,
+        }
+    );
+    assert!(
+        svc.mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal".to_owned(),
+                sub: carol,
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("support-agent").unwrap(),
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000111").unwrap(),
+                agent_cnf: cnf_for(b"p111"),
+                target_backend: BackendName::parse("support-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ticket_scope]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev_ns,
+            T0,
+        )
+        .is_ok()
+    );
+
+    // 7. `REV-022` & `REV-023`: Revoke `label-alpha` -> `tree_a1` (`label-alpha`) refused with `advisory: true`;
+    //    `tree_a2` (`label-beta` on the SAME `planner-agent` workload) continues!
+    let mut rev_lbl = RevocationSet::new();
+    rev_lbl.insert(RevocationSelector::AdvisoryAgentLabel(
+        "label-alpha".to_owned(),
+    ));
+    assert_eq!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: tree_a1.claims,
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &rev_lbl,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::Revoked {
+            kind: "agent_label",
+            advisory: true,
+        }
+    );
+    assert!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: tree_a2.claims,
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                caller_spiffe: world.edge_spiffe,
+                fresh_actor_pop: false,
+            },
+            &rev_lbl,
+            T0,
+        )
+        .is_ok()
+    );
+}
+
+// ============================================================================
+// RMP-045 Exit Gate Attack Test 5: State Isolation
+// ============================================================================
+#[test]
+fn state_isolation() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+
+    let finance = Namespace::parse("finance").unwrap();
+    let alice = Subject::User(
+        svc.derive_user_handle(&world.km, &finance, "https://idp.example.com", "alice")
+            .unwrap(),
+    );
+    let mallory = Subject::User(
+        svc.derive_user_handle(&world.km, &finance, "https://idp.example.com", "mallory")
+            .unwrap(),
+    );
+
+    // 1. `planner-agent` declares `StateIsolation::PerTxnPod`: reusing the same pod `pod_shared`
+    //    for a SECOND `txn` (even for the same user `alice`) is REFUSED!
+    let pod_per_txn = PodUid::parse("pod-00000000-0000-4000-8000-000000000031").unwrap();
+    let first_tree = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "cli".to_owned(),
+                sub: alice.clone(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: pod_per_txn.clone(),
+                agent_cnf: cnf_for(b"per-txn-pod"),
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
+                requested_hops: Some(2),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .unwrap();
+    assert_eq!(
+        svc.txn_record(&first_tree.claims.txn)
+            .unwrap()
+            .state_isolation,
+        StateIsolation::PerTxnPod
+    );
+
+    let reuse_per_txn_pod = svc.mint_root(
+        RootMintRequest {
+            edge_caller: world.edge_spiffe.clone(),
+            client_id: "cli".to_owned(),
+            sub: alice.clone(),
+            session_started_at: Some(T0),
+            entry_agent: BackendName::parse("planner-agent").unwrap(),
+            agent_pod_uid: pod_per_txn,
+            agent_cnf: cnf_for(b"per-txn-pod"),
+            target_backend: BackendName::parse("ledger-mcp").unwrap(),
+            target_tool: None,
+            requested_scopes: BTreeSet::from([ScopeName::parse("ledger:read").unwrap()]),
+            requested_hops: Some(1),
+            requested_tree_ttl: None,
+            high_assurance: false,
+            advisory_label: None,
+            operation_binding: None,
+        },
+        &rev,
+        T0,
+    );
+    assert_eq!(
+        reuse_per_txn_pod.unwrap_err(),
+        MintError::StateIsolationViolation {
+            isolation: StateIsolation::PerTxnPod,
+            pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000031").unwrap(),
+        }
+    );
+
+    // 2. `specialist-agent` declares `StateIsolation::SingleUser`: pod `pod_single_user` can serve
+    //    `alice`, and is REFUSED when `mallory`'s tree attempts to use the same pod!
+    let pod_single_user = PodUid::parse("pod-00000000-0000-4000-8000-000000000032").unwrap();
+    svc.exchange(
+        ExchangeRequest {
+            subject_token: first_tree.compact_jws,
+            caller_spiffe: spiffe("finance", "specialist-agent"),
+            caller_pod_uid: pod_single_user.clone(),
+            caller_cnf: cnf_for(b"single-user-pod"),
+            fresh_actor_pop: true,
+            target_backend: BackendName::parse("payments-mcp").unwrap(),
+            target_tool: None,
+            requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+            operation_binding: None,
+        },
+        &world.roots,
+        &rev,
+        T0,
+    )
+    .unwrap();
+
+    let mallory_tree = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "cli".to_owned(),
+                sub: mallory,
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000033").unwrap(),
+                agent_cnf: cnf_for(b"mallory-planner-pod"),
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
+                requested_hops: Some(2),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .unwrap();
+
+    let cross_user_attempt = svc.exchange(
+        ExchangeRequest {
+            subject_token: mallory_tree.compact_jws,
+            caller_spiffe: spiffe("finance", "specialist-agent"),
+            caller_pod_uid: pod_single_user.clone(),
+            caller_cnf: cnf_for(b"single-user-pod"),
+            fresh_actor_pop: true,
+            target_backend: BackendName::parse("payments-mcp").unwrap(),
+            target_tool: None,
+            requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+            operation_binding: None,
+        },
+        &world.roots,
+        &rev,
+        T0,
+    );
+    assert_eq!(
+        cross_user_attempt.unwrap_err(),
+        MintError::StateIsolationViolation {
+            isolation: StateIsolation::SingleUser,
+            pod_uid: pod_single_user,
+        }
+    );
+}
+
+// ============================================================================
+// RMP-045 Exit Gate Attack Test 6: Hop Budget (+ RMP-031 Renewal Window & High-Assurance Cost)
+// ============================================================================
+#[test]
+fn hop_budget() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+
+    // Verify working key certificate against `TrustRoots` (`RMP-031`):
+    verify_key_certificate(
+        svc.active_working_certificate(),
+        &world.roots,
+        WorkingKeyClass::TokenSigning,
+        T0,
+    )
+    .unwrap();
+
+    // Start root with `requested_hops = Some(1)` targeting `specialist-agent` (`agentic = true`).
+    // That initial A2A delegation spends the 1 hop, so `specialist-agent` receives `hops_left = 0`!
+    let root = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "portal".to_owned(),
+                sub: Subject::parse("usr_0123456789abcdef").unwrap(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000041").unwrap(),
+                agent_cnf: cnf_for(b"pod-41"),
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: Some(Duration::from_secs(60 * 60)),
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .unwrap();
+    assert_eq!(root.claims.hops_left, 0);
+
+    let spec_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000042").unwrap();
+    let spec_cnf = cnf_for(b"pod-42");
+
+    // Calling deterministic tool server `payments-mcp` (`agentic = false`) with `hops_left == 0`
+    // SUCCEEDS because non-agentic MCP tool servers spend 0 hops (`RMP-031`)!
+    let tool_tok = svc
+        .exchange(
+            ExchangeRequest {
+                subject_token: root.compact_jws.clone(),
+                caller_spiffe: spiffe("finance", "specialist-agent"),
+                caller_pod_uid: spec_pod.clone(),
+                caller_cnf: spec_cnf.clone(),
+                fresh_actor_pop: true,
+                target_backend: BackendName::parse("payments-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+                operation_binding: None,
+            },
+            &world.roots,
+            &rev,
+            T0,
+        )
+        .unwrap();
+    assert_eq!(tool_tok.claims.hops_left, 0);
+
+    // Calling another agent (`sub-specialist`, `agentic = true`) with `hops_left == 0` is REFUSED
+    // with `HopBudgetExhausted` (`RMP-045`)!
+    assert_eq!(
+        svc.exchange(
+            ExchangeRequest {
+                subject_token: root.compact_jws,
+                caller_spiffe: spiffe("finance", "specialist-agent"),
+                caller_pod_uid: spec_pod,
+                caller_cnf: spec_cnf,
+                fresh_actor_pop: true,
+                target_backend: BackendName::parse("sub-specialist").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
+                operation_binding: None,
+            },
+            &world.roots,
+            &rev,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::HopBudgetExhausted
+    );
+
+    // 15-minute renewal window (`RMP-031`): inside 15m (`14m59s`) succeeds; outside (`15m01s`) fails!
+    svc.renew(
+        RenewalRequest {
+            current_claims: root.claims.clone(),
+            target_backend: BackendName::parse("specialist-agent").unwrap(),
+            caller_spiffe: world.edge_spiffe.clone(),
+            fresh_actor_pop: false,
+        },
+        &rev,
+        T0.plus(Duration::from_secs(14 * 60 + 59)),
+    )
+    .unwrap();
+
+    assert_eq!(
+        svc.renew(
+            RenewalRequest {
+                current_claims: root.claims,
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                caller_spiffe: world.edge_spiffe.clone(),
+                fresh_actor_pop: false,
+            },
+            &rev,
+            T0.plus(Duration::from_secs(15 * 60 + 1)),
+        )
+        .unwrap_err(),
+        MintError::RenewalWindowExpired
+    );
+
+    // High-Assurance Mode (`RMP-031`, `RMP-047`): refuses PEP renewal without `fresh_actor_pop`,
+    // succeeds with `fresh_actor_pop`, and produces measurable cost sample!
+    let sample = measure_assurance_cost(
+        &mut svc,
+        RootMintRequest {
+            edge_caller: world.edge_spiffe.clone(),
+            client_id: "bench-client".to_owned(),
+            sub: Subject::Service(spiffe("finance", "bench-svc")),
+            session_started_at: None,
+            entry_agent: BackendName::parse("specialist-agent").unwrap(),
+            agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000049").unwrap(),
+            agent_cnf: cnf_for(b"pod-49"),
+            target_backend: BackendName::parse("payments-mcp").unwrap(),
+            target_tool: None,
+            requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+            requested_hops: Some(1),
+            requested_tree_ttl: None,
+            high_assurance: false,
+            advisory_label: None,
+            operation_binding: None,
+        },
+        &rev,
+        T0,
+        50,
+    )
+    .unwrap();
+    assert_eq!(sample.iterations, 50);
+    assert_eq!(sample.standard_crypto_ops_per_hop, 1);
+    assert_eq!(sample.high_assurance_crypto_ops_per_hop, 3);
+}
+
+// ============================================================================
+// RMP-020 Token Profile Conformance (client_id, opaque sub, pinned algorithms)
+// ============================================================================
+#[test]
+fn token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithms() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let rev = RevocationSet::new();
+
+    let pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000051").unwrap();
+    let cnf = cnf_for(b"pod-51");
+    let planner = spiffe("finance", "planner-agent");
+    let rs = OAuthResourceServer::new(
+        ResourceUri::parse("https://ledger.internal/mcp").unwrap(),
+        world.issuer_uri.clone(),
+    );
+
+    let valid = svc
+        .mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "valid-client".to_owned(),
+                sub: Subject::parse("usr_abcdef0123456789").unwrap(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: pod.clone(),
+                agent_cnf: cnf.clone(),
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("ledger:read").unwrap()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .unwrap();
+
+    let peer = PeerBinding {
+        spiffe_id: &planner,
+        pod_uid: &pod,
+        cnf: &cnf,
+    };
+
+    // Valid profile passes:
+    let verified_ok = rs
+        .verify_access_token(
+            Some(&valid.compact_jws),
+            svc.published_working_certificates(),
+            &world.roots,
+            &peer,
+            None,
+            T0,
+        )
+        .unwrap();
+
+    // 1. Non-opaque raw email `sub` cannot even parse as `Subject`:
+    assert!(Subject::parse("alice@example.com").is_err());
+
+    // 2. Empty `client_id` refused at mint:
+    assert!(
+        svc.mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe,
+                client_id: String::new(),
+                sub: Subject::parse("usr_abcdef0123456789").unwrap(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000052").unwrap(),
+                agent_cnf: cnf.clone(),
+                target_backend: BackendName::parse("ledger-mcp").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("ledger:read").unwrap()]),
+                requested_hops: Some(1),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        )
+        .is_err()
+    );
+
+    // 3. Forged `alg: none` and `alg: HS256` tokens naming the real `kid` are refused!
+    let parts: Vec<&str> = valid.compact_jws.split('.').collect();
+    let fake_hs256_hdr = test_b64url_encode(
+        format!(
+            r#"{{"alg":"HS256","kid":"{}","typ":"at+jwt"}}"#,
+            verified_ok.header().kid
+        )
+        .as_bytes(),
+    );
+    let forged_hs256 = format!("{fake_hs256_hdr}.{}.{}", parts[1], parts[2]);
+    assert!(
+        rs.verify_access_token(
+            Some(&forged_hs256),
+            svc.published_working_certificates(),
+            &world.roots,
+            &peer,
+            None,
+            T0,
+        )
+        .is_err()
+    );
+
+    let forged_none = format!("{}.{}.", parts[0], parts[1]);
+    assert!(
+        rs.verify_access_token(
+            Some(&forged_none),
+            svc.published_working_certificates(),
+            &world.roots,
+            &peer,
+            None,
+            T0,
+        )
+        .is_err()
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn prop_hop_spending_and_monotonic_attenuation(
+        initial_hops in 1u8..=2u8,
+        call_agentic_second in any::<bool>(),
+    ) {
+        let world = Phase1World::new();
+        let mut svc = world.new_service();
+        let rev = RevocationSet::new();
+
+        let root = svc.mint_root(
+            RootMintRequest {
+                edge_caller: world.edge_spiffe.clone(),
+                client_id: "prop-client".to_owned(),
+                sub: Subject::parse("usr_0123456789abcdef").unwrap(),
+                session_started_at: Some(T0),
+                entry_agent: BackendName::parse("planner-agent").unwrap(),
+                agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000061").unwrap(),
+                agent_cnf: cnf_for(b"p61"),
+                target_backend: BackendName::parse("specialist-agent").unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
+                requested_hops: Some(initial_hops),
+                requested_tree_ttl: None,
+                high_assurance: false,
+                advisory_label: None,
+                operation_binding: None,
+            },
+            &rev,
+            T0,
+        ).unwrap();
+
+        // Calling `specialist-agent` (agentic) spent 1 hop from `initial_hops`.
+        prop_assert_eq!(root.claims.hops_left, initial_hops.saturating_sub(1));
+
+        let (target, scope) = if call_agentic_second {
+            ("sub-specialist", "a2a:invoke")
+        } else {
+            ("payments-mcp", "payments:refund")
+        };
+
+        let second = svc.exchange(
+            ExchangeRequest {
+                subject_token: root.compact_jws,
+                caller_spiffe: spiffe("finance", "specialist-agent"),
+                caller_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000062").unwrap(),
+                caller_cnf: cnf_for(b"p62"),
+                fresh_actor_pop: true,
+                target_backend: BackendName::parse(target).unwrap(),
+                target_tool: None,
+                requested_scopes: BTreeSet::from([ScopeName::parse(scope).unwrap()]),
+                operation_binding: None,
+            },
+            &world.roots,
+            &rev,
+            T0,
+        );
+
+        if call_agentic_second && initial_hops == 1 {
+            prop_assert_eq!(second.unwrap_err(), MintError::HopBudgetExhausted);
+        } else {
+            let tok = second.unwrap();
+            prop_assert!(tok.claims.hops_left <= root.claims.hops_left);
+            if !call_agentic_second {
+                prop_assert_eq!(tok.claims.hops_left, 0);
+            }
+        }
+    }
+}
