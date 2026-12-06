@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from tatarusgate import evidence, lab
 from tatarusgate.gateway import Node, Server
 from tatarusgate.backend import CatalogServer
-from tatarusgate.identity import AUDIENCE
+from tatarusgate.identity import AUDIENCE, SERVICE_SUBJECT
 from tatarusgate.policy import Policy
 from tatarusgate.protocol import MAX_BODY, TOOL, Refusal, admission_pin, descriptor_pin, digest, parse
 
@@ -149,13 +149,26 @@ class Gateway(unittest.TestCase):
         self.assertEqual(self.post(body=b'{"jsonrpc":"2.0","method":"tools/list","id":2}')[1]
                          ["result"]["tools"], [TOOL])
 
+    def test_service_owner_survives_exchange_and_issuer_cannot_extend_upstream_expiry(self):
+        expiry = int(time.time()) + 30
+        token = lab.issue(self.client, self.txn, subject=SERVICE_SUBJECT, expires_at=expiry)
+        parent = jwt.decode(token, (self.node / "issuer.pub").read_bytes(), algorithms=["ES256"], audience=AUDIENCE)
+        self.assertEqual(parent["exp"], expiry)
+        status, _, receipt = self.post(token=token)
+        self.assertEqual(status, 200)
+        event, _ = self.last_receipt(receipt)
+        self.assertEqual((event["sub"], event["actor"]), (SERVICE_SUBJECT, lab.ACTOR))
+        for invalid in (int(time.time()), True, str(expiry)):
+            with self.subTest(expiry=invalid), self.assertRaises(ValueError):
+                lab.issue(self.client, self.txn, expires_at=invalid)
+
     def test_signed_token_profile(self):
         original = lab.issue(self.client, self.txn)
         claims = jwt.decode(original, options={"verify_signature": False})
         for change in ({"aud": [AUDIENCE]}, {"aud": "https://other.test"}, {"iss": "https://other.test"},
                        {"cnf": {}}, {"cnf": {"x5t#S256": "other"}}, {"sub": "alice@example.org"},
                        {"jti": "legacy-token-id"}, {"txn": "99481a0c-3e12-4b77-88c1-0029a8f71c44"},
-                       {"sub": "usr_" + "a" * 17},
+                       {"sub": "usr_" + "a" * 17}, {"sub": "spiffe://tatarusgate.test/ns/other/sa/owner"},
                        {"exp": claims["iat"] + 61}, {"iat": int(time.time()) - 100, "exp": int(time.time()) - 40},
                        {"client_id": None}, {"act": {"sub": "unregistered"}}, {"pod_uid": "other"},
                        {"hops_left": True}, {"exp": str(claims["exp"])}):
