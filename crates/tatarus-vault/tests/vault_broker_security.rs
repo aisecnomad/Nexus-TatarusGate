@@ -1,0 +1,759 @@
+//! Security and conformance tests for `tatarus-vault`
+//! (`PRIN-133`, `ARCH-071`, `ARCH-072`, `ARCH-176`, `ARCH-177`, `ARCH-179`,
+//! `DEP-120..122`, `RMP-058`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::time::Duration;
+
+use tatarus_core::{BackendName, Reason, Sha256Digest, Subject, UnixMillis};
+use tatarus_vault::{
+    CallHandleProof, CallerRole, CredentialError, CredentialKind, CredentialReleaseRequest,
+    DelegationTokenProof, ExternalVaultKind, InMemoryExternalVault, MODEL_ROUTE_OUTAGE_LEASE,
+    ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker, VaultDenyReason,
+    VaultError, VaultSecretRef,
+};
+
+const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+fn backend(name: &str) -> BackendName {
+    BackendName::parse(name).unwrap()
+}
+
+fn subject() -> Subject {
+    Subject::parse("usr_7c1f3a9e5b2d4f08").unwrap()
+}
+
+fn secret_ref(kind: ExternalVaultKind, tenant: &str, path: &str) -> VaultSecretRef {
+    VaultSecretRef::new(kind, tenant, path).unwrap()
+}
+
+fn valid_token(tenant: &str, aud: &str, exp: UnixMillis) -> ReleaseProof {
+    ReleaseProof::DelegationToken(DelegationTokenProof {
+        token_id: "jti_01".to_owned(),
+        subject: subject(),
+        tenant_id: tenant.to_owned(),
+        audience: backend(aud),
+        expires_at: exp,
+        revoked: false,
+        approval_digest: None,
+    })
+}
+
+fn valid_handle(tenant: &str, aud: &str, exp: UnixMillis) -> ReleaseProof {
+    ReleaseProof::CallHandle(CallHandleProof {
+        handle_id: "ch_01".to_owned(),
+        subject: subject(),
+        tenant_id: tenant.to_owned(),
+        target_backend: backend(aud),
+        expires_at: exp,
+        revoked: false,
+        already_consumed: false,
+    })
+}
+
+#[test]
+fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs() {
+    let mut vault = InMemoryExternalVault::new();
+    let sref = secret_ref(
+        ExternalVaultKind::HashiCorpVault,
+        "tenant-a",
+        "third-party/stripe/access-token",
+    );
+    let target = backend("stripe-api");
+    vault.insert(
+        sref.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "vault-canary-1".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(120)),
+        },
+    );
+
+    let mut broker = VaultBroker::default();
+
+    // 1. Valid delegation token succeeds (`ARCH-071`, `ARCH-176`, `RMP-058`).
+    let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
+    match broker.release_for_egress(
+        &CredentialReleaseRequest {
+            caller_role: CallerRole::EgressGateway,
+            route_kind: RouteKind::ToolBackend,
+            target_backend: &target,
+            requires_brokered_credential: true,
+            secret_ref: Some(&sref),
+            proof: Some(&tok),
+            required_approval_digest: None,
+        },
+        &mut vault,
+        T0,
+    ) {
+        ReleaseOutcome::Released {
+            credential,
+            served_from_model_lease,
+        } => {
+            assert!(!served_from_model_lease);
+            assert_eq!(credential.header_name(), "authorization");
+            assert_eq!(
+                credential.format_egress_header_value(),
+                "Bearer vault-canary-1"
+            );
+        }
+        other @ (ReleaseOutcome::NotRequired
+        | ReleaseOutcome::Denied { .. }
+        | ReleaseOutcome::Outage(_)) => {
+            panic!("expected Released for valid token, got {other:?}")
+        }
+    }
+
+    // 2. Valid call handle succeeds (`ARCH-176`).
+    let handle = valid_handle("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &target,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&handle),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Released { .. }
+    ));
+
+    let fetches_before_refusals = vault.fetch_count;
+
+    // 3. No proof -> 401 MissingProof (`ARCH-176`).
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &target,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: None,
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 401,
+            detail: VaultDenyReason::MissingProof,
+            ..
+        }
+    ));
+
+    // 4. Expired token -> 401 ExpiredProof (`ARCH-176`).
+    let expired_tok = valid_token("tenant-a", "stripe-api", T0);
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &target,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&expired_tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 401,
+            detail: VaultDenyReason::ExpiredProof,
+            ..
+        }
+    ));
+
+    // 5. Revoked call handle -> 401 RevokedProof (`ARCH-176`).
+    let revoked_handle = ReleaseProof::CallHandle(CallHandleProof {
+        handle_id: "ch_rev".to_owned(),
+        subject: subject(),
+        tenant_id: "tenant-a".to_owned(),
+        target_backend: backend("stripe-api"),
+        expires_at: T0.plus(Duration::from_secs(60)),
+        revoked: true,
+        already_consumed: false,
+    });
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &target,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&revoked_handle),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 401,
+            reason: Reason::Revoked,
+            detail: VaultDenyReason::RevokedProof,
+        }
+    ));
+
+    // 6. Cross-tenant token (tenant-b asking for tenant-a secret) -> 403 TenantMismatch.
+    let cross_tenant = valid_token("tenant-b", "stripe-api", T0.plus(Duration::from_secs(60)));
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &target,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&cross_tenant),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 403,
+            detail: VaultDenyReason::TenantMismatch,
+            ..
+        }
+    ));
+
+    // 7. Wrong audience -> 403 AudienceMismatch.
+    let wrong_aud = valid_token("tenant-a", "github-api", T0.plus(Duration::from_secs(60)));
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &target,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&wrong_aud),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 403,
+            detail: VaultDenyReason::AudienceMismatch,
+            ..
+        }
+    ));
+
+    // 8. Required approval digest H missing -> 403 MissingOrMismatchedApprovalDigest.
+    let req_digest = Sha256Digest::from_bytes([0xAB; 32]);
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &target,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&tok),
+                required_approval_digest: Some(req_digest),
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 403,
+            detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+            ..
+        }
+    ));
+
+    // None of the refused requests ever touched the external vault!
+    assert_eq!(vault.fetch_count, fetches_before_refusals);
+}
+
+#[test]
+fn agent_never_reads_third_party_credential_and_canary_is_scrubbed() {
+    let mut vault = InMemoryExternalVault::new();
+    let sref = secret_ref(
+        ExternalVaultKind::AwsSecretsManager,
+        "tenant-a",
+        "prod/crm/oauth-access",
+    );
+    let target = backend("salesforce-api");
+    let canary = "CANARY_THIRD_PARTY_SECRET_847291";
+    vault.insert(
+        sref.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: canary.to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(180)),
+        },
+    );
+
+    let mut broker = VaultBroker::default();
+    let tok = valid_token(
+        "tenant-a",
+        "salesforce-api",
+        T0.plus(Duration::from_secs(60)),
+    );
+
+    // Direct request by an agent workload is REFUSED with zero vault fetches (`PRIN-133`, `ARCH-072`).
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::AgentWorkload,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &target,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref),
+                proof: Some(&tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 403,
+            reason: Reason::PolicyDenied,
+            detail: VaultDenyReason::DirectAgentReadForbidden,
+        }
+    ));
+    assert_eq!(vault.fetch_count, 0);
+
+    // Egress gateway obtains the canary for the upstream call, but neither Debug output nor
+    // scrubbed agent-visible response ever contains the canary (`PRIN-133`, `ARCH-072`).
+    let ReleaseOutcome::Released { credential, .. } = broker.release_for_egress(
+        &CredentialReleaseRequest {
+            caller_role: CallerRole::EgressGateway,
+            route_kind: RouteKind::ToolBackend,
+            target_backend: &target,
+            requires_brokered_credential: true,
+            secret_ref: Some(&sref),
+            proof: Some(&tok),
+            required_approval_digest: None,
+        },
+        &mut vault,
+        T0,
+    ) else {
+        panic!("expected Released for EgressGateway");
+    };
+    assert!(!format!("{credential:?}").contains(canary));
+    let upstream_echo = format!("error: rejected token {canary} on endpoint /v2/accounts");
+    let agent_visible = credential.scrub_agent_visible_text(&upstream_echo);
+    assert!(!agent_visible.contains(canary));
+    assert!(agent_visible.contains("[REDACTED_BROKERED_CREDENTIAL]"));
+}
+
+#[test]
+fn enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversal() {
+    // Path traversal attempts rejected before vault access.
+    assert!(
+        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "t1", "../other/secret").is_err()
+    );
+    assert!(
+        VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "t1", "/leading/slash").is_err()
+    );
+    assert!(VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "t1", "a//b").is_err());
+    assert!(VaultSecretRef::new(ExternalVaultKind::HashiCorpVault, "../evil", "a/b").is_err());
+
+    let mut vault = InMemoryExternalVault::new();
+    let sref_refresh = secret_ref(
+        ExternalVaultKind::GcpSecretManager,
+        "tenant-a",
+        "oauth/refresh",
+    );
+    let sref_long = secret_ref(
+        ExternalVaultKind::GcpSecretManager,
+        "tenant-a",
+        "oauth/long",
+    );
+    let target = backend("gdrive-api");
+
+    vault.insert(
+        sref_refresh.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "refresh_tok_123".to_owned(),
+            kind: CredentialKind::RefreshToken,
+            expires_at: T0.plus(Duration::from_secs(60)),
+        },
+    );
+    vault.insert(
+        sref_long.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "static_30d_secret".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(30 * 86_400)),
+        },
+    );
+
+    let mut broker = VaultBroker::default();
+    let tok = valid_token("tenant-a", "gdrive-api", T0.plus(Duration::from_secs(60)));
+
+    // Refresh token refused (`ARCH-177`).
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &target,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref_refresh),
+                proof: Some(&tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Outage(ref o)
+            if o.http_status == 503
+                && matches!(
+                    o.detail,
+                    VaultError::NonCompliantCredential(CredentialError::ForbiddenCredentialKind)
+                )
+    ));
+
+    // Over-long lifetime refused (`ARCH-177`).
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &target,
+                requires_brokered_credential: true,
+                secret_ref: Some(&sref_long),
+                proof: Some(&tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Outage(ref o)
+            if o.http_status == 503
+                && matches!(
+                    o.detail,
+                    VaultError::NonCompliantCredential(CredentialError::LifetimeTooLong { .. })
+                )
+    ));
+}
+
+#[test]
+fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes() {
+    let mut vault = InMemoryExternalVault::new();
+    let tool_ref = secret_ref(ExternalVaultKind::HashiCorpVault, "tenant-a", "tools/jira");
+    let model_ref = secret_ref(
+        ExternalVaultKind::HashiCorpVault,
+        "tenant-a",
+        "models/openai",
+    );
+    let tool_backend = backend("jira-api");
+    let model_backend = backend("openai-api");
+
+    vault.insert(
+        tool_ref.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "jira_ephemeral_tok".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(300)),
+        },
+    );
+    vault.insert(
+        model_ref.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "llm_provider_lease_key".to_owned(),
+            kind: CredentialKind::ShortLivedApiKey,
+            expires_at: T0.plus(Duration::from_secs(300)),
+        },
+    );
+
+    let mut broker = VaultBroker::default();
+    let tool_tok = valid_token("tenant-a", "jira-api", T0.plus(Duration::from_secs(600)));
+    let model_tok = valid_token("tenant-a", "openai-api", T0.plus(Duration::from_secs(600)));
+
+    // 1. Uncredentialed route makes ZERO vault calls (`ARCH-179`).
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &tool_backend,
+                requires_brokered_credential: false,
+                secret_ref: None,
+                proof: Some(&tool_tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::NotRequired
+    ));
+    assert_eq!(vault.fetch_count, 0);
+
+    // 2. 240 ms latency succeeds (`DEP-120`) for both tool and model routes (model acquires 60s lease).
+    vault.simulated_latency = Duration::from_millis(240);
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &tool_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&tool_ref),
+                proof: Some(&tool_tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Released {
+            served_from_model_lease: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ModelProvider,
+                target_backend: &model_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&model_ref),
+                proof: Some(&model_tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Released {
+            served_from_model_lease: false,
+            ..
+        }
+    ));
+
+    // 3. 260 ms exceeds 250 ms deadline -> tool route gets 503 Timeout (`DEP-120`, `DEP-121`).
+    vault.simulated_latency = Duration::from_millis(260);
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &tool_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&tool_ref),
+                proof: Some(&tool_tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0.plus(Duration::from_secs(1)),
+        ),
+        ReleaseOutcome::Outage(ref o)
+            if o.http_status == 503 && o.retry_after_secs >= 1 && o.detail == VaultError::Timeout
+    ));
+
+    // 4. Stop vault completely (`Unavailable`).
+    vault.forced_error = Some(VaultError::Unavailable);
+
+    // Tool route gets 503 IMMEDIATELY (`DEP-121`).
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &tool_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&tool_ref),
+                proof: Some(&tool_tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0.plus(Duration::from_secs(2)),
+        ),
+        ReleaseOutcome::Outage(ref o)
+            if o.http_status == 503
+                && o.retry_after_secs >= 1
+                && o.reason == Reason::DependencyUnavailable
+    ));
+
+    // Model route continues on its existing 60-second lease at T0 + 60s (`DEP-122`).
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ModelProvider,
+                target_backend: &model_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&model_ref),
+                proof: Some(&model_tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0.plus(MODEL_ROUTE_OUTAGE_LEASE),
+        ),
+        ReleaseOutcome::Released {
+            served_from_model_lease: true,
+            ..
+        }
+    ));
+
+    // Model route at T0 + 60,001 ms (1 ms past 60s lease) gets 503 (`DEP-122`).
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ModelProvider,
+                target_backend: &model_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&model_ref),
+                proof: Some(&model_tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0.plus(Duration::from_millis(60_001)),
+        ),
+        ReleaseOutcome::Outage(ref o) if o.http_status == 503 && o.retry_after_secs >= 1
+    ));
+}
+
+#[test]
+fn secret_references_validate_each_input_and_preserve_the_wire_format() {
+    let reference = secret_ref(
+        ExternalVaultKind::CustomExternal,
+        "test.tenant",
+        "service/key",
+    );
+    let encoded = serde_json::to_value(&reference).unwrap();
+    let decoded: VaultSecretRef = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(decoded.vault_kind(), ExternalVaultKind::CustomExternal);
+    assert_eq!(decoded.tenant_id(), "test.tenant");
+    assert_eq!(decoded.secret_path(), "service/key");
+    assert_eq!(decoded, reference);
+
+    for tenant in [".", "..", "a..b"] {
+        assert!(
+            VaultSecretRef::new(reference.vault_kind(), tenant, reference.secret_path()).is_err()
+        );
+        let mut bad = encoded.clone();
+        bad["tenant_id"] = tenant.into();
+        assert!(serde_json::from_value::<VaultSecretRef>(bad).is_err());
+    }
+    let mut bad_path = encoded.clone();
+    bad_path["secret_path"] = "a/./b".into();
+    assert!(serde_json::from_value::<VaultSecretRef>(bad_path).is_err());
+    let mut extra_field = encoded;
+    extra_field["unrecognized"] = true.into();
+    assert!(serde_json::from_value::<VaultSecretRef>(extra_field).is_err());
+}
+
+#[test]
+fn headers_require_an_ascii_field_name_and_visible_prefix_and_value() {
+    use tatarus_vault::{DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential};
+    for (name, prefix, value, expected) in [
+        ("x-ü", "", "valid", CredentialError::InvalidHeaderName),
+        ("x(y)", "", "valid", CredentialError::InvalidHeaderName),
+        (" x-key", "", "valid", CredentialError::InvalidHeaderName),
+        (
+            "x-key",
+            "préfix",
+            "valid",
+            CredentialError::InvalidHeaderName,
+        ),
+        (
+            "x-key",
+            "two words",
+            "valid",
+            CredentialError::InvalidHeaderName,
+        ),
+        ("x-key", "", "välue", CredentialError::InvalidSecretValue),
+    ] {
+        let result = EgressCredential::new(
+            name,
+            prefix,
+            value.to_owned(),
+            CredentialKind::ShortLivedApiKey,
+            T0.plus(Duration::from_secs(10)),
+            T0,
+            DEFAULT_MAX_CREDENTIAL_TTL,
+        );
+        assert_eq!(result.unwrap_err(), expected);
+    }
+}
+
+#[test]
+fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
+    let sref = secret_ref(
+        ExternalVaultKind::CustomExternal,
+        "tenant-a",
+        "provider/key",
+    );
+    let target = backend("provider-api");
+    let proof = valid_token(
+        "tenant-a",
+        "provider-api",
+        T0.plus(Duration::from_secs(120)),
+    );
+    let request = CredentialReleaseRequest {
+        caller_role: CallerRole::EgressGateway,
+        route_kind: RouteKind::ModelProvider,
+        target_backend: &target,
+        requires_brokered_credential: true,
+        secret_ref: Some(&sref),
+        proof: Some(&proof),
+        required_approval_digest: None,
+    };
+    let expires_at = T0.plus(Duration::from_secs(10));
+    let mut vault = InMemoryExternalVault::new();
+    vault.insert(
+        sref.clone(),
+        StoredVaultSecret {
+            header_name: "x-key".to_owned(),
+            header_prefix: String::new(),
+            secret: "test-value".to_owned(),
+            kind: CredentialKind::ShortLivedApiKey,
+            expires_at,
+        },
+    );
+    for (error, now) in [
+        (VaultError::Unavailable, UnixMillis(T0.0 - 1)),
+        (VaultError::Unavailable, expires_at),
+        (VaultError::SecretNotFound, T0),
+        (
+            VaultError::NonCompliantCredential(CredentialError::InvalidHeaderName),
+            T0,
+        ),
+    ] {
+        let mut broker = VaultBroker::default();
+        vault.forced_error = None;
+        assert!(matches!(
+            broker.release_for_egress(&request, &mut vault, T0),
+            ReleaseOutcome::Released {
+                served_from_model_lease: false,
+                ..
+            }
+        ));
+        vault.forced_error = Some(error);
+        assert!(matches!(
+            broker.release_for_egress(&request, &mut vault, now),
+            ReleaseOutcome::Outage(_)
+        ));
+        vault.forced_error = Some(VaultError::Unavailable);
+        assert!(matches!(
+            broker.release_for_egress(&request, &mut vault, T0),
+            ReleaseOutcome::Outage(_)
+        ));
+    }
+}

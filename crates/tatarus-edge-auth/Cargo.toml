@@ -1,0 +1,25 @@
+[package]
+name = "tatarus-edge-auth"
+description = "Gates 1 and 2 at the edge of Nexus TatarusGate: RFC 9068 user access tokens and RFC 9449 DPoP proofs, as an OAuth 2.1 resource server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rcgen.workspace = true
+
+[lints]
+workspace = true
