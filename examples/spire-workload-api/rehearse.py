@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -70,10 +71,84 @@ def read_until(child, line, seconds):
         buffer += data
         if line in buffer:
             return
-    raise RuntimeError("the Rust lifecycle test did not observe rotation\n" + buffer.decode(errors="replace"))
+    raise RuntimeError(
+        f"the Rust lifecycle test did not report {line.decode()}\n" + buffer.decode(errors="replace"))
 
 
-def rehearse(directory, server, agent, test):
+def wait_for_identities(agent, workload_socket, identities):
+    expected = set(identities)
+
+    def issued():
+        result = subprocess.run([agent, "api", "fetch", "x509", "-socketPath", workload_socket,
+                                 "-output", "pretty", "-timeout", "1s"],
+                                text=True, capture_output=True, timeout=3)
+        if result.returncode:
+            return False
+        present = {line.removeprefix("SPIFFE ID:").strip() for line in result.stdout.splitlines()
+                   if line.startswith("SPIFFE ID:")}
+        return expected <= present
+
+    wait_for(issued, "all registered SPIRE workload identities", seconds=30)
+
+
+def rehearse_revocation(server, agent, private_socket, workload_socket, parent, binary, fixture):
+    readers, rounds = 2, 3
+    identities = []
+    for role in ["authority", *(f"reader-{index}" for index in range(readers))]:
+        identity = f"spiffe://{DOMAIN}/ns/rehearsal/sa/{role}"
+        run([server, "entry", "create", "-socketPath", private_socket,
+             "-parentID", parent, "-selector", f"unix:uid:{os.getuid()}",
+             "-spiffeID", identity, "-entryID", f"rehearsal-{role}",
+             "-dns", f"{role}.pod.tatarusgate.internal", "-x509SVIDTTL", "60"])
+        identities.append(identity)
+    wait_for_identities(agent, workload_socket, identities)
+    drill = Path(__file__).resolve().parents[1] / "revocation_latency.py"
+    output = run([sys.executable, "-B", drill, binary, "--gateways", str(readers),
+                  "--rounds", str(rounds), "--interval", "0", "--tls-fixture", fixture,
+                  "--fixture-workload-api", workload_socket, DOMAIN], timeout=45)
+    rows = [json.loads(line) for line in output.splitlines()]
+    if len(rows) != rounds:
+        raise RuntimeError("the revocation CLI did not complete all live trials")
+    summary = rows[-1]["rolling"]
+    if summary["outcomes"]["denied"] != readers * rounds or not summary["meets_local_target"]:
+        raise RuntimeError("the revocation CLI did not verify every signed denial within the local target")
+    return {"rounds": rounds, "readers": readers, "signed_denials": readers * rounds, "p99_ns": summary["p99_ns"]}
+
+
+def rehearse_expiry(server, agent, agent_process, private_socket, workload_socket, parent, test, env):
+    identities = []
+    for role, ttl in [("outage-server", "40"), ("outage-client", "120")]:
+        identity = f"spiffe://{DOMAIN}/workload/{role}"
+        run([server, "entry", "create", "-socketPath", private_socket,
+             "-parentID", parent, "-selector", f"unix:uid:{os.getuid()}",
+             "-spiffeID", identity, "-entryID", f"rehearsal-{role}", "-x509SVIDTTL", ttl])
+        identities.append(identity)
+    wait_for_identities(agent, workload_socket, identities)
+    args = [test, "live_spire_outage_stops_serving_at_expiry_and_recovers_after_renewal",
+            "--ignored", "--nocapture"]
+    with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as child:
+        try:
+            read_until(child, b"SPIRE_OUTAGE_READY", 20)
+            agent_process.send_signal(signal.SIGSTOP)
+            try:
+                wait_for(lambda: os.waitid(os.P_PID, agent_process.pid, os.WSTOPPED | os.WNOHANG),
+                         "paused SPIRE agent", seconds=5)
+                child.stdin.write(b"\n")
+                child.stdin.flush()
+                read_until(child, b"SPIRE_EXPIRY_REFUSED", 65)
+            finally:
+                agent_process.send_signal(signal.SIGCONT)
+            result = child.communicate(timeout=40)[0]
+            if child.returncode:
+                raise RuntimeError(result.decode(errors="replace"))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def rehearse(directory, server, agent, test, cli, fixture):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -150,7 +225,7 @@ plugins {{
         with os.fdopen(fd, "w") as stream:
             stream.write(token[1] + "\n")
         with process([agent, "run", "-config", agent_config, "-joinTokenFile", join_file],
-                     directory / "agent.log"):
+                     directory / "agent.log") as agent_process:
             wait_for(workload_socket.is_socket, "SPIRE Workload API")
 
             def node_id():
@@ -168,19 +243,16 @@ plugins {{
 
             parent = wait_for(node_id, "attested SPIRE agent")
             join_file.unlink()
+            identities = []
             for role in ["server", "client"]:
+                identity = f"spiffe://{DOMAIN}/workload/{role}"
                 run([server, "entry", "create", "-socketPath", private_socket,
                      "-parentID", parent, "-selector", f"unix:uid:{os.getuid()}",
-                     "-spiffeID", f"spiffe://{DOMAIN}/workload/{role}", "-entryID", f"rehearsal-{role}",
+                     "-spiffeID", identity, "-entryID", f"rehearsal-{role}",
                      "-x509SVIDTTL", "30"])
+                identities.append(identity)
 
-            def enrolled():
-                return subprocess.run([agent, "api", "fetch", "x509", "-socketPath", workload_socket,
-                                       "-silent", "-timeout", "1s"],
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                      timeout=3).returncode == 0
-
-            wait_for(enrolled, "disposable workload registrations")
+            wait_for_identities(agent, workload_socket, identities)
             env = {**os.environ, "TATARUS_SPIRE_SOCKET": str(workload_socket)}
             args = [test, "live_spire_socket_rotates_and_withdraws_the_selected_credential",
                     "--ignored", "--nocapture"]
@@ -192,13 +264,19 @@ plugins {{
                     result = child.communicate(timeout=15)[0]
                     if child.returncode:
                         raise RuntimeError(result.decode(errors="replace"))
-                    print(json.dumps({"spire": VERSION, "archive_sha256": ARCHIVE_SHA256,
-                                      "identities_checked": 2, "mtls": "passed",
-                                      "rotation": "passed", "withdrawal_before_expiry": "passed"}))
                 finally:
                     if child.poll() is None:
                         child.kill()
                         child.wait()
+            report = {"spire": VERSION, "archive_sha256": ARCHIVE_SHA256,
+                      "identities_checked": 2, "mtls": "passed",
+                      "rotation": "passed", "withdrawal_before_expiry": "passed"}
+            rehearse_expiry(server, agent, agent_process, private_socket, workload_socket, parent, test, env)
+            report["outage_expiry_refusal_and_recovery"] = "passed"
+            if cli is not None:
+                report["native_revocation_cli"] = rehearse_revocation(
+                    server, agent, private_socket, workload_socket, parent, cli, fixture)
+            print(json.dumps(report))
 
 
 def extract_binaries(archive, directory):
@@ -222,16 +300,24 @@ def extract_binaries(archive, directory):
     return tuple(directory / name for name in names)
 
 
+def existing_path(value):
+    return Path(value).resolve(strict=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", type=lambda value: Path(value).resolve(strict=True))
-    parser.add_argument("test_binary", type=lambda value: Path(value).resolve(strict=True))
+    parser.add_argument("archive", type=existing_path)
+    parser.add_argument("test_binary", type=existing_path)
+    parser.add_argument("--revocation-cli", type=existing_path)
+    parser.add_argument("--revocation-fixture", type=existing_path)
     args = parser.parse_args()
+    if (args.revocation_cli is None) != (args.revocation_fixture is None):
+        parser.error("--revocation-cli and --revocation-fixture are required together")
     with tempfile.TemporaryDirectory(prefix="tatarus-spire-", dir="/tmp") as temporary:
         directory = Path(temporary)
         try:
             server, agent = extract_binaries(args.archive, directory)
-            rehearse(directory, server, agent, args.test_binary)
+            rehearse(directory, server, agent, args.test_binary, args.revocation_cli, args.revocation_fixture)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             for name in ("server", "agent"):
                 log = directory / f"{name}.log"
