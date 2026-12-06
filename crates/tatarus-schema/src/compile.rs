@@ -323,6 +323,7 @@ impl Compiler {
                     let Value::Array(items) = value else {
                         return Err(invalid(path, "enum"));
                     };
+                    rules.enum_index = Some(crate::model::EnumIndex::build(items));
                     rules.enumeration = Some(items.clone());
                 }
                 "const" => {

@@ -63,6 +63,21 @@ pub enum PullEnd {
     Heartbeat(Heartbeat),
 }
 
+/// One signed journal record or freshness statement on a subscription.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(
+    tag = "type",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum StreamEvent {
+    /// The next contiguous journal record.
+    Entry(Record<Kill>),
+    /// A freshness statement for the verified end of the journal.
+    Heartbeat(Heartbeat),
+}
+
 /// Namespace of an identifier within a tenant's revocation list.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -454,6 +469,28 @@ impl Authority {
             "subscriber cursor is ahead of the journal"
         );
         Ok(self.entries.get(offset))
+    }
+
+    /// Copy the next subscription event and its heartbeat time. The caller
+    /// validates the initial cursor with [`Self::can_resume`] before streaming.
+    /// `None` means the subscriber is caught up and the clock has not advanced
+    /// past its last heartbeat. A journal record preserves that prior time.
+    pub fn stream_event_after(
+        &self,
+        cursor: u64,
+        last_heartbeat_ms: u64,
+    ) -> Result<Option<(StreamEvent, u64)>> {
+        if let Some(record) = self.entry_after(cursor)? {
+            return Ok(Some((
+                StreamEvent::Entry(record.clone()),
+                last_heartbeat_ms,
+            )));
+        }
+        let now = unix_ms()?;
+        if now <= last_heartbeat_ms {
+            return Ok(None);
+        }
+        Ok(Some((StreamEvent::Heartbeat(self.heartbeat(now)?), now)))
     }
 
     /// Copy the next bounded page and, at the end of the journal, sign its

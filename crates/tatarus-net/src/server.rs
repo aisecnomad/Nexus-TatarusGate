@@ -756,6 +756,36 @@ impl Lifetime {
     }
 }
 
+/// What a connection that is already closing does next.
+#[derive(Debug, PartialEq, Eq)]
+enum Drain {
+    /// Keep draining; look again at this time, or when something changes.
+    Wait(Option<Instant>),
+    /// The credentials lapsed during the drain: cut the running handlers and
+    /// drop the connection by `hard`, which is never later than it was.
+    Cut { hard: Option<Instant> },
+}
+
+impl Lifetime {
+    /// The step for a connection that is closing for a reason other than
+    /// lapsed credentials and must be dropped by `hard` (`None` is no limit).
+    /// That drain can last as long as `request_timeout`, and the handlers
+    /// must not outlive the authority they run under, so the credentials are
+    /// still rechecked no later than the check interval.
+    fn draining(&self, hard: Option<Instant>, left: Option<Duration>, now: Instant) -> Drain {
+        match left {
+            Some(left) if left.is_zero() => Drain::Cut {
+                hard: earliest(hard, now.checked_add(CLOSE_GRACE)),
+            },
+            Some(left) => Drain::Wait(earliest(
+                hard,
+                now.checked_add(left.min(self.check_interval)),
+            )),
+            None => Drain::Wait(hard),
+        }
+    }
+}
+
 /// Drives one connection until it ends, and ends it when its limits say so.
 ///
 /// `credentials_left` answers how long the connection's authentication lasts:
@@ -784,6 +814,12 @@ where
     // is too long to add to the clock, which is no limit and not a limit of
     // zero.
     let mut closing: Option<Option<Instant>> = None;
+    // Whether the running handlers have been cut because the credentials
+    // lapsed. A connection closing for another reason (too old, idle) may
+    // drain for as long as `request_timeout`; its credentials can lapse
+    // during that drain, and the handlers must not outlive the authority
+    // they run under.
+    let mut handlers_cut = false;
     loop {
         let now = Instant::now();
         let wake = if let Some(hard) = closing {
@@ -791,7 +827,20 @@ where
                 tracing::debug!("the connection did not finish closing in time; dropped");
                 return Ok(());
             }
-            hard
+            if handlers_cut {
+                hard
+            } else {
+                match lifetime.draining(hard, credentials_left(), now) {
+                    Drain::Wait(wake) => wake,
+                    Drain::Cut { hard } => {
+                        tracing::debug!("credentials lapsed while closing; handlers cut");
+                        state.abort();
+                        handlers_cut = true;
+                        closing = Some(hard);
+                        continue;
+                    }
+                }
+            }
         } else {
             match lifetime.verdict(&state, credentials_left(), now) {
                 Verdict::Wait(next) => next,
@@ -799,6 +848,7 @@ where
                     tracing::debug!(?reason, "closing a connection");
                     if matches!(reason, Reason::CredentialsLapsed) {
                         state.abort();
+                        handlers_cut = true;
                     }
                     connection.as_mut().graceful_shutdown();
                     closing = Some(now.checked_add(limit));
@@ -821,6 +871,16 @@ where
                 }
             } => {}
         }
+    }
+}
+
+/// The earlier of two deadlines, where `None` is no deadline at all (not a
+/// deadline of zero).
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (None, None) => None,
     }
 }
 
@@ -1438,5 +1498,59 @@ mod tests {
             ..lifetime()
         };
         assert!(closes(&none.verdict(&state, None, state.epoch)).is_some());
+    }
+
+    #[tokio::test]
+    async fn credentials_that_lapse_while_a_connection_drains_cut_its_handlers() {
+        let state = ConnState::new();
+        let at = |secs: u64| state.epoch + Duration::from_secs(secs);
+        // Closing because it is too old: the drain may last request_timeout.
+        let hard = Some(at(30));
+        // Credentials with time left are rechecked within the check interval
+        // during the drain, and at their end exactly when that comes sooner.
+        assert_eq!(
+            lifetime().draining(hard, Some(Duration::from_secs(3000)), at(0)),
+            Drain::Wait(Some(at(5)))
+        );
+        assert_eq!(
+            lifetime().draining(hard, Some(Duration::from_secs(2)), at(0)),
+            Drain::Wait(Some(at(2)))
+        );
+        // The hard deadline still wins when it is sooner.
+        assert_eq!(
+            lifetime().draining(hard, Some(Duration::from_secs(3000)), at(28)),
+            Drain::Wait(Some(at(30)))
+        );
+        // A connection with nothing to lapse keeps its drain deadline.
+        assert_eq!(lifetime().draining(hard, None, at(0)), Drain::Wait(hard));
+        // A lapse during the drain cuts the handlers and shortens the drain
+        // to the close grace, never lengthening it.
+        assert_eq!(
+            lifetime().draining(hard, Some(Duration::ZERO), at(2)),
+            Drain::Cut {
+                hard: Some(at(2) + CLOSE_GRACE)
+            }
+        );
+        assert_eq!(
+            lifetime().draining(hard, Some(Duration::ZERO), at(29)),
+            Drain::Cut { hard }
+        );
+        // A drain with no limit gains one at the lapse.
+        assert_eq!(
+            lifetime().draining(None, Some(Duration::ZERO), at(2)),
+            Drain::Cut {
+                hard: Some(at(2) + CLOSE_GRACE)
+            }
+        );
+    }
+
+    #[test]
+    fn the_earliest_of_two_deadlines_treats_none_as_no_deadline() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert_eq!(earliest(Some(now), Some(later)), Some(now));
+        assert_eq!(earliest(None, Some(later)), Some(later));
+        assert_eq!(earliest(Some(now), None), Some(now));
+        assert_eq!(earliest(None, None), None);
     }
 }

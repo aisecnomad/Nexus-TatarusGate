@@ -12,8 +12,6 @@ impl From<&Target> for Operation {
         if target.is_new_delegation() {
             return Self::NewDelegation;
         }
-        // The enforcement point's current model-class interpretation lives
-        // in Target::is_high_impact while V17 awaits the maintainer's ruling.
         if target.is_high_impact() {
             return Self::HighImpact;
         }
