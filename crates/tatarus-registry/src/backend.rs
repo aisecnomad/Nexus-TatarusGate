@@ -229,6 +229,13 @@ pub struct BackendEntry {
     pub address: String,
     /// The audience of tokens for the backend.
     pub resource: ResourceUri,
+    /// Optional OCI container image SHA-256 digest bound into the backend's SPIRE
+    /// registration (`SUP-047`, `RMP-051`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<tatarus_core::Sha256Digest>,
+    /// Optional review schedule governing gradual expiry (`MED-021..MED-027`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<crate::review::ReviewPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agentic: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,10 +264,35 @@ impl BackendEntry {
             spiffe_id,
             address: address.into(),
             resource,
+            image_digest: None,
+            review: None,
             agentic: None,
             trust_tier: None,
             instructions_pin: None,
             tools: Vec::new(),
+        }
+    }
+
+    /// Records the OCI image digest bound into SPIRE registration (`SUP-047`, `RMP-051`).
+    #[must_use]
+    pub const fn with_image_digest(mut self, digest: tatarus_core::Sha256Digest) -> Self {
+        self.image_digest = Some(digest);
+        self
+    }
+
+    /// Records the review schedule (`MED-021..MED-027`).
+    #[must_use]
+    pub fn with_review(mut self, review: crate::review::ReviewPolicy) -> Self {
+        self.review = Some(review);
+        self
+    }
+
+    /// Evaluates this backend's gradual review expiry stage at `now`.
+    #[must_use]
+    pub fn review_status(&self, now: tatarus_core::UnixMillis) -> crate::review::ReviewStatus {
+        match &self.review {
+            Some(policy) => policy.evaluate(self.trust_tier(), now),
+            None => crate::review::ReviewStatus::Approved,
         }
     }
 

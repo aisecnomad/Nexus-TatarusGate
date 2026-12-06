@@ -58,12 +58,16 @@ class TheCheckedInMap(unittest.TestCase):
     def test_a_level_none_component_cannot_claim_a_crate(self):
         import tempfile, pathlib, yaml
         data, _ = coverage.load_map()
-        data["components"]["vault"]["crates"] = ["tatarus-core"]
+        target = next(
+            (name for name, entry in data["components"].items() if entry.get("level") == "none"),
+            "sdk",
+        )
+        data["components"][target] = {"level": "none", "crates": ["tatarus-core"]}
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d) / "m.yaml"
             p.write_text(yaml.safe_dump(data))
             _, errors = coverage.load_map(p)
-        self.assertTrue(any("vault" in e and "none" in e for e in errors))
+        self.assertTrue(any(target in e and "none" in e for e in errors))
 
 
 if __name__ == "__main__":
