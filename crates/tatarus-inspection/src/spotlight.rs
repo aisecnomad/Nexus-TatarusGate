@@ -280,78 +280,68 @@ pub fn strip_marker_shapes(input: &str) -> (String, usize) {
 }
 
 fn strip_marker_shapes_once(input: &str) -> (String, usize) {
+    const GUILLEMET_OPEN: &str = "«TG:";
+    const ASCII_ANGLE_OPEN: &str = "<<TG:";
+    const CARET_OPEN: &str = "^TG:";
+
     let mut out = String::with_capacity(input.len());
+    let mut guillemet_stack: Vec<usize> = Vec::new();
+    let mut ascii_angle_stack: Vec<usize> = Vec::new();
+    let mut caret_stack: Vec<usize> = Vec::new();
     let mut rest = input;
     let mut count = 0usize;
 
     while !rest.is_empty() {
-        // Check guillemet sentinel: «TG:...» (strip innermost first if nested).
-        if let Some(after_open) = rest.strip_prefix("«TG:") {
-            if let Some(close_pos) = after_open.find('»') {
-                if let Some(nested_pos) = after_open
-                    .get(..close_pos)
-                    .and_then(|inner| inner.find("«TG:"))
-                {
-                    // Preserve outer prefix before nested marker so next pass strips outer cleanly.
-                    out.push_str("«TG:");
-                    out.push_str(after_open.get(..nested_pos).unwrap_or(""));
-                    rest = after_open.get(nested_pos..).unwrap_or("");
-                    continue;
-                }
-                count = count.saturating_add(1);
-                let skip = close_pos.saturating_add('»'.len_utf8());
-                rest = after_open.get(skip..).unwrap_or("");
-            } else {
-                // Unclosed forged opener: strip the opener itself.
-                count = count.saturating_add(1);
-                rest = after_open;
-            }
+        if let Some(after) = rest.strip_prefix(GUILLEMET_OPEN) {
+            guillemet_stack.push(out.len());
+            out.push_str(GUILLEMET_OPEN);
+            rest = after;
             continue;
         }
-        // Check ASCII lookalike sentinel: <<TG:...>> (strip innermost first).
-        if let Some(after_open) = rest.strip_prefix("<<TG:") {
-            if let Some(close_pos) = after_open.find(">>") {
-                if let Some(nested_pos) = after_open
-                    .get(..close_pos)
-                    .and_then(|inner| inner.find("<<TG:"))
-                {
-                    out.push_str("<<TG:");
-                    out.push_str(after_open.get(..nested_pos).unwrap_or(""));
-                    rest = after_open.get(nested_pos..).unwrap_or("");
-                    continue;
-                }
-                count = count.saturating_add(1);
-                let skip = close_pos.saturating_add(2);
-                rest = after_open.get(skip..).unwrap_or("");
-            } else {
-                count = count.saturating_add(1);
-                rest = after_open;
-            }
+        if let Some(after) = rest.strip_prefix(ASCII_ANGLE_OPEN) {
+            ascii_angle_stack.push(out.len());
+            out.push_str(ASCII_ANGLE_OPEN);
+            rest = after;
             continue;
         }
-        // Check datamark token: ^TG:...^ (strip innermost first).
-        if let Some(after_open) = rest.strip_prefix("^TG:") {
-            if let Some(nested_pos) = after_open.find("^TG:") {
-                let first_close = after_open.find('^').unwrap_or(usize::MAX);
-                if nested_pos <= first_close {
-                    out.push_str("^TG:");
-                    out.push_str(after_open.get(..nested_pos).unwrap_or(""));
-                    rest = after_open.get(nested_pos..).unwrap_or("");
-                    continue;
-                }
-            }
-            if let Some(close_pos) = after_open.find('^') {
-                count = count.saturating_add(1);
-                let skip = close_pos.saturating_add(1);
-                rest = after_open.get(skip..).unwrap_or("");
-            } else {
-                count = count.saturating_add(1);
-                rest = after_open;
-            }
+        if let Some(after) = rest.strip_prefix(CARET_OPEN) {
+            caret_stack.push(out.len());
+            out.push_str(CARET_OPEN);
+            rest = after;
             continue;
         }
 
-        // Advance one UTF-8 scalar value.
+        if let Some(after) = rest.strip_prefix('»')
+            && let Some(open_pos) = guillemet_stack.pop()
+        {
+            out.truncate(open_pos);
+            drop_frames_at_or_after(&mut ascii_angle_stack, open_pos);
+            drop_frames_at_or_after(&mut caret_stack, open_pos);
+            count = count.saturating_add(1);
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix(">>")
+            && let Some(open_pos) = ascii_angle_stack.pop()
+        {
+            out.truncate(open_pos);
+            drop_frames_at_or_after(&mut guillemet_stack, open_pos);
+            drop_frames_at_or_after(&mut caret_stack, open_pos);
+            count = count.saturating_add(1);
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('^')
+            && let Some(open_pos) = caret_stack.pop()
+        {
+            out.truncate(open_pos);
+            drop_frames_at_or_after(&mut guillemet_stack, open_pos);
+            drop_frames_at_or_after(&mut ascii_angle_stack, open_pos);
+            count = count.saturating_add(1);
+            rest = after;
+            continue;
+        }
+
         if let Some(ch) = rest.chars().next() {
             out.push(ch);
             rest = rest.get(ch.len_utf8()..).unwrap_or("");
@@ -360,7 +350,66 @@ fn strip_marker_shapes_once(input: &str) -> (String, usize) {
         }
     }
 
+    // Strip any unclosed forged openers remaining in `out` in a single O(N) sweep.
+    if !guillemet_stack.is_empty() || !ascii_angle_stack.is_empty() || !caret_stack.is_empty() {
+        let mut g_slice = guillemet_stack.as_slice();
+        let mut a_slice = ascii_angle_stack.as_slice();
+        let mut c_slice = caret_stack.as_slice();
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut cursor = 0usize;
+
+        while let Some((open_pos, opener_len)) = pop_earliest_opener(
+            &mut g_slice,
+            GUILLEMET_OPEN.len(),
+            &mut a_slice,
+            ASCII_ANGLE_OPEN.len(),
+            &mut c_slice,
+            CARET_OPEN.len(),
+        ) {
+            if let Some(prefix) = out.get(cursor..open_pos) {
+                rebuilt.push_str(prefix);
+            }
+            cursor = open_pos.saturating_add(opener_len);
+            count = count.saturating_add(1);
+        }
+        if let Some(tail) = out.get(cursor..) {
+            rebuilt.push_str(tail);
+        }
+        out = rebuilt;
+    }
+
     (out, count)
+}
+
+fn drop_frames_at_or_after(stack: &mut Vec<usize>, pos: usize) {
+    while stack.last().is_some_and(|&open_pos| open_pos >= pos) {
+        let _ = stack.pop();
+    }
+}
+
+fn pop_earliest_opener(
+    g: &mut &[usize],
+    g_len: usize,
+    a: &mut &[usize],
+    a_len: usize,
+    c: &mut &[usize],
+    c_len: usize,
+) -> Option<(usize, usize)> {
+    let g_head = g.first().copied();
+    let a_head = a.first().copied();
+    let c_head = c.first().copied();
+
+    let min_pos = [g_head, a_head, c_head].into_iter().flatten().min()?;
+    if g_head == Some(min_pos) {
+        *g = g.get(1..).unwrap_or(&[]);
+        return Some((min_pos, g_len));
+    }
+    if a_head == Some(min_pos) {
+        *a = a.get(1..).unwrap_or(&[]);
+        return Some((min_pos, a_len));
+    }
+    *c = c.get(1..).unwrap_or(&[]);
+    Some((min_pos, c_len))
 }
 
 /// Counts marker-shaped sequences inside an already-marked block's inner body,
@@ -530,5 +579,54 @@ mod tests {
         let dbg = format!("{seed:?}");
         assert_eq!(dbg, "SpotlightingSeed(redacted)");
         assert!(!dbg.contains("aa"));
+    }
+
+    #[test]
+    fn adversarial_opener_flood_and_deep_nesting_strip_in_linear_time() {
+        let guillemet_flood = format!("{}»", "«TG:".repeat(25_000));
+        let (clean_g, count_g) = strip_marker_shapes(&guillemet_flood);
+        assert!(clean_g.is_empty());
+        assert_eq!(count_g, 25_000);
+
+        let angle_flood = format!("{}>>", "<<TG:".repeat(25_000));
+        let (clean_a, count_a) = strip_marker_shapes(&angle_flood);
+        assert!(clean_a.is_empty());
+        assert_eq!(count_a, 25_000);
+
+        let caret_flood = format!("{}^", "^TG:".repeat(25_000));
+        let (clean_c, count_c) = strip_marker_shapes(&caret_flood);
+        assert!(clean_c.is_empty());
+        assert_eq!(count_c, 25_000);
+
+        let deep_nested = format!("{}{}", "«TG:".repeat(10_000), "»".repeat(10_000));
+        let (clean_n, count_n) = strip_marker_shapes(&deep_nested);
+        assert!(clean_n.is_empty());
+        assert_eq!(count_n, 10_000);
+
+        let interleaved = format!("{}»", "«TG:<<TG:^TG:".repeat(5_000));
+        let (clean_i, count_i) = strip_marker_shapes(&interleaved);
+        assert!(!clean_i.contains("TG:"));
+        assert!(count_i >= 5_000);
+    }
+
+    #[test]
+    fn split_markers_and_unclosed_openers_leave_no_sentinel_behind() {
+        let split = "prefix «T«TG:inner»G:Z3:deadbeef:END» suffix";
+        let (cleaned, count) = strip_marker_shapes(split);
+        assert_eq!(cleaned, "prefix  suffix");
+        assert_eq!(count, 2);
+
+        let unclosed = "safe «TG:prefix <<TG:mid ^TG:tail";
+        let (cleaned_unclosed, count_unclosed) = strip_marker_shapes(unclosed);
+        assert_eq!(cleaned_unclosed, "safe prefix mid tail");
+        assert_eq!(count_unclosed, 3);
+
+        // Deeply split markers exceeding MAX_STRIP_PASSES still cannot leave `TG:`.
+        let mut deep_split = String::from("payload");
+        for _ in 0..24 {
+            deep_split = format!("«T{deep_split}G:END»");
+        }
+        let (cleaned_deep, _) = strip_marker_shapes(&deep_split);
+        assert!(!cleaned_deep.contains("TG:"));
     }
 }
