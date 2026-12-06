@@ -15,55 +15,54 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 
 | Class | Requirements | Security-critical |
 | --- | ---: | ---: |
-| names a component with no code on any branch | 2,242 | 1,416 |
+| names a component with no code on any branch | 2,290 | 1,442 |
 | every component has code, but at least one only on another branch | 23 | 19 |
-| every component has code on this branch, at least one only as primitives | 1,527 | 1,250 |
-| every component has a library on this branch | 97 | 72 |
+| every component has code on this branch, at least one only as primitives | 1,455 | 1,195 |
+| every component has a library on this branch | 121 | 101 |
 | **All** | **3,889** | **2,757** |
 
 ## By section
 
 | Section | Prefix | Total | No code anywhere | Other branch | Primitives | Library |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 89 | 0 | 64 | 1 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 149 | 0 | 103 | 14 |
-| Enforcement modes | MODE | 182 | 168 | 0 | 14 | 0 |
-| Request lifecycle | LIFE | 236 | 72 | 0 | 164 | 0 |
-| Identity and trust | IDN | 152 | 56 | 0 | 94 | 2 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 90 | 0 | 62 | 2 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 156 | 0 | 101 | 9 |
+| Enforcement modes | MODE | 182 | 168 | 0 | 13 | 1 |
+| Request lifecycle | LIFE | 236 | 75 | 0 | 161 | 0 |
+| Identity and trust | IDN | 152 | 56 | 0 | 88 | 8 |
 | Delegation | DEL | 124 | 28 | 0 | 94 | 2 |
 | Authorization and policy | POL | 142 | 72 | 0 | 68 | 2 |
-| Human approval | APR | 129 | 21 | 0 | 90 | 18 |
+| Human approval | APR | 129 | 40 | 0 | 88 | 1 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 65 | 0 | 136 | 8 |
-| Inspection | INS | 248 | 133 | 0 | 112 | 3 |
-| Data protection | DAT | 172 | 105 | 1 | 62 | 4 |
+| Inspection | INS | 248 | 136 | 0 | 111 | 1 |
+| Data protection | DAT | 172 | 106 | 1 | 61 | 4 |
 | Persistent memory | MEM | 144 | 131 | 0 | 2 | 11 |
 | Sandboxed execution | SBX | 84 | 50 | 0 | 29 | 5 |
-| Supply chain and closed-loop governance | SUP | 138 | 112 | 2 | 20 | 4 |
-| Revocation and kill switch | REV | 151 | 62 | 0 | 89 | 0 |
-| Key management | KEY | 146 | 81 | 1 | 56 | 8 |
-| Threat model | THR | 218 | 109 | 0 | 101 | 8 |
-| Observability and audit | OBS | 171 | 61 | 2 | 107 | 1 |
-| Deployment, availability and performance | DEP | 310 | 237 | 1 | 68 | 4 |
+| Supply chain and closed-loop governance | SUP | 138 | 114 | 2 | 18 | 4 |
+| Revocation and kill switch | REV | 151 | 63 | 0 | 56 | 32 |
+| Key management | KEY | 146 | 83 | 1 | 51 | 11 |
+| Threat model | THR | 218 | 112 | 0 | 101 | 5 |
+| Observability and audit | OBS | 171 | 62 | 2 | 103 | 4 |
+| Deployment, availability and performance | DEP | 310 | 240 | 1 | 62 | 7 |
 | Operations | OPS | 122 | 104 | 0 | 18 | 0 |
 | Build and release integrity | REL | 99 | 92 | 3 | 4 | 0 |
 | Compliance and certification posture | CMP | 121 | 104 | 13 | 4 | 0 |
-| Roadmap | RMP | 171 | 141 | 0 | 28 | 2 |
+| Roadmap | RMP | 171 | 143 | 0 | 24 | 4 |
 
 ## By component
 
 | Component | Level on this branch | Crates here | Elsewhere | Requirements naming it |
 | --- | --- | --- | --- | ---: |
 | `registry` | library | `tatarus-registry` | `claude/zealous-bardeen-biriqv`: `tatarus-pin` | 398 |
+| `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api` | none | 314 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
-| `approval-verifier` | library | `tatarus-approval`, `tatarus-registry`, `tatarus-trust`, `tatarus-crypto` | none | 128 |
 | `receipt-wal` | library | `tatarus-wal` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
-| `approval-broker` | library | `tatarus-approval`, `tatarus-registry` | none | 86 |
 | `engine` | primitives | `tatarus-core`, `tatarus-canon`, `tatarus-schema`, `tatarus-mcp`, `tatarus-policy` | `claude/zealous-bardeen-biriqv`: `tatarus-engine`, `tatarus-dataflow`, `tatarus-pin`, `tatarus-policy` | 1,489 |
 | `pep` | primitives | `tatarus-mcp`, `tatarus-net`, `tatarus-schema` | none | 948 |
 | `token-service` | primitives | `tatarus-trust`, `tatarus-crypto`, `tatarus-net` | `claude/zealous-bardeen-biriqv`: `tatarus-token` | 716 |
-| `revocation` | primitives | `tatarus-trust` | `claude/zealous-bardeen-biriqv`: `tatarus-revocation` | 314 |
 | `audit-ledger` | primitives | `tatarus-wal` | none | 200 |
 | `egress` | primitives | `tatarus-core`, `tatarus-net` | none | 137 |
+| `approval-verifier` | primitives | `tatarus-trust`, `tatarus-crypto` | `claude/zealous-bardeen-biriqv`: `tatarus-approval` | 128 |
 | `docs` | none | none | none | 364 |
 | `operations` | none | none | none | 347 |
 | `deployment` | none | none | none | 246 |
@@ -78,6 +77,7 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | `vault` | none | none | none | 113 |
 | `sidecar` | none | none | none | 95 |
 | `sandbox` | none | none | none | 87 |
+| `approval-broker` | none | none | none | 86 |
 | `middleware-adapter` | none | none | none | 85 |
 | `envoy-servers` | none | none | none | 64 |
 | `cli` | none | none | `claude/zealous-bardeen-biriqv`: `tatarusctl` | 58 |
