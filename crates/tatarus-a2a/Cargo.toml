@@ -1,0 +1,30 @@
+[package]
+name = "tatarus-a2a"
+description = "Agent2Agent (A2A) mediation in Nexus TatarusGate: strict request parsing, task ownership, Agent Card verification and push-notification rules, with no I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
+# Only for `RequestId`: JSON-RPC 2.0 identifiers are read by one type for both
+# protocols, so that a gateway never holds two opinions of what an id is.
+tatarus-mcp = { path = "../tatarus-mcp" }
+thiserror.workspace = true
+http.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+# An independent JSON reader, to check what the gateway reads against what
+# another parser reads from the bytes the gateway forwards.
+serde_json.workspace = true
+
+[lints]
+workspace = true
