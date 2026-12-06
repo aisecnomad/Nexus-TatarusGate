@@ -1861,4 +1861,3 @@ evidence:
       word only in `pin.rs`), but an absence is not a test. That the two signers are two different
       people who each reviewed the entry: a signature is a key, and the test world assigns the roles. The process (who reviews, what they look at, the release it
       ends in) is not something a test can show.
-
