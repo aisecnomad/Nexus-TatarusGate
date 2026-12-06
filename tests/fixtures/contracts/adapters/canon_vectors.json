@@ -1,0 +1,35 @@
+{
+  "description": "Canonical JSON deterministic vectors for adapter fixture replay",
+  "vectors": [
+    {
+      "name": "key_ordering",
+      "input": {"zebra": 1, "apple": 2, "mango": 3},
+      "expected_output": "{\"apple\":2,\"mango\":3,\"zebra\":1}"
+    },
+    {
+      "name": "nested_ordering",
+      "input": {"b": {"z": 1, "a": 2}, "a": 1},
+      "expected_output": "{\"a\":1,\"b\":{\"a\":2,\"z\":1}}"
+    },
+    {
+      "name": "integer_representation",
+      "input": {"zero": 0, "neg": -1, "pos": 42},
+      "expected_output": "{\"neg\":-1,\"pos\":42,\"zero\":0}"
+    },
+    {
+      "name": "empty_object",
+      "input": {},
+      "expected_output": "{}"
+    },
+    {
+      "name": "string_escaping",
+      "input": {"key": "line1\nline2\ttab"},
+      "expected_output": "{\"key\":\"line1\\nline2\\ttab\"}"
+    },
+    {
+      "name": "boolean_and_null",
+      "input": {"flag": true, "empty": null, "off": false},
+      "expected_output": "{\"empty\":null,\"flag\":true,\"off\":false}"
+    }
+  ]
+}

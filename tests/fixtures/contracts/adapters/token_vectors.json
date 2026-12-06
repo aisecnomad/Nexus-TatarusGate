@@ -1,0 +1,46 @@
+{
+  "description": "Token mint-verify-exchange deterministic vectors for adapter fixture replay",
+  "vectors": [
+    {
+      "name": "root_token_roundtrip",
+      "issuer": "tatarus-fixture",
+      "subject_handle_hex": "4242424242424242",
+      "audience": "https://api.example.com/v1",
+      "presenter_key_id": "presenter-fixture-01",
+      "state_isolation": "per_request",
+      "expected_lifetime_secs": 60,
+      "expected_hop_remaining": 3
+    },
+    {
+      "name": "exchange_narrows_hops",
+      "issuer": "tatarus-fixture",
+      "subject_handle_hex": "4242424242424242",
+      "audience": "https://api.example.com/v1",
+      "presenter_key_id": "presenter-fixture-01",
+      "child_presenter_key_id": "child-presenter-fixture",
+      "state_isolation": "per_request",
+      "parent_hops": 3,
+      "expected_child_hops": 2
+    },
+    {
+      "name": "wrong_issuer_rejected",
+      "issuer": "tatarus-fixture",
+      "wrong_issuer": "wrong-issuer",
+      "subject_handle_hex": "4242424242424242",
+      "audience": "https://api.example.com/v1",
+      "presenter_key_id": "presenter-fixture-01",
+      "state_isolation": "per_request",
+      "expect_verify": "fail"
+    },
+    {
+      "name": "wrong_key_rejected",
+      "issuer": "tatarus-fixture",
+      "subject_handle_hex": "4242424242424242",
+      "audience": "https://api.example.com/v1",
+      "presenter_key_id": "presenter-fixture-01",
+      "state_isolation": "per_request",
+      "use_wrong_key": true,
+      "expect_verify": "fail"
+    }
+  ]
+}

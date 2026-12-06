@@ -1951,6 +1951,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-bench"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tatarus-bundle"
 version = "0.1.0"
 dependencies = [
@@ -2050,6 +2058,19 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "thiserror",
+]
+
+[[package]]
+name = "tatarus-keygen"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+ "zeroize",
 ]
 
 [[package]]
@@ -2157,6 +2178,15 @@ dependencies = [
  "tatarus-mcp",
  "tatarus-trust",
  "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-relationship"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
  "thiserror",
 ]
 
