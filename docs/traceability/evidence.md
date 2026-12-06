@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 82 of 3,889 requirements have an entry (71 of 2,757 security-critical): 1 full and 81 partial, over 132 named tests.
+Branch `claude/confident-mayer-zdjd86`. 85 of 3,889 requirements have an entry (74 of 2,757 security-critical): 1 full and 84 partial, over 137 named tests.
 
 ## By section
 
@@ -21,7 +21,7 @@ Branch `claude/confident-mayer-zdjd86`. 82 of 3,889 requirements have an entry (
 | Enforcement modes | MODE | 182 | 0 | 1 |
 | Request lifecycle | LIFE | 236 | 0 | 15 |
 | Identity and trust | IDN | 152 | 0 | 0 |
-| Delegation | DEL | 124 | 0 | 2 |
+| Delegation | DEL | 124 | 0 | 5 |
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
@@ -383,6 +383,42 @@ Tests:
 - `tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads`
 - `tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
+
+### DEL-100: High-assurance mode: DPoP or RFC 9421 proof bound to target, body hash, token hash, time and nonce
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** The agent signs an ES256 proof with its test SVID key. Verification uses the service's own trust bundle and expected actor and pod. Omitting any signed claim or changing the protected key or certificate binding causes a refusal.
+
+**Does not show.** The tests call the public Rust verifier directly. The production SDK and mint endpoint must pass the actual request through it.
+
+Tests:
+- `tatarus-exchange-proof::exchange::authenticate_all_claims_and_the_closed_header_profile`
+- `tatarus-exchange-proof::exchange::service_checks_its_roots_certificate_key_actor_and_pod`
+
+### DEL-101: High-assurance proofs are checked against a replay cache
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Sixteen concurrent verifications of one signed proof share a nonce store and only one succeeds. A fresh proof succeeds. An unavailable store, expired proof and clock rollback during the store write all cause refusal. A separate required PostgreSQL CI drill checks durable replay.
+
+**Does not show.** The named tests use an in-process store. The three-zone production Token Service and its fenced database failover still require a deployed run.
+
+Tests:
+- `tatarus-exchange-proof::exchange::fresh_proofs_work_and_concurrent_reuse_has_one_winner`
+- `tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage`
+
+### DEL-102: A proof cannot be replayed for another target, body, token or later renewal
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The verifier refuses changes to the target, method, body or parent token. A failed binding leaves the nonce available to the genuine request. The proof expires at the exclusive deadline.
+
+**Does not show.** The tests exercise the verification library. The production renewal handler must use it with the final canonical body and the authenticated actor.
+
+Tests:
+- `tatarus-exchange-proof::exchange::changed_request_components_are_refused_before_nonce_consumption`
+- `tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage`
 
 ### POL-018: A dependency outage or missed deadline gives 503 with Retry-After, never an allow
 

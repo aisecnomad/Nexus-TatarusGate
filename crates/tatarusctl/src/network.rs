@@ -22,6 +22,7 @@ use tokio::sync::watch;
 
 const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024;
 const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
+const WORKLOAD_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10);
 const POLICY_VERSION_STATE: &str = "reader-policy-versions.json";
 
 #[derive(Deserialize)]
@@ -44,9 +45,44 @@ impl From<PemFiles> for IdentityPaths {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WorkloadFiles {
+    workload_api_socket: PathBuf,
+    spiffe_id: SpiffeId,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IdentityFiles {
+    Workload(WorkloadFiles),
+    Pem(PemFiles),
+}
+
+impl IdentityFiles {
+    async fn load(self) -> Result<Arc<IdentitySource>> {
+        let clock = Arc::new(SystemClock);
+        match self {
+            Self::Workload(files) => Ok(IdentitySource::from_workload_api(
+                files.workload_api_socket,
+                files.spiffe_id,
+                clock,
+                WORKLOAD_BOOTSTRAP_TIMEOUT,
+            )
+            .await?),
+            Self::Pem(files) => {
+                let source = IdentitySource::from_files_pinned(files.into(), clock)?;
+                // The file watcher holds a weak reference to the source.
+                drop(source.spawn_reloader(RELOAD_INTERVAL));
+                Ok(source)
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ServerFiles {
     bind: SocketAddr,
-    identity: PemFiles,
+    identity: IdentityFiles,
     trust_roots: PathBuf,
     trust_roots_sha256: Sha256Digest,
     reader_policy: PathBuf,
@@ -58,13 +94,12 @@ struct ClientFiles {
     host: String,
     port: u16,
     authority: SpiffeId,
-    identity: PemFiles,
+    identity: IdentityFiles,
 }
 
 pub(crate) struct Listener {
     listener: TcpListener,
     tls: ServerTls,
-    identity: Arc<IdentitySource>,
     readers: BTreeSet<SpiffeId>,
     _versions: VersionGuard,
 }
@@ -78,9 +113,11 @@ impl Listener {
             &files.trust_roots_sha256,
         )
         .context("load pinned deployment trust roots")?;
-        let identity =
-            IdentitySource::from_files_pinned(files.identity.into(), Arc::new(SystemClock))
-                .context("load the revocation authority's SVID")?;
+        let identity = files
+            .identity
+            .load()
+            .await
+            .context("load the revocation authority's SVID")?;
         let envelope: Envelope = parse_as(
             &read_policy_file(&files.reader_policy)?,
             &Limits {
@@ -114,7 +151,6 @@ impl Listener {
         Ok(Self {
             listener,
             tls,
-            identity,
             readers,
             _versions: versions,
         })
@@ -126,7 +162,6 @@ impl Listener {
         updates: watch::Receiver<()>,
         shutdown: impl Future<Output = ()>,
     ) {
-        let reloader = self.identity.spawn_reloader(RELOAD_INTERVAL);
         serve_distribution(
             self.listener,
             self.tls,
@@ -136,18 +171,19 @@ impl Listener {
             shutdown,
         )
         .await;
-        reloader.abort();
     }
 }
 
-pub(crate) fn client(config: &Path) -> Result<DistributionClient> {
+pub(crate) async fn client(config: &Path) -> Result<DistributionClient> {
     let files: ClientFiles =
         crate::read_checkpoint(config).context("read revocation watcher config")?;
     let address =
         Address::new(&files.host, files.port).context("invalid revocation authority address")?;
-    let identity = IdentitySource::from_files_pinned(files.identity.into(), Arc::new(SystemClock))
+    let identity = files
+        .identity
+        .load()
+        .await
         .context("load the revocation watcher's SVID")?;
-    drop(identity.spawn_reloader(RELOAD_INTERVAL));
     Ok(DistributionClient::new(
         Client::new(identity),
         address,
@@ -185,6 +221,24 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[test]
+    fn network_identity_selects_one_source() {
+        let native = json!({
+            "workload_api_socket": "/run/spire/agent.sock",
+            "spiffe_id": "spiffe://drill.example/ns/rehearsal/sa/reader-0"
+        });
+        assert!(matches!(
+            serde_json::from_value::<IdentityFiles>(native.clone()),
+            Ok(IdentityFiles::Workload(_))
+        ));
+        let mut mixed = native;
+        mixed
+            .as_object_mut()
+            .unwrap()
+            .insert("certificate_chain".into(), json!("/cert.pem"));
+        assert!(serde_json::from_value::<IdentityFiles>(mixed).is_err());
+    }
 
     fn pem_files(dir: &Path, ca: &DevCa, id: &SpiffeId, pod: &PodUid) -> Result<Value> {
         fs::create_dir(dir)?;
@@ -297,7 +351,10 @@ mod tests {
         let deadline = tokio::time::Instant::now()
             .checked_add(Duration::from_secs(5))
             .context("test deadline")?;
-        let page = client(&client_config)?.pull(&request, deadline).await?;
+        let page = client(&client_config)
+            .await?
+            .pull(&request, deadline)
+            .await?;
         assert!(page.entries.is_empty());
         let PullEnd::Heartbeat(heartbeat) = page.end else {
             anyhow::bail!("expected the signed empty head");

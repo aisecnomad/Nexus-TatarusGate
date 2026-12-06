@@ -13,7 +13,8 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use rustls::RootCertStore;
@@ -24,10 +25,12 @@ use rustls::server::danger::ClientCertVerifier;
 use rustls::sign::CertifiedKey;
 use tatarus_core::{Clock, PodUid, Sha256Digest, SpiffeId, UnixMillis};
 use tokio::sync::watch;
+use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
 use crate::peer::{PeerIdentity, PeerIdentityError};
 use crate::tls::provider;
+use crate::workload::{WorkloadApiError, connect_and_read, follow};
 
 /// The largest identity file that is read, in bytes. A certificate chain or a
 /// trust bundle of this size is already far beyond anything an issuer writes.
@@ -118,6 +121,12 @@ pub enum IdentityError {
         /// Which part is malformed.
         part: IdentityPart,
     },
+    /// An X.509 certificate chain or bundle is malformed DER.
+    #[error("the {part} is not valid DER")]
+    Der {
+        /// Which part is malformed.
+        part: IdentityPart,
+    },
     /// A PEM document holds no item of the expected kind.
     #[error("the {part} is empty")]
     Empty {
@@ -158,6 +167,9 @@ pub enum IdentityError {
     /// identity that works. A later reload accepts it once it is nearly due.
     #[error("the leaf certificate is not valid yet")]
     NotYetValid,
+    /// A Workload API update changed the instance bound to the identity.
+    #[error("the Workload API changed the identity's pod UID")]
+    PodUidChanged,
     /// The source was built from an identity in memory and has no files to
     /// read again.
     #[error("this identity source is not backed by files")]
@@ -212,7 +224,35 @@ impl WorkloadIdentity {
         )?;
         let bundle = certificates(bundle, IdentityPart::TrustBundle, MAX_BUNDLE_CERTIFICATES)?;
         let signing_key = signing_key(key)?;
+        Self::from_parts(chain, signing_key, bundle)
+    }
 
+    pub(crate) fn from_spiffe_der(
+        chain: &[u8],
+        pkcs8: &[u8],
+        bundle: &[u8],
+    ) -> Result<Self, IdentityError> {
+        let chain = der_certificates(
+            chain,
+            IdentityPart::CertificateChain,
+            MAX_CHAIN_CERTIFICATES,
+        )?;
+        let bundle = der_certificates(bundle, IdentityPart::TrustBundle, MAX_BUNDLE_CERTIFICATES)?;
+        let part = IdentityPart::PrivateKey;
+        if pkcs8.len() > MAX_IDENTITY_FILE_BYTES {
+            return Err(IdentityError::TooLarge { part });
+        }
+        let key = PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(pkcs8));
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
+            .map_err(|_| IdentityError::UnsupportedKey)?;
+        Self::from_parts(chain, signing_key, bundle)
+    }
+
+    fn from_parts(
+        chain: Vec<CertificateDer<'static>>,
+        signing_key: Arc<dyn rustls::sign::SigningKey>,
+        bundle: Vec<CertificateDer<'static>>,
+    ) -> Result<Self, IdentityError> {
         let certified_key = CertifiedKey::new(chain, signing_key);
         // `keys_match` compares the public key of the leaf with the public
         // key derived from the private key. Any failure, including "could not
@@ -334,6 +374,31 @@ impl WorkloadIdentity {
     }
 }
 
+fn der_certificates(
+    der: &[u8],
+    part: IdentityPart,
+    max_certificates: usize,
+) -> Result<Vec<CertificateDer<'static>>, IdentityError> {
+    if der.len() > MAX_IDENTITY_FILE_BYTES {
+        return Err(IdentityError::TooLarge { part });
+    }
+    let mut remaining = der;
+    let mut certificates = Vec::new();
+    while !remaining.is_empty() {
+        if certificates.len() == max_certificates {
+            return Err(IdentityError::TooMany { part });
+        }
+        let (certificate, rest) =
+            crate::x509::take_der_sequence(remaining).map_err(|_| IdentityError::Der { part })?;
+        certificates.push(CertificateDer::from(certificate.to_vec()));
+        remaining = rest;
+    }
+    if certificates.is_empty() {
+        return Err(IdentityError::Empty { part });
+    }
+    Ok(certificates)
+}
+
 impl fmt::Debug for WorkloadIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkloadIdentity")
@@ -358,6 +423,8 @@ pub struct IdentitySource {
     paths: Option<IdentityPaths>,
     clock: Arc<dyn Clock>,
     pin: Option<SpiffeId>,
+    withdrawn: AtomicBool,
+    workload_task: OnceLock<AbortHandle>,
 }
 
 impl IdentitySource {
@@ -372,6 +439,8 @@ impl IdentitySource {
             paths: None,
             clock,
             pin: None,
+            withdrawn: AtomicBool::new(false),
+            workload_task: OnceLock::new(),
         })
     }
 
@@ -424,10 +493,55 @@ impl IdentitySource {
             paths: Some(paths),
             clock,
             pin,
+            withdrawn: AtomicBool::new(false),
+            workload_task: OnceLock::new(),
         }))
     }
 
-    /// The identity in use now.
+    /// Obtain an X.509-SVID from a mounted SPIFFE Unix socket before serving.
+    /// The source selects the exact expected SPIFFE ID, keeps key material in
+    /// memory and tracks rotations and withdrawal on the Workload API stream.
+    /// A transport loss leaves the held SVID usable through its validity period.
+    /// # Errors
+    /// Fails if the agent cannot supply a currently valid credential with the
+    /// requested SPIFFE identity by the startup timeout.
+    pub async fn from_workload_api(
+        socket: PathBuf,
+        expected: SpiffeId,
+        clock: Arc<dyn Clock>,
+        startup_timeout: Duration,
+    ) -> Result<Arc<Self>, WorkloadApiError> {
+        let (stream, identity) = connect_and_read(&socket, &expected, startup_timeout).await?;
+        validate_workload_time(&identity, clock.as_ref())?;
+        let source = Self::fixed(identity, clock);
+        let task = tokio::spawn(follow(Arc::downgrade(&source), socket, expected, stream));
+        if let Err(handle) = source.workload_task.set(task.abort_handle()) {
+            handle.abort();
+            return Err(WorkloadApiError::Unavailable);
+        }
+        Ok(source)
+    }
+
+    pub(crate) fn replace_workload(&self, identity: WorkloadIdentity) -> Result<(), IdentityError> {
+        validate_workload_time(&identity, self.clock.as_ref())?;
+        if self.current().pod_uid() != identity.pod_uid() {
+            return Err(IdentityError::PodUidChanged);
+        }
+        self.current.send_replace(Arc::new(identity));
+        self.withdrawn.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn withdraw_workload(&self) {
+        self.withdrawn.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_withdrawn(&self) -> bool {
+        self.withdrawn.load(Ordering::Acquire)
+    }
+
+    /// The last installed identity. The TLS transport also checks whether
+    /// the Workload API has withdrawn the identity before serving requests.
     #[must_use]
     pub fn current(&self) -> Arc<WorkloadIdentity> {
         self.current.borrow().clone()
@@ -451,6 +565,9 @@ impl IdentitySource {
     /// anyway; declining here makes "a node whose rotation lapses stops
     /// serving" a property of this node and not of its peers' diligence.
     pub(crate) fn presentable(&self) -> Option<Arc<CertifiedKey>> {
+        if self.is_withdrawn() {
+            return None;
+        }
         let identity = self.current();
         if identity.own.is_expired_at(self.clock.now()) {
             tracing::error!(
@@ -565,6 +682,25 @@ impl IdentitySource {
             }
         })
     }
+}
+
+impl Drop for IdentitySource {
+    fn drop(&mut self) {
+        if let Some(task) = self.workload_task.get() {
+            task.abort();
+        }
+    }
+}
+
+fn validate_workload_time(
+    identity: &WorkloadIdentity,
+    clock: &dyn Clock,
+) -> Result<(), IdentityError> {
+    ensure_not_expired(identity, clock)?;
+    if identity.not_before() > clock.now() {
+        return Err(IdentityError::NotYetValid);
+    }
+    Ok(())
 }
 
 impl fmt::Debug for IdentitySource {
