@@ -280,6 +280,40 @@ fn remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invar
         Registry::load(&single_bytes, &reviewers.roots, &guard, NOW),
         Err(RegistryError::Statement(_))
     ));
+
+    // 7. Third-party remote_saas_mcp fails closed on spends_a_hop.
+    assert!(
+        registry.spends_a_hop(&ResourceUri::parse("https://mcp.saas-crm.example/v1").unwrap()),
+        "remote_saas_mcp must spend a delegation hop (fail closed)"
+    );
+
+    // 8. remote_saas_mcp tools enforce the same helper_rules as internal backends.
+    let mut self_helper = valid_remote_entry();
+    self_helper.tools[0].preview_tool = Some(ToolName::parse("crm.search").unwrap());
+    assert!(matches!(
+        validate(&RegistryFile::new(1, domain(), NOW).with_remote_saas_mcp(self_helper)),
+        Err(ValidationError::HelperToolIsSelf { .. })
+    ));
+
+    let mut missing_helper = valid_remote_entry();
+    missing_helper.tools[0].status_tool = Some(ToolName::parse("crm.nonexistent").unwrap());
+    assert!(matches!(
+        validate(&RegistryFile::new(1, domain(), NOW).with_remote_saas_mcp(missing_helper)),
+        Err(ValidationError::HelperToolMissing { .. })
+    ));
+
+    let mut mutating_helper = valid_remote_entry();
+    mutating_helper.tools.push(pinned_tool(
+        "crm.delete",
+        "crm:delete",
+        Effect::Destructive,
+        DataZone::Zone3,
+    ));
+    mutating_helper.tools[0].preview_tool = Some(ToolName::parse("crm.delete").unwrap());
+    assert!(matches!(
+        validate(&RegistryFile::new(1, domain(), NOW).with_remote_saas_mcp(mutating_helper)),
+        Err(ValidationError::HelperToolNotReadOnly { .. })
+    ));
 }
 
 #[test]

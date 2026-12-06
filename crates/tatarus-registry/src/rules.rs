@@ -438,7 +438,7 @@ fn backend_rules(backend: &BackendEntry, index: &mut Index) -> Result<(), Valida
     }
 
     for tool in &backend.tools {
-        helper_rules(backend, tool, &by_name)?;
+        helper_rules(name, &backend.tools, tool, &by_name)?;
         preview_rules(name, tool)?;
         limit_rules(name, tool)?;
     }
@@ -473,10 +473,20 @@ fn is_https_origin(text: &str) -> bool {
 /// Whether `url` is an HTTPS URL whose authority is a valid DNS name (or `dns:port`) with
 /// no userinfo, query, or fragment (`SUP-046` pinned OAuth issuer).
 fn is_https_issuer(url: &str) -> bool {
+    if !acceptable_text(url, MAX_ISSUER_BYTES) {
+        return false;
+    }
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    if rest.is_empty() || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+    if rest.is_empty()
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return false;
     }
     let authority = rest.split('/').next().unwrap_or("");
@@ -584,6 +594,7 @@ fn remote_saas_mcp_rules(
     }
 
     for tool in &remote.tools {
+        helper_rules(name, &remote.tools, tool, &by_name)?;
         preview_rules(name, tool)?;
         limit_rules(name, tool)?;
     }
@@ -621,7 +632,8 @@ fn tool_pin_rules(backend: &str, tool: &ToolEntry) -> Result<(), ValidationError
 
 /// The preview tool and the status tool of a tool are read-only tools of the same backend.
 fn helper_rules(
-    backend: &BackendEntry,
+    backend_name: &str,
+    tools: &[ToolEntry],
     tool: &ToolEntry,
     by_name: &BTreeMap<ToolName, usize>,
 ) -> Result<(), ValidationError> {
@@ -632,12 +644,7 @@ fn helper_rules(
         let Some(named) = named else {
             continue;
         };
-        let at = || {
-            (
-                backend.name.as_str().to_owned(),
-                tool.name.as_str().to_owned(),
-            )
-        };
+        let at = || (backend_name.to_owned(), tool.name.as_str().to_owned());
         if *named == tool.name {
             let (backend, tool) = at();
             return Err(ValidationError::HelperToolIsSelf {
@@ -648,7 +655,7 @@ fn helper_rules(
         }
         let helper = by_name
             .get(named)
-            .and_then(|helper_position| backend.tools.get(*helper_position));
+            .and_then(|helper_position| tools.get(*helper_position));
         let Some(helper) = helper else {
             let (backend, tool) = at();
             return Err(ValidationError::HelperToolMissing {

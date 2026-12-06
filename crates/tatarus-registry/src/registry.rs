@@ -585,7 +585,11 @@ impl Registry {
         match self.entry_by_resource(resource) {
             Some(Audience::Agent(_)) | None => true,
             Some(Audience::Backend(backend)) => backend.agentic(),
-            Some(Audience::RemoteSaasMcp(_)) => false,
+            // Third-party SaaS MCP servers execute outside the cluster trust
+            // boundary and may invoke upstream models/agents; fail closed by
+            // charging a delegation hop (consistent with `BackendEntry::agentic`
+            // defaulting to `true`).
+            Some(Audience::RemoteSaasMcp(_)) => true,
         }
     }
 
