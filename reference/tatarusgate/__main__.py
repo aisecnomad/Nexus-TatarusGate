@@ -1,16 +1,20 @@
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from opentelemetry.sdk.trace.export import ConsoleSpanExporter
 
-from . import evidence, lab
+from . import evidence, lab, shadow
 from .backend import CatalogServer
 from .gateway import Server
 from .identity import is_canonical_txn
+from .protocol import MAX_BODY, Refusal
 from .tracing import Tracing
 
 DEMO_TXN = "del-99481a0c-3e12-4b77-88c1-0029a8f71c44"
@@ -32,6 +36,8 @@ def main():
     serve = cmd.add_parser("serve")
     serve.add_argument("--backend-port", type=int, default=9444)
     serve.add_argument("--port", type=int, default=9443)
+    serve.add_argument("--record-policy-inputs", action="store_true",
+                       help="include scopes and the Cedar outcome in local decision receipts for shadow replay")
     for service in (serve, backend):
         service.add_argument("--trace-json", action="store_true",
                              help="write OpenTelemetry spans as JSON lines to standard error")
@@ -41,10 +47,13 @@ def main():
     call.add_argument("--protocol", choices=["MCP", "A2A"], default="MCP")
     call.add_argument("--list", action="store_true")
     cmd.add_parser("revoke").add_argument("txn", type=transaction_argument)
-    cmd.add_parser("export")
-    verify = cmd.add_parser("verify")
-    verify.add_argument("--public-key", type=Path)
-    verify.add_argument("--head", help="require this independently retained terminal digest")
+    for name in ("export", "verify", "policy-shadow"):
+        receipts = cmd.add_parser(name)
+        if name == "policy-shadow":
+            receipts.add_argument("candidate", type=Path, help="two-reviewer signed candidate route envelope")
+        receipts.add_argument("--public-key", type=Path, help="trusted Ed25519 audit public key")
+        receipts.add_argument("--head", required=name == "policy-shadow",
+                              help="require this independently retained terminal digest")
     args = parser.parse_args()
     root = args.state
     node = root / "node"
@@ -57,7 +66,8 @@ def main():
         gateway = args.command == "serve"
         tracing = Tracing("tatarusgate.gateway" if gateway else "tatarusgate.catalog", exporter)
         try:
-            service = (Server(node, args.port, args.backend_port, tracing=tracing) if gateway
+            service = (Server(node, args.port, args.backend_port, tracing=tracing,
+                              record_policy_inputs=args.record_policy_inputs) if gateway
                        else CatalogServer(root / "backend", args.port, tracing=tracing))
             with service as server:
                 print(f"TatarusGate reference listening on 127.0.0.1:{server.server_port}", flush=True)
@@ -82,13 +92,30 @@ def main():
             conn.execute("INSERT OR IGNORE INTO revoked VALUES (?)", (args.txn,))
             receipt = evidence.append(conn, key, {"reason": "local_revocation", "txn": args.txn})
         print(receipt)
-    elif args.command == "export":
-        with evidence.transaction(node / "evidence.db") as conn:
-            for wire, in conn.execute("SELECT wire FROM receipt ORDER BY seq"):
-                sys.stdout.buffer.write(wire + b"\n")
-    elif args.command == "verify":
-        key = serialization.load_pem_public_key((args.public_key or root / "audit.pub").read_bytes())
-        count, head = evidence.verify(node / "evidence.db", key)
+    elif args.command in ("export", "verify", "policy-shadow"):
+        try:
+            key = serialization.load_pem_public_key((args.public_key or root / "audit.pub").read_bytes())
+            if not isinstance(key, Ed25519PublicKey):
+                raise ValueError("expected an Ed25519 audit key")
+            if args.command == "export":
+                evidence.export_verified(node / "evidence.db", key, sys.stdout.buffer, expected_head=args.head)
+                return 0
+            if args.command == "policy-shadow":
+                with args.candidate.open("rb") as source:
+                    shadow.write_report(root, source.read(MAX_BODY + 1), key, args.head, sys.stdout)
+                return 0
+            count, head = evidence.verify(node / "evidence.db", key)
+        except shadow.ShadowError as error:
+            print(f"Policy shadow failed. {error}.", file=sys.stderr)
+            return 1
+        except (InvalidSignature, UnsupportedAlgorithm, Refusal, ValueError, TypeError, KeyError,
+                OSError, sqlite3.Error):
+            if args.command == "policy-shadow":
+                print("Policy shadow failed. Check the signed route envelopes, receipt database and audit key.",
+                      file=sys.stderr)
+                return 1
+            print(f"Receipt {args.command} failed. Check the audit key, database and expected head.", file=sys.stderr)
+            return 1
         print(json.dumps({"count": count, "head": head}))
         return int(args.head is not None and args.head != head)
     return 0
