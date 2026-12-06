@@ -4,6 +4,8 @@ This implementation is based on the supplied *TatarusGate — AI Agent Gateway A
 
 The maintainer selected MIT for TatarusGate. The supplied DOCX references separate Control matrix, Configuration reference, and Fork decision record tabs. The attachment contains the architecture narrative and six diagrams. Release acceptance criteria that depend on those tabs need the companion material. [License decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7383240070)
 
+Phase 0 covers capability 8 (OpenTelemetry, W3C Trace Context and signed receipts) and capability 11 (Envoy and agentgateway). The control inventory records what the pinned gateway supplies and which controls require deployment configuration or TatarusGate code. [Upstream control inventory](upstream-control-inventory.md)
+
 ## Run the local drill
 
 Install Rust with rustup and Python 3.11 or newer. The checkout pins Rust 1.100.0, matching agentgateway v1.8.1.
@@ -77,9 +79,24 @@ private socket directory on durable storage. Increase the signed version
 and restart the authority to change its reader policy. Certificate rotation
 reloads the PEM files for the same SPIFFE identity.
 
+On SPIRE deployments, use this identity block with the workload's own
+registered SPIFFE ID. Mount the local agent socket in the authority or watcher.
+The process acquires its SVID before starting network distribution and follows
+rotations on that socket. The PEM block above is also used by the disposable
+rehearsal.
+
+```json
+{
+  "identity": {
+    "workload_api_socket": "/run/spire/agent.sock",
+    "spiffe_id": "spiffe://example.org/ns/gateway/sa/revocation"
+  }
+}
+```
+
 On the watcher use `--network-config FILE` in place of `--dir`. The file
 contains `host`, `port`, `authority` (the server's exact SPIFFE ID), and
-`identity` with the same three PEM path fields for the watcher's own SVID.
+`identity` for the watcher's own SVID.
 Pass both journal verification keys and the transaction selector as in the
 local drill. The watcher verifies the latest consistent push and pull heads
 independently. Keep any rollback checkpoint outside the authority journal.
@@ -214,6 +231,16 @@ server span beneath that parent and the gateway client span that the
 backend received. The check also confirms that the synthetic request
 header value stays out of the exported spans. The report retains IDs and
 outcomes. The collector and its detailed diagnostic logs are disposable.
+
+The hosted job also rehearses rollback on a test-only deployment. It verifies
+the running `v1.8.0` binary and a successful read, then deploys `v1.8.1` with a
+deliberate authorization regression on the synthetic route. A `403` triggers
+rollback to the previous Deployment revision. The last probe verifies the
+restored binary and backend count, so a canary request that reached the backend
+would fail the rehearsal. To run this locally, pass the previous Linux amd64
+release binary as the fourth argument. The report includes one request timing
+per stage for diagnosis. Matched benchmarks on the eight-vCPU reference rig
+are tracked separately. [Previous upstream release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.0)
 
 | Classification | Pinned upstream evidence and TatarusGate work |
 | --- | --- |

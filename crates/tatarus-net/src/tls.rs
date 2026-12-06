@@ -161,7 +161,7 @@ pub enum HandshakeError {
     NoCertificate,
     /// This workload's own certificate has expired, so it is not presented
     /// and no handshake is attempted.
-    #[error("this workload's own certificate has expired")]
+    #[error("this workload's own certificate has expired or been withdrawn")]
     OwnIdentityExpired,
     /// The peer ended the handshake with a TLS alert.
     #[error("the peer refused the handshake")]
@@ -585,7 +585,7 @@ impl ServerTls {
     pub(crate) fn lapse(&self, peer: &PeerIdentity, vouching: &Vouching) -> Option<Lapse> {
         let now = self.source.clock().now();
         let identity = self.source.current();
-        if now > identity.not_after() {
+        if self.source.is_withdrawn() || now > identity.not_after() {
             return Some(Lapse::OwnCertificate);
         }
         if peer.is_expired_at(now) {

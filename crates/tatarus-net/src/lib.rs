@@ -40,6 +40,7 @@ pub mod peer;
 pub mod server;
 pub mod tls;
 pub mod uds;
+pub mod workload;
 mod x509;
 
 pub use body::{BodyError, empty_response, json_response, read_limited, read_limited_within};

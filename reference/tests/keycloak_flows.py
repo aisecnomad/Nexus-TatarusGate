@@ -23,7 +23,10 @@ from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from tatarusgate import evidence, lab
 from tatarusgate.identity import ACTOR, SERVICE_SUBJECT
 from tatarusgate.oauth import CATALOG_SCOPE
+from tatarusgate.protocol import unique
+from tatarusgate.sessions import EdgeGrant, SessionTrees
 from tests import keycloak_realm as realm
+from tests.keycloak_sessions import session_drill
 from tests.drill import start_listener
 
 
@@ -48,16 +51,17 @@ class Provider:
         self.issuer = issuer
         self.origin = issuer.removesuffix("/realms/tatarus")
         self.tokens = issuer + "/protocol/openid-connect/token"
-        self.opener = build_opener(ProxyHandler({}), HTTPSHandler(context=tls), StopRedirect(),
-                                   HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.service = build_opener(ProxyHandler({}), HTTPSHandler(context=tls), StopRedirect())
+        self.browser = build_opener(ProxyHandler({}), HTTPSHandler(context=tls), StopRedirect(),
+                                    HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.keys = self.document(issuer + "/protocol/openid-connect/certs")["keys"]
 
-    def request(self, url, data=None, *, status=200):
+    def request(self, url, data=None, *, status=200, browser=False):
         if urlsplit(url)[:2] != urlsplit(self.origin)[:2]:
             raise ValueError("unexpected Keycloak origin")
         request = Request(url, None if data is None else urlencode(data).encode("ascii"))
         try:
-            response = self.opener.open(request, timeout=10)
+            response = (self.browser if browser else self.service).open(request, timeout=10)
         except HTTPError as exc:
             response = exc
         with response:
@@ -69,8 +73,10 @@ class Provider:
             return response.headers, body
 
     def document(self, url, data=None):
-        _, body = self.request(url, data)
-        return json.loads(body)
+        headers, body = self.request(url, data)
+        if headers.get_content_type() != "application/json":
+            raise ValueError("unexpected Keycloak response media type")
+        return json.loads(body, object_pairs_hook=unique)
 
     def verify(self, token, audience):
         header = jwt.get_unverified_header(token)
@@ -84,17 +90,26 @@ class Provider:
                           issuer=self.issuer, audience=audience,
                           options={"strict_aud": True, "require": ["iss", "sub", "aud", "iat", "exp", "azp"]})
 
-    def client_credentials(self, private_key):
+    def client_auth(self, client_id, private_key):
         now = int(time.time())
-        assertion = jwt.encode({"iss": realm.JOB_CLIENT, "sub": realm.JOB_CLIENT, "aud": self.tokens,
+        assertion = jwt.encode({"iss": client_id, "sub": client_id, "aud": self.tokens,
                                 "iat": now, "exp": now + 30, "jti": str(uuid.uuid4())},
                                private_key, algorithm="RS256")
-        response = self.document(self.tokens, {
-            "grant_type": "client_credentials", "client_id": realm.JOB_CLIENT, "scope": CATALOG_SCOPE,
-            "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-            "client_assertion": assertion,
-        })
+        return {"client_id": client_id, "client_assertion": assertion,
+                "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"}
+
+    def client_credentials(self, private_key):
+        response = self.document(self.tokens, {"grant_type": "client_credentials", "scope": CATALOG_SCOPE,
+                                               **self.client_auth(realm.JOB_CLIENT, private_key)})
         return response["access_token"]
+
+    def introspect(self, access_token, poll_key):
+        return self.document(self.tokens + "/introspect", {"token": access_token, "token_type_hint": "access_token",
+                                                          **self.client_auth(realm.RESOURCE, poll_key)})
+
+    def logout(self, refresh_token):
+        self.request(self.issuer + "/protocol/openid-connect/logout",
+                     {"client_id": realm.HUMAN_CLIENT, "refresh_token": refresh_token}, status=204)
 
     def login_code(self, password, redirect, nonce, verifier):
         state = secrets.token_urlsafe(48)
@@ -102,7 +117,7 @@ class Provider:
         query = urlencode({"client_id": realm.HUMAN_CLIENT, "response_type": "code", "redirect_uri": redirect,
                            "scope": "openid " + CATALOG_SCOPE, "state": state, "nonce": nonce, "prompt": "login",
                            "code_challenge": challenge, "code_challenge_method": "S256"})
-        _, html = self.request(self.issuer + "/protocol/openid-connect/auth?" + query)
+        _, html = self.request(self.issuer + "/protocol/openid-connect/auth?" + query, browser=True)
         form = LoginForm()
         form.feed(html.decode("utf-8"))
         if len(form.actions) != 1 or not form.actions[0]:
@@ -110,7 +125,7 @@ class Provider:
         action = form.actions[0]
         if urlsplit(action)[:3] != urlsplit(self.issuer + "/login-actions/authenticate")[:3]:
             raise ValueError("unexpected Keycloak login action")
-        headers, _ = self.request(action, {"username": "fixture-user", "password": password}, status=302)
+        headers, _ = self.request(action, {"username": "fixture-user", "password": password}, status=302, browser=True)
         callback = urlsplit(headers["Location"])
         if callback[:3] != urlsplit(redirect)[:3] or callback.fragment:
             raise ValueError("unexpected authorization redirect")
@@ -136,29 +151,34 @@ class Provider:
         if (identity.get("nonce") != nonce or identity["sub"] != realm.HUMAN_ID
                 or identity["azp"] != realm.HUMAN_CLIENT or not response.get("refresh_token")):
             raise ValueError("user sign-in did not produce the registered identity, nonce and refresh token")
-        return response["access_token"]
+        return response["access_token"], response["refresh_token"]
 
 
-def exercise(provider, token, client_id, external_id, subject, rig, gateway):
-    # This in-process fixture issuer receives only the access token from the OAuth client.
+def enrolled(provider, token, client_id, external_id):
     claims = provider.verify(token, realm.RESOURCE)
     if (claims.get("typ") != "Bearer" or claims["azp"] != client_id or claims["sub"] != external_id
             or CATALOG_SCOPE not in claims.get("scope", "").split()):
         raise ValueError("IdP access token does not match the enrolled catalog caller")
-    client = rig / "client"
-    body = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"catalog_lookup","arguments":{"protocol":"MCP"}}}'
+    return claims
+
+
+CATALOG_CALL = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"catalog_lookup","arguments":{"protocol":"MCP"}}}'
+
+
+def exercise(token, mint, client, gateway):
+    body = CATALOG_CALL
     status, refused, _ = lab.post(client, gateway, token, body)
     if status != 401 or refused != {"error": "invalid_token"}:
         raise ValueError("catalog accepted the provider credential directly")
     txn = lab.new_txn()
-    bound = lab.issue(client, txn, subject=subject, expires_at=claims["exp"])
+    bound = mint(txn)
     status, reply, receipt = lab.post(client, gateway, bound, body)
     if status != 200 or reply["result"]["content"][0]["text"] != "Model Context Protocol" or not receipt:
         raise ValueError("bound catalog call failed")
     return txn, receipt
 
 
-def run(archive):
+def run(archive, *, ten_minute_session=False):
     with tempfile.TemporaryDirectory(prefix="tatarus-keycloak-") as directory, ExitStack() as stack:
         root = Path(directory)
         rig = root / "catalog"
@@ -166,16 +186,31 @@ def run(archive):
         command = [sys.executable, "-m", "tatarusgate", "--state", str(rig)]
         backend = start_listener(stack, command + ["backend"])
         gateway = start_listener(stack, command + ["serve", "--backend-port", str(backend)])
-        issuer, tls, job_key, password = stack.enter_context(realm.start(root, archive))
+        issuer, tls, job_key, poll_key, password = stack.enter_context(realm.start(root, archive))
         provider = Provider(issuer, tls)
-        results = {}
-        for name, token, client_id, external_id, subject in (
-                ("two-legged", provider.client_credentials(job_key), realm.JOB_CLIENT, realm.JOB_ID, SERVICE_SUBJECT),
-                ("three-legged", provider.authorization_code(password), realm.HUMAN_CLIENT, realm.HUMAN_ID, lab.SUBJECT)):
-            txn, head = exercise(provider, token, client_id, external_id, subject, rig, gateway)
-            results[txn] = (name, subject)
+        job = provider.client_credentials(job_key)
+        job_claims = enrolled(provider, job, realm.JOB_CLIENT, realm.JOB_ID)
+        user, refresh = provider.authorization_code(password)
+        provider.request(provider.tokens + "/introspect", {"token": user}, status=401)
+        grant = EdgeGrant.verify(user, lambda token: enrolled(provider, token, realm.HUMAN_CLIENT, realm.HUMAN_ID))
         public = load_pem_public_key((rig / "audit.pub").read_bytes())
         db = rig / "node/evidence.db"
+        sessions = SessionTrees(db, time.time)
+        client = rig / "client"
+
+        def mint_job(txn):
+            return lab.issue(client, txn, subject=SERVICE_SUBJECT, expires_at=job_claims["exp"])
+
+        def issue_user(txn, expires):
+            return lab.issue(client, txn, subject=lab.SUBJECT, expires_at=expires)
+
+        def mint_user(txn):
+            sessions.attach(grant, txn)
+            return sessions.mint(grant, txn, issue_user)
+
+        job_txn, _ = exercise(job, mint_job, client, gateway)
+        user_txn, head = exercise(user, mint_user, client, gateway)
+        results = {job_txn: ("two-legged", SERVICE_SUBJECT), user_txn: ("three-legged", lab.SUBJECT)}
         with evidence.transaction(db) as conn:
             count, actual_head = evidence.verify_snapshot(conn, public)
             if count != 8 or actual_head != head:
@@ -188,11 +223,16 @@ def run(archive):
                     raise ValueError(f"{name} did not produce both mints and the final decision")
                 if any(r["actor"] != ACTOR or r["sub"] != subject for r in records):
                     raise ValueError(f"{name} changed the originating subject or current actor")
+        drill = session_drill(rig, gateway, CATALOG_CALL, sessions, grant, user_txn, issue_user,
+                              lambda token: provider.introspect(token, poll_key), lambda: provider.logout(refresh),
+                              lambda: mint_job(job_txn), public, 10 if ten_minute_session else 1)
         print(json.dumps({"provider": "Keycloak", "version": realm.VERSION, "release_sha256": realm.ARCHIVE_SHA256,
-                          "two_legged": "passed", "three_legged": "passed", "verified_receipts": count}))
+                          "two_legged": "passed", "three_legged": "passed", "grant_receipts": count, **drill}))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help="official pinned Keycloak tar.gz")
-    run(parser.parse_args().archive)
+    parser.add_argument("--ten-minute-session", action="store_true", help="observe ten scheduled polling intervals")
+    args = parser.parse_args()
+    run(args.archive, ten_minute_session=args.ten_minute_session)
