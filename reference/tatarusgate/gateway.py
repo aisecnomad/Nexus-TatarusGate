@@ -22,7 +22,7 @@ from .protocol import TOOL, Refusal, admission_pin, read_rpc
 
 
 class Node:
-    def __init__(self, state, backend_port=9444, *, tracing=None):
+    def __init__(self, state, backend_port=9444, *, tracing=None, record_policy_inputs=False):
         self.db = state / "evidence.db"
         self.signer = serialization.load_pem_private_key((state / "audit.key").read_bytes(), None)
         self.issuer = serialization.load_pem_public_key((state / "issuer.pub").read_bytes())
@@ -37,6 +37,7 @@ class Node:
         self.snapshot = Snapshot(state)
         self.pin = self.snapshot.pin
         self.policy = self.snapshot.policy
+        self.record_policy_inputs = record_policy_inputs
         self.bundle = self.snapshot.id
         self.tracing = tracing or Tracing("tatarusgate.gateway")
         self.egress = Egress(state, backend_port, self.snapshot.backend, tracing=self.tracing)
@@ -59,6 +60,7 @@ class Node:
                  "route_reviewers": self.snapshot.reviewers, "pin": self.pin,
                  "mode": "reference", "trace": format_trace_id(span.get_span_context().trace_id)}
         claims = None
+        policy_sample = None
         try:
             if isinstance(identity, Refusal):
                 raise identity
@@ -78,7 +80,12 @@ class Node:
                 event["arguments_mac"] = hmac.new(day_key, rfc8785.dumps(args), hashlib.sha256).hexdigest()
             if admission_pin(TOOL) != self.pin:
                 raise Refusal(403, "tool_pin_mismatch")
-            self.policy.check(claims)
+            decision = self.policy.decision(claims)
+            if self.record_policy_inputs:
+                # Actor and subject are already authenticated fields of this local receipt.
+                policy_sample = {"scopes": claims["scope"].split(), "decision": decision}
+            if decision != "allow":
+                raise Refusal(403, decision)
 
             def mint(backend_method):
                 with evidence.transaction(self.db, write=True) as conn:
@@ -107,6 +114,8 @@ class Node:
             if claims and (claims["exp"] <= time.time() or
                            conn.execute("SELECT 1 FROM revoked WHERE txn=?", (claims["txn"],)).fetchone()):
                 status, reason = 401, "revoked_or_expired"
+            if policy_sample is not None:
+                event["policy_sample"] = policy_sample
             receipt = evidence.append(conn, self.signer, dict(event, status=status, reason=reason))
         if status != 200:
             response = {"error": reason}
@@ -141,8 +150,8 @@ class Handler(ProtectedResourceHandler):
 
 
 class Server(TLSServer):
-    def __init__(self, state, port, backend_port=9444, *, tracing=None):
-        self.node = Node(state, backend_port, tracing=tracing)
+    def __init__(self, state, port, backend_port=9444, *, tracing=None, record_policy_inputs=False):
+        self.node = Node(state, backend_port, tracing=tracing, record_policy_inputs=record_policy_inputs)
         super().__init__(state, port, Handler)
         # The listener and credentials must be ready before existing nodes are fenced.
         try:
