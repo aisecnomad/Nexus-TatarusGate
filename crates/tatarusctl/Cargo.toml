@@ -14,13 +14,18 @@ rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tatarus-canon.workspace = true
+tatarus-core.workspace = true
 tatarus-crypto.workspace = true
+tatarus-net.workspace = true
+tatarus-revocation-api = { path = "../tatarus-revocation-api", version = "0.1.0" }
 tatarus-revocation-state.workspace = true
+tatarus-trust.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+tatarus-devpki.workspace = true
 tempfile.workspace = true
 
 [lints]

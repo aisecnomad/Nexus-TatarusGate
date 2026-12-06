@@ -53,7 +53,7 @@ components:
     level: library
     crates: [tatarus-revocation, tatarus-revocation-state, tatarus-revocation-api]
     note: >-
-      Signed journal, retained checkpoints, freshness ladder and an authenticated pull listener.
+      Signed journal, retained checkpoints, freshness ladder and authenticated pull and push.
       Deployment, continuous drill and global distribution need separate evidence.
   registry:
     level: library
