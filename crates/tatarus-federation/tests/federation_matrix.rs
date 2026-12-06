@@ -588,4 +588,93 @@ fn cloud_sts_adapters_bootstrap_exchange_and_reject_rogue_account_tenant_or_expi
             .unwrap_err(),
         FederationError::MalformedCredential
     );
+
+    // 11. Adversarial: malformed Entra 3-legged `oid` MUST fail closed rather than falling back to `sub`.
+    let bad_oid_token = sign_jwt(
+        &keys.entra,
+        "entra-k1",
+        &json!({
+            "iss": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+            "aud": "api://tatarus-gateway",
+            "tid": "11111111-2222-3333-4444-555555555555",
+            "sub": "clean-subject",
+            "oid": "bad:colon-oid",
+            "sid": "entra-sid-42",
+            "scp": "payments:read",
+            "iat": iat,
+            "exp": exp,
+        }),
+    );
+    assert_eq!(
+        router
+            .bootstrap_exchange(
+                ProviderKind::Entra,
+                AuthFlow::ThreeLegged,
+                &tenant,
+                target_aud(),
+                &bad_oid_token,
+                NOW,
+            )
+            .unwrap_err(),
+        FederationError::MissingClaim
+    );
+
+    // 12. Adversarial: JSON-array JWT header or payload is refused as MalformedCredential.
+    let array_header = serde_json::to_vec(&json!(["aws-k1", "ES256"])).unwrap();
+    let ok_payload = serde_json::to_vec(&json!({
+        "iss": "https://sts.us-east-1.amazonaws.com",
+        "aud": "tatarus-gateway",
+        "account": "123456789012",
+        "arn": "arn:aws:sts::123456789012:assumed-role/TatarusAgentRole/pod-01",
+        "iat": iat,
+        "exp": exp,
+    }))
+    .unwrap();
+    let array_hdr_tok = sign_compact(&array_header, &ok_payload, &keys.aws).unwrap();
+    assert_eq!(
+        router
+            .bootstrap_exchange(
+                ProviderKind::AwsSts,
+                AuthFlow::TwoLegged,
+                &tenant,
+                target_aud(),
+                &array_hdr_tok,
+                NOW,
+            )
+            .unwrap_err(),
+        FederationError::MalformedCredential
+    );
+
+    // 13. Adversarial: GCP percent-encoded or normalized path confusion is refused.
+    for tricky_sub in [
+        "principal://iam.googleapis.com/projects/999000111/locations/global/workloadIdentityPools/tatarus/subject/%2e%2e/other",
+        "principal://iam.googleapis.com/projects/999000111/locations/global/workloadIdentityPools/tatarus/subject/./evil",
+        "principal://iam.googleapis.com/projects/999000111/locations/global/workloadIdentityPools/tatarus//subject/evil",
+    ] {
+        let tok = sign_jwt(
+            &keys.gcp,
+            "gcp-k1",
+            &json!({
+                "iss": "https://sts.googleapis.com",
+                "aud": "tatarus-gateway",
+                "sub": tricky_sub,
+                "iat": iat,
+                "exp": exp,
+            }),
+        );
+        assert_eq!(
+            router
+                .bootstrap_exchange(
+                    ProviderKind::GcpSts,
+                    AuthFlow::TwoLegged,
+                    &tenant,
+                    target_aud(),
+                    &tok,
+                    NOW,
+                )
+                .unwrap_err(),
+            FederationError::TenantMismatch,
+            "expected TenantMismatch for {tricky_sub}"
+        );
+    }
 }

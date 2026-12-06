@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use tatarus_canon::{Limits, parse_as};
+use tatarus_canon::{Limits, Value, from_value, parse};
 use tatarus_core::{Namespace, ResourceUri, ScopeName, UnixMillis};
 use tatarus_crypto::jws::{split_compact, verify_compact_pinned};
 use tatarus_crypto::sha256;
@@ -25,7 +25,11 @@ struct JwtHeader {
 }
 
 fn parse_strict_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, FederationError> {
-    parse_as(bytes, &Limits::DEFAULT).map_err(|_| FederationError::MalformedCredential)
+    let value = parse(bytes, &Limits::DEFAULT).map_err(|_| FederationError::MalformedCredential)?;
+    if !matches!(value, Value::Object(_)) {
+        return Err(FederationError::MalformedCredential);
+    }
+    from_value(&value).map_err(|_| FederationError::MalformedCredential)
 }
 
 fn is_clean_identifier(value: &str) -> bool {
@@ -39,7 +43,13 @@ fn is_clean_segment(value: &str) -> bool {
 }
 
 fn gcp_prefix_matches(sub: &str, prefix: &str) -> bool {
-    if prefix.is_empty() || sub.contains("..") {
+    let sub_path = sub.strip_prefix("principal://").unwrap_or(sub);
+    if prefix.is_empty()
+        || sub.contains("..")
+        || sub.contains("/./")
+        || sub_path.contains("//")
+        || sub.bytes().any(|b| matches!(b, b'%' | b'\\' | b'?' | b'#'))
+    {
         return false;
     }
     if let Some(rest) = sub.strip_prefix(prefix) {
@@ -225,13 +235,20 @@ impl EntraAdapter {
                     .sid
                     .filter(|s| is_clean_identifier(s))
                     .ok_or(FederationError::MissingClaim)?;
-                let principal = claims
-                    .oid
-                    .filter(|s| is_clean_segment(s))
-                    .unwrap_or(claims.sub);
-                if !is_clean_segment(&principal) {
-                    return Err(FederationError::MissingClaim);
-                }
+                let principal = match claims.oid {
+                    Some(oid) => {
+                        if !is_clean_segment(&oid) {
+                            return Err(FederationError::MissingClaim);
+                        }
+                        oid
+                    }
+                    None => {
+                        if !is_clean_segment(&claims.sub) {
+                            return Err(FederationError::MissingClaim);
+                        }
+                        claims.sub
+                    }
+                };
                 let scopes = parse_scope_str(claims.scp.as_deref())?;
                 (
                     format!("entra:user:{}:{principal}", self.config.tenant_id),
