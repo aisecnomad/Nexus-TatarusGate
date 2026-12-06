@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from . import evidence
 from .policy import FLOOR, Policy
-from .protocol import Refusal, digest, parse
+from .protocol import MAX_BODY, Refusal, digest, parse
 from .symbiote import signer_key_id
 
 DOMAIN = b"nexus-tatarusgate/reference-route/v1\x00"
@@ -53,17 +53,18 @@ def verify(envelope, roots, now):
 
 class Snapshot:
     def __init__(self, state):
-        roots = [serialization.load_pem_public_key((state / f"reviewer-{i}.pub").read_bytes())
-                 for i in (1, 2)]
-        envelope = parse((state / "route.json").read_bytes())
-        payload = verify(envelope, roots, time.time())
+        self.roots = tuple(serialization.load_pem_public_key((state / f"reviewer-{i}.pub").read_bytes())
+                           for i in (1, 2))
+        with (state / "route.json").open("rb") as source:
+            envelope = parse(source.read(MAX_BODY + 1))
+        payload = verify(envelope, self.roots, time.time())
         self.id = digest(payload)
         self.policy = Policy(payload["team"])
         self.expires = payload["expires"]
         self.pin = payload["pin"]
         self.backend = payload["backend"]
         self.generation = payload["generation"]
-        self.reviewers = sorted(signer_key_id(key) for key in roots)
+        self.reviewers = sorted(signer_key_id(key) for key in self.roots)
 
     def activate(self, db):
         with evidence.transaction(db, write=True) as conn:
