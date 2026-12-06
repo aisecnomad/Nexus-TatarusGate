@@ -28,7 +28,7 @@ const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// Fixed length of confirmation codes in characters (40 bits).
 pub const CODE_CHARS: usize = 8;
 
-const KEY_DERIVE_SALT: &[u8] = b"tatarusgate/approval-entry-key/v1";
+const KEY_DERIVE_DOMAIN: &[u8] = b"tatarusgate/approval-entry-key/v1";
 const ENTRY_CODE_DOMAIN: &[u8] = b"tatarusgate/approval-entry-code/v1";
 const COMPARE_CODE_DOMAIN: &[u8] = b"tatarusgate/approval-compare-code/v1";
 
@@ -108,8 +108,10 @@ impl EntryCodeKey {
         utc_day: u64,
     ) -> Result<Self, ApprovalError> {
         let day_bytes = utc_day.to_be_bytes();
-        let info = frame_fields(&[tenant.as_str().as_bytes(), &day_bytes]);
-        let derived = hkdf_sha256_secret::<32>(master.expose_secret(), KEY_DERIVE_SALT, &[&info])
+        let context = frame_fields(&[tenant.as_str().as_bytes(), &day_bytes]);
+        let salt = sha256(&context);
+        let info = frame_fields(&[KEY_DERIVE_DOMAIN, &context]);
+        let derived = hkdf_sha256_secret::<32>(master.expose_secret(), salt.as_bytes(), &[&info])
             .map_err(|_| ApprovalError::Crypto)?;
         Ok(Self::from_secret(&derived))
     }
