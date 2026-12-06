@@ -1991,6 +1991,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-federation"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-mcp"
 version = "0.1.0"
 dependencies = [

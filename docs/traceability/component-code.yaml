@@ -32,12 +32,13 @@ components:
       No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries.
   token-service:
     level: primitives
-    crates: [tatarus-trust, tatarus-crypto, tatarus-net]
+    crates: [tatarus-trust, tatarus-crypto, tatarus-net, tatarus-federation]
     elsewhere:
       - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-token] }
     note: >-
-      Held for the ruling on the trust-service language. Signed statements, JWS and mutual TLS exist;
-      delegation tokens and exchange do not on this branch.
+      Held for the ruling on the trust-service language. Signed statements, JWS, mutual TLS, and
+      Entra/Okta/Keycloak/AWS STS/GCP STS federation adapters exist; delegation tokens and exchange
+      do not on this branch.
   approval-verifier:
     level: primitives
     crates: [tatarus-trust, tatarus-crypto]
