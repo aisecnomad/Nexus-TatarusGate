@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 45 of 3,889 requirements have an entry (39 of 2,757 security-critical): 1 full and 44 partial, over 132 named tests.
+Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (28 of 2,757 security-critical): 1 full and 33 partial, over 111 named tests.
 
 ## By section
 
@@ -25,7 +25,7 @@ Branch `claude/confident-mayer-zdjd86`. 45 of 3,889 requirements have an entry (
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
-| Inspection | INS | 248 | 0 | 12 |
+| Inspection | INS | 248 | 0 | 0 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
@@ -38,13 +38,13 @@ Branch `claude/confident-mayer-zdjd86`. 45 of 3,889 requirements have an entry (
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 1 |
+| Roadmap | RMP | 171 | 0 | 2 |
 
 ## The entries
 
 ### PRIN-079: A stale freshness timestamp stops high-impact work
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** At a gateway the state of the enforcement point's revocation copy is a function of the age of its newest timestamp, and the edges are pinned on both sides: 2,499 ms is fresh, 2,500 and 4,999 ms are a warning, 5,000 and 29,999 ms are restricted, 30,000 and 899,999 ms are a sustained partition, 900,000 ms is contained, and a node that has never had a timestamp is unverified. Fresh and warning permit every call. From restricted on, the ladder permits only model routes that read or add, and read-only tools and additive writes of tools whose only class is the internal record, and only on a tree that is already live; once contained it permits only model routes that read and read-only tools of that kind. A call to an agent (a new delegation), a read-only payment tool and a destructive tool are refused. The crate's rule is compared with a second copy of the table, written out separately, over 6 states, 36 targets and a live or new tree (432 cases); a staler state never permits what a fresher one refuses; a target the registry does not know runs only while the copy is fresh or a warning. In the pipeline, a restricted copy refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`, before admission is asked and with the budget untouched, and still forwards a read-only tool of the internal record on a live tree. A call whose token began after the copy went quiet is refused in every state from restricted on, even a harmless read, and so is a user at the edge, who has no tree yet, when the copy is restricted. The state is asked again when the Engine's reply arrives: for every pair of states in which gate 2 lets the call through, and each of the 36 targets the Engine can resolve, the call is forwarded only if the ladder lets the resolved target run in both, and otherwise it is refused as `StaleFreshness` with the Engine's operation closed as not sent; a copy that was a warning at gate 2 and is restricted at dispatch stops a destructive high-impact tool. A copy that now says the tree began after its last heartbeat refuses even a harmless read at dispatch in each state from restricted on (restricted, sustained partition, contained and unverified), although gate 2 let the call through, and forwards it in a fresh copy or a warning. A copy that is fresh at dispatch does not undo a restricted state seen at gate 2. What counts as high-impact is pinned as well: a target that is not a model route and is in a high-impact class, and a target the registry does not know.
 
@@ -84,7 +84,7 @@ Tests:
 
 ### ARCH-259: A node with a stale freshness timestamp refuses high-impact calls
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A gateway whose copy is restricted refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`, with the budget untouched and only the token verifier and the revocation copy asked, while a read-only tool of the internal record on a live tree is forwarded in the same state. The ladder's rows are read one phrase at a time: a read-only payment tool and a call to an agent are refused when restricted, a read-only tool of the internal record runs on a live tree and is refused on a tree that is not live. At a gateway the restricted state begins at 5,000 ms.
 
@@ -98,7 +98,7 @@ Tests:
 
 ### ARCH-261: The staleness limit is 5 seconds on a gateway
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** `Freshness::at_gateway` maps a staleness of 4,999 ms to the warning state and 5,000 ms to the restricted state (and 2,499 ms and 2,500 ms to fresh and warning, the alert of the register's note). The warning state permits every call (each of the 36 targets, on a live tree and on a new one, against a second copy of the table); the restricted state refuses a destructive tool in every high-impact class and a read-only payment tool.
 
@@ -297,7 +297,7 @@ Tests:
 
 ### LIFE-200: A stale freshness timestamp returns 503 with Retry-After
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A call that the node's freshness state does not let run is refused as `StaleFreshness`, a reason of kind outage, so with status 503 and a delay, and nothing is forwarded. At gate 2 this happens before admission is asked, and also when the revocation copy cannot be read at all (asserted as 503). When the Engine allowed a target that the state refuses, the refusal is the same, the reservation is released and the operation the Engine opened is closed as not sent; and a copy that went stale while the Engine worked stops the call at dispatch in the same way.
 
@@ -477,150 +477,6 @@ Tests:
 - `tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current`
 - `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
 
-### INS-003: An inspection verdict can only restrict a decision
-
-Partial; security-critical; components at level library, primitives.
-
-**Shows.** `InspectionAction::restrict` is verified across generated pairs to be monotonic, commutative and idempotent (`Pass < TaintOnly < RequireApproval < Block`), so combining verdicts never weakens an existing restriction. Applying a favourable cloud-guardrail `Pass` verdict to a locally blocked `FastPathResult` leaves the action at `Block`.
-
-**Does not show.** Integration inside a running Engine alongside Cedar policy evaluation: this crate holds no Cedar evaluator and does not demonstrate that the Engine never converts an inspection pass into a permit.
-
-Tests:
-- `tatarus-inspection::property_invariants::inspection_action_restrict_is_monotonic_commutative_and_idempotent`
-- `tatarus-inspection::adversarial_security::fast_path_is_strictly_restrict_only_and_detects_homoglyph_and_tag_smuggling`
-
-### INS-039: Record a keyed digest and the verified zone of every block that passes within a tree
-
-Partial; security-critical; components at level primitives.
-
-**Shows.** `BlockProvenanceTracker` records a keyed HMAC-SHA-256 digest of each normalised block alongside its verified zone across turns, and re-recording the same block under another zone can only move its recorded zone toward `Zone3`.
-
-**Does not show.** Cross-node persistence in Valkey or the tree's `txn` record: the tracker is an in-memory per-tree structure with no backing store or network synchronisation.
-
-Tests:
-- `tatarus-inspection::lib::zones::tests::block_attribution_defaults_to_zone3_on_alteration_or_unknown`
-- `tatarus-inspection::property_invariants::block_tracker_and_arg_index_are_monotonic_toward_distrust`
-
-### INS-041: A block the Engine cannot attribute, or an altered block, is Zone 3
-
-Partial; security-critical; components at level primitives.
-
-**Shows.** A block whose text is altered after recording, or whose digest was never recorded, is attributed to `Zone3` by default. On `SingleUser` and `SharedMutable` workloads the fully-mediated exception does not apply and unattributed blocks remain `Zone3`.
-
-**Does not show.** Model-request message extraction in an HTTP proxy: tests pass raw strings directly to `BlockProvenanceTracker`.
-
-Tests:
-- `tatarus-inspection::adversarial_security::zone_labels_in_content_are_ignored_and_tampered_blocks_drop_to_zone3`
-- `tatarus-inspection::adversarial_security::unattributed_blocks_fail_closed_on_stateful_workloads_and_cap_at_zone2_on_mediated_ephemeral`
-
-### INS-088: Indexed identifiers are held as keyed hashes
-
-Partial; security-critical; components at level primitives.
-
-**Shows.** `ArgZoneIndex` hashes normalised identifiers with HMAC-SHA-256 (`tatarus_crypto::hmac_sha256_fields`) and stores only 32-byte digests in its map, enforces the capacity ceiling by dropping overflowed new entries to unmatched, and blocks trust inheritance for short values, low-entropy scalars and schema/prompt literals.
-
-**Does not show.** Persistence across nodes or automatic extraction of identifiers from arbitrary unstructured tool outputs: callers supply extracted candidate values and their `ValueKind`.
-
-Tests:
-- `tatarus-inspection::lib::zones::tests::arg_zone_index_enforces_normalization_anti_laundering_and_forced_zone3`
-- `tatarus-inspection::adversarial_security::arg_zones_blocks_laundering_via_short_values_padded_scalars_schema_literals_and_overflow`
-
-### INS-107: Strip marker-shaped text from content before marking it
-
-Partial; security-critical; components at level primitives.
-
-**Shows.** `strip_marker_shapes` strips guillemet (`«TG:...»`), ASCII lookalike (`<<TG:...>>`) and datamark (`^TG:...^`) sequences innermost-first to a fixed point, leaving no sentinel prefix in any generated string and removing nested forgery payloads before `spotlight_block` wraps untrusted content.
-
-**Does not show.** Model compliance with the spotlighting instruction or end-to-end prompt rewriting inside a live gateway proxy.
-
-Tests:
-- `tatarus-inspection::lib::spotlight::tests::nested_and_split_marker_forgery_is_stripped_to_fixed_point`
-- `tatarus-inspection::adversarial_security::spotlighting_strips_deeply_nested_and_cross_syntax_marker_forgeries`
-- `tatarus-inspection::property_invariants::strip_marker_shapes_is_idempotent_and_leaves_no_sentinel_prefixes`
-
-### INS-124: Look a window up in the content cache before it goes to a classifier
-
-Partial; security-critical; components at level library.
-
-**Shows.** `WindowCache` keys each entry by tenant, policy bundle digest, pinned detector digest, data zone and SHA-256 of the normalised window; changing any one of those five components causes a cache miss, and entries expire after the 15-minute TTL on the supplied `Clock`.
-
-**Does not show.** A shared distributed cache service (Valkey) or GPU classifier invocation behind the cache: tests exercise the in-memory `WindowCache` and local linear-time scanners.
-
-Tests:
-- `tatarus-inspection::lib::fast_path::tests::window_cache_hits_within_ttl_and_expires_after_15_minutes`
-- `tatarus-inspection::adversarial_security::window_cache_isolates_tenants_policy_digests_pins_and_zones`
-
-### INS-134: A route that carries code execution or financial transactions cannot be fast only
-
-Partial; security-critical; components at level none, primitives.
-
-**Shows.** `RouteInspectionConfig::new` rejects `RouterMode::FastOnly` with `RouterError::FastOnlyForbidden` whenever the route carries `ActionClass::CodeExecution` or `ActionClass::FinancialTransaction`.
-
-**Does not show.** Nothing on the crate contract itself; configuration-file loading and Kubernetes CRD validation live in other components.
-
-Tests:
-- `tatarus-inspection::lib::router::tests::fast_only_is_forbidden_on_code_execution_and_financial_routes`
-
-### INS-153: The auditor is from a different model family from the agent's
-
-Partial; security-critical; components at level library, primitives.
-
-**Shows.** `verify_distinct_model_family` rejects empty or matching model-family names (case- and whitespace-normalised) with `RouterError::SameModelFamily` and accepts distinct families.
-
-**Does not show.** Determining a model's family from a provider's Registry metadata or handling agents that call several model families in one tree (`INS-Q18`).
-
-Tests:
-- `tatarus-inspection::lib::router::tests::distinct_model_family_and_multimodal_rules_fail_closed`
-- `tatarus-inspection::adversarial_security::auditor_contract_rejects_malformed_json_same_family_and_ungrounded_partner_runs`
-
-### INS-179: A redeemed ticket runs the stored request byte for byte
-
-Partial; security-critical; components at level primitives.
-
-**Shows.** `PendingAuditTicket` stores the original canonical request bytes and their SHA-256 digest at mint time; `redeem` takes no replacement body, returns the stored bytes verbatim once after `Aligned` and a passing retry check, and permanently voids the ticket on a retry deny.
-
-**Does not show.** HTTP retry handling in the gateway or persistence of pending tickets across process restarts.
-
-Tests:
-- `tatarus-inspection::lib::router::tests::pending_ticket_binds_exact_bytes_and_voids_on_retry_deny`
-- `tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact`
-
-### INS-186: A high-impact action is never waved through when the deep path is down
-
-Partial; security-critical; components at level primitives.
-
-**Shows.** For a high-impact call, `handle_deep_path_outage` returns `RequireApproval` only when an approver is configured with queue capacity and returns `Block` with `Reason::DependencyUnavailable` (503) otherwise; it never returns `Pass`.
-
-**Does not show.** Actual deep-path RPC fault injection, `Retry-After` HTTP header emission or live Approval Broker queue tracking.
-
-Tests:
-- `tatarus-inspection::lib::router::tests::high_impact_outage_routes_to_approval_or_503_and_never_passes_unaudited`
-- `tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact`
-
-### INS-238: The hold-back window on prose is 512 bytes by default
-
-Partial; security-critical; components at level primitives.
-
-**Shows.** `StreamFilterConfig::default` sets `hold_back_bytes` to 512 bytes; `StreamFilter` holds back up to that window on UTF-8 character boundaries, catches an AWS-format secret split one character per chunk before any prefix byte leaves, and reproduces clean arbitrary UTF-8 verbatim across arbitrary chunk splits.
-
-**Does not show.** SSE/HTTP framing in a gateway proxy or scanning with GPU classifiers inside the hold-back window.
-
-Tests:
-- `tatarus-inspection::lib::streaming::tests::hold_back_catches_secret_split_one_byte_at_a_time`
-- `tatarus-inspection::property_invariants::stream_filter_preserves_clean_utf8_verbatim_across_arbitrary_chunk_boundaries`
-
-### INS-240: Link tracking is on by default and follows Markdown and HTML link state across the window
-
-Partial; security-critical; components at level primitives.
-
-**Shows.** `StreamFilterConfig::default` enables `link_tracking`; `StreamFilter` tracks Markdown inline links/images, reference-style definitions (`[id]: url`) and HTML `href`/`src` attributes across chunk boundaries, blocks disallowed hosts, userinfo host-spoofing and `javascript:` schemes, and allows permitted hosts split mid-hostname across chunks.
-
-**Does not show.** Full CommonMark/HTML5 parsing beyond the tracked link/attribute forms or protocol-level stream reset frames on the wire.
-
-Tests:
-- `tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught`
-- `tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host`
-
 ### SUP-022: Grants carry a version number that only rises
 
 Partial; security-critical; components at level library.
@@ -675,6 +531,18 @@ Tests:
 - `tatarus-wal::suite::e2e::a_write_is_durable_on_a_quorum_and_reaches_every_replica`
 - `tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped`
 - `tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin`
+
+### RMP-015: Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The loopback service authenticates a SPIFFE reader over mutual TLS. That reader resumes a synthetic journal over two bounded pages, verifies the entries and accepts the final freshness heartbeat only against its own pull challenge. The replica recognizes the final kill. A mismatched cursor gets a typed freshness outage, and an unrelated identity from the same trust domain is refused before the service parses its request body.
+
+**Does not show.** Deployment in one cluster, authorization policy delivery, stream distribution or continuous kill timing at a gateway.
+
+Tests:
+- `tatarus-revocation-api::pull::authorized_reader_replays_bounded_signed_pages_and_a_challenge_bound_heartbeat`
+- `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
