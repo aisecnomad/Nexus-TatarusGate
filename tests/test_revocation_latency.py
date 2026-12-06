@@ -79,6 +79,8 @@ class RevocationLatencyTests(unittest.TestCase):
         }
         line = json.dumps(row) + "\n"
         self.assertEqual(drill.load_evidence(io.StringIO(line), 1), [row])
+        with self.assertRaisesRegex(ValueError, "unknown evidence revision"):
+            drill.load_evidence(io.StringIO(line), 1, drill.MTLS_SCHEMA)
         with self.assertRaisesRegex(ValueError, "repeats a drill round"):
             drill.load_evidence(io.StringIO(line * 2), 1)
         row["gateways"][0]["latency_ns"] = 5
