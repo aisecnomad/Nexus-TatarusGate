@@ -156,6 +156,13 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/tools/ci/fetch_agentgateway.sh" "$RUNNER_TEMP/agentgateway"
           python -m tests.verify_agentgateway_discovery "$RUNNER_TEMP/agentgateway"
+      - name: Run both identity flows on the pinned Keycloak release
+        run: |
+          archive="$RUNNER_TEMP/keycloak-26.8.2.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-time 150 --max-filesize 173550645 --retry 2 \
+            --output "$archive" https://github.com/keycloak/keycloak/releases/download/26.8.2/keycloak-26.8.2.tar.gz
+          JAVA_HOME="$JAVA_HOME_21_X64" python -m tests.keycloak_flows "$archive"
       - name: Local drill, exporting a receipt chain
         if: hashFiles('reference/tests/drill.py') != ''
         run: python tests/drill.py "$RUNNER_TEMP/tatarus-reference"

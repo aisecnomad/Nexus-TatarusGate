@@ -608,4 +608,113 @@ fn replayed_window_reset_and_duplicate_consume_events_fail_closed() {
     let reset_t4 = sign_window_reset_event(&authority, key.clone(), t4).unwrap();
     ledger.apply_signed_window_reset(&reset_t4).unwrap();
     assert_eq!(ledger.total_used(&key), 0);
+
+    // A consume event whose timestamp predates the latest reset (t3 < t4) MUST be rejected.
+    let stale_consume = sign_consume_event(&node_a, key.clone(), 50, t3).unwrap();
+    assert_eq!(
+        ledger.apply_signed_consume(&stale_consume),
+        Err(BudgetStateError::StaleOrReplayedEvent)
+    );
+    assert_eq!(ledger.total_used(&key), 0);
+}
+
+#[test]
+fn advisor_malformed_denies_with_policy_error_and_budget_denied_uses_authorize_stage() {
+    let schema = refund_schema();
+    let store = build_policy_store(&schema);
+    let mut engine = DecisionEngine::new(
+        store,
+        BudgetLedger::new(BudgetPolicy {
+            unit_cap: 50,
+            txn_call_cap: DEFAULT_TXN_CALL_CAP,
+            window_secs: 60,
+        }),
+    );
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000077").unwrap();
+
+    // 1. AdvisorFailure::Malformed maps to Deny(PolicyError, Stage::Authorize) — never 503 Outage.
+    let req_adv = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000077",
+        "tenant-a",
+        br#"{"amount_usd": 10.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        true,
+    );
+    let mut malformed_adv = ScriptedAdvisor {
+        next: Err(AdvisorFailure::Malformed),
+    };
+    let out_malformed = engine.evaluate_call(&req_adv, &mut malformed_adv, T0);
+    assert_eq!(out_malformed.record.outcome, RecordedOutcome::Deny);
+    assert!(matches!(
+        out_malformed.decision,
+        EngineDecision::Deny { ref refusal, .. }
+            if refusal.reason == Reason::PolicyError
+                && refusal.stage == tatarus_core::Stage::Authorize
+                && refusal.http_status() == 403
+    ));
+
+    // 2. BudgetDenied emits Stage::Authorize so PEP preserves HTTP 429 + Retry-After.
+    let mut noop = NoOpAdvisor;
+    let req_budget = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000077",
+        "tenant-a",
+        br#"{"amount_usd": 10.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    let out_budget = engine.evaluate_call(&req_budget, &mut noop, T0);
+    assert_eq!(out_budget.record.outcome, RecordedOutcome::BudgetExhausted);
+    assert!(matches!(
+        out_budget.decision,
+        EngineDecision::BudgetDenied { ref refusal, .. }
+            if refusal.reason == Reason::BudgetExhausted
+                && refusal.stage == tatarus_core::Stage::Authorize
+                && refusal.http_status() == 429
+                && refusal.retry_after_secs.is_some()
+    ));
+}
+
+#[test]
+fn budget_reserve_overflow_and_malleable_es256_duplicate_consume_fail_closed() {
+    // 1. u64::MAX unit cap + overflow in reserve must fail closed rather than saturating.
+    let mut ledger = BudgetLedger::new(BudgetPolicy {
+        unit_cap: u64::MAX,
+        txn_call_cap: DEFAULT_TXN_CALL_CAP,
+        window_secs: 60,
+    });
+    let key = BudgetKey {
+        tenant_id: "tenant-overflow".to_owned(),
+        subject: Subject::parse("usr_0000000000000088").unwrap(),
+        pod: None,
+    };
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000088").unwrap();
+    let r1 = ledger
+        .reserve(&key, &txn, u64::MAX - 10, OutageShare::CONNECTED, T0)
+        .unwrap();
+    assert!(matches!(
+        ledger.reserve(&key, &txn, 100, OutageShare::CONNECTED, T0),
+        Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+    ));
+    assert!(ledger.release(r1));
+
+    // 2. Distinct ES256 signatures over the exact same consume payload must dedup to one charge.
+    let es256_node = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    ledger.enroll_node(es256_node.public_key().clone());
+    let evt_a = sign_consume_event(&es256_node, key.clone(), 250, T0).unwrap();
+    let evt_b = sign_consume_event(&es256_node, key.clone(), 250, T0).unwrap();
+    ledger.apply_signed_consume(&evt_a).unwrap();
+    assert_eq!(
+        ledger.apply_signed_consume(&evt_b),
+        Err(BudgetStateError::StaleOrReplayedEvent)
+    );
+    assert_eq!(ledger.total_used(&key), 250);
 }

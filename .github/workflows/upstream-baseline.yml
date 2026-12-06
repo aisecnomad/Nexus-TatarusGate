@@ -1,0 +1,55 @@
+name: Pinned upstream Kubernetes baseline
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/upstream-baseline.yml'
+      - 'examples/upstream_baseline.py'
+      - 'examples/upstream-cluster/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/upstream-baseline.yml'
+      - 'examples/upstream_baseline.py'
+      - 'examples/upstream-cluster/**'
+permissions:
+  contents: read
+concurrency:
+  group: upstream-baseline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  upstream:
+    name: Pinned upstream serves an isolated first-party route
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the pinned upstream and Collector releases
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
+            --output "$RUNNER_TEMP/kind-linux-amd64" \
+            https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
+            --output "$RUNNER_TEMP/agentgateway-linux-amd64" \
+            https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/agentgateway-linux-amd64
+          curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
+            --output "$RUNNER_TEMP/otelcol-linux-amd64.tar.gz" \
+            https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.166.0/otelcol_0.166.0_linux_amd64.tar.gz
+          chmod u+x "$RUNNER_TEMP/kind-linux-amd64"
+      - name: Check runtime identity, authorization, isolation and trace export
+        run: |
+          set -euo pipefail
+          bash examples/upstream-cluster/run.sh \
+            "$RUNNER_TEMP/kind-linux-amd64" "$RUNNER_TEMP/agentgateway-linux-amd64" \
+            "$RUNNER_TEMP/otelcol-linux-amd64.tar.gz" \
+            | tee "$RUNNER_TEMP/upstream-baseline.json"
+      - name: Retain the baseline evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upstream-baseline
+          path: ${{ runner.temp }}/upstream-baseline.json
+          if-no-files-found: error
+          retention-days: 14

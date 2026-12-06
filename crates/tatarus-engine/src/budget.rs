@@ -284,6 +284,7 @@ pub struct BudgetLedger {
     enrolled_nodes: BTreeMap<KeyId, PublicKey>,
     revoked_nodes: BTreeSet<KeyId>,
     seen_consumes: BTreeSet<(UnixMillis, Sha256Digest)>,
+    consume_evicted_before: Option<UnixMillis>,
 }
 
 impl Default for BudgetLedger {
@@ -307,6 +308,7 @@ impl BudgetLedger {
             enrolled_nodes: BTreeMap::new(),
             revoked_nodes: BTreeSet::new(),
             seen_consumes: BTreeSet::new(),
+            consume_evicted_before: None,
         }
     }
 
@@ -402,10 +404,15 @@ impl BudgetLedger {
             policy.window_secs.max(1)
         };
 
-        let projected = ledger
+        let Some(projected) = ledger
             .settled_units
-            .saturating_add(ledger.reserved_units)
-            .saturating_add(estimated_units);
+            .checked_add(ledger.reserved_units)
+            .and_then(|sum| sum.checked_add(estimated_units))
+        else {
+            return Err(BudgetDenyReason::IdentityBudgetExhausted {
+                retry_after_secs: retry_after,
+            });
+        };
         if projected > eff_unit_cap {
             return Err(BudgetDenyReason::IdentityBudgetExhausted {
                 retry_after_secs: retry_after,
@@ -493,7 +500,9 @@ impl BudgetLedger {
     /// non-revoked node (`KEY-101`, `KEY-114`, `THR-176`).
     ///
     /// # Errors
-    /// Returns [`BudgetStateError`] if the signer is unknown, revoked, or the signature fails.
+    /// Returns [`BudgetStateError`] if the signer is unknown or revoked, the
+    /// signature fails, the event predates a window reset or eviction watermark,
+    /// or the signed event was already applied.
     pub fn apply_signed_consume(
         &mut self,
         event: &SignedConsumeEvent,
@@ -508,17 +517,37 @@ impl BudgetLedger {
         pk.verify(&transcript, &event.signature)
             .map_err(|_| BudgetStateError::InvalidSignature)?;
 
+        if self
+            .consume_evicted_before
+            .is_some_and(|wm| event.recorded_at <= wm)
+        {
+            return Err(BudgetStateError::StaleOrReplayedEvent);
+        }
+        if let Some(existing) = self.identities.get(&event.key)
+            && existing
+                .last_reset_at
+                .is_some_and(|reset_at| event.recorded_at < reset_at)
+        {
+            return Err(BudgetStateError::StaleOrReplayedEvent);
+        }
+
+        // Omit raw signature bytes from the dedup digest so ES256 (r, n - s)
+        // malleability twins hash identically and can never double-charge.
         let event_digest = sha256(&frame_fields(&[
             &transcript,
             event.signer_key_id.as_str().as_bytes(),
-            &event.signature,
         ]));
         let replay_key = (event.recorded_at, event_digest);
         if self.seen_consumes.contains(&replay_key) {
             return Err(BudgetStateError::StaleOrReplayedEvent);
         }
         while self.seen_consumes.len() >= MAX_SEEN_CONSUME_EVENTS {
-            self.seen_consumes.pop_first();
+            if let Some((evicted_ts, _)) = self.seen_consumes.pop_first() {
+                self.consume_evicted_before = Some(
+                    self.consume_evicted_before
+                        .map_or(evicted_ts, |prev| prev.max(evicted_ts)),
+                );
+            }
         }
         self.seen_consumes.insert(replay_key);
 

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 47 of 3,889 requirements have an entry (38 of 2,757 security-critical): 1 full and 46 partial, over 116 named tests.
+Branch `claude/confident-mayer-zdjd86`. 48 of 3,889 requirements have an entry (39 of 2,757 security-critical): 1 full and 47 partial, over 118 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 47 of 3,889 requirements have an entry (
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 5 |
+| Roadmap | RMP | 171 | 0 | 6 |
 
 ## The entries
 
@@ -98,7 +98,7 @@ Tests:
 
 ### ARCH-261: The staleness limit is 5 seconds on a gateway
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** `Freshness::at_gateway` maps a staleness of 4,999 ms to the warning state and 5,000 ms to the restricted state (and 2,499 ms and 2,500 ms to fresh and warning, the alert of the register's note). The warning state permits every call (each of the 36 targets, on a live tree and on a new one, against a second copy of the table); the restricted state refuses a destructive tool in every high-impact class and a read-only payment tool.
 
@@ -643,6 +643,18 @@ Partial; security-critical; components at level library, none, primitives.
 
 Tests:
 - `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
+
+### RMP-015: Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The loopback service authenticates a SPIFFE reader over mutual TLS. That reader resumes a synthetic journal over two bounded pages, verifies the entries and accepts the final freshness heartbeat only against its own pull challenge. The replica recognizes the final kill. A mismatched cursor gets a typed freshness outage, and an unrelated identity from the same trust domain is refused before the service parses its request body.
+
+**Does not show.** Deployment in one cluster, authorization policy delivery, stream distribution or continuous kill timing at a gateway.
+
+Tests:
+- `tatarus-revocation-api::pull::authorized_reader_replays_bounded_signed_pages_and_a_challenge_bound_heartbeat`
+- `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 
 ### RMP-048: Phase 2 delivers the Engine with the floor, team rules, the OPA advisor, typed values and errors deny
 

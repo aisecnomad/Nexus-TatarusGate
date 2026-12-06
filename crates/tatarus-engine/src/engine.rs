@@ -340,7 +340,6 @@ impl DecisionEngine {
             Decision::RequireApproval(holds) => {
                 let refusal = Refusal::new(Reason::ApprovalRequired, Stage::Authorize)
                     .with_trace(req.trace_id.clone());
-                let digest = tatarus_crypto::sha256(&tatarus_canon::to_canonical_bytes(&canonical));
                 return EvaluationOutput {
                     decision: EngineDecision::Hold {
                         refusal,
@@ -353,7 +352,7 @@ impl DecisionEngine {
                         action_classes,
                         effect,
                         outcome: RecordedOutcome::Hold,
-                        input_digest: Some(digest),
+                        input_digest: None,
                         policy_eval_micros,
                     },
                 };
@@ -404,7 +403,27 @@ impl DecisionEngine {
                         },
                     };
                 }
-                Err(failure) => {
+                Err(AdvisorFailure::Malformed) => {
+                    // `POL-035` / `PRIN-085`: an unusable/malformed advisor reply is a deny
+                    // with `policy_error` (403), never a 503 outage.
+                    let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
+                        .with_trace(req.trace_id.clone());
+                    return EvaluationOutput {
+                        decision: EngineDecision::Deny {
+                            refusal,
+                            policy_denial: None,
+                        },
+                        record: EngineDecisionRecord {
+                            tenant_id: req.tenant_id.to_owned(),
+                            action_classes,
+                            effect,
+                            outcome: RecordedOutcome::Deny,
+                            input_digest: Some(input_digest),
+                            policy_eval_micros,
+                        },
+                    };
+                }
+                Err(failure @ (AdvisorFailure::Timeout | AdvisorFailure::Unavailable)) => {
                     let refusal = Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
                         .with_trace(req.trace_id.clone())
                         .with_retry_after_secs(1);
@@ -442,7 +461,7 @@ impl DecisionEngine {
                     BudgetDenyReason::IdentityBudgetExhausted { .. } => Reason::BudgetExhausted,
                     BudgetDenyReason::TxnCallCapExhausted { .. } => Reason::CallBudgetExhausted,
                 };
-                let refusal = Refusal::new(reason, Stage::Admit)
+                let refusal = Refusal::new(reason, Stage::Authorize)
                     .with_trace(req.trace_id.clone())
                     .with_retry_after_secs(detail.retry_after_secs());
                 return EvaluationOutput {
