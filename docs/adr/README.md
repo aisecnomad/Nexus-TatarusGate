@@ -31,6 +31,7 @@ that supersedes the old one and link the two.
 | [0018](0018-the-decision-path-is-a-library.md) | The decision path is a library, and proxies call it | Accepted, deviation |
 | [0019](0019-unsupported-tool-members.md) | A tool definition with a member the pin does not cover is refused | Accepted |
 | [0020](0020-rust-workspace-and-lints.md) | One Rust workspace with deny-by-default lints | Accepted; numbered 0001 before the branches met |
+| [0024](0024-resolved-addresses-are-checked-at-connect-time.md) | Resolved addresses are checked at connect time, and the client dials what was checked | Proposed; 0021 to 0023 are on other branches or claimed |
 
 ## ADR-M001 — Language follows the plane
 

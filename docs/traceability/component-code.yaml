@@ -80,7 +80,10 @@ components:
   egress:
     level: primitives
     crates: [tatarus-core, tatarus-net]
-    note: Host and address spelling checks and the bounded HTTP client exist. No egress proxy or policy.
+    note: >-
+      Host spelling checks, the bounded HTTP client and a connect-time address check (the address classes,
+      `EgressPolicy`, `EgressGuard` and `Client::hardened`) exist as a library. Nothing builds a hardened
+      client yet. No hardened fetch client, no egress proxy and no Registry exception.
   cli:
     level: none
     elsewhere:

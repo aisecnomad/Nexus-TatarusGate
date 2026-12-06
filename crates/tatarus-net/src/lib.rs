@@ -19,6 +19,10 @@
 //!   idle or unused, and the end of a connection whose certificates or trust
 //!   bundle no longer vouch for the peer. The client retires pooled
 //!   connections when its own certificate or its trust bundle is replaced.
+//! - [`egress`] decides which addresses a client may connect to, from what a
+//!   name resolves to, and [`Client::hardened`] applies it: a name that
+//!   resolves to loopback, link-local or cloud-metadata space is refused, and
+//!   the connection goes to the address that was checked.
 //! - [`uds`] does the same over a Unix socket, with the kernel's peer
 //!   credentials in place of a certificate.
 //! - [`body`] and [`headers`] are the small pieces every handler needs:
@@ -33,6 +37,7 @@
 
 pub mod body;
 pub mod client;
+pub mod egress;
 pub mod headers;
 pub mod identity;
 pub mod peer;
@@ -45,6 +50,10 @@ pub use body::{BodyError, empty_response, json_response, read_limited, read_limi
 pub use client::{
     Address, AddressError, AfterSendError, Client, ClientError, Destination, InvalidRequest,
     RequestBody, server_identity,
+};
+pub use egress::{
+    AddressClass, EgressError, EgressGuard, EgressPolicy, Refusal, Resolve, Resolved,
+    SystemResolver, classify,
 };
 pub use headers::strip_untrusted_headers;
 pub use identity::{IdentityError, IdentityPart, IdentityPaths, IdentitySource, WorkloadIdentity};

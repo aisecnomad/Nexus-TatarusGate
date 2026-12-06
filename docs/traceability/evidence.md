@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (27 of 2,757 security-critical): 1 full and 32 partial, over 109 named tests.
+Branch `claude/confident-mayer-zdjd86`. 38 of 3,889 requirements have an entry (32 of 2,757 security-critical): 1 full and 37 partial, over 130 named tests.
 
 ## By section
 
@@ -19,12 +19,12 @@ Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 2 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 2 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
-| Request lifecycle | LIFE | 236 | 0 | 15 |
+| Request lifecycle | LIFE | 236 | 0 | 16 |
 | Identity and trust | IDN | 152 | 0 | 0 |
 | Delegation | DEL | 124 | 0 | 2 |
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 7 |
 | Inspection | INS | 248 | 0 | 0 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
@@ -208,6 +208,25 @@ Tests:
 - `tatarus-canon::rfc8785::number_serialisation_samples_from_the_rfc_and_the_reference`
 - `tatarus-canon::rfc8785::members_sort_by_utf16_code_units_as_in_rfc_8785_section_3_2_3`
 - `tatarus-canon::rfc8785::strings_are_escaped_as_in_section_3_2_2_2`
+
+### LIFE-044: Gate 4 verifies the destination address
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A client built with `Client::hardened` refuses to connect when the name of its destination resolves to loopback, to link-local space or to a named cloud-metadata address, written as IPv4, IPv4-mapped, IPv4-translated or NAT64. The error is `ClientError::AddressRefused`, an outcome of nothing sent, and a listener on the port sees no connection: after the call returns, the kernel's accept queue is empty, and a control test shows that the same check counts two connections when two are made. An answer with one permitted address and one refused one, in either order, is refused whole, and the permitted address, on which a listener is waiting, is not dialled. A literal address is checked without any question to the resolver: link-local, the five named metadata endpoints, IPv4-mapped metadata in both spellings, `0.0.0.0`, `::`, multicast and reserved space are each refused with the class they are, under the loosest policy that can be built. A permitted name is resolved once, and the connection goes to the address that was checked, on the port the caller gave and not the one the resolver attached; the request reaches the server. The next connection, which a different pin forces, asks again, and a name that has since moved to the metadata address is refused with nothing sent. The operating system's resolver gives `localhost` as loopback and it is refused. The unguarded `Client::new` still connects to the same loopback address, so the refusal is the guard's.
+
+**Does not show.** Gate 4 and the Engine. No component calls the guard: the Engine's gate 4 and a gateway adapter do not exist, so no call in a request path is refused by it, and `Client::new` still checks nothing. No registered backend is involved: the Registry is not read, and the destination is an `Address` built in the test. What a gate-4 refusal answers, a status and a reason, is LIFE-Q4 and is not defined. DNS is a scripted resolver, and the operating system's for `localhost` alone; no DNS server answers differently over time. A pooled connection is not checked again after it is opened, by design.
+
+Tests:
+- `tatarus-net::loopback::egress::the_bystander_sees_a_connection_that_is_made_and_only_that`
+- `tatarus-net::loopback::egress::a_name_that_resolves_to_loopback_is_refused_and_nothing_connects`
+- `tatarus-net::loopback::egress::a_name_that_resolves_to_the_metadata_address_is_refused_in_every_form`
+- `tatarus-net::loopback::egress::an_answer_with_one_refused_address_is_refused_whole_in_either_order`
+- `tatarus-net::loopback::egress::a_literal_address_is_checked_without_asking_the_resolver`
+- `tatarus-net::loopback::egress::a_permitted_name_is_dialled_at_the_address_that_was_checked_on_the_callers_port`
+- `tatarus-net::loopback::egress::a_name_is_resolved_once_per_connection_and_the_next_connection_is_checked_again`
+- `tatarus-net::loopback::egress::the_system_resolver_gives_localhost_as_loopback_and_it_is_refused`
+- `tatarus-net::loopback::egress::the_plain_client_is_unchanged_and_the_hardened_one_refuses_the_same_destination`
 
 ### LIFE-114: A response that fails gate 8 is withheld
 
@@ -476,6 +495,64 @@ Tests:
 - `tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest`
 - `tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current`
 - `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
+
+### MED-097: The hardened client blocks private, link-local and cloud-metadata addresses
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** The five addresses of the requirement's own check have the classes it implies: 10.0.0.1 and 192.168.1.1 are private, 169.254.1.1 and fe80::1 are link-local, and 169.254.169.254 is a cloud-metadata address. A policy built for a client that calls outside the cluster refuses a private address, in IPv4 and IPv6, and loopback; link-local, metadata, unspecified, multicast and reserved addresses are refused by every policy that can be built (a test states that no constructor permits them, and that the flag saying so is exactly what the constructors do). A list of 130 hand-written known answers, with an address at or beside the edges of every row, is checked to notice every single-row edit of the table that changes what an address is: deleting a row, giving it another class, widening or halving it, moving it one block. A literal link-local or metadata address is refused before any connection and without a resolver call.
+
+**Does not show.** The hardened fetch client: this requirement speaks of URLs that the product fetches, and nothing here has a URL, a fetch feature or the Registry's list of hosts. The gateway's own policy permits private addresses on purpose (backends live there), so a private address is refused only by a policy built without them. Nothing fails a build when a code path opens an outbound connection another way (MED-096). The table's agreement with Python's `ipaddress` over 1.5 million addresses is a separate tool (`tools/differential/egress`), not a test in this list.
+
+Tests:
+- `tatarus-net::lib::egress::tests::known_addresses_have_known_classes`
+- `tatarus-net::lib::egress::tests::every_edit_of_a_table_row_that_changes_an_answer_is_caught_by_a_known_answer`
+- `tatarus-net::lib::egress::tests::no_policy_permits_a_class_that_is_always_refused`
+- `tatarus-net::loopback::egress::a_literal_address_is_checked_without_asking_the_resolver`
+- `tatarus-net::loopback::egress::the_policy_decides_private_and_loopback_and_nothing_else`
+
+### MED-098: The address block covers IPv4 addresses mapped into IPv6
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** An IPv4 address carried in IPv6 has the class of the carried address, for 4,096 random IPv4 addresses in each of the three carriers (IPv4-mapped, IPv4-translated and the NAT64 well-known prefix), and by hand for ::ffff:10.0.0.1 (private), ::ffff:169.254.169.254 (metadata), ::ffff:127.0.0.1, ::ffff:0.0.0.0 and others, including the hexadecimal spelling ::ffff:a9fe:a9fe. A name that resolves to the metadata address in four IPv6 forms is refused with nothing connected, and the literals ::ffff:169.254.169.254, ::ffff:a9fe:a9fe, ::ffff:169.254.1.1 and ::ffff:0.0.0.0 are refused with the carried class and without a resolver call.
+
+**Does not show.** The same as MED-097: no fetch client and no URL, so the requirement's "fetch URLs whose host is" is shown for a host given to `Address::new`. The IPv4-compatible form (`::a.b.c.d`), 6to4 and Teredo are refused as reserved space by prefix and are not decoded, so what they carry is not judged.
+
+Tests:
+- `tatarus-net::lib::egress::tests::an_ipv4_address_carried_in_ipv6_has_its_own_class`
+- `tatarus-net::lib::egress::tests::known_addresses_have_known_classes`
+- `tatarus-net::loopback::egress::a_name_that_resolves_to_the_metadata_address_is_refused_in_every_form`
+- `tatarus-net::loopback::egress::a_literal_address_is_checked_without_asking_the_resolver`
+
+### MED-099: The address block covers address literals in non-canonical forms
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** `Address::new` refuses a host whose last label is a number, in 24 listed spellings (a single decimal number, hex and octal, shortened dotted parts, a name that ends in a number) and in every one of ten spellings of 4,015 addresses, including the special ones, produced by a parser of the `inet_aton` grammar that was written for the test and shares no code with the crate; that parser's reading of eight spellings is the one the operating system's resolver gave in the container that wrote the test. Canonical IPv4 and IPv6 literals are still addresses and are kept in one canonical form, and names that merely contain a number (`10.example.com`, `0xray.example`) are still names. Three of these five tests fail on the code before the change.
+
+**Does not show.** A URL: the crate has no URL parser, so a URL whose authority is written this way is not exercised, only the host string. The resolver was observed on glibc 2.39 alone (other libraries read fewer forms), and the rule refuses a superset on purpose. Unicode digits and IDNA mappings are not shown.
+
+Tests:
+- `tatarus-net::address_spellings::the_reference_parser_agrees_with_the_resolver_on_known_spellings`
+- `tatarus-net::address_spellings::a_number_in_any_spelling_is_not_a_host`
+- `tatarus-net::address_spellings::every_legacy_spelling_of_every_sampled_address_is_refused`
+- `tatarus-net::address_spellings::canonical_literals_are_addresses_and_keep_their_canonical_form`
+- `tatarus-net::address_spellings::real_names_are_still_names`
+
+### MED-101: The hardened client connects to the address it resolved and checked
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** With a resolver that answers a name with the address of a test server the first time and with the metadata address after, the first connection goes to the first answer and the resolver is asked once; the request reaches the server. The connection is made to the socket addresses the guard returned, with the caller's port and not the resolver's, and the guard returns at most 32 addresses in the order given, so the address past the limit is neither dialled nor judged, and one at the limit is judged.
+
+**Does not show.** The requirement's own check names a test DNS server whose answers change over time. A scripted resolver stands in for it, so the operating system's resolver across two queries is not shown, and neither is a name resolved by something other than the `Resolve` the client was given (a proxy, a mesh sidecar). The check that the private address received no connection is by the kernel's accept queue for a listener on loopback.
+
+Tests:
+- `tatarus-net::loopback::egress::a_permitted_name_is_dialled_at_the_address_that_was_checked_on_the_callers_port`
+- `tatarus-net::loopback::egress::a_name_is_resolved_once_per_connection_and_the_next_connection_is_checked_again`
+- `tatarus-net::loopback::egress::what_the_guard_returns_is_cut_at_the_limit_and_carries_the_callers_port`
+- `tatarus-net::loopback::egress::the_guard_refuses_a_metadata_address_at_the_limit_itself`
 
 ### SUP-022: Grants carry a version number that only rises
 

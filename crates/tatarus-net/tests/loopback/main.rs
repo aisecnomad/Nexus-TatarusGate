@@ -13,6 +13,8 @@ mod common;
 #[cfg(test)]
 mod connection_limits;
 #[cfg(test)]
+mod egress;
+#[cfg(test)]
 mod handshake;
 #[cfg(test)]
 mod http_server;

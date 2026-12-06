@@ -5,6 +5,13 @@
 //! terms of the one question a caller must answer afterwards: can the request
 //! have reached the server?
 //!
+//! [`Client::new`] connects to what the name it is given resolves to, which is
+//! right for a peer that is identified by its certificate. A client that calls
+//! a backend named in configuration is built with [`Client::hardened`]: it
+//! resolves the name itself, refuses an address that policy does not permit
+//! (loopback, link-local, cloud metadata and the like; see
+//! [`egress`](crate::egress)), and connects to the very address it checked.
+//!
 //! That question decides what the caller records and whether it may try
 //! again. The architecture specification separates a call that was never sent
 //! (`not_sent`: the caller may retry, reservations are released) from one
@@ -38,6 +45,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 
+use crate::egress::{EgressError, EgressGuard, Refusal};
 use crate::identity::IdentitySource;
 use crate::peer::{PeerIdentity, PeerIdentityError};
 use crate::tls::{
@@ -88,6 +96,13 @@ pub struct Address {
 impl Address {
     /// Builds an address from an IP address or a DNS name, and a port.
     ///
+    /// An IP address is kept in its canonical form, so one address has one
+    /// spelling. A host that is not a canonical IP literal must be a DNS name,
+    /// and a name does not end in a number: `127.1`, `2130706433`,
+    /// `0177.0.0.1` and `0xa9fea9fe` are refused, because the C resolver reads
+    /// each of them as an IPv4 address (the first three loopback, the last the
+    /// cloud metadata address) without asking DNS anything.
+    ///
     /// # Errors
     /// Returns [`AddressError`] when the host is neither, or the port is
     /// zero.
@@ -110,7 +125,7 @@ impl Address {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             });
-        if !well_formed {
+        if !well_formed || ends_in_a_number(host) {
             return Err(AddressError::InvalidHost);
         }
         Ok(Self {
@@ -130,6 +145,25 @@ impl Address {
     pub fn port(&self) -> u16 {
         self.port
     }
+}
+
+/// Whether the last label of `host` is a number: all decimal digits, or `0x`
+/// followed by hexadecimal digits (and nothing, which `inet_aton` reads as
+/// zero).
+///
+/// This is the "ends in a number" test of the WHATWG URL standard, and it is
+/// what separates a name from a spelling of an IPv4 address. A top-level label
+/// is never all digits (RFC 3696, section 2), so no real name is lost, and every
+/// form that `inet_aton` accepts, whatever its radix or its number of parts,
+/// ends in a part that this test calls a number.
+fn ends_in_a_number(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or(host);
+    let decimal = !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit());
+    let hexadecimal = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
+    decimal || hexadecimal
 }
 
 impl From<SocketAddr> for Address {
@@ -204,6 +238,11 @@ pub enum ClientError {
     /// Nothing was sent: no connection to the address could be made.
     #[error("could not connect to the destination")]
     Connect(#[source] io::Error),
+    /// Nothing was sent, and no connection was opened: the destination is, or
+    /// resolved to, an address that the client's egress policy does not
+    /// permit. Only a client built with [`Client::hardened`] gives this.
+    #[error("the destination is, or resolved to, an address that may not be connected to")]
+    AddressRefused(#[source] Refusal),
     /// Nothing was sent: the TLS handshake failed. This includes a server
     /// whose certificate chain does not validate, and a server that refused
     /// this client's certificate.
@@ -237,6 +276,7 @@ impl ClientError {
         match self {
             Self::InvalidRequest(_)
             | Self::Connect(_)
+            | Self::AddressRefused(_)
             | Self::Handshake(_)
             | Self::IdentityMismatch(_)
             | Self::PeerCredentials
@@ -250,6 +290,17 @@ impl ClientError {
     #[must_use]
     pub fn nothing_was_sent(&self) -> bool {
         self.outcome() == Outcome::NotSent
+    }
+
+    fn from_egress(error: EgressError) -> Self {
+        match error {
+            EgressError::Refused(refusal) => Self::AddressRefused(refusal),
+            EgressError::Unresolved(error) => Self::Connect(error),
+            EgressError::NoAddress => Self::Connect(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the host name resolved to no address",
+            )),
+        }
     }
 
     fn from_handshake(error: HandshakeError) -> Self {
@@ -458,6 +509,9 @@ impl Slot {
 
 struct Inner {
     source: Arc<IdentitySource>,
+    /// Where connections may go, if this client checks. `None` is the client
+    /// of [`Client::new`], which connects to whatever its destination names.
+    egress: Option<EgressGuard>,
     pool: Mutex<HashMap<Destination, Slot>>,
     /// The generation the pool was last swept for. Locked before `pool`.
     swept: Mutex<Generation>,
@@ -714,10 +768,32 @@ impl Client {
     /// servers against its current trust bundle.
     #[must_use]
     pub fn new(source: Arc<IdentitySource>) -> Self {
+        Self::build(source, None)
+    }
+
+    /// As [`Client::new`], and every connection is made under `egress`.
+    ///
+    /// A destination that is an IP literal is checked as it is. One that is a
+    /// name is resolved once, by the guard; every address of the answer is
+    /// checked; and the connection is opened to the addresses that were
+    /// checked, never to a second resolution of the name. A destination that
+    /// is refused gives [`ClientError::AddressRefused`] and no connection is
+    /// opened. See [`egress`](crate::egress) for what is refused and what is
+    /// not covered.
+    ///
+    /// A connection already in the pool is not checked again: it was checked
+    /// when it was made.
+    #[must_use]
+    pub fn hardened(source: Arc<IdentitySource>, egress: EgressGuard) -> Self {
+        Self::build(source, Some(egress))
+    }
+
+    fn build(source: Arc<IdentitySource>, egress: Option<EgressGuard>) -> Self {
         let swept = Mutex::new(Generation::of(&source));
         Self {
             inner: Arc::new(Inner {
                 source,
+                egress,
                 pool: Mutex::new(HashMap::new()),
                 swept,
             }),
@@ -819,9 +895,19 @@ impl Client {
         } = Generation::of(source);
         let address = &destination.address;
         let setup = async {
-            let tcp = TcpStream::connect((address.host(), address.port()))
-                .await
-                .map_err(ClientError::Connect)?;
+            let tcp = match &self.inner.egress {
+                None => TcpStream::connect((address.host(), address.port())).await,
+                Some(guard) => {
+                    // The addresses that were checked are the addresses that
+                    // are dialled: nothing resolves the name a second time.
+                    let checked = guard
+                        .resolve_checked(address)
+                        .await
+                        .map_err(ClientError::from_egress)?;
+                    TcpStream::connect(checked.as_slice()).await
+                }
+            }
+            .map_err(ClientError::Connect)?;
             if let Err(error) = tcp.set_nodelay(true) {
                 tracing::debug!(%error, "could not disable Nagle's algorithm");
             }
