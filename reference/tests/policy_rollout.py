@@ -14,7 +14,7 @@ import rfc8785
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from tatarusgate import evidence, lab
+from tatarusgate import evidence, lab, shadow
 from tatarusgate.canary import ProbeNode
 from tatarusgate.config import Snapshot, sign
 from tatarusgate.policy import Policy
@@ -101,13 +101,22 @@ def run(stable, team_policy=None):
         cmd = [sys.executable, "-m", "tatarusgate", "--state"]
         backend = start_listener(stack, [*cmd, str(stable), "backend"])
 
-        def serve(root, listeners=stack):
-            return start_listener(listeners, [*cmd, str(root), "serve", "--backend-port", str(backend)])
+        def serve(root, listeners=stack, *, record_policy_inputs=False):
+            command = [*cmd, str(root), "serve", "--backend-port", str(backend)]
+            if record_policy_inputs:
+                command.append("--record-policy-inputs")
+            return start_listener(listeners, command)
 
-        stable_v1, canary_v1 = serve(stable), serve(canary)
+        stable_v1, canary_v1 = serve(stable), serve(canary, record_policy_inputs=True)
         require_decision(stable_node, stable_v1, original, "stable-baseline", (200, "allow"))
         baseline_health = canary_node.window(canary_v1, original, "canary-baseline")
         require_healthy(baseline_health, "baseline canary")
+
+        changes = []
+        comparison = shadow.compare(canary, candidate_bundle, canary_node.key, canary_node.head, changes.append)
+        if comparison["evaluated"] != len(CATALOG) or comparison["unrecorded"]:
+            raise ValueError("shadow replay did not cover the baseline canary requests")
+        comparison["changes"] = changes
 
         install(canary, candidate_bundle)
         canary_v2 = serve(canary)
@@ -162,7 +171,8 @@ def run(stable, team_policy=None):
                 require_decision(stable_node, stable_v1, original, "fenced-stable", (503, "stale_configuration"))
                 if (stable / "node" / "route.json").read_bytes() != bundle:
                     raise ValueError("stable did not receive the qualified envelope")
-            return dict(result, baseline=generation, baseline_health=baseline_health, candidate_health=candidate_health,
+            return dict(result, baseline=generation, baseline_health=baseline_health, shadow=comparison,
+                        candidate_health=candidate_health,
                         published_generation=chosen["generation"], published_digest=digest(chosen),
                         stable=stable_node.export())
         except Exception as error:

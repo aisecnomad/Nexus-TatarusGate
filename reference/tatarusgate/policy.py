@@ -39,3 +39,11 @@ class Policy:
                 raise Refusal(403, "policy_error")
             if not allowed:
                 raise Refusal(403, layer + "_deny")
+
+    def decision(self, claims):
+        """Return the Cedar-stage outcome used for live enforcement and replay."""
+        try:
+            self.check(claims)
+        except Refusal as denied:
+            return denied.reason
+        return "allow"
