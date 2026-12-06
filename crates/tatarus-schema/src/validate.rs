@@ -1,12 +1,13 @@
 //! Validating an instance against a compiled schema.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 
-use tatarus_canon::{Limits as CanonLimits, Number, Object, Value, to_canonical_string};
+use tatarus_canon::{Limits as CanonLimits, Number, Object, Value};
 
 use crate::error::{Keyword, Violation, Violations};
-use crate::model::{CompiledSchema, Node, NodeId, Rules};
+use crate::model::{CompiledSchema, Node, NodeId, Rules, hash_value_counted};
 use crate::text::{MAX_POINTER_BYTES, Seg, fold_key, pointer};
 
 /// Checks `instance` against the schema.
@@ -101,6 +102,13 @@ fn run_with(
         };
         return (Err(violations), none);
     };
+    let step_limit = limit.unwrap_or_else(|| {
+        schema
+            .max_errors
+            .saturating_add(1)
+            .saturating_mul(schema.nodes.len())
+            .saturating_mul(values)
+    });
     let mut run = Run {
         schema,
         violations: Vec::new(),
@@ -111,13 +119,11 @@ fn run_with(
         steps: 0,
         // The bound of the documentation of `validate`. It is a theorem while
         // the memory of verdicts has room, and a limit once it has not.
-        limit: limit.unwrap_or_else(|| {
-            schema
-                .max_errors
-                .saturating_add(1)
-                .saturating_mul(schema.nodes.len())
-                .saturating_mul(values)
-        }),
+        limit: step_limit,
+        value_work: 0,
+        value_work_limit: limit
+            .map_or(MAX_VALUE_WORK, |l| l.saturating_mul(64).min(MAX_VALUE_WORK)),
+        unique_hasher: RandomState::new(),
     };
     let valid = run.check(CompiledSchema::ROOT, instance);
     let effort = Effort {
@@ -176,6 +182,11 @@ fn count_values(instance: &Value) -> Option<usize> {
 /// bytes, so this is about 30 MiB.
 const MEMO_CAPACITY: usize = 1 << 20;
 
+/// Maximum cumulative JSON nodes inspected across `uniqueItems`, `enum`, and
+/// `const` comparisons in one validation run. Prevents quadratic deep-value
+/// DoS when `uniqueItems` or large `enum`s are nested across deep instances.
+const MAX_VALUE_WORK: usize = 2_000_000;
+
 struct Run<'s, 'i> {
     schema: &'s CompiledSchema,
     violations: Vec<Violation>,
@@ -192,6 +203,12 @@ struct Run<'s, 'i> {
     steps: usize,
     /// The most evaluations of a subschema against a value that one run makes.
     limit: usize,
+    /// Cumulative value nodes hashed or compared by `uniqueItems`, `enum`, and `const`.
+    value_work: usize,
+    /// Ceiling for `value_work`.
+    value_work_limit: usize,
+    /// Per-run randomized hasher for `uniqueItems` deduplication.
+    unique_hasher: RandomState,
 }
 
 impl<'s, 'i> Run<'s, 'i> {
@@ -220,6 +237,17 @@ impl<'s, 'i> Run<'s, 'i> {
             keyword: Keyword::WorkLimit,
         });
         self.stopped = true;
+    }
+
+    /// Charges deep-value hashing/comparison work against `value_work_limit`.
+    /// Returns `false` after calling `give_up()` when the budget is exceeded.
+    fn charge_value_work(&mut self, nodes: usize) -> bool {
+        self.value_work = self.value_work.saturating_add(nodes);
+        if self.value_work > self.value_work_limit {
+            self.give_up();
+            return false;
+        }
+        true
     }
 
     /// Whether the rest of the subschema need not be evaluated: a verdict is
@@ -280,20 +308,28 @@ impl<'s, 'i> Run<'s, 'i> {
                 return false;
             }
         }
-        if let Some(members) = &rules.enumeration
-            && !members.iter().any(|member| member == value)
-        {
-            ok = false;
-            if self.fail(Keyword::Enum) {
+        if let Some(members) = &rules.enumeration {
+            let matched = self.check_enum(rules.enum_index.as_ref(), members, value);
+            if self.stopped {
                 return false;
             }
+            if !matched {
+                ok = false;
+                if self.fail(Keyword::Enum) {
+                    return false;
+                }
+            }
         }
-        if let Some(constant) = &rules.constant
-            && constant != value
-        {
-            ok = false;
-            if self.fail(Keyword::Const) {
+        if let Some(constant) = &rules.constant {
+            let matched = self.check_const(constant, value);
+            if self.stopped {
                 return false;
+            }
+            if !matched {
+                ok = false;
+                if self.fail(Keyword::Const) {
+                    return false;
+                }
             }
         }
         ok
@@ -382,10 +418,16 @@ impl<'s, 'i> Run<'s, 'i> {
                 return false;
             }
         }
-        if rules.unique_items && has_duplicates(items) {
-            ok = false;
-            if self.fail(Keyword::UniqueItems) {
+        if rules.unique_items {
+            let duplicate = self.has_duplicates(items);
+            if self.stopped {
                 return false;
+            }
+            if duplicate {
+                ok = false;
+                if self.fail(Keyword::UniqueItems) {
+                    return false;
+                }
             }
         }
         let prefix = &rules.prefix_items;
@@ -610,15 +652,71 @@ fn is_multiple(number: Number, divisor: Number) -> bool {
     }
 }
 
-/// Whether two elements are equal. Equal values have equal canonical forms
-/// and different values have different ones (`tatarus_canon::Value`), which
-/// is the equality the standard asks for: `1` and `1.0` are equal, and the
-/// order of members does not matter.
-fn has_duplicates(items: &[Value]) -> bool {
-    let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
-    items
-        .iter()
-        .any(|item| !seen.insert(to_canonical_string(item)))
+/// Out-of-line deep-value checks (`enum`, `const`, `uniqueItems`) so their
+/// local hash tables and scratch state never inflate the recursive `check`
+/// stack frame on small debug-build stacks.
+impl Run<'_, '_> {
+    #[inline(never)]
+    fn check_enum(
+        &mut self,
+        index: Option<&crate::model::EnumIndex>,
+        members: &[Value],
+        value: &Value,
+    ) -> bool {
+        if let Some(index) = index {
+            let (h, nodes) = hash_value_counted(index.hasher(), value);
+            if !self.charge_value_work(nodes) {
+                return false;
+            }
+            if let Some(bucket) = index.bucket(h) {
+                for &member_idx in bucket {
+                    if !self.charge_value_work(nodes) {
+                        return false;
+                    }
+                    if members
+                        .get(member_idx)
+                        .is_some_and(|member| member == value)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        } else {
+            members.iter().any(|member| member == value)
+        }
+    }
+
+    #[inline(never)]
+    fn check_const(&mut self, constant: &Value, value: &Value) -> bool {
+        let (_, nodes) = hash_value_counted(&self.unique_hasher, value);
+        if !self.charge_value_work(nodes) {
+            return false;
+        }
+        constant == value
+    }
+
+    #[inline(never)]
+    fn has_duplicates(&mut self, items: &[Value]) -> bool {
+        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let (h, nodes) = hash_value_counted(&self.unique_hasher, item);
+            if !self.charge_value_work(nodes) {
+                return false;
+            }
+            let bucket = buckets.entry(h).or_default();
+            for &prev_idx in bucket.iter() {
+                if !self.charge_value_work(nodes) {
+                    return false;
+                }
+                if items.get(prev_idx).is_some_and(|prev| prev == item) {
+                    return true;
+                }
+            }
+            bucket.push(idx);
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -799,5 +897,79 @@ mod tests {
         let violations = validate(&schema, &instance(json!("ab"))).unwrap_err();
         assert_eq!(violations.len(), 1);
         assert_eq!(violations.as_slice()[0].keyword, Keyword::Not);
+    }
+
+    #[test]
+    fn large_enum_and_unique_items_enforce_json_equality_and_bounded_work() {
+        // Large enum of structured objects + numbers: O(1) indexed lookup must
+        // preserve JSON Schema equality (1 == 1.0, key order invariant) and
+        // refuse non-members without linear O(|enum| * N) scans.
+        let members: Vec<Json> = (0..500)
+            .map(|i| json!({"id": i, "meta": {"tag": format!("t{i}"), "n": 1}}))
+            .collect();
+        let schema = compiled(&json!({
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "enum": members }
+        }));
+        let valid_items: Vec<Json> = (0..250)
+            .map(|i| json!({"meta": {"n": 1.0, "tag": format!("t{i}")}, "id": i}))
+            .collect();
+        assert!(validate(&schema, &instance(json!(valid_items))).is_ok());
+
+        // Equivalent object with reordered keys and 1.0 vs 1 must trigger UniqueItems.
+        let dup_items = json!([
+            {"id": 7, "meta": {"tag": "t7", "n": 1}},
+            {"meta": {"n": 1.0, "tag": "t7"}, "id": 7}
+        ]);
+        let err = validate(&schema, &instance(dup_items)).unwrap_err();
+        assert_eq!(err.as_slice()[0].keyword, Keyword::UniqueItems);
+
+        // Exceeding the deep-value work budget on uniqueItems fails closed with WorkLimit.
+        let nested_schema = compiled(&json!({
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "type": "array", "uniqueItems": true }
+        }));
+        let big: Vec<Json> = (0..30)
+            .map(|i| json!((0..30).map(|j| i * 30 + j).collect::<Vec<_>>()))
+            .collect();
+        let (res, _) = run_with(&nested_schema, &instance(json!(big)), Some(4));
+        let err = res.unwrap_err();
+        assert!(
+            err.as_slice()
+                .iter()
+                .any(|v| v.keyword == Keyword::WorkLimit),
+            "expected WorkLimit, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn deep_combined_schema_and_instance_nesting_fits_in_small_debug_stack() {
+        // Build a 10-step `$ref`/`allOf` chain that recurses into `items` on a
+        // 40-deep nested array (~400 combined recursive calls) with `uniqueItems`
+        // enabled, running on a 2 MiB worker stack in an unoptimized debug build.
+        let mut defs = Map::new();
+        for level in 0..10 {
+            let next = if level == 9 {
+                json!({ "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/c0" } })
+            } else {
+                json!({ "allOf": [{ "$ref": format!("#/$defs/c{}", level + 1) }] })
+            };
+            defs.insert(format!("c{level}"), next);
+        }
+        let schema = compiled(&json!({ "$defs": defs, "$ref": "#/$defs/c0" }));
+
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let mut deep = json!([]);
+                for _ in 0..40 {
+                    deep = json!([deep]);
+                }
+                validate(&schema, &instance(deep)).is_ok()
+            })
+            .unwrap();
+        assert!(handle.join().unwrap());
     }
 }
