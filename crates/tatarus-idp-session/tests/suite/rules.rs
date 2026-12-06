@@ -270,3 +270,86 @@ fn every_failure_has_a_stable_name() {
         ]
     );
 }
+
+#[test]
+fn an_answer_of_exactly_the_limit_is_read_and_one_byte_more_is_not() {
+    use tatarus_idp_session::{Expectation, MAX_ANSWER_LEN, judge};
+    assert_eq!(MAX_ANSWER_LEN, 16_384);
+    let expect = Expectation::new(IDP, SUBJECT, CLIENT).unwrap();
+    let padded = |len: usize| {
+        let bare = r#"{"active":true,"pad":""}"#;
+        let body = format!(
+            r#"{{"active":true,"pad":"{}"}}"#,
+            "p".repeat(len - bare.len())
+        );
+        assert_eq!(body.len(), len);
+        reply(200, &body)
+    };
+    assert_eq!(
+        judge(&padded(MAX_ANSWER_LEN), &expect, at(1)),
+        Answer::Active
+    );
+    assert_eq!(
+        judge(&padded(MAX_ANSWER_LEN + 1), &expect, at(1)),
+        Answer::Failed(CheckFailure::Malformed)
+    );
+}
+
+#[test]
+fn what_is_printed_and_returned_is_what_was_given() {
+    use tatarus_idp_session::Expectation;
+    let expect = Expectation::new(IDP, SUBJECT, CLIENT).unwrap();
+    assert_eq!(expect.issuer(), IDP);
+    assert_eq!(expect.client_id(), CLIENT);
+    let text = format!("{expect:?}");
+    assert!(text.contains(IDP) && text.contains(CLIENT), "{text}");
+    assert!(!text.contains(SUBJECT), "{text}");
+
+    let text = format!("{:?}", reply(503, r#"{"username":"jane"}"#));
+    assert!(
+        text.contains("503") && text.contains("application/json"),
+        "{text}"
+    );
+    assert!(!text.contains("jane"), "{text}");
+
+    let key = SessionKey::parse("sid-42").unwrap();
+    assert_eq!(key.as_str(), "sid-42");
+
+    let ending = tatarus_idp_session::TreeEnding {
+        tenant: tatarus_core::Namespace::parse("acme").unwrap(),
+        user: tatarus_core::UserHandle::from_bytes([0x22; 8]),
+        issuer: tatarus_idp_events::IssuerName::parse("okta-prod").unwrap(),
+        trees: vec![txn(1), txn(2)],
+    };
+    let text = format!("{ending:?}");
+    for part in ["acme", "usr_2222222222222222", "okta-prod", "trees: 2"] {
+        assert!(text.contains(part), "{text} lacks {part}");
+    }
+}
+
+#[test]
+fn a_sink_lent_by_reference_or_shared_reports_its_failure() {
+    use std::sync::Arc;
+    let policy = polled();
+    for shared in [false, true] {
+        let ends = Arc::new(Ends::default());
+        let mut s = session(Duration::from_secs(3600));
+        s.start_tree(txn(1), T0, &policy).unwrap();
+        s.record(Answer::Inactive, at(1));
+        ends.down.store(true, Ordering::SeqCst);
+        let pending = if shared {
+            retry_ending(&mut s, &ends.clone())
+        } else {
+            retry_ending(&mut s, &&*ends)
+        };
+        assert!(pending, "a failed write must stay pending");
+        ends.down.store(false, Ordering::SeqCst);
+        let pending = if shared {
+            retry_ending(&mut s, &ends.clone())
+        } else {
+            retry_ending(&mut s, &&*ends)
+        };
+        assert!(!pending);
+        assert_eq!(ends.trees(), [txn(1)]);
+    }
+}
