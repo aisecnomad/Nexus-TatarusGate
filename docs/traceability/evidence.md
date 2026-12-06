@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 108 of 3,889 requirements have an entry (97 of 2,757 security-critical): 1 full and 107 partial, over 251 named tests.
+Branch `claude/confident-mayer-zdjd86`. 111 of 3,889 requirements have an entry (100 of 2,757 security-critical): 1 full and 110 partial, over 254 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 108 of 3,889 requirements have an entry 
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 9 |
+| Roadmap | RMP | 171 | 0 | 12 |
 
 ## The entries
 
@@ -1472,6 +1472,28 @@ Tests:
 - `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
 - `tatarus-state-store::property_invariants::every_superseded_epoch_is_permanently_fenced`
 
+### RMP-039: Phase 1 delivers node-signed security state and per-node keys
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Two distinct nodes hold distinct certified Ed25519 keys under pinned TrustRoots; TreeSecurityState signed by Node A verifies under Node A's key/identity and fails under Node B's identity or with a swapped chain, and Node A cannot sign state claiming Node B's identity.
+
+**Does not show.** Live gateway deployment persisting signed node state across cluster replicas or KMS/HSM-backed root custody.
+
+Tests:
+- `tatarus-node-state::node_state_and_compromise::per_node_signed_state_verifies_under_own_key_and_fails_cross_node_and_tamper_checks`
+
+### RMP-040: Phase 1 delivers authenticated time and the freshness ladder
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** AuthenticatedTimeGuard refuses unauthenticated NTP samples and clock skew above 2 s, verifies DSSE-signed FreshnessStatement envelopes under RootKeyClass::Freshness, fails closed on clock rollback, and steps down the Freshness ladder (Fresh -> Warning -> Restricted -> SustainedPartition -> Contained) when statements are withheld, stopping high-impact and destructive operations first.
+
+**Does not show.** A live RFC 8915 NTS daemon on cluster hosts or continuous multi-node freshness measurement in production.
+
+Tests:
+- `tatarus-node-state::node_state_and_compromise::authenticated_time_refuses_unauthenticated_and_skewed_sources_and_steps_down_freshness_ladder`
+
 ### RMP-041: Phase 1 runs PostgreSQL in three zones
 
 Partial; not security-critical; components at level library, none.
@@ -1494,6 +1516,17 @@ Partial; security-critical; components at level library, none.
 
 Tests:
 - `tatarus-state-store::state_store_security::enforces_three_zone_postgres_day_zero_encryption_and_valkey_separation`
+
+### RMP-046: Phase 1 exit: a compromised node's key is revoked, its trees re-signed and the time published
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** execute_compromise_resign_drill revokes a compromised node key in NodeKeyRevocationList, proves all 25 pre-revocation tree states (and any newly forged state under the revoked key) are rejected with KeyRevoked, re-signs all 25 active trees under a fresh certified node key at key_epoch + 1, verifies all 25 under the replacement key, and records monotonic elapsed_micros in ResignDrillReport.
+
+**Does not show.** A live Phase 1 production cluster compromise drill with published operational exit timings.
+
+Tests:
+- `tatarus-node-state::node_state_and_compromise::compromised_node_key_revocation_rejects_old_state_resigns_active_trees_and_records_duration`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
