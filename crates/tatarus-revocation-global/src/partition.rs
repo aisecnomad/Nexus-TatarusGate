@@ -42,6 +42,15 @@ pub enum PartitionModeError {
     /// Review record was not found.
     #[error("partition review record not found")]
     UnknownIncident,
+    /// An incident ID was already activated and cannot be overwritten (`OPS-121`).
+    #[error("partition incident ID already exists and cannot be overwritten")]
+    DuplicateIncident,
+    /// Incident commander and security reviewer must be distinct people (`OPS-121`).
+    #[error("incident commander and security reviewer must be distinct identities")]
+    SelfReviewDisallowed,
+    /// Post-incident review was already recorded and is immutable (`OPS-121`).
+    #[error("partition post-use review has already been recorded")]
+    ReviewAlreadyRecorded,
 }
 
 /// Partition-mode declaration signed by two distinct authorized operators (`OBS-161`).
@@ -188,6 +197,10 @@ impl PartitionModeController {
             });
         }
 
+        if self.review_log.contains_key(&declaration.incident_id) {
+            return Err(PartitionModeError::DuplicateIncident);
+        }
+
         let record = PartitionReviewRecord {
             incident_id: declaration.incident_id.clone(),
             cluster_id: declaration.cluster_id.clone(),
@@ -204,27 +217,35 @@ impl PartitionModeController {
         Ok(())
     }
 
-    /// Returns `true` if `cluster_id` is currently inside an unexpired partition-mode window.
+    /// Returns `true` if `cluster_id` is currently inside an active, unexpired
+    /// partition-mode window (`declared_at <= now < expires_at`).
     #[must_use]
     pub fn is_in_partition_mode(&self, cluster_id: &str, now: UnixMillis) -> bool {
         self.active_partitions
             .get(cluster_id)
-            .is_some_and(|d| now.0 < d.expires_at.0)
+            .is_some_and(|d| now.0 >= d.declared_at.0 && now.0 < d.expires_at.0)
     }
 
     /// Records incident commander + security post-use review sign-off (`OPS-121`).
     ///
     /// # Errors
-    /// Returns [`PartitionModeError::UnknownIncident`] if `incident_id` was never activated.
+    /// Returns [`PartitionModeError`] if `incident_id` was never activated,
+    /// `incident_commander == security_reviewer`, or the review was already recorded.
     pub fn record_post_use_review(
         &mut self,
         incident_id: &str,
         incident_commander: PersonId,
         security_reviewer: PersonId,
     ) -> Result<&PartitionReviewRecord, PartitionModeError> {
+        if incident_commander == security_reviewer {
+            return Err(PartitionModeError::SelfReviewDisallowed);
+        }
         let Some(rec) = self.review_log.get_mut(incident_id) else {
             return Err(PartitionModeError::UnknownIncident);
         };
+        if rec.is_review_complete() {
+            return Err(PartitionModeError::ReviewAlreadyRecorded);
+        }
         rec.incident_commander_reviewed = Some(incident_commander);
         rec.security_reviewed = Some(security_reviewer);
         Ok(rec)

@@ -34,6 +34,16 @@ This drill measures a single host's reference revocation gate with disposable ke
 
 The gateway freshness ladder and revocation view live in `tatarus-revocation` and are used by the enforcement hook. The journal, replica and receipt spool live in `tatarus-revocation-state`, with the operator CLI in `tatarusctl`. The journal uses the workspace's `tatarus-crypto` and `tatarus-canon` crates. The CLI accepts the existing raw Ed25519 key files. Regression tests verify legacy receipts and replay and extend a revocation journal from PR #8's local binary against its retained checkpoint.
 
+The `tatarus-revocation-api` library serves `POST /v1/revocations/pull` over TLS
+1.3 with SPIFFE peer authentication. The service accepts the deployment's
+verified reader allowlist and checks it before parsing a request. Each page
+has at most 64 signed journal records. Only the final page carries a
+freshness heartbeat bound to the reader's challenge. The local Unix
+protocol uses the same page builder. The network integration tests replay
+the records against separate entry and freshness pins and verify reader
+authorization and cursor refusal. Wiring the network listener into the
+deployed authority and running the live push and kill drills remain open.
+
 ## Implemented controls and evidence
 
 | Control | Implementation | Verification |
@@ -108,6 +118,39 @@ gh release download v1.8.1 --repo agentgateway/agentgateway \
 chmod u+x /tmp/tatarus-baseline/agentgateway-linux-amd64
 python3 examples/upstream_baseline.py /tmp/tatarus-baseline/agentgateway-linux-amd64
 ```
+
+The [Kubernetes baseline](../examples/upstream-cluster/) runs the same executable in
+a disposable kind cluster with a control plane and two workers. It verifies the
+packaged binary before launch and reads the running process's SHA-256 from its
+node. The probe checks the permitted first-party read, the missing-header
+refusal, the backend's request count and the client's inability to connect
+directly to the backend. The workload namespace uses restricted admission and
+allows only the client-to-gateway and gateway-to-backend connections.
+
+```bash
+gh release download v0.33.0 --repo kubernetes-sigs/kind \
+  --pattern kind-linux-amd64 --dir /tmp/tatarus-baseline
+chmod u+x /tmp/tatarus-baseline/kind-linux-amd64
+bash examples/upstream-cluster/run.sh \
+  /tmp/tatarus-baseline/kind-linux-amd64 \
+  /tmp/tatarus-baseline/agentgateway-linux-amd64
+```
+
+The script uses a Docker host that supports kind, creates a fresh cluster with
+its own kubeconfig, and emits a JSON report. The hosted job saves that report
+with the run. The test exercises the shipped kind network policy controller
+while healthy. Production CNI fault behavior, the fork's performance
+comparison and deployed kill propagation require their own qualification.
+
+The hosted baseline also runs OpenTelemetry Collector 0.166.0 from its
+checksum-pinned release. Pass the Collector's Linux amd64 release archive
+as the third argument to run this check locally. The gateway exports to
+the collector over a namespace-restricted OTLP connection. The accepted
+fixture read carries a W3C traceparent. The report records the gateway
+server span beneath that parent and the gateway client span that the
+backend received. The check also confirms that the synthetic request
+header value stays out of the exported spans. The report retains IDs and
+outcomes. The collector and its detailed diagnostic logs are disposable.
 
 | Classification | Pinned upstream evidence and TatarusGate work |
 | --- | --- |
