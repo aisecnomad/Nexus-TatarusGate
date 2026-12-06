@@ -109,6 +109,31 @@ func TestValidateAndEmitEnvoyRoute_FailClosedAdmission(t *testing.T) {
 	}
 }
 
+func TestBufferedMessageTimeoutExceedsSelectedInspectionDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		inline bool
+		floor  uint64
+	}{
+		{"fast inspection", false, FastPathDeadlineMS},
+		{"fast and inline deep inspection", true, FastPathDeadlineMS + InlineDeepPathDeadlineMS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := validBufferedRoute("payments")
+			route.UseInlineDeepPath = tc.inline
+			active := map[string]bool{"payments": true}
+			route.MessageTimeoutMS = tc.floor
+			if emitted, violations := ValidateAndEmitEnvoyRoute(route, active); emitted != nil || len(violations) != 1 || violations[0].Requirement != "MODE-079" {
+				t.Fatalf("timeout equal to %d ms must fail MODE-079, got %v", tc.floor, violations)
+			}
+			route.MessageTimeoutMS++
+			if emitted, violations := ValidateAndEmitEnvoyRoute(route, active); emitted == nil || len(violations) != 0 {
+				t.Fatalf("timeout above %d ms must pass, got %v", tc.floor, violations)
+			}
+		})
+	}
+}
+
 func TestControlPlaneReconciler_RegistryQuorumRollbackAndQuarantine(t *testing.T) {
 	rec := NewControlPlaneReconciler(60 * time.Second)
 
