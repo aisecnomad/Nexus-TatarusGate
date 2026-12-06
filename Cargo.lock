@@ -2095,6 +2095,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-vault"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-wal"
 version = "0.1.0"
 dependencies = [

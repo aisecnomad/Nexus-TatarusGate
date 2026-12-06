@@ -1,0 +1,274 @@
+//! Short-lived third-party egress credentials with zeroization on drop,
+//! `Debug` redaction, CRLF header-injection defense and refresh-token
+//! rejection (`PRIN-133`, `ARCH-072`, `ARCH-177`).
+
+use std::fmt;
+use std::time::Duration;
+
+use tatarus_core::UnixMillis;
+use thiserror::Error;
+use zeroize::Zeroize;
+
+/// Hard upper bound on any released short-lived third-party credential
+/// lifetime (`ARCH-177`): 15 minutes. Long-lived secrets and refresh tokens are
+/// never released.
+pub const MAX_SHORT_LIVED_CREDENTIAL_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Default short-lived credential lifetime ceiling when not narrowed per route:
+/// 5 minutes.
+pub const DEFAULT_MAX_CREDENTIAL_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Classification of a credential returned by an external vault (`ARCH-177`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialKind {
+    /// Short-lived OAuth2 / OIDC access token (`Bearer <token>`).
+    ShortLivedAccessToken,
+    /// Short-lived dynamically leased API key (e.g. Vault dynamic secret).
+    ShortLivedApiKey,
+    /// Forbidden: OAuth refresh token (`ARCH-177` forbids releasing refresh tokens).
+    RefreshToken,
+    /// Forbidden: static long-lived secret (`ARCH-177`).
+    LongLivedStaticSecret,
+}
+
+impl CredentialKind {
+    /// Whether this credential kind is permitted to leave the vault broker (`ARCH-177`).
+    #[must_use]
+    pub const fn is_releasable(self) -> bool {
+        matches!(self, Self::ShortLivedAccessToken | Self::ShortLivedApiKey)
+    }
+}
+
+/// Errors returned when validating a credential returned by an external vault.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CredentialError {
+    /// Header name was empty or contained invalid/control characters.
+    #[error("credential header name is invalid")]
+    InvalidHeaderName,
+    /// Secret value was empty or contained CR/LF/NUL/control characters.
+    #[error("credential value is empty or contains forbidden control characters")]
+    InvalidSecretValue,
+    /// External vault returned a refresh token or long-lived static secret (`ARCH-177`).
+    #[error("refresh tokens and long-lived static secrets are never released (ARCH-177)")]
+    ForbiddenCredentialKind,
+    /// Credential was already expired at release time (`ARCH-177`).
+    #[error("credential is already expired")]
+    AlreadyExpired,
+    /// Credential lifetime exceeded the configured short-lived ceiling (`ARCH-177`).
+    #[error("credential lifetime {actual_secs}s exceeds short-lived ceiling of {max_secs}s")]
+    LifetimeTooLong {
+        /// Actual TTL in seconds.
+        actual_secs: u64,
+        /// Configured ceiling in seconds.
+        max_secs: u64,
+    },
+}
+
+/// A validated short-lived third-party credential released strictly for egress
+/// injection (`PRIN-133`, `ARCH-072`, `ARCH-177`).
+///
+/// - Zeroizes its secret buffer in memory on `Drop`.
+/// - Redacts its secret value in `Debug`.
+/// - Implements neither `Display` nor `Serialize`, preventing accidental
+///   leakage into logs, receipts or agent-visible tool responses.
+pub struct EgressCredential {
+    header_name: String,
+    header_prefix: String,
+    secret: String,
+    kind: CredentialKind,
+    expires_at: UnixMillis,
+}
+
+impl Drop for EgressCredential {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+impl fmt::Debug for EgressCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EgressCredential")
+            .field("header_name", &self.header_name)
+            .field("secret", &"<redacted>")
+            .field("kind", &self.kind)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl EgressCredential {
+    /// Validates and constructs an [`EgressCredential`] (`ARCH-177`).
+    ///
+    /// # Errors
+    /// Returns [`CredentialError`] if `kind` is not releasable (refresh token
+    /// or static secret), `header_name` or `secret` contains control/CRLF
+    /// characters, `expires_at <= now`, or the lifetime exceeds
+    /// `max_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL)`.
+    pub fn new(
+        header_name: &str,
+        header_prefix: &str,
+        secret: String,
+        kind: CredentialKind,
+        expires_at: UnixMillis,
+        now: UnixMillis,
+        max_ttl: Duration,
+    ) -> Result<Self, CredentialError> {
+        if !kind.is_releasable() {
+            return Err(CredentialError::ForbiddenCredentialKind);
+        }
+        let lower_header = header_name.trim().to_ascii_lowercase();
+        if lower_header.is_empty()
+            || lower_header
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7F || b == b':')
+        {
+            return Err(CredentialError::InvalidHeaderName);
+        }
+        if header_prefix.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err(CredentialError::InvalidHeaderName);
+        }
+        if secret.is_empty() || secret.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+            return Err(CredentialError::InvalidSecretValue);
+        }
+        if expires_at.0 <= now.0 {
+            return Err(CredentialError::AlreadyExpired);
+        }
+        let ceiling = max_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL);
+        let actual = expires_at.since(now);
+        if actual > ceiling {
+            return Err(CredentialError::LifetimeTooLong {
+                actual_secs: actual.as_secs(),
+                max_secs: ceiling.as_secs(),
+            });
+        }
+
+        Ok(Self {
+            header_name: lower_header,
+            header_prefix: header_prefix.to_owned(),
+            secret,
+            kind,
+            expires_at,
+        })
+    }
+
+    /// Lowercase HTTP header name where the egress proxy injects this credential.
+    #[must_use]
+    pub fn header_name(&self) -> &str {
+        &self.header_name
+    }
+
+    /// Credential kind (`ShortLivedAccessToken` or `ShortLivedApiKey`).
+    #[must_use]
+    pub const fn kind(&self) -> CredentialKind {
+        self.kind
+    }
+
+    /// Expiration timestamp of this short-lived credential.
+    #[must_use]
+    pub const fn expires_at(&self) -> UnixMillis {
+        self.expires_at
+    }
+
+    /// Formats the outbound HTTP header value exclusively for egress injection
+    /// onto the upstream backend request (`ARCH-071`, `ARCH-072`).
+    #[must_use]
+    pub fn format_egress_header_value(&self) -> String {
+        if self.header_prefix.is_empty() {
+            self.secret.clone()
+        } else {
+            format!("{} {}", self.header_prefix, self.secret)
+        }
+    }
+
+    /// Defense-in-depth egress scrubber (`PRIN-133`, `ARCH-072`): if a
+    /// third-party upstream API echoes the injected credential back in a
+    /// response body or error message, scrubs every occurrence before any byte
+    /// is delivered to the agent.
+    #[must_use]
+    pub fn scrub_agent_visible_text(&self, text: &str) -> String {
+        if self.secret.is_empty() || !text.contains(&self.secret) {
+            return text.to_owned();
+        }
+        text.replace(&self.secret, "[REDACTED_BROKERED_CREDENTIAL]")
+    }
+
+    /// Internal clone used ONLY inside the vault broker for bounded model-route
+    /// lease continuation (`DEP-122`). Not part of the public API so callers
+    /// cannot accidentally duplicate raw secret material.
+    pub(crate) fn clone_for_model_lease(&self, capped_expiry: UnixMillis) -> Self {
+        Self {
+            header_name: self.header_name.clone(),
+            header_prefix: self.header_prefix.clone(),
+            secret: self.secret.clone(),
+            kind: self.kind,
+            expires_at: capped_expiry,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+    #[test]
+    fn rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug() {
+        assert!(matches!(
+            EgressCredential::new(
+                "authorization",
+                "Bearer",
+                "rt_secret".to_owned(),
+                CredentialKind::RefreshToken,
+                T0.plus(Duration::from_secs(60)),
+                T0,
+                DEFAULT_MAX_CREDENTIAL_TTL,
+            ),
+            Err(CredentialError::ForbiddenCredentialKind)
+        ));
+
+        assert!(matches!(
+            EgressCredential::new(
+                "authorization",
+                "Bearer",
+                "long_lived".to_owned(),
+                CredentialKind::ShortLivedAccessToken,
+                T0.plus(Duration::from_secs(3_600)),
+                T0,
+                DEFAULT_MAX_CREDENTIAL_TTL,
+            ),
+            Err(CredentialError::LifetimeTooLong { .. })
+        ));
+
+        assert!(matches!(
+            EgressCredential::new(
+                "authorization",
+                "Bearer",
+                "bad\r\nX-Inject: 1".to_owned(),
+                CredentialKind::ShortLivedAccessToken,
+                T0.plus(Duration::from_secs(60)),
+                T0,
+                DEFAULT_MAX_CREDENTIAL_TTL,
+            ),
+            Err(CredentialError::InvalidSecretValue)
+        ));
+
+        let cred = EgressCredential::new(
+            "Authorization",
+            "Bearer",
+            "canary_tok_987654321".to_owned(),
+            CredentialKind::ShortLivedAccessToken,
+            T0.plus(Duration::from_secs(60)),
+            T0,
+            DEFAULT_MAX_CREDENTIAL_TTL,
+        )
+        .unwrap();
+        let dbg = format!("{cred:?}");
+        assert!(!dbg.contains("canary_tok_987654321"));
+        assert!(dbg.contains("<redacted>"));
+        assert_eq!(
+            cred.scrub_agent_visible_text("upstream echoed canary_tok_987654321 in error"),
+            "upstream echoed [REDACTED_BROKERED_CREDENTIAL] in error"
+        );
+    }
+}
