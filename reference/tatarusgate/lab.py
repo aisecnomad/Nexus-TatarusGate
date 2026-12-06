@@ -21,7 +21,7 @@ import rfc8785
 from . import evidence
 from .config import sign
 from .identity import (ACTOR, AUDIENCE, CLIENT, EGRESS, ISSUER, LEAF_AUDIENCE, POD,
-                       is_canonical_txn, thumbprint)
+                       is_canonical_txn, is_reference_subject, thumbprint)
 from .oauth import CATALOG_SCOPE
 from .policy import FLOOR, TEAM
 from .protocol import TOOL, VERSION, admission_pin, digest
@@ -117,13 +117,18 @@ def new_txn() -> str:
     return f"del-{uuid.uuid4()}"
 
 
-def issue(client, txn, scope=CATALOG_SCOPE):
+def issue(client, txn, scope=CATALOG_SCOPE, *, subject=SUBJECT, expires_at=None):
     if not is_canonical_txn(txn):
         raise ValueError("invalid transaction identifier")
+    if not is_reference_subject(subject):
+        raise ValueError("invalid reference subject")
     cert = x509.load_pem_x509_certificate((client / "client.pem").read_bytes())
     now = int(time.time())
-    claims = {"iss": ISSUER, "sub": SUBJECT, "aud": AUDIENCE,
-              "client_id": CLIENT, "iat": now, "exp": now + 60, "jti": str(uuid.uuid4()),
+    if expires_at is not None and (type(expires_at) is not int or expires_at <= now):
+        raise ValueError("upstream credential has expired")
+    expires = min(now + 60, expires_at) if expires_at is not None else now + 60
+    claims = {"iss": ISSUER, "sub": subject, "aud": AUDIENCE,
+              "client_id": CLIENT, "iat": now, "exp": expires, "jti": str(uuid.uuid4()),
               "txn": txn, "scope": scope, "hops_left": 0, "pod_uid": POD, "act": {"sub": ACTOR},
               "cnf": {"x5t#S256": thumbprint(cert.public_bytes(serialization.Encoding.DER))}}
     return jwt.encode(claims, (client / "issuer.key").read_bytes(), algorithm="ES256",
