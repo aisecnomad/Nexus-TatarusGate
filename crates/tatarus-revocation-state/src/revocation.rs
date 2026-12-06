@@ -196,6 +196,7 @@ pub fn unix_ms() -> Result<u64> {
 pub struct Authority {
     cluster: String,
     journal: Journal<Kill>,
+    freshness_key: SigningKey,
     entries: Vec<Record<Kill>>,
     revoked: HashSet<Selector>,
 }
@@ -227,6 +228,16 @@ fn contains_head(entries: &[Record<Kill>], head: &Head) -> bool {
         .and_then(|sequence| sequence.checked_sub(1))
         .and_then(|index| entries.get(index))
         .is_some_and(|entry| head.hash.as_ref() == Some(&entry.hash))
+}
+
+fn require_distinct_keys(entry: &PublicKey, freshness: &PublicKey) -> Result<()> {
+    require_ed25519(entry)?;
+    require_ed25519(freshness)?;
+    ensure!(
+        entry != freshness,
+        "revocation entry and freshness keys must be distinct"
+    );
+    Ok(())
 }
 
 impl Authority {
@@ -268,9 +279,14 @@ impl Authority {
         })
     }
 
-    /// Open an initialized journal and authenticate its existing history.
-    pub fn open(path: &Path, cluster: &str, key: SigningKey) -> Result<Self> {
-        Self::open_with_checkpoint(path, cluster, key, None)
+    /// Open an initialized journal using distinct entry and freshness keys.
+    pub fn open(
+        path: &Path,
+        cluster: &str,
+        entry_key: SigningKey,
+        freshness_key: SigningKey,
+    ) -> Result<Self> {
+        Self::open_with_checkpoint(path, cluster, entry_key, freshness_key, None)
     }
 
     /// Verify the journal includes an independently trusted head before serving.
@@ -278,9 +294,11 @@ impl Authority {
     pub fn open_with_checkpoint(
         path: &Path,
         cluster: &str,
-        key: SigningKey,
+        entry_key: SigningKey,
+        freshness_key: SigningKey,
         checkpoint: Option<&Head>,
     ) -> Result<Self> {
+        require_distinct_keys(&entry_key.public_key(), &freshness_key.public_key())?;
         if let Some(checkpoint) = checkpoint {
             ensure!(
                 checkpoint.is_checkpoint(MAX_ENTRIES),
@@ -293,7 +311,7 @@ impl Authority {
             path,
             RECORD_DOMAIN,
             cluster,
-            key,
+            entry_key,
             MAX_ENTRIES,
             false,
             |record: Record<Kill>| {
@@ -311,6 +329,7 @@ impl Authority {
         Ok(Self {
             cluster: cluster.into(),
             journal,
+            freshness_key,
             entries,
             revoked,
         })
@@ -323,7 +342,7 @@ impl Authority {
 
     fn commit_entry(&mut self, kill: Kill, measure: bool) -> Result<(Record<Kill>, Option<u64>)> {
         kill.validate()?;
-        self.journal.signing_key()?;
+        self.journal.require_healthy()?;
         if self.revoked.contains(&kill.selector) {
             return self
                 .entries
@@ -417,6 +436,7 @@ impl Authority {
             (1..=MAX_SAFE_INTEGER).contains(&now_unix_ms),
             "invalid clock"
         );
+        self.journal.require_healthy()?;
         let body = HeartbeatBody {
             domain: HEARTBEAT_DOMAIN.into(),
             cluster: self.cluster.clone(),
@@ -424,7 +444,7 @@ impl Authority {
             issued_unix_ms: now_unix_ms,
             pull_challenge,
         };
-        let signature = hex::encode(self.journal.signing_key()?.sign(&canonical(&body)?)?);
+        let signature = hex::encode(self.freshness_key.sign(&canonical(&body)?)?);
         Ok(Heartbeat { body, signature })
     }
 }
@@ -450,7 +470,8 @@ struct AcceptedHeartbeat {
 /// and tree liveness from authenticated context and authoritative tree state.
 pub struct Replica {
     cluster: String,
-    key: PublicKey,
+    entry_key: PublicKey,
+    freshness_key: PublicKey,
     head: Head,
     history: Vec<String>,
     revoked: HashSet<Selector>,
@@ -460,15 +481,16 @@ pub struct Replica {
 }
 
 impl Replica {
-    /// Start an unverified replica with the authority's pinned key.
-    pub fn new(cluster: &str, key: PublicKey) -> Result<Self> {
-        Self::with_checkpoint(cluster, key, None)
+    /// Start an unverified replica with separate pins for entries and heartbeats.
+    pub fn new(cluster: &str, entry_key: PublicKey, freshness_key: PublicKey) -> Result<Self> {
+        Self::with_checkpoint(cluster, entry_key, freshness_key, None)
     }
 
     /// Hold freshness until replay reaches the independently trusted checkpoint.
     pub fn with_checkpoint(
         cluster: &str,
-        key: PublicKey,
+        entry_key: PublicKey,
+        freshness_key: PublicKey,
         checkpoint: Option<Head>,
     ) -> Result<Self> {
         validate_id(cluster)?;
@@ -478,10 +500,11 @@ impl Replica {
                 "invalid revocation checkpoint"
             );
         }
-        require_ed25519(&key)?;
+        require_distinct_keys(&entry_key, &freshness_key)?;
         Ok(Self {
             cluster: cluster.into(),
-            key,
+            entry_key,
+            freshness_key,
             head: Head::default(),
             history: Vec::new(),
             revoked: HashSet::new(),
@@ -526,7 +549,7 @@ impl Replica {
         let selector = &record.body.payload.selector;
         ensure!(!self.revoked.contains(selector), "duplicate kill");
         let mut next = self.head.clone();
-        next.advance(record, RECORD_DOMAIN, &self.cluster, &self.key)?;
+        next.advance(record, RECORD_DOMAIN, &self.cluster, &self.entry_key)?;
         if let Some(checkpoint) = &self.pending_checkpoint
             && next.sequence == checkpoint.sequence
         {
@@ -592,7 +615,7 @@ impl Replica {
             body.issued_unix_ms <= MAX_SAFE_INTEGER && body.issued_unix_ms > self.last_signed_time,
             "non-increasing or invalid heartbeat timestamp"
         );
-        verify_signature(&self.key, &canonical(body)?, &heartbeat.signature)?;
+        verify_signature(&self.freshness_key, &canonical(body)?, &heartbeat.signature)?;
         ensure!(
             local_unix_ms.abs_diff(body.issued_unix_ms) <= MAX_CLOCK_SKEW_MS,
             "heartbeat clock skew"

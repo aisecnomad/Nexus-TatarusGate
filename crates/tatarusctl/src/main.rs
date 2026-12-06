@@ -71,8 +71,12 @@ enum Command {
         journal: PathBuf,
         #[arg(long)]
         cluster: String,
+        /// Private key for revocation entries and operator acknowledgments.
         #[arg(long)]
         key: PathBuf,
+        /// Distinct private key for freshness heartbeats.
+        #[arg(long)]
+        freshness_key: PathBuf,
         /// Require replay to include this independently retained JSON head.
         #[arg(long)]
         checkpoint: Option<PathBuf>,
@@ -102,8 +106,12 @@ enum Command {
         dir: PathBuf,
         #[arg(long)]
         cluster: String,
+        /// Pinned public key for revocation entries.
         #[arg(long)]
         key: PathBuf,
+        /// Pinned public key for freshness heartbeats.
+        #[arg(long)]
+        freshness_key: PathBuf,
         #[command(flatten)]
         selector: SelectorArgs,
         /// Wait for replay of this independently retained JSON head before passing the gate.
@@ -119,8 +127,12 @@ enum Command {
         dir: PathBuf,
         #[arg(long)]
         cluster: String,
+        /// Pinned public key for revocation entries.
         #[arg(long)]
         key: PathBuf,
+        /// Pinned public key for freshness heartbeats.
+        #[arg(long)]
+        freshness_key: PathBuf,
         /// Require the stream to include the previous independently retained head.
         #[arg(long)]
         checkpoint: Option<PathBuf>,
@@ -295,6 +307,7 @@ async fn main() -> Result<()> {
             journal,
             cluster,
             key,
+            freshness_key,
             checkpoint,
             drill_timing,
         } => {
@@ -304,6 +317,7 @@ async fn main() -> Result<()> {
                 &journal,
                 &cluster,
                 signing_key(&key)?,
+                signing_key(&freshness_key).context("load freshness signing key")?,
                 checkpoint.as_ref(),
             )?;
             transport::serve(&dir, authority, drill_timing).await?;
@@ -343,6 +357,7 @@ async fn main() -> Result<()> {
             dir,
             cluster,
             key,
+            freshness_key,
             selector,
             checkpoint,
             drill_timing,
@@ -352,6 +367,7 @@ async fn main() -> Result<()> {
                 &dir,
                 &cluster,
                 verifying_key(&key)?,
+                verifying_key(&freshness_key).context("load freshness verification key")?,
                 selector.into(),
                 checkpoint,
                 drill_timing,
@@ -362,10 +378,16 @@ async fn main() -> Result<()> {
             dir,
             cluster,
             key,
+            freshness_key,
             checkpoint,
         } => {
             let checkpoint = checkpoint.as_deref().map(read_checkpoint).transpose()?;
-            let replica = Replica::with_checkpoint(&cluster, verifying_key(&key)?, checkpoint)?;
+            let replica = Replica::with_checkpoint(
+                &cluster,
+                verifying_key(&key)?,
+                verifying_key(&freshness_key).context("load freshness verification key")?,
+                checkpoint,
+            )?;
             let head = capture_checkpoint(&dir, replica).await?;
             println!("{}", serde_json::to_string(&head)?);
         }
