@@ -83,6 +83,27 @@ fn user_selector(tenant: &str, user: &str) -> Selector {
 
 #[test]
 fn an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user() {
+    assert_durable_user_revocation(
+        okta_session_revoked("00u-journal", "jti-journal"),
+        "00u-journal",
+        "idp_session_revoked",
+    );
+}
+
+#[test]
+fn scim_deactivation_survives_reopen_and_refuses_the_enrolled_oidc_user() {
+    let subject = serde_json::json!({"format":"scim","uri":"/Users/directory-42","externalId":"someone-else"});
+    let key = &keys().okta_current;
+    let c = claims(
+        OKTA,
+        tatarus_idp_events::event_types::SCIM_DEACTIVATE,
+        subject,
+        "scim-journal",
+    );
+    assert_durable_user_revocation(sign(key, &header(key), &c), "u-scim", "idp_user_disabled");
+}
+
+fn assert_durable_user_revocation(token: String, subject: &str, reason: &str) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("revocations.jsonl");
     Authority::initialize(&path).unwrap();
@@ -95,10 +116,7 @@ fn an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user(
         .method(http::Method::POST)
         .uri(PATH)
         .header(http::header::CONTENT_TYPE, MEDIA_TYPE)
-        .body(bytes::Bytes::from(okta_session_revoked(
-            "00u-journal",
-            "jti-journal",
-        )))
+        .body(bytes::Bytes::from(token))
         .unwrap();
     let (response, _) = handle(&receiver, &request, now());
     assert_eq!(response.status(), http::StatusCode::ACCEPTED);
@@ -109,13 +127,13 @@ fn an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user(
     drop(sink);
     let reopened = open_authority(&path);
     let record = reopened.entry_after(0).unwrap().expect("one entry on disk");
-    let user = handle_of(OKTA_TENANT, OKTA_USERS, "00u-journal");
+    let user = handle_of(OKTA_TENANT, OKTA_USERS, subject);
     assert_eq!(
         record.body.payload.selector,
         user_selector(OKTA_TENANT, user.as_str())
     );
     assert_eq!(record.body.payload.owner, "idp:okta-prod");
-    assert_eq!(record.body.payload.reason_code, "idp_session_revoked");
+    assert_eq!(record.body.payload.reason_code, reason);
     assert!(reopened.entry_after(1).unwrap().is_none());
 
     // A gateway's replica verifies the record and refuses the user, while

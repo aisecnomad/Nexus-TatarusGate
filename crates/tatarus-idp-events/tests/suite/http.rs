@@ -53,6 +53,13 @@ fn a_refused_event_is_400_with_the_rfc_8935_error_object() {
     );
     let (response, delivery) = handle(&h.receiver, &post(token), now());
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response
+            .headers()
+            .get(http::header::CONTENT_LANGUAGE)
+            .unwrap(),
+        "en"
+    );
     assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
     let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
     assert_eq!(body["err"], "invalid_key");
