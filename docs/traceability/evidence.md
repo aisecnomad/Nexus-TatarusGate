@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 48 of 3,889 requirements have an entry (39 of 2,757 security-critical): 1 full and 47 partial, over 118 named tests.
+Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (28 of 2,757 security-critical): 1 full and 33 partial, over 113 named tests.
 
 ## By section
 
@@ -19,26 +19,26 @@ Branch `claude/confident-mayer-zdjd86`. 48 of 3,889 requirements have an entry (
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 2 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 2 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
-| Request lifecycle | LIFE | 236 | 0 | 16 |
+| Request lifecycle | LIFE | 236 | 0 | 15 |
 | Identity and trust | IDN | 152 | 0 | 0 |
 | Delegation | DEL | 124 | 0 | 2 |
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 5 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
 | Inspection | INS | 248 | 0 | 0 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 2 |
 | Revocation and kill switch | REV | 151 | 0 | 0 |
-| Key management | KEY | 146 | 0 | 5 |
+| Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 0 |
-| Deployment, availability and performance | DEP | 310 | 0 | 4 |
+| Deployment, availability and performance | DEP | 310 | 0 | 1 |
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 6 |
+| Roadmap | RMP | 171 | 0 | 2 |
 
 ## The entries
 
@@ -67,7 +67,7 @@ Tests:
 
 ### PRIN-085: A refusal is never reported as a dependency failure, nor a dependency failure as a refusal
 
-Partial; not security-critical; components at level library, primitives.
+Partial; not security-critical; components at level primitives.
 
 **Shows.** For every reason the crate has, the status follows the reason's kind: an outage is 503, a refusal or a held request is a 4xx, a throttle is 429 and an unknown outcome is 504, so no refusal is a 503 and no outage is a 4xx. A policy error is a refusal and is 403. At each of the five dependencies the pipeline asks (the token verifier, the revocation copy, admission, the route rules and the Engine) each of the three ways of failing to answer (unavailable, past its deadline, unreadable) is scripted, and the status is 503 exactly when the failure is classed as an outage: a dependency that is down or late always is, and an unreadable answer is only from the revocation copy and from admission. Over 20,000 generated combinations of answers from all of them, a refused call has status 503 exactly when its reason is an outage reason.
 
@@ -112,7 +112,7 @@ Tests:
 
 ### MODE-172: A gateway's staleness limit is 5 s
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level primitives.
 
 **Shows.** A gateway whose newest timestamp is 4,999 ms old is in the warning state, which permits every call (each of the 36 targets, on a live tree and on a new one, against a second copy of the table), and one 5,000 ms old is restricted: it refuses a destructive tool in every high-impact class as `StaleFreshness` without asking the Engine, and a call to an agent (MODE-163's new delegation), and it runs read-only tools of the internal record on live trees, as the ladder's rows say.
 
@@ -185,7 +185,7 @@ Tests:
 
 ### LIFE-037: Gate 4 rejects duplicate keys
 
-Partial; security-critical; components at level library.
+Partial; security-critical; components at level primitives.
 
 **Shows.** The strict JSON-RPC parser of the MCP crate refuses a request in which an object has the same member twice, at the top level and inside params, including when the second spelling hides behind a \u escape (`"method"` is `method`). The error is `NotStrictJson`.
 
@@ -196,7 +196,7 @@ Tests:
 
 ### LIFE-038: Gate 4 rebuilds the canonical request under RFC 8785
 
-Partial; security-critical; components at level library.
+Partial; security-critical; components at level primitives.
 
 **Shows.** `tatarus-canon` writes the RFC 8785 canonical form: it reproduces the reference implementation's six input/output pairs byte for byte, the reference's 10,000 IEEE-754-to-ECMAScript number vectors, the RFC's appendix B number samples, the UTF-16 code-unit order of member names (an emoji sorts before U+FB33 though its UTF-8 bytes sort after) and the string escapes of section 3.2.2.2. The fixtures are the reference implementation's files (the README in the fixture directory gives the source commit and licence).
 
@@ -211,7 +211,7 @@ Tests:
 
 ### LIFE-114: A response that fails gate 8 is withheld
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level primitives.
 
 **Shows.** The enforcement point hands a backend's response to the caller only on the Engine's explicit release for this call (the tag the call was minted with comes back on the reply) and this operation. A reply that withholds it becomes a `ResponseWithheld` refusal at gate 8 with the call's trace, decided by the Engine, with the reservation settled and no response in it. An Engine that is down or late, a reply the crate cannot read, a release or a withhold about another operation or about another send of the operation, and a reply whose tag was never filled in all deliver nothing. Over 20,000 generated replies for every kind of target, a response is delivered exactly when the reply is a release for this call and operation. A withheld response is a 403 refusal: the table of `reason_statuses` writes out `response_withheld` as built, since the specification gives gate 8 no status.
 
@@ -227,7 +227,7 @@ Tests:
 
 ### LIFE-117: A dependency that is down or late is reported as 503 with Retry-After
 
-Partial; not security-critical; components at level library, primitives.
+Partial; not security-critical; components at level primitives.
 
 **Shows.** Each dependency the pipeline asks is scripted down and past its deadline: the token verifier (`DependencyUnavailable`), the revocation copy (`StaleFreshness`), admission, the route rules, the Engine before dispatch, the backend (`BackendUnavailable`, both when it was not reached and, for a call that changes nothing, when it gave no answer) and the Engine's reply at gate 8 (for a call that changes nothing). Each is a reason of kind outage and, at every gate but the last, the status is asserted to be 503; at gate 8 the reason is asserted and the status is that of the reason. A refusal carries a delay exactly when its reason is an outage or a throttle, never 0 and never more than 300 s: an Engine's delay is passed on up to that, and the crate's positive default is used when it gives none or 0. Over 20,000 generated combinations a refusal has status 503 exactly when its reason is an outage.
 
@@ -250,7 +250,7 @@ Tests:
 
 ### LIFE-118: An outage is never reported as a denial
 
-Partial; not security-critical; components at level library, primitives.
+Partial; not security-critical; components at level primitives.
 
 **Shows.** A dependency that is unavailable or past its deadline is reported as a reason of kind outage at each of the five ports, and the kinds map to statuses so that an outage is never a 4xx and no denial is a 503. Over 20,000 generated combinations of answers a refusal has status 503 exactly when its reason is an outage, so no refusal made for a down or late dependency has the status of a denial.
 
@@ -261,21 +261,9 @@ Tests:
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
 - `tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage`
 
-### LIFE-147: A rejected outcome releases budget and spend reservations
-
-Partial; not security-critical; components at level library, none, primitives.
-
-**Shows.** BudgetLedger::release returns reserved units and call count idempotently after a rejected call.
-
-**Does not show.** Release of spend reservations in a live PostgreSQL Token Service database.
-
-Tests:
-- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
-- `tatarus-engine::property_invariants::release_restores_exact_usage_and_is_idempotent`
-
 ### LIFE-178: An unknown outcome is reported as outcome_unknown with the operation ID, never as an outage
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level primitives.
 
 **Shows.** When a call was sent and the backend gave no answer, the caller's refusal depends on whether the outcome matters. For a call that can change state (an additive or a destructive effect), a read in a high-impact class, or a model route in one, it is `outcome_unknown` with status 504, the operation's ID and no delay; the reservation is held and the Engine is told the outcome is unknown. Which calls these are is pinned for 36 kinds of target and for an unknown target: any effect but read-only, or any high-impact class, model routes included (the ladder's exception for them does not apply here). A call that was never sent (the backend was not reached) is a `BackendUnavailable` 503 with the reservation released and the outcome "not sent". At gate 8, when the Engine's reply is unusable after the call was sent, the same split holds. An unknown outcome that the Engine reports reaches the caller with its ID, status 504 and no delay. `outcome_unknown` is final, as a denial is, and an outage is not.
 
@@ -292,7 +280,7 @@ Tests:
 
 ### LIFE-199: Rate limit, call cap, budget and load shedding return 429 with Retry-After
 
-Partial; not security-critical; components at level library, primitives.
+Partial; not security-critical; components at level primitives.
 
 **Shows.** The four answers of admission that mean "not now" (a rate limit, a call cap, a budget, an overload that sheds) each refuse the call at gate 3 with a reason of their own, with the budget untouched and nothing after admission asked. Each reason has a default retry delay, and a delay that admission gives is passed on: none, 0 and 1 give 1 s, which is the default, so the test cannot tell a kept 1 from the default; 7 and 300 s are kept; 301 s and more are cut to 300 s. Every reason of the throttled kind has status 429 and carries a delay, and only outage and throttled reasons can carry one. The four reasons above are each written out at 429 in the table of `reason_statuses`, with their text, kind and JSON-RPC code, and a status of 429 belongs to the throttled kind alone.
 
@@ -324,7 +312,7 @@ Tests:
 
 ### LIFE-203: An outcome that cannot be established returns 504 outcome_unknown with the operation ID
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level primitives.
 
 **Shows.** For a call that can change state and was sent without an answer (the tests use an additive tool and a destructive one), the refusal is `outcome_unknown` with status 504, the operation's ID and no retry delay; the same holds for an unknown outcome that the Engine reports. The crate also gives it for a read in a high-impact class and for a model route in one, which goes further than "state-changing".
 
@@ -337,7 +325,7 @@ Tests:
 
 ### LIFE-209: Callers get a reason from a short fixed list, with the stage and the trace ID
 
-Partial; not security-critical; components at level library, primitives.
+Partial; not security-critical; components at level primitives.
 
 **Shows.** Every reason the crate gives is a member of one enumeration (`Reason::ALL`). Its texts are unique, lower case with underscores, and the same on the wire as in the status mapping, in both directions, and the eight stages are numbered `gate1` to `gate8` in order. Over 20,000 generated combinations of answers, every refusal and every pause that the pipeline makes carries a stage and the call's own trace ID, and an Engine's refusal is passed on with the call's trace and not the one the Engine put in it. A refusal that the Engine could not have made (18 combinations: a gate it does not run, a reason only the enforcement point gives, a reason of a gate that has not run, a hold without a ticket, an unknown outcome that names no operation) is turned into a policy error instead of being passed on, and a pause must be for an approval reason and from a gate that can require one.
 
@@ -355,7 +343,7 @@ Tests:
 
 ### LIFE-210: Callers never receive policy text
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level primitives.
 
 **Shows.** The wire form of a denial is exactly its reason, its stage and its trace ID (the exact JSON text is compared), and a refusal that carries any other member, such as a `message`, is rejected when read. When an Engine's refusal passes through the enforcement point, only what fits its reason survives: a denial loses a delay and an operation that the Engine put on it.
 
@@ -397,7 +385,7 @@ Tests:
 
 ### POL-018: A dependency outage or missed deadline gives 503 with Retry-After, never an allow
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level none, primitives.
 
 **Shows.** A dependency that is unavailable or past its deadline, at any of the five ports, is refused as an outage with status 503 and a retry delay, and the call is not forwarded. When the Engine is the one that failed, the reservation is released and the refusal records the outcome as not sent. Over 20,000 generated combinations of answers, a call is forwarded exactly when a separately written oracle says that every step allows it, so no failure of any dependency produces a forward.
 
@@ -440,7 +428,7 @@ Tests:
 
 ### MED-052: A request with duplicate keys is rejected
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level primitives.
 
 **Shows.** As LIFE-037: the parser refuses a body with a repeated member at every depth, including a repeat hidden behind an escape.
 
@@ -451,7 +439,7 @@ Tests:
 
 ### MED-068: A tool pin is SHA-256 over the RFC 8785 canonical JSON of the whole descriptor a model can see
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library, none, primitives.
 
 **Shows.** `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one of those seven members changes the pin, and the order the members were inserted in does not. A definition with any other top-level member (`icons`, `execution`, an unknown one, a near miss of a covered name) has no pin: it is refused at registration, it is hidden when a server shows it (the other tools of the list are served), and the gateway's `tools/list` filter refuses a visible tool that carries one (ledger V11). A description that is present and not a string, `null` included, is refused at the same three places (ledger V10). The 27 descriptors of the shared contract of PR 12 at `388e0c8` replay through the Registry: 17 digests and 9 refusals agree with the reference release's recorded outcome, and the one difference is `description-null`, which V10 keeps on purpose. The gateway's list of members it serves and the pin's list of covered members are the same set; a test that links both crates compares them.
 
@@ -477,7 +465,7 @@ Tests:
 
 ### MED-070: The hashing scheme is named rfc8785-jcs-v2 and matches the reference AgentBOM tool
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library, none, primitives.
 
 **Shows.** The scheme is named `rfc8785-jcs-v2`, every pin the Registry produces carries that name, and the digests equal the 14 vectors of the reference tool's file. A pin in any other scheme is never current, and the Registry refuses it even when its digest is right.
 
@@ -488,28 +476,6 @@ Tests:
 - `tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest`
 - `tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current`
 - `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
-
-### MED-166: A stream that crosses the remaining budget is cut
-
-Partial; security-critical; components at level library, primitives.
-
-**Shows.** BudgetLedger::check_stream_usage returns StreamBudgetVerdict::Cut as soon as cumulative stream usage crosses remaining budget.
-
-**Does not show.** Live SSE/HTTP2 stream termination in a deployed enforcement point.
-
-Tests:
-- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
-
-### MED-167: Gate 8 settles the exact usage
-
-Partial; not security-critical; components at level library, none, primitives.
-
-**Shows.** BudgetLedger::settle replaces reserved budget with exact settled usage at Gate 8.
-
-**Does not show.** Live Token Service / Valkey settlement over network transport.
-
-Tests:
-- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
 
 ### SUP-022: Grants carry a version number that only rises
 
@@ -550,61 +516,6 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-crypto::lib::keymanager::tests::each_key_is_usable_by_exactly_its_own_workload`
 
-### KEY-101: Restrictive state is believed from any enrolled node
-
-Partial; security-critical; components at level library, none, primitives.
-
-**Shows.** BudgetLedger::apply_signed_consume accepts restrictive budget consumption records signed by any enrolled node key.
-
-**Does not show.** Multi-node Valkey replication and taint-raising state records.
-
-Tests:
-- `tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget`
-
-### KEY-102: Permissive state is believed only from the Token Service
-
-Partial; security-critical; components at level library, none, primitives.
-
-**Shows.** BudgetLedger::apply_signed_window_reset accepts permissive resets only when signed by the Token Service authority key and rejects enrolled node keys.
-
-**Does not show.** Opening clean trees and lifting holds in the live Token Service.
-
-Tests:
-- `tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget`
-
-### KEY-106: A compromised node cannot clear a tree
-
-Partial; security-critical; components at level library, none, primitives.
-
-**Shows.** An enrolled node audit key cannot sign a budget window reset for any identity.
-
-**Does not show.** Taint clearing and hold lifting in the live distributed state store.
-
-Tests:
-- `tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget`
-
-### KEY-114: Restrictive records written by a compromised node are kept
-
-Partial; security-critical; components at level library, none, primitives.
-
-**Shows.** Revoking a compromised node key rejects subsequent records from it while preserving previously applied restrictive budget consumption.
-
-**Does not show.** Cluster-wide node key revocation propagation.
-
-Tests:
-- `tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget`
-
-### DEP-031: Policies, budgets, caches, taint state, keys, vault entries and audit partitions are per tenant
-
-Partial; security-critical; components at level library, none, primitives.
-
-**Shows.** BudgetLedger keys every identity counter by tenant_id so exhausting one tenant never reads, spends, or affects another tenant.
-
-**Does not show.** Per-tenant isolation across policies, caches, keys, vault entries, and audit partitions.
-
-Tests:
-- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
-
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 
 Partial; security-critical; components at level library.
@@ -621,84 +532,19 @@ Tests:
 - `tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped`
 - `tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin`
 
-### DEP-154: With the security instance down, rate limits and budgets fall back to per-node shares of the cap
-
-Partial; security-critical; components at level library, none, primitives.
-
-**Shows.** OutageShare computes integer floor per-node cap shares when Valkey is down so the sum across all cluster nodes never exceeds the global cap.
-
-**Does not show.** Live Valkey outage detection and multi-node cluster integration test.
-
-Tests:
-- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
-- `tatarus-engine::property_invariants::outage_per_node_shares_never_exceed_global_cap`
-
-### DEP-246: One txn may make 200 calls by default
-
-Partial; security-critical; components at level library, none, primitives.
-
-**Shows.** BudgetLedger enforces the default 200-call cap per delegation tree (Txn), refusing the 201st call with TxnCallCapExhausted.
-
-**Does not show.** Distributed call-count synchronization across multiple nodes.
-
-Tests:
-- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
-
 ### RMP-015: Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** The loopback service authenticates a SPIFFE reader over mutual TLS. That reader resumes a synthetic journal over two bounded pages, verifies the entries and accepts the final freshness heartbeat only against its own pull challenge. The replica recognizes the final kill. A mismatched cursor gets a typed freshness outage, and an unrelated identity from the same trust domain is refused before the service parses its request body.
+**Shows.** The loopback service authenticates a SPIFFE reader over mutual TLS. That reader resumes a synthetic journal over two bounded pages, verifies the entries and accepts the final freshness heartbeat only against its own pull challenge. The replica recognizes the final kill. A mismatched cursor gets a typed freshness outage, and an unrelated identity from the same trust domain is refused before the service parses its request body. Over a subscription, a reader verifies an initial heartbeat, observes a durable transaction kill and denies it after applying the signed entry. A verified journal hash resumes at a heartbeat, a mismatched hash is refused, and the subscription ends at shutdown. The TLS source rotates valid key material for its own identity and refuses a different SPIFFE ID.
 
-**Does not show.** Deployment in one cluster, authorization policy delivery, stream distribution or continuous kill timing at a gateway.
+**Does not show.** Cluster deployment, policy delivery from the controller, or continuous kill timing at a gateway.
 
 Tests:
 - `tatarus-revocation-api::pull::authorized_reader_replays_bounded_signed_pages_and_a_challenge_bound_heartbeat`
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
-
-### RMP-048: Phase 2 delivers the Engine with the floor, team rules, the OPA advisor, typed values and errors deny
-
-Partial; security-critical; components at level library, none.
-
-**Shows.** DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and denies on evaluation errors.
-
-**Does not show.** Live external OPA sidecar transport and full deployed Engine service.
-
-Tests:
-- `tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny`
-
-### RMP-050: Phase 2 delivers action classes
-
-Partial; security-critical; components at level library.
-
-**Shows.** DecisionEngine records every high-impact ActionClass (code_execution, financial_transaction, production_filesystem, production_database, external_sink) on EngineDecisionRecord.
-
-**Does not show.** Signed Receipt WAL serialization of the decision record.
-
-Tests:
-- `tatarus-engine::engine_conformance::decision_record_captures_every_high_impact_action_class`
-
-### RMP-053: Phase 2 delivers identity-keyed budgets
-
-Partial; security-critical; components at level library, none.
-
-**Shows.** Exhausting one identity's budget refuses its next call with HTTP 429 while a second identity on the same route still succeeds.
-
-**Does not show.** Live distributed state store synchronization.
-
-Tests:
-- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
-
-### RMP-062: Phase 2 exit: policy evaluation takes under 100 µs
-
-Partial; not security-critical; components at level library.
-
-**Shows.** DecisionEngine instruments Cedar policy evaluation microseconds and enforces p50 < 100 us in release builds on the reference policy bundle.
-
-**Does not show.** Measurement on the dedicated reference rig hardware with the full production policy set.
-
-Tests:
-- `tatarus-engine::engine_conformance::cedar_policy_evaluation_latency_measured_for_phase_2_gate`
+- `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
+- `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 

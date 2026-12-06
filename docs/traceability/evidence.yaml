@@ -1,837 +1,804 @@
+# Which named tests show something about which requirement of the register.
+#
+# Read docs/traceability/README.md before adding an entry. The rules:
+#
+#   * One entry per requirement. List every test for it in that one entry.
+#   * `covers: full` means the tests show the whole statement as written. `partial` means they show
+#     part of it, and `not_shown` says which part. When in doubt, it is partial.
+#   * `shows` and `not_shown` are written from reading the test bodies, not their names.
+#   * A test is `<package>::<target>::<path>`: `lib` for tests inside src/, otherwise the file (or the
+#     directory with a main.rs) under tests/; the path is what `cargo test -- --list` prints.
+#   * Entries are in register order. tools/traceability/evidence.py --check enforces the form and
+#     that every test exists; --run runs them.
+#   * No entry here is "qualified": the ledger reserves that word for a control that a second session
+#     has reproduced on the same commit.
+
 schema_version: 1
 branch: claude/confident-mayer-zdjd86
+
 evidence:
-- requirement: PRIN-079
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::the_gateway_thresholds_are_the_specifications
-  - tatarus-pep::fail_closed::the_ladder_permits_exactly_what_the_specification_lists
-  - tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them
-  - tatarus-pep::fail_closed::a_staler_state_never_permits_what_a_fresher_one_refuses
-  - tatarus-pep::fail_closed::an_unknown_target_runs_only_while_the_copy_is_current
-  - tatarus-pep::fail_closed::what_counts_as_high_impact_as_needing_resolution_and_as_a_new_delegation
-  - tatarus-pep::fail_closed::a_revocation_copy_that_cannot_be_read_is_an_outage_for_every_call
-  - tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage
-  - tatarus-pep::fail_closed::a_tree_that_began_after_the_copy_went_quiet_is_a_new_tree
-  - tatarus-pep::fail_closed::an_allow_for_a_target_the_ladder_refuses_is_not_forwarded
-  - tatarus-pep::fail_closed::a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_refuses
-  - tatarus-pep::fail_closed::a_newly_revoked_or_unverified_dispatch_closes_the_intent
-  - tatarus-pep::steps::the_second_look_judges_the_engines_target_and_the_tree_as_it_is_now
-  shows: 'At a gateway the state of the enforcement point''s revocation copy is a function of the age of its newest timestamp,
-    and the edges are pinned on both sides: 2,499 ms is fresh, 2,500 and 4,999 ms are a warning, 5,000 and 29,999 ms are restricted,
-    30,000 and 899,999 ms are a sustained partition, 900,000 ms is contained, and a node that has never had a timestamp is
-    unverified. Fresh and warning permit every call. From restricted on, the ladder permits only model routes that read or
-    add, and read-only tools and additive writes of tools whose only class is the internal record, and only on a tree that
-    is already live; once contained it permits only model routes that read and read-only tools of that kind. A call to an
-    agent (a new delegation), a read-only payment tool and a destructive tool are refused. The crate''s rule is compared with
-    a second copy of the table, written out separately, over 6 states, 36 targets and a live or new tree (432 cases); a staler
-    state never permits what a fresher one refuses; a target the registry does not know runs only while the copy is fresh
-    or a warning. In the pipeline, a restricted copy refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`,
-    before admission is asked and with the budget untouched, and still forwards a read-only tool of the internal record on
-    a live tree. A call whose token began after the copy went quiet is refused in every state from restricted on, even a harmless
-    read, and so is a user at the edge, who has no tree yet, when the copy is restricted. The state is asked again when the
-    Engine''s reply arrives: for every pair of states in which gate 2 lets the call through, and each of the 36 targets the
-    Engine can resolve, the call is forwarded only if the ladder lets the resolved target run in both, and otherwise it is
-    refused as `StaleFreshness` with the Engine''s operation closed as not sent; a copy that was a warning at gate 2 and is
-    restricted at dispatch stops a destructive high-impact tool. A copy that now says the tree began after its last heartbeat
-    refuses even a harmless read at dispatch in each state from restricted on (restricted, sustained partition, contained
-    and unverified), although gate 2 let the call through, and forwards it in a fresh copy or a warning. A copy that is fresh
-    at dispatch does not undo a restricted state seen at gate 2. What counts as high-impact is pinned as well: a target that
-    is not a model route and is in a high-impact class, and a target the registry does not know.
-
-    '
-  not_shown: 'Any real timestamp. The tests hand the crate an age as a duration and the revocation copy as a scripted answer:
-    nothing is received, signed, verified or aged, no clock is read and no stream is cut or restored, so "until it holds a
-    fresh timestamp again" is shown only as the fresh state permitting what the restricted state refuses. The status 503 is
-    asserted for `StaleFreshness` when the copy cannot be read; the ladder tests assert the reason, and the status is that
-    of the reason. "The target receives nothing" is shown as "not forwarded" by an in-process pipeline, not against a backend.
-    A model route is not high-impact on the ladder in this crate, whatever its classes: it runs on a live tree while restricted
-    or in a sustained partition if it reads or adds, and while contained if it reads. Whether that is what the register means
-    is the open vote V17 on the ledger, and these tests take no side. Only the gateway''s thresholds exist: the sidecar''s
-    60 s and the limit of 15 minutes for middleware and hook daemons are not in the crate.
-
-    '
-- requirement: PRIN-085
-  covers: partial
-  tests:
-  - tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage
-  - tatarus-core::lib::reason::tests::a_policy_error_is_a_refusal
-  - tatarus-pep::fail_closed::a_503_is_given_for_an_outage_and_for_nothing_else
-  - tatarus-pep::fail_closed::a_bad_token_is_a_401_and_a_verifier_that_is_down_is_an_outage
-  - tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage
-  - tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny
-  - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
-  shows: 'For every reason the crate has, the status follows the reason''s kind: an outage is 503, a refusal or a held request
-    is a 4xx, a throttle is 429 and an unknown outcome is 504, so no refusal is a 503 and no outage is a 4xx. A policy error
-    is a refusal and is 403. At each of the five dependencies the pipeline asks (the token verifier, the revocation copy,
-    admission, the route rules and the Engine) each of the three ways of failing to answer (unavailable, past its deadline,
-    unreadable) is scripted, and the status is 503 exactly when the failure is classed as an outage: a dependency that is
-    down or late always is, and an unreadable answer is only from the revocation copy and from admission. Over 20,000 generated
-    combinations of answers from all of them, a refused call has status 503 exactly when its reason is an outage reason.
-
-    '
-  not_shown: 'That the cause is what a receipt records. The register''s procedure compares the cause recorded in the receipt
-    with the status, over the policy suite and the fault-injection suite; there are no receipts and no such suites here, and
-    "the cause" is the crate''s own classification. That classification decides what an unreadable answer is, and it does
-    so differently at each port: from the token verifier it is a 401 (`invalid_token`), from the route rules a 403 (`route_forbidden`),
-    from the Engine a 403 (`policy_error`), and from the revocation copy and from admission a 503. Whether an unreadable answer
-    is a "dependency failure" in the sense of this sentence is a reading these tests do not settle; they pin the crate''s
-    choice.
-
-    '
-- requirement: ARCH-259
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage
-  - tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them
-  - tatarus-pep::fail_closed::the_gateway_thresholds_are_the_specifications
-  - tatarus-pep::fail_closed::what_counts_as_high_impact_as_needing_resolution_and_as_a_new_delegation
-  shows: 'A gateway whose copy is restricted refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`,
-    with the budget untouched and only the token verifier and the revocation copy asked, while a read-only tool of the internal
-    record on a live tree is forwarded in the same state. The ladder''s rows are read one phrase at a time: a read-only payment
-    tool and a call to an agent are refused when restricted, a read-only tool of the internal record runs on a live tree and
-    is refused on a tree that is not live. At a gateway the restricted state begins at 5,000 ms.
-
-    '
-  not_shown: 'The signed timestamp and the Revocation service: the age is an argument. "Restore the stream: high-impact calls
-    are served again" is not run; the fresh state permitting them is shown by the ladder tests only. Other nodes'' limits
-    are not in the crate. The model-route rows are the open vote V17, and the tests take no side.
-
-    '
-- requirement: ARCH-261
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::the_gateway_thresholds_are_the_specifications
-  - tatarus-pep::fail_closed::the_ladder_permits_exactly_what_the_specification_lists
-  - tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them
-  - tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage
-  shows: '`Freshness::at_gateway` maps a staleness of 4,999 ms to the warning state and 5,000 ms to the restricted state (and
-    2,499 ms and 2,500 ms to fresh and warning, the alert of the register''s note). The warning state permits every call (each
-    of the 36 targets, on a live tree and on a new one, against a second copy of the table); the restricted state refuses
-    a destructive tool in every high-impact class and a read-only payment tool.
-
-    '
-  not_shown: 'The test puts exactly 5,000 ms in the restricted state. The statement says "older than 5 seconds" and the procedure
-    says calls are served "while the newest timestamp is under 5 seconds old" and refused "once it is older": a staleness
-    of exactly 5 s is outside both phrases, and the crate refuses it. No clock is read, so the 500 ms cadence of the procedure
-    is not run, and the two halves (age to state, state to calls) are tested separately: no test sends a call at a given age.
-
-    '
-- requirement: MODE-172
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::the_gateway_thresholds_are_the_specifications
-  - tatarus-pep::fail_closed::the_ladder_permits_exactly_what_the_specification_lists
-  - tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them
-  - tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage
-  shows: 'A gateway whose newest timestamp is 4,999 ms old is in the warning state, which permits every call (each of the
-    36 targets, on a live tree and on a new one, against a second copy of the table), and one 5,000 ms old is restricted:
-    it refuses a destructive tool in every high-impact class as `StaleFreshness` without asking the Engine, and a call to
-    an agent (MODE-163''s new delegation), and it runs read-only tools of the internal record on live trees, as the ladder''s
-    rows say.
-
-    '
-  not_shown: 'As ARCH-261: a staleness of exactly 5 s counts as stale where the statement says "older than 5 s"; there is
-    no clock, and the 4 s and 6 s calls of the procedure are not sent (the nearest ages pinned are 4,999 ms and 5,000 ms).
-    That the refusal is a 503 with a `Retry-After` header: the reason is an outage and the crate gives a delay, and the header
-    is the adapter''s, which is not built. "No dispatch intent is written" (MODE-163) is shown only as the Engine not being
-    asked.
-
-    '
-- requirement: LIFE-017
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::a_call_with_no_proved_caller_is_refused_before_anything_is_asked
-  - tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says
-  shows: 'A call for which the transport proved no caller is refused at gate 1 as `Unauthenticated`, whether or not it carries
-    a token. Nothing is asked of the token verifier, the revocation copy, admission, the route rules or the Engine, no budget
-    is touched, and the refusal carries the call''s own trace. `Unauthenticated` is a 401: its text, kind, status and JSON-RPC
-    code are written out for every reason in the table of `reason_statuses`. The pipeline test pins the reason, and the table
-    pins the status of that reason.
-
-    '
-  not_shown: 'The connection. The crate takes the proved caller as an input and terminates no connection, so "refuses the
-    connection", a mutual-TLS listener without a client certificate and an invalid OIDC token at an edge route are not run.
-    No span is produced, so "no gate 2 span appears" is shown only as "no later dependency was asked".
-
-    '
-- requirement: LIFE-027
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::a_bad_token_is_a_401_and_a_verifier_that_is_down_is_an_outage
-  - tatarus-pep::fail_closed::a_listed_call_is_revoked_whatever_the_freshness
-  - tatarus-pep::fail_closed::a_workload_without_a_token_is_refused_and_the_verifier_is_not_asked
-  - tatarus-pep::fail_closed::a_user_at_the_edge_needs_no_token_and_must_not_present_one
-  - tatarus-pep::steps::a_workload_whose_token_nobody_verified_is_refused
-  - tatarus-pep::steps::a_workload_without_a_token_is_refused_whatever_the_adapter_reports
-  - tatarus-pep::steps::a_user_at_the_edge_is_refused_if_a_token_or_a_verifier_answer_is_present
-  - tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says
-  shows: 'A token that the verifier answers as invalid, as needing a proof or as belonging to an expired tree, and an answer
-    the crate cannot read, are refused at gate 2 with status 401 (`invalid_token`, `proof_required`, `tree_expired`), with
-    the budget untouched and only the verifier asked. A workload with no token is refused as `invalid_token` without asking
-    the verifier, whatever an adapter says the verifier answered; a workload whose token nobody verified is refused; a user
-    at the edge who presents a token, or for whom a verifier answer is supplied, is refused. A call that the node''s revocation
-    copy lists is refused as `revoked` at gate 2 in each of the six freshness states, and admission is not asked. `revoked`
-    is a 401, as are `invalid_token`, `proof_required` and `tree_expired`: the table of `reason_statuses` writes out the status
-    of each. The pipeline tests pin the reason, and the table pins the status of that reason.
-
-    '
-  not_shown: 'The checks themselves. Token type, signature, issuer, audience, expiry, key binding and the request-bound proof
-    belong to the token verifier, which is not built; the tests script its answer. The revocation lookup is one boolean from
-    a scripted copy, so which identifiers are looked up (the txn, the workload, the pod instance, the user, the tool, the
-    backend) is not shown. A verifier that is down is a 503 (an outage) and not a 401, so the statement is read here as being
-    about tokens that fail a check. Resetting an open stream is not shown.
-
-    '
-- requirement: LIFE-031
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::every_answer_of_admission_but_admitted_refuses_and_reserves_nothing
-  - tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage
-  - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
-  - tatarus-pep::fail_closed::a_pause_carries_the_ticket_and_releases_the_reservation
-  - tatarus-pep::fail_closed::a_response_is_delivered_only_on_an_explicit_release_for_this_call_and_operation
-  - tatarus-pep::fail_closed::a_response_the_engine_withholds_is_recorded_and_settled_by_the_engine
-  - tatarus-pep::steps::giving_a_call_up_returns_the_reservation_to_release
-  shows: 'A call goes on only after admission has answered `Admitted` with a reservation: every other answer (a rate limit,
-    a call cap, a budget, an overload, or a port that is down, late or unreadable) refuses the call at gate 3 with the budget
-    untouched. Once a reservation is held, every later way for the call to stop hands it back to be released: a route rule
-    that fails or an evaluator that is down, an Engine refusal or failure, and a pause for approval; a call given up before
-    dispatch returns it, from the step after admission and from the step after the route rules. Over 20,000 generated combinations,
-    a refused call carries a release of the reservation exactly when one had been made and leaves the budget untouched otherwise.
-    At gate 8 a response that is delivered, and one that the Engine withholds, hand back the reservation to be settled.
-
-    '
-  not_shown: 'The reservation itself. Admission is a scripted port that returns an opaque value: no counter store is touched,
-    no two calls are concurrent and no budget is computed, so the register''s procedure (a budget for one call and two concurrent
-    calls) is not run and "visible in the counter store" is not shown. That the crate hands back the value it was given is
-    all "settled" means here; what the Engine does with it is not built.
-
-    '
-- requirement: LIFE-032
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage
-  - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
-  shows: 'After admission the route''s rules are asked, before the Engine. A rule that does not hold refuses the call at gate
-    3 as `RouteForbidden` (403) with the reservation released and the Engine never asked; an answer the crate cannot read
-    is refused the same way; and an evaluator that is down or past its deadline is an outage (`DependencyUnavailable`, 503).
-    Over 20,000 generated combinations a call is forwarded only if the rules passed, and refused if they did not.
-
-    '
-  not_shown: 'CEL. The crate never sees an expression: the port answers "passes" or "fails". "A request that satisfies the
-    rule goes on to gate 4" is shown only as a scripted pass. No route is matched and no request attribute is read.
-
-    '
-- requirement: LIFE-037
-  covers: partial
-  tests:
-  - tatarus-mcp::lib::jsonrpc::tests::duplicate_members_are_refused_at_every_depth
-  shows: 'The strict JSON-RPC parser of the MCP crate refuses a request in which an object has the same member twice, at the
-    top level and inside params, including when the second spelling hides behind a \u escape (`"method"` is `method`). The
-    error is `NotStrictJson`.
-
-    '
-  not_shown: 'Gate 4. The Engine is built to the level of its primitives only; there is no gate sequence that calls this parser.
-    The test shows the parser the Engine will call, not the Engine.
-
-    '
-- requirement: LIFE-038
-  covers: partial
-  tests:
-  - tatarus-canon::rfc8785::every_reference_input_canonicalises_to_exactly_the_reference_output
-  - tatarus-canon::rfc8785::the_ten_thousand_number_vectors_of_the_reference_canonicalise_exactly
-  - tatarus-canon::rfc8785::number_serialisation_samples_from_the_rfc_and_the_reference
-  - tatarus-canon::rfc8785::members_sort_by_utf16_code_units_as_in_rfc_8785_section_3_2_3
-  - tatarus-canon::rfc8785::strings_are_escaped_as_in_section_3_2_2_2
-  shows: '`tatarus-canon` writes the RFC 8785 canonical form: it reproduces the reference implementation''s six input/output
-    pairs byte for byte, the reference''s 10,000 IEEE-754-to-ECMAScript number vectors, the RFC''s appendix B number samples,
-    the UTF-16 code-unit order of member names (an emoji sorts before U+FB33 though its UTF-8 bytes sort after) and the string
-    escapes of section 3.2.2.2. The fixtures are the reference implementation''s files (the README in the fixture directory
-    gives the source commit and licence).
-
-    '
-  not_shown: 'Gate 4. The Engine does not exist as a gate sequence, so no request is rebuilt in canonical form by it; this
-    is the function it would call. The differential run of 645,388 inputs against the Go package is a script run by hand (`tools/differential`),
-    not a named test, so it is not listed. The fixtures were not re-fetched from the source in this session.
-
-    '
-- requirement: LIFE-114
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::a_response_is_delivered_only_on_an_explicit_release_for_this_call_and_operation
-  - tatarus-pep::fail_closed::the_response_side_carries_the_tag_the_request_side_minted
-  - tatarus-pep::fail_closed::a_response_the_engine_withholds_is_recorded_and_settled_by_the_engine
-  - tatarus-pep::fail_closed::without_a_usable_reply_at_gate_8_nothing_is_delivered
-  - tatarus-pep::fail_closed::a_response_is_delivered_exactly_on_a_release_for_this_call_and_operation
-  - tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says
-  shows: 'The enforcement point hands a backend''s response to the caller only on the Engine''s explicit release for this
-    call (the tag the call was minted with comes back on the reply) and this operation. A reply that withholds it becomes
-    a `ResponseWithheld` refusal at gate 8 with the call''s trace, decided by the Engine, with the reservation settled and
-    no response in it. An Engine that is down or late, a reply the crate cannot read, a release or a withhold about another
-    operation or about another send of the operation, and a reply whose tag was never filled in all deliver nothing. Over
-    20,000 generated replies for every kind of target, a response is delivered exactly when the reply is a release for this
-    call and operation. A withheld response is a 403 refusal: the table of `reason_statuses` writes out `response_withheld`
-    as built, since the specification gives gate 8 no status.
-
-    '
-  not_shown: 'Gate 8. The scan that decides to withhold belongs to the Engine and does not exist; the tests script its reply.
-    "None of the response body" is shown by the refusal having no field for one, not by inspecting what a transport sends.
-    Whether `response_withheld` is in "the fixed list" is the open question LIFE-Q19. The requirement is Phase 3b: this is
-    the response side of the enforcement point, built ahead of the scan.
-
-    '
-- requirement: LIFE-117
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::a_503_is_given_for_an_outage_and_for_nothing_else
-  - tatarus-pep::fail_closed::a_bad_token_is_a_401_and_a_verifier_that_is_down_is_an_outage
-  - tatarus-pep::fail_closed::a_revocation_copy_that_cannot_be_read_is_an_outage_for_every_call
-  - tatarus-pep::fail_closed::every_answer_of_admission_but_admitted_refuses_and_reserves_nothing
-  - tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage
-  - tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny
-  - tatarus-pep::fail_closed::a_backend_that_was_not_reached_may_be_retried_and_releases_the_reservation
-  - tatarus-pep::fail_closed::a_call_that_changes_nothing_and_got_no_answer_may_be_retried
-  - tatarus-pep::fail_closed::without_a_usable_reply_at_gate_8_nothing_is_delivered
-  - tatarus-pep::fail_closed::only_what_fits_the_reason_survives_from_an_engine_refusal
-  - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
-  - tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage
-  - tatarus-core::lib::refusal::tests::only_retryable_reasons_carry_a_retry_delay
-  shows: 'Each dependency the pipeline asks is scripted down and past its deadline: the token verifier (`DependencyUnavailable`),
-    the revocation copy (`StaleFreshness`), admission, the route rules, the Engine before dispatch, the backend (`BackendUnavailable`,
-    both when it was not reached and, for a call that changes nothing, when it gave no answer) and the Engine''s reply at
-    gate 8 (for a call that changes nothing). Each is a reason of kind outage and, at every gate but the last, the status
-    is asserted to be 503; at gate 8 the reason is asserted and the status is that of the reason. A refusal carries a delay
-    exactly when its reason is an outage or a throttle, never 0 and never more than 300 s: an Engine''s delay is passed on
-    up to that, and the crate''s positive default is used when it gives none or 0. Over 20,000 generated combinations a refusal
-    has status 503 exactly when its reason is an outage.
-
-    '
-  not_shown: 'The header. The crate produces a refusal with a delay in seconds; the status line and the `Retry-After` header
-    belong to the adapter, which is not built, so "carries Retry-After" is shown as "carries a delay". Of the register''s
-    dependencies (relationship store, advisor, fast path, Token Service, vault, Receipt WAL) only the five ports and the backend
-    exist in the crate, and gates 4 to 6 are seen only as the Engine''s answer. The two cases that the register''s note says
-    are not a 503 (a deep path that is down may send a high-impact action to approval, and one that is slow gives a pending
-    ticket in hold mode) are not shown. For a call that may have changed state, a down or late Engine reply at gate 8 is not
-    a 503 but `outcome_unknown` with status 504 (see LIFE-178). An unreadable answer is not always an outage: see PRIN-085.
-
-    '
-- requirement: LIFE-118
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::a_503_is_given_for_an_outage_and_for_nothing_else
-  - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
-  - tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage
-  shows: 'A dependency that is unavailable or past its deadline is reported as a reason of kind outage at each of the five
-    ports, and the kinds map to statuses so that an outage is never a 4xx and no denial is a 503. Over 20,000 generated combinations
-    of answers a refusal has status 503 exactly when its reason is an outage, so no refusal made for a down or late dependency
-    has the status of a denial.
-
-    '
-  not_shown: 'Receipts: none exist, so "no receipt records a policy or inspection denial for those calls" is not shown. The
-    JSON-RPC refusal reason is not examined. "Late" is a scripted `DeadlineExceeded`: the crate measures no deadline. An unreadable
-    answer from the route rules or the Engine is a denial by design (see PRIN-085), and these tests do not treat it as a dependency
-    being down.
-
-    '
-- requirement: LIFE-147
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
-  - tatarus-engine::property_invariants::release_restores_exact_usage_and_is_idempotent
-  shows: BudgetLedger::release returns reserved units and call count idempotently after a rejected call.
-  not_shown: Release of spend reservations in a live PostgreSQL Token Service database.
-- requirement: LIFE-178
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::a_call_whose_outcome_matters_and_got_no_answer_names_its_operation_and_must_not_be_retried
-  - tatarus-pep::fail_closed::a_call_that_changes_nothing_and_got_no_answer_may_be_retried
-  - tatarus-pep::fail_closed::a_backend_that_was_not_reached_may_be_retried_and_releases_the_reservation
-  - tatarus-pep::fail_closed::an_open_operation_reported_by_the_engine_reaches_the_caller_with_its_id
-  - tatarus-pep::fail_closed::without_a_usable_reply_at_gate_8_nothing_is_delivered
-  - tatarus-pep::fail_closed::what_counts_as_high_impact_as_needing_resolution_and_as_a_new_delegation
-  - tatarus-core::lib::refusal::tests::an_outage_is_never_final_and_a_denial_always_is
-  shows: 'When a call was sent and the backend gave no answer, the caller''s refusal depends on whether the outcome matters.
-    For a call that can change state (an additive or a destructive effect), a read in a high-impact class, or a model route
-    in one, it is `outcome_unknown` with status 504, the operation''s ID and no delay; the reservation is held and the Engine
-    is told the outcome is unknown. Which calls these are is pinned for 36 kinds of target and for an unknown target: any
-    effect but read-only, or any high-impact class, model routes included (the ladder''s exception for them does not apply
-    here). A call that was never sent (the backend was not reached) is a `BackendUnavailable` 503 with the reservation released
-    and the outcome "not sent". At gate 8, when the Engine''s reply is unusable after the call was sent, the same split holds.
-    An unknown outcome that the Engine reports reaches the caller with its ID, status 504 and no delay. `outcome_unknown`
-    is final, as a denial is, and an outage is not.
-
-    '
-  not_shown: 'A timer: "no answer" is what the adapter reports, not a timeout the crate measures, and the register''s procedure
-    (time out a real high-impact call after it was sent) is not run. The status line and the absence of a `Retry-After` header
-    are the adapter''s; the tests show the absence of a delay. For a call that changes nothing and is in no high-impact class,
-    the crate reports an unknown outcome to the caller as `backend_unavailable` (503, with a delay), and at gate 8 as `dependency_unavailable`
-    or `response_withheld`, and not as `outcome_unknown`, while it tells the Engine the outcome is unknown. The statement
-    says an unknown outcome is "never reported as an outage to retry". The crate follows the rest of the section, in which
-    only calls that must be resolved have an operation to name (LIFE-Q20); whether that is what the statement means is not
-    settled by these tests.
-
-    '
-- requirement: LIFE-199
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::every_answer_of_admission_but_admitted_refuses_and_reserves_nothing
-  - tatarus-pep::steps::a_limit_that_says_when_it_lifts_is_passed_on_up_to_five_minutes
-  - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
-  - tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage
-  - tatarus-core::lib::refusal::tests::only_retryable_reasons_carry_a_retry_delay
-  - tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says
-  - tatarus-core::reason_statuses::a_status_says_what_kind_of_answer_it_is
-  shows: 'The four answers of admission that mean "not now" (a rate limit, a call cap, a budget, an overload that sheds) each
-    refuse the call at gate 3 with a reason of their own, with the budget untouched and nothing after admission asked. Each
-    reason has a default retry delay, and a delay that admission gives is passed on: none, 0 and 1 give 1 s, which is the
-    default, so the test cannot tell a kept 1 from the default; 7 and 300 s are kept; 301 s and more are cut to 300 s. Every
-    reason of the throttled kind has status 429 and carries a delay, and only outage and throttled reasons can carry one.
-    The four reasons above are each written out at 429 in the table of `reason_statuses`, with their text, kind and JSON-RPC
-    code, and a status of 429 belongs to the throttled kind alone.
-
-    '
-  not_shown: 'Nothing is counted and nothing is shed under load: admission is scripted. The `Retry-After` header is the adapter''s.
-    The register''s procedure (exceed each limit and overload a node) is not run.
-
-    '
-- requirement: LIFE-200
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage
-  - tatarus-pep::fail_closed::a_revocation_copy_that_cannot_be_read_is_an_outage_for_every_call
-  - tatarus-pep::fail_closed::an_allow_for_a_target_the_ladder_refuses_is_not_forwarded
-  - tatarus-pep::fail_closed::a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_refuses
-  - tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage
-  shows: 'A call that the node''s freshness state does not let run is refused as `StaleFreshness`, a reason of kind outage,
-    so with status 503 and a delay, and nothing is forwarded. At gate 2 this happens before admission is asked, and also when
-    the revocation copy cannot be read at all (asserted as 503). When the Engine allowed a target that the state refuses,
-    the refusal is the same, the reservation is released and the operation the Engine opened is closed as not sent; and a
-    copy that went stale while the Engine worked stops the call at dispatch in the same way.
-
-    '
-  not_shown: 'Where staleness comes from: no timestamp and no Revocation service exist, and the register''s procedure (cut
-    a node off, then send a high-impact call) is not run. For the cases of the ladder the tests assert the reason; the status
-    is that of the reason (503 is asserted for `StaleFreshness` when the copy cannot be read, and by kind in the core test).
-    The header is the adapter''s.
-
-    '
-- requirement: LIFE-203
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::a_call_whose_outcome_matters_and_got_no_answer_names_its_operation_and_must_not_be_retried
-  - tatarus-pep::fail_closed::an_open_operation_reported_by_the_engine_reaches_the_caller_with_its_id
-  - tatarus-pep::fail_closed::what_counts_as_high_impact_as_needing_resolution_and_as_a_new_delegation
-  shows: 'For a call that can change state and was sent without an answer (the tests use an additive tool and a destructive
-    one), the refusal is `outcome_unknown` with status 504, the operation''s ID and no retry delay; the same holds for an
-    unknown outcome that the Engine reports. The crate also gives it for a read in a high-impact class and for a model route
-    in one, which goes further than "state-changing".
-
-    '
-  not_shown: 'The wire form and the headers: the refusal is a value, so "no `Retry-After` header" is shown as the absence
-    of a delay. No backend accepts a request and goes quiet: "no answer" is what the adapter reports. "State-changing" against
-    "high-impact" is the open question LIFE-Q20, and the crate''s rule is the wider one.
-
-    '
-- requirement: LIFE-209
-  covers: partial
-  tests:
-  - tatarus-core::lib::reason::tests::texts_are_unique_snake_case_and_match_serde
-  - tatarus-core::lib::reason::tests::stages_are_numbered_in_order
-  - tatarus-pep::fail_closed::a_refusal_from_the_engine_is_passed_on_with_the_calls_own_trace
-  - tatarus-pep::fail_closed::a_refusal_the_engine_cannot_have_made_is_a_policy_error
-  - tatarus-pep::fail_closed::a_pause_carries_the_ticket_and_releases_the_reservation
-  - tatarus-pep::fail_closed::a_pause_whose_reason_is_not_held_for_approval_is_a_policy_error
-  - tatarus-pep::fail_closed::a_pause_from_a_gate_that_cannot_require_approval_is_a_policy_error
-  - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
-  shows: 'Every reason the crate gives is a member of one enumeration (`Reason::ALL`). Its texts are unique, lower case with
-    underscores, and the same on the wire as in the status mapping, in both directions, and the eight stages are numbered
-    `gate1` to `gate8` in order. Over 20,000 generated combinations of answers, every refusal and every pause that the pipeline
-    makes carries a stage and the call''s own trace ID, and an Engine''s refusal is passed on with the call''s trace and not
-    the one the Engine put in it. A refusal that the Engine could not have made (18 combinations: a gate it does not run,
-    a reason only the enforcement point gives, a reason of a gate that has not run, a hold without a ticket, an unknown outcome
-    that names no operation) is turned into a policy error instead of being passed on, and a pause must be for an approval
-    reason and from a gate that can require one.
-
-    '
-  not_shown: 'That the list is short and published. The section does not give the list, the stage values or the field names
-    (LIFE-Q19), so the enumeration and the wire names are the crate''s own and the "published fixed list" is not shown. The
-    conformance suite''s refusals are not collected, and the trace equality is over the pipeline''s own refusals, not an adapter''s.
-
-    '
-- requirement: LIFE-210
-  covers: partial
-  tests:
-  - tatarus-core::lib::refusal::tests::wire_form_has_no_free_text
-  - tatarus-pep::fail_closed::only_what_fits_the_reason_survives_from_an_engine_refusal
-  shows: 'The wire form of a denial is exactly its reason, its stage and its trace ID (the exact JSON text is compared), and
-    a refusal that carries any other member, such as a `message`, is rejected when read. When an Engine''s refusal passes
-    through the enforcement point, only what fits its reason survives: a denial loses a delay and an operation that the Engine
-    put on it.
-
-    '
-  not_shown: 'The canary procedure. No policy is evaluated, so no policy source exists to leak, and an evaluation error is
-    not produced. The wire form of a refusal that carries a delay or an operation ID is not compared in text. The answers
-    a transport adds (headers, a JSON-RPC message) are not in the crate and not examined.
-
-    '
-- requirement: DEL-012
-  covers: partial
-  tests:
-  - tatarus-crypto::lib::jws::tests::an_unsigned_token_is_refused_whatever_its_header_says
-  - tatarus-crypto::lib::jws::tests::the_algorithm_is_the_keys_and_the_header_cannot_change_it
-  - tatarus-crypto::lib::jws::tests::the_pinned_verifier_accepts_the_rfc_examples_and_both_ed25519_names
-  - tatarus-crypto::lib::jws::tests::the_unpinned_verifier_accepts_a_header_that_lies_and_the_pinned_one_does_not
-  - tatarus-crypto::lib::jws::tests::a_header_that_does_not_name_the_algorithm_of_the_key_is_refused
-  - tatarus-crypto::lib::jws::tests::a_repeated_alg_is_refused_whichever_comes_first_and_however_it_is_spelled
-  - tatarus-crypto::lib::jws::tests::the_pinned_verifier_checks_the_signature_before_it_reads_the_header
-  shows: 'A token whose header says `alg: none` has no signature segment and is refused when it is split (`EmptySegment`,
-    or `SegmentCount` with two segments). A token that claims HS256 and carries an HMAC computed with the public key (raw
-    bytes or SPKI) as the MAC key is refused under both the ES256 and the Ed25519 key (`InvalidLength`): verification uses
-    the algorithm of the key the caller chose, never the header''s, and the module has no MAC verification to be confused
-    into. `verify_compact_pinned` then requires the authenticated header to name the key''s algorithm. A token that is genuinely
-    signed and whose header says `none`, `HS256`, `RS256`, `ES384`, the other key''s algorithm, another spelling (`es256`,
-    `ES256 `), no `alg`, an empty `alg` or an `alg` that is not a string is refused (`AlgMismatch`). A repeated `alg`, in
-    either order or written with an escape, is refused (`Header`). A forged header fails on the signature before the header
-    is read. The RFC 7515 and RFC 8037 examples and both JOSE spellings of Ed25519 are accepted. The same test file shows
-    that the unpinned `verify_compact` accepts the header that lies.
-
-    '
-  not_shown: 'That anything calls the pinned verifier. Nothing else on this branch does, because the Token Service and the
-    PEP, which would, are built to the level of primitives only; and `verify_compact` stays public and does not read the header,
-    so a caller that picks it gets the gap back. Making it crate-private is the structural fix and waits for the consumers
-    to move. Nor is it shown that an issuer''s keys are pinned: choosing the key, and refusing "ES256 signed by an unpinned
-    key", is the caller''s job. On `claude/zealous-bardeen-biriqv` at `d9b5bfa`, `tatarus-token` makes its own header check
-    (`AlgNotPinned`, `AlgRefused`); its test `profile::refuses_alg_none_and_symmetric_confusion` is not on this branch and
-    so is not listed. I ran it there: it passes, and it fails when the pinned-algorithm check is removed.
-
-    '
-- requirement: DEL-084
-  covers: partial
-  tests:
-  - tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads
-  - tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count
-  - tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either
-  shows: 'A Registry file loads only when two signers who hold the registry-reviewer role have signed its canonical bytes;
-    one signer, or a second signer without the role, is refused with `InsufficientSigners`. The agents of the test file carry
-    a `stateIsolation` value and the digest of the loaded registry is the SHA-256 of the file''s canonical bytes, so the signature
-    is over a payload that contains the agent entries.
-
-    '
-  not_shown: 'That `stateIsolation` specifically is in the signed bytes: no test changes only that member and sees the signature
-    fail. The signing page that shows the two reviewers the declaration and the entry''s grants is not built.
-
-    '
-- requirement: POL-018
-  covers: partial
-  tests:
-  - tatarus-pep::fail_closed::a_503_is_given_for_an_outage_and_for_nothing_else
-  - tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny
-  - tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage
-  - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
-  shows: 'A dependency that is unavailable or past its deadline, at any of the five ports, is refused as an outage with status
-    503 and a retry delay, and the call is not forwarded. When the Engine is the one that failed, the reservation is released
-    and the refusal records the outcome as not sent. Over 20,000 generated combinations of answers, a call is forwarded exactly
-    when a separately written oracle says that every step allows it, so no failure of any dependency produces a forward.
-
-    '
-  not_shown: 'The advisor and the relationship store sit inside the Engine, which is not built; the crate sees only the Engine''s
-    answer, so "stop each dependency in turn (advisor, relationship store)" is not run. "Down" and "late" are scripted failures,
-    and no deadline is measured. The `Retry-After` header is the adapter''s. An unreadable answer from the route rules or
-    the Engine is refused as a 403, not a 503 (see PRIN-085).
-
-    '
-- requirement: POL-075
-  covers: partial
-  tests:
-  - tatarus-core::lib::action::tests::a_trust_tier_is_0_to_3_and_only_0_and_1_are_internal
-  - tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three
-  - tatarus-registry::suite::validation::an_agent_that_records_nothing_is_tier_three_level_one_and_shared_mutable
-  - tatarus-registry::suite::lint::tier_two_is_warned_about_too_and_tier_one_is_not
-  shows: 'The trust tier is a type that holds 0 to 3 and refuses 4 and above, a string, a negative number, a fraction and
-    null, in the number form and in the serde form a Registry file uses. Tiers 0 and 1 are internal and 2 and 3 are not. Backend
-    and agent entries of the Registry carry it as an optional attribute, and an entry that records none is tier 3, untrusted.
-    The unlabelled-source lint warns for a tier 2 backend and not for a tier 1 one.
-
-    '
-  not_shown: 'That tier 2 means a partner: nothing in the code distinguishes tier 2 from tier 3 beyond the lint, which (read,
-    not tested here) treats them alike; the names are in a doc comment. What a policy does with a tier is not shown here (the
-    policy crate''s use of it was not read for this entry).
-
-    '
-- requirement: APR-079
-  covers: full
-  tests:
-  - tatarus-registry::suite::validation::a_tool_in_a_class_that_needs_a_preview_must_state_one
-  - tatarus-registry::suite::validation::a_preview_is_stated_by_a_preview_tool_or_by_a_declaration
-  - tatarus-registry::suite::validation::a_tool_that_records_no_class_is_in_every_class_and_must_state_a_preview
-  - tatarus-registry::suite::validation::the_other_classes_need_no_preview
-  - tatarus-registry::suite::validation::a_tool_that_names_a_preview_tool_and_declares_none_is_refused
-  - tatarus-registry::suite::validation::a_preview_or_status_tool_that_is_not_read_only_is_refused
-  - tatarus-registry::suite::load::a_file_that_fails_validation_does_not_advance_the_version
-  shows: 'For each of the production database, production filesystem and financial transaction classes, a tool that states
-    no preview is refused with `PreviewNotStated`, and it is accepted when it names a read-only `previewTool`, or sets `previewSupported`
-    to true (the server implements x-tatarus-preview), or sets it to false. A tool that records no class counts as being in
-    every class, so it must state one. The three other classes need none. Naming a preview tool while declaring none is a
-    contradiction and is refused; a preview tool that is not read-only is refused, including one that records no effect. A
-    file that fails validation is not loaded.
-
-    '
-- requirement: MED-052
-  covers: partial
-  tests:
-  - tatarus-mcp::lib::jsonrpc::tests::duplicate_members_are_refused_at_every_depth
-  shows: 'As LIFE-037: the parser refuses a body with a repeated member at every depth, including a repeat hidden behind an
-    escape.
-
-    '
-  not_shown: 'The Engine and the PEP, which are the components the requirement names, are built to the level of primitives.
-    No request reaches this parser through either of them.
-
-    '
-- requirement: MED-068
-  covers: partial
-  tests:
-  - tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_canonical_string
-  - tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest
-  - tatarus-registry::suite::pin_vectors::changing_any_covered_member_changes_the_pin
-  - tatarus-registry::suite::pin_vectors::a_member_the_scheme_does_not_cover_is_refused_whatever_its_value
-  - tatarus-registry::suite::pin_vectors::a_member_outside_the_covered_set_has_no_pin_and_no_reduced_form
-  - tatarus-registry::suite::pin_vectors::the_pin_does_not_depend_on_the_order_the_members_were_inserted_in
-  - tatarus-registry::suite::contract_replay::the_registry_agrees_with_the_contract_on_all_but_the_one_case_v10_splits
-  - tatarus-registry::suite::contract_replay::a_descriptor_with_an_unknown_member_is_refused_as_the_contract_requires
-  - tatarus-registry::suite::validation::a_definition_with_a_member_the_pin_does_not_cover_is_refused_at_registration
-  - tatarus-registry::suite::validation::a_present_description_that_is_not_a_string_is_refused_at_registration
-  - tatarus-registry::suite::drift::a_member_the_pin_does_not_cover_hides_that_tool_and_only_that_tool
-  - tatarus-registry::suite::drift::a_present_description_that_is_not_a_string_hides_the_tool_at_live_observation
-  - tatarus-registry::suite::gateway_agreement::the_two_lists_name_the_same_members
-  - tatarus-registry::suite::gateway_agreement::a_member_outside_the_covered_set_is_refused_by_both
-  - tatarus-mcp::lib::toollist::tests::a_visible_tool_with_a_member_the_pin_does_not_cover_is_refused
-  - tatarus-mcp::lib::toollist::tests::a_present_description_that_is_not_a_string_is_refused
-  shows: '`pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from `name`, `title`, `description`,
-    `inputSchema`, `outputSchema`, `annotations` and `_meta`. It reproduces the 14 reference vectors byte for byte (canonical
-    text and digest). Changing any one of those seven members changes the pin, and the order the members were inserted in
-    does not. A definition with any other top-level member (`icons`, `execution`, an unknown one, a near miss of a covered
-    name) has no pin: it is refused at registration, it is hidden when a server shows it (the other tools of the list are
-    served), and the gateway''s `tools/list` filter refuses a visible tool that carries one (ledger V11). A description that
-    is present and not a string, `null` included, is refused at the same three places (ledger V10). The 27 descriptors of
-    the shared contract of PR 12 at `388e0c8` replay through the Registry: 17 digests and 9 refusals agree with the reference
-    release''s recorded outcome, and the one difference is `description-null`, which V10 keeps on purpose. The gateway''s
-    list of members it serves and the pin''s list of covered members are the same set; a test that links both crates compares
-    them.
-
-    '
-  not_shown: "That the Engine computes the pin over the descriptor a model can actually see: the Engine and the AgentBOM compiler\
-    \ are not built. That the Registry and the gateway never disagree: the pin reads `null` as absent for five optional members\
-    \ and the filter refuses it, which can only deny, and a test records it (`a_null_for_an_optional_member_is_where_the_two_differ`).\
-    \ The fourteen vectors are the reference tool's file as this repository holds it. The file is byte-identical (SHA-256\
-    \ `f736e12f\u2026474c`, compared) to the copy under `tests/fixtures/contracts/symbiote/` on `origin/feat/tatarusgate-architecture-v1`,\
-    \ whose PROVENANCE.md says it came from Nexus-Symbiote at `76c28be`. The 27 descriptors are byte-identical (SHA-256 `791cbabc\u2026\
-    3580`, checked by a test) to PR 12's file; their outcomes are recorded there and were not re-derived from the reference\
-    \ release here. No test runs the reference tool.\n"
-- requirement: MED-070
-  covers: partial
-  tests:
-  - tatarus-registry::suite::pin_vectors::there_are_fourteen_vectors_with_distinct_ids
-  - tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest
-  - tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current
-  - tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right
-  shows: 'The scheme is named `rfc8785-jcs-v2`, every pin the Registry produces carries that name, and the digests equal the
-    14 vectors of the reference tool''s file. A pin in any other scheme is never current, and the Registry refuses it even
-    when its digest is right.
-
-    '
-  not_shown: 'That one digest serves both the pin and an AgentBOM: the AgentBOM compiler is not built. The match with the
-    reference tool is a match with its vectors (byte-identical to the copy with a provenance note on the architecture branch,
-    see MED-068), not with a run of the tool.
-
-    '
-- requirement: MED-166
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
-  shows: BudgetLedger::check_stream_usage returns StreamBudgetVerdict::Cut as soon as cumulative stream usage crosses remaining
-    budget.
-  not_shown: Live SSE/HTTP2 stream termination in a deployed enforcement point.
-- requirement: MED-167
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
-  shows: BudgetLedger::settle replaces reserved budget with exact settled usage at Gate 8.
-  not_shown: Live Token Service / Valkey settlement over network transport.
-- requirement: SUP-022
-  covers: partial
-  tests:
-  - tatarus-registry::suite::load::a_lower_version_is_refused_and_the_same_file_again_is_accepted
-  - tatarus-registry::suite::load::another_file_with_the_same_version_is_refused
-  - tatarus-registry::suite::load::a_file_that_fails_validation_does_not_advance_the_version
-  - tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either
-  shows: 'The Registry file carries a version. A file with a lower version than the highest accepted is refused (`Rollback`),
-    a different file at the same version is refused (`ConflictingDigest`), a higher one is accepted, and a file that fails
-    validation, or has too few signatures, does not advance the recorded version. Grants are members of the entries of the
-    file (read in the source, not tested), so a new set of grants arrives only in a file with a higher version.
-
-    '
-  not_shown: 'A version per entry: there is one version for the whole file, under one scope. The same file read again at its
-    own version is accepted, on purpose, so that a restart works; "never repeats" holds for different content only.
-
-    '
-- requirement: SUP-108
-  covers: partial
-  tests:
-  - tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest
-  - tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current
-  - tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right
-  - tatarus-registry::suite::validation::an_instruction_pin_in_another_scheme_is_refused
-  shows: 'The two kinds of digest the Registry holds for a tool and for a backend''s instructions are a `Pin`, a struct of
-    the scheme name and the digest, and every pin the crate makes carries `rfc8785-jcs-v2`. A tool pin or an instructions
-    pin whose scheme is another name (`rfc8785-jcs-v1`, `sha1`) is refused even when its digest is right.
-
-    '
-  not_shown: 'The third digest, `Registry::digest`, the SHA-256 of the signed file, is held and passed to the version guard
-    with no scheme name beside it (read in `registry.rs`, not tested). A test that a pin with an empty scheme name is refused
-    is missing; the refusal shown is for two named schemes.
-
-    '
-- requirement: KEY-018
-  covers: partial
-  tests:
-  - tatarus-crypto::lib::keymanager::tests::each_key_is_usable_by_exactly_its_own_workload
-  shows: 'The key manager''s access policy is a predicate (`permits_root`, `permits_master`). Over the ten workload identities
-    the policy names, one for each of the root key classes and derivation masters, each key is permitted to exactly one of
-    them, its own, and refused to the other nine; a caller the policy does not name is refused for the issuer root key.
-
-    '
-  not_shown: 'That a request is refused for every caller the policy does not name: a stranger is tried against one key only.
-    That anything calls the predicate on a request: there is no key manager service (the component is at level library), and
-    the identity of the caller is whatever the caller passes in, not one authenticated by mTLS.
-
-    '
-- requirement: KEY-101
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
-  shows: BudgetLedger::apply_signed_consume accepts restrictive budget consumption records signed by any enrolled node key.
-  not_shown: Multi-node Valkey replication and taint-raising state records.
-- requirement: KEY-102
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
-  shows: BudgetLedger::apply_signed_window_reset accepts permissive resets only when signed by the Token Service authority
-    key and rejects enrolled node keys.
-  not_shown: Opening clean trees and lifting holds in the live Token Service.
-- requirement: KEY-106
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
-  shows: An enrolled node audit key cannot sign a budget window reset for any identity.
-  not_shown: Taint clearing and hold lifting in the live distributed state store.
-- requirement: KEY-114
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
-  shows: Revoking a compromised node key rejects subsequent records from it while preserving previously applied restrictive
-    budget consumption.
-  not_shown: Cluster-wide node key revocation propagation.
-- requirement: DEP-031
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
-  shows: BudgetLedger keys every identity counter by tenant_id so exhausting one tenant never reads, spends, or affects another
-    tenant.
-  not_shown: Per-tenant isolation across policies, caches, keys, vault entries, and audit partitions.
-- requirement: DEP-058
-  covers: partial
-  tests:
-  - tatarus-wal::lib::client::tests::two_acknowledgements_for_the_digest_reach_a_quorum_of_two
-  - tatarus-wal::lib::client::tests::an_acknowledgement_for_another_digest_does_not_count_and_fails_the_slot
-  - tatarus-wal::lib::client::tests::two_failures_of_three_make_a_quorum_of_two_impossible
-  - tatarus-wal::suite::e2e::a_write_is_durable_on_a_quorum_and_reaches_every_replica
-  - tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped
-  - tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin
-  shows: 'The writer counts an acknowledgement only when it names the digest of the record and comes from the replica of its
-    slot; with three replicas it needs two. Against three real replica servers on loopback, a write is acknowledged by at
-    least two distinct replicas and reaches all three; with one replica stopped it still succeeds with exactly the two others;
-    with two stopped it fails with `NoQuorum` (fewer acknowledgements than the two needed) within the deadline plus a margin
-    and is reported as `RecordUnavailable`, an outage, not a success.
-
-    '
-  not_shown: 'Anything about deployment: the replicas are servers inside one test process on loopback, not on separate hosts
-    or failure domains. A quorum here is a durability rule, not consensus (the crate says so): two replicas can hold a record
-    the third lacks, and no test shows that a later read sees a record that only a quorum acknowledged. The Receipt WAL as
-    a service of the platform is not built.
-
-    '
-- requirement: DEP-154
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
-  - tatarus-engine::property_invariants::outage_per_node_shares_never_exceed_global_cap
-  shows: OutageShare computes integer floor per-node cap shares when Valkey is down so the sum across all cluster nodes never
-    exceeds the global cap.
-  not_shown: Live Valkey outage detection and multi-node cluster integration test.
-- requirement: DEP-246
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
-  shows: BudgetLedger enforces the default 200-call cap per delegation tree (Txn), refusing the 201st call with TxnCallCapExhausted.
-  not_shown: Distributed call-count synchronization across multiple nodes.
-- requirement: RMP-015
-  covers: partial
-  tests:
-  - tatarus-revocation-api::pull::authorized_reader_replays_bounded_signed_pages_and_a_challenge_bound_heartbeat
-  - tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing
-  shows: 'The loopback service authenticates a SPIFFE reader over mutual TLS. That reader resumes a synthetic journal over
-    two bounded pages, verifies the entries and accepts the final freshness heartbeat only against its own pull challenge.
-    The replica recognizes the final kill. A mismatched cursor gets a typed freshness outage, and an unrelated identity from
-    the same trust domain is refused before the service parses its request body.
-
-    '
-  not_shown: 'Deployment in one cluster, authorization policy delivery, stream distribution or continuous kill timing at a
-    gateway.
-
-    '
-- requirement: RMP-048
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny
-  shows: DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled JSON team rules,
-    composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and denies on evaluation errors.
-  not_shown: Live external OPA sidecar transport and full deployed Engine service.
-- requirement: RMP-050
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::decision_record_captures_every_high_impact_action_class
-  shows: DecisionEngine records every high-impact ActionClass (code_execution, financial_transaction, production_filesystem,
-    production_database, external_sink) on EngineDecisionRecord.
-  not_shown: Signed Receipt WAL serialization of the decision record.
-- requirement: RMP-053
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
-  shows: Exhausting one identity's budget refuses its next call with HTTP 429 while a second identity on the same route still
-    succeeds.
-  not_shown: Live distributed state store synchronization.
-- requirement: RMP-062
-  covers: partial
-  tests:
-  - tatarus-engine::engine_conformance::cedar_policy_evaluation_latency_measured_for_phase_2_gate
-  shows: DecisionEngine instruments Cedar policy evaluation microseconds and enforces p50 < 100 us in release builds on the
-    reference policy bundle.
-  not_shown: Measurement on the dedicated reference rig hardware with the full production policy set.
-- requirement: RMP-161
-  covers: partial
-  tests:
-  - tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads
-  - tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count
-  - tatarus-registry::suite::load::three_reviewers_are_accepted_too
-  shows: 'The code requires two signatures from signers who hold the registry-reviewer role before a Registry file loads;
-    a third is accepted.
-
-    '
-  not_shown: 'That no AgentBOM stands behind the entry: nothing in the loader asks for one (a search finds the word only in
-    `pin.rs`), but an absence is not a test. That the two signers are two different people who each reviewed the entry: a
-    signature is a key, and the test world assigns the roles. The process (who reviews, what they look at, the release it
-    ends in) is not something a test can show.
-
-    '
+  - requirement: PRIN-079
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::the_gateway_thresholds_are_the_specifications
+      - tatarus-pep::fail_closed::the_ladder_permits_exactly_what_the_specification_lists
+      - tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them
+      - tatarus-pep::fail_closed::a_staler_state_never_permits_what_a_fresher_one_refuses
+      - tatarus-pep::fail_closed::an_unknown_target_runs_only_while_the_copy_is_current
+      - tatarus-pep::fail_closed::what_counts_as_high_impact_as_needing_resolution_and_as_a_new_delegation
+      - tatarus-pep::fail_closed::a_revocation_copy_that_cannot_be_read_is_an_outage_for_every_call
+      - tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage
+      - tatarus-pep::fail_closed::a_tree_that_began_after_the_copy_went_quiet_is_a_new_tree
+      - tatarus-pep::fail_closed::an_allow_for_a_target_the_ladder_refuses_is_not_forwarded
+      - tatarus-pep::fail_closed::a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_refuses
+      - tatarus-pep::fail_closed::a_newly_revoked_or_unverified_dispatch_closes_the_intent
+      - tatarus-pep::steps::the_second_look_judges_the_engines_target_and_the_tree_as_it_is_now
+    shows: >
+      At a gateway the state of the enforcement point's revocation copy is a function of the age of its
+      newest timestamp, and the edges are pinned on both sides: 2,499 ms is fresh, 2,500 and 4,999 ms
+      are a warning, 5,000 and 29,999 ms are restricted, 30,000 and 899,999 ms are a sustained partition,
+      900,000 ms is contained, and a node that has never had a timestamp is unverified. Fresh and
+      warning permit every call. From restricted on, the ladder permits only model routes that read or
+      add, and read-only tools and additive writes of tools whose only class is the internal record, and
+      only on a tree that is already live; once contained it permits only model routes that read and
+      read-only tools of that kind. A call to an agent (a new delegation), a read-only payment tool and
+      a destructive tool are refused. The crate's rule is compared with a second copy of the table,
+      written out separately, over 6 states, 36
+      targets and a live or new tree (432 cases); a staler state never permits what a fresher one
+      refuses; a target the registry does not know runs only while the copy is fresh or a warning.
+      In the pipeline, a restricted copy refuses a destructive tool in every high-impact class at gate
+      2 as `StaleFreshness`, before admission is asked and with the budget untouched, and still forwards
+      a read-only tool of the internal record on a live tree. A call whose token began after the copy
+      went quiet is refused in every state from restricted on, even a harmless read, and so is a user
+      at the edge, who has no tree yet, when the copy is restricted. The state is asked again when the
+      Engine's reply arrives: for every pair of states in which gate 2 lets the call through, and each
+      of the 36 targets the Engine can resolve, the call is forwarded only if the ladder lets the
+      resolved target run in both, and otherwise it is refused as
+      `StaleFreshness` with the Engine's operation closed as not sent; a copy that was a warning at gate
+      2 and is restricted at dispatch stops a destructive high-impact tool. A copy that now says the
+      tree began after its last heartbeat refuses even a harmless read at dispatch in each state from
+      restricted on (restricted, sustained partition, contained and unverified), although gate 2 let
+      the call through, and forwards it in a fresh copy or a warning. A copy that is fresh at dispatch
+      does not undo a restricted state seen at gate 2. What counts as high-impact
+      is pinned as well: a target that is not a model route and is in a high-impact class, and a target
+      the registry does not know.
+    not_shown: >
+      Any real timestamp. The tests hand the crate an age as a duration and the revocation copy as a
+      scripted answer: nothing is received, signed, verified or aged, no clock is read and no stream is
+      cut or restored, so "until it holds a fresh timestamp again" is shown only as the fresh state
+      permitting what the restricted state refuses. The status 503 is asserted for `StaleFreshness` when
+      the copy cannot be read; the ladder tests assert the reason, and the status is that of the reason.
+      "The target receives nothing" is shown as "not forwarded" by an in-process pipeline, not against a
+      backend. A model route is not high-impact on the ladder in this crate, whatever its classes: it
+      runs on a live tree while restricted or in a sustained partition if it reads or adds, and while
+      contained if it reads. Whether that is what the register means is the open vote V17 on the
+      ledger, and these tests take no side. Only the gateway's thresholds exist: the sidecar's 60 s and
+      the limit of 15 minutes for middleware and hook daemons are not in the crate.
+
+  - requirement: PRIN-085
+    covers: partial
+    tests:
+      - tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage
+      - tatarus-core::lib::reason::tests::a_policy_error_is_a_refusal
+      - tatarus-pep::fail_closed::a_503_is_given_for_an_outage_and_for_nothing_else
+      - tatarus-pep::fail_closed::a_bad_token_is_a_401_and_a_verifier_that_is_down_is_an_outage
+      - tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage
+      - tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny
+      - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
+    shows: >
+      For every reason the crate has, the status follows the reason's kind: an outage is 503, a refusal
+      or a held request is a 4xx, a throttle is 429 and an unknown outcome is 504, so no refusal is a
+      503 and no outage is a 4xx. A policy error is a refusal and is 403. At each of the five
+      dependencies the pipeline asks (the token verifier, the revocation copy, admission, the route
+      rules and the Engine) each of the three ways of failing to answer (unavailable, past its
+      deadline, unreadable) is scripted, and the status is 503 exactly when the failure is classed as
+      an outage: a dependency that is down or late always is, and an unreadable answer is only from the
+      revocation copy and from admission. Over 20,000 generated combinations of answers from all of
+      them, a refused call has status 503 exactly when its reason is an outage reason.
+    not_shown: >
+      That the cause is what a receipt records. The register's procedure compares the cause recorded in
+      the receipt with the status, over the policy suite and the fault-injection suite; there are no
+      receipts and no such suites here, and "the cause" is the crate's own classification. That
+      classification decides what an unreadable answer is, and it does so differently at each port: from
+      the token verifier it is a 401 (`invalid_token`), from the route rules a 403 (`route_forbidden`),
+      from the Engine a 403 (`policy_error`), and from the revocation copy and from admission a 503.
+      Whether an unreadable answer is a "dependency failure" in the sense of this sentence is a reading
+      these tests do not settle; they pin the crate's choice.
+
+  - requirement: ARCH-259
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage
+      - tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them
+      - tatarus-pep::fail_closed::the_gateway_thresholds_are_the_specifications
+      - tatarus-pep::fail_closed::what_counts_as_high_impact_as_needing_resolution_and_as_a_new_delegation
+    shows: >
+      A gateway whose copy is restricted refuses a destructive tool in every high-impact class at gate 2
+      as `StaleFreshness`, with the budget untouched and only the token verifier and the revocation copy
+      asked, while a read-only tool of the internal record on a live tree is forwarded in the same
+      state. The ladder's rows are read one phrase at a time: a read-only payment tool and a call to an
+      agent are refused when restricted, a read-only tool of the internal record runs on a live tree and
+      is refused on a tree that is not live. At a gateway the restricted state begins at 5,000 ms.
+    not_shown: >
+      The signed timestamp and the Revocation service: the age is an argument. "Restore the stream:
+      high-impact calls are served again" is not run; the fresh state permitting them is shown by the
+      ladder tests only. Other nodes' limits are not in the crate. The model-route rows are the open
+      vote V17, and the tests take no side.
+
+  - requirement: ARCH-261
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::the_gateway_thresholds_are_the_specifications
+      - tatarus-pep::fail_closed::the_ladder_permits_exactly_what_the_specification_lists
+      - tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them
+      - tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage
+    shows: >
+      `Freshness::at_gateway` maps a staleness of 4,999 ms to the warning state and 5,000 ms to the
+      restricted state (and 2,499 ms and 2,500 ms to fresh and warning, the alert of the register's
+      note). The warning state permits every call (each of the 36 targets, on a live tree and on a new
+      one, against a second copy of the table); the restricted state refuses a destructive tool in
+      every high-impact class and a read-only payment tool.
+    not_shown: >
+      The test puts exactly 5,000 ms in the restricted state. The statement says "older than 5 seconds"
+      and the procedure says calls are served "while the newest timestamp is under 5 seconds old" and
+      refused "once it is older": a staleness of exactly 5 s is outside both phrases, and the crate
+      refuses it. No clock is read, so the 500 ms cadence of the procedure is not run, and the two
+      halves (age to state, state to calls) are tested separately: no test sends a call at a given age.
+
+  - requirement: MODE-172
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::the_gateway_thresholds_are_the_specifications
+      - tatarus-pep::fail_closed::the_ladder_permits_exactly_what_the_specification_lists
+      - tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them
+      - tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage
+    shows: >
+      A gateway whose newest timestamp is 4,999 ms old is in the warning state, which permits every
+      call (each of the 36 targets, on a live tree and on a new one, against a second copy of the
+      table), and one 5,000 ms old is restricted: it refuses a destructive tool in every high-impact class
+      as `StaleFreshness` without asking the Engine, and a call to an agent (MODE-163's new delegation),
+      and it runs read-only tools of the internal record on live trees, as the ladder's rows say.
+    not_shown: >
+      As ARCH-261: a staleness of exactly 5 s counts as stale where the statement says "older than 5 s";
+      there is no clock, and the 4 s and 6 s calls of the procedure are not sent (the nearest ages pinned
+      are 4,999 ms and 5,000 ms). That the refusal is a 503 with a `Retry-After` header: the reason is an
+      outage and the crate gives a delay, and the header is the adapter's, which is not built. "No
+      dispatch intent is written" (MODE-163) is shown only as the Engine not being asked.
+
+  - requirement: LIFE-017
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::a_call_with_no_proved_caller_is_refused_before_anything_is_asked
+      - tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says
+    shows: >
+      A call for which the transport proved no caller is refused at gate 1 as `Unauthenticated`,
+      whether or not it carries a token. Nothing is asked of the token verifier, the revocation copy,
+      admission, the route rules or the Engine, no budget is touched, and the refusal carries the call's
+      own trace. `Unauthenticated` is a 401: its text, kind, status and JSON-RPC code are written out
+      for every reason in the table of `reason_statuses`. The pipeline test pins the reason, and the
+      table pins the status of that reason.
+    not_shown: >
+      The connection. The crate takes the proved caller as an input and terminates no connection, so
+      "refuses the connection", a mutual-TLS listener without a client certificate and an invalid OIDC
+      token at an edge route are not run. No span is produced, so "no gate 2 span appears" is shown
+      only as "no later dependency was asked".
+
+  - requirement: LIFE-027
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::a_bad_token_is_a_401_and_a_verifier_that_is_down_is_an_outage
+      - tatarus-pep::fail_closed::a_listed_call_is_revoked_whatever_the_freshness
+      - tatarus-pep::fail_closed::a_workload_without_a_token_is_refused_and_the_verifier_is_not_asked
+      - tatarus-pep::fail_closed::a_user_at_the_edge_needs_no_token_and_must_not_present_one
+      - tatarus-pep::steps::a_workload_whose_token_nobody_verified_is_refused
+      - tatarus-pep::steps::a_workload_without_a_token_is_refused_whatever_the_adapter_reports
+      - tatarus-pep::steps::a_user_at_the_edge_is_refused_if_a_token_or_a_verifier_answer_is_present
+      - tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says
+    shows: >
+      A token that the verifier answers as invalid, as needing a proof or as belonging to an expired
+      tree, and an answer the crate cannot read, are refused at gate 2 with status 401 (`invalid_token`,
+      `proof_required`, `tree_expired`), with the budget untouched and only the verifier asked. A
+      workload with no token is refused as `invalid_token` without asking the verifier, whatever an
+      adapter says the verifier answered; a workload whose token nobody verified is refused; a user at
+      the edge who presents a token, or for whom a verifier answer is supplied, is refused. A call that
+      the node's revocation copy lists is refused as `revoked` at gate 2 in each of the six freshness
+      states, and admission is not asked. `revoked` is a 401, as are `invalid_token`, `proof_required`
+      and `tree_expired`: the table of `reason_statuses` writes out the status of each. The pipeline
+      tests pin the reason, and the table pins the status of that reason.
+    not_shown: >
+      The checks themselves. Token type, signature, issuer, audience, expiry, key binding and the
+      request-bound proof belong to the token verifier, which is not built; the tests script its answer.
+      The revocation lookup is one boolean from a scripted copy, so which identifiers are looked up (the
+      txn, the workload, the pod instance, the user, the tool, the backend) is not shown. A verifier
+      that is down is a 503 (an outage) and not a 401, so the statement is read here as being about
+      tokens that fail a check. Resetting an open stream is not shown.
+
+  - requirement: LIFE-031
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::every_answer_of_admission_but_admitted_refuses_and_reserves_nothing
+      - tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage
+      - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
+      - tatarus-pep::fail_closed::a_pause_carries_the_ticket_and_releases_the_reservation
+      - tatarus-pep::fail_closed::a_response_is_delivered_only_on_an_explicit_release_for_this_call_and_operation
+      - tatarus-pep::fail_closed::a_response_the_engine_withholds_is_recorded_and_settled_by_the_engine
+      - tatarus-pep::steps::giving_a_call_up_returns_the_reservation_to_release
+    shows: >
+      A call goes on only after admission has answered `Admitted` with a reservation: every other
+      answer (a rate limit, a call cap, a budget, an overload, or a port that is down, late or
+      unreadable) refuses the call at gate 3 with the budget untouched. Once a reservation is held,
+      every later way for the call to stop hands it back to be released: a route rule that fails or an
+      evaluator that is down, an Engine refusal or failure, and a pause for approval; a call given up
+      before dispatch returns it, from the step after admission and from the step after the route
+      rules. Over 20,000 generated combinations, a refused call carries a release of the reservation
+      exactly when one had been made and leaves the budget untouched otherwise. At gate 8 a response
+      that is delivered, and one that the Engine withholds, hand back the reservation to be settled.
+    not_shown: >
+      The reservation itself. Admission is a scripted port that returns an opaque value: no counter
+      store is touched, no two calls are concurrent and no budget is computed, so the register's
+      procedure (a budget for one call and two concurrent calls) is not run and "visible in the counter
+      store" is not shown. That the crate hands back the value it was given is all "settled" means here;
+      what the Engine does with it is not built.
+
+  - requirement: LIFE-032
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage
+      - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
+    shows: >
+      After admission the route's rules are asked, before the Engine. A rule that does not hold refuses
+      the call at gate 3 as `RouteForbidden` (403) with the reservation released and the Engine never
+      asked; an answer the crate cannot read is refused the same way; and an evaluator that is down or
+      past its deadline is an outage (`DependencyUnavailable`, 503). Over 20,000 generated combinations
+      a call is forwarded only if the rules passed, and refused if they did not.
+    not_shown: >
+      CEL. The crate never sees an expression: the port answers "passes" or "fails". "A request that
+      satisfies the rule goes on to gate 4" is shown only as a scripted pass. No route is matched and no
+      request attribute is read.
+
+  - requirement: LIFE-037
+    covers: partial
+    tests:
+      - tatarus-mcp::lib::jsonrpc::tests::duplicate_members_are_refused_at_every_depth
+    shows: >
+      The strict JSON-RPC parser of the MCP crate refuses a request in which an object has the same
+      member twice, at the top level and inside params, including when the second spelling hides behind
+      a \u escape (`"method"` is `method`). The error is `NotStrictJson`.
+    not_shown: >
+      Gate 4. The Engine is built to the level of its primitives only; there is no gate sequence that
+      calls this parser. The test shows the parser the Engine will call, not the Engine.
+
+  - requirement: LIFE-038
+    covers: partial
+    tests:
+      - tatarus-canon::rfc8785::every_reference_input_canonicalises_to_exactly_the_reference_output
+      - tatarus-canon::rfc8785::the_ten_thousand_number_vectors_of_the_reference_canonicalise_exactly
+      - tatarus-canon::rfc8785::number_serialisation_samples_from_the_rfc_and_the_reference
+      - tatarus-canon::rfc8785::members_sort_by_utf16_code_units_as_in_rfc_8785_section_3_2_3
+      - tatarus-canon::rfc8785::strings_are_escaped_as_in_section_3_2_2_2
+    shows: >
+      `tatarus-canon` writes the RFC 8785 canonical form: it reproduces the reference implementation's
+      six input/output pairs byte for byte, the reference's 10,000 IEEE-754-to-ECMAScript number
+      vectors, the RFC's appendix B number samples, the UTF-16 code-unit order of member names (an
+      emoji sorts before U+FB33 though its UTF-8 bytes sort after) and the string escapes of section
+      3.2.2.2. The fixtures are the reference implementation's files (the README in the fixture
+      directory gives the source commit and licence).
+    not_shown: >
+      Gate 4. The Engine does not exist as a gate sequence, so no request is rebuilt in canonical form
+      by it; this is the function it would call. The differential run of 645,388 inputs against the Go
+      package is a script run by hand (`tools/differential`), not a named test, so it is not listed.
+      The fixtures were not re-fetched from the source in this session.
+
+  - requirement: LIFE-114
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::a_response_is_delivered_only_on_an_explicit_release_for_this_call_and_operation
+      - tatarus-pep::fail_closed::the_response_side_carries_the_tag_the_request_side_minted
+      - tatarus-pep::fail_closed::a_response_the_engine_withholds_is_recorded_and_settled_by_the_engine
+      - tatarus-pep::fail_closed::without_a_usable_reply_at_gate_8_nothing_is_delivered
+      - tatarus-pep::fail_closed::a_response_is_delivered_exactly_on_a_release_for_this_call_and_operation
+      - tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says
+    shows: >
+      The enforcement point hands a backend's response to the caller only on the Engine's explicit
+      release for this call (the tag the call was minted with comes back on the reply) and this
+      operation. A reply that withholds it becomes a `ResponseWithheld` refusal at gate 8 with the call's
+      trace, decided by the Engine, with the reservation settled and no response in it. An Engine that
+      is down or late, a reply the crate cannot read, a release or a withhold about another operation or
+      about another send of the operation, and a reply whose tag was never filled in all deliver
+      nothing. Over 20,000 generated replies for every kind of target, a response is delivered exactly
+      when the reply is a release for this call and operation. A withheld response is a 403 refusal:
+      the table of `reason_statuses` writes out `response_withheld` as built, since the specification
+      gives gate 8 no status.
+    not_shown: >
+      Gate 8. The scan that decides to withhold belongs to the Engine and does not exist; the tests
+      script its reply. "None of the response body" is shown by the refusal having no field for one, not
+      by inspecting what a transport sends. Whether `response_withheld` is in "the fixed list" is the
+      open question LIFE-Q19.
+      The requirement is Phase 3b: this is the response side of the enforcement point, built ahead of
+      the scan.
+
+  - requirement: LIFE-117
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::a_503_is_given_for_an_outage_and_for_nothing_else
+      - tatarus-pep::fail_closed::a_bad_token_is_a_401_and_a_verifier_that_is_down_is_an_outage
+      - tatarus-pep::fail_closed::a_revocation_copy_that_cannot_be_read_is_an_outage_for_every_call
+      - tatarus-pep::fail_closed::every_answer_of_admission_but_admitted_refuses_and_reserves_nothing
+      - tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage
+      - tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny
+      - tatarus-pep::fail_closed::a_backend_that_was_not_reached_may_be_retried_and_releases_the_reservation
+      - tatarus-pep::fail_closed::a_call_that_changes_nothing_and_got_no_answer_may_be_retried
+      - tatarus-pep::fail_closed::without_a_usable_reply_at_gate_8_nothing_is_delivered
+      - tatarus-pep::fail_closed::only_what_fits_the_reason_survives_from_an_engine_refusal
+      - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
+      - tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage
+      - tatarus-core::lib::refusal::tests::only_retryable_reasons_carry_a_retry_delay
+    shows: >
+      Each dependency the pipeline asks is scripted down and past its deadline: the token verifier
+      (`DependencyUnavailable`), the revocation copy (`StaleFreshness`), admission, the route rules, the
+      Engine before dispatch, the backend (`BackendUnavailable`, both when it was not reached and, for a
+      call that changes nothing, when it gave no answer) and the Engine's reply at gate 8 (for a call
+      that changes nothing). Each is a reason of kind outage and, at every gate but the last, the status
+      is asserted to be 503; at gate 8 the reason is asserted and the status is that of the reason. A
+      refusal carries a delay exactly when its reason is an outage or a throttle, never 0 and never more
+      than 300 s: an Engine's delay is passed on up to that, and the crate's positive default is used
+      when it gives none or 0. Over 20,000 generated combinations a refusal has status 503 exactly when
+      its reason is an outage.
+    not_shown: >
+      The header. The crate produces a refusal with a delay in seconds; the status line and the
+      `Retry-After` header belong to the adapter, which is not built, so "carries Retry-After" is shown
+      as "carries a delay". Of the register's dependencies (relationship store, advisor, fast path,
+      Token Service, vault, Receipt WAL) only the five ports and the backend exist in the crate, and
+      gates 4 to 6 are seen only as the Engine's answer. The two cases that the register's note says are
+      not a 503 (a deep path that is down may send a high-impact action to approval, and one that is
+      slow gives a pending ticket in hold mode) are not shown. For a call that may have changed state, a
+      down or late Engine reply at gate 8 is not a 503 but `outcome_unknown` with status 504 (see
+      LIFE-178). An unreadable answer is not always an outage: see PRIN-085.
+
+  - requirement: LIFE-118
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::a_503_is_given_for_an_outage_and_for_nothing_else
+      - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
+      - tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage
+    shows: >
+      A dependency that is unavailable or past its deadline is reported as a reason of kind outage at
+      each of the five ports, and the kinds map to statuses so that an outage is never a 4xx and no
+      denial is a 503. Over 20,000 generated combinations of answers a refusal has status 503 exactly
+      when its reason is an outage, so no refusal made for a down or late dependency has the status of
+      a denial.
+    not_shown: >
+      Receipts: none exist, so "no receipt records a policy or inspection denial for those calls" is
+      not shown. The JSON-RPC refusal reason is not examined. "Late" is a scripted `DeadlineExceeded`:
+      the crate measures no deadline. An unreadable answer from the route rules or the Engine is a
+      denial by design (see PRIN-085), and these tests do not treat it as a dependency being down.
+
+  - requirement: LIFE-178
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::a_call_whose_outcome_matters_and_got_no_answer_names_its_operation_and_must_not_be_retried
+      - tatarus-pep::fail_closed::a_call_that_changes_nothing_and_got_no_answer_may_be_retried
+      - tatarus-pep::fail_closed::a_backend_that_was_not_reached_may_be_retried_and_releases_the_reservation
+      - tatarus-pep::fail_closed::an_open_operation_reported_by_the_engine_reaches_the_caller_with_its_id
+      - tatarus-pep::fail_closed::without_a_usable_reply_at_gate_8_nothing_is_delivered
+      - tatarus-pep::fail_closed::what_counts_as_high_impact_as_needing_resolution_and_as_a_new_delegation
+      - tatarus-core::lib::refusal::tests::an_outage_is_never_final_and_a_denial_always_is
+    shows: >
+      When a call was sent and the backend gave no answer, the caller's refusal depends on whether the
+      outcome matters. For a call that can change state (an additive or a destructive effect), a read in
+      a high-impact class, or a model route in one, it is `outcome_unknown` with status 504, the
+      operation's ID and no delay; the reservation is held and the Engine is told the outcome is
+      unknown. Which calls these are is pinned for 36 kinds of target and for an unknown target: any
+      effect but read-only, or any high-impact class, model routes included (the ladder's exception for
+      them does not apply here). A call that was never sent (the backend was not reached) is a
+      `BackendUnavailable` 503 with the reservation released and the outcome "not sent". At gate 8,
+      when the Engine's reply is unusable after the call was sent, the same split holds. An unknown
+      outcome that the Engine reports reaches the caller with its ID, status 504 and no delay.
+      `outcome_unknown` is final, as a denial is, and an outage is not.
+    not_shown: >
+      A timer: "no answer" is what the adapter reports, not a timeout the crate measures, and the
+      register's procedure (time out a real high-impact call after it was sent) is not run. The status
+      line and the absence of a `Retry-After` header are the adapter's; the tests show the absence of a
+      delay. For a call that changes nothing and is in no high-impact class, the crate reports an
+      unknown outcome to the caller as `backend_unavailable` (503, with a delay), and at gate 8 as
+      `dependency_unavailable` or `response_withheld`, and not as `outcome_unknown`, while it tells the
+      Engine the outcome is unknown. The statement says an unknown outcome is "never reported as an
+      outage to retry". The crate follows the rest of the section, in which only calls that must be
+      resolved have an operation to name (LIFE-Q20); whether that is what the statement means is not
+      settled by these tests.
+
+  - requirement: LIFE-199
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::every_answer_of_admission_but_admitted_refuses_and_reserves_nothing
+      - tatarus-pep::steps::a_limit_that_says_when_it_lifts_is_passed_on_up_to_five_minutes
+      - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
+      - tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage
+      - tatarus-core::lib::refusal::tests::only_retryable_reasons_carry_a_retry_delay
+      - tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says
+      - tatarus-core::reason_statuses::a_status_says_what_kind_of_answer_it_is
+    shows: >
+      The four answers of admission that mean "not now" (a rate limit, a call cap, a budget, an overload
+      that sheds) each refuse the call at gate 3 with a reason of their own, with the budget untouched
+      and nothing after admission asked. Each reason has a default retry delay, and a delay that
+      admission gives is passed on: none, 0 and 1 give 1 s, which is the default, so the test cannot
+      tell a kept 1 from the default; 7 and 300 s are kept; 301 s and more are cut to 300 s. Every
+      reason of the throttled kind has status 429 and carries a delay, and only outage and throttled
+      reasons can carry one. The four reasons above are each written out at 429 in the table of
+      `reason_statuses`, with their text, kind and JSON-RPC code, and a status of 429 belongs to the
+      throttled kind alone.
+    not_shown: >
+      Nothing is counted and nothing is shed under load: admission is scripted. The `Retry-After`
+      header is the adapter's. The register's procedure (exceed each limit and overload a node) is not
+      run.
+
+  - requirement: LIFE-200
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage
+      - tatarus-pep::fail_closed::a_revocation_copy_that_cannot_be_read_is_an_outage_for_every_call
+      - tatarus-pep::fail_closed::an_allow_for_a_target_the_ladder_refuses_is_not_forwarded
+      - tatarus-pep::fail_closed::a_copy_that_went_stale_while_the_engine_worked_stops_what_the_staler_state_refuses
+      - tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage
+    shows: >
+      A call that the node's freshness state does not let run is refused as `StaleFreshness`, a reason
+      of kind outage, so with status 503 and a delay, and nothing is forwarded. At gate 2 this happens
+      before admission is asked, and also when the revocation copy cannot be read at all (asserted as
+      503). When the Engine allowed a target that the state refuses, the refusal is the same, the
+      reservation is released and the operation the Engine opened is closed as not sent; and a copy that
+      went stale while the Engine worked stops the call at dispatch in the same way.
+    not_shown: >
+      Where staleness comes from: no timestamp and no Revocation service exist, and the register's
+      procedure (cut a node off, then send a high-impact call) is not run. For the cases of the ladder
+      the tests assert the reason; the status is that of the reason (503 is asserted for
+      `StaleFreshness` when the copy cannot be read, and by kind in the core test). The header is the
+      adapter's.
+
+  - requirement: LIFE-203
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::a_call_whose_outcome_matters_and_got_no_answer_names_its_operation_and_must_not_be_retried
+      - tatarus-pep::fail_closed::an_open_operation_reported_by_the_engine_reaches_the_caller_with_its_id
+      - tatarus-pep::fail_closed::what_counts_as_high_impact_as_needing_resolution_and_as_a_new_delegation
+    shows: >
+      For a call that can change state and was sent without an answer (the tests use an additive tool
+      and a destructive one), the refusal is `outcome_unknown` with status 504, the operation's ID and
+      no retry delay; the same holds for an unknown outcome that the Engine reports. The crate also
+      gives it for a read in a high-impact class and for a model route in one, which goes further than
+      "state-changing".
+    not_shown: >
+      The wire form and the headers: the refusal is a value, so "no `Retry-After` header" is shown as
+      the absence of a delay. No backend accepts a request and goes quiet: "no answer" is what the
+      adapter reports. "State-changing" against "high-impact" is the open question LIFE-Q20, and the
+      crate's rule is the wider one.
+
+  - requirement: LIFE-209
+    covers: partial
+    tests:
+      - tatarus-core::lib::reason::tests::texts_are_unique_snake_case_and_match_serde
+      - tatarus-core::lib::reason::tests::stages_are_numbered_in_order
+      - tatarus-pep::fail_closed::a_refusal_from_the_engine_is_passed_on_with_the_calls_own_trace
+      - tatarus-pep::fail_closed::a_refusal_the_engine_cannot_have_made_is_a_policy_error
+      - tatarus-pep::fail_closed::a_pause_carries_the_ticket_and_releases_the_reservation
+      - tatarus-pep::fail_closed::a_pause_whose_reason_is_not_held_for_approval_is_a_policy_error
+      - tatarus-pep::fail_closed::a_pause_from_a_gate_that_cannot_require_approval_is_a_policy_error
+      - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
+    shows: >
+      Every reason the crate gives is a member of one enumeration (`Reason::ALL`). Its texts are unique,
+      lower case with underscores, and the same on the wire as in the status mapping, in both
+      directions, and the eight stages are numbered `gate1` to `gate8` in order. Over 20,000 generated
+      combinations of answers, every refusal and every pause that the pipeline makes carries a stage and
+      the call's own trace ID, and an Engine's refusal is passed on with the call's trace and not the
+      one the Engine put in it. A refusal that the Engine could not have made (18 combinations: a gate
+      it does not run, a reason only the enforcement point gives, a reason of a gate that has not run,
+      a hold without a ticket, an unknown outcome that names no operation) is turned into a policy
+      error instead of being passed on, and a pause must be for an approval reason and from a gate that
+      can require one.
+    not_shown: >
+      That the list is short and published. The section does not give the list, the stage values or the
+      field names (LIFE-Q19), so the enumeration and the wire names are the crate's own and the
+      "published fixed list" is not shown. The conformance suite's refusals are not collected, and the
+      trace equality is over the pipeline's own refusals, not an adapter's.
+
+  - requirement: LIFE-210
+    covers: partial
+    tests:
+      - tatarus-core::lib::refusal::tests::wire_form_has_no_free_text
+      - tatarus-pep::fail_closed::only_what_fits_the_reason_survives_from_an_engine_refusal
+    shows: >
+      The wire form of a denial is exactly its reason, its stage and its trace ID (the exact JSON text
+      is compared), and a refusal that carries any other member, such as a `message`, is rejected when
+      read. When an Engine's refusal passes through the enforcement point, only what fits its reason
+      survives: a denial loses a delay and an operation that the Engine put on it.
+    not_shown: >
+      The canary procedure. No policy is evaluated, so no policy source exists to leak, and an
+      evaluation error is not produced. The wire form of a refusal that carries a delay or an operation
+      ID is not compared in text. The answers a transport adds (headers, a JSON-RPC message) are not in
+      the crate and not examined.
+
+  - requirement: DEL-012
+    covers: partial
+    tests:
+      - tatarus-crypto::lib::jws::tests::an_unsigned_token_is_refused_whatever_its_header_says
+      - tatarus-crypto::lib::jws::tests::the_algorithm_is_the_keys_and_the_header_cannot_change_it
+      - tatarus-crypto::lib::jws::tests::the_pinned_verifier_accepts_the_rfc_examples_and_both_ed25519_names
+      - tatarus-crypto::lib::jws::tests::the_unpinned_verifier_accepts_a_header_that_lies_and_the_pinned_one_does_not
+      - tatarus-crypto::lib::jws::tests::a_header_that_does_not_name_the_algorithm_of_the_key_is_refused
+      - tatarus-crypto::lib::jws::tests::a_repeated_alg_is_refused_whichever_comes_first_and_however_it_is_spelled
+      - tatarus-crypto::lib::jws::tests::the_pinned_verifier_checks_the_signature_before_it_reads_the_header
+    shows: >
+      A token whose header says `alg: none` has no signature segment and is refused when it is split
+      (`EmptySegment`, or `SegmentCount` with two segments). A token that claims HS256 and carries an
+      HMAC computed with the public key (raw bytes or SPKI) as the MAC key is refused under both the
+      ES256 and the Ed25519 key (`InvalidLength`): verification uses the algorithm of the key the
+      caller chose, never the header's, and the module has no MAC verification to be confused into.
+      `verify_compact_pinned` then requires the authenticated header to name the key's algorithm. A
+      token that is genuinely signed and whose header says `none`, `HS256`, `RS256`, `ES384`, the other
+      key's algorithm, another spelling (`es256`, `ES256 `), no `alg`, an empty `alg` or an `alg` that is
+      not a string is refused (`AlgMismatch`). A repeated `alg`, in either order or written with an
+      escape, is refused (`Header`). A forged header fails on the signature before the header is read.
+      The RFC 7515 and RFC 8037 examples and both JOSE spellings of Ed25519 are accepted. The same test
+      file shows that the unpinned `verify_compact` accepts the header that lies.
+    not_shown: >
+      That anything calls the pinned verifier. Nothing else on this branch does, because the Token
+      Service and the PEP, which would, are built to the level of primitives only; and `verify_compact`
+      stays public and does not read the header, so a caller that picks it gets the gap back. Making it
+      crate-private is the structural fix and waits for the consumers to move. Nor is it shown that an
+      issuer's keys are pinned: choosing the key, and refusing "ES256 signed by an unpinned key", is
+      the caller's job. On `claude/zealous-bardeen-biriqv` at `d9b5bfa`, `tatarus-token` makes its own
+      header check (`AlgNotPinned`, `AlgRefused`); its test `profile::refuses_alg_none_and_symmetric_confusion`
+      is not on this branch and so is not listed. I ran it there: it passes, and it fails when the
+      pinned-algorithm check is removed.
+
+  - requirement: DEL-084
+    covers: partial
+    tests:
+      - tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads
+      - tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count
+      - tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either
+    shows: >
+      A Registry file loads only when two signers who hold the registry-reviewer role have signed its
+      canonical bytes; one signer, or a second signer without the role, is refused with
+      `InsufficientSigners`. The agents of the test file carry a `stateIsolation` value and the digest of
+      the loaded registry is the SHA-256 of the file's canonical bytes, so the signature is over a
+      payload that contains the agent entries.
+    not_shown: >
+      That `stateIsolation` specifically is in the signed bytes: no test changes only that member and
+      sees the signature fail. The signing page that shows the two reviewers the declaration and the
+      entry's grants is not built.
+
+  - requirement: POL-018
+    covers: partial
+    tests:
+      - tatarus-pep::fail_closed::a_503_is_given_for_an_outage_and_for_nothing_else
+      - tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny
+      - tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage
+      - tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it
+    shows: >
+      A dependency that is unavailable or past its deadline, at any of the five ports, is refused as an
+      outage with status 503 and a retry delay, and the call is not forwarded. When the Engine is the
+      one that failed, the reservation is released and the refusal records the outcome as not sent. Over
+      20,000 generated combinations of answers, a call is forwarded exactly when a separately written
+      oracle says that every step allows it, so no failure of any dependency produces a forward.
+    not_shown: >
+      The advisor and the relationship store sit inside the Engine, which is not built; the crate sees
+      only the Engine's answer, so "stop each dependency in turn (advisor, relationship store)" is not
+      run. "Down" and "late" are scripted failures, and no deadline is measured. The `Retry-After`
+      header is the adapter's. An unreadable answer from the route rules or the Engine is refused as a
+      403, not a 503 (see PRIN-085).
+
+  - requirement: POL-075
+    covers: partial
+    tests:
+      - tatarus-core::lib::action::tests::a_trust_tier_is_0_to_3_and_only_0_and_1_are_internal
+      - tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three
+      - tatarus-registry::suite::validation::an_agent_that_records_nothing_is_tier_three_level_one_and_shared_mutable
+      - tatarus-registry::suite::lint::tier_two_is_warned_about_too_and_tier_one_is_not
+    shows: >
+      The trust tier is a type that holds 0 to 3 and refuses 4 and above, a string, a negative number, a
+      fraction and null, in the number form and in the serde form a Registry file uses. Tiers 0 and 1
+      are internal and 2 and 3 are not. Backend and agent entries of the Registry carry it as an
+      optional attribute, and an entry that records none is tier 3, untrusted. The unlabelled-source lint
+      warns for a tier 2 backend and not for a tier 1 one.
+    not_shown: >
+      That tier 2 means a partner: nothing in the code distinguishes tier 2 from tier 3 beyond the
+      lint, which (read, not tested here) treats them alike; the names are in a doc comment. What a policy does with a tier is
+      not shown here (the policy crate's use of it was not read for this entry).
+
+  - requirement: APR-079
+    covers: full
+    tests:
+      - tatarus-registry::suite::validation::a_tool_in_a_class_that_needs_a_preview_must_state_one
+      - tatarus-registry::suite::validation::a_preview_is_stated_by_a_preview_tool_or_by_a_declaration
+      - tatarus-registry::suite::validation::a_tool_that_records_no_class_is_in_every_class_and_must_state_a_preview
+      - tatarus-registry::suite::validation::the_other_classes_need_no_preview
+      - tatarus-registry::suite::validation::a_tool_that_names_a_preview_tool_and_declares_none_is_refused
+      - tatarus-registry::suite::validation::a_preview_or_status_tool_that_is_not_read_only_is_refused
+      - tatarus-registry::suite::load::a_file_that_fails_validation_does_not_advance_the_version
+    shows: >
+      For each of the production database, production filesystem and financial transaction classes, a
+      tool that states no preview is refused with `PreviewNotStated`, and it is accepted when it names a
+      read-only `previewTool`, or sets `previewSupported` to true (the server implements
+      x-tatarus-preview), or sets it to false. A tool that records no class counts as being in every
+      class, so it must state one. The three other classes need none. Naming a preview tool while
+      declaring none is a contradiction and is refused; a preview tool that is not read-only is refused,
+      including one that records no effect. A file that fails validation is not loaded.
+
+  - requirement: MED-052
+    covers: partial
+    tests:
+      - tatarus-mcp::lib::jsonrpc::tests::duplicate_members_are_refused_at_every_depth
+    shows: >
+      As LIFE-037: the parser refuses a body with a repeated member at every depth, including a repeat
+      hidden behind an escape.
+    not_shown: >
+      The Engine and the PEP, which are the components the requirement names, are built to the level of
+      primitives. No request reaches this parser through either of them.
+
+  - requirement: MED-068
+    covers: partial
+    tests:
+      - tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_canonical_string
+      - tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest
+      - tatarus-registry::suite::pin_vectors::changing_any_covered_member_changes_the_pin
+      - tatarus-registry::suite::pin_vectors::a_member_the_scheme_does_not_cover_is_refused_whatever_its_value
+      - tatarus-registry::suite::pin_vectors::a_member_outside_the_covered_set_has_no_pin_and_no_reduced_form
+      - tatarus-registry::suite::pin_vectors::the_pin_does_not_depend_on_the_order_the_members_were_inserted_in
+      - tatarus-registry::suite::contract_replay::the_registry_agrees_with_the_contract_on_all_but_the_one_case_v10_splits
+      - tatarus-registry::suite::contract_replay::a_descriptor_with_an_unknown_member_is_refused_as_the_contract_requires
+      - tatarus-registry::suite::validation::a_definition_with_a_member_the_pin_does_not_cover_is_refused_at_registration
+      - tatarus-registry::suite::validation::a_present_description_that_is_not_a_string_is_refused_at_registration
+      - tatarus-registry::suite::drift::a_member_the_pin_does_not_cover_hides_that_tool_and_only_that_tool
+      - tatarus-registry::suite::drift::a_present_description_that_is_not_a_string_hides_the_tool_at_live_observation
+      - tatarus-registry::suite::gateway_agreement::the_two_lists_name_the_same_members
+      - tatarus-registry::suite::gateway_agreement::a_member_outside_the_covered_set_is_refused_by_both
+      - tatarus-mcp::lib::toollist::tests::a_visible_tool_with_a_member_the_pin_does_not_cover_is_refused
+      - tatarus-mcp::lib::toollist::tests::a_present_description_that_is_not_a_string_is_refused
+    shows: >
+      `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from
+      `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It
+      reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one
+      of those seven members changes the pin, and the order the members were inserted in does not. A
+      definition with any other top-level member (`icons`, `execution`, an unknown one, a near miss of
+      a covered name) has no pin: it is refused at registration, it is hidden when a server shows it
+      (the other tools of the list are served), and the gateway's `tools/list` filter refuses a visible
+      tool that carries one (ledger V11). A description that is present and not a string, `null`
+      included, is refused at the same three places (ledger V10). The 27 descriptors of the shared
+      contract of PR 12 at `388e0c8` replay through the Registry: 17 digests and 9 refusals agree with
+      the reference release's recorded outcome, and the one difference is `description-null`, which
+      V10 keeps on purpose. The gateway's list of members it serves and the pin's list of covered
+      members are the same set; a test that links both crates compares them.
+    not_shown: >
+      That the Engine computes the pin over the descriptor a model can actually see: the Engine and the
+      AgentBOM compiler are not built. That the Registry and the gateway never disagree: the pin reads
+      `null` as absent for five optional members and the filter refuses it, which can only deny, and a
+      test records it (`a_null_for_an_optional_member_is_where_the_two_differ`). The fourteen vectors
+      are the reference tool's file as this repository holds it. The file is byte-identical (SHA-256
+      `f736e12f…474c`, compared) to the copy under `tests/fixtures/contracts/symbiote/` on
+      `origin/feat/tatarusgate-architecture-v1`, whose PROVENANCE.md says it came from Nexus-Symbiote
+      at `76c28be`. The 27 descriptors are byte-identical (SHA-256 `791cbabc…3580`, checked by a test)
+      to PR 12's file; their outcomes are recorded there and were not re-derived from the reference
+      release here. No test runs the reference tool.
+
+  - requirement: MED-070
+    covers: partial
+    tests:
+      - tatarus-registry::suite::pin_vectors::there_are_fourteen_vectors_with_distinct_ids
+      - tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest
+      - tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current
+      - tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right
+    shows: >
+      The scheme is named `rfc8785-jcs-v2`, every pin the Registry produces carries that name, and the
+      digests equal the 14 vectors of the reference tool's file. A pin in any other scheme is never
+      current, and the Registry refuses it even when its digest is right.
+    not_shown: >
+      That one digest serves both the pin and an AgentBOM: the AgentBOM compiler is not built. The
+      match with the reference tool is a match with its vectors (byte-identical to the copy with a
+      provenance note on the architecture branch, see MED-068), not with a run of the tool.
+
+  - requirement: SUP-022
+    covers: partial
+    tests:
+      - tatarus-registry::suite::load::a_lower_version_is_refused_and_the_same_file_again_is_accepted
+      - tatarus-registry::suite::load::another_file_with_the_same_version_is_refused
+      - tatarus-registry::suite::load::a_file_that_fails_validation_does_not_advance_the_version
+      - tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either
+    shows: >
+      The Registry file carries a version. A file with a lower version than the highest accepted is
+      refused (`Rollback`), a different file at the same version is refused (`ConflictingDigest`), a
+      higher one is accepted, and a file that fails validation, or has too few signatures, does not
+      advance the recorded version. Grants are members of the entries of the file (read in the source,
+      not tested), so a new set of grants arrives only in a file with a higher version.
+    not_shown: >
+      A version per entry: there is one version for the whole file, under one scope. The same file read
+      again at its own version is accepted, on purpose, so that a restart works; "never repeats" holds
+      for different content only.
+
+  - requirement: SUP-108
+    covers: partial
+    tests:
+      - tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest
+      - tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current
+      - tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right
+      - tatarus-registry::suite::validation::an_instruction_pin_in_another_scheme_is_refused
+    shows: >
+      The two kinds of digest the Registry holds for a tool and for a backend's instructions are a
+      `Pin`, a struct of the scheme name and the digest, and every pin the crate makes carries
+      `rfc8785-jcs-v2`. A tool pin or an instructions pin whose scheme is another name (`rfc8785-jcs-v1`,
+      `sha1`) is refused even when its digest is right.
+    not_shown: >
+      The third digest, `Registry::digest`, the SHA-256 of the signed file, is held and passed to the
+      version guard with no scheme name beside it (read in `registry.rs`, not tested). A test that a
+      pin with an empty scheme name is refused is missing; the refusal shown is for two named schemes.
+
+  - requirement: KEY-018
+    covers: partial
+    tests:
+      - tatarus-crypto::lib::keymanager::tests::each_key_is_usable_by_exactly_its_own_workload
+    shows: >
+      The key manager's access policy is a predicate (`permits_root`, `permits_master`). Over the ten
+      workload identities the policy names, one for each of the root key classes and derivation
+      masters, each key is permitted to exactly one of them, its own, and refused to the other nine; a
+      caller the policy does not name is refused for the issuer root key.
+    not_shown: >
+      That a request is refused for every caller the policy does not name: a stranger is tried against
+      one key only. That anything calls the predicate on a request: there is no key manager service
+      (the component is at level library), and the identity of the caller is whatever the caller passes
+      in, not one authenticated by mTLS.
+
+  - requirement: DEP-058
+    covers: partial
+    tests:
+      - tatarus-wal::lib::client::tests::two_acknowledgements_for_the_digest_reach_a_quorum_of_two
+      - tatarus-wal::lib::client::tests::an_acknowledgement_for_another_digest_does_not_count_and_fails_the_slot
+      - tatarus-wal::lib::client::tests::two_failures_of_three_make_a_quorum_of_two_impossible
+      - tatarus-wal::suite::e2e::a_write_is_durable_on_a_quorum_and_reaches_every_replica
+      - tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped
+      - tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin
+    shows: >
+      The writer counts an acknowledgement only when it names the digest of the record and comes from
+      the replica of its slot; with three replicas it needs two. Against three real replica servers
+      on loopback, a write is acknowledged by at least two distinct replicas and reaches all three;
+      with one replica stopped it still succeeds with exactly the two others; with two stopped it
+      fails with `NoQuorum` (fewer acknowledgements than the two needed) within the deadline plus a
+      margin and is reported as `RecordUnavailable`, an outage, not a success.
+    not_shown: >
+      Anything about deployment: the replicas are servers inside one test process on loopback, not on
+      separate hosts or failure domains. A quorum here is a durability rule, not consensus (the crate says so): two
+      replicas can hold a record the third lacks, and no test shows that a later read sees a record
+      that only a quorum acknowledged. The Receipt WAL as a service of the platform is not built.
+
+  - requirement: RMP-015
+    covers: partial
+    tests:
+      - tatarus-revocation-api::pull::authorized_reader_replays_bounded_signed_pages_and_a_challenge_bound_heartbeat
+      - tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing
+      - tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown
+      - tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity
+    shows: >
+      The loopback service authenticates a SPIFFE reader over mutual TLS. That reader resumes a
+      synthetic journal over two bounded pages, verifies the entries and accepts the final freshness
+      heartbeat only against its own pull challenge. The replica recognizes the final kill. A
+      mismatched cursor gets a typed freshness outage, and an unrelated identity from the same
+      trust domain is refused before the service parses its request body. Over a subscription, a
+      reader verifies an initial heartbeat, observes a durable transaction kill and denies it after
+      applying the signed entry. A verified journal hash resumes at a heartbeat, a mismatched hash
+      is refused, and the subscription ends at shutdown. The TLS source rotates valid key material
+      for its own identity and refuses a different SPIFFE ID.
+    not_shown: >
+      Cluster deployment, policy delivery from the controller, or continuous kill timing at a gateway.
+
+  - requirement: RMP-161
+    covers: partial
+    tests:
+      - tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads
+      - tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count
+      - tatarus-registry::suite::load::three_reviewers_are_accepted_too
+    shows: >
+      The code requires two signatures from signers who hold the registry-reviewer role before a
+      Registry file loads; a third is accepted.
+    not_shown: >
+      That no AgentBOM stands behind the entry: nothing in the loader asks for one (a search finds the
+      word only in `pin.rs`), but an absence is not a test. That the two signers are two different
+      people who each reviewed the entry: a signature is a key, and the test world assigns the roles. The process (who reviews, what they look at, the release it
+      ends in) is not something a test can show.
