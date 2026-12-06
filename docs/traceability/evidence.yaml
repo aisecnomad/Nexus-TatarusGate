@@ -643,6 +643,13 @@ evidence:
     by design (see PRIN-085), and these tests do not treat it as a dependency being down.
 
     '
+- requirement: LIFE-147
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  - tatarus-engine::property_invariants::release_restores_exact_usage_and_is_idempotent
+  shows: BudgetLedger::release returns reserved units and call count idempotently after a rejected call.
+  not_shown: Release of spend reservations in a live PostgreSQL Token Service database.
 - requirement: LIFE-178
   covers: partial
   tests:
@@ -1428,6 +1435,19 @@ evidence:
     note on the architecture branch, see MED-068), not with a run of the tool.
 
     '
+- requirement: MED-166
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  shows: BudgetLedger::check_stream_usage returns StreamBudgetVerdict::Cut as soon as cumulative stream
+    usage crosses remaining budget.
+  not_shown: Live SSE/HTTP2 stream termination in a deployed enforcement point.
+- requirement: MED-167
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  shows: BudgetLedger::settle replaces reserved budget with exact settled usage at Gate 8.
+  not_shown: Live Token Service / Valkey settlement over network transport.
 - requirement: SUP-022
   covers: partial
   tests:
@@ -1577,6 +1597,33 @@ evidence:
     in, not one authenticated by mTLS.
 
     '
+- requirement: KEY-101
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
+  shows: BudgetLedger::apply_signed_consume accepts restrictive budget consumption records signed by any
+    enrolled node key.
+  not_shown: Multi-node Valkey replication and taint-raising state records.
+- requirement: KEY-102
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
+  shows: BudgetLedger::apply_signed_window_reset accepts permissive resets only when signed by the Token
+    Service authority key and rejects enrolled node keys.
+  not_shown: Opening clean trees and lifting holds in the live Token Service.
+- requirement: KEY-106
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
+  shows: An enrolled node audit key cannot sign a budget window reset for any identity.
+  not_shown: Taint clearing and hold lifting in the live distributed state store.
+- requirement: KEY-114
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
+  shows: Revoking a compromised node key rejects subsequent records from it while preserving previously
+    applied restrictive budget consumption.
+  not_shown: Cluster-wide node key revocation propagation.
 - requirement: OBS-037
   covers: partial
   tests:
@@ -1863,6 +1910,13 @@ evidence:
   shows: PartitionModeController requires two distinct authorized PersonId signatures to declare partition
     mode and rejects single or duplicate signers.
   not_shown: Live multi-cluster operator workflow and hardware-backed approver authentication.
+- requirement: DEP-031
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  shows: BudgetLedger keys every identity counter by tenant_id so exhausting one tenant never reads, spends,
+    or affects another tenant.
+  not_shown: Per-tenant isolation across policies, caches, keys, vault entries, and audit partitions.
 - requirement: DEP-058
   covers: partial
   tests:
@@ -2017,6 +2071,14 @@ evidence:
   - tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases
   shows: VolatileReplayCache enforces the 10 ms Valkey deadline and fails closed to HTTP 503 when exceeded.
   not_shown: Live Valkey network timeout measurement.
+- requirement: DEP-154
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  - tatarus-engine::property_invariants::outage_per_node_shares_never_exceed_global_cap
+  shows: OutageShare computes integer floor per-node cap shares when Valkey is down so the sum across
+    all cluster nodes never exceeds the global cap.
+  not_shown: Live Valkey outage detection and multi-node cluster integration test.
 - requirement: DEP-165
   covers: partial
   tests:
@@ -2080,6 +2142,13 @@ evidence:
   shows: A kill accepted while partitioned from the global tier returns KillPropagationStatus::LocalOnlyNotYetGlobal
     to the operator at issue time.
   not_shown: Operator CLI/console warning presentation and retry reconciliation.
+- requirement: DEP-246
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  shows: BudgetLedger enforces the default 200-call cap per delegation tree (Txn), refusing the 201st
+    call with TxnCallCapExhausted.
+  not_shown: Distributed call-count synchronization across multiple nodes.
 - requirement: DEP-268
   covers: partial
   tests:
@@ -2281,6 +2350,28 @@ evidence:
     with KeyRevoked, re-signs all 25 active trees under a fresh certified node key at key_epoch + 1, verifies
     all 25 under the replacement key, and records monotonic elapsed_micros in ResignDrillReport.
   not_shown: A live Phase 1 production cluster compromise drill with published operational exit timings.
+- requirement: RMP-048
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny
+  shows: DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled
+    JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and
+    denies on evaluation errors.
+  not_shown: Live external OPA sidecar transport and full deployed Engine service.
+- requirement: RMP-050
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::decision_record_captures_every_high_impact_action_class
+  shows: DecisionEngine records every high-impact ActionClass (code_execution, financial_transaction,
+    production_filesystem, production_database, external_sink) on EngineDecisionRecord.
+  not_shown: Signed Receipt WAL serialization of the decision record.
+- requirement: RMP-053
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  shows: Exhausting one identity's budget refuses its next call with HTTP 429 while a second identity
+    on the same route still succeeds.
+  not_shown: Live distributed state store synchronization.
 - requirement: RMP-059
   covers: partial
   tests:
@@ -2289,6 +2380,13 @@ evidence:
   shows: GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs
     two-person entry into partition mode.
   not_shown: Live multi-cluster Enterprise deployment and network transport.
+- requirement: RMP-062
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::cedar_policy_evaluation_latency_measured_for_phase_2_gate
+  shows: DecisionEngine instruments Cedar policy evaluation microseconds and enforces p50 < 100 us in
+    release builds on the reference policy bundle.
+  not_shown: Measurement on the dedicated reference rig hardware with the full production policy set.
 - requirement: RMP-065
   covers: partial
   tests:

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 150 of 3,889 requirements have an entry (136 of 2,757 security-critical): 1 full and 149 partial, over 281 named tests.
+Branch `claude/confident-mayer-zdjd86`. 164 of 3,889 requirements have an entry (147 of 2,757 security-critical): 1 full and 163 partial, over 288 named tests.
 
 ## By section
 
@@ -19,26 +19,26 @@ Branch `claude/confident-mayer-zdjd86`. 150 of 3,889 requirements have an entry 
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 2 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 4 |
 | Enforcement modes | MODE | 182 | 0 | 15 |
-| Request lifecycle | LIFE | 236 | 0 | 18 |
+| Request lifecycle | LIFE | 236 | 0 | 19 |
 | Identity and trust | IDN | 152 | 0 | 17 |
 | Delegation | DEL | 124 | 0 | 5 |
 | Authorization and policy | POL | 142 | 0 | 5 |
 | Human approval | APR | 129 | 1 | 0 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 0 | 5 |
 | Inspection | INS | 248 | 0 | 0 |
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 2 |
 | Revocation and kill switch | REV | 151 | 0 | 6 |
-| Key management | KEY | 146 | 0 | 1 |
+| Key management | KEY | 146 | 0 | 5 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 25 |
-| Deployment, availability and performance | DEP | 310 | 0 | 26 |
+| Deployment, availability and performance | DEP | 310 | 0 | 29 |
 | Operations | OPS | 122 | 0 | 3 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 16 |
+| Roadmap | RMP | 171 | 0 | 20 |
 
 ## The entries
 
@@ -68,7 +68,7 @@ Tests:
 
 ### PRIN-085: A refusal is never reported as a dependency failure, nor a dependency failure as a refusal
 
-Partial; not security-critical; components at level primitives.
+Partial; not security-critical; components at level library, primitives.
 
 **Shows.** For every reason the crate has, the status follows the reason's kind: an outage is 503, a refusal or a held request is a 4xx, a throttle is 429 and an unknown outcome is 504, so no refusal is a 503 and no outage is a 4xx. A policy error is a refusal and is 403. At each of the five dependencies the pipeline asks (the token verifier, the revocation copy, admission, the route rules and the Engine) each of the three ways of failing to answer (unavailable, past its deadline, unreadable) is scripted, and the status is 503 exactly when the failure is classed as an outage: a dependency that is down or late always is, and an unreadable answer is only from the revocation copy and from admission. Over 20,000 generated combinations of answers from all of them, a refused call has status 503 exactly when its reason is an outage reason.
 
@@ -85,7 +85,7 @@ Tests:
 
 ### ARCH-181: The relationship store answers record-level relationship and task-scope checks
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** `RelationshipAdapter::evaluate` queries `RelationshipStorePort` for both user-to-record relationship and task-scope membership, allowing a record when both hold and returning 403 `PolicyDenied` when either is absent.
 
@@ -97,7 +97,7 @@ Tests:
 
 ### ARCH-183: The relationship store is optional per route
 
-Partial; not security-critical; components at level library, primitives.
+Partial; not security-critical; components at level library.
 
 **Shows.** When `route_requires_check` is `false`, `RelationshipAdapter::evaluate` returns `Skipped` and issues zero queries to `RelationshipStorePort`.
 
@@ -159,7 +159,7 @@ Tests:
 
 ### MODE-076: The external processing server fronts the Engine for gates 4 to 8 on bodies and responses
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** `process_ext_proc_request` and `process_ext_proc_response` front the Engine for gates 4 to 8 over `tatarus-pep`'s typestate transitions: request-path allow/deny/pause, dispatch-time revocation recheck, and response-path release, withhold (`403 ResponseWithheld`) and high-impact uncertain-outcome handling (`504 OutcomeUnknown` carrying the operation ID).
 
@@ -309,7 +309,7 @@ Tests:
 
 ### MODE-172: A gateway's staleness limit is 5 s
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A gateway whose newest timestamp is 4,999 ms old is in the warning state, which permits every call (each of the 36 targets, on a live tree and on a new one, against a second copy of the table), and one 5,000 ms old is restricted: it refuses a destructive tool in every high-impact class as `StaleFreshness` without asking the Engine, and a call to an agent (MODE-163's new delegation), and it runs read-only tools of the internal record on live trees, as the ladder's rows say.
 
@@ -411,7 +411,7 @@ Tests:
 
 ### LIFE-037: Gate 4 rejects duplicate keys
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** The strict JSON-RPC parser of the MCP crate refuses a request in which an object has the same member twice, at the top level and inside params, including when the second spelling hides behind a \u escape (`"method"` is `method`). The error is `NotStrictJson`.
 
@@ -422,7 +422,7 @@ Tests:
 
 ### LIFE-038: Gate 4 rebuilds the canonical request under RFC 8785
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** `tatarus-canon` writes the RFC 8785 canonical form: it reproduces the reference implementation's six input/output pairs byte for byte, the reference's 10,000 IEEE-754-to-ECMAScript number vectors, the RFC's appendix B number samples, the UTF-16 code-unit order of member names (an emoji sorts before U+FB33 though its UTF-8 bytes sort after) and the string escapes of section 3.2.2.2. The fixtures are the reference implementation's files (the README in the fixture directory gives the source commit and licence).
 
@@ -437,7 +437,7 @@ Tests:
 
 ### LIFE-051: Gate 5 runs the relationship and task-scope check when a record is named
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** When a request names a record on a checked route, `RelationshipAdapter::evaluate` returns 403 `PolicyDenied` if the user lacks a relationship or the record is outside task scope, and allows when both hold; a request naming no record (`record: None`) returns `Skipped` with zero relationship-store queries.
 
@@ -449,7 +449,7 @@ Tests:
 
 ### LIFE-114: A response that fails gate 8 is withheld
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** The enforcement point hands a backend's response to the caller only on the Engine's explicit release for this call (the tag the call was minted with comes back on the reply) and this operation. A reply that withholds it becomes a `ResponseWithheld` refusal at gate 8 with the call's trace, decided by the Engine, with the reservation settled and no response in it. An Engine that is down or late, a reply the crate cannot read, a release or a withhold about another operation or about another send of the operation, and a reply whose tag was never filled in all deliver nothing. Over 20,000 generated replies for every kind of target, a response is delivered exactly when the reply is a release for this call and operation. A withheld response is a 403 refusal: the table of `reason_statuses` writes out `response_withheld` as built, since the specification gives gate 8 no status.
 
@@ -465,7 +465,7 @@ Tests:
 
 ### LIFE-117: A dependency that is down or late is reported as 503 with Retry-After
 
-Partial; not security-critical; components at level primitives.
+Partial; not security-critical; components at level library, primitives.
 
 **Shows.** Each dependency the pipeline asks is scripted down and past its deadline: the token verifier (`DependencyUnavailable`), the revocation copy (`StaleFreshness`), admission, the route rules, the Engine before dispatch, the backend (`BackendUnavailable`, both when it was not reached and, for a call that changes nothing, when it gave no answer) and the Engine's reply at gate 8 (for a call that changes nothing). Each is a reason of kind outage and, at every gate but the last, the status is asserted to be 503; at gate 8 the reason is asserted and the status is that of the reason. A refusal carries a delay exactly when its reason is an outage or a throttle, never 0 and never more than 300 s: an Engine's delay is passed on up to that, and the crate's positive default is used when it gives none or 0. Over 20,000 generated combinations a refusal has status 503 exactly when its reason is an outage.
 
@@ -488,7 +488,7 @@ Tests:
 
 ### LIFE-118: An outage is never reported as a denial
 
-Partial; not security-critical; components at level primitives.
+Partial; not security-critical; components at level library, primitives.
 
 **Shows.** A dependency that is unavailable or past its deadline is reported as a reason of kind outage at each of the five ports, and the kinds map to statuses so that an outage is never a 4xx and no denial is a 503. Over 20,000 generated combinations of answers a refusal has status 503 exactly when its reason is an outage, so no refusal made for a down or late dependency has the status of a denial.
 
@@ -499,9 +499,21 @@ Tests:
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
 - `tatarus-core::lib::reason::tests::a_refusal_is_never_reported_as_an_outage`
 
+### LIFE-147: A rejected outcome releases budget and spend reservations
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** BudgetLedger::release returns reserved units and call count idempotently after a rejected call.
+
+**Does not show.** Release of spend reservations in a live PostgreSQL Token Service database.
+
+Tests:
+- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
+- `tatarus-engine::property_invariants::release_restores_exact_usage_and_is_idempotent`
+
 ### LIFE-178: An unknown outcome is reported as outcome_unknown with the operation ID, never as an outage
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** When a call was sent and the backend gave no answer, the caller's refusal depends on whether the outcome matters. For a call that can change state (an additive or a destructive effect), a read in a high-impact class, or a model route in one, it is `outcome_unknown` with status 504, the operation's ID and no delay; the reservation is held and the Engine is told the outcome is unknown. Which calls these are is pinned for 36 kinds of target and for an unknown target: any effect but read-only, or any high-impact class, including model routes. A call that was never sent (the backend was not reached) is a `BackendUnavailable` 503 with the reservation released and the outcome "not sent". At gate 8, when the Engine's reply is unusable after the call was sent, the same split holds. An unknown outcome that the Engine reports reaches the caller with its ID, status 504 and no delay. `outcome_unknown` is final, as a denial is, and an outage is not.
 
@@ -518,7 +530,7 @@ Tests:
 
 ### LIFE-199: Rate limit, call cap, budget and load shedding return 429 with Retry-After
 
-Partial; not security-critical; components at level primitives.
+Partial; not security-critical; components at level library, primitives.
 
 **Shows.** The four answers of admission that mean "not now" (a rate limit, a call cap, a budget, an overload that sheds) each refuse the call at gate 3 with a reason of their own, with the budget untouched and nothing after admission asked. Each reason has a default retry delay, and a delay that admission gives is passed on: none, 0 and 1 give 1 s, which is the default, so the test cannot tell a kept 1 from the default; 7 and 300 s are kept; 301 s and more are cut to 300 s. Every reason of the throttled kind has status 429 and carries a delay, and only outage and throttled reasons can carry one. The four reasons above are each written out at 429 in the table of `reason_statuses`, with their text, kind and JSON-RPC code, and a status of 429 belongs to the throttled kind alone.
 
@@ -550,7 +562,7 @@ Tests:
 
 ### LIFE-203: An outcome that cannot be established returns 504 outcome_unknown with the operation ID
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** For a call that can change state and was sent without an answer (the tests use an additive tool and a destructive one), the refusal is `outcome_unknown` with status 504, the operation's ID and no retry delay; the same holds for an unknown outcome that the Engine reports. The crate also gives it for a read in a high-impact class and for a model route in one, which goes further than "state-changing".
 
@@ -563,7 +575,7 @@ Tests:
 
 ### LIFE-209: Callers get a reason from a short fixed list, with the stage and the trace ID
 
-Partial; not security-critical; components at level primitives.
+Partial; not security-critical; components at level library, primitives.
 
 **Shows.** Every reason the crate gives is a member of one enumeration (`Reason::ALL`). Its texts are unique, lower case with underscores, and the same on the wire as in the status mapping, in both directions, and the eight stages are numbered `gate1` to `gate8` in order. Over 20,000 generated combinations of answers, every refusal and every pause that the pipeline makes carries a stage and the call's own trace ID, and an Engine's refusal is passed on with the call's trace and not the one the Engine put in it. A refusal that the Engine could not have made (18 combinations: a gate it does not run, a reason only the enforcement point gives, a reason of a gate that has not run, a hold without a ticket, an unknown outcome that names no operation) is turned into a policy error instead of being passed on, and a pause must be for an approval reason and from a gate that can require one.
 
@@ -581,7 +593,7 @@ Tests:
 
 ### LIFE-210: Callers never receive policy text
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** The wire form of a denial is exactly its reason, its stage and its trace ID (the exact JSON text is compared), and a refusal that carries any other member, such as a `message`, is rejected when read. When an Engine's refusal passes through the enforcement point, only what fits its reason survives: a denial loses a delay and an operation that the Engine put on it.
 
@@ -934,7 +946,7 @@ Tests:
 
 ### POL-010: Evaluator step 3: the optional relationship check ties the user to the record and task scope
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** With an OpenFGA tuple store holding user-to-record and task-scope tuples, a request naming a record the user has no relationship to is denied (403 `NoUserRelationship`), a related record outside the task's record set is denied (403 `RecordOutsideTaskScope`), and a related record inside the task's record set is allowed.
 
@@ -984,7 +996,7 @@ Tests:
 
 ### POL-129: The relationship check requires both the user's relationship and membership of the task's record set
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** All four truth-table combinations of `(user_has_relationship, record_in_task_scope)` are exercised: only `(true, true)` passes; `(true, false)`, `(false, true)` and `(false, false)` are all refused with HTTP 403 `PolicyDenied` naming the missing condition.
 
@@ -1011,7 +1023,7 @@ Tests:
 
 ### MED-052: A request with duplicate keys is rejected
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** As LIFE-037: the parser refuses a body with a repeated member at every depth, including a repeat hidden behind an escape.
 
@@ -1022,7 +1034,7 @@ Tests:
 
 ### MED-068: A tool pin is SHA-256 over the RFC 8785 canonical JSON of the whole descriptor a model can see
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, none.
 
 **Shows.** `pin_tool_definition` is SHA-256 over the RFC 8785 canonical form of a definition built from `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` and `_meta`. It reproduces the 14 reference vectors byte for byte (canonical text and digest). Changing any one of those seven members changes the pin, and the order the members were inserted in does not. A definition with any other top-level member (`icons`, `execution`, an unknown one, a near miss of a covered name) has no pin: it is refused at registration, it is hidden when a server shows it (the other tools of the list are served), and the gateway's `tools/list` filter refuses a visible tool that carries one (ledger V11). A description that is present and not a string, `null` included, is refused at the same three places (ledger V10). The 27 descriptors of the shared contract of PR 12 at `388e0c8` replay through the Registry: 17 digests and 9 refusals agree with the reference release's recorded outcome, and the one difference is `description-null`, which V10 keeps on purpose. The gateway's list of members it serves and the pin's list of covered members are the same set; a test that links both crates compares them.
 
@@ -1048,7 +1060,7 @@ Tests:
 
 ### MED-070: The hashing scheme is named rfc8785-jcs-v2 and matches the reference AgentBOM tool
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, none.
 
 **Shows.** The scheme is named `rfc8785-jcs-v2`, every pin the Registry produces carries that name, and the digests equal the 14 vectors of the reference tool's file. A pin in any other scheme is never current, and the Registry refuses it even when its digest is right.
 
@@ -1059,6 +1071,28 @@ Tests:
 - `tatarus-registry::suite::pin_vectors::every_vector_has_the_expected_digest`
 - `tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current`
 - `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
+
+### MED-166: A stream that crosses the remaining budget is cut
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** BudgetLedger::check_stream_usage returns StreamBudgetVerdict::Cut as soon as cumulative stream usage crosses remaining budget.
+
+**Does not show.** Live SSE/HTTP2 stream termination in a deployed enforcement point.
+
+Tests:
+- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
+
+### MED-167: Gate 8 settles the exact usage
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** BudgetLedger::settle replaces reserved budget with exact settled usage at Gate 8.
+
+**Does not show.** Live Token Service / Valkey settlement over network transport.
+
+Tests:
+- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
 
 ### SUP-022: Grants carry a version number that only rises
 
@@ -1184,9 +1218,53 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-crypto::lib::keymanager::tests::each_key_is_usable_by_exactly_its_own_workload`
 
+### KEY-101: Restrictive state is believed from any enrolled node
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** BudgetLedger::apply_signed_consume accepts restrictive budget consumption records signed by any enrolled node key.
+
+**Does not show.** Multi-node Valkey replication and taint-raising state records.
+
+Tests:
+- `tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget`
+
+### KEY-102: Permissive state is believed only from the Token Service
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** BudgetLedger::apply_signed_window_reset accepts permissive resets only when signed by the Token Service authority key and rejects enrolled node keys.
+
+**Does not show.** Opening clean trees and lifting holds in the live Token Service.
+
+Tests:
+- `tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget`
+
+### KEY-106: A compromised node cannot clear a tree
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** An enrolled node audit key cannot sign a budget window reset for any identity.
+
+**Does not show.** Taint clearing and hold lifting in the live distributed state store.
+
+Tests:
+- `tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget`
+
+### KEY-114: Restrictive records written by a compromised node are kept
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Revoking a compromised node key rejects subsequent records from it while preserving previously applied restrictive budget consumption.
+
+**Does not show.** Cluster-wide node key revocation propagation.
+
+Tests:
+- `tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget`
+
 ### OBS-037: Each receipt has a sequence number
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** A chain of 1,000 receipts on one node verifies with strictly increasing sequence numbers `1..=1000` and no repeats; attempting to skip a sequence number (`1002` after `1000`) fails with `InvalidSequence`.
 
@@ -1197,7 +1275,7 @@ Tests:
 
 ### OBS-038: Each receipt carries the hash of the previous receipt
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** Every receipt after `seq == 1` carries `prev_receipt_hash` equal to `SHA-256` of the preceding receipt's canonical DSSE payload, and altering `prev_receipt_hash` fails with `BrokenHashChain`.
 
@@ -1208,7 +1286,7 @@ Tests:
 
 ### OBS-039: Each receipt carries its own hash over canonical JSON (RFC 8785)
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** `ReceiptBody::canonical_hash` computes `SHA-256` over RFC 8785 canonical JSON, producing identical hashes across pretty-printed / whitespace-altered representations and failing verification on field tampering.
 
@@ -1263,7 +1341,7 @@ Tests:
 
 ### OBS-068: Each node signs its own receipt chain
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** Enrolled nodes across distinct workloads (`gateway-a` vs `gateway-b`) and multiple pod replicas sharing one service-account `SpiffeId` (`pod-101` vs `pod-102`) maintain isolated Ed25519 receipt and checkpoint streams, preserve historical rotated keys per `(SpiffeId, PodUid)`, and reject cross-node and cross-replica forgery.
 
@@ -1297,7 +1375,7 @@ Tests:
 
 ### OBS-071: The SVID key is not used to sign receipts
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** Enrolling the SVID public key itself as the node audit key is refused (`SvidKeyReusedAsAuditKey`), and receipts signed with the enrolled Ed25519 audit key still verify 48 hours later after both the 1-hour SVID and 12-hour enrolment-signing key have expired.
 
@@ -1308,7 +1386,7 @@ Tests:
 
 ### OBS-072: The node signs a Merkle checkpoint over its chain every 10 seconds
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** Node-signed Merkle checkpoints (`CHECKPOINT_INTERVAL = 10 s`) verify against the node's enrolled Ed25519 key and match the RFC 6962 Merkle root of the chain prefix.
 
@@ -1319,7 +1397,7 @@ Tests:
 
 ### OBS-073: Merkle checkpoints use separate prefixes for leaves and inner nodes, as RFC 6962 prescribes
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** `MerkleTree` hashes leaves with `0x00` and inner nodes with `0x01` per RFC 6962 §2.1, produces a different root from an unprefixed tree, defeats 64-byte inner-node-as-leaf second-preimage forgery, and verifies inclusion and consistency proofs across generated tree sizes.
 
@@ -1441,7 +1519,7 @@ Tests:
 
 ### OBS-087: The tamper window does not extend to other nodes' receipts
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** Submitting a receipt signed by `gateway-a`'s audit key claiming `gateway-b`, or signed by `pod-101`'s audit key claiming `pod-102` on the same service-account `SpiffeId`, fails signature verification against the target replica's enrolled `NodeChain` and leaves its chain unchanged.
 
@@ -1461,6 +1539,17 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
+
+### DEP-031: Policies, budgets, caches, taint state, keys, vault entries and audit partitions are per tenant
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** BudgetLedger keys every identity counter by tenant_id so exhausting one tenant never reads, spends, or affects another tenant.
+
+**Does not show.** Per-tenant isolation across policies, caches, keys, vault entries, and audit partitions.
+
+Tests:
+- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
 
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 
@@ -1593,7 +1682,7 @@ Tests:
 
 ### DEP-126: The relationship store's deadline is 50 ms
 
-Partial; not security-critical; components at level library, primitives.
+Partial; not security-critical; components at level library.
 
 **Shows.** `RELATIONSHIP_DEADLINE` is 50 ms; `RelationshipAdapter::evaluate` accepts replies with `elapsed <= 50 ms` (including 45 ms and 50 ms) and treats any reply with `elapsed > 50 ms` (including 55 ms) as `StoreError::Timeout` (HTTP 503).
 
@@ -1605,7 +1694,7 @@ Tests:
 
 ### DEP-127: Calls that need a relationship check get 503 when the store is down or late
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** When `RelationshipStorePort` returns `Unavailable` or exceeds 50 ms on a write call (`Effect::Additive` or `Effect::Destructive`) or an uncached/expired read-only call, `RelationshipAdapter::evaluate` returns `RelationshipOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After` delay, never allowing the call.
 
@@ -1617,7 +1706,7 @@ Tests:
 
 ### DEP-128: Cached relationship answers are used only for read-only tools
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** After warming the cache for a `(subject, relation, record, task_id)` key and stopping the store, `Effect::ReadOnly` succeeds from the cache (`served_from_cache: true`) while `Effect::Additive` and `Effect::Destructive` for the exact same pair fail closed with 503.
 
@@ -1629,7 +1718,7 @@ Tests:
 
 ### DEP-129: A cached relationship answer is used for up to 5 seconds
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** `RelationshipAdapter::new` clamps cache TTL to `MAX_CACHE_TTL` (5 seconds). Under outage, a read-only call at age 5,000 ms succeeds from cache while one at age 5,001 ms fails closed with HTTP 503.
 
@@ -1649,6 +1738,18 @@ Partial; not security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases`
+
+### DEP-154: With the security instance down, rate limits and budgets fall back to per-node shares of the cap
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** OutageShare computes integer floor per-node cap shares when Valkey is down so the sum across all cluster nodes never exceeds the global cap.
+
+**Does not show.** Live Valkey outage detection and multi-node cluster integration test.
+
+Tests:
+- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
+- `tatarus-engine::property_invariants::outage_per_node_shares_never_exceed_global_cap`
 
 ### DEP-165: The primary database's deadline is 50 ms
 
@@ -1750,6 +1851,17 @@ Partial; security-critical; components at level library, none.
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
 
+### DEP-246: One txn may make 200 calls by default
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** BudgetLedger enforces the default 200-call cap per delegation tree (Txn), refusing the 201st call with TxnCallCapExhausted.
+
+**Does not show.** Distributed call-count synchronization across multiple nodes.
+
+Tests:
+- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
+
 ### DEP-268: A kill propagates across clusters within 5 seconds
 
 Partial; security-critical; components at level library, primitives.
@@ -1764,7 +1876,7 @@ Tests:
 
 ### OPS-026: A bypass cannot lift a revocation
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, none.
 
 **Shows.** ClusterRevocationNode::is_revoked continues returning true for revoked targets even when break_glass_bypass is true.
 
@@ -1857,7 +1969,7 @@ Tests:
 
 ### RMP-035: Phase 1 delivers the Receipt WAL with dispatch intents and outcomes
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** The dispatch boundary releases a `tatarus_pep::Forward` payload only after a signed `DispatchIntent` (binding the forward's operation ID, high-impact flag, and SHA-256 of the exact payload bytes) is acknowledged by a Receipt WAL quorum, and records the matching `DispatchOutcome` afterwards (including committed-and-withheld, not-sent, and unknown endings). Over three real loopback mTLS `tatarus-wal` replicas on disk, an auditor reads the intent, mint, and outcome records back, verifies them under pinned trust roots, and `tatarus_wal::reconcile()` reports zero findings. Stopping two of three replicas, quorum shortfall, deadline expiry, evaluation key custody on high-impact calls, expired keys, or invalid call deadlines refuse dispatch with a typed refusal (`503 record_unavailable`, `evaluation_key_custody`, or `policy_error`) without releasing the payload; failed outcome writes surface as `IntentWithoutOutcome` in reconciliation until a byte-identical retry on the same node succeeds.
 
@@ -1911,7 +2023,7 @@ Tests:
 
 ### RMP-039: Phase 1 delivers node-signed security state and per-node keys
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** Two distinct nodes hold distinct certified Ed25519 keys under pinned TrustRoots; TreeSecurityState signed by Node A verifies under Node A's key/identity and fails under Node B's identity or with a swapped chain, and Node A cannot sign state claiming Node B's identity.
 
@@ -1922,7 +2034,7 @@ Tests:
 
 ### RMP-040: Phase 1 delivers authenticated time and the freshness ladder
 
-Partial; security-critical; components at level library, primitives.
+Partial; security-critical; components at level library.
 
 **Shows.** AuthenticatedTimeGuard refuses unauthenticated NTP samples and clock skew above 2 s, verifies DSSE-signed FreshnessStatement envelopes under RootKeyClass::Freshness, fails closed on clock rollback, and steps down the Freshness ladder (Fresh -> Warning -> Restricted -> SustainedPartition -> Contained) when statements are withheld, stopping high-impact and destructive operations first.
 
@@ -1956,7 +2068,7 @@ Tests:
 
 ### RMP-046: Phase 1 exit: a compromised node's key is revoked, its trees re-signed and the time published
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, none.
 
 **Shows.** execute_compromise_resign_drill revokes a compromised node key in NodeKeyRevocationList, proves all 25 pre-revocation tree states (and any newly forged state under the revoked key) are rejected with KeyRevoked, re-signs all 25 active trees under a fresh certified node key at key_epoch + 1, verifies all 25 under the replacement key, and records monotonic elapsed_micros in ResignDrillReport.
 
@@ -1964,6 +2076,39 @@ Partial; security-critical; components at level library, none, primitives.
 
 Tests:
 - `tatarus-node-state::node_state_and_compromise::compromised_node_key_revocation_rejects_old_state_resigns_active_trees_and_records_duration`
+
+### RMP-048: Phase 2 delivers the Engine with the floor, team rules, the OPA advisor, typed values and errors deny
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and denies on evaluation errors.
+
+**Does not show.** Live external OPA sidecar transport and full deployed Engine service.
+
+Tests:
+- `tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny`
+
+### RMP-050: Phase 2 delivers action classes
+
+Partial; security-critical; components at level library.
+
+**Shows.** DecisionEngine records every high-impact ActionClass (code_execution, financial_transaction, production_filesystem, production_database, external_sink) on EngineDecisionRecord.
+
+**Does not show.** Signed Receipt WAL serialization of the decision record.
+
+Tests:
+- `tatarus-engine::engine_conformance::decision_record_captures_every_high_impact_action_class`
+
+### RMP-053: Phase 2 delivers identity-keyed budgets
+
+Partial; security-critical; components at level library.
+
+**Shows.** Exhausting one identity's budget refuses its next call with HTTP 429 while a second identity on the same route still succeeds.
+
+**Does not show.** Live distributed state store synchronization.
+
+Tests:
+- `tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage`
 
 ### RMP-059: Phase 2 delivers the global revocation tier and partition mode
 
@@ -1976,6 +2121,17 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills`
 - `tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review`
+
+### RMP-062: Phase 2 exit: policy evaluation takes under 100 µs
+
+Partial; not security-critical; components at level library.
+
+**Shows.** DecisionEngine instruments Cedar policy evaluation microseconds and enforces p50 < 100 us in release builds on the reference policy bundle.
+
+**Does not show.** Measurement on the dedicated reference rig hardware with the full production policy set.
+
+Tests:
+- `tatarus-engine::engine_conformance::cedar_policy_evaluation_latency_measured_for_phase_2_gate`
 
 ### RMP-065: Phase 2 exit: a kill reaches every cluster within 5 seconds
 

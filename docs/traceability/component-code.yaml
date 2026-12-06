@@ -2,13 +2,14 @@ schema_version: 1
 branch: claude/confident-mayer-zdjd86
 components:
   engine:
-    level: primitives
+    level: library
     crates:
     - tatarus-core
     - tatarus-canon
     - tatarus-schema
     - tatarus-mcp
     - tatarus-policy
+    - tatarus-engine
     elsewhere:
     - branch: claude/zealous-bardeen-biriqv
       crates:
@@ -16,8 +17,12 @@ components:
       - tatarus-dataflow
       - tatarus-pin
       - tatarus-policy
-    note: Gates 4 to 8 are not on this branch. What exists is canonical JSON, the argument schema subset,
-      MCP mediation and Cedar evaluation, which the Engine calls.
+    note: Phase 2 Local Decision Engine wiring Gate 4 canonical schema validation and typed projection,
+      Gate 5 Cedar platform floor and team Cedar/JSON rules with restrict-only external advisor
+      port and fail-closed errors-deny, action-class decision recording, identity-keyed multi-tenant
+      budgets (reserve/settle/release, streaming cut, 200-call txn cap, Valkey outage per-node
+      shares, asymmetric node vs Token Service signing authority), and tatarus-pep EngineReply
+      bridging. Live service deployment and Valkey/PostgreSQL storage adapters are separate.
   pep:
     level: primitives
     crates:

@@ -1,0 +1,542 @@
+//! Phase 2 Local Decision Engine orchestrating Gate 4 (`tatarus-schema`),
+//! Gate 5 (`tatarus-policy` + restrict-only [`PolicyAdvisorPort`] +
+//! identity-keyed [`BudgetLedger`]), action-class receipt recording, and
+//! [`tatarus_pep::EngineReply`] bridging (`RMP-048`, `RMP-050`, `RMP-053`,
+//! `RMP-062`, `LIFE-147`, `LIFE-199`, `MED-166`, `MED-167`).
+
+use std::collections::BTreeSet;
+use std::time::Instant;
+
+use serde_json::Value as JsonValue;
+use tatarus_core::{
+    ActionClasses, Effect, EnforcementMode, KeyCustody, OperationId, Reason, Refusal, RuleId,
+    ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId, TraceId, Txn, UnixMillis,
+};
+use tatarus_pep::{Allowed, EchoedTag, EngineAnswer, EngineReply, Pending, Reservation, Target};
+use tatarus_policy::{
+    CallContext, Decision, DecisionInput, Denial, Holds, Permit, PolicyAction, PolicyStore,
+    Principal, Tool, VerifiedApprovals, evaluate,
+};
+use tatarus_schema::{CompiledSchema, project};
+
+use crate::advisor::{AdvisorFailure, AdvisorVerdict, PolicyAdvisorPort};
+use crate::budget::{BudgetDenyReason, BudgetKey, BudgetLedger, OutageShare, StreamBudgetVerdict};
+
+/// Request submitted to [`DecisionEngine::evaluate_call`].
+pub struct EngineCallRequest<'a> {
+    /// Tenant isolation key (`DEP-031`).
+    pub tenant_id: &'a str,
+    /// Trace ID propagated into refusals and receipts.
+    pub trace_id: &'a TraceId,
+    /// Delegation tree (`Txn`) identifier (`DEP-246`).
+    pub txn: &'a Txn,
+    /// Authenticated caller principal (from mTLS + Registry).
+    pub principal: Principal,
+    /// Action (`ToolsCall` or `ToolsList`).
+    pub action: PolicyAction,
+    /// Registry-authoritative tool metadata including [`ActionClasses`] (`RMP-050`).
+    pub tool: Tool,
+    /// Compiled Gate 4 argument schema for `tool`.
+    pub schema: &'a CompiledSchema,
+    /// Raw JSON request arguments bytes parsed via RFC 8785 strict canonical parser.
+    pub raw_arguments_json: &'a [u8],
+    /// Per-argument data zones JSON object (`{"arg": 1|2|3}`).
+    pub arg_zones: JsonValue,
+    /// Authenticated user subject (`RMP-053`).
+    pub sub: Subject,
+    /// Optional pod UID for per-replica budget scoping (`IDN-039`).
+    pub pod: Option<tatarus_core::PodUid>,
+    /// Verified token scopes.
+    pub scope: BTreeSet<ScopeName>,
+    /// Delegation tree taint state.
+    pub tree_taint: TaintView,
+    /// Relationship / ReBAC result (`record_in_task_scope`).
+    pub record_in_task_scope: bool,
+    /// Enforcement point mode.
+    pub mode: EnforcementMode,
+    /// Whether high-assurance mode is active.
+    pub high_assurance: bool,
+    /// Remaining delegation hops.
+    pub hops_left: u8,
+    /// Signing key custody class.
+    pub key_custody: KeyCustody,
+    /// Pre-verified human approvals bound to this exact request.
+    pub approved_rules: VerifiedApprovals,
+    /// Estimated budget units to reserve before dispatch.
+    pub estimated_budget_units: u64,
+    /// Current Valkey connectivity / per-node outage share (`DEP-154`).
+    pub outage_share: OutageShare,
+    /// Whether an external policy advisor should be consulted on permitted calls.
+    pub consult_advisor: bool,
+    /// Operation identifier for allowed dispatch.
+    pub operation_id: OperationId,
+    /// Resolved PEP dispatch target.
+    pub target: Target,
+    /// Optional approval ticket ID to attach when held.
+    pub hold_ticket_id: Option<TicketId>,
+}
+
+/// Summary kind recorded on every [`EngineDecisionRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedOutcome {
+    /// Call passed Gate 4, Gate 5 Cedar + advisor, and budget checks.
+    Allow,
+    /// Call was denied by Gate 4 schema, Gate 5 Cedar floor/team, or advisor.
+    Deny,
+    /// Call was held for human approval.
+    Hold,
+    /// Call was refused due to identity budget or tree call cap (HTTP 429).
+    BudgetExhausted,
+    /// External advisor failed closed (HTTP 503).
+    Outage,
+}
+
+/// Structured audit record emitted for every Engine evaluation (`RMP-050`, `RMP-062`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineDecisionRecord {
+    /// Tenant identifier.
+    pub tenant_id: String,
+    /// Registry-authoritative action classes recorded verbatim (`RMP-050`).
+    pub action_classes: ActionClasses,
+    /// Registry-authoritative effect.
+    pub effect: Effect,
+    /// Outcome classification.
+    pub outcome: RecordedOutcome,
+    /// Canonical input digest when Gate 4 succeeded and Cedar evaluated the call.
+    pub input_digest: Option<Sha256Digest>,
+    /// Elapsed Cedar policy evaluation latency in microseconds (`RMP-062`).
+    pub policy_eval_micros: u64,
+}
+
+/// Forwardable payload returned when the Engine allows a call.
+///
+/// Carries the unforgeable [`Permit`] from `tatarus-policy` alongside the
+/// canonical validated [`DecisionInput`] so downstream dispatchers can verify
+/// `permit.covers(&decision_input)` immediately before forwarding.
+pub struct EngineAllowed {
+    /// Unforgeable Cedar permit proving evaluation succeeded for `decision_input`.
+    pub permit: Permit,
+    /// Exact validated & typed [`DecisionInput`] covered by `permit`.
+    pub decision_input: DecisionInput,
+    /// Active budget reservation to settle at Gate 8 (`MED-167`) or release if unsent (`LIFE-147`).
+    pub reservation: Reservation,
+    /// Operation ID for the allowed call.
+    pub operation: OperationId,
+    /// Resolved PEP target.
+    pub target: Target,
+}
+
+/// Outcome of [`DecisionEngine::evaluate_call`].
+pub enum EngineDecision {
+    /// Call is allowed; carries unforgeable [`Permit`] and budget [`Reservation`].
+    Allow(Box<EngineAllowed>),
+    /// Call is denied at Gate 4 (schema/projection) or Gate 5 (policy/advisor).
+    Deny {
+        /// Canonical refusal for the caller.
+        refusal: Refusal,
+        /// Optional Cedar [`Denial`] detail when Cedar refused.
+        policy_denial: Option<Box<Denial>>,
+    },
+    /// Call is held for human approval (`POL-015`).
+    Hold {
+        /// Canonical refusal (`ApprovalRequired`).
+        refusal: Refusal,
+        /// Cedar holds (if held by Cedar) or advisor rule ID (if narrowed by advisor).
+        cedar_holds: Option<Holds>,
+        /// Advisor hold rule ID when narrowed by the external advisor.
+        advisor_rule: Option<RuleId>,
+        /// Optional ticket ID for PEP `Pending` replies.
+        ticket: Option<TicketId>,
+    },
+    /// Call exceeded identity budget or tree call cap (HTTP `429` + `Retry-After`, `LIFE-199`).
+    BudgetDenied {
+        /// Canonical refusal with `Retry-After`.
+        refusal: Refusal,
+        /// Budget refusal detail.
+        detail: BudgetDenyReason,
+    },
+    /// External advisor timed out or failed closed (HTTP `503` + `Retry-After`).
+    Outage {
+        /// Canonical refusal (`DependencyUnavailable`).
+        refusal: Refusal,
+        /// Advisor failure reason.
+        failure: AdvisorFailure,
+    },
+}
+
+/// Complete Engine evaluation output pairing the [`EngineDecision`] with its
+/// [`EngineDecisionRecord`] (`RMP-050`).
+pub struct EvaluationOutput {
+    /// The enforcement decision.
+    pub decision: EngineDecision,
+    /// Receipt record capturing exact [`ActionClasses`] (`RMP-050`) and Cedar latency (`RMP-062`).
+    pub record: EngineDecisionRecord,
+}
+
+impl EvaluationOutput {
+    /// Converts this Engine outcome into a [`tatarus_pep::EngineReply`] bound to `tag`.
+    #[must_use]
+    pub fn into_pep_reply(self, tag: EchoedTag) -> EngineReply<EngineAllowed> {
+        let answer = match self.decision {
+            EngineDecision::Allow(allowed) => EngineAnswer::Allow(Allowed {
+                operation: allowed.operation.clone(),
+                target: allowed.target.clone(),
+                payload: *allowed,
+            }),
+            EngineDecision::Deny { refusal, .. }
+            | EngineDecision::BudgetDenied { refusal, .. }
+            | EngineDecision::Outage { refusal, .. } => EngineAnswer::Refuse(refusal),
+            EngineDecision::Hold {
+                refusal, ticket, ..
+            } => {
+                if let Some(ticket) = ticket {
+                    EngineAnswer::Pause(Pending { refusal, ticket })
+                } else {
+                    EngineAnswer::Refuse(refusal)
+                }
+            }
+        };
+        EngineReply { tag, answer }
+    }
+}
+
+/// Phase 2 Local Decision Engine (`engine` component).
+pub struct DecisionEngine {
+    policy_store: PolicyStore,
+    budgets: BudgetLedger,
+}
+
+impl DecisionEngine {
+    /// Constructs a new [`DecisionEngine`] from a validated [`PolicyStore`] and [`BudgetLedger`].
+    #[must_use]
+    pub const fn new(policy_store: PolicyStore, budgets: BudgetLedger) -> Self {
+        Self {
+            policy_store,
+            budgets,
+        }
+    }
+
+    /// Borrow the underlying [`PolicyStore`].
+    #[must_use]
+    pub const fn policy_store(&self) -> &PolicyStore {
+        &self.policy_store
+    }
+
+    /// Mutable access to the identity-keyed [`BudgetLedger`].
+    #[must_use]
+    pub const fn budgets_mut(&mut self) -> &mut BudgetLedger {
+        &mut self.budgets
+    }
+
+    /// Read-only access to the identity-keyed [`BudgetLedger`].
+    #[must_use]
+    pub const fn budgets(&self) -> &BudgetLedger {
+        &self.budgets
+    }
+
+    /// Evaluates a call through Gate 4 (canonical JSON + strict schema validation
+    /// & typed projection), Gate 5a (Cedar platform floor + team Cedar/JSON rules),
+    /// Gate 5b (restrict-only external advisor), and Gate 5c (identity-keyed budget
+    /// reservation), recording [`ActionClasses`] (`RMP-050`) and Cedar latency (`RMP-062`).
+    pub fn evaluate_call(
+        &mut self,
+        req: &EngineCallRequest<'_>,
+        advisor: &mut dyn PolicyAdvisorPort,
+        now: UnixMillis,
+    ) -> EvaluationOutput {
+        let action_classes = req.tool.classes.clone();
+        let effect = req.tool.effect;
+
+        // 1. Gate 4: Strict canonical JSON parsing + schema validation + typed Cedar projection (`RMP-048`).
+        let canonical =
+            match tatarus_canon::parse(req.raw_arguments_json, &tatarus_canon::Limits::DEFAULT) {
+                Ok(v) => v,
+                Err(_) => {
+                    let refusal = Refusal::new(Reason::InvalidArguments, Stage::Validate)
+                        .with_trace(req.trace_id.clone());
+                    return EvaluationOutput {
+                        decision: EngineDecision::Deny {
+                            refusal,
+                            policy_denial: None,
+                        },
+                        record: EngineDecisionRecord {
+                            tenant_id: req.tenant_id.to_owned(),
+                            action_classes,
+                            effect,
+                            outcome: RecordedOutcome::Deny,
+                            input_digest: None,
+                            policy_eval_micros: 0,
+                        },
+                    };
+                }
+            };
+
+        let projected = match project(req.schema, &canonical) {
+            Ok(pi) => pi,
+            Err(err) => {
+                let refusal =
+                    Refusal::new(err.reason(), Stage::Validate).with_trace(req.trace_id.clone());
+                return EvaluationOutput {
+                    decision: EngineDecision::Deny {
+                        refusal,
+                        policy_denial: None,
+                    },
+                    record: EngineDecisionRecord {
+                        tenant_id: req.tenant_id.to_owned(),
+                        action_classes,
+                        effect,
+                        outcome: RecordedOutcome::Deny,
+                        input_digest: None,
+                        policy_eval_micros: 0,
+                    },
+                };
+            }
+        };
+
+        let decision_input = DecisionInput {
+            principal: req.principal.clone(),
+            action: req.action,
+            resource: req.tool.clone(),
+            context: CallContext {
+                sub: req.sub.clone(),
+                scope: req.scope.clone(),
+                tree: req.tree_taint,
+                input: projected.into_json(),
+                arg_zones: req.arg_zones.clone(),
+                record_in_task_scope: req.record_in_task_scope,
+                mode: req.mode,
+                high_assurance: req.high_assurance,
+                hops_left: req.hops_left,
+                key_custody: req.key_custody,
+                approved_rules: req.approved_rules.clone(),
+            },
+        };
+
+        // 2. Gate 5a: Cedar evaluation (platform floor + team rules; errors deny, `RMP-048`, `RMP-062`).
+        let start = Instant::now();
+        let cedar_decision = evaluate(&self.policy_store, &decision_input);
+        let policy_eval_micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        let permit = match cedar_decision {
+            Decision::Allow(p) => p,
+            Decision::Deny(denial) => {
+                let refusal = Refusal::new(denial.reason(), Stage::Authorize)
+                    .with_trace(req.trace_id.clone());
+                return EvaluationOutput {
+                    decision: EngineDecision::Deny {
+                        refusal,
+                        policy_denial: Some(Box::new(denial)),
+                    },
+                    record: EngineDecisionRecord {
+                        tenant_id: req.tenant_id.to_owned(),
+                        action_classes,
+                        effect,
+                        outcome: RecordedOutcome::Deny,
+                        input_digest: None,
+                        policy_eval_micros,
+                    },
+                };
+            }
+            Decision::RequireApproval(holds) => {
+                let refusal = Refusal::new(Reason::ApprovalRequired, Stage::Authorize)
+                    .with_trace(req.trace_id.clone());
+                return EvaluationOutput {
+                    decision: EngineDecision::Hold {
+                        refusal,
+                        cedar_holds: Some(holds),
+                        advisor_rule: None,
+                        ticket: req.hold_ticket_id.clone(),
+                    },
+                    record: EngineDecisionRecord {
+                        tenant_id: req.tenant_id.to_owned(),
+                        action_classes,
+                        effect,
+                        outcome: RecordedOutcome::Hold,
+                        input_digest: None,
+                        policy_eval_micros,
+                    },
+                };
+            }
+        };
+
+        let input_digest = permit.input_digest();
+
+        // 3. Gate 5b: Restrict-only external policy advisor (`RMP-048`).
+        if req.consult_advisor {
+            match advisor.consult(&decision_input) {
+                Ok(AdvisorVerdict::NoObjection) => {}
+                Ok(AdvisorVerdict::RestrictDeny { .. }) => {
+                    let refusal = Refusal::new(Reason::PolicyDenied, Stage::Authorize)
+                        .with_trace(req.trace_id.clone());
+                    return EvaluationOutput {
+                        decision: EngineDecision::Deny {
+                            refusal,
+                            policy_denial: None,
+                        },
+                        record: EngineDecisionRecord {
+                            tenant_id: req.tenant_id.to_owned(),
+                            action_classes,
+                            effect,
+                            outcome: RecordedOutcome::Deny,
+                            input_digest: Some(input_digest),
+                            policy_eval_micros,
+                        },
+                    };
+                }
+                Ok(AdvisorVerdict::RestrictHold { rule_id }) => {
+                    let refusal = Refusal::new(Reason::ApprovalRequired, Stage::Authorize)
+                        .with_trace(req.trace_id.clone());
+                    return EvaluationOutput {
+                        decision: EngineDecision::Hold {
+                            refusal,
+                            cedar_holds: None,
+                            advisor_rule: Some(rule_id),
+                            ticket: req.hold_ticket_id.clone(),
+                        },
+                        record: EngineDecisionRecord {
+                            tenant_id: req.tenant_id.to_owned(),
+                            action_classes,
+                            effect,
+                            outcome: RecordedOutcome::Hold,
+                            input_digest: Some(input_digest),
+                            policy_eval_micros,
+                        },
+                    };
+                }
+                Err(AdvisorFailure::Malformed) => {
+                    // `POL-035` / `PRIN-085`: an unusable/malformed advisor reply is a deny
+                    // with `policy_error` (403), never a 503 outage.
+                    let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
+                        .with_trace(req.trace_id.clone());
+                    return EvaluationOutput {
+                        decision: EngineDecision::Deny {
+                            refusal,
+                            policy_denial: None,
+                        },
+                        record: EngineDecisionRecord {
+                            tenant_id: req.tenant_id.to_owned(),
+                            action_classes,
+                            effect,
+                            outcome: RecordedOutcome::Deny,
+                            input_digest: Some(input_digest),
+                            policy_eval_micros,
+                        },
+                    };
+                }
+                Err(failure @ (AdvisorFailure::Timeout | AdvisorFailure::Unavailable)) => {
+                    let refusal = Refusal::new(Reason::DependencyUnavailable, Stage::Authorize)
+                        .with_trace(req.trace_id.clone())
+                        .with_retry_after_secs(1);
+                    return EvaluationOutput {
+                        decision: EngineDecision::Outage { refusal, failure },
+                        record: EngineDecisionRecord {
+                            tenant_id: req.tenant_id.to_owned(),
+                            action_classes,
+                            effect,
+                            outcome: RecordedOutcome::Outage,
+                            input_digest: Some(input_digest),
+                            policy_eval_micros,
+                        },
+                    };
+                }
+            }
+        }
+
+        // 4. Gate 5c: Identity-keyed multi-tenant budget & tree call cap (`RMP-053`, `LIFE-199`, `DEP-246`).
+        let bkey = BudgetKey {
+            tenant_id: req.tenant_id.to_owned(),
+            subject: req.sub.clone(),
+            pod: req.pod.clone(),
+        };
+        let reservation = match self.budgets.reserve(
+            &bkey,
+            req.txn,
+            req.estimated_budget_units,
+            req.outage_share,
+            now,
+        ) {
+            Ok(r) => r,
+            Err(detail) => {
+                let reason = match detail {
+                    BudgetDenyReason::IdentityBudgetExhausted { .. } => Reason::BudgetExhausted,
+                    BudgetDenyReason::TxnCallCapExhausted { .. } => Reason::CallBudgetExhausted,
+                };
+                let refusal = Refusal::new(reason, Stage::Authorize)
+                    .with_trace(req.trace_id.clone())
+                    .with_retry_after_secs(detail.retry_after_secs());
+                return EvaluationOutput {
+                    decision: EngineDecision::BudgetDenied { refusal, detail },
+                    record: EngineDecisionRecord {
+                        tenant_id: req.tenant_id.to_owned(),
+                        action_classes,
+                        effect,
+                        outcome: RecordedOutcome::BudgetExhausted,
+                        input_digest: Some(input_digest),
+                        policy_eval_micros,
+                    },
+                };
+            }
+        };
+
+        // 5. Final Permit coverage sanity check before returning `Allow`.
+        if !permit.covers(&decision_input) {
+            let _ = self.budgets.release(reservation);
+            let refusal = Refusal::new(Reason::PolicyError, Stage::Authorize)
+                .with_trace(req.trace_id.clone());
+            return EvaluationOutput {
+                decision: EngineDecision::Deny {
+                    refusal,
+                    policy_denial: None,
+                },
+                record: EngineDecisionRecord {
+                    tenant_id: req.tenant_id.to_owned(),
+                    action_classes,
+                    effect,
+                    outcome: RecordedOutcome::Deny,
+                    input_digest: Some(input_digest),
+                    policy_eval_micros,
+                },
+            };
+        }
+
+        EvaluationOutput {
+            decision: EngineDecision::Allow(Box::new(EngineAllowed {
+                permit,
+                decision_input,
+                reservation,
+                operation: req.operation_id.clone(),
+                target: req.target.clone(),
+            })),
+            record: EngineDecisionRecord {
+                tenant_id: req.tenant_id.to_owned(),
+                action_classes,
+                effect,
+                outcome: RecordedOutcome::Allow,
+                input_digest: Some(input_digest),
+                policy_eval_micros,
+            },
+        }
+    }
+
+    /// Gate 8 settlement of exact call usage (`MED-167`).
+    pub fn settle_call(&mut self, reservation: Reservation, actual_units: u64) -> bool {
+        self.budgets.settle(reservation, actual_units)
+    }
+
+    /// Releases a budget reservation when a call is rejected or never dispatched (`LIFE-147`).
+    pub fn release_rejected_call(&mut self, reservation: Reservation) -> bool {
+        self.budgets.release(reservation)
+    }
+
+    /// Checks a streaming response's cumulative usage against remaining budget (`MED-166`).
+    #[must_use]
+    pub fn check_stream_usage(
+        &self,
+        reservation: Reservation,
+        cumulative_units: u64,
+        outage: OutageShare,
+    ) -> StreamBudgetVerdict {
+        self.budgets
+            .check_stream_usage(reservation, cumulative_units, outage)
+    }
+}
