@@ -161,7 +161,8 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
 
             if let Some(state_path) = version_state {
                 let guard = VersionGuard::open(&state_path).context("open VersionGuard state")?;
-                let mut loader = EngineBundleLoader::new(doc.trust_domain.clone(), roots, guard);
+                let mut loader =
+                    EngineBundleLoader::new(roots.trust_domain().clone(), roots, guard);
                 let _loaded_ver = loader
                     .apply_envelope(&env, as_of)
                     .context("load bundle into EngineBundleLoader")?;

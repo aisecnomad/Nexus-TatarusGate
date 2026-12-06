@@ -102,6 +102,18 @@ pub struct PolicyBundleDocument {
     pub kind: PolicyBundleKind,
 }
 
+impl PolicyBundleDocument {
+    fn check_trust_domain(&self, expected: &TrustDomain) -> Result<(), BundleLoadError> {
+        if &self.trust_domain != expected {
+            return Err(BundleLoadError::TrustDomainMismatch {
+                expected: expected.clone(),
+                found: self.trust_domain.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Compiles JSON v1 team rules to Cedar text (`POL-022`, `POL-025`, `POL-026`) ready for
 /// [`prove_team_bundle`] or [`sign_platform_bundle`].
 ///
@@ -445,7 +457,7 @@ pub fn rollback_platform_bundle(
 ///
 /// Enforces `MIN_PLATFORM_SIGNERS` (`2`) when the payload is a `Platform` bundle and
 /// `MIN_TEAM_SIGNERS` (`1`) when it is a standalone `Team` bundle, plus exact canonical
-/// round-trip byte equality.
+/// round-trip byte equality and the trust domain pinned by the roots.
 ///
 /// # Errors
 /// Returns [`BundleLoadError`] if signatures, signer thresholds, schema tag, version,
@@ -464,6 +476,7 @@ pub fn verify_policy_bundle_envelope(
         as_of,
     )?;
 
+    doc.check_trust_domain(roots.trust_domain())?;
     if doc.schema != POLICY_BUNDLE_SCHEMA {
         return Err(BundleLoadError::UnknownBundleSchema(doc.schema));
     }
@@ -531,8 +544,8 @@ pub enum BundleLoadError {
     /// Signed document did not re-encode identically to the signed bytes.
     #[error("canonical round-trip mismatch: {0}")]
     CanonicalRoundTrip(String),
-    /// Bundle belongs to another trust domain than this Engine.
-    #[error("bundle trust domain `{found}` does not match engine trust domain `{expected}`")]
+    /// Bundle belongs to a different trust domain than the one configured.
+    #[error("bundle trust domain `{found}` does not match expected trust domain `{expected}`")]
     TrustDomainMismatch {
         /// Expected trust domain.
         expected: TrustDomain,
@@ -730,12 +743,7 @@ impl EngineBundleLoader {
     ) -> Result<ActiveBundle, BundleLoadError> {
         let (doc, verified) = verify_policy_bundle_envelope(envelope, &self.roots, as_of)?;
 
-        if doc.trust_domain != self.trust_domain {
-            return Err(BundleLoadError::TrustDomainMismatch {
-                expected: self.trust_domain.clone(),
-                found: doc.trust_domain,
-            });
-        }
+        doc.check_trust_domain(&self.trust_domain)?;
         if doc.annotation_semantics != ANNOTATION_SEMANTICS {
             return Err(BundleLoadError::UnsupportedAnnotationSemantics {
                 found: doc.annotation_semantics,
@@ -835,6 +843,7 @@ fn sign_and_self_verify(
     min_signers: usize,
     as_of: UnixMillis,
 ) -> Result<(Envelope, VerifiedStatement), BundleSignError> {
+    doc.check_trust_domain(roots.trust_domain())?;
     let canonical_bytes =
         canonical_bytes_of(doc).map_err(|e| BundleSignError::Canonical(e.to_string()))?;
     let roundtrip: PolicyBundleDocument = parse_as(&canonical_bytes, &ENVELOPE_LIMITS)

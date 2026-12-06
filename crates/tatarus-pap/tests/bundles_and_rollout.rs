@@ -9,7 +9,7 @@ mod common;
 
 use common::{NOW_MS, make_keyring, make_payments_backend, make_refund_input};
 use tatarus_canon::canonical_bytes_of;
-use tatarus_core::{Namespace, Reason, UnixMillis};
+use tatarus_core::{Namespace, Reason, TrustDomain, UnixMillis};
 use tatarus_crypto::Signer;
 use tatarus_pap::{
     BundleLoadError, BundleSignError, CanaryOutcome, CanaryThresholds, EngineBundleFreshness,
@@ -18,7 +18,7 @@ use tatarus_pap::{
     RecordedRequest, RolloutError, RolloutPipeline, RolloutStage, TeamBundleEntry, TeamInventory,
     TrafficWindow, bundle::SignPlatformRequest, check_engine_bundle_freshness,
     check_fleet_rollout_lag, generate_policy_schema_from_backends, rollback_platform_bundle,
-    shadow_evaluate, sign_platform_bundle,
+    shadow_evaluate, sign_platform_bundle, verify_policy_bundle_envelope,
 };
 use tatarus_policy::{BundleVersion, Decision, evaluate};
 use tatarus_trust::{VersionGuard, payload_type, sign_statement};
@@ -194,6 +194,20 @@ fn platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_ac
                 floor_exceptions: Vec::new(),
             },
         };
+        let other_domain = TrustDomain::parse("staging.tatarus.internal").unwrap();
+        let other_doc = PolicyBundleDocument {
+            trust_domain: other_domain.clone(),
+            ..future_doc.clone()
+        };
+        let other_bytes = canonical_bytes_of(&other_doc).unwrap();
+        let other_env =
+            sign_statement(payload_type::POLICY_BUNDLE, &other_bytes, &two_signers).unwrap();
+        assert!(matches!(
+            verify_policy_bundle_envelope(&other_env, &keyring.roots, as_of),
+            Err(BundleLoadError::TrustDomainMismatch { expected, found })
+                if expected == keyring.trust_domain && found == other_domain
+        ));
+
         let future_bytes = canonical_bytes_of(&future_doc).unwrap();
         let future_env =
             sign_statement(payload_type::POLICY_BUNDLE, &future_bytes, &two_signers).unwrap();
