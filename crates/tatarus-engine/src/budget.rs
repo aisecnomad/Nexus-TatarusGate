@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::{KeyId, PodUid, Subject, Txn, UnixMillis};
-use tatarus_crypto::{PublicKey, SignError, Signer, frame_fields};
+use tatarus_core::{KeyId, PodUid, Sha256Digest, Subject, Txn, UnixMillis};
+use tatarus_crypto::{PublicKey, SignError, Signer, frame_fields, sha256};
 use tatarus_pep::Reservation;
 use thiserror::Error;
 
@@ -156,7 +156,12 @@ pub enum BudgetStateError {
     /// Cryptographic signature did not verify.
     #[error("budget state signature invalid")]
     InvalidSignature,
+    /// Reset timestamp is not strictly newer than an already-applied reset, or consume event was already applied.
+    #[error("budget state event is stale or replayed")]
+    StaleOrReplayedEvent,
 }
+
+const MAX_SEEN_CONSUME_EVENTS: usize = 65_536;
 
 /// Signed restrictive event: any enrolled node may consume budget (`KEY-101`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,6 +260,7 @@ struct IdentityLedger {
     settled_units: u64,
     reserved_units: u64,
     window_start: UnixMillis,
+    last_reset_at: Option<UnixMillis>,
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +283,7 @@ pub struct BudgetLedger {
     authority_key: Option<PublicKey>,
     enrolled_nodes: BTreeMap<KeyId, PublicKey>,
     revoked_nodes: BTreeSet<KeyId>,
+    seen_consumes: BTreeSet<(UnixMillis, Sha256Digest)>,
 }
 
 impl Default for BudgetLedger {
@@ -299,6 +306,7 @@ impl BudgetLedger {
             authority_key: None,
             enrolled_nodes: BTreeMap::new(),
             revoked_nodes: BTreeSet::new(),
+            seen_consumes: BTreeSet::new(),
         }
     }
 
@@ -380,6 +388,7 @@ impl BudgetLedger {
                 settled_units: 0,
                 reserved_units: 0,
                 window_start: now,
+                last_reset_at: None,
             });
 
         // Compute remaining seconds in the current window for Retry-After.
@@ -499,6 +508,20 @@ impl BudgetLedger {
         pk.verify(&transcript, &event.signature)
             .map_err(|_| BudgetStateError::InvalidSignature)?;
 
+        let event_digest = sha256(&frame_fields(&[
+            &transcript,
+            event.signer_key_id.as_str().as_bytes(),
+            &event.signature,
+        ]));
+        let replay_key = (event.recorded_at, event_digest);
+        if self.seen_consumes.contains(&replay_key) {
+            return Err(BudgetStateError::StaleOrReplayedEvent);
+        }
+        while self.seen_consumes.len() >= MAX_SEEN_CONSUME_EVENTS {
+            self.seen_consumes.pop_first();
+        }
+        self.seen_consumes.insert(replay_key);
+
         let ledger = self
             .identities
             .entry(event.key.clone())
@@ -506,6 +529,7 @@ impl BudgetLedger {
                 settled_units: 0,
                 reserved_units: 0,
                 window_start: event.recorded_at,
+                last_reset_at: None,
             });
         ledger.settled_units = ledger.settled_units.saturating_add(event.delta_units);
         Ok(())
@@ -513,12 +537,14 @@ impl BudgetLedger {
 
     /// Applies a signed permissive budget window reset (`KEY-102`, `KEY-106`, `THR-176`).
     ///
-    /// ONLY accepted when signed by the Token Service authority key. An enrolled
-    /// node key is ALWAYS rejected even if its signature is cryptographically valid!
+    /// ONLY accepted when signed by the Token Service authority key, and strictly
+    /// monotonic against any previously applied reset timestamp for `event.key`.
+    /// An enrolled node key is ALWAYS rejected even if its signature is cryptographically valid!
     ///
     /// # Errors
     /// Returns [`BudgetStateError`] if the authority key is unset, the signer is
-    /// not the authority, or the signature fails verification.
+    /// not the authority, the signature fails verification, or `new_window_start`
+    /// is stale/replayed (`<=` previous applied reset).
     pub fn apply_signed_window_reset(
         &mut self,
         event: &SignedWindowResetEvent,
@@ -534,6 +560,14 @@ impl BudgetLedger {
             .verify(&transcript, &event.signature)
             .map_err(|_| BudgetStateError::InvalidSignature)?;
 
+        if let Some(existing) = self.identities.get(&event.key)
+            && existing
+                .last_reset_at
+                .is_some_and(|prev| event.new_window_start.0 <= prev.0)
+        {
+            return Err(BudgetStateError::StaleOrReplayedEvent);
+        }
+
         let ledger = self
             .identities
             .entry(event.key.clone())
@@ -541,9 +575,11 @@ impl BudgetLedger {
                 settled_units: 0,
                 reserved_units: 0,
                 window_start: event.new_window_start,
+                last_reset_at: None,
             });
         ledger.settled_units = 0;
         ledger.window_start = event.new_window_start;
+        ledger.last_reset_at = Some(event.new_window_start);
         Ok(())
     }
 }

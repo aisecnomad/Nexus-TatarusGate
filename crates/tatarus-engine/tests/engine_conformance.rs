@@ -553,3 +553,59 @@ fn cedar_policy_evaluation_latency_measured_for_phase_2_gate() {
     #[cfg(debug_assertions)]
     assert!(p50 < 50_000, "unexpectedly slow debug eval: {p50} us");
 }
+
+#[test]
+fn replayed_window_reset_and_duplicate_consume_events_fail_closed() {
+    let authority = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let node_a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+
+    let mut ledger = BudgetLedger::default();
+    ledger.set_authority_key(authority.public_key().clone());
+    ledger.enroll_node(node_a.public_key().clone());
+
+    let key = BudgetKey {
+        tenant_id: "tenant-replay".to_owned(),
+        subject: Subject::parse("usr_0000000000000099").unwrap(),
+        pod: None,
+    };
+
+    // Apply initial consume + reject identical duplicate consume replay.
+    let t1 = UnixMillis(T0.0 + 1_000);
+    let consume_one = sign_consume_event(&node_a, key.clone(), 300, t1).unwrap();
+    ledger.apply_signed_consume(&consume_one).unwrap();
+    assert_eq!(ledger.total_used(&key), 300);
+    assert_eq!(
+        ledger.apply_signed_consume(&consume_one),
+        Err(BudgetStateError::StaleOrReplayedEvent)
+    );
+    assert_eq!(ledger.total_used(&key), 300);
+
+    // Authority applies explicit window reset at t2; subsequent consume settles 700.
+    let t2 = UnixMillis(T0.0 + 2_000);
+    let reset_t2 = sign_window_reset_event(&authority, key.clone(), t2).unwrap();
+    ledger.apply_signed_window_reset(&reset_t2).unwrap();
+    assert_eq!(ledger.total_used(&key), 0);
+
+    let t3 = UnixMillis(T0.0 + 3_000);
+    let consume_two = sign_consume_event(&node_a, key.clone(), 700, t3).unwrap();
+    ledger.apply_signed_consume(&consume_two).unwrap();
+    assert_eq!(ledger.total_used(&key), 700);
+
+    // Replaying reset_t2 or applying an older reset (t1) MUST NOT wipe accumulated spend.
+    assert_eq!(
+        ledger.apply_signed_window_reset(&reset_t2),
+        Err(BudgetStateError::StaleOrReplayedEvent)
+    );
+    let stale_reset_t1 = sign_window_reset_event(&authority, key.clone(), t1).unwrap();
+    assert_eq!(
+        ledger.apply_signed_window_reset(&stale_reset_t1),
+        Err(BudgetStateError::StaleOrReplayedEvent)
+    );
+    assert_eq!(ledger.total_used(&key), 700);
+
+    // A strictly newer authority-signed reset (t4 > t2) succeeds cleanly.
+    let t4 = UnixMillis(T0.0 + 4_000);
+    let reset_t4 = sign_window_reset_event(&authority, key.clone(), t4).unwrap();
+    ledger.apply_signed_window_reset(&reset_t4).unwrap();
+    assert_eq!(ledger.total_used(&key), 0);
+}
