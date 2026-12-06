@@ -1,0 +1,52 @@
+name: Authenticated fork round-trip comparison
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/fork-roundtrip.yml'
+      - 'examples/fork-benchmark/**'
+      - 'tools/ci/agentgateway.lock'
+      - 'tools/ci/agentgateway/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fork-roundtrip.yml'
+      - 'examples/fork-benchmark/**'
+      - 'tools/ci/agentgateway.lock'
+      - 'tools/ci/agentgateway/**'
+permissions:
+  contents: read
+concurrency:
+  group: fork-roundtrip-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  smoke:
+    name: Paired private proxy smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: controller/go.mod
+          cache: false
+      - name: Install the reviewed Rust compiler
+        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+      - name: Check and exercise the isolated fixture
+        run: |
+          set -euo pipefail
+          test -z "$(gofmt -l examples/fork-benchmark/*.go)"
+          go vet examples/fork-benchmark/*.go
+          python3 examples/fork-benchmark/run.py --profile smoke > "$RUNNER_TEMP/proxy-roundtrip.json"
+      - name: Retain the numerical result and build identities
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proxy-roundtrip
+          path: ${{ runner.temp }}/proxy-roundtrip.json
+          if-no-files-found: error
+          retention-days: 14
