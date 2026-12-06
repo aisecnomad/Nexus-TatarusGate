@@ -9,6 +9,7 @@ import json
 import re
 import secrets
 import socket
+import time
 
 
 TRACE_HEADER_MARKER = "synthetic-header-must-stay-out-of-spans"
@@ -104,6 +105,19 @@ def probe(gateway, backend, verify_trace):
     print(json.dumps(evidence))
 
 
+def rollout_probe(gateway, stage):
+    started = time.monotonic_ns()
+    if stage == "canary":
+        status, _ = request(gateway, {"x-fixture-route": "allow"})
+        if status != HTTPStatus.FORBIDDEN:
+            raise RuntimeError(f"canary returned {status} for the injected denial, expected 403")
+    else:
+        verify_read(gateway, 3 if stage == "stable" else 4)
+        status = HTTPStatus.OK
+    print(json.dumps({"stage": stage, "status": int(status),
+                      "synthetic_request_ns": time.monotonic_ns() - started}))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -112,9 +126,14 @@ if __name__ == "__main__":
     probe_args.add_argument("gateway", type=ipaddress.IPv4Address)
     probe_args.add_argument("backend", type=ipaddress.IPv4Address)
     probe_args.add_argument("--trace", action="store_true")
+    rollout_args = actions.add_parser("rollout")
+    rollout_args.add_argument("gateway", type=ipaddress.IPv4Address)
+    rollout_args.add_argument("stage", choices=("stable", "canary", "restored"))
     args = parser.parse_args()
     if args.action == "serve":
         with HTTPServer(("0.0.0.0", 8081), FirstPartyFixture) as server:
             server.serve_forever()
-    else:
+    elif args.action == "probe":
         probe(str(args.gateway), str(args.backend), args.trace)
+    else:
+        rollout_probe(str(args.gateway), args.stage)
