@@ -30,6 +30,7 @@ use tatarus_crypto::{
     DerivationMaster, KeyManager, KeyManagerError, RandomError, RootKeyClass, SignatureAlgorithm,
     SigningKey,
 };
+use tatarus_net::PeerIdentity;
 use tatarus_registry::StateIsolation;
 use tatarus_trust::{
     CertificateError, CertificateRequest, KeyCertificate, TrustRoots, WorkingKeyClass,
@@ -38,7 +39,7 @@ use tatarus_trust::{
 use tatarus_wal::statement::{MintKind, MintRecord, Scopes};
 
 use crate::claims::{
-    DelegationClaims, ResourceVerifyError, SenderConfirmation, sign_delegation_jws,
+    DelegationClaims, Forwarder, ResourceVerifyError, SenderConfirmation, sign_delegation_jws,
     verify_token_cryptography_and_profile,
 };
 use crate::entry_file::SignedEntryCatalog;
@@ -297,20 +298,38 @@ pub struct RootMintRequest {
     pub operation_binding: Option<(OperationId, Sha256Digest)>,
 }
 
+/// Authentication context delivered by the service's trusted TLS adapter.
+#[derive(Debug, Clone)]
+pub enum ExchangeCaller {
+    /// The actor is the verified peer on the request connection.
+    Direct(PeerIdentity),
+    /// A trusted adapter has authenticated the upstream actor and the gateway egress separately.
+    Gateway {
+        /// Current mTLS peer whose certificate binds the forwarded child.
+        peer: PeerIdentity,
+        /// Actor on the separate verified upstream mTLS connection.
+        actor: PeerIdentity,
+    },
+}
+
+fn peer_pod(peer: &PeerIdentity, now: UnixMillis) -> Result<&PodUid, MintError> {
+    if now < peer.not_before() || peer.is_expired_at(now) {
+        return Err(MintError::InvalidParameter(
+            "peer certificate is outside its validity period",
+        ));
+    }
+    peer.pod_uid().ok_or(MintError::InvalidParameter(
+        "peer certificate must identify its pod",
+    ))
+}
+
 /// RFC 8693 Token Exchange request from an acting agent to call a downstream backend or agent (`RMP-031`, `RMP-045`).
 #[derive(Debug, Clone)]
 pub struct ExchangeRequest {
     /// Subject token (`urn:ietf:params:oauth:token-type:access_token`) held by the calling agent.
     pub subject_token: String,
-    /// Verified mTLS `SpiffeId` of the calling agent presenting `subject_token`.
-    pub caller_spiffe: SpiffeId,
-    /// Verified pod instance `PodUid` of the calling agent (`RMP-029`).
-    pub caller_pod_uid: PodUid,
-    /// Verified sender-constraint `cnf` of the calling agent (`RMP-029`).
-    pub caller_cnf: SenderConfirmation,
-    /// Whether the calling agent proved fresh cryptographic possession on this exchange request
-    /// (required on every hop in High-Assurance Mode, `RMP-031`).
-    pub fresh_actor_pop: bool,
+    /// Identity established on the exchange request connection.
+    pub caller: ExchangeCaller,
     /// Target downstream backend or A2A agent (`resource` / `audience`).
     pub target_backend: BackendName,
     /// Optional target tool name.
@@ -328,10 +347,8 @@ pub struct RenewalRequest {
     pub current_token: String,
     /// Target backend name corresponding to the signed token audience.
     pub target_backend: BackendName,
-    /// Verified caller `SpiffeId` (either the actor itself with `fresh_actor_pop = true` or an approved edge/PEP inside the 15-minute window).
-    pub caller_spiffe: SpiffeId,
-    /// Whether the actor itself proved fresh cryptographic possession (reopens the 15-minute window; mandatory in `high_assurance` mode!).
-    pub fresh_actor_pop: bool,
+    /// Verified mTLS peer on the renewal request connection.
+    pub caller: PeerIdentity,
 }
 
 /// Output of a successful mint, exchange, or renewal: the compact JWS plus its [`MintRecord`] for the Receipt WAL.
@@ -769,6 +786,7 @@ impl TokenService {
             act: agent.spiffe_id.clone(),
             pod_uid: req.agent_pod_uid,
             cnf: req.agent_cnf,
+            forwarder: None,
             txn: txn.clone(),
             jti: jti.clone(),
             iat: now,
@@ -814,11 +832,10 @@ impl TokenService {
     ///
     /// Enforces:
     /// 1. Subject token cryptographic signature + pinned `alg` + expiry (`verify_token_cryptography_and_profile`).
-    /// 2. **Confused-deputy defense (`RMP-045`):** The calling workload (`req.caller_spiffe`) must
+    /// 2. **Confused-deputy defense (`RMP-045`):** The authenticated calling workload must
     ///    be a registered **agent** whose own `resource_uri` equals `subject_claims.aud`! A token
     ///    addressed to Backend X or Agent B can NEVER be exchanged by Agent A.
-    /// 3. **High-Assurance Mode (`RMP-031`):** When `txn.high_assurance` is `true`, `req.fresh_actor_pop`
-    ///    must be `true` on every hop.
+    /// 3. **High-Assurance Mode (`RMP-031`):** A high-assurance exchange requires the direct actor on mTLS. An asserted gateway actor cannot satisfy this check.
     /// 4. **Hop spending by Registry kind (`RMP-031`, `RMP-045`):** Calling an agentic target
     ///    decrements `subject_claims.hops_left` by `1` (refusing when `0`); calling a non-agentic
     ///    tool server spends `0` hops from the tree and emits `hops_left = 0` on the tool token.
@@ -848,30 +865,58 @@ impl TokenService {
         )?;
         let parent = verified_subject.claims();
 
-        // Caller MUST be a registered agent (non-agentic backends may NEVER delegate downstream!).
-        let Some(caller_agent) = self.catalog.agent_by_spiffe(&req.caller_spiffe).cloned() else {
-            if self.catalog.backend_by_name(&req.target_backend).is_some()
-                || self.catalog.is_edge_initiator(&req.caller_spiffe)
-            {
-                return Err(MintError::NonAgenticCaller(req.caller_spiffe));
+        let (peer, actor_peer, forwarder) = match &req.caller {
+            ExchangeCaller::Direct(peer) => (peer, peer, None),
+            ExchangeCaller::Gateway { peer, actor } => {
+                let gateway_pod = peer_pod(peer, now)?;
+                if !self.catalog.is_forwarding_gateway(peer.spiffe_id()) {
+                    return Err(MintError::UnregisteredEntry(
+                        peer.spiffe_id().as_str().to_owned(),
+                    ));
+                }
+                let forwarder = Forwarder {
+                    spiffe_id: peer.spiffe_id().clone(),
+                    pod_uid: gateway_pod.clone(),
+                };
+                (peer, actor, Some(forwarder))
             }
-            return Err(MintError::UnregisteredEntry(
-                req.caller_spiffe.as_str().to_owned(),
-            ));
+        };
+        let actor = actor_peer.spiffe_id();
+        let actor_pod = peer_pod(actor_peer, now)?;
+        let direct_actor = forwarder.is_none();
+        // Caller MUST be a registered agent (non-agentic backends may NEVER delegate downstream!).
+        let Some(caller_agent) = self.catalog.agent_by_spiffe(actor).cloned() else {
+            if self.catalog.backend_by_name(&req.target_backend).is_some()
+                || self.catalog.is_edge_initiator(actor)
+            {
+                return Err(MintError::NonAgenticCaller(actor.clone()));
+            }
+            return Err(MintError::UnregisteredEntry(actor.as_str().to_owned()));
         };
 
         // Confused-deputy defense: `parent.aud` MUST equal `caller_agent.resource_uri`!
         let Some(caller_uri) = &caller_agent.resource_uri else {
             return Err(MintError::ConfusedDeputy {
-                caller: req.caller_spiffe,
+                caller: actor.clone(),
                 token_aud: parent.aud.clone(),
             });
         };
         if &parent.aud != caller_uri {
             return Err(MintError::ConfusedDeputy {
-                caller: req.caller_spiffe,
+                caller: actor.clone(),
                 token_aud: parent.aud.clone(),
             });
+        }
+
+        // When exchanging a self-addressed actor credential, this same actor was also the sender.
+        if &parent.act == actor
+            && parent.forwarder.is_none()
+            && (actor_pod != &parent.pod_uid
+                || *actor_peer.certificate_thumbprint() != parent.cnf.x5t_s256)
+        {
+            return Err(MintError::InvalidSubjectToken(
+                ResourceVerifyError::SenderConstraintMismatch,
+            ));
         }
 
         // Look up live `TxnRecord` (`RMP-031`).
@@ -894,7 +939,9 @@ impl TokenService {
         }
 
         let effective_high_assurance = parent.high_assurance || txn_snapshot.high_assurance;
-        if effective_high_assurance && !req.fresh_actor_pop {
+        if !direct_actor
+            && (effective_high_assurance || req.operation_binding.is_some() || &parent.act != actor)
+        {
             return Err(MintError::HighAssuranceRequiresFreshPop);
         }
 
@@ -941,9 +988,9 @@ impl TokenService {
             txn: &parent.txn,
             sub: &parent.sub,
             session_started_at: parent.session_started_at,
-            actor_spiffe: &req.caller_spiffe,
+            actor_spiffe: actor,
             actor_ns: &caller_agent.namespace,
-            actor_pod: &req.caller_pod_uid,
+            actor_pod,
             target_backend: &req.target_backend,
             target_spiffe: &target_spiffe,
             target_ns: &target_ns,
@@ -952,8 +999,8 @@ impl TokenService {
         })?;
 
         self.enforce_pod_state_isolation(
-            &req.caller_spiffe,
-            &req.caller_pod_uid,
+            actor,
+            actor_pod,
             caller_agent.effective_isolation(),
             &parent.txn,
             &parent.sub,
@@ -971,7 +1018,7 @@ impl TokenService {
         if let Some(rec) = self.txns.get_mut(&parent.txn) {
             rec.calls_minted = rec.calls_minted.saturating_add(1);
             rec.state_isolation = rec.state_isolation.max(merged_isolation);
-            if req.fresh_actor_pop {
+            if direct_actor {
                 rec.last_actor_pop_at = now;
             }
         }
@@ -983,9 +1030,13 @@ impl TokenService {
             aud: target_uri.clone(),
             target_tool: req.target_tool,
             client_id: parent.client_id.clone(),
-            act: req.caller_spiffe.clone(),
-            pod_uid: req.caller_pod_uid,
-            cnf: req.caller_cnf,
+            act: actor.clone(),
+            pod_uid: actor_pod.clone(),
+            cnf: SenderConfirmation {
+                x5t_s256: *peer.certificate_thumbprint(),
+                jkt: None,
+            },
+            forwarder,
             txn: parent.txn.clone(),
             jti: jti.clone(),
             iat: now,
@@ -1012,7 +1063,7 @@ impl TokenService {
             time: now,
             kind: MintKind::Exchange,
             sub: parent.sub.clone(),
-            actor: req.caller_spiffe,
+            actor: actor.clone(),
             audience: target_uri,
             scope: scopes_wal,
             hops_left: child_hops_left,
@@ -1029,10 +1080,10 @@ impl TokenService {
 
     /// Renews a token inside its delegation tree's 15-minute [`RENEWAL_WINDOW`] (`RMP-031`, `REV-013`).
     ///
-    /// - In High-Assurance Mode (`high_assurance == true`), `req.fresh_actor_pop` is ALWAYS required.
+    /// - In High-Assurance Mode (`high_assurance == true`), a direct actor with the signed pod and certificate binding is required.
     /// - In Standard Mode, an authorized edge/PEP (`is_edge_initiator`) may renew while
     ///   `now.since(txn.last_actor_pop_at) <= RENEWAL_WINDOW` (`15 min`); past 15 minutes without
-    ///   `fresh_actor_pop`, renewal is refused with [`MintError::RenewalWindowExpired`]!
+    ///   direct actor authentication, renewal is refused with [`MintError::RenewalWindowExpired`]!
     ///
     /// # Errors
     /// Returns [`MintError`] if the tree expired, the 15-minute renewal window elapsed, `high_assurance`
@@ -1058,11 +1109,32 @@ impl TokenService {
             .ok_or_else(|| MintError::UnregisteredEntry(prev.act.as_str().to_owned()))?
             .clone();
 
-        let is_actor_itself = req.caller_spiffe == prev.act;
-        let is_edge = self.catalog.is_edge_initiator(&req.caller_spiffe);
-        if !is_actor_itself && !is_edge {
+        let caller = &req.caller;
+        let pod = peer_pod(caller, now)?;
+        let is_actor_itself = caller.spiffe_id() == &prev.act && prev.forwarder.is_none();
+        let is_edge = self.catalog.is_edge_initiator(caller.spiffe_id());
+        let is_forwarder =
+            prev.forwarder.is_some() && self.catalog.is_forwarding_gateway(caller.spiffe_id());
+        if is_actor_itself
+            && (pod != &prev.pod_uid || *caller.certificate_thumbprint() != prev.cnf.x5t_s256)
+        {
+            return Err(MintError::InvalidSubjectToken(
+                ResourceVerifyError::SenderConstraintMismatch,
+            ));
+        }
+        if let Some(forwarder) = &prev.forwarder
+            && (!is_forwarder
+                || caller.spiffe_id() != &forwarder.spiffe_id
+                || pod != &forwarder.pod_uid
+                || *caller.certificate_thumbprint() != prev.cnf.x5t_s256)
+        {
+            return Err(MintError::InvalidSubjectToken(
+                ResourceVerifyError::SenderConstraintMismatch,
+            ));
+        }
+        if !is_actor_itself && !is_edge && !is_forwarder {
             return Err(MintError::ConfusedDeputy {
-                caller: req.caller_spiffe,
+                caller: caller.spiffe_id().clone(),
                 token_aud: prev.aud,
             });
         }
@@ -1129,11 +1201,11 @@ impl TokenService {
         )?;
 
         let high_assurance = prev.high_assurance || txn_rec.high_assurance;
-        if high_assurance && !req.fresh_actor_pop {
+        if high_assurance && !is_actor_itself {
             return Err(MintError::HighAssuranceRequiresFreshPop);
         }
 
-        if !req.fresh_actor_pop && now.since(txn_rec.last_actor_pop_at) > RENEWAL_WINDOW {
+        if !is_actor_itself && now.since(txn_rec.last_actor_pop_at) > RENEWAL_WINDOW {
             return Err(MintError::RenewalWindowExpired);
         }
 
@@ -1157,7 +1229,7 @@ impl TokenService {
 
         if let Some(rec) = self.txns.get_mut(&prev.txn) {
             rec.calls_minted = rec.calls_minted.saturating_add(1);
-            if req.fresh_actor_pop {
+            if is_actor_itself {
                 rec.last_actor_pop_at = now;
             }
         }
@@ -1172,6 +1244,7 @@ impl TokenService {
             act: prev.act.clone(),
             pod_uid: prev.pod_uid,
             cnf: prev.cnf,
+            forwarder: prev.forwarder,
             txn: prev.txn.clone(),
             jti: jti.clone(),
             iat: now,
@@ -1231,6 +1304,7 @@ pub struct HighAssuranceCostSample {
     pub high_assurance_crypto_ops_per_hop: u8,
 }
 
+/// The `peers` argument supplies the edge and actor authenticated for the standard and direct renewals.
 /// Runs a reproducible local benchmark comparing `iterations` renewals in Standard Mode vs
 /// High-Assurance Mode (including fresh Ed25519 actor proof-of-possession signature verification
 /// and canonical [`MintRecord`] serialization) to back `RMP-047`.
@@ -1241,12 +1315,13 @@ pub fn measure_assurance_cost(
     service: &mut TokenService,
     seed_root_req: RootMintRequest,
     roots: &TrustRoots,
+    peers: (&PeerIdentity, &PeerIdentity),
     revocations: &RevocationSet,
     now: UnixMillis,
     iterations: u32,
 ) -> Result<HighAssuranceCostSample, MintError> {
     let rounds = iterations.clamp(1, 150);
-    let edge_caller = seed_root_req.edge_caller.clone();
+    let (edge, actor) = peers;
     let target_backend = seed_root_req.target_backend.clone();
 
     let mut std_req = seed_root_req.clone();
@@ -1259,8 +1334,7 @@ pub fn measure_assurance_cost(
             RenewalRequest {
                 current_token: std_root.compact_jws.clone(),
                 target_backend: target_backend.clone(),
-                caller_spiffe: edge_caller.clone(),
-                fresh_actor_pop: false,
+                caller: edge.clone(),
             },
             roots,
             revocations,
@@ -1289,8 +1363,7 @@ pub fn measure_assurance_cost(
             RenewalRequest {
                 current_token: ha_root.compact_jws.clone(),
                 target_backend: target_backend.clone(),
-                caller_spiffe: ha_root.claims.act.clone(),
-                fresh_actor_pop: true,
+                caller: actor.clone(),
             },
             roots,
             revocations,

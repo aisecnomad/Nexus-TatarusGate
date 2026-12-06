@@ -50,6 +50,16 @@ pub struct SenderConfirmation {
     pub jkt: Option<Sha256Digest>,
 }
 
+/// Authenticated gateway presenting a child token on its egress connection (ADR 0006).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forwarder {
+    /// SPIFFE ID of the authorized gateway.
+    pub spiffe_id: SpiffeId,
+    /// Pod on the gateway's authenticated connection.
+    pub pod_uid: PodUid,
+}
+
 /// Canonical payload claims of a TatarusGate delegation token (`RMP-020`, `RMP-029..031`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +80,9 @@ pub struct DelegationClaims {
     pub pod_uid: PodUid,
     /// Sender-constrained mTLS / DPoP thumbprint (`cnf`).
     pub cnf: SenderConfirmation,
+    /// Gateway whose egress certificate is bound in `cnf`, when it forwards for the actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarder: Option<Forwarder>,
     /// Root delegation tree identifier (`txn`).
     pub txn: Txn,
     /// Unique token identifier (`jti`).
@@ -366,6 +379,43 @@ impl OAuthResourceServer {
         &self.resource_uri
     }
 
+    /// Verifies a certificate-bound access token using the peer on this resource's live mTLS connection.
+    /// Callers processing DPoP also need the independently verified proof through `verify_access_token`.
+    ///
+    /// # Errors
+    /// Returns a binding error for an expired certificate or missing pod, or the token verifier's refusal.
+    pub fn verify_mtls_access_token(
+        &self,
+        compact_token: Option<&str>,
+        published_working_certs: &[Envelope],
+        roots: &TrustRoots,
+        peer: &tatarus_net::PeerIdentity,
+        required_scope: Option<&ScopeName>,
+        now: UnixMillis,
+    ) -> Result<VerifiedAccessToken, ResourceVerifyError> {
+        if now < peer.not_before() || peer.is_expired_at(now) {
+            return Err(ResourceVerifyError::SenderConstraintMismatch);
+        }
+        let binding = PeerBinding {
+            spiffe_id: peer.spiffe_id(),
+            pod_uid: peer
+                .pod_uid()
+                .ok_or(ResourceVerifyError::SenderConstraintMismatch)?,
+            cnf: &SenderConfirmation {
+                x5t_s256: *peer.certificate_thumbprint(),
+                jkt: None,
+            },
+        };
+        self.verify_access_token(
+            compact_token,
+            published_working_certs,
+            roots,
+            &binding,
+            required_scope,
+            now,
+        )
+    }
+
     /// Verifies an inbound bearer token against `published_working_certs`, `roots`, `peer`,
     /// and an optional `required_scope` (`RMP-029`, `RMP-030`).
     ///
@@ -397,16 +447,22 @@ impl OAuthResourceServer {
                 got: c.aud.clone(),
             });
         }
-        if &c.act != peer.spiffe_id {
+        let (presenter, presenting_pod) = c
+            .forwarder
+            .as_ref()
+            .map_or((&c.act, &c.pod_uid), |gateway| {
+                (&gateway.spiffe_id, &gateway.pod_uid)
+            });
+        if presenter != peer.spiffe_id {
             return Err(ResourceVerifyError::CallerActorMismatch {
                 peer: peer.spiffe_id.clone(),
-                token_actor: c.act.clone(),
+                token_actor: presenter.clone(),
             });
         }
-        if &c.pod_uid != peer.pod_uid {
+        if presenting_pod != peer.pod_uid {
             return Err(ResourceVerifyError::PodInstanceMismatch {
                 peer_pod: peer.pod_uid.clone(),
-                token_pod: c.pod_uid.clone(),
+                token_pod: presenting_pod.clone(),
             });
         }
         if &c.cnf != peer.cnf {

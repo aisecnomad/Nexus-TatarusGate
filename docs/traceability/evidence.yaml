@@ -958,6 +958,7 @@ evidence:
   - requirement: RMP-031
     covers: partial
     tests:
+      - tatarus-token-service::phase1_attack_matrix::authenticated_actor_and_gateway_keys_have_distinct_roles
       - tatarus-token-service::phase1_attack_matrix::confused_deputy
       - tatarus-token-service::phase1_attack_matrix::state_isolation
       - tatarus-token-service::phase1_attack_matrix::hop_budget
@@ -967,10 +968,12 @@ evidence:
       `verify_key_certificate`), records `state_isolation` on every `TxnRecord`, spends hops strictly
       for `agentic = true` entries (`0` hops for deterministic MCP backends), enforces the 15-minute
       renewal window (a chain of active tokens renews through 15 minutes and is refused at 15m01s),
-      and rejects expired compact credentials on renewal.
+      and rejects expired compact credentials on renewal. A service test uses distinct authenticated
+      actor and gateway keys. The resource accepts the gateway-bound child only from its gateway,
+      and a direct high-assurance renewal requires the signed actor’s pod and certificate.
     not_shown: >
-      An authenticated actor proof at the service entry point, gateway egress binding, the network
-      server or external HSM key custody.
+      The network server, external HSM custody, and request-bound, replay-protected actor proofs
+      for high-assurance forwarded requests.
 
   - requirement: RMP-033
     covers: partial

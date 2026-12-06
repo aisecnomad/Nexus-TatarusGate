@@ -35,6 +35,12 @@ cargo test --locked -p tatarus-token-service --test phase1_attack_matrix
 
 ---
 
+## Token Service authentication
+
+The service adapter supplies the `PeerIdentity` from the current verified mTLS connection. A direct exchange obtains the actor, pod and sender certificate digest from that connection. A direct renewal checks all three against the signed credential. A gateway renewal can keep the same sender binding during the tree’s 15-minute standard renewal window.
+
+For forwarding, the adapter supplies independently authenticated actor and egress peers. The signed catalog must grant the egress SPIFFE ID the `forwarding_gateways` role. The child records the actor separately from its presenting gateway and binds its confirmation to the gateway certificate. Forwarded high-assurance, operation-bound and delegated-actor exchanges require the request-bound proof integration in ADR 0006. Those exchanges fail closed while the request-bound proof integration is pending.
+
 ## Published Cost of High-Assurance Mode (`RMP-047`)
 
 The in-process [renewal benchmark](../crates/tatarus-token-service/src/service.rs) exercises 50 renewals per mode in the `hop_budget` test. Both modes verify the original compact credential against its certified key and expiry, then sign the renewed credential. That accounts for two token signature operations per renewal, in addition to working-key certificate validation. The synthetic high-assurance loop also signs and verifies a challenge with a generated test key and serializes the resulting mint record. That adds two signature operations.

@@ -23,10 +23,10 @@ use tatarus_crypto::{
 use tatarus_registry::StateIsolation;
 use tatarus_token_service::entry_file::MINIMAL_ENTRY_SCHEMA;
 use tatarus_token_service::{
-    CatalogError, ExchangeRequest, MinimalAgentEntry, MinimalBackendEntry, MinimalEntryCatalogDoc,
-    MintError, OAuthResourceServer, PeerBinding, RenewalRequest, ResourceVerifyError,
-    RevocationSelector, RevocationSet, RootMintRequest, SenderConfirmation, SignedEntryCatalog,
-    TokenService, measure_assurance_cost, sign_minimal_entry_catalog,
+    CatalogError, ExchangeCaller, ExchangeRequest, MinimalAgentEntry, MinimalBackendEntry,
+    MinimalEntryCatalogDoc, MintError, OAuthResourceServer, PeerBinding, RenewalRequest,
+    ResourceVerifyError, RevocationSelector, RevocationSet, RootMintRequest, SenderConfirmation,
+    SignedEntryCatalog, TokenService, measure_assurance_cost, sign_minimal_entry_catalog,
 };
 use tatarus_trust::{
     Role, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner,
@@ -65,6 +65,59 @@ fn cnf_for(tag: &[u8]) -> SenderConfirmation {
         x5t_s256: sha256(tag),
         jkt: None,
     }
+}
+
+fn tls_peer(id: &SpiffeId, pod: &PodUid) -> tatarus_net::PeerIdentity {
+    use std::sync::Arc;
+    use tatarus_core::ManualClock;
+    use tatarus_devpki::DevCa;
+    use tatarus_net::{
+        ExpectedServer, IdentitySource, ServerTlsPolicy, WorkloadIdentity, client_config,
+        server_config,
+    };
+    let domain = TrustDomain::parse(DOMAIN).unwrap();
+    let ca = DevCa::generate(&domain).unwrap();
+    let clock = Arc::new(ManualClock::new(T0));
+    let source = |name: &SpiffeId, pod| {
+        let issued = ca
+            .issue_workload(name, pod, Duration::from_secs(3_600), T0)
+            .unwrap();
+        let workload = WorkloadIdentity::from_pem(
+            issued.cert_chain_pem().as_bytes(),
+            issued.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        IdentitySource::fixed(workload, clock.clone())
+    };
+    let server_id = spiffe("tatarus-system", "token-service");
+    let server = server_config(
+        source(&server_id, None),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([domain]),
+            require_pod_uid: true,
+        },
+    )
+    .unwrap();
+    let client = client_config(source(id, Some(pod)), ExpectedServer::Exact(server_id)).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (outbound, inbound) = tokio::io::duplex(65_536);
+            let (server_result, client_result) =
+                tokio::join!(server.accept(inbound), client.connect(outbound));
+            client_result.unwrap();
+            server_result.unwrap().1
+        })
+}
+
+fn edge_peer(world: &Phase1World) -> tatarus_net::PeerIdentity {
+    tls_peer(
+        &world.edge_spiffe,
+        &PodUid::parse("pod-00000000-0000-4000-8000-000000000099").unwrap(),
+    )
 }
 
 struct Phase1World {
@@ -234,6 +287,7 @@ impl Phase1World {
             version: 1,
             trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
             edge_initiators: BTreeSet::from([self.edge_spiffe.clone()]),
+            forwarding_gateways: BTreeSet::from([spiffe("tatarus-system", "gateway-egress")]),
             agents: vec![planner_agent, specialist_agent, sub_specialist],
             backends: vec![payments_mcp, ledger_mcp],
         }
@@ -273,7 +327,6 @@ fn confused_deputy() {
     let pod_planner = PodUid::parse("pod-00000000-0000-4000-8000-000000000001").unwrap();
     let pod_specialist = PodUid::parse("pod-00000000-0000-4000-8000-000000000002").unwrap();
     let cnf_planner = cnf_for(b"planner-svid");
-    let cnf_specialist = cnf_for(b"specialist-svid");
 
     // Mint a root token for `planner-agent` targeting `ledger-mcp` (`aud = https://ledger.internal/mcp`).
     let user_handle = svc
@@ -313,10 +366,10 @@ fn confused_deputy() {
     let deputy_attempt = svc.exchange(
         ExchangeRequest {
             subject_token: root.compact_jws.clone(),
-            caller_spiffe: spiffe("finance", "specialist-agent"),
-            caller_pod_uid: pod_specialist,
-            caller_cnf: cnf_specialist,
-            fresh_actor_pop: true,
+            caller: ExchangeCaller::Direct(tls_peer(
+                &spiffe("finance", "specialist-agent"),
+                &pod_specialist,
+            )),
             target_backend: BackendName::parse("payments-mcp").unwrap(),
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
@@ -335,10 +388,10 @@ fn confused_deputy() {
     let non_agentic_attempt = svc.exchange(
         ExchangeRequest {
             subject_token: root.compact_jws.clone(),
-            caller_spiffe: spiffe("finance", "ledger-mcp"),
-            caller_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000009").unwrap(),
-            caller_cnf: cnf_for(b"ledger-svid"),
-            fresh_actor_pop: true,
+            caller: ExchangeCaller::Direct(tls_peer(
+                &spiffe("finance", "ledger-mcp"),
+                &PodUid::parse("pod-00000000-0000-4000-8000-000000000009").unwrap(),
+            )),
             target_backend: BackendName::parse("payments-mcp").unwrap(),
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
@@ -572,10 +625,10 @@ fn idp_termination() {
         svc.exchange(
             ExchangeRequest {
                 subject_token: root.compact_jws.clone(),
-                caller_spiffe: spiffe("finance", "specialist-agent"),
-                caller_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000022").unwrap(),
-                caller_cnf: cnf_for(b"pod-22"),
-                fresh_actor_pop: true,
+                caller: ExchangeCaller::Direct(tls_peer(
+                    &spiffe("finance", "specialist-agent"),
+                    &PodUid::parse("pod-00000000-0000-4000-8000-000000000022").unwrap()
+                )),
                 target_backend: BackendName::parse("payments-mcp").unwrap(),
                 target_tool: Some(ToolName::parse("issue_refund").unwrap()),
                 requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
@@ -596,8 +649,7 @@ fn idp_termination() {
             RenewalRequest {
                 current_token: root.compact_jws,
                 target_backend: BackendName::parse("specialist-agent").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
+                caller: edge_peer(&world),
             },
             &world.roots,
             &rev,
@@ -646,8 +698,7 @@ fn idp_termination() {
             RenewalRequest {
                 current_token: fresh_login.compact_jws,
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
+                caller: edge_peer(&world),
             },
             &world.roots,
             &rev,
@@ -782,8 +833,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
             RenewalRequest {
                 current_token: tree_a1.compact_jws.clone(),
                 target_backend: BackendName::parse("specialist-agent").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
+                caller: edge_peer(&world),
             },
             &world.roots,
             &empty_rev,
@@ -816,8 +866,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
             RenewalRequest {
                 current_token: renewed_once.compact_jws,
                 target_backend: BackendName::parse("specialist-agent").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
+                caller: edge_peer(&world),
             },
             &world.roots,
             &rev_txn,
@@ -834,8 +883,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
             RenewalRequest {
                 current_token: tree_a2.compact_jws.clone(),
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
+                caller: edge_peer(&world),
             },
             &world.roots,
             &rev_txn,
@@ -854,10 +902,10 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
         svc.exchange(
             ExchangeRequest {
                 subject_token: tree_a1.compact_jws.clone(),
-                caller_spiffe: spiffe("finance", "specialist-agent"),
-                caller_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000103").unwrap(),
-                caller_cnf: cnf_for(b"p103"),
-                fresh_actor_pop: true,
+                caller: ExchangeCaller::Direct(tls_peer(
+                    &spiffe("finance", "specialist-agent"),
+                    &PodUid::parse("pod-00000000-0000-4000-8000-000000000103").unwrap()
+                )),
                 target_backend: BackendName::parse("payments-mcp").unwrap(),
                 target_tool: None,
                 requested_scopes: BTreeSet::from([refund_scope.clone()]),
@@ -964,8 +1012,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
             RenewalRequest {
                 current_token: tree_a2.compact_jws.clone(),
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
+                caller: edge_peer(&world),
             },
             &world.roots,
             &rev_sub,
@@ -992,8 +1039,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
             RenewalRequest {
                 current_token: tree_a2.compact_jws.clone(),
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
+                caller: edge_peer(&world),
             },
             &world.roots,
             &rev_tool_and_backend,
@@ -1158,8 +1204,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
             RenewalRequest {
                 current_token: tree_a1.compact_jws,
                 target_backend: BackendName::parse("specialist-agent").unwrap(),
-                caller_spiffe: world.edge_spiffe.clone(),
-                fresh_actor_pop: false,
+                caller: edge_peer(&world),
             },
             &world.roots,
             &rev_lbl,
@@ -1176,8 +1221,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
             RenewalRequest {
                 current_token: tree_a2.compact_jws,
                 target_backend: BackendName::parse("ledger-mcp").unwrap(),
-                caller_spiffe: world.edge_spiffe,
-                fresh_actor_pop: false,
+                caller: edge_peer(&world),
             },
             &world.roots,
             &rev_lbl,
@@ -1274,10 +1318,10 @@ fn state_isolation() {
     svc.exchange(
         ExchangeRequest {
             subject_token: first_tree.compact_jws,
-            caller_spiffe: spiffe("finance", "specialist-agent"),
-            caller_pod_uid: pod_single_user.clone(),
-            caller_cnf: cnf_for(b"single-user-pod"),
-            fresh_actor_pop: true,
+            caller: ExchangeCaller::Direct(tls_peer(
+                &spiffe("finance", "specialist-agent"),
+                &pod_single_user,
+            )),
             target_backend: BackendName::parse("payments-mcp").unwrap(),
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
@@ -1316,10 +1360,10 @@ fn state_isolation() {
     let cross_user_attempt = svc.exchange(
         ExchangeRequest {
             subject_token: mallory_tree.compact_jws,
-            caller_spiffe: spiffe("finance", "specialist-agent"),
-            caller_pod_uid: pod_single_user.clone(),
-            caller_cnf: cnf_for(b"single-user-pod"),
-            fresh_actor_pop: true,
+            caller: ExchangeCaller::Direct(tls_peer(
+                &spiffe("finance", "specialist-agent"),
+                &pod_single_user,
+            )),
             target_backend: BackendName::parse("payments-mcp").unwrap(),
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
@@ -1384,7 +1428,6 @@ fn hop_budget() {
     assert_eq!(root.claims.hops_left, 0);
 
     let spec_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000042").unwrap();
-    let spec_cnf = cnf_for(b"pod-42");
 
     // Calling deterministic tool server `payments-mcp` (`agentic = false`) with `hops_left == 0`
     // SUCCEEDS because non-agentic MCP tool servers spend 0 hops (`RMP-031`)!
@@ -1392,10 +1435,10 @@ fn hop_budget() {
         .exchange(
             ExchangeRequest {
                 subject_token: root.compact_jws.clone(),
-                caller_spiffe: spiffe("finance", "specialist-agent"),
-                caller_pod_uid: spec_pod.clone(),
-                caller_cnf: spec_cnf.clone(),
-                fresh_actor_pop: true,
+                caller: ExchangeCaller::Direct(tls_peer(
+                    &spiffe("finance", "specialist-agent"),
+                    &spec_pod,
+                )),
                 target_backend: BackendName::parse("payments-mcp").unwrap(),
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
@@ -1414,10 +1457,10 @@ fn hop_budget() {
         svc.exchange(
             ExchangeRequest {
                 subject_token: root.compact_jws.clone(),
-                caller_spiffe: spiffe("finance", "specialist-agent"),
-                caller_pod_uid: spec_pod,
-                caller_cnf: spec_cnf,
-                fresh_actor_pop: true,
+                caller: ExchangeCaller::Direct(tls_peer(
+                    &spiffe("finance", "specialist-agent"),
+                    &spec_pod
+                )),
                 target_backend: BackendName::parse("sub-specialist").unwrap(),
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse("a2a:invoke").unwrap()]),
@@ -1436,8 +1479,7 @@ fn hop_budget() {
     let renewal = |current_token| RenewalRequest {
         current_token,
         target_backend: BackendName::parse("specialist-agent").unwrap(),
-        caller_spiffe: world.edge_spiffe.clone(),
-        fresh_actor_pop: false,
+        caller: edge_peer(&world),
     };
     assert!(matches!(
         svc.renew(
@@ -1473,8 +1515,10 @@ fn hop_budget() {
         MintError::RenewalWindowExpired
     );
 
-    // High-Assurance Mode (`RMP-031`, `RMP-047`): refuses PEP renewal without `fresh_actor_pop`,
-    // succeeds with `fresh_actor_pop`, and produces measurable cost sample!
+    // Compare renewal through the standard edge and the authenticated actor on a high-assurance tree.
+    let bench_actor_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000049").unwrap();
+    let bench_actor = tls_peer(&spiffe("finance", "specialist-agent"), &bench_actor_pod);
+    let bench_edge = edge_peer(&world);
     let sample = measure_assurance_cost(
         &mut svc,
         RootMintRequest {
@@ -1483,8 +1527,11 @@ fn hop_budget() {
             sub: Subject::Service(spiffe("finance", "bench-svc")),
             session_started_at: None,
             entry_agent: BackendName::parse("specialist-agent").unwrap(),
-            agent_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000049").unwrap(),
-            agent_cnf: cnf_for(b"pod-49"),
+            agent_pod_uid: bench_actor_pod,
+            agent_cnf: SenderConfirmation {
+                x5t_s256: *bench_actor.certificate_thumbprint(),
+                jkt: None,
+            },
             target_backend: BackendName::parse("payments-mcp").unwrap(),
             target_tool: None,
             requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
@@ -1495,6 +1542,7 @@ fn hop_budget() {
             operation_binding: None,
         },
         &world.roots,
+        (&bench_edge, &bench_actor),
         &rev,
         T0,
         50,
@@ -1675,10 +1723,7 @@ proptest! {
         let second = svc.exchange(
             ExchangeRequest {
                 subject_token: root.compact_jws.clone(),
-                caller_spiffe: spiffe("finance", "specialist-agent"),
-                caller_pod_uid: PodUid::parse("pod-00000000-0000-4000-8000-000000000062").unwrap(),
-                caller_cnf: cnf_for(b"p62"),
-                fresh_actor_pop: true,
+                caller: ExchangeCaller::Direct(tls_peer(&spiffe("finance", "specialist-agent"), &PodUid::parse("pod-00000000-0000-4000-8000-000000000062").unwrap())),
                 target_backend: BackendName::parse(target).unwrap(),
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse(scope).unwrap()]),
@@ -1833,8 +1878,7 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
         let request = RenewalRequest {
             current_token: format!("{}.{payload}.{}", parts[0], parts[2]),
             target_backend: BackendName::parse("ledger-mcp").unwrap(),
-            caller_spiffe: world.edge_spiffe.clone(),
-            fresh_actor_pop: false,
+            caller: edge_peer(&world),
         };
         assert!(matches!(
             svc.renew(request, &world.roots, &rev, after_key_expiry),
@@ -1843,4 +1887,181 @@ fn working_key_rotation_across_expired_certs_and_renew_claim_tampering_fail_clos
             ))
         ));
     }
+}
+
+#[test]
+fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
+    let world = Phase1World::new();
+    let mut svc = world.new_service();
+    let mut doc = world.default_catalog_doc();
+    doc.version += 1;
+    let name = BackendName::parse("specialist-agent").unwrap();
+    let invoke = ScopeName::parse("a2a:invoke").unwrap();
+    doc.agents
+        .iter_mut()
+        .find(|entry| entry.name == name)
+        .unwrap()
+        .allowed_targets
+        .insert(name.clone(), BTreeSet::from([invoke.clone()]));
+    svc.update_catalog(world.sign_and_load_catalog(&doc).1)
+        .unwrap();
+
+    let pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000017").unwrap();
+    let actor = tls_peer(&spiffe("finance", "specialist-agent"), &pod);
+    let gateway = tls_peer(&spiffe("tatarus-system", "gateway-egress"), &pod);
+    let edge = edge_peer(&world);
+    let replacement = tls_peer(actor.spiffe_id(), &pod);
+    let revocations = RevocationSet::new();
+    let root_request = RootMintRequest {
+        edge_caller: world.edge_spiffe.clone(),
+        client_id: "edge-web".to_owned(),
+        sub: Subject::Service(spiffe("finance", "scheduler")),
+        session_started_at: None,
+        entry_agent: name.clone(),
+        agent_pod_uid: pod,
+        agent_cnf: SenderConfirmation {
+            x5t_s256: *actor.certificate_thumbprint(),
+            jkt: None,
+        },
+        target_backend: name.clone(),
+        target_tool: None,
+        requested_scopes: BTreeSet::from([invoke]),
+        requested_hops: Some(2),
+        requested_tree_ttl: None,
+        high_assurance: false,
+        advisory_label: None,
+        operation_binding: None,
+    };
+    let root = svc
+        .mint_root(root_request.clone(), &revocations, T0)
+        .unwrap();
+    let target = BackendName::parse("payments-mcp").unwrap();
+    let scope = ScopeName::parse("payments:refund").unwrap();
+    let exchange = |token: &str, peer: &tatarus_net::PeerIdentity| ExchangeRequest {
+        subject_token: token.to_owned(),
+        caller: ExchangeCaller::Gateway {
+            peer: peer.clone(),
+            actor: actor.clone(),
+        },
+        target_backend: target.clone(),
+        requested_scopes: BTreeSet::from([scope.clone()]),
+        target_tool: None,
+        operation_binding: None,
+    };
+    assert!(
+        svc.exchange(
+            exchange(&root.compact_jws, &edge),
+            &world.roots,
+            &revocations,
+            T0
+        )
+        .is_err()
+    );
+    let child = svc
+        .exchange(
+            exchange(&root.compact_jws, &gateway),
+            &world.roots,
+            &revocations,
+            T0,
+        )
+        .unwrap();
+    assert_eq!(&child.claims.act, actor.spiffe_id());
+    assert_eq!(&child.claims.cnf.x5t_s256, gateway.certificate_thumbprint());
+    let rs = OAuthResourceServer::new(child.claims.aud.clone(), world.issuer_uri.clone());
+    let verify = |peer| {
+        rs.verify_mtls_access_token(
+            Some(&child.compact_jws),
+            svc.published_working_certificates(),
+            &world.roots,
+            peer,
+            Some(&scope),
+            T0,
+        )
+    };
+    assert!(verify(&gateway).is_ok());
+    assert!(verify(&actor).is_err());
+    let renewal =
+        |token: &str, target: &BackendName, peer: &tatarus_net::PeerIdentity| RenewalRequest {
+            current_token: token.to_owned(),
+            target_backend: target.clone(),
+            caller: peer.clone(),
+        };
+    assert!(
+        svc.renew(
+            renewal(&child.compact_jws, &target, &gateway),
+            &world.roots,
+            &revocations,
+            T0
+        )
+        .is_ok()
+    );
+    assert!(
+        svc.renew(
+            renewal(&child.compact_jws, &target, &edge),
+            &world.roots,
+            &revocations,
+            T0
+        )
+        .is_err()
+    );
+
+    let mut strong = root_request;
+    strong.high_assurance = true;
+    let strong_root = svc.mint_root(strong, &revocations, T0).unwrap();
+    assert_eq!(
+        svc.exchange(
+            exchange(&strong_root.compact_jws, &gateway),
+            &world.roots,
+            &revocations,
+            T0
+        )
+        .unwrap_err(),
+        MintError::HighAssuranceRequiresFreshPop
+    );
+    assert_eq!(
+        svc.renew(
+            renewal(&strong_root.compact_jws, &name, &edge),
+            &world.roots,
+            &revocations,
+            T0
+        )
+        .unwrap_err(),
+        MintError::HighAssuranceRequiresFreshPop
+    );
+    assert!(
+        svc.renew(
+            renewal(&strong_root.compact_jws, &name, &replacement),
+            &world.roots,
+            &revocations,
+            T0
+        )
+        .is_err()
+    );
+    assert!(
+        svc.renew(
+            renewal(&strong_root.compact_jws, &name, &actor),
+            &world.roots,
+            &revocations,
+            T0
+        )
+        .is_ok()
+    );
+    let mut direct = exchange(&strong_root.compact_jws, &gateway);
+    direct.caller = ExchangeCaller::Direct(actor.clone());
+    let mut wrong_peer = direct.clone();
+    wrong_peer.caller = ExchangeCaller::Direct(replacement);
+    assert!(matches!(
+        svc.exchange(wrong_peer, &world.roots, &revocations, T0),
+        Err(MintError::InvalidSubjectToken(
+            ResourceVerifyError::SenderConstraintMismatch
+        ))
+    ));
+    let direct_child = svc
+        .exchange(direct, &world.roots, &revocations, T0)
+        .unwrap();
+    assert_eq!(direct_child.claims.forwarder, None);
+    assert_eq!(
+        &direct_child.claims.cnf.x5t_s256,
+        actor.certificate_thumbprint()
+    );
 }

@@ -36,7 +36,7 @@ pub use entry_file::{
     SignedEntryCatalog, sign_minimal_entry_catalog,
 };
 pub use service::{
-    ExchangeRequest, HighAssuranceCostSample, MintError, MintedToken, RenewalRequest,
-    RevocationSelector, RevocationSet, RootMintRequest, TokenService, TxnRecord,
+    ExchangeCaller, ExchangeRequest, HighAssuranceCostSample, MintError, MintedToken,
+    RenewalRequest, RevocationSelector, RevocationSet, RootMintRequest, TokenService, TxnRecord,
     measure_assurance_cost,
 };

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `antigravity/tatarus-token-service`. 54 of 3,889 requirements have an entry (47 of 2,757 security-critical): 1 full and 53 partial, over 120 named tests.
+Branch `antigravity/tatarus-token-service`. 54 of 3,889 requirements have an entry (47 of 2,757 security-critical): 1 full and 53 partial, over 121 named tests.
 
 ## By section
 
@@ -719,11 +719,12 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** `TokenService` certifies working `TokenSigning` keys under `RootKeyClass::Issuer` (verified via `verify_key_certificate`), records `state_isolation` on every `TxnRecord`, spends hops strictly for `agentic = true` entries (`0` hops for deterministic MCP backends), enforces the 15-minute renewal window (a chain of active tokens renews through 15 minutes and is refused at 15m01s), and rejects expired compact credentials on renewal.
+**Shows.** `TokenService` certifies working `TokenSigning` keys under `RootKeyClass::Issuer` (verified via `verify_key_certificate`), records `state_isolation` on every `TxnRecord`, spends hops strictly for `agentic = true` entries (`0` hops for deterministic MCP backends), enforces the 15-minute renewal window (a chain of active tokens renews through 15 minutes and is refused at 15m01s), and rejects expired compact credentials on renewal. A service test uses distinct authenticated actor and gateway keys. The resource accepts the gateway-bound child only from its gateway, and a direct high-assurance renewal requires the signed actor’s pod and certificate.
 
-**Does not show.** An authenticated actor proof at the service entry point, gateway egress binding, the network server or external HSM key custody.
+**Does not show.** The network server, external HSM custody, and request-bound, replay-protected actor proofs for high-assurance forwarded requests.
 
 Tests:
+- `tatarus-token-service::phase1_attack_matrix::authenticated_actor_and_gateway_keys_have_distinct_roles`
 - `tatarus-token-service::phase1_attack_matrix::confused_deputy`
 - `tatarus-token-service::phase1_attack_matrix::state_isolation`
 - `tatarus-token-service::phase1_attack_matrix::hop_budget`

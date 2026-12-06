@@ -99,6 +99,9 @@ pub struct MinimalEntryCatalogDoc {
     pub trust_domain: TrustDomain,
     /// Workload SPIFFE IDs permitted to initiate root user/scheduled exchanges at the edge.
     pub edge_initiators: BTreeSet<SpiffeId>,
+    /// Gateway identities allowed to present child tokens on egress (ADR 0006).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub forwarding_gateways: BTreeSet<SpiffeId>,
     /// Registered agent workloads.
     pub agents: Vec<MinimalAgentEntry>,
     /// Registered tool and A2A backends.
@@ -152,6 +155,7 @@ pub struct SignedEntryCatalog {
     trust_domain: TrustDomain,
     digest: Sha256Digest,
     edge_initiators: BTreeSet<SpiffeId>,
+    forwarding_gateways: BTreeSet<SpiffeId>,
     agents_by_spiffe: BTreeMap<SpiffeId, MinimalAgentEntry>,
     agents_by_name: BTreeMap<BackendName, MinimalAgentEntry>,
     backends_by_name: BTreeMap<BackendName, MinimalBackendEntry>,
@@ -224,13 +228,17 @@ impl SignedEntryCatalog {
             ));
         }
 
-        for edge in &doc.edge_initiators {
+        for edge in doc.edge_initiators.union(&doc.forwarding_gateways) {
             if edge.trust_domain() != expected_domain.as_str() {
                 return Err(CatalogError::TrustDomainMismatch(edge.as_str().to_owned()));
             }
         }
 
-        let mut claimed_identities: BTreeSet<SpiffeId> = doc.edge_initiators.clone();
+        let mut claimed_identities: BTreeSet<SpiffeId> = doc
+            .edge_initiators
+            .union(&doc.forwarding_gateways)
+            .cloned()
+            .collect();
         let mut claimed_names: BTreeSet<BackendName> = BTreeSet::new();
         let mut claimed_uris: BTreeSet<ResourceUri> = BTreeSet::new();
 
@@ -312,6 +320,7 @@ impl SignedEntryCatalog {
             trust_domain: doc.trust_domain,
             digest,
             edge_initiators: doc.edge_initiators,
+            forwarding_gateways: doc.forwarding_gateways,
             agents_by_spiffe,
             agents_by_name,
             backends_by_name,
@@ -331,7 +340,8 @@ impl SignedEntryCatalog {
                 candidate.spiffe_id.as_str().to_owned(),
             ));
         }
-        if self.edge_initiators.contains(&candidate.spiffe_id)
+        if self.forwarding_gateways.contains(&candidate.spiffe_id)
+            || self.edge_initiators.contains(&candidate.spiffe_id)
             || self.agents_by_spiffe.contains_key(&candidate.spiffe_id)
             || self
                 .backends_by_name
@@ -375,6 +385,12 @@ impl SignedEntryCatalog {
     #[must_use]
     pub fn is_edge_initiator(&self, spiffe_id: &SpiffeId) -> bool {
         self.edge_initiators.contains(spiffe_id)
+    }
+
+    /// Whether the signed catalog authorizes this identity to forward requests.
+    #[must_use]
+    pub fn is_forwarding_gateway(&self, id: &SpiffeId) -> bool {
+        self.forwarding_gateways.contains(id)
     }
 
     /// Looks up a registered agent by its workload [`SpiffeId`].
