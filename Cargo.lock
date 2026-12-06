@@ -1925,6 +1925,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-audit"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-bundle"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-policy",
+ "tatarus-trust",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-canon"
 version = "0.1.0"
 dependencies = [
@@ -1971,6 +1998,19 @@ dependencies = [
  "thiserror",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "tatarus-global-revocation"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-revocation",
+ "thiserror",
 ]
 
 [[package]]
@@ -2081,6 +2121,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-token"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-tracing"
+version = "0.1.0"
+dependencies = [
+ "tatarus-core",
+ "tracing",
+]
+
+[[package]]
 name = "tatarus-trust"
 version = "0.1.0"
 dependencies = [
@@ -2091,6 +2152,19 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-vault"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
  "thiserror",
 ]
 

@@ -1,0 +1,27 @@
+[package]
+name = "tatarus-bundle"
+description = "Policy Administration Point for Nexus TatarusGate: signed policy bundles, shadow evaluation, and canary rollout."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-canon.workspace = true
+tatarus-crypto.workspace = true
+tatarus-trust.workspace = true
+tatarus-policy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tatarus-devpki.workspace = true
+
+[lints]
+workspace = true

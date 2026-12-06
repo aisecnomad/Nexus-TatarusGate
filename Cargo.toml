@@ -29,6 +29,13 @@ tatarus-net = { path = "crates/tatarus-net", version = "0.1.0" }
 tatarus-devpki = { path = "crates/tatarus-devpki", version = "0.1.0" }
 tatarus-revocation = { path = "crates/tatarus-revocation", version = "0.1.0" }
 tatarus-revocation-state = { path = "crates/tatarus-revocation-state", version = "0.1.0" }
+tatarus-token = { path = "crates/tatarus-token", version = "0.1.0" }
+tatarus-audit = { path = "crates/tatarus-audit", version = "0.1.0" }
+tatarus-tracing = { path = "crates/tatarus-tracing", version = "0.1.0" }
+tatarus-vault = { path = "crates/tatarus-vault", version = "0.1.0" }
+tatarus-policy = { path = "crates/tatarus-policy", version = "0.1.0" }
+tatarus-bundle = { path = "crates/tatarus-bundle", version = "0.1.0" }
+tatarus-global-revocation = { path = "crates/tatarus-global-revocation", version = "0.1.0" }
 
 # Third-party crates: serialisation.
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
