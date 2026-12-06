@@ -137,9 +137,11 @@ A node that cannot hear the Revocation service does not know what has been kille
 |-----------|-------|----------------|----------------|
 | < 2.5 s | **Fresh** | Everything | Nothing |
 | 2.5 s | **Warning** (alert fires) | Everything | Nothing |
-| 5 s | **Restricted** | Model routes, read-only tools, additive internal writes on live trees | High-impact calls, new delegations |
+| 5 s | **Restricted** | Internal reads and additive internal writes on already-live trees, including eligible model routes | High-impact calls, destructive writes, new trees and new delegations |
 | 30 s | **Sustained partition** (on-call paged) | As above | As above |
-| 15 min | **Contained** | Model routes and read-only tools on live trees, until each tree's record expires | Every write, every new tree |
+| 15 min | **Contained** | Internal reads on already-live trees, until each tree's record expires | High-impact calls, every write, new trees and new delegations |
+
+The gateway uses the Registry's recorded action classes and effects for tools and models. Only targets whose sole class is `internal_record` are eligible in restricted, sustained-partition and contained states. An external model route is high-impact even if its recorded effect is read-only. [Ledger decision V17](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7449374896)
 
 **Staleness budgets by enforcement mode:**
 

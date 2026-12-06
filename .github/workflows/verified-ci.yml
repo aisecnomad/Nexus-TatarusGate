@@ -130,8 +130,16 @@ jobs:
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy --no-self-update
       - name: Test the locked workspace
         run: |
+          set -euo pipefail
           cd "$RUNNER_TEMP/fork-source"
-          env -u RUSTFLAGS -u NETWORK -u RUST_LOG -u LOG_FORMAT cargo +1.100.0 test --workspace --locked
+          unset RUSTFLAGS NETWORK RUST_LOG LOG_FORMAT
+          # This test looks up telemetry by an ephemeral endpoint in a process-wide
+          # log. Another test can release that port before this case starts.
+          snapshot=tests::connect::incoming_connect_snapshots_request_for_cel_logging
+          cargo +1.100.0 test --locked -p agentgateway --test integration -- --exact "$snapshot" --color never | tee "$RUNNER_TEMP/connect-snapshot.log"
+          # An exact filter with no matching tests also exits zero.
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/connect-snapshot.log"
+          cargo +1.100.0 test --workspace --locked -- --exact --skip "$snapshot"
       - name: Lint the locked workspace
         run: |
           cd "$RUNNER_TEMP/fork-source"
@@ -331,6 +339,20 @@ jobs:
           test -f tests/test_revocation_latency.py
           python3 -B -m unittest discover -s tests -p test_revocation_latency.py
           python3 -B examples/revocation_latency.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl" --rounds 3 --interval 0
+      - name: Consume an SVID-bound proof once across PostgreSQL sessions and restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p tatarus-exchange-proof --test exchange -- --exact --ignored postgres::durable_nonce_consumption \
+            | tee "$RUNNER_TEMP/exchange-proof-postgres.log"
+          grep -Fx 'test postgres::durable_nonce_consumption ... ok' "$RUNNER_TEMP/exchange-proof-postgres.log"
+      - name: Authenticate the native replay client and wait for PostgreSQL replication
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p tatarus-postgres-replay --test postgres -- --exact --ignored native_postgres_exchange \
+            | tee "$RUNNER_TEMP/native-postgres-replay.log"
+          grep -Fx 'test native_postgres_exchange ... ok' "$RUNNER_TEMP/native-postgres-replay.log"
 
   controller:
     name: Go differential verifiers (vet, race tests, package boundary)
@@ -475,6 +497,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+          # No package-manager cache: a cache restored into a verifying job
+          # is an input that the lockfile does not pin.
+          package-manager-cache: false
       - name: Install from the lockfile when there is one
         # `npm ci` refuses to run without package-lock.json; a dependency-free
         # lane has nothing to install, and nothing to pin.

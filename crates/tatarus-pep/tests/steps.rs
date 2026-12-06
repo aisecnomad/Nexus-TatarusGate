@@ -409,6 +409,10 @@ fn a_model_request_that_enables_a_hosted_tool_is_judged_as_the_tool() {
         ])),
         effect: Effect::ReadOnly,
     };
+    let external_model = Target {
+        kind: TargetKind::Model,
+        ..with_hosted_fetch.clone()
+    };
     let call = call(Some(workload()), true, model_route.clone());
 
     for stale in [
@@ -422,21 +426,13 @@ fn a_model_request_that_enables_a_hosted_tool_is_judged_as_the_tool() {
         let forward = step.revocation(copy_in(stale)).unwrap();
         let _closed = forward.dispatch().1.not_sent();
 
-        // With the hosted tool it does not: the provider would run a
-        // high-impact tool for a node that cannot hear a kill.
-        let step = cleared(admitted_in(&call, stale), with_hosted_fetch.clone());
-        let refused = step.revocation(copy_in(stale)).unwrap_err();
-        stopped_at_dispatch(&refused, Reason::StaleFreshness);
-
-        // Why the Engine must not resolve it as a model route: the same
-        // classes under that kind pass the ladder. This crate cannot tell
-        // the two apart, and the rule on `Allowed::target` is what does.
-        let mislabelled = Target {
-            kind: TargetKind::Model,
-            ..with_hosted_fetch.clone()
-        };
-        assert!(stale.permits(&mislabelled, true), "{stale:?}");
-        assert!(!stale.permits(&with_hosted_fetch, true), "{stale:?}");
+        // The combined hosted-tool classes and a model route with the same
+        // classes are both refused.
+        for target in [&with_hosted_fetch, &external_model] {
+            let step = cleared(admitted_in(&call, stale), target.clone());
+            let refused = step.revocation(copy_in(stale)).unwrap_err();
+            stopped_at_dispatch(&refused, Reason::StaleFreshness);
+        }
     }
 }
 

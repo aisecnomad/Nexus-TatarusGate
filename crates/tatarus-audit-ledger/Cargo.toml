@@ -1,0 +1,28 @@
+[package]
+name = "tatarus-audit-ledger"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Audit Ledger for Nexus TatarusGate: SVID-attested node audit keys, RFC 8785 receipt chains, RFC 6962 Merkle checkpoints with Key-Manager countersigning, spool gap recovery, and three-way WAL completeness reconciliation."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-trust.workspace = true
+tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
