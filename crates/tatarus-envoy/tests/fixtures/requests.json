@@ -1,0 +1,249 @@
+[
+  {
+    "name": "bearer_token_get",
+    "request": {
+      "method": "GET",
+      "path": "/api/v1/resources",
+      "headers": {"authorization": "Bearer eyJhbGciOi.payload.sig"},
+      "source_principal": null,
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": true,
+      "caller": "bearer",
+      "bearer_value": "eyJhbGciOi.payload.sig",
+      "method": "GET",
+      "path": "/api/v1/resources"
+    }
+  },
+  {
+    "name": "bearer_token_post",
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/tools/invoke",
+      "headers": {
+        "authorization": "Bearer delegation-token-abc",
+        "content-type": "application/json"
+      },
+      "source_principal": null,
+      "destination": "10.0.0.5:8443",
+      "source_address": "10.0.0.1:12345"
+    },
+    "expect": {
+      "valid": true,
+      "caller": "bearer",
+      "bearer_value": "delegation-token-abc",
+      "method": "POST",
+      "path": "/api/v1/tools/invoke",
+      "destination": "10.0.0.5:8443",
+      "source_address": "10.0.0.1:12345"
+    }
+  },
+  {
+    "name": "mtls_spiffe_identity",
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/actions",
+      "headers": {"content-type": "application/json"},
+      "source_principal": "spiffe://prod.example.com/agent/worker-01",
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": true,
+      "caller": "mtls",
+      "mtls_principal": "spiffe://prod.example.com/agent/worker-01",
+      "method": "POST",
+      "path": "/api/v1/actions"
+    }
+  },
+  {
+    "name": "anonymous_health_check",
+    "request": {
+      "method": "GET",
+      "path": "/health",
+      "headers": {},
+      "source_principal": null,
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": true,
+      "caller": "anonymous",
+      "method": "GET",
+      "path": "/health"
+    }
+  },
+  {
+    "name": "bearer_precedence_over_mtls",
+    "request": {
+      "method": "GET",
+      "path": "/api/v1/data",
+      "headers": {"authorization": "Bearer tok123"},
+      "source_principal": "spiffe://example.com/svc/frontend",
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": true,
+      "caller": "bearer",
+      "bearer_value": "tok123",
+      "method": "GET"
+    }
+  },
+  {
+    "name": "empty_principal_is_anonymous",
+    "request": {
+      "method": "GET",
+      "path": "/api",
+      "headers": {},
+      "source_principal": "",
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": true,
+      "caller": "anonymous",
+      "method": "GET"
+    }
+  },
+  {
+    "name": "tatarus_headers_stripped",
+    "request": {
+      "method": "GET",
+      "path": "/api",
+      "headers": {
+        "authorization": "Bearer good-token",
+        "x-tatarus-trace-id": "spoofed-trace",
+        "x-tatarus-subject": "spoofed-subject",
+        "accept": "application/json"
+      },
+      "source_principal": null,
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": true,
+      "caller": "bearer",
+      "bearer_value": "good-token",
+      "headers_absent": ["x-tatarus-trace-id", "x-tatarus-subject"],
+      "headers_present": ["accept", "authorization"]
+    }
+  },
+  {
+    "name": "case_insensitive_bearer",
+    "request": {
+      "method": "POST",
+      "path": "/api",
+      "headers": {"authorization": "bearer lowercase-token"},
+      "source_principal": null,
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": true,
+      "caller": "bearer",
+      "bearer_value": "lowercase-token"
+    }
+  },
+  {
+    "name": "empty_method_rejected",
+    "request": {
+      "method": "",
+      "path": "/api",
+      "headers": {},
+      "source_principal": null,
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": false,
+      "error_kind": "missing_field"
+    }
+  },
+  {
+    "name": "empty_path_rejected",
+    "request": {
+      "method": "GET",
+      "path": "",
+      "headers": {},
+      "source_principal": null,
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": false,
+      "error_kind": "invalid_path"
+    }
+  },
+  {
+    "name": "non_bearer_scheme_rejected",
+    "request": {
+      "method": "GET",
+      "path": "/api",
+      "headers": {"authorization": "Basic dXNlcjpwYXNz"},
+      "source_principal": null,
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": true,
+      "caller": "anonymous",
+      "bearer_error": true
+    }
+  },
+  {
+    "name": "delete_with_bearer",
+    "request": {
+      "method": "DELETE",
+      "path": "/api/v1/resources/42",
+      "headers": {"authorization": "Bearer admin-token-xyz"},
+      "source_principal": null,
+      "destination": "10.0.0.5:8443",
+      "source_address": "192.168.1.100:54321"
+    },
+    "expect": {
+      "valid": true,
+      "caller": "bearer",
+      "bearer_value": "admin-token-xyz",
+      "method": "DELETE",
+      "path": "/api/v1/resources/42",
+      "destination": "10.0.0.5:8443",
+      "source_address": "192.168.1.100:54321"
+    }
+  },
+  {
+    "name": "patch_with_spiffe",
+    "request": {
+      "method": "PATCH",
+      "path": "/api/v1/config",
+      "headers": {"content-type": "application/merge-patch+json"},
+      "source_principal": "spiffe://corp.internal/ns/platform/sa/config-svc",
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": true,
+      "caller": "mtls",
+      "mtls_principal": "spiffe://corp.internal/ns/platform/sa/config-svc",
+      "method": "PATCH"
+    }
+  },
+  {
+    "name": "path_with_query_string",
+    "request": {
+      "method": "GET",
+      "path": "/api/v1/search?q=agent&limit=10",
+      "headers": {"authorization": "Bearer search-tok"},
+      "source_principal": null,
+      "destination": null,
+      "source_address": null
+    },
+    "expect": {
+      "valid": true,
+      "caller": "bearer",
+      "path": "/api/v1/search?q=agent&limit=10"
+    }
+  }
+]

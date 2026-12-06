@@ -1,0 +1,268 @@
+[
+  {
+    "name": "unauthenticated_at_gate1",
+    "refusal": {
+      "reason": "unauthenticated",
+      "stage": "authenticate",
+      "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"
+    },
+    "expect": {
+      "status": 401,
+      "allow": false,
+      "reason_header": "unauthenticated",
+      "stage_header": "gate1",
+      "has_trace_header": true
+    }
+  },
+  {
+    "name": "invalid_token_at_gate2",
+    "refusal": {
+      "reason": "invalid_token",
+      "stage": "verify_tokens",
+      "trace_id": "aabbccdd11223344aabbccdd11223344"
+    },
+    "expect": {
+      "status": 401,
+      "allow": false,
+      "reason_header": "invalid_token",
+      "stage_header": "gate2",
+      "has_trace_header": true
+    }
+  },
+  {
+    "name": "revoked_at_gate2",
+    "refusal": {
+      "reason": "revoked",
+      "stage": "verify_tokens",
+      "trace_id": null
+    },
+    "expect": {
+      "status": 401,
+      "allow": false,
+      "reason_header": "revoked",
+      "stage_header": "gate2",
+      "has_trace_header": false
+    }
+  },
+  {
+    "name": "rate_limited_at_gate3",
+    "refusal": {
+      "reason": "rate_limited",
+      "stage": "admit",
+      "trace_id": "11112222333344445555666677778888",
+      "retry_after_secs": 5
+    },
+    "expect": {
+      "status": 429,
+      "allow": false,
+      "reason_header": "rate_limited",
+      "stage_header": "gate3",
+      "has_retry_after": true,
+      "retry_after_value": "5"
+    }
+  },
+  {
+    "name": "overloaded_at_gate3",
+    "refusal": {
+      "reason": "overloaded",
+      "stage": "admit",
+      "trace_id": null
+    },
+    "expect": {
+      "status": 429,
+      "allow": false,
+      "reason_header": "overloaded",
+      "stage_header": "gate3"
+    }
+  },
+  {
+    "name": "malformed_request_at_gate4",
+    "refusal": {
+      "reason": "malformed_request",
+      "stage": "validate",
+      "trace_id": null
+    },
+    "expect": {
+      "status": 400,
+      "allow": false,
+      "reason_header": "malformed_request",
+      "stage_header": "gate4"
+    }
+  },
+  {
+    "name": "too_large_at_gate4",
+    "refusal": {
+      "reason": "too_large",
+      "stage": "validate",
+      "trace_id": null
+    },
+    "expect": {
+      "status": 413,
+      "allow": false,
+      "reason_header": "too_large",
+      "stage_header": "gate4"
+    }
+  },
+  {
+    "name": "policy_denied_at_gate5",
+    "refusal": {
+      "reason": "policy_denied",
+      "stage": "authorize",
+      "trace_id": "deadbeefcafebabe1234567890abcdef"
+    },
+    "expect": {
+      "status": 403,
+      "allow": false,
+      "reason_header": "policy_denied",
+      "stage_header": "gate5",
+      "has_trace_header": true
+    }
+  },
+  {
+    "name": "insufficient_scope_at_gate5",
+    "refusal": {
+      "reason": "insufficient_scope",
+      "stage": "authorize",
+      "trace_id": null
+    },
+    "expect": {
+      "status": 403,
+      "allow": false,
+      "reason_header": "insufficient_scope",
+      "stage_header": "gate5"
+    }
+  },
+  {
+    "name": "hop_budget_exhausted_at_gate5",
+    "refusal": {
+      "reason": "hop_budget_exhausted",
+      "stage": "authorize",
+      "trace_id": null
+    },
+    "expect": {
+      "status": 403,
+      "allow": false,
+      "reason_header": "hop_budget_exhausted",
+      "stage_header": "gate5"
+    }
+  },
+  {
+    "name": "inspection_blocked_at_gate6",
+    "refusal": {
+      "reason": "inspection_blocked",
+      "stage": "inspect_request",
+      "trace_id": null
+    },
+    "expect": {
+      "status": 403,
+      "allow": false,
+      "reason_header": "inspection_blocked",
+      "stage_header": "gate6"
+    }
+  },
+  {
+    "name": "approval_required_at_gate7",
+    "refusal": {
+      "reason": "approval_required",
+      "stage": "dispatch",
+      "trace_id": "aabb000011112222aabb000011112222"
+    },
+    "expect": {
+      "status": 403,
+      "allow": false,
+      "reason_header": "approval_required",
+      "stage_header": "gate7",
+      "has_trace_header": true
+    }
+  },
+  {
+    "name": "dependency_unavailable_at_gate7",
+    "refusal": {
+      "reason": "dependency_unavailable",
+      "stage": "dispatch",
+      "trace_id": null,
+      "retry_after_secs": 30
+    },
+    "expect": {
+      "status": 503,
+      "allow": false,
+      "reason_header": "dependency_unavailable",
+      "stage_header": "gate7",
+      "has_retry_after": true,
+      "retry_after_value": "30"
+    }
+  },
+  {
+    "name": "outcome_unknown_at_gate8",
+    "refusal": {
+      "reason": "outcome_unknown",
+      "stage": "inspect_and_record",
+      "trace_id": null
+    },
+    "expect": {
+      "status": 504,
+      "allow": false,
+      "reason_header": "outcome_unknown",
+      "stage_header": "gate8"
+    }
+  },
+  {
+    "name": "response_withheld_at_gate8",
+    "refusal": {
+      "reason": "response_withheld",
+      "stage": "inspect_and_record",
+      "trace_id": null
+    },
+    "expect": {
+      "status": 403,
+      "allow": false,
+      "reason_header": "response_withheld",
+      "stage_header": "gate8"
+    }
+  },
+  {
+    "name": "tree_expired_at_gate2",
+    "refusal": {
+      "reason": "tree_expired",
+      "stage": "verify_tokens",
+      "trace_id": null
+    },
+    "expect": {
+      "status": 401,
+      "allow": false,
+      "reason_header": "tree_expired",
+      "stage_header": "gate2"
+    }
+  },
+  {
+    "name": "call_budget_exhausted_at_gate3",
+    "refusal": {
+      "reason": "call_budget_exhausted",
+      "stage": "admit",
+      "trace_id": null
+    },
+    "expect": {
+      "status": 429,
+      "allow": false,
+      "reason_header": "call_budget_exhausted",
+      "stage_header": "gate3"
+    }
+  },
+  {
+    "name": "backend_unavailable_at_gate7",
+    "refusal": {
+      "reason": "backend_unavailable",
+      "stage": "dispatch",
+      "trace_id": null,
+      "retry_after_secs": 10
+    },
+    "expect": {
+      "status": 503,
+      "allow": false,
+      "reason_header": "backend_unavailable",
+      "stage_header": "gate7",
+      "has_retry_after": true,
+      "retry_after_value": "10"
+    }
+  }
+]
