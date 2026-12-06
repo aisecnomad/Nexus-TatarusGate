@@ -6,6 +6,24 @@
 
 This document proposes the smallest set of patches required to close the five known hook gaps in agentgateway while preserving the weekly-rebase model.
 
+## Rehearse the integration fork
+
+The reviewed integration source is `aisecnomad/agentgateway` at `a8198af23c96565dd5641e03f6f1f981814f6a26`. Its upstream base is agentgateway v1.8.1 at `b22a72a024a29699b559ea8df2deb32c7bcb4ccf`. The fork contains five topic branches. The product carries a small follow-up patch that preserves completed policy responses on legacy MCP streams, distinguishes SDK protocol errors from outages, and fixes two lints. The upstream and fork commit pins live with the release binary pin. [Source lock](../tools/ci/agentgateway.lock) · [Compatibility patch](../tools/ci/agentgateway/compatibility.patch)
+
+Run the rehearsal from the product repository with Git, Bash, curl, Python 3, the Rust 1.100.0 toolchain and the native build prerequisites for agentgateway. The destination must be a new directory. The script fetches the public sources and replays the fork's merge history locally. A moved upstream tag, unrelated history, conflict, stale patch or more than 20 changed paths fails the run.
+
+```sh
+candidate=$(mktemp -d)/agentgateway
+bash tools/ci/agentgateway/rehearse.sh "$candidate" pinned
+cd "$candidate"
+env -u NETWORK -u RUST_LOG -u LOG_FORMAT cargo +1.100.0 test --workspace --locked
+cargo +1.100.0 clippy --workspace --locked -- -D warnings
+```
+
+Verified CI runs this check when the source pins, rehearsal, patch or governing workflow changes. Its weekly run uses the latest published stable upstream release and prints both source commits, the candidate tree, the changed-path count and the Cargo.lock digest. A successful rehearsal leaves upstream adoption to a reviewed change to the pins. On 6 December 2026, replay against v1.8.1 produced 14 changed paths. [Qualification workflow](../.github/workflows/verified-ci.yml)
+
+**Binary distribution is blocked.** Manually dispatching Verified CI runs cargo-deny against the product's allowlist on the candidate application's dependency graph. The current graph includes `option-ext 0.2.0` through `shellexpand` and `vector-map 1.1.0` through the gateway and CEL. Both declare MPL-2.0. The audit also reports missing licence metadata for `agent-xds` and other expressions outside the current allowlist. The ledger records the dependency evidence and remediation decision. The release still requires measured parity at 10,000 requests/s with 2 KB bodies on the specified 8-vCPU rig. [Product licence policy](../deny.toml) · [Licence decision and ballots](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7450416484) · [Phase 0 exit criteria](roadmap.md#phase-0--foundations)
+
 ## Gap 1: Mutation re-serialization (byte-exact)
 
 **Problem:** A mutation returned by the Engine is decoded into a typed struct and re-serialized, so the forwarded bytes may differ from the authorized bytes.
