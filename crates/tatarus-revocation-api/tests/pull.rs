@@ -82,11 +82,7 @@ impl Rig {
         let mut authority = Authority::open(&journal, "local", entry, freshness).unwrap();
         for number in 0..entries {
             authority
-                .kill(Kill {
-                    selector: selector(number),
-                    owner: "test-operator".into(),
-                    reason_code: "drill".into(),
-                })
+                .kill(Kill::operator(selector(number), "test-operator", "drill"))
                 .unwrap();
         }
 
@@ -306,11 +302,7 @@ async fn subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown() 
         .authority
         .lock()
         .unwrap()
-        .kill(Kill {
-            selector: target.clone(),
-            owner: "test-operator".into(),
-            reason_code: "drill".into(),
-        })
+        .kill(Kill::operator(target.clone(), "test-operator", "drill"))
         .unwrap();
     rig.updates.send_replace(());
     let StreamEvent::Entry(pushed) = subscription.next(deadline()).await.unwrap() else {

@@ -353,11 +353,7 @@ async fn main() -> Result<()> {
                     .as_bytes()
                     .try_into()
                     .context("invalid Ed25519 key length")?,
-                kill: Kill {
-                    selector: selector.into(),
-                    owner,
-                    reason_code,
-                },
+                kill: Kill::operator(selector.into(), owner, reason_code),
                 challenge,
             };
             let mut io = BufReader::new(transport::connect(&dir, Endpoint::Operator).await?);

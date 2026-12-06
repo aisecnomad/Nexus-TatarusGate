@@ -53,15 +53,15 @@ struct JournalSink(Mutex<Authority>);
 
 impl RevocationSink for JournalSink {
     fn revoke_user(&self, revocation: &UserRevocation) -> Result<(), Unavailable> {
-        let kill = Kill {
-            selector: Selector {
+        let kill = Kill::automated(
+            Selector {
                 tenant: revocation.tenant.as_str().to_owned(),
                 kind: Kind::User,
                 value: revocation.user.as_str().to_owned(),
             },
-            owner: format!("idp:{}", revocation.issuer),
-            reason_code: revocation.cause.reason_code().to_owned(),
-        };
+            format!("idp:{}", revocation.issuer),
+            revocation.cause.reason_code(),
+        );
         // `Authority::kill` returns once the record is synced to disk, and
         // returns the existing record for a user already on the list.
         self.0
