@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (28 of 2,757 security-critical): 1 full and 33 partial, over 113 named tests.
+Branch `claude/confident-mayer-zdjd86`. 56 of 3,889 requirements have an entry (42 of 2,757 security-critical): 1 full and 55 partial, over 124 named tests.
 
 ## By section
 
@@ -22,7 +22,7 @@ Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (
 | Request lifecycle | LIFE | 236 | 0 | 15 |
 | Identity and trust | IDN | 152 | 0 | 0 |
 | Delegation | DEL | 124 | 0 | 2 |
-| Authorization and policy | POL | 142 | 0 | 2 |
+| Authorization and policy | POL | 142 | 0 | 24 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
 | Inspection | INS | 248 | 0 | 0 |
@@ -383,19 +383,155 @@ Tests:
 - `tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
 
+### POL-009: Evaluator step 2c: the optional external policy advisor can object
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** With no advisor configured, `compose_with_advisor` preserves a Cedar `Permit` and makes zero advisor calls. With an advisor configured that answers `Deny`, the same Cedar-permitted request is denied.
+
+**Does not show.** Running the Engine service against a live external OPA HTTP/mTLS advisor instance.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::restrict_only_external_policy_advisor_enforces_all_invariants`
+
+### POL-015: Every evaluator must allow, and a deny from any evaluator wins
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** `compose_with_advisor` proceeds to `Allow(Permit)` only when both Cedar and the configured advisor allow; a deny from Cedar or a deny from the advisor is final and is never overridden by the other evaluator's allow.
+
+**Does not show.** Composing all four Engine steps (Cedar, advisor, OpenFGA relationship store and argument rules) inside a running Engine binary.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::restrict_only_external_policy_advisor_enforces_all_invariants`
+
 ### POL-018: A dependency outage or missed deadline gives 503 with Retry-After, never an allow
 
-Partial; security-critical; components at level none, primitives.
+Partial; security-critical; components at level library, none, primitives.
 
-**Shows.** A dependency that is unavailable or past its deadline, at any of the five ports, is refused as an outage with status 503 and a retry delay, and the call is not forwarded. When the Engine is the one that failed, the reservation is released and the refusal records the outcome as not sent. Over 20,000 generated combinations of answers, a call is forwarded exactly when a separately written oracle says that every step allows it, so no failure of any dependency produces a forward.
+**Shows.** A dependency that is unavailable or past its deadline, at any of the five ports, is refused as an outage with status 503 and a retry delay, and the call is not forwarded. When the Engine is the one that failed, the reservation is released and the refusal records the outcome as not sent. Over 20,000 generated combinations of answers, a call is forwarded exactly when a separately written oracle says that every step allows it, so no failure of any dependency produces a forward. In `tatarus-pap`, an external policy advisor that returns `Unavailable` or responds past its 5 ms local / 50 ms remote deadline produces `ComposedDecision::Outage` with HTTP 503, a non-zero `Retry-After` delay and `Reason::DependencyUnavailable`, never an allow.
 
-**Does not show.** The advisor and the relationship store sit inside the Engine, which is not built; the crate sees only the Engine's answer, so "stop each dependency in turn (advisor, relationship store)" is not run. "Down" and "late" are scripted failures, and no deadline is measured. The `Retry-After` header is the adapter's. An unreadable answer from the route rules or the Engine is refused as a 403, not a 503 (see PRIN-085).
+**Does not show.** The relationship store and live HTTP/mTLS transport timeouts are not run here; "down" and "late" are scripted failures and measured `Duration` values on stub ports rather than live stopped processes. The `Retry-After` HTTP header is emitted by the transport adapter. An unreadable answer from the route rules or the Engine is refused as a 403, not a 503 (see PRIN-085).
 
 Tests:
 - `tatarus-pep::fail_closed::a_503_is_given_for_an_outage_and_for_nothing_else`
 - `tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny`
 - `tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage`
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
+- `tatarus-pap::pap_and_advisor::restrict_only_external_policy_advisor_enforces_all_invariants`
+
+### POL-020: Only Cedar can produce a permit
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `ComposedDecision::Allow` carries `tatarus_policy::Permit`, which only `tatarus_policy::evaluate` can construct. When Cedar denies a request for lack of a permit, configuring an advisor that answers `Allow` still yields `ComposedDecision::Deny { source: DenySource::Cedar }`.
+
+**Does not show.** End-to-end Engine integration combining Cedar, advisor, relationship store and argument rules on a live gateway.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::restrict_only_external_policy_advisor_enforces_all_invariants`
+
+### POL-021: Cedar policies are evaluated natively against a schema generated from approved tool lists
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** `generate_policy_schema` compiles approved tool `inputSchema`s through `tatarus-schema`, projects readable types into `CallContext.input` and `CallContext.arg_zones`, rejects conflicting attribute types across tools, and parses the output through `PolicySchema::parse`. A policy referencing a declared attribute validates while one referencing an undeclared attribute fails strict validation.
+
+**Does not show.** Reading approved tool lists from a running Registry service or regenerating schemas automatically on Registry updates.
+
+Tests:
+- `tatarus-pap::lib::schema_gen::tests::generates_schema_from_approved_tools_and_preserves_record_in_task_scope`
+- `tatarus-pap::lib::schema_gen::tests::rejects_conflicting_attribute_types_across_tools`
+- `tatarus-pap::pap_and_advisor::schema_generation_covers_approved_tools_and_blocks_unknown_attributes`
+
+### POL-022: JSON or YAML rules are compiled to Cedar at bundle build and validated like any Cedar
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** JSON rules compiled through `tatarus_policy::compile_rules` are passed to the same `TeamPolicy::load` validator as hand-written Cedar, failing strict schema validation when an input attribute is compared at the wrong type (`amount_usd` as string vs `decimal`).
+
+**Does not show.** YAML-to-JSON ingestion front-end and CLI bundle-build orchestration.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::schema_generation_covers_approved_tools_and_blocks_unknown_attributes`
+
+### POL-023: Rego runs only as an external OPA advisor that can only restrict
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `tatarus-pap` embeds no Rego evaluator (`Cargo.toml` has no Rego dependency); external advisor verdicts are composed strictly restrict-only so an allow-all advisor never permits a Cedar-denied call and a denying advisor denies a Cedar-permitted call.
+
+**Does not show.** Deploying an actual external OPA server running Rego policies and calling it over mTLS.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::restrict_only_external_policy_advisor_enforces_all_invariants`
+
+### POL-025: The rule compiler qualifies every rule ID with the team's namespace
+
+Partial; security-critical; components at level library.
+
+**Shows.** Compiling a team rule through `compile_rules` qualifies its rule ID with the team namespace (`billing::wrong-type-amount`).
+
+**Does not show.** End-to-end multi-team bundle publication verifying cross-team collision resistance in a running PAP service.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::schema_generation_covers_approved_tools_and_blocks_unknown_attributes`
+
+### POL-026: The compiler guards every optional attribute that a restricting rule reads
+
+Partial; security-critical; components at level library.
+
+**Shows.** Compiling a restricting JSON rule that reads an optional input attribute emits the guarded form with `else true` so a missing value still matches the restriction.
+
+**Does not show.** Exhaustive boundary-value differential generation against a separate Cedar reference binary.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::schema_generation_covers_approved_tools_and_blocks_unknown_attributes`
+
+### POL-029: The advisor receives the same decision input the Engine evaluates, over a fixed contract
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** `AdvisorRequest::from_decision_input` maps every field of `DecisionInput` into a versioned fixed-contract request (`contract_version: 1`), and `compose_with_advisor` sends that exact request to `PolicyAdvisorPort::advise`.
+
+**Does not show.** Wire-level HTTP/JSON serialization test against an external OPA instance and published JSON Schema for the wire contract.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::restrict_only_external_policy_advisor_enforces_all_invariants`
+
+### POL-030: The advisor answers allow, deny or require_approval
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** `AdvisorVerdict` has exactly three variants (`Allow`, `Deny`, `RequireApproval`), and a stub advisor returning each causes `compose_with_advisor` to allow, deny and hold respectively.
+
+**Does not show.** Wire JSON deserialization rejection of unknown verdict strings from a live OPA HTTP server.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::restrict_only_external_policy_advisor_enforces_all_invariants`
+
+### POL-031: An advisor allow means only no objection and never turns a Cedar deny into a permit
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** When Cedar denies a request, an advisor answering `Allow` leaves the final decision `Deny`; when Cedar permits, an advisor answering `Allow` leaves the final decision `Allow(Permit)`.
+
+**Does not show.** Full Engine pipeline execution against a live external advisor service.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::restrict_only_external_policy_advisor_enforces_all_invariants`
+
+### POL-033: Advisor deadline is 5 ms on the same host and at most 50 ms for a remote advisor
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** `AdvisorPlacement::LocalHost` enforces a 5 ms deadline, `AdvisorPlacement::remote` accepts only `1..=50` ms (property-tested), and `compose_with_advisor` turns any reply whose elapsed duration exceeds the placement deadline into `ComposedDecision::Outage` (HTTP 503 Timeout).
+
+**Does not show.** Measuring wall-clock network timeouts against an actual delayed OPA HTTP server.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::restrict_only_external_policy_advisor_enforces_all_invariants`
+- `tatarus-pap::property_invariants::remote_advisor_deadline_is_strictly_bounded_to_1_through_50_ms`
 
 ### POL-075: A trust tier runs from 0 to 3
 
@@ -410,6 +546,120 @@ Tests:
 - `tatarus-registry::suite::defaults::a_backend_that_does_not_record_its_grants_is_agentic_and_tier_three`
 - `tatarus-registry::suite::validation::an_agent_that_records_nothing_is_tier_three_level_one_and_shared_mutable`
 - `tatarus-registry::suite::lint::tier_two_is_warned_about_too_and_tier_one_is_not`
+
+### POL-130: Policy reads the relationship result as context.record_in_task_scope
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `generate_policy_schema` preserves `record_in_task_scope: Bool` in every generated Cedar schema, and team policies referencing `context.record_in_task_scope` validate and evaluate.
+
+**Does not show.** Populating `context.record_in_task_scope` from a live OpenFGA relationship store at request time.
+
+Tests:
+- `tatarus-pap::lib::schema_gen::tests::generates_schema_from_approved_tools_and_preserves_record_in_task_scope`
+- `tatarus-pap::pap_and_advisor::schema_generation_covers_approved_tools_and_blocks_unknown_attributes`
+
+### POL-131: The platform bundle needs two signers
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `EngineBundleLoader::load_envelope` requires two distinct people holding `Role::PolicySigner` on a `Platform` bundle, rejecting a single signer, two keys belonging to the same person, and a second signer holding only `Role::RegistryReviewer`.
+
+**Does not show.** Persistent on-disk `VersionGuard` state across Engine process restarts and live bundle distribution transport.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::signed_platform_floor_requires_two_distinct_policy_signers_and_refuses_rollback`
+
+### POL-135: Automatic rollback when denials or errors jump
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `StagedRollout::observe_canary` automatically transitions to `RolloutStage::RolledBack` restoring `last_good_version` and recording `RollbackCause::DenialJump` or `ErrorJump` whenever canary denial or error rates jump beyond configured basis-point thresholds.
+
+**Does not show.** Kubernetes controller reconciliation automatically re-applying the rolled-back bundle to live Engine pods.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::staged_rollout_gates_publish_on_canary_auto_rolls_back_and_tracks_convergence`
+- `tatarus-pap::property_invariants::canary_rate_jump_auto_rollback_matches_exact_bps_thresholds`
+
+### POL-136: Lint reports a rule that can never match
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `lint_for_publish` surfaces Cedar's impossible-policy warnings in `unmatchable_rules()` for rules whose conditions can never match.
+
+**Does not show.** Satisfiability solving for arbitrary non-trivial arithmetic contradictions beyond Cedar's built-in validator checks.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::publish_lint_reports_unmatchable_rules_and_overridden_permits`
+
+### POL-137: Lint reports a permit that a forbid always overrides
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `lint_for_publish` detects permits whose scope and condition are unconditionally overridden by a forbid in either the platform floor or the team bundle and names both rules in `overridden_permits`.
+
+**Does not show.** General semantic subsumption between arbitrary boolean expressions (SMT equivalence).
+
+Tests:
+- `tatarus-pap::pap_and_advisor::publish_lint_reports_unmatchable_rules_and_overridden_permits`
+
+### POL-138: Shadow evaluation lists every recorded request whose decision would change
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** `run_shadow_evaluation` replays recorded `DecisionInput` cases against active and candidate `PolicyStore`s, lists every case whose decision outcome class changed (both Allow->Deny and Deny->Allow) with old and new decisions, and never includes raw argument values in its report.
+
+**Does not show.** Reading recorded production traffic from an audit-ledger stream or running shadow evaluation inside a live PAP service.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::shadow_evaluation_lists_exact_changed_requests_without_leaking_values`
+
+### POL-139: tatarusctl policy rollback re-signs the last good bundle under a higher version
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `rollback_policy_bundle` copies the last good bundle's exact policy content, records `rollback_of`, refuses any target version not strictly higher than the current version, and signs a fresh DSSE envelope at the higher version that an Engine running the bad version accepts.
+
+**Does not show.** The `tatarusctl policy rollback` CLI subcommand wiring and hardware-backed signing ceremony.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::signed_platform_floor_requires_two_distinct_policy_signers_and_refuses_rollback`
+
+### POL-140: An Engine never accepts an older bundle version
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** `EngineBundleLoader::load_envelope` refuses any validly signed bundle with a version lower than the active version (`BundleLoadError::Rollback`) and refuses a conflicting payload at the active version (`ConflictingDigest`), keeping the newer version active.
+
+**Does not show.** Persisting the active version watermark across Engine restarts via on-disk `VersionGuard`.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::signed_platform_floor_requires_two_distinct_policy_signers_and_refuses_rollback`
+
+### POL-141: A bundle is published only after its canary has passed
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `StagedRollout::publish` refuses publication in `Draft`, `ShadowEvaluated`, `CanaryRunning`, and `RolledBack` stages, succeeding only after `observe_canary` returns `CanaryObservation::Passed`.
+
+**Does not show.** Enforcing this state machine across distributed PAP/controller replicas with persistent storage.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::staged_rollout_gates_publish_on_canary_auto_rolls_back_and_tracks_convergence`
+- `tatarus-pap::property_invariants::canary_rate_jump_auto_rollback_matches_exact_bps_thresholds`
+
+### POL-142: Every Engine must run a published bundle within the rollout window
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** `ConvergenceTracker::check` reports `InProgress` while within `rollout_window`, raises `LaggingAlert` naming every Engine still below `target_version` once the window elapses, and reports `Converged` once all Engines report the published version.
+
+**Does not show.** Polling live Engine pods over mTLS and forwarding `LaggingAlert` to an alerting pipeline.
+
+Tests:
+- `tatarus-pap::pap_and_advisor::staged_rollout_gates_publish_on_canary_auto_rolls_back_and_tracks_convergence`
+- `tatarus-pap::property_invariants::convergence_alerts_iff_any_engine_lags_past_rollout_window`
 
 ### APR-079: A preview-class tool's Registry entry names previewTool, x-tatarus-preview or previewSupported: false
 
