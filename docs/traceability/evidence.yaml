@@ -588,7 +588,9 @@ evidence:
     shows: >-
       Sixteen concurrent verifications of one signed proof share a nonce store and only one succeeds.
       A fresh proof succeeds. An unavailable store, expired proof and clock rollback during the
-      store write all cause refusal. A separate required PostgreSQL CI drill checks durable replay.
+      store write all cause refusal. The required native_postgres_exchange CI drill races two
+      TLS-authenticated sessions, confirms the nonce on two real synchronous standbys, and
+      refuses a blocked write, loss of quorum, and reuse after a primary restart.
     not_shown: >-
       The named tests use an in-process store. The three-zone production Token Service and its
       fenced database failover still require a deployed run.

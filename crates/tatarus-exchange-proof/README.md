@@ -29,7 +29,7 @@ SELECT tatarus_proof.consume($1::text, $2::uuid, $3::bigint);
 
 The parameters are the verified actor's SPIFFE ID, the signed nonce and the exclusive expiry in Unix milliseconds. PostgreSQL retains the actor's SHA-256 hash, nonce and expiry. The collector advances a durable watermark and deletes up to 10,000 expired rows per transaction. A clock rollback after collection cannot make a previously accepted proof usable again.
 
-The required CI test starts PostgreSQL 17.12 on a private Unix socket inside a container with networking disabled. It checks database role permissions, races eight independent sessions, kills and restarts the database and tests collection followed by clock rollback. Production qualification still requires the Token Service mint endpoint, its authenticated database connection and the fenced three-zone deployment.
+The SQL CI test starts PostgreSQL 17.12 on a private Unix socket. It checks role permissions, races eight independent sessions, kills and restarts the database and tests collection followed by clock rollback. The native adapter also exercises the asynchronous proof path over SPIFFE-authenticated TLS, commits against two real synchronous standbys and refuses loss of quorum. Production qualification still requires the Token Service mint endpoint and the fenced three-zone deployment. [Native PostgreSQL replay adapter](../tatarus-postgres-replay/README.md)
 
 ```sh
 cargo test --locked -p tatarus-exchange-proof

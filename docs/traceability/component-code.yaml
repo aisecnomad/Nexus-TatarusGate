@@ -32,13 +32,14 @@ components:
       No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries.
   token-service:
     level: primitives
-    crates: [tatarus-trust, tatarus-crypto, tatarus-net, tatarus-exchange-proof]
+    crates: [tatarus-trust, tatarus-crypto, tatarus-net, tatarus-exchange-proof, tatarus-postgres-replay]
     elsewhere:
       - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-token] }
     note: >-
       ADR 0001 places the Token Service in Rust. The shared exchange-proof library signs with
-      an agent SVID and verifies the request against a one-use nonce. PostgreSQL replay admission
-      runs in CI. The production mint endpoint still requires integration with the exchange kernel.
+      an agent SVID and verifies the request against a one-use nonce. The native database adapter
+      authenticates the PostgreSQL server and waits for synchronous remote apply. The production
+      mint endpoint still requires integration with the exchange kernel.
   approval-verifier:
     level: primitives
     crates: [tatarus-trust, tatarus-crypto]
