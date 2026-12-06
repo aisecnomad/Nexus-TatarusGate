@@ -1991,6 +1991,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-idp-session"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-idp-events",
+ "tatarus-revocation-state",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-mcp"
 version = "0.1.0"
 dependencies = [

@@ -32,6 +32,7 @@ that supersedes the old one and link the two.
 | [0019](0019-unsupported-tool-members.md) | A tool definition with a member the pin does not cover is refused | Accepted |
 | [0020](0020-rust-workspace-and-lints.md) | One Rust workspace with deny-by-default lints | Accepted; numbered 0001 before the branches met |
 | [0023](0023-identity-provider-events.md) | Identity-provider events are signed security event tokens, checked against pinned issuers | Proposed on the ledger; 0021 and 0022 are taken on `claude/confident-mayer-zdjd86` |
+| [0024](0024-session-check-and-expiry-rule.md) | The session check and the expiry rule | Proposed on the ledger |
 
 ## ADR-M001 — Language follows the plane
 

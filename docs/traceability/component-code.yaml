@@ -32,12 +32,15 @@ components:
       No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries.
   token-service:
     level: primitives
-    crates: [tatarus-trust, tatarus-crypto, tatarus-net]
+    crates: [tatarus-trust, tatarus-crypto, tatarus-net, tatarus-idp-session]
     elsewhere:
       - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-token] }
+      - { branch: "claude/zealous-bardeen-phase1", crates: [tatarus-token] }
     note: >-
-      Held for the ruling on the trust-service language. Signed statements, JWS and mutual TLS exist;
-      delegation tokens and exchange do not on this branch.
+      Signed statements, JWS and mutual TLS exist, and the session rules of the second and third
+      identity-provider signals (tatarus-idp-session, ADR 0024: the session check, the expiry rule and
+      the private_key_jwt client assertion, as a library with ports). Delegation tokens, the exchange
+      and the mint are on the other branches and not on this one.
   approval-verifier:
     level: primitives
     crates: [tatarus-trust, tatarus-crypto]

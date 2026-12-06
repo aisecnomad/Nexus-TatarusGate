@@ -1,0 +1,330 @@
+//! One identity-provider session: its live trees, what is known of its
+//! liveness, and how far its trees may be renewed.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use tatarus_core::{Namespace, Txn, UnixMillis, UserHandle};
+use tatarus_idp_events::IssuerName;
+
+use crate::introspection::{Answer, CheckFailure, Expectation};
+use crate::policy::SessionPolicy;
+
+/// The most live trees one session may hold. A tree lives 15 minutes by
+/// default, so this is far above what one person starts, and it bounds the
+/// state an enforcement point that misbehaves can make the Token Service
+/// keep.
+pub const MAX_LIVE_TREES: usize = 1024;
+
+/// The Token Service's identifier for an identity-provider session: 1 to 128
+/// bytes of visible ASCII. Opaque here.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionKey(String);
+
+/// Why a session key was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a session key is 1 to 128 bytes of visible ASCII")]
+pub struct SessionKeyError;
+
+impl SessionKey {
+    /// Parses a key.
+    ///
+    /// # Errors
+    /// [`SessionKeyError`] for a key outside that form.
+    pub fn parse(key: &str) -> Result<Self, SessionKeyError> {
+        if (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()) {
+            Ok(Self(key.to_owned()))
+        } else {
+            Err(SessionKeyError)
+        }
+    }
+
+    /// The key as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SessionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SessionKey({})", self.0)
+    }
+}
+
+/// Who a session belongs to, and what its provider's answers must agree
+/// with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionIdentity {
+    /// The Token Service's key for the session.
+    pub key: SessionKey,
+    /// The tenant the session's trees run in.
+    pub tenant: Namespace,
+    /// The person's opaque handle.
+    pub user: UserHandle,
+    /// The identity provider, by its configured name.
+    pub issuer: IssuerName,
+    /// What an `active` introspection answer must agree with.
+    pub expect: Expectation,
+}
+
+/// What is known of the session's liveness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Liveness {
+    /// No check has been recorded.
+    Unchecked,
+    /// The last check answered `active` at this time.
+    Alive { at: UnixMillis },
+    /// The last check, at this time, proved nothing.
+    Unconfirmed {
+        at: UnixMillis,
+        failure: CheckFailure,
+    },
+    /// The provider said the session was over at this time. Final.
+    Ended { at: UnixMillis },
+}
+
+/// How far a tree of the session may be renewed, or started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ceiling {
+    /// These rules set no bound: the provider pushes and is not polled, and
+    /// nothing has ended the session. The tree's own lifetime still applies.
+    Unbounded,
+    /// Not past `at`. The Token Service gives no token, and no txn record,
+    /// a life beyond it.
+    Until {
+        /// The bound.
+        at: UnixMillis,
+        /// The proof it rests on.
+        basis: Basis,
+    },
+}
+
+/// The proof of life a [`Ceiling::Until`] rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// An `active` answer at this time, good for one interval plus the
+    /// check timeout.
+    SessionCheck {
+        /// When the answer came.
+        at: UnixMillis,
+    },
+    /// The expiry of the last access token the session presented at the
+    /// edge: the expiry rule.
+    EdgeToken,
+}
+
+/// Why a tree of the session may not be renewed or started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    /// The provider said the session was over.
+    #[error("the identity provider ended the session")]
+    SessionEnded {
+        /// When it said so.
+        at: UnixMillis,
+    },
+    /// Under the expiry rule, and the last access token presented at the
+    /// edge has expired. `failed_check` names the check that put the session
+    /// under the rule, for the receipt, when there was one.
+    #[error("the session's last access token has expired and no check proves the session alive")]
+    EdgeTokenExpired {
+        /// The expiry of that token.
+        expired_at: UnixMillis,
+        /// The failed session check, if a failure is why the rule applies.
+        failed_check: Option<CheckFailure>,
+    },
+    /// The session already holds [`MAX_LIVE_TREES`] live trees.
+    #[error("the session holds the most live trees it may")]
+    TooManyTrees,
+}
+
+/// What recording an answer requires of the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Nothing more.
+    None,
+    /// The session is over: end these trees on the revocation list now. The
+    /// same trees stay in [`Session::trees_to_end`] until the caller reports
+    /// the write with [`Session::trees_ended`].
+    EndTrees(Vec<Txn>),
+}
+
+/// One identity-provider session as the Token Service tracks it.
+#[derive(Debug, Clone)]
+pub struct Session {
+    identity: SessionIdentity,
+    started_at: UnixMillis,
+    edge_token_expires: UnixMillis,
+    live: BTreeSet<Txn>,
+    liveness: Liveness,
+    to_end: Vec<Txn>,
+}
+
+impl Session {
+    /// A session first seen at `now`, at the edge, with an access token that
+    /// expires at `edge_token_expires`.
+    #[must_use]
+    pub fn new(identity: SessionIdentity, edge_token_expires: UnixMillis, now: UnixMillis) -> Self {
+        Self {
+            identity,
+            started_at: now,
+            edge_token_expires,
+            live: BTreeSet::new(),
+            liveness: Liveness::Unchecked,
+            to_end: Vec::new(),
+        }
+    }
+
+    /// Who the session belongs to.
+    #[must_use]
+    pub fn identity(&self) -> &SessionIdentity {
+        &self.identity
+    }
+
+    /// The session's live trees.
+    #[must_use]
+    pub fn live_trees(&self) -> &BTreeSet<Txn> {
+        &self.live
+    }
+
+    /// Whether the provider has ended the session.
+    #[must_use]
+    pub fn is_ended(&self) -> bool {
+        matches!(self.liveness, Liveness::Ended { .. })
+    }
+
+    /// The session presented another access token at the edge. The expiry
+    /// rule uses the last token presented, as the specification words it,
+    /// not the latest-expiring one. Nothing revives an ended session.
+    pub fn present_edge_token(&mut self, expires: UnixMillis) {
+        if !self.is_ended() {
+            self.edge_token_expires = expires;
+        }
+    }
+
+    /// How far a tree of the session may be renewed or started at `now`.
+    ///
+    /// # Errors
+    /// [`Refusal::SessionEnded`] once the provider has ended the session, and
+    /// [`Refusal::EdgeTokenExpired`] when the session is under the expiry
+    /// rule and its last edge token has expired.
+    pub fn ceiling(&self, now: UnixMillis, policy: &SessionPolicy) -> Result<Ceiling, Refusal> {
+        let signals = policy.signals();
+        let failed_check = match self.liveness {
+            Liveness::Ended { at } => return Err(Refusal::SessionEnded { at }),
+            // Push only: no poll, and the specification applies the expiry
+            // rule only "where the IdP offers neither".
+            _ if !signals.polls() && signals.pushes() => return Ok(Ceiling::Unbounded),
+            _ if !signals.polls() => None,
+            Liveness::Alive { at } => {
+                let horizon = at.plus(policy.proof_lifetime());
+                if now <= horizon {
+                    return Ok(if horizon >= self.edge_token_expires {
+                        Ceiling::Until {
+                            at: horizon,
+                            basis: Basis::SessionCheck { at },
+                        }
+                    } else {
+                        Ceiling::Until {
+                            at: self.edge_token_expires,
+                            basis: Basis::EdgeToken,
+                        }
+                    });
+                }
+                Some(CheckFailure::Overdue)
+            }
+            Liveness::Unconfirmed { failure, .. } => Some(failure),
+            Liveness::Unchecked => None,
+        };
+        if now < self.edge_token_expires {
+            Ok(Ceiling::Until {
+                at: self.edge_token_expires,
+                basis: Basis::EdgeToken,
+            })
+        } else {
+            Err(Refusal::EdgeTokenExpired {
+                expired_at: self.edge_token_expires,
+                failed_check,
+            })
+        }
+    }
+
+    /// A tree of the session starts at `now`, if the ceiling allows one.
+    ///
+    /// # Errors
+    /// The refusals of [`Session::ceiling`], and [`Refusal::TooManyTrees`].
+    pub fn start_tree(
+        &mut self,
+        txn: Txn,
+        now: UnixMillis,
+        policy: &SessionPolicy,
+    ) -> Result<Ceiling, Refusal> {
+        let ceiling = self.ceiling(now, policy)?;
+        if !self.live.contains(&txn) && self.live.len() >= MAX_LIVE_TREES {
+            return Err(Refusal::TooManyTrees);
+        }
+        self.live.insert(txn);
+        Ok(ceiling)
+    }
+
+    /// A tree of the session ended on its own (expiry, completion).
+    pub fn end_tree(&mut self, txn: &Txn) {
+        self.live.remove(txn);
+    }
+
+    /// When the next check of the session is due, or `None` when it is not
+    /// polled: the provider offers no introspection, the session has no live
+    /// tree, or the provider has ended it.
+    #[must_use]
+    pub fn next_check(&self, policy: &SessionPolicy) -> Option<UnixMillis> {
+        if !policy.signals().polls() || self.live.is_empty() {
+            return None;
+        }
+        match self.liveness {
+            Liveness::Ended { .. } => None,
+            Liveness::Unchecked => Some(self.started_at),
+            Liveness::Alive { at } | Liveness::Unconfirmed { at, .. } => {
+                Some(at.plus(policy.check_interval()))
+            }
+        }
+    }
+
+    /// Records the answer of a check made at `now`.
+    ///
+    /// An `active` answer is a proof of life; a failed check moves the
+    /// session under the expiry rule at once; an `inactive` answer ends the
+    /// session for good and asks the caller to end its live trees. An answer
+    /// that arrives after the session ended changes nothing.
+    pub fn record(&mut self, answer: Answer, now: UnixMillis) -> Effect {
+        if self.is_ended() {
+            return Effect::None;
+        }
+        match answer {
+            Answer::Active => {
+                self.liveness = Liveness::Alive { at: now };
+                Effect::None
+            }
+            Answer::Failed(failure) => {
+                self.liveness = Liveness::Unconfirmed { at: now, failure };
+                Effect::None
+            }
+            Answer::Inactive => {
+                self.liveness = Liveness::Ended { at: now };
+                self.to_end = std::mem::take(&mut self.live).into_iter().collect();
+                Effect::EndTrees(self.to_end.clone())
+            }
+        }
+    }
+
+    /// The trees of an ended session whose end has not yet been written to
+    /// the revocation list.
+    #[must_use]
+    pub fn trees_to_end(&self) -> &[Txn] {
+        &self.to_end
+    }
+
+    /// The caller wrote the end of [`Session::trees_to_end`] to the list.
+    pub fn trees_ended(&mut self) {
+        self.to_end.clear();
+    }
+}

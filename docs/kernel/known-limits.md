@@ -98,6 +98,18 @@ results are recorded with the commit that adds it.
 | I6 | Info | Whether Microsoft Entra ID transmits security event tokens was not established; an Entra deployment may need a relay that signs Entra's events under a key pinned for it. | Pin the relay as the issuer. | None. |
 | I7 | Info | RSA keys above 4096 bits cannot be pinned (`tatarus-crypto` refuses them to cap verification cost). No identity provider this product names uses one. | None. | Raise the bound in `tatarus_crypto::rsa` if one does. |
 
+## tatarus-idp-session
+
+The session check and the expiry rule (ADR 0024).
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| S1 | Medium | With a provider that pushes and offers no introspection, no session is polled and these rules set no bound, as the specification words it. A push that is lost leaves a tree renewable until the tree's own lifetime (eight hours at most). | Prefer providers that offer introspection, or configure such a provider as `Neither` so that the expiry rule applies. | A specification change that applies the expiry rule to push-only providers too. |
+| S2 | Medium | No Token Service on `main` applies the ceiling yet: the rules are a library, and the renewal path that must call `Session::ceiling` is on `claude/zealous-bardeen-phase1`. | None until the Token Service lands. | Wire `start_tree`, `ceiling` and the scheduler into the mint and the renewal, with a conformance test. |
+| S3 | Low | The introspection call, its TLS trust and the signing key of the client assertion are ports with no implementation here. | None. | An `Introspector` over the egress client, and a key class for the client assertion in the key manager. |
+| S4 | Low | The interval and the proof lifetime are the defaults the claim proposed (60 s and 70 s); no measurement chose them. | None. | Measure provider latency on the reference deployment. |
+| S5 | Info | Sessions live in memory in this library. The Token Service's store (PostgreSQL, state isolation) is where they must persist, so that a restart neither forgets an ended session nor resets a failed one to unchecked. | None. | Persist `Session` with the txn records. |
+
 ## The workspace as a whole
 
 From the [security review](security-review.md), which has the evidence and the

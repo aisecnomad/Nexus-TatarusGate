@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 40 of 3,889 requirements have an entry (34 of 2,757 security-critical): 1 full and 39 partial, over 138 named tests.
+Branch `claude/confident-mayer-zdjd86`. 47 of 3,889 requirements have an entry (41 of 2,757 security-critical): 1 full and 46 partial, over 152 named tests.
 
 ## By section
 
@@ -20,7 +20,7 @@ Branch `claude/confident-mayer-zdjd86`. 40 of 3,889 requirements have an entry (
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 2 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
 | Request lifecycle | LIFE | 236 | 0 | 15 |
-| Identity and trust | IDN | 152 | 0 | 4 |
+| Identity and trust | IDN | 152 | 0 | 8 |
 | Delegation | DEL | 124 | 0 | 2 |
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
@@ -30,7 +30,7 @@ Branch `claude/confident-mayer-zdjd86`. 40 of 3,889 requirements have an entry (
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 2 |
-| Revocation and kill switch | REV | 151 | 0 | 3 |
+| Revocation and kill switch | REV | 151 | 0 | 6 |
 | Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 0 |
@@ -353,6 +353,21 @@ Tests:
 - `tatarus-core::lib::refusal::tests::wire_form_has_no_free_text`
 - `tatarus-pep::fail_closed::only_what_fits_the_reason_survives_from_an_engine_refusal`
 
+### IDN-143: Three independent signals end a user's trees: a pushed event, a poll and expiry
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Each of the three signals ends a user's trees without operator action, at library level. A pushed event writes the user to the Phase 0 journal and a gateway replica refuses the user. With introspection, the check after the provider answers inactive ends the session's live trees. With neither signal, or when checks fail, no renewal is allowed past the expiry of the last edge access token. Over 512 random histories of answers, edge tokens and time, no ceiling is later than the later of the last edge token's expiry and the last active answer plus one interval and the timeout, a failed check never extends it, and an ended session refuses for good.
+
+**Does not show.** The identity-provider termination test of the exit gate is not run: there is no Token Service on main to apply the ceiling to real renewals, no fixture provider over the network, and no timing. With push only, the poll and the expiry rule set no bound, as the specification words it.
+
+Tests:
+- `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
+- `tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees`
+- `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
+- `tatarus-idp-session::suite::signals::idn_150_a_failing_check_is_never_proof_and_the_refusal_names_it`
+- `tatarus-idp-session::suite::properties::no_renewal_outlives_the_last_proof_of_life`
+
 ### IDN-144: Phase 1 ships the authenticated endpoint POST /v1/revocations/idp-events
 
 Partial; security-critical; components at level library.
@@ -423,6 +438,47 @@ Tests:
 - `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
 - `tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed`
 - `tatarus-idp-events::suite::replay_and_outages::a_resolver_that_cannot_answer_gives_503_and_the_retry_is_processed`
+
+### IDN-148: Where the IdP offers introspection (RFC 7662), each session with a live tree is checked every 60 seconds
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A session with no live tree is not polled. With a live tree held for ten minutes, a scheduler driven by the session's next check calls the provider at once and then every 60 seconds: 11 calls, exactly 60 seconds apart. After the provider answers inactive, the next renewal is refused and the session is not polled again. An answer counts as active only if it is one JSON object with active once as a boolean and agrees on sub, iss, client_id and exp; 15 malformed or disagreeing answers are failed checks.
+
+**Does not show.** The calls are to a scripted provider in process, not to an introspection endpoint over TLS; the interval is the default 60 s (proposed in the specification) and nothing is timed on a real clock.
+
+Tests:
+- `tatarus-idp-session::suite::signals::idn_148_a_session_with_a_live_tree_is_checked_every_interval`
+- `tatarus-idp-session::suite::rules::a_check_follows_the_last_attempt_whatever_it_showed`
+- `tatarus-idp-session::suite::rules::the_policy_bounds_its_interval_and_timeout`
+- `tatarus-idp-session::lib::introspection::tests::an_active_answer_that_agrees_is_proof`
+- `tatarus-idp-session::lib::introspection::tests::anything_unclear_is_a_failed_check`
+
+### IDN-149: Where the IdP offers neither signal, a tree is not renewed past the last edge access token's expiry
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** With a provider that offers neither signal and an edge token that expires at T, a renewal ceiling at T minus 60 s is T itself, at T and after it is refused, and a newer token presented at the edge restores renewals up to its own expiry. A tree cannot start when a renewal would be refused.
+
+**Does not show.** The Token Service's renewal is not on main, so the ceiling is shown as the library's answer, not as a refused token request.
+
+Tests:
+- `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
+- `tatarus-idp-session::suite::rules::a_tree_cannot_start_when_a_renewal_could_not`
+
+### IDN-150: The expiry rule also applies when a session's checks fail or get no answer
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** After a good check, an endpoint that does not answer, or answers 503 or 500, puts the session under the expiry rule at once: before the last edge token's expiry T the ceiling is T, after T every renewal is refused, and the refusal names the failed check (session_check_no_answer, session_check_status). A good answer stands for one interval plus the timeout; one millisecond later it is overdue and the refusal names session_check_overdue. A failed check never extends the ceiling in any random history.
+
+**Does not show.** No receipt is written: the refusal carries the name a receipt would record. The point at which a failure switches the rule is this implementation's choice (ADR 0024, the first failure), since the specification gives no count (IDN-Q8).
+
+Tests:
+- `tatarus-idp-session::suite::signals::idn_150_a_failing_check_is_never_proof_and_the_refusal_names_it`
+- `tatarus-idp-session::suite::rules::an_answer_stands_for_one_interval_plus_the_timeout_and_no_longer`
+- `tatarus-idp-session::suite::rules::an_unanswered_call_is_a_failed_check`
+- `tatarus-idp-session::suite::properties::no_renewal_outlives_the_last_proof_of_life`
 
 ### DEL-012: Issuer algorithm and keys are pinned; other, symmetric or none algorithms are refused
 
@@ -576,6 +632,20 @@ Tests:
 - `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
 - `tatarus-registry::suite::validation::an_instruction_pin_in_another_scheme_is_refused`
 
+### REV-134: Three signals end a user's trees: a pushed event, a poll and expiry
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** As for IDN-143: a push writes the user, a poll that finds the session inactive ends its trees, and with neither signal the expiry rule bounds renewals; each provider kind gets its rule.
+
+**Does not show.** The termination test is not run three times against fixture providers over the network, and no Token Service on main applies the rules.
+
+Tests:
+- `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
+- `tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees`
+- `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
+- `tatarus-idp-session::suite::signals::each_provider_kind_gets_its_rule`
+
 ### REV-135: POST /v1/revocations/idp-events accepts signed session-revocation and user-deactivation events
 
 Partial; security-critical; components at level library.
@@ -617,6 +687,30 @@ Tests:
 - `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
 - `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
 - `tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed`
+
+### REV-138: Where the IdP offers introspection the Token Service checks each live tree's session every 60 seconds
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** With an introspection-only provider and three live trees, the checks run every 60 seconds; after the provider revokes the session, the next scheduled check (and no other) finds it inactive and ends all three trees. With the Phase 0 journal as the list, the ended trees are one signed transaction entry each, owned by the provider's name with the reason idp_session_inactive, and a gateway replica refuses those trees and neither another tree nor the user.
+
+**Does not show.** The Token Service's log is not shown, and the checks are against a scripted provider.
+
+Tests:
+- `tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees`
+- `tatarus-idp-session::suite::signals::idn_148_a_session_with_a_live_tree_is_checked_every_interval`
+- `tatarus-idp-session::suite::journal::an_ended_session_leaves_one_durable_entry_per_tree_and_the_gateway_refuses_them`
+
+### REV-139: With no IdP session signal a tree is not renewed past the expiry of the last access token presented
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** With neither signal and an access token that expires in 10 minutes, a renewal at 9 minutes is allowed up to the token's expiry and one at 11 minutes is refused.
+
+**Does not show.** As for IDN-149, the ceiling is the library's answer, not a refused request to a Token Service.
+
+Tests:
+- `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
 
 ### KEY-018: Each key in the key manager is usable by exactly one workload identity
 
