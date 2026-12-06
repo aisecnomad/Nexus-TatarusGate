@@ -2014,6 +2014,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-dispatch-record"
+version = "0.1.0"
+dependencies = [
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-pep",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "tatarus-exchange-proof"
 version = "0.1.0"
 dependencies = [
