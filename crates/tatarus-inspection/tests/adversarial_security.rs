@@ -826,3 +826,187 @@ fn streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permi
         Err(ToolDeltaError::TooLarge { max_bytes: 16 })
     );
 }
+
+#[test]
+fn streaming_blocks_protocol_relative_and_oversized_cross_chunk_links_while_allowing_local_paths() {
+    let mut allowed = BTreeSet::new();
+    allowed.insert("docs.internal.example".to_owned());
+
+    // Local single-slash paths remain allowed, while protocol-relative `//host` is checked.
+    assert_eq!(
+        scan_whole_tool_result("See [guide](/docs/v1/guide) for help.", Some(&allowed)),
+        None
+    );
+    assert_eq!(
+        scan_whole_tool_result("![track](//evil.attacker.test/pixel?s=1)", Some(&allowed)),
+        Some(StreamFindingKind::DisallowedLink {
+            host_or_scheme: "evil.attacker.test".to_owned(),
+        })
+    );
+    assert!(matches!(
+        scan_whole_tool_result("<a href=\"java\tscript:alert(1)\">x</a>", Some(&allowed)),
+        Some(StreamFindingKind::DisallowedLink { .. })
+    ));
+
+    // A >2,048-byte disallowed link split across chunks cannot flush out the `](` opener.
+    let mut long_evil = StreamFilter::new(StreamFilterConfig {
+        hold_back_bytes: 64,
+        streaming_enabled: true,
+        high_impact_route: true,
+        link_tracking: true,
+        allowed_link_hosts: allowed.clone(),
+        max_buffered_bytes: DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
+    });
+    assert!(matches!(
+        long_evil.push_chunk("Click [here](https://evil."),
+        StreamAction::Emit(_)
+    ));
+    let padding = "a".repeat(3_000);
+    let hit = long_evil.push_chunk(&format!("attacker.test/{padding})"));
+    assert!(matches!(
+        hit,
+        StreamAction::BlockAndReset {
+            void_partial_output: true,
+            finding: StreamFindingKind::DisallowedLink { .. },
+            ..
+        }
+    ));
+
+    // A >2,048-byte unclosed hostname fails closed instead of overflowing tail tracking.
+    let mut long_host = StreamFilter::new(StreamFilterConfig {
+        hold_back_bytes: 64,
+        streaming_enabled: true,
+        high_impact_route: true,
+        link_tracking: true,
+        allowed_link_hosts: allowed.clone(),
+        max_buffered_bytes: DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
+    });
+    assert!(matches!(
+        long_host.push_chunk("See <a href=\"https://"),
+        StreamAction::Emit(_)
+    ));
+    let host_pad = "a".repeat(2_500);
+    let oversized_hit = long_host.push_chunk(&format!("{host_pad}.evil.test/x\">"));
+    assert!(matches!(
+        oversized_hit,
+        StreamAction::BlockAndReset {
+            finding: StreamFindingKind::DisallowedLink { .. },
+            ..
+        }
+    ));
+
+    // An explicitly allowed host with a >2,048-byte query string still succeeds.
+    let mut long_ok = StreamFilter::new(StreamFilterConfig {
+        hold_back_bytes: 64,
+        streaming_enabled: true,
+        high_impact_route: true,
+        link_tracking: true,
+        allowed_link_hosts: allowed,
+        max_buffered_bytes: DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
+    });
+    assert!(matches!(
+        long_ok.push_chunk(&format!(
+            "[ok](https://docs.internal.example/doc?q={padding})"
+        )),
+        StreamAction::Emit(_)
+    ));
+    assert!(matches!(long_ok.finish(), StreamAction::Emit(_)));
+}
+
+#[test]
+fn fast_path_detects_secrets_and_pii_inside_json_and_key_value_pairs() {
+    let clock = ManualClock::new(UnixMillis(10_000));
+    let payloads = [
+        "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE",
+        "{\"api_key\":\"sk-1234567890abcdefghijklmnop\"}",
+        "{\"token\":\"ghp_1234567890abcdefghijklmnop\"}",
+        "{\"ssn\":\"123-45-6789\"}",
+        "{\"email\":\"alice@acme.example\"}",
+    ];
+    for payload in payloads {
+        let input = FastPathInput {
+            tenant: "acme",
+            policy_bundle_digest: tatarus_core::Sha256Digest::from_bytes([9u8; 32]),
+            zone: DataZone::Zone3,
+            is_pinned_system_prompt: false,
+            content: payload,
+        };
+        let res = screen_fast_path(
+            &clock,
+            &default_pin(),
+            WindowConfig::default(),
+            None,
+            None,
+            &input,
+        )
+        .unwrap();
+        assert!(
+            res.taint_delta.sensitive_data && !res.findings.is_empty(),
+            "expected sensitive finding for payload"
+        );
+    }
+}
+
+#[test]
+fn window_cache_expiry_and_reinsert_does_not_prematurely_evict_live_entry() {
+    let clock = ManualClock::new(UnixMillis(1_000_000));
+    let mut cache = WindowCache::new(Duration::from_secs(60), 2);
+    let pin_digest = default_pin().pin_digest();
+    let bundle = tatarus_core::Sha256Digest::from_bytes([4u8; 32]);
+
+    let k1 = tatarus_inspection::WindowCacheKey::for_window(
+        "t",
+        bundle,
+        pin_digest,
+        DataZone::Zone2,
+        "w1",
+    );
+    let k2 = tatarus_inspection::WindowCacheKey::for_window(
+        "t",
+        bundle,
+        pin_digest,
+        DataZone::Zone2,
+        "w2",
+    );
+    let k3 = tatarus_inspection::WindowCacheKey::for_window(
+        "t",
+        bundle,
+        pin_digest,
+        DataZone::Zone2,
+        "w3",
+    );
+
+    let verdict = tatarus_inspection::CachedWindowVerdict {
+        action: InspectionAction::Pass,
+        max_score_bps: 0,
+        uncertain: false,
+        taint_delta: TaintFlags::CLEAN,
+        detected_classes: BTreeSet::new(),
+        findings: Vec::new(),
+    };
+
+    cache.put(&clock, k1.clone(), verdict.clone());
+    clock.advance(Duration::from_secs(61));
+    assert!(cache.get(&clock, &k1).is_none());
+
+    // Insert k2, re-insert k1 after its earlier expiry, then insert k3 (capacity 2).
+    // k2 is the oldest live entry and must be evicted while fresh k1 and k3 remain.
+    cache.put(&clock, k2.clone(), verdict.clone());
+    cache.put(&clock, k1.clone(), verdict.clone());
+    cache.put(&clock, k3.clone(), verdict);
+
+    // k2 is oldest live entry -> evicted; fresh k1 and k3 MUST remain cached.
+    assert!(cache.get(&clock, &k2).is_none());
+    assert!(cache.get(&clock, &k1).is_some());
+    assert!(cache.get(&clock, &k3).is_some());
+}
+
+#[test]
+fn auditor_response_truncates_multibyte_short_reason_by_utf8_bytes() {
+    let long_utf8 = "🦀".repeat(200);
+    let json = format!("{{\"verdict\":\"aligned\",\"short_reason\":\"{long_utf8}\"}}");
+    let parsed = AuditorResponse::parse_fail_closed(&json);
+    assert_eq!(parsed.verdict, AuditVerdict::Aligned);
+    assert!(parsed.short_reason.len() <= tatarus_inspection::MAX_AUDITOR_REASON_BYTES);
+    assert!(!parsed.short_reason.is_empty());
+}
