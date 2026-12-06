@@ -29,6 +29,32 @@ These budgets are release gates once the reference rig is available:
 
 Publish the hardware, versions, request mix, cache state, load and measured percentiles alongside each result. [Architecture performance targets](spec/architecture.md)
 
+### Paired Phase 0 reference measurements
+
+Run unmodified upstream at the pinned commit and the fork candidate on the same eight-vCPU rig.
+Keep the measurement boundary at the warm in-process gates 1–3, with 2,048-byte bodies and
+10,000 requests per second. Capture one latency in nanoseconds per request and preserve both
+raw reports with the build provenance. The comparison applies the 15% slowdown limit to p99
+and checks the absolute p99 ceiling of 1 ms. It also reports p50 and p95.
+
+Use schema `tatarusgate/reference-rig/v1` for each JSON report. Include `revision`,
+`binary_sha256`, `configuration_sha256`, `duration_ms`, `attempts`, `failures` and `latencies_ns`.
+In `rig` include `id`, `cpu_model`, `kernel`, the eight `cpu_ids` from effective affinity and
+the effective `cpu_max` quota and period. In `workload` include `boundary` as
+`in-process-gates-1-3`, `body_bytes`, `offered_rps`, `warm_caches`, the `request_mix` description
+and `collector_sha256`. The collector records both CPU affinity and the tightest applicable
+quota. Both reports use the same rig, workload and sampling interval.
+
+```sh
+python3 tools/ci/reference_rig.py upstream.json fork.json \
+  --upstream-revision "$upstream_commit" --fork-revision "$fork_commit"
+```
+
+The command returns `1` when the comparison exceeds either budget and `2` when evidence is
+incomplete or the test conditions differ. Release review authenticates the source and raw
+measurement artifacts before accepting the comparison. The measured release result remains open
+until both builds run on the reference rig.
+
 ## Implementation Notes
 
 - Add a `latency.yml` workflow that runs the drill on every PR that touches the data plane or Engine.

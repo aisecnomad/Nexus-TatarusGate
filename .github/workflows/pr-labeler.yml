@@ -1,23 +1,74 @@
-# Automatically labels new and updated pull requests from base-branch rules
-# without checking out untrusted PR head code or granting issues:write.
+# Reconcile from the default branch, including forks and PRs with merge conflicts.
 name: Pull Request Labeler
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open PR number (0 to reconcile all)
+        required: false
+        type: number
+        default: 0
 
 permissions:
   contents: read
 
+concurrency:
+  group: pr-labeler
+  cancel-in-progress: false
+
 jobs:
   labeler:
-    name: Label pull request
+    name: Label open pull requests
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     permissions:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+      # Fetch only the pinned labeler's distribution. The working directory
+      # contains no PR code, artifacts, or PR-supplied configuration.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sync-labels: false
+          repository: actions/labeler
+          ref: bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+          persist-credentials: false
+          path: labeler
+          sparse-checkout: |
+            dist
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Apply trusted rules to current PR metadata
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr || 0 }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          rules="$RUNNER_TEMP/label-rules.yml"
+          gh api --method GET "$api/contents/.github/labeler.yml" -f "ref=$GITHUB_SHA" --jq '.content' |
+            base64 --decode > "$rules"
+          if [[ "$PR_NUMBER" == 0 ]]; then
+            gh api --paginate --method GET "$api/pulls" -f state=open -F per_page=100 --jq '.[]'
+          else
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+            gh api "$api/pulls/$PR_NUMBER" | jq -e 'select(.state == "open")'
+          fi | jq -c '{pull_request: {number, head: {ref: .head.ref}, base: {ref: .base.ref}}}' > "$RUNNER_TEMP/open-prs.jsonl"
+
+          # Labeler reads branch predicates from the event and changed files by
+          # PR number. Give each invocation only those GitHub-issued fields.
+          status=0
+          while IFS= read -r metadata; do
+            printf '%s\n' "$metadata" > "$RUNNER_TEMP/label-event.json"
+            env GITHUB_EVENT_PATH="$RUNNER_TEMP/label-event.json" \
+              "INPUT_REPO-TOKEN=$GH_TOKEN" "INPUT_CONFIGURATION-PATH=$rules" \
+              INPUT_SYNC-LABELS=false INPUT_DOT=true \
+              node labeler/dist/index.js || status=1
+          done < "$RUNNER_TEMP/open-prs.jsonl"
+          exit "$status"
