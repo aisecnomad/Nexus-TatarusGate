@@ -36,18 +36,20 @@ components:
     - tatarus-trust
     - tatarus-crypto
     - tatarus-net
+    - tatarus-exchange-proof
+    - tatarus-postgres-replay
     - tatarus-idp-session
+    - tatarus-federation
     elsewhere:
     - branch: claude/zealous-bardeen-biriqv
       crates:
       - tatarus-token
-    - branch: claude/zealous-bardeen-phase1
-      crates:
-      - tatarus-token
-    note: 'Signed statements, JWS and mutual TLS exist, and the session rules of the second and third
-      identity-provider signals (tatarus-idp-session, ADR 0024: the session check, the expiry rule and
-      the private_key_jwt client assertion, as a library with ports). Delegation tokens, the exchange
-      and the mint are on the other branches and not on this one.'
+    note: >-
+      ADR 0001 places the Token Service in Rust. Includes the SVID exchange-proof library
+      (tatarus-exchange-proof), synchronous PostgreSQL replay store (tatarus-postgres-replay),
+      IdP session check and expiry rules (tatarus-idp-session, ADR 0024), and Entra/Okta/Keycloak/AWS
+      STS/GCP STS federation adapters (tatarus-federation). The production mint endpoint awaits the
+      exchange kernel (held under V25).
   approval-verifier:
     level: primitives
     crates:

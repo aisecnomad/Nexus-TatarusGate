@@ -1209,6 +1209,26 @@ evidence:
   not_shown: 'Cluster deployment, policy delivery from the controller, or continuous kill timing at a gateway.
 
     '
+- requirement: RMP-032
+  covers: partial
+  tests:
+  - tatarus-federation::federation_matrix::six_cell_matrix_two_legged_and_three_legged_across_keycloak_entra_and_okta
+  shows: 'Every cell of the 6-cell Phase 1 matrix (`{TwoLegged, ThreeLegged}` x `{Keycloak, Entra, Okta}`) verifies pinned ES256/EdDSA JWS assertions with strict `tatarus-canon` JSON parsing, enforces flow discrimination (rejecting cross-flow replay between 2-legged and 3-legged credentials), and produces tenant-bound `ExchangeBootstrap` outputs.
+
+    '
+  not_shown: 'Live OIDC network runs against deployed Keycloak, Microsoft Entra ID, and Okta tenants and end-to-end Token Service delegation-token minting.
+
+    '
+- requirement: RMP-034
+  covers: partial
+  tests:
+  - tatarus-federation::federation_matrix::cloud_sts_adapters_bootstrap_exchange_and_reject_rogue_account_tenant_or_expired_credentials
+  shows: 'With each adapter enabled in `FederationRouter` (Entra ID, Okta/Ping, AWS STS, Google Cloud STS), verified federated credentials bootstrap a tenant-scoped token exchange while rogue accounts, wrong Entra tenants, sibling/traversal GCP workload pool prefixes, rogue signing keys, future `nbf`, expired credentials, duplicate JSON claim keys, and cross-tenant requests fail closed.
+
+    '
+  not_shown: 'Live AWS STS SigV4 `GetCallerIdentity` / Google Cloud STS network calls and live Token Service mint wiring.
+
+    '
 - requirement: RMP-035
   covers: partial
   tests:

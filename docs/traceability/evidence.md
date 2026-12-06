@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 111 of 3,889 requirements have an entry (100 of 2,757 security-critical): 1 full and 110 partial, over 254 named tests.
+Branch `claude/confident-mayer-zdjd86`. 113 of 3,889 requirements have an entry (102 of 2,757 security-critical): 1 full and 112 partial, over 256 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 111 of 3,889 requirements have an entry 
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 12 |
+| Roadmap | RMP | 171 | 0 | 14 |
 
 ## The entries
 
@@ -1417,6 +1417,28 @@ Tests:
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 - `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
 - `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
+
+### RMP-032: Phase 1 tests two-legged and three-legged flows against Keycloak, Entra and Okta
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** Every cell of the 6-cell Phase 1 matrix (`{TwoLegged, ThreeLegged}` x `{Keycloak, Entra, Okta}`) verifies pinned ES256/EdDSA JWS assertions with strict `tatarus-canon` JSON parsing, enforces flow discrimination (rejecting cross-flow replay between 2-legged and 3-legged credentials), and produces tenant-bound `ExchangeBootstrap` outputs.
+
+**Does not show.** Live OIDC network runs against deployed Keycloak, Microsoft Entra ID, and Okta tenants and end-to-end Token Service delegation-token minting.
+
+Tests:
+- `tatarus-federation::federation_matrix::six_cell_matrix_two_legged_and_three_legged_across_keycloak_entra_and_okta`
+
+### RMP-034: Phase 1 delivers the Entra, Okta and cloud STS adapters
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** With each adapter enabled in `FederationRouter` (Entra ID, Okta/Ping, AWS STS, Google Cloud STS), verified federated credentials bootstrap a tenant-scoped token exchange while rogue accounts, wrong Entra tenants, sibling/traversal GCP workload pool prefixes, rogue signing keys, future `nbf`, expired credentials, duplicate JSON claim keys, and cross-tenant requests fail closed.
+
+**Does not show.** Live AWS STS SigV4 `GetCallerIdentity` / Google Cloud STS network calls and live Token Service mint wiring.
+
+Tests:
+- `tatarus-federation::federation_matrix::cloud_sts_adapters_bootstrap_exchange_and_reject_rogue_account_tenant_or_expired_credentials`
 
 ### RMP-035: Phase 1 delivers the Receipt WAL with dispatch intents and outcomes
 
