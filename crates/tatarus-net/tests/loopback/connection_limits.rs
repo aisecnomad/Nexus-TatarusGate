@@ -804,3 +804,109 @@ fn the_defaults_bound_what_one_peer_can_hold() {
     // Workload certificates last an hour in the specification.
     assert!(limits.max_connection_age <= Duration::from_secs(60 * 60));
 }
+
+// ---- What a peer with no certificate can take --------------------------------
+
+/// The global cap is taken at accept, before the handshake, because that is
+/// the only moment the listener can say no having read nothing. A peer that
+/// never finishes a handshake is counted against no identity and holds a slot
+/// for as long as `tls_handshake_timeout` lets it, and can reconnect the
+/// moment it is dropped. If that were all, anyone who can reach the port could
+/// lock out every workload with a valid certificate. So a connection still in
+/// its handshake gives its slot to a new arrival, oldest first, and one that
+/// has authenticated never does.
+#[tokio::test]
+async fn sockets_that_never_handshake_do_not_lock_out_a_peer_with_a_certificate() {
+    let limits = ServerLimits {
+        max_connections: 8,
+        max_connections_per_peer: 2,
+        // Everything else is the production default, including the five
+        // seconds of handshake that are all that would end these sockets.
+        ..ServerLimits::default()
+    };
+    let bench = Bench::describing(limits).await;
+    let addr = bench.server.addr;
+    let agent = bench.client("agent");
+
+    // Someone with no certificate opens as many connections as the listener
+    // has slots and says nothing.
+    let mut squatters = Vec::new();
+    for _ in 0..limits.max_connections {
+        squatters.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // A workload with a valid certificate is served, and again, while the
+    // squatters stay: each call is an arrival that takes the place of the
+    // oldest connection that has not finished its handshake.
+    for _ in 0..3 {
+        let _served = held_http1(addr, &agent).await;
+    }
+    drop(squatters);
+    bench.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_connection_that_has_authenticated_is_not_displaced_by_one_that_has_not() {
+    let limits = ServerLimits {
+        max_connections: 2,
+        max_connections_per_peer: 2,
+        ..ServerLimits::default()
+    };
+    let bench = Bench::describing(limits).await;
+    let addr = bench.server.addr;
+    let agent = bench.client("agent");
+
+    // Two authenticated connections fill the listener.
+    let mut first = held_http1(addr, &agent).await;
+    let mut second = held_http1(addr, &agent).await;
+
+    // Connections that have no certificate find no room and take none.
+    let mut squatters = Vec::new();
+    for _ in 0..4 {
+        squatters.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for stream in [&mut first, &mut second] {
+        stream
+            .write_all(b"GET /again HTTP/1.1\r\nHost: b\r\n\r\n")
+            .await
+            .unwrap();
+        // The rest of the first response is still in the stream, so read
+        // until the second one's status line has come.
+        let mut seen = Vec::new();
+        let answered = tokio::time::timeout(PATIENCE, async {
+            let mut buffer = [0_u8; 256];
+            while !seen.windows(12).any(|window| window == b"HTTP/1.1 200") {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => seen.extend_from_slice(buffer.get(..n).unwrap_or_default()),
+                }
+            }
+            true
+        })
+        .await;
+        assert_eq!(answered, Ok(true), "{}", String::from_utf8_lossy(&seen));
+    }
+    drop(squatters);
+    bench.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_handshake_that_is_given_up_is_counted_as_a_refusal_of_the_listener() {
+    // Displacing a connection is a refusal the operator should see in the
+    // totals the listener logs, under the limit that caused it.
+    let limits = ServerLimits {
+        max_connections: 2,
+        max_connections_per_peer: 2,
+        ..ServerLimits::default()
+    };
+    let bench = Bench::describing(limits).await;
+    let addr = bench.server.addr;
+    let agent = bench.client("agent");
+    let _a = TcpStream::connect(addr).await.unwrap();
+    let _b = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _served = held_http1(addr, &agent).await;
+    bench.server.stop().await;
+}

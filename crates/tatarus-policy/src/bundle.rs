@@ -53,6 +53,19 @@ pub const MAX_POLICIES: usize = 4_096;
 /// limit bounds stack use on the decision path.
 pub const MAX_POLICY_DEPTH: usize = 128;
 
+/// The most elements a bundle may spell out between its commas: the members
+/// of every set and record literal and the arguments of every call, counted
+/// as the commas outside strings and comments.
+///
+/// The byte limit does not bound the work a bundle costs. A policy that holds
+/// one set literal of half a million elements fits in a megabyte, takes nine
+/// seconds and nearly a gigabyte to read, stays resident, and is walked again
+/// by every decision, and none of the lints finds anything wrong with it. A
+/// bundle's real size is in how many things it names. 16,384 is four for every
+/// policy the bundle may hold and a hundred times what a rule that lists the
+/// tools it covers needs.
+pub const MAX_BUNDLE_ELEMENTS: usize = 16_384;
+
 /// The annotation value that turns a forbid into an approval rule.
 const EFFECT_REQUIRE_APPROVAL: &str = "require_approval";
 
@@ -171,6 +184,16 @@ pub enum FindingKind {
         /// The size that was found.
         bytes: usize,
         /// The largest size accepted.
+        max: usize,
+    },
+    /// The text spells out more elements (set and record members, call
+    /// arguments) than [`MAX_BUNDLE_ELEMENTS`]. It is refused before it is
+    /// parsed.
+    #[error("policy text spells out {count} elements; the limit is {max}")]
+    TooWide {
+        /// The number that was found.
+        count: usize,
+        /// The largest number accepted.
         max: usize,
     },
     /// The text is not Cedar, or an expression is nested deeper than
@@ -357,6 +380,7 @@ impl FindingKind {
             | Self::TooLarge { .. }
             | Self::DoesNotParse(_)
             | Self::TooManyPolicies { .. }
+            | Self::TooWide { .. }
             | Self::TemplateNotSupported
             | Self::MissingId
             | Self::InvalidId
@@ -746,6 +770,45 @@ impl Analysis {
     }
 }
 
+/// How many commas the text has outside string literals and `//` comments:
+/// one per element after the first of every set, record and argument list.
+///
+/// This reads bytes and builds nothing, so what it costs is the length of the
+/// text, which is already bounded. It is made to be run before the text is
+/// parsed. A text that is not Cedar may count as anything; the parser refuses
+/// it afterwards.
+fn count_elements(text: &str) -> usize {
+    let mut count = 0_usize;
+    let mut bytes = text.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b',' => count = count.saturating_add(1),
+            b'"' => {
+                // A string runs to its closing quote; a backslash makes the
+                // next byte part of it.
+                while let Some(inner) = bytes.next() {
+                    match inner {
+                        b'\\' => {
+                            bytes.next();
+                        }
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            b'/' if bytes.peek() == Some(&b'/') => {
+                for inner in bytes.by_ref() {
+                    if inner == b'\n' {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
 fn analyze(owner: &BundleOwner, source: &BundleSource<'_>) -> Analysis {
     // `platform` is the owner segment of every floor rule. A team of that
     // name could write rules whose identifiers pass for the floor's.
@@ -765,6 +828,13 @@ fn analyze(owner: &BundleOwner, source: &BundleSource<'_>) -> Analysis {
         return Analysis::stopped(FindingKind::TooLarge {
             bytes: source.policies.len(),
             max: MAX_BUNDLE_BYTES,
+        });
+    }
+    let elements = count_elements(source.policies);
+    if elements > MAX_BUNDLE_ELEMENTS {
+        return Analysis::stopped(FindingKind::TooWide {
+            count: elements,
+            max: MAX_BUNDLE_ELEMENTS,
         });
     }
     let parsed = match PolicySet::from_str_with_depth_limit(source.policies, MAX_POLICY_DEPTH) {
@@ -2264,6 +2334,54 @@ mod tests {
             matches!(kinds.as_slice(), [FindingKind::DoesNotParse(_)]),
             "{kinds:?}"
         );
+    }
+
+    #[test]
+    fn a_policy_with_a_very_wide_literal_is_refused_before_it_is_parsed() {
+        // Review finding: one forbid with a set literal of half a million
+        // elements fits the byte limit, took nine seconds and 900 MiB to
+        // lint, and every lint accepted it.
+        let wide = |n: usize| {
+            format!(
+                "@id(\"wide\") forbid (principal, action, resource) when {{ [{}1].contains(2) }};",
+                "1,".repeat(n)
+            )
+        };
+        let kinds = lint_team(&wide(500_000));
+        assert_eq!(
+            kinds,
+            [FindingKind::TooWide {
+                // The two commas of the head `(principal, action, resource)`
+                // are elements too.
+                count: 500_002,
+                max: MAX_BUNDLE_ELEMENTS
+            }]
+        );
+        // The limit is on the count, to the element.
+        let head = 2;
+        assert!(!matches!(
+            lint_team(&wide(MAX_BUNDLE_ELEMENTS - head)).as_slice(),
+            [FindingKind::TooWide { .. }]
+        ));
+        assert!(matches!(
+            lint_team(&wide(MAX_BUNDLE_ELEMENTS - head + 1)).as_slice(),
+            [FindingKind::TooWide { .. }]
+        ));
+    }
+
+    #[test]
+    fn commas_in_strings_and_comments_are_not_elements() {
+        let many = ",".repeat(MAX_BUNDLE_ELEMENTS + 100);
+        let text = format!(
+            "// {many}\n@id(\"quiet\") forbid (principal, action, resource) when {{ context.note == \"{many}\" || context.escaped == \"\\\" {many}\" }};"
+        );
+        // Only the two commas of `(principal, action, resource)` count.
+        assert_eq!(count_elements(&text), 2);
+        assert_eq!(count_elements("[1,2,3]"), 2);
+        assert_eq!(count_elements("a, \"b,c\", d // e, f\n, g"), 3);
+        assert_eq!(count_elements("\"unterminated, ,"), 0);
+        // The escaped quote does not end the string.
+        assert_eq!(count_elements(r#""a\", b" , c"#), 1);
     }
 
     #[test]

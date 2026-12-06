@@ -45,7 +45,12 @@ pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
 /// The most records [`WalStore::read_after`] returns in one page.
 pub const MAX_PAGE_RECORDS: usize = 500;
 
-const ENTRY_LIMITS: Limits = Limits::new(MAX_ENTRY_BYTES, 8, 1024);
+/// The most JSON values (and object members) an entry may hold. A reader of
+/// pages sizes its budget from this, so that nothing the store admits can
+/// make a page unreadable.
+pub(crate) const MAX_ENTRY_NODES: usize = 1024;
+
+const ENTRY_LIMITS: Limits = Limits::new(MAX_ENTRY_BYTES, 8, MAX_ENTRY_NODES);
 
 /// What the store writes for one record.
 #[derive(Serialize, Deserialize)]

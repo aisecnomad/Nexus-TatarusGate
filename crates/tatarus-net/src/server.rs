@@ -1,7 +1,7 @@
 //! The HTTP server every service runs: mutual TLS in front, HTTP/1.1 or
 //! HTTP/2 behind it, and a limit on everything a peer controls.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::future::Future;
@@ -23,7 +23,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulConnection;
 use tatarus_core::{PodUid, SpiffeId};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -74,7 +74,10 @@ pub type ResponseBody<B> = Either<B, Full<Bytes>>;
 /// valid one can open connections and keep them alive with HTTP/2 pings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerLimits {
-    /// How long a peer has to finish the TLS handshake.
+    /// How long a peer has to finish the TLS handshake. A connection that is
+    /// still in its handshake when the listener is full gives its place to a
+    /// new arrival, oldest first, so this is the longest a peer with no
+    /// certificate can hold a place that nobody else wants.
     pub tls_handshake_timeout: Duration,
     /// How long an HTTP/1.1 peer has to send a complete request head.
     pub header_read_timeout: Duration,
@@ -82,8 +85,10 @@ pub struct ServerLimits {
     /// in HTTP/1.1, the header list in HTTP/2.
     pub max_header_bytes: usize,
     /// How many connections are served at once, over all peers. A connection
-    /// beyond this is closed as soon as it is accepted, before any
-    /// handshake.
+    /// beyond this is closed as soon as it is accepted, before any handshake,
+    /// unless a connection that has not finished its handshake can give up
+    /// its place: the oldest such one does, and the new one takes it. A
+    /// connection that has authenticated is never displaced.
     pub max_connections: usize,
     /// How many connections one peer may hold at once.
     ///
@@ -183,6 +188,8 @@ pub(crate) enum Refusal {
     Handshake,
     /// The TLS handshake did not finish in time.
     HandshakeTimeout,
+    /// A connection still in its handshake gave its place to a newer one.
+    HandshakeDisplaced,
     /// A local peer is not the user the listener admits.
     PeerNotPermitted,
     /// The kernel would not say who a local peer is.
@@ -205,6 +212,7 @@ pub(crate) struct Refusals {
     peer_limit: AtomicU64,
     handshake: AtomicU64,
     handshake_timeout: AtomicU64,
+    handshake_displaced: AtomicU64,
     peer_not_permitted: AtomicU64,
     peer_unreadable: AtomicU64,
 }
@@ -218,6 +226,7 @@ impl Refusals {
             peer_limit: AtomicU64::new(0),
             handshake: AtomicU64::new(0),
             handshake_timeout: AtomicU64::new(0),
+            handshake_displaced: AtomicU64::new(0),
             peer_not_permitted: AtomicU64::new(0),
             peer_unreadable: AtomicU64::new(0),
         }
@@ -229,6 +238,7 @@ impl Refusals {
             Refusal::PeerLimit => &self.peer_limit,
             Refusal::Handshake => &self.handshake,
             Refusal::HandshakeTimeout => &self.handshake_timeout,
+            Refusal::HandshakeDisplaced => &self.handshake_displaced,
             Refusal::PeerNotPermitted => &self.peer_not_permitted,
             Refusal::PeerUnreadable => &self.peer_unreadable,
         }
@@ -266,6 +276,7 @@ impl Refusals {
         let peer_limit = self.peer_limit.swap(0, Ordering::Relaxed);
         let handshake = self.handshake.swap(0, Ordering::Relaxed);
         let handshake_timeout = self.handshake_timeout.swap(0, Ordering::Relaxed);
+        let handshake_displaced = self.handshake_displaced.swap(0, Ordering::Relaxed);
         let peer_not_permitted = self.peer_not_permitted.swap(0, Ordering::Relaxed);
         let peer_unreadable = self.peer_unreadable.swap(0, Ordering::Relaxed);
         if [
@@ -273,6 +284,7 @@ impl Refusals {
             peer_limit,
             handshake,
             handshake_timeout,
+            handshake_displaced,
             peer_not_permitted,
             peer_unreadable,
         ]
@@ -286,6 +298,7 @@ impl Refusals {
             peer_limit,
             handshake_failed = handshake,
             handshake_timed_out = handshake_timeout,
+            handshake_displaced,
             local_peer_not_permitted = peer_not_permitted,
             local_peer_unreadable = peer_unreadable,
             "connections were refused since the last report"
@@ -390,10 +403,86 @@ impl Drop for PeerSlot {
 /// The set of connections a listener is serving.
 pub(crate) struct Connections {
     permits: Arc<Semaphore>,
+    handshakes: Arc<Handshakes>,
     peers: Arc<PeerLimiter>,
     refusals: Arc<Refusals>,
     shutdown: watch::Sender<()>,
     tasks: JoinSet<()>,
+}
+
+/// How long an arrival waits for the place of a connection it has displaced.
+/// The connection gives it up as soon as it next runs, so this is long enough
+/// for a busy runtime and short enough that the accept loop is never held.
+const DISPLACEMENT_WAIT: Duration = Duration::from_millis(100);
+
+/// The connections that have been accepted and have not finished their TLS
+/// handshake, oldest first.
+///
+/// A place in the listener is taken when a connection is accepted, before
+/// anything is known about it. A peer with no certificate would hold one for
+/// as long as `tls_handshake_timeout` and could take every place by
+/// reconnecting as fast as it is dropped, which locks out the workloads that
+/// have one. So when the listener is full, the oldest connection that has not
+/// finished its handshake is told to give up its place. A connection that has
+/// authenticated is no longer in this list and is never displaced.
+#[derive(Default)]
+struct Handshakes {
+    next: AtomicU64,
+    waiting: Mutex<BTreeMap<u64, oneshot::Sender<()>>>,
+}
+
+impl Handshakes {
+    /// Records a new connection as one that is in its handshake.
+    fn enter(self: &Arc<Self>) -> Handshaking {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (give_up, displaced) = oneshot::channel();
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, give_up);
+        Handshaking {
+            ticket: HandshakeTicket {
+                id,
+                handshakes: self.clone(),
+            },
+            displaced,
+        }
+    }
+
+    /// Tells the oldest connection in its handshake to give up its place.
+    /// Returns whether there was one.
+    fn displace_oldest(&self) -> bool {
+        let oldest = {
+            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            waiting.pop_first()
+        };
+        // A connection that finished its handshake in the meantime has
+        // dropped its receiver; its place is taken the way any other is.
+        oldest.is_some_and(|(_, give_up)| give_up.send(()).is_ok())
+    }
+}
+
+/// A connection's entry in [`Handshakes`], removed when it is dropped.
+pub(crate) struct HandshakeTicket {
+    id: u64,
+    handshakes: Arc<Handshakes>,
+}
+
+impl Drop for HandshakeTicket {
+    fn drop(&mut self) {
+        self.handshakes
+            .waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+/// What a connection in its handshake holds: its entry in the list, and the
+/// signal that tells it to give up its place.
+pub(crate) struct Handshaking {
+    ticket: HandshakeTicket,
+    displaced: oneshot::Receiver<()>,
 }
 
 /// The right to serve one connection.
@@ -414,6 +503,7 @@ impl Connections {
             permits: Arc::new(Semaphore::new(
                 limits.max_connections.min(Semaphore::MAX_PERMITS),
             )),
+            handshakes: Arc::new(Handshakes::default()),
             peers: PeerLimiter::new(limits.max_connections_per_peer),
             refusals: Arc::new(Refusals::new()),
             shutdown: watch::channel(()).0,
@@ -435,6 +525,39 @@ impl Connections {
             peers: self.peers.clone(),
             refusals: self.refusals.clone(),
         })
+    }
+
+    /// A slot for a connection that has not yet handshaken. When the
+    /// listener is full the oldest connection that has not finished its
+    /// handshake is displaced and its place is taken; when every place is held
+    /// by a connection that has authenticated, the new one is refused as
+    /// [`Connections::admit`] refuses it.
+    pub(crate) async fn admit_before_handshake(&self) -> Option<(Admission, Handshaking)> {
+        let permit = match self.permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if !self.handshakes.displace_oldest() {
+                    self.refusals.note(Refusal::ConnectionLimit);
+                    return None;
+                }
+                self.refusals.note(Refusal::HandshakeDisplaced);
+                let freed = self.permits.clone().acquire_owned();
+                match tokio::time::timeout(DISPLACEMENT_WAIT, freed).await {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) | Err(_) => {
+                        self.refusals.note(Refusal::ConnectionLimit);
+                        return None;
+                    }
+                }
+            }
+        };
+        let admission = Admission {
+            permit,
+            shutdown: self.shutdown.subscribe(),
+            peers: self.peers.clone(),
+            refusals: self.refusals.clone(),
+        };
+        Some((admission, self.handshakes.enter()))
     }
 
     /// Counts a connection the caller turned away before it asked for a slot.
@@ -464,6 +587,7 @@ impl Connections {
     pub(crate) async fn drain(self, grace: Duration) -> ShutdownReport {
         let Self {
             permits: _,
+            handshakes: _,
             peers: _,
             refusals,
             shutdown,
@@ -873,7 +997,10 @@ fn http2_builder(limits: &ServerLimits) -> http2::Builder<TokioExecutor> {
 /// Two caps are enforced before any handler runs: `max_connections` as soon
 /// as a connection is accepted, and `max_connections_per_peer` by SPIFFE ID
 /// as soon as the handshake has said who the peer is. A slot is released
-/// whichever way the connection ends.
+/// whichever way the connection ends. When the listener is full, a connection
+/// that has not finished its handshake gives its slot to a new arrival
+/// (oldest first), so that peers with no certificate cannot keep out the ones
+/// that have one; a connection that has authenticated is never displaced.
 ///
 /// Authentication is not a one-time event. A request is handed to the handler
 /// only while this listener's own certificate and the one the peer proved are
@@ -934,7 +1061,9 @@ where
                 Ok((tcp, remote)) => {
                     // A refusal is counted inside `admit` and the connection
                     // is dropped here: nothing is read, written or logged.
-                    let Some(admission) = connections.admit() else {
+                    let Some((admission, handshaking)) =
+                        connections.admit_before_handshake().await
+                    else {
                         continue;
                     };
                     connections.spawn(connection(
@@ -944,6 +1073,7 @@ where
                         limits,
                         handler.clone(),
                         admission,
+                        handshaking,
                     ));
                 }
                 Err(error) => {
@@ -994,6 +1124,7 @@ async fn connection<H, Fut, B>(
     limits: ServerLimits,
     handler: H,
     admission: Admission,
+    handshaking: Handshaking,
 ) where
     H: Fn(Request<Incoming>, Arc<PeerIdentity>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response<B>> + Send + 'static,
@@ -1014,7 +1145,24 @@ async fn connection<H, Fut, B>(
 
     // The bundle in force before the handshake: see `Vouching`.
     let trust = tls.trust_bundle_digest();
-    let handshake = tokio::time::timeout(limits.tls_handshake_timeout, tls.accept(tcp)).await;
+    let Handshaking { ticket, displaced } = handshaking;
+    let handshake = tokio::select! {
+        biased;
+        () = async {
+            // A dropped sender is not a displacement: it means the entry went
+            // some other way, and the handshake carries on.
+            if displaced.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            tracing::debug!(%remote, "handshake given up for a newer connection");
+            return;
+        }
+        result = tokio::time::timeout(limits.tls_handshake_timeout, tls.accept(tcp)) => result,
+    };
+    // From here the peer is judged by what it proved, not by how long it has
+    // been waiting, and it is no longer there for a newer arrival to displace.
+    drop(ticket);
     let (stream, peer) = match handshake {
         Ok(Ok(accepted)) => accepted,
         Ok(Err(error)) => {

@@ -21,6 +21,41 @@ const FORWARDED_PREFIX: &str = "x-forwarded-";
 /// that a later hop would take for the gateway's.
 const TATARUS_PREFIX: &str = "x-tatarus-";
 
+/// Prefixes of the families of headers that authenticating proxies, ingress
+/// controllers, meshes and cloud front doors use to tell an upstream who the
+/// caller is. Each is a family of identity claims and nothing else, so a
+/// prefix is safe to remove where a broader one (`x-amzn-`, `x-goog-`, `x-ms-`)
+/// would take headers a backend needs.
+const IDENTITY_PREFIXES: &[&str] = &[
+    // Kubernetes request-header authentication, Grafana's auth proxy.
+    "x-remote-",
+    // Authelia, nginx `auth_request`, CGI `REMOTE_USER`.
+    "remote-",
+    // oauth2-proxy.
+    "x-auth-request-",
+    // nginx and ingress-nginx client-certificate verification results.
+    "x-ssl-client-",
+    "ssl-client-",
+    // AWS application load balancer mutual TLS and OIDC.
+    "x-amzn-mtls-",
+    "x-amzn-oidc-",
+    // Google Cloud IAP.
+    "x-goog-authenticated-",
+    "x-goog-iap-",
+    // Azure App Service authentication.
+    "x-ms-client-principal",
+    // Cloudflare Access.
+    "cf-access-",
+    // Pomerium and authentik.
+    "x-pomerium-",
+    "x-authentik-",
+    // Kong consumer and credential headers.
+    "x-consumer-",
+    "x-credential-",
+    // Tailscale serve.
+    "tailscale-user-",
+];
+
 /// Headers removed by exact name: the standard forwarding header, and the
 /// headers common proxies and CDNs use to pass on a client address or a
 /// client certificate.
@@ -38,6 +73,12 @@ const EXACT_NAMES: &[&str] = &[
     "x-client-cert",
     "x-ssl-client-cert",
     "ssl-client-cert",
+    // Linkerd: the mutual-TLS identity of the caller.
+    "l5d-client-id",
+    // Kong.
+    "x-authenticated-userid",
+    "x-authenticated-scope",
+    "x-anonymous-consumer",
 ];
 
 /// Whether a header is removed, given the product headers the caller keeps.
@@ -61,15 +102,22 @@ fn is_untrusted(name: &HeaderName, keep: &[HeaderName]) -> bool {
         // kept header is a different name and is not kept.
         return !keep.contains(name);
     }
-    text.starts_with(FORWARDED_PREFIX) || EXACT_NAMES.contains(&text)
+    text.starts_with(FORWARDED_PREFIX)
+        || IDENTITY_PREFIXES
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+        || EXACT_NAMES.contains(&text)
 }
 
 /// Removes caller-supplied identity and forwarding headers from a request and
 /// returns how many header names were removed.
 ///
 /// Removed are `Forwarded`, every `X-Forwarded-*`, `X-Real-IP`, the other
-/// client-address and client-certificate headers listed in this module, and
-/// every `X-Tatarus-*` header that is not in `keep`.
+/// client-address and client-certificate headers listed in this module, the
+/// identity headers of the common authenticating proxies (`X-Remote-User`,
+/// `X-Auth-Request-*`, `X-Amzn-Oidc-*`, `Cf-Access-*` and the rest of
+/// `IDENTITY_PREFIXES`), and every `X-Tatarus-*` header that is not in
+/// `keep`.
 ///
 /// `keep` is the per-call allowlist of product headers the receiving route
 /// reads from its caller, for example the approval ticket header on a retry.
@@ -109,6 +157,84 @@ mod tests {
             );
         }
         headers
+    }
+
+    /// Names that widely deployed software reads as "the authenticated
+    /// caller", from the review of this crate (LIFE-015).
+    const IDENTITY_CLAIMS: &[&str] = &[
+        "x-remote-user",
+        "x-remote-group",
+        "x-remote-extra-scopes",
+        "remote-user",
+        "remote-groups",
+        "remote-email",
+        "x-auth-request-user",
+        "x-auth-request-email",
+        "x-auth-request-groups",
+        "x-ssl-client-dn",
+        "x-ssl-client-verify",
+        "ssl-client-verify",
+        "ssl-client-subject-dn",
+        "l5d-client-id",
+        "x-amzn-mtls-clientcert",
+        "x-amzn-mtls-clientcert-subject",
+        "x-amzn-oidc-identity",
+        "x-goog-authenticated-user-email",
+        "x-goog-iap-jwt-assertion",
+        "x-ms-client-principal",
+        "x-ms-client-principal-name",
+        "cf-access-authenticated-user-email",
+        "x-authenticated-userid",
+        "x-consumer-username",
+        "tailscale-user-login",
+        "x-pomerium-claim-email",
+        "x-authentik-username",
+    ];
+
+    #[test]
+    fn the_identity_headers_of_common_proxies_are_removed() {
+        let mut headers = map(IDENTITY_CLAIMS);
+        assert_eq!(
+            strip_untrusted_headers(&mut headers, &[]),
+            IDENTITY_CLAIMS.len()
+        );
+        assert!(headers.is_empty(), "{headers:?}");
+        // Also in the underscore spelling that CGI-style gateways fold.
+        let underscored: Vec<String> = IDENTITY_CLAIMS
+            .iter()
+            .map(|n| n.replace('-', "_"))
+            .collect();
+        let mut headers = HeaderMap::new();
+        for name in &underscored {
+            headers.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_static("admin"),
+            );
+        }
+        strip_untrusted_headers(&mut headers, &[]);
+        assert!(headers.is_empty(), "{headers:?}");
+    }
+
+    #[test]
+    fn headers_a_backend_needs_are_not_taken_with_them() {
+        let kept = [
+            "authorization",
+            "content-type",
+            "accept",
+            "traceparent",
+            "tracestate",
+            "x-request-id",
+            "x-amzn-trace-id",
+            "x-goog-api-key",
+            "x-ms-blob-type",
+            "x-ms-version",
+            "l5d-dst-override",
+            "a2a-version",
+            "mcp-session-id",
+        ];
+        let mut headers = map(&kept);
+        assert_eq!(strip_untrusted_headers(&mut headers, &[]), 0);
+        assert_eq!(headers.len(), kept.len());
     }
 
     #[test]

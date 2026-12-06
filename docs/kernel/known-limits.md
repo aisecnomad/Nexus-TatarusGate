@@ -19,6 +19,7 @@ unless the entry says "inferred".
 | P4 | Low | Integers beyond 2^53-1 in `input` or `arg_zones` are denied as `NotCanonical`, including one written as plain digits at 2^53 or more, which `tatarus-canon` also refuses under V9 (`Range`) when it is below 10^21. 64-bit identifiers are the likely casualty. | Tool owners pass such identifiers as strings. | Decide per tool in the schema. |
 | P5 | Info | The loader's guard analysis allows 10 optional-attribute paths per rule and checks all combinations. | None. | None. |
 | P6 | Info | The conversion of a `DecisionInput` to the wire form must be injective (`100` and `100.00` both become the decimal `100.0000`), and duplicate JSON keys are the parser's job. | Strict parser upstream of policy (`tatarus-canon`). | None. |
+| P7 | Low | A bundle's width is bounded by the commas it spells out outside strings and comments (`MAX_BUNDLE_ELEMENTS`, 16,384), counted before the text is parsed. A width with no commas (a very long flat chain of operators) is not counted, and the cost of one has not been measured. Found by review: one 976 KiB set literal took 9 s and 900 MiB to lint and every lint passed it. | Review bundles from teams you do not trust before loading them. | Count Cedar syntax nodes, not commas, once the parser exposes them. |
 
 ## tatarus-net
 
@@ -30,6 +31,7 @@ unless the entry says "inferred".
 | N4 | Low | `max_connection_age` has no jitter, so connections made together reconnect together. | None. | Add jitter. |
 | N5 | Info | There is no CRL or OCSP checking. Short certificate lifetimes plus rotation are the revocation mechanism. A killed workload's certificate lives until `notAfter`. | Keep lifetimes short. Rely on the revocation list for authority. | None in this release. |
 | N6 | Info | An HTTP/2 peer that reads is answered once for each `PING` and each `SETTINGS` frame it sends, with no rate limit: 5,000 of each in one burst were all acknowledged and the connection still served a request. The cost is proportional to the peer's own traffic (17 bytes in, 17 out; 9 in, 9 out), which is not amplification. A peer that does not read cannot grow a queue: the server stops reading after about 7 MiB, in loopback. Measured, not read from the code of `h2`. | The per-peer connection cap bounds the number of connections, not the rate of frames. Authenticated workloads only. | A per-connection control-frame rate limit if a deployment sees abuse. |
+| N7 | Low | When the listener is full, the oldest connection still in its TLS handshake is displaced by each new arrival, so peers with no certificate cannot hold every place (found by review: eight idle sockets locked out a valid workload). The price is that anyone who can reach the port can still churn the handshaking connections, and an honest handshake that is slower than `max_connections` newer arrivals is displaced too. There is no per-source-address cap. A connection that has authenticated is never displaced. | Keep the listener off untrusted networks; use network policy and a per-source limit at the edge. | A per-source-address cap on connections in their handshake. |
 
 The per-peer connection cap counts by (SPIFFE ID, pod UID). A holder of
 attested certificates for several pods gets one allowance per pod. The
@@ -40,6 +42,7 @@ development CA signs any pod UID, so the cap is not a security control there.
 | # | Severity | Limit | Do now | Structural fix |
 | --- | --- | --- | --- | --- |
 | S1 | Low | Validation time is O(N x V) by design, with the bound (errors+1) x subschemas x values enforced. A maximal schema against a maximal instance is slow. The cost of comparing `enum` members is not charged to the work counter. | Callers run `validate` under their own deadline. | Charge enum comparisons to the counter. |
+| S8 | Low | `uniqueItems` is charged to the work counter as one evaluation, but each evaluation canonicalises the whole subtree, which adds up to the depth ceiling as a factor to the documented bound (measured in release: 200 sibling `{"uniqueItems":true}` branches over an array of 100,000 integers took 4 s). | Callers run `validate` under their own deadline, as for S1. | Charge `uniqueItems` at the node count of the subtree, or canonicalise each node once. |
 | S2 | Low | `PolicyInput` proves that an input was projected only if `tatarus-policy` requires that type. Today `CallContext.input` takes a plain value. | Gate 4 must pass only the output of `project`. Review rule. | Make `CallContext` accept `PolicyInput` only. |
 | S3 | Low | `Violation.pointer` carries member names chosen by the caller. | Treat it as untrusted text in logs and errors. | Escape and bound it at the type. |
 | S4 | Low | The opaque-property lint does not cover properties declared under `allOf` or beside a `$ref`. The Draft-07 dialect accepts the 2020-12 keyword `prefixItems`. | None needed for the supported subset. | Extend the lint; refuse `prefixItems` in Draft-07. |
@@ -72,6 +75,7 @@ development CA signs any pod UID, so the cap is not a security control there.
 | W9 | Info | The in-memory index grows with every record and is rebuilt by a full scan at open. There is no compaction, retention, snapshot catch-up or anti-entropy between replicas. A poisoned replica recovers only by being reopened. | Size disks and restarts for it. | Design retention and catch-up. |
 | W10 | Info | A torn tail truncated at open can drop acknowledged records when the damage is mid-file on the last segment. With `Replication::single` that risk is accepted. The directory lock is advisory and may not be honoured on network file systems. | Use a quorum; use local disks. | None in this release. |
 | W11 | Info | There is no multi-replica reader that merges all replicas for `reconcile`. Callers page through `MtlsTransport::read_page`. | None. | Add the union reader. |
+| W12 | Info | Closed by review: a writer could pad the signature list of the enrolment and node certificates of its chain, and a page of such records outgrew the node budget of `read_page`. The node certificate now carries exactly one signature (`verify_node_chain`) and the client's budget is the most a page of entries the store admits can hold. The enrolment certificate may still carry the signatures of several roots, and padding it costs verification time in proportion to the 16-signature cap. | None. | None. |
 
 ## tatarus-registry
 

@@ -683,6 +683,13 @@ pub fn verify_node_chain(
     )?;
 
     check_payload_type(&chain.node_certificate)?;
+    // The enrolment key is the only one that signs a node certificate, so
+    // there is one entry. `dsse::verify` skips an entry it cannot use, and a
+    // certificate that carried fifteen of them would be stored and served
+    // with every record that names it, at a cost to everyone who reads.
+    if chain.node_certificate.signatures.len() > 1 {
+        return Err(DsseError::TooManySignatures.into());
+    }
     let enrolment_key_id = enrolment.key.key_id();
     let resolve = |id: &KeyId| (*id == enrolment_key_id).then(|| enrolment.key.clone());
     let verified = dsse::verify(&chain.node_certificate, &resolve, MAX_CERTIFICATE_BYTES)?;
@@ -1675,6 +1682,40 @@ mod tests {
             verify_node_chain(&chain, &world.roots, T0),
             Err(CertificateError::Dsse(_))
         ));
+    }
+
+    #[test]
+    fn a_node_certificate_with_more_than_one_signature_entry_is_refused() {
+        // Only the enrolment key signs a node certificate, so there is
+        // exactly one entry. `dsse::verify` skips entries it cannot use, and
+        // without this rule a writer could pad the certificate with fifteen
+        // of them: each is stored and served with every record, and a page of
+        // such records outgrows what a reader is prepared to read.
+        let world = chain_world();
+        let node = node_cert(&world, T0, T0.plus(DAY));
+        let honest = forged_chain(&world, &node);
+        assert!(verify_node_chain(&honest, &world.roots, T0).is_ok());
+
+        let mut padded = honest.clone();
+        padded
+            .node_certificate
+            .signatures
+            .push(dsse::EnvelopeSignature {
+                keyid: KeyId::parse("a").unwrap(),
+                sig: Vec::new(),
+            });
+        assert_eq!(
+            verify_node_chain(&padded, &world.roots, T0).unwrap_err(),
+            CertificateError::Dsse(DsseError::TooManySignatures)
+        );
+        // A second entry that is as good as the first is as much a padding.
+        let mut twice = honest;
+        let again = twice.node_certificate.signatures[0].clone();
+        twice.node_certificate.signatures.push(again);
+        assert_eq!(
+            verify_node_chain(&twice, &world.roots, T0).unwrap_err(),
+            CertificateError::Dsse(DsseError::TooManySignatures)
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ use tatarus_net::json_response;
 use tatarus_trust::NodeChain;
 
 use crate::record::{RecordError, WalRecord};
-use crate::store::{MAX_PAGE_RECORDS, StoredRecord};
+use crate::store::{MAX_ENTRY_NODES, MAX_PAGE_RECORDS, StoredRecord};
 
 /// The path of the collection of records: `POST` appends, `GET` reads.
 pub const RECORDS_PATH: &str = "/v1/wal/records";
@@ -34,14 +34,44 @@ pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// The limits for reading a request: depth and node counts are far above
 /// what a record needs and far below what could cost anything.
 pub(crate) const REQUEST_LIMITS: Limits = Limits::new(MAX_REQUEST_BYTES, 8, 1024);
+/// Nodes of a page that are not records: the object, its members and the
+/// array of records, with room to spare.
+const PAGE_OVERHEAD_NODES: usize = 1024;
+
 /// The limits for reading a response.
+///
+/// The budget is the most a page can hold: `MAX_PAGE_RECORDS` records of the
+/// most nodes the store admits for one (`MAX_ENTRY_NODES`). An honest record
+/// is about forty, but what the replica serves is what a writer got past the
+/// append path, and a budget set by what is usual would be one that a writer
+/// could make the client's own reads fail.
 pub(crate) const RESPONSE_LIMITS: Limits = Limits::new(
     MAX_RESPONSE_BYTES,
     8,
-    // A page holds at most `MAX_PAGE_RECORDS` records of a few dozen values
-    // each, and every value counts once.
-    MAX_PAGE_RECORDS.saturating_mul(64).saturating_add(1024),
+    MAX_PAGE_RECORDS
+        .saturating_mul(MAX_ENTRY_NODES)
+        .saturating_add(PAGE_OVERHEAD_NODES),
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_of_the_largest_entries_the_store_admits_is_a_page_the_client_reads() {
+        // F1 of the review of the log: a writer padded the signatures of the
+        // two certificates and the page it was served in was one the client
+        // refused to parse, because the budget was set by what a record
+        // usually has.
+        assert!(
+            RESPONSE_LIMITS.max_nodes
+                >= MAX_PAGE_RECORDS
+                    .saturating_mul(MAX_ENTRY_NODES)
+                    .saturating_add(PAGE_OVERHEAD_NODES)
+        );
+        assert!(RESPONSE_LIMITS.max_nodes > MAX_PAGE_RECORDS.saturating_mul(194));
+    }
+}
 
 /// The body of `POST /v1/wal/records`: one envelope and the certificate
 /// chain of the node audit key that signed it.
