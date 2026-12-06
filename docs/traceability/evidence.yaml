@@ -453,6 +453,118 @@ evidence:
     Envoy 1.40 instance as a release-pipeline gate.
 
     '
+- requirement: MODE-153
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults
+  shows: '`EngineBundleLoader::apply_envelope_bytes` verifies DSSE signatures against `TrustRoots` before
+    activating any bundle, rejecting tampered bytes while keeping the active bundle intact.
+
+    '
+  not_shown: 'Deployed sidecar, middleware, and hook-daemon processes; tested in-process on `EngineBundleLoader`.
+
+    '
+- requirement: MODE-154
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults
+  shows: '`EngineBundleLoader` persists accepted versions through `tatarus_trust::VersionGuard`, rejecting
+    a validly signed lower version (`v4` after `v5`) both in-memory and after reopening the state file
+    across a simulated restart.
+
+    '
+  not_shown: 'Live process supervisor restart of a deployed Engine daemon.
+
+    '
+- requirement: MODE-157
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults
+  shows: 'Platform policy bundles require two distinct `Role::PolicySigner` people; one signature, two
+    keys belonging to the same `PersonId`, and a second signature with `Role::KillOperator` are all rejected.
+
+    '
+  not_shown: 'Hardware token ceremony for human signers.
+
+    '
+- requirement: MODE-158
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults
+  shows: '`rollback_platform_bundle` and `tatarusctl policy rollback` re-sign the exact policy content
+    of `v4` on top of bad `v5` under higher version `v6`, which `EngineBundleLoader` and `tatarusctl policy
+    verify` accept while continuing to refuse `v4`.
+
+    '
+  not_shown: 'Fleet-wide control-plane broadcast after `tatarusctl policy rollback` writes the new envelope.
+
+    '
+- requirement: MODE-165
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: '`check_engine_bundle_freshness` transitions an Engine running an older bundle past `ROLLOUT_WINDOW_MS`
+    (`900_000 ms`) to `StaleRestrictHighImpactAndDelegations` with a non-zero `Retry-After` delay.
+
+    '
+  not_shown: 'Wire HTTP `503` formatting at the data-plane listener.
+
+    '
+- requirement: MODE-166
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: '`ROLLOUT_WINDOW_MS` is `900_000 ms` (`15 minutes`), computed strictly from `bundle_published_at`
+    inside `FreshnessTimestampBundle`.
+
+    '
+  not_shown: 'Live 1-second timestamp stream transport from the Revocation service.
+
+    '
+- requirement: MODE-167
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: 'At `ROLLOUT_ALERT_HALF_WINDOW_MS` (`450_000 ms`, `7.5 minutes`), `check_fleet_rollout_lag` emits
+    one alert per lagging Engine naming its `node_id` and `running_version`, and none for current nodes.
+
+    '
+  not_shown: 'External alerting sink integration.
+
+    '
+- requirement: MODE-168
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: '`RolloutPipeline` refuses `publish` before `CanaryPassed` and keeps `freshness_bundle_fields`
+    naming the previous version when a canary auto-rolls back.
+
+    '
+  not_shown: 'Multi-node canary traffic routing in the cluster controller.
+
+    '
+- requirement: MODE-169
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: '`RolloutPipeline::publish` refuses publication when any reported fleet Engine has `supported_annotation_semantics`
+    below the candidate''s requirement, naming the lagging node(s).
+
+    '
+  not_shown: 'Fleet membership discovery protocol.
+
+    '
+- requirement: MODE-170
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: 'A candidate marked `is_rollback = true` publishes immediately from `Staged` without a canary
+    stage.
+
+    '
+  not_shown: 'Live timestamp broadcast latency after rollback publication.
+
+    '
 - requirement: MODE-172
   covers: partial
   tests:
@@ -472,6 +584,28 @@ evidence:
     ages pinned are 4,999 ms and 5,000 ms). That the refusal is a 503 with a `Retry-After` header: the
     reason is an outage and the crate gives a delay, and the header is the adapter''s, which is not built.
     "No dispatch intent is written" (MODE-163) is shown only as the Engine not being asked.
+
+    '
+- requirement: MODE-181
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: '`RolloutPipeline::freshness_bundle_fields` continues naming `last_published`, and an Engine
+    on that version reports `EngineBundleFreshness::Fresh` an hour later with no PAP activity.
+
+    '
+  not_shown: 'Live Revocation authority process signing 1-second timestamps while PAP is stopped.
+
+    '
+- requirement: MODE-182
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: 'An Engine stuck on `v1` while the last published bundle before idle/outage is `v4` transitions
+    to `StaleRestrictHighImpactAndDelegations` once 15 minutes from `bundle_published_at` pass.
+
+    '
+  not_shown: 'Multi-node cluster outage harness.
 
     '
 - requirement: LIFE-014
@@ -2245,6 +2379,17 @@ evidence:
   not_shown: 'Renewal, which is not built. Only the exchange path is shown.
 
     '
+- requirement: POL-009
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  shows: 'With `advisor: None`, `evaluate_with_advisor` returns Cedar''s `Allow` directly with zero advisor
+    calls; with a configured advisor returning `deny`, the same Cedar-permitted request is denied.
+
+    '
+  not_shown: 'Network/Unix-socket transport to a live OPA server.
+
+    '
 - requirement: POL-010
   covers: partial
   tests:
@@ -2277,6 +2422,252 @@ evidence:
     not run. "Down" and "late" are scripted failures, and no deadline is measured. The `Retry-After` header
     is the adapter''s. An unreadable answer from the route rules or the Engine is refused as a 403, not
     a 503 (see PRIN-085).
+
+    '
+- requirement: POL-020
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  - tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision
+  shows: '`ComposedDecision::Allow` wraps `tatarus_policy::Permit` (unconstructible outside `tatarus-policy`),
+    and `proptest` verifies across generated inputs and advisor answers that no advisor response ever
+    turns a Cedar `Deny` or `RequireApproval` into `Allow`.
+
+    '
+  not_shown: 'Relationship-store and argument-rule composition inside a full Engine daemon.
+
+    '
+- requirement: POL-021
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::schema_generation_captures_approved_tool_types_and_rejects_conflicts
+  shows: '`generate_policy_schema_from_backends` synthesizes a strict Cedar `PolicySchema` from approved
+    Registry tool `inputSchema` definitions, rejects conflicting cross-tool argument types, and causes
+    policies referencing undeclared attributes to fail validation.
+
+    '
+  not_shown: 'End-to-end controller build pipeline invoking `generate_policy_schema` on Registry updates.
+
+    '
+- requirement: POL-023
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  - tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision
+  shows: 'No Rego evaluator is linked; external advisor integration is restrict-only (`Allow -> Allow|RequireApproval|Deny`).
+
+    '
+  not_shown: 'Live external OPA Rego container execution.
+
+    '
+- requirement: POL-029
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  shows: '`AdvisorRequest::from_input` serializes every field of `DecisionInput` in RFC 8785 canonical
+    JSON under `tatarusgate/policy-advisor-request/v1`.
+
+    '
+  not_shown: 'mTLS wire framing to a remote OPA service.
+
+    '
+- requirement: POL-031
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  - tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision
+  shows: 'Advisor `"allow"` (`AdvisorVerdict::NoObjection`) never turns a Cedar `Deny` into `Allow` and
+    never lifts a Cedar `RequireApproval` hold.
+
+    '
+  not_shown: 'Full gateway end-to-end request lifecycle.
+
+    '
+- requirement: POL-033
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  shows: '`AdvisorConfig::same_host` fixes a `5 ms` deadline, `AdvisorConfig::remote` accepts `1..=50
+    ms` and rejects `0` or `51 ms`, and a `6 ms` reply on a same-host config is treated as a deadline
+    miss.
+
+    '
+  not_shown: 'Asynchronous socket/HTTP cancellation timer.
+
+    '
+- requirement: POL-034
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  shows: 'Exceeding the advisor deadline returns `ComposedOutcome::DependencyUnavailable` (`http_status:
+    503` with `retry_after_secs`), never `policy_error` and never `Allow`.
+
+    '
+  not_shown: 'HTTP wire response writer.
+
+    '
+- requirement: POL-035
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  shows: 'Malformed JSON and unknown advisor decision strings (`"maybe"`) return `ComposedDecision::Deny`
+    with `Reason::PolicyError` (`403`) and never `503`.
+
+    '
+  not_shown: 'HTTP wire response writer.
+
+    '
+- requirement: POL-036
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  shows: '`require_approval` with missing `holds`, missing `rule`, or a spoofed `platform::` rule returns
+    `ComposedDecision::Deny` with `Reason::PolicyError`, whereas a valid rule opens a hold for that rule.
+
+    '
+  not_shown: 'Ticket creation in the Token Service from the resulting `HeldCall`.
+
+    '
+- requirement: POL-043
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  - tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision
+  shows: 'When Cedar denies a request, `StubAdvisor::call_count()` is `0`; when Cedar permits or holds,
+    the advisor is consulted after Cedar.
+
+    '
+  not_shown: 'Trace span ordering in OpenTelemetry.
+
+    '
+- requirement: POL-044
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  shows: '`evaluate_with_advisor` collects the sorted union `R` of Cedar holds (`platform::floor-hold-over-500`)
+    and advisor holds (`rego::cfo-review`) and rejects colliding rule IDs.
+
+    '
+  not_shown: 'Multi-approver ticket redemption across all holds in `R` inside a running Engine daemon.
+
+    '
+- requirement: POL-047
+  covers: partial
+  tests:
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  shows: 'Before returning `RequireApproval`, `evaluate_with_advisor` re-evaluates both Cedar and the
+    advisor assuming every rule in `R` is in `approved_rules`, denying immediately when the advisor still
+    denies.
+
+    '
+  not_shown: 'Integration with the Approval Broker ticket store.
+
+    '
+- requirement: POL-052
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults
+  shows: '`EngineBundleLoader` refuses a validly two-signer-signed bundle with `annotation_semantics:
+    99`, keeping the previous bundle (`v5`) active.
+
+    '
+  not_shown: 'Structured audit log event emission on load failure.
+
+    '
+- requirement: POL-055
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold
+  shows: 'All three required bad patterns (unparseable operator `===`, unguarded optional attribute in
+    a forbid, and a `has` guard combined with `||`) are rejected by `prove_team_bundle`.
+
+    '
+  not_shown: 'Dedicated bundle-repository CI workflow trigger on external policy repos.
+
+    '
+- requirement: POL-056
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold
+  shows: '`prove_team_bundle` rejects a forbid combining `has` with `||` (`DisjunctiveGuardInForbid`),
+    including `(context.input has retry_count && ...) || context.boundary`.
+
+    '
+  not_shown: 'CLI formatting of the error in an authoring workflow.
+
+    '
+- requirement: POL-060
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample
+  - tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions
+  - tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold
+  shows: '`sign_platform_bundle` and `sign_team_bundle` refuse to sign any bundle that violates team confinement,
+    floor monotonicity, or non-skippable guarded forbids, and sign once all three hold.
+
+    '
+  not_shown: 'Full external SMT solver integration over arbitrary arithmetic tautologies; `tatarus-pap`
+    uses sound conservative 3-valued AST proofs + structural subsumption + `tatarus_policy::evaluate`
+    replay.
+
+    '
+- requirement: POL-061
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample
+  shows: 'Permits unconfined on `principal` or `resource` (including `principal.namespace == "finance"
+    || context.boundary`) fail with a `ConfinementCounterexample` confirmed by `tatarus_policy::evaluate`;
+    confined permits pass.
+
+    '
+  not_shown: 'Full SMT equivalence over general arithmetic expressions.
+
+    '
+- requirement: POL-062
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions
+  shows: 'Removing a floor forbid or weakening `@approver_count("2")` to `"1"` fails `sign_platform_bundle`
+    with `FloorMonotonicityViolation`; naming the exception with one person (even with two keys) fails;
+    naming the exception with two distinct `Role::PolicySigner` people succeeds.
+
+    '
+  not_shown: 'Full SMT solver equivalence for arbitrary restructured expressions that preserve semantics
+    without structural subsumption.
+
+    '
+- requirement: POL-063
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold
+  shows: 'Forbids with unguarded optional reads or `||`-combined `has` guards fail `prove_team_bundle`;
+    `if context.input has ... then ... else true` guards pass.
+
+    '
+  not_shown: 'CLI bundle authoring integration.
+
+    '
+- requirement: POL-064
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample
+  - tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions
+  shows: '`prove_team_bundle` runs Proofs 1 and 3 (`ProofReport`), and `prove_platform_bundle` with `previous_floor:
+    Some(...)` runs Proofs 1, 2, and 3 before signing.
+
+    '
+  not_shown: 'Control-plane persistence of `ProofReport` records.
+
+    '
+- requirement: POL-070
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold
+  shows: 'Comparing unqualified `context.input.amount` without an ISO 4217 `currency` equality check fails
+    with `UnqualifiedAmountWithoutCurrency`; pairing `currency == "EUR"` or using `amount_usd` passes.
+
+    '
+  not_shown: 'Runtime currency conversion at Gate 4.
 
     '
 - requirement: POL-075
@@ -2344,6 +2735,17 @@ evidence:
     are not built.
 
     '
+- requirement: POL-123
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold
+  shows: 'A policy defining a per-call monetary threshold on a `FinancialTransaction` tool whose Registry
+    `ToolEntry` has `cumulative_limit: None` is rejected with `ThresholdWithoutVelocityLimit`.
+
+    '
+  not_shown: 'PostgreSQL running-total enforcement in the Token Service (`POL-124..125`).
+
+    '
 - requirement: POL-125
   covers: partial
   tests:
@@ -2387,6 +2789,119 @@ evidence:
 
     '
   not_shown: 'Running against a live external OpenFGA server inside the Engine binary.
+
+    '
+- requirement: POL-131
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults
+  shows: 'Platform bundles require two distinct `Role::PolicySigner` human signers at both signing and
+    `EngineBundleLoader` verification time; single signers and same-person multi-key signatures fail.
+
+    '
+  not_shown: 'Hardware key custody ceremony.
+
+    '
+- requirement: POL-134
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: '`RolloutPipeline` enforces the exact stage order `lint -> proofs -> unit_tests -> shadow_evaluation
+    -> canary_started -> canary_passed -> published`, recording `stage_log()` and refusing out-of-order
+    calls.
+
+    '
+  not_shown: 'Kubernetes controller orchestration across live nodes.
+
+    '
+- requirement: POL-135
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: '`RolloutPipeline::evaluate_canary` automatically transitions to `RolledBack` with recorded cause
+    when canary denial or `policy_error` basis-point rates jump above baseline + threshold.
+
+    '
+  not_shown: 'Live Prometheus/OTLP metric scraping into `TrafficWindow`.
+
+    '
+- requirement: POL-136
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold
+  shows: '`lint_bundle` detects contradictory conditions (`resource.name == "issue_refund" && resource.name
+    == "cancel_refund"`) and reports `PapLintKind::UnmatchableRule` naming the rule.
+
+    '
+  not_shown: 'General SAT/SMT contradiction solving over arbitrary arithmetic expressions.
+
+    '
+- requirement: POL-137
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold
+  shows: '`lint_bundle` detects a team permit structurally covered by a plain forbid and reports `PapLintKind::PermitAlwaysOverridden`
+    naming both rules, confirmed by `tatarus_policy::evaluate`.
+
+    '
+  not_shown: 'General semantic equivalence when the forbid covers the permit only through multi-rule disjunction.
+
+    '
+- requirement: POL-138
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: '`shadow_evaluate` replays 4 recorded requests against baseline and candidate stores and lists
+    exact `DecisionDiff`s for the 2 changed requests (`req-600`, `req-500-01`) and no others.
+
+    '
+  not_shown: 'Live traffic mirroring into `shadow_evaluate`.
+
+    '
+- requirement: POL-139
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults
+  shows: '`tatarusctl policy rollback` (backed by `rollback_platform_bundle`) re-signs good `v4` on top
+    of bad `v5` as version `6` with two `Role::PolicySigner` keys, verified end-to-end via the `tatarusctl`
+    binary.
+
+    '
+  not_shown: 'Automatic pushing of the resulting `v6` file to remote fleet nodes.
+
+    '
+- requirement: POL-140
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults
+  shows: '`EngineBundleLoader` and `tatarusctl policy verify --version-state` refuse validly signed older
+    bundle `v4` once `v5` or `v6` has been accepted.
+
+    '
+  not_shown: 'Running network Engine daemon.
+
+    '
+- requirement: POL-141
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: '`RolloutPipeline::publish` fails with `StageOrderViolation` before canary passes and succeeds
+    once `evaluate_canary` returns `CanaryOutcome::Passed`.
+
+    '
+  not_shown: 'Deployed controller enforcement.
+
+    '
+- requirement: POL-142
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: '`check_fleet_rollout_lag` and `check_engine_bundle_freshness` track Engine versions against
+    the rollout window, firing alerts at 7.5 minutes and marking lagging nodes `window_exceeded: true`
+    past 15 minutes.
+
+    '
+  not_shown: 'Live controller polling of remote Engine endpoints.
 
     '
 - requirement: APR-026
@@ -2976,6 +3491,99 @@ evidence:
     a pin with an empty scheme name is refused is missing; the refusal shown is for two named schemes.
 
     '
+- requirement: REV-012
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  shows: |
+    `TokenService::mint_root` and `TokenService::exchange` consult `RevocationSet` synchronously before issuing any token and refuse with `MintError::Revoked` across all seven selector classes: `txn`, `spiffe_id`, `pod_uid`, `sub` (and `SessionCutoff`), `tool`, `backend`, `namespace` and `agent_label`, while exchanges and mints that match no entry succeed.
+  not_shown: |
+    The push/pull network transport from the Revocation service that populates the `RevocationSet` on a running deployment.
+- requirement: REV-013
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  shows: |
+    A live delegation tree is renewed once successfully via `TokenService::renew`, then revoked in `RevocationSet`; the subsequent renewal request is refused with `MintError::Revoked` in the same manner as an initial mint.
+  not_shown: |
+    Persistence of the tree record in an external database across service restarts.
+- requirement: REV-014
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  - tatarus-token-service::phase1_attack_matrix::audience_replay
+  shows: |
+    Every minted token carries `exp - iat <= 60 s` (`TOKEN_MAX_TTL`), and `OAuthResourceServer` refuses any token presented after `exp` (`T0 + 61 s`) with `ExpiredOrInvalidWindow`, while `TokenService` refuses further mints or renewals once the revocation entry is present.
+  not_shown: |
+    A disconnected cluster gateway measured against wall-clock time under live traffic.
+- requirement: REV-015
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    Inserting `RevocationSelector::Txn(txn)` refuses renewal on that tree (`kind: "txn"`) while a second tree belonging to the same user and workload under a distinct `txn` continues to renew.
+  not_shown: |
+    Gate 2 push-set enforcement at a connected gateway replica (covered separately by `tatarus-pep`).
+- requirement: REV-016
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    Inserting `RevocationSelector::Workload(spiffe_id)` refuses token exchange for that workload (`kind: "spiffe_id"`) while a workload with a different `SpiffeId` continues to mint.
+  not_shown: |
+    Gate 2 enforcement at the gateway and removal of the SPIRE registration entry.
+- requirement: REV-017
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    For two pod replicas sharing the same workload `SpiffeId`, inserting `RevocationSelector::PodInstance(pod_r1)` refuses minting for `pod_r1` (`kind: "pod_uid"`) while minting for `pod_r2` succeeds.
+  not_shown: |
+    Gate 2 enforcement on inbound requests at a gateway node.
+- requirement: REV-018
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    Inserting `RevocationSelector::Subject(sub)` refuses renewals and mints for that user (`kind: "sub"`) while another user's delegation tree continues to mint.
+  not_shown: |
+    Gate 2 push-set enforcement across multiple connected gateway nodes.
+- requirement: REV-019
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    Inserting `RevocationSelector::Tool` refuses mints naming that `(backend, tool)` (`kind: "tool"`), and inserting `RevocationSelector::Backend` refuses mints targeting that backend (`kind: "backend"`), while mints targeting unrevoked backends succeed.
+  not_shown: |
+    Gate 2 refusal on the gateway's request pipeline.
+- requirement: REV-021
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    Under `RevocationSelector::TenantNamespace(finance)`, `TokenService` refuses both (a) a mint for an actor in `finance` targeting `support-mcp` in `support` and (b) a mint for an actor in `support` targeting `ledger-mcp` in `finance` (`kind: "tenant_namespace"`), while `support -> support` succeeds.
+  not_shown: |
+    Multi-node revocation distribution from the Revocation service.
+- requirement: REV-022
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  shows: |
+    On a shared workload hosting trees tagged `label-alpha` and `label-beta`, inserting `RevocationSelector::AdvisoryAgentLabel("label-alpha")` refuses renewals on the `label-alpha` tree while the `label-beta` tree on the same workload continues.
+  not_shown: |
+    Gate 2 push-set enforcement on a gateway node.
+- requirement: REV-023
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  shows: |
+    Every refusal caused by `RevocationSelector::AdvisoryAgentLabel` returns `MintError::Revoked { kind: "agent_label", advisory: true }`, explicitly marking the label kill as advisory in contrast to workload kills (`advisory: false`).
+  not_shown: |
+    Console/CLI operator response formatting and operator runbook inspection.
 - requirement: REV-134
   covers: partial
   tests:
@@ -3880,20 +4488,41 @@ evidence:
     gateway.
 
     '
+- requirement: RMP-020
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithms
+  shows: |
+    `OAuthResourceServer` and `TokenService` accept a profile-compliant `at+jwt` token carrying `client_id`, opaque `usr_<16hex>` `sub` and pinned ES256 signature (`SignatureAlgorithm::Ed25519` working keys are refused at `TokenService::new`), and reject an empty `client_id`, a non-opaque e-mail `sub` (`Subject::parse`), forged `alg: HS256` or `alg: EdDSA` headers naming the active `kid`, and an unsigned `alg: none` token.
+  not_shown: |
+    Standalone cross-language conformance runner outside Cargo's test harness.
+- requirement: RMP-028
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::registration_spoofing
+  shows: |
+    `SignedEntryCatalog::check_agent_admission` and `sign_minimal_entry_catalog` refuse a second agent entry claiming a `SpiffeId` already assigned to an existing agent with `CatalogError::DuplicateWorkloadIdentity`.
+  not_shown: |
+    Kubernetes ValidatingAdmissionWebhook / SPIRE controller admission wiring in a live cluster.
 - requirement: RMP-029
   covers: partial
   tests:
   - tatarus-token::phase1_attack_suite::state_isolation
   - tatarus-token::token_profile::every_mintable_token_round_trips
-  shows: 'Every exchanged delegation token cryptographically binds the caller''s attested `pod_uid` and
-    key confirmation (`cnf.x5t#S256`) inside the signed `at+jwt` claims, and the wire round-trip verifies
-    both claims.
-
-    '
-  not_shown: 'Live SPIRE pod-UID attestation and runtime mTLS peer extraction at an enforcement point
-    or network Token Service endpoint are not built in this crate.
-
-    '
+  - tatarus-token-service::phase1_attack_matrix::audience_replay
+  - tatarus-token-service::phase1_attack_matrix::confused_deputy
+  shows: |
+    Every exchanged delegation token cryptographically binds the caller's attested `pod_uid` and key confirmation (`cnf.x5t#S256`) inside the signed `at+jwt` claims (`tatarus-token`), and both `OAuthResourceServer::verify_access_token` and `TokenService::exchange` refuse a token presented from another pod replica or certificate of the same workload (`PodInstanceMismatch` / `SenderConstraintMismatch`).
+  not_shown: |
+    Live SPIRE pod-UID attestation and runtime mTLS peer extraction at an enforcement point or network Token Service endpoint are not built in this crate.
+- requirement: RMP-030
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::audience_replay
+  shows: |
+    `OAuthResourceServer::verify_access_token` refuses a call with no token (`MissingToken`), an expired token (`ExpiredOrInvalidWindow`), and a valid token minted for another audience (`AudienceMismatch`), while accepting a valid token for its own `ResourceUri` and required scope.
+  not_shown: |
+    HTTP wire status framing (`WWW-Authenticate`) at the gateway listener.
 - requirement: RMP-031
   covers: partial
   tests:
@@ -3901,15 +4530,16 @@ evidence:
   - tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves
   - tatarus-token::running_totals::a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves
   - tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified
-  shows: 'The Token Service''s Phase 1 exchange rules, ES256 certified working-key signing and verification,
-    scope attenuation across lineages, hop/call budgets, atomic mint transactions, and cumulative running-total
-    reservations are verified at the library level.
-
-    '
-  not_shown: 'The networked Token Service HTTP/mTLS server, PostgreSQL/Valkey storage adapters, RS256
-    signing, approval-ticket binding at mint, and live IdP federation endpoints are separate.
-
-    '
+  - tatarus-token-service::phase1_attack_matrix::authenticated_actor_and_gateway_keys_have_distinct_roles
+  - tatarus-token-service::phase1_attack_matrix::confused_deputy
+  - tatarus-token-service::phase1_attack_matrix::state_isolation
+  - tatarus-token-service::phase1_attack_matrix::hop_budget
+  - tatarus-token-service::phase1_attack_matrix::prop_hop_spending_and_monotonic_attenuation
+  - tatarus-token-service::phase1_attack_matrix::forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay
+  shows: |
+    `tatarus-token` and `tatarus-token-service` compose to enforce ES256 certified `TokenSigning` keys under `RootKeyClass::Issuer`, `TxnRecord` `state_isolation` enforcement, hop spending strictly on `agentic = true` targets (`0` hops on deterministic MCP backends), lineage scope narrowing, atomic CAS mint transactions, cumulative running-total reservations, the 15-minute renewal window, separate forwarding-gateway egress keys (`ADR 0006`), and request-bound replay-protected SVID proofs via `TokenService::exchange_with_proof` over `tatarus-exchange-proof`.
+  not_shown: |
+    The networked Token Service HTTP/mTLS listener, external HSM custody, live PostgreSQL/Valkey deployments, RS256 legacy signing, and approval-ticket mint binding remain separate.
 - requirement: RMP-032
   covers: partial
   tests:
@@ -3924,6 +4554,14 @@ evidence:
     end-to-end Token Service delegation-token minting.
 
     '
+- requirement: RMP-033
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  shows: |
+    Delivering `RevocationSelector::SessionCutoff { sub, cutoff }` refuses both downstream exchanges and renewals for delegation trees started at or before `cutoff` (`idp_session_cutoff`), while allowing a fresh login started strictly after `cutoff`, and tokens past `TOKEN_MAX_TTL` (`60 s`) are refused.
+  not_shown: |
+    HTTP `POST /v1/revocations/idp-events` Shared Signals parser and periodic RFC 7662 introspection poller (covered in `tatarus-idp-events` and `tatarus-idp-session`).
 - requirement: RMP-034
   covers: partial
   tests:
@@ -4027,6 +4665,14 @@ evidence:
   shows: StoreDeploymentConfig::validate fails closed whenever any store reports encryption_at_rest or
     tls_in_transit disabled.
   not_shown: Live cloud KMS/volume encryption inspection across cluster storage classes.
+- requirement: RMP-043
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::registration_spoofing
+  shows: |
+    `SignedEntryCatalog` signs canonical `MinimalEntryCatalogDoc` bytes via DSSE under two `Role::RegistryReviewer` signers; flipping one byte of the envelope causes `load_from_bytes` to refuse it, and restoring the byte allows entries to load and resolve.
+  not_shown: |
+    Filesystem hot-reload watcher in a deployed Phase 1 pod.
 - requirement: RMP-045
   covers: partial
   tests:
@@ -4036,15 +4682,16 @@ evidence:
   - tatarus-token::phase1_attack_suite::idp_termination
   - tatarus-token::phase1_attack_suite::state_isolation
   - tatarus-token::phase1_attack_suite::hop
-  shows: 'All six named Phase 1 exit identity and delegation attack tests (`confused_deputy`, `audience_replay`,
-    `registration_spoofing`, `idp_termination`, `state_isolation`, `hop`) execute and pass without skipping
-    against `tatarus-token`''s exchange and verification rules.
-
-    '
-  not_shown: 'End-to-end execution across live SPIRE, IdP, enforcement point, and networked Token Service
-    deployments is outside this library test suite.
-
-    '
+  - tatarus-token-service::phase1_attack_matrix::confused_deputy
+  - tatarus-token-service::phase1_attack_matrix::audience_replay
+  - tatarus-token-service::phase1_attack_matrix::registration_spoofing
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  - tatarus-token-service::phase1_attack_matrix::state_isolation
+  - tatarus-token-service::phase1_attack_matrix::hop_budget
+  shows: |
+    All six named Phase 1 exit identity and delegation attack tests (`confused_deputy`, `audience_replay`, `registration_spoofing`, `idp_termination`, `state_isolation`, and `hop` / `hop_budget`) execute and pass without skipping across both `tatarus-token::phase1_attack_suite` and `tatarus-token-service::phase1_attack_matrix`.
+  not_shown: |
+    End-to-end execution across live SPIRE, IdP, enforcement point, and networked Token Service deployments is outside this library test suite.
 - requirement: RMP-046
   covers: partial
   tests:
@@ -4054,14 +4701,41 @@ evidence:
     with KeyRevoked, re-signs all 25 active trees under a fresh certified node key at key_epoch + 1, verifies
     all 25 under the replacement key, and records monotonic elapsed_micros in ResignDrillReport.
   not_shown: A live Phase 1 production cluster compromise drill with published operational exit timings.
+- requirement: RMP-047
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::hop_budget
+  shows: |
+    `measure_assurance_cost` executes 50 renewals per mode in-process, recording median and p99 nanoseconds alongside per-hop asymmetric operation counts (`2` in Standard Mode vs `4` in High-Assurance Mode with fresh ES256 actor challenge signing/verification and canonical WAL mint-record serialization).
+  not_shown: |
+    Request-bound SVID proof verification, durable writes, or network overhead under production load.
 - requirement: RMP-048
   covers: partial
   tests:
   - tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny
-  shows: DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled
+  - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
+  - tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample
+  shows: 'DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled
     JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and
     denies on evaluation errors.
+
+
+    Platform floor forbids override team permits and advisor `allow`s, Cedar and compiled JSON team rules
+    take effect, and the restrict-only OPA advisor narrows Cedar decisions without minting permits.'
   not_shown: Live external OPA sidecar transport and full deployed Engine service.
+- requirement: RMP-049
+  covers: partial
+  tests:
+  - tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample
+  - tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions
+  shows: 'Publish-time proofs in `tatarus-pap` link `tatarus-policy` at the exact workspace version and
+    call `tatarus_policy::evaluate` directly to confirm cross-team confinement counterexamples and floor
+    monotonicity violations.
+
+    '
+  not_shown: 'Full SMT decision procedure over arbitrary non-linear expressions.
+
+    '
 - requirement: RMP-050
   covers: partial
   tests:
@@ -4089,6 +4763,18 @@ evidence:
     '
   not_shown: 'Live SPIRE Server registration reconciliation in a Kubernetes cluster, egress TLS SPKI pinning
     on a live connection, or human-approval ticket issuance in Phase 3a.
+
+    '
+- requirement: RMP-052
+  covers: partial
+  tests:
+  - tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults
+  - tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window
+  shows: '`tatarus-pap` delivers two-signer DSSE bundles (rejecting invalid signatures), non-enforcing
+    `shadow_evaluate` diffs, and `RolloutPipeline` canary qualification with automatic rollback.
+
+    '
+  not_shown: 'Cluster-wide controller distribution daemon.
 
     '
 - requirement: RMP-053

@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 278 of 3,889 requirements have an entry (250 of 2,757 security-critical): 5 full and 273 partial, over 465 named tests.
+Branch `claude/confident-mayer-zdjd86`. 342 of 3,889 requirements have an entry (303 of 2,757 security-critical): 5 full and 337 partial, over 484 named tests.
 
 ## By section
 
@@ -18,11 +18,11 @@ Branch `claude/confident-mayer-zdjd86`. 278 of 3,889 requirements have an entry 
 | --- | --- | ---: | ---: | ---: |
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 3 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 10 |
-| Enforcement modes | MODE | 182 | 0 | 15 |
+| Enforcement modes | MODE | 182 | 0 | 27 |
 | Request lifecycle | LIFE | 236 | 0 | 23 |
 | Identity and trust | IDN | 152 | 0 | 20 |
 | Delegation | DEL | 124 | 4 | 44 |
-| Authorization and policy | POL | 142 | 0 | 7 |
+| Authorization and policy | POL | 142 | 0 | 40 |
 | Human approval | APR | 129 | 1 | 20 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 5 |
 | Inspection | INS | 248 | 0 | 12 |
@@ -30,7 +30,7 @@ Branch `claude/confident-mayer-zdjd86`. 278 of 3,889 requirements have an entry 
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
-| Revocation and kill switch | REV | 151 | 0 | 6 |
+| Revocation and kill switch | REV | 151 | 0 | 17 |
 | Key management | KEY | 146 | 0 | 9 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 27 |
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 278 of 3,889 requirements have an entry 
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 31 |
+| Roadmap | RMP | 171 | 0 | 39 |
 
 ## The entries
 
@@ -389,6 +389,116 @@ Partial; security-critical; components at level library, none, primitives.
 Tests:
 - `tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios`
 
+### MODE-153: Every Engine verifies a bundle's signatures
+
+Partial; security-critical; components at level library.
+
+**Shows.** `EngineBundleLoader::apply_envelope_bytes` verifies DSSE signatures against `TrustRoots` before activating any bundle, rejecting tampered bytes while keeping the active bundle intact.
+
+**Does not show.** Deployed sidecar, middleware, and hook-daemon processes; tested in-process on `EngineBundleLoader`.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults`
+
+### MODE-154: Every Engine refuses a bundle rollback
+
+Partial; security-critical; components at level library.
+
+**Shows.** `EngineBundleLoader` persists accepted versions through `tatarus_trust::VersionGuard`, rejecting a validly signed lower version (`v4` after `v5`) both in-memory and after reopening the state file across a simulated restart.
+
+**Does not show.** Live process supervisor restart of a deployed Engine daemon.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults`
+
+### MODE-157: Platform bundles need two distinct signers
+
+Partial; security-critical; components at level library.
+
+**Shows.** Platform policy bundles require two distinct `Role::PolicySigner` people; one signature, two keys belonging to the same `PersonId`, and a second signature with `Role::KillOperator` are all rejected.
+
+**Does not show.** Hardware token ceremony for human signers.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults`
+
+### MODE-158: A rollback is the last good bundle signed again under a higher version
+
+Partial; security-critical; components at level library.
+
+**Shows.** `rollback_platform_bundle` and `tatarusctl policy rollback` re-sign the exact policy content of `v4` on top of bad `v5` under higher version `v6`, which `EngineBundleLoader` and `tatarusctl policy verify` accept while continuing to refuse `v4`.
+
+**Does not show.** Fleet-wide control-plane broadcast after `tatarusctl policy rollback` writes the new envelope.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults`
+
+### MODE-165: An Engine refuses high-impact calls and new delegations on an older bundle after the rollout window
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `check_engine_bundle_freshness` transitions an Engine running an older bundle past `ROLLOUT_WINDOW_MS` (`900_000 ms`) to `StaleRestrictHighImpactAndDelegations` with a non-zero `Retry-After` delay.
+
+**Does not show.** Wire HTTP `503` formatting at the data-plane listener.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
+
+### MODE-166: The rollout window is 15 minutes (proposed), counted from the publication time in the timestamp
+
+Partial; security-critical; components at level library.
+
+**Shows.** `ROLLOUT_WINDOW_MS` is `900_000 ms` (`15 minutes`), computed strictly from `bundle_published_at` inside `FreshnessTimestampBundle`.
+
+**Does not show.** Live 1-second timestamp stream transport from the Revocation service.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
+
+### MODE-167: An alert fires at half the rollout window for each Engine still on an older bundle
+
+Partial; not security-critical; components at level library, none.
+
+**Shows.** At `ROLLOUT_ALERT_HALF_WINDOW_MS` (`450_000 ms`, `7.5 minutes`), `check_fleet_rollout_lag` emits one alert per lagging Engine naming its `node_id` and `running_version`, and none for current nodes.
+
+**Does not show.** External alerting sink integration.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
+
+### MODE-168: A bundle is published, and named in the timestamp, only after it has passed its canary
+
+Partial; security-critical; components at level library.
+
+**Shows.** `RolloutPipeline` refuses `publish` before `CanaryPassed` and keeps `freshness_bundle_fields` naming the previous version when a canary auto-rolls back.
+
+**Does not show.** Multi-node canary traffic routing in the cluster controller.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
+
+### MODE-169: A bundle is published only once every Engine implements its annotationSemantics version
+
+Partial; security-critical; components at level library.
+
+**Shows.** `RolloutPipeline::publish` refuses publication when any reported fleet Engine has `supported_annotation_semantics` below the candidate's requirement, naming the lagging node(s).
+
+**Does not show.** Fleet membership discovery protocol.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
+
+### MODE-170: A rollback is published as soon as it is signed
+
+Partial; not security-critical; components at level library.
+
+**Shows.** A candidate marked `is_rollback = true` publishes immediately from `Staged` without a canary stage.
+
+**Does not show.** Live timestamp broadcast latency after rollback publication.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
+
 ### MODE-172: A gateway's staleness limit is 5 s
 
 Partial; security-critical; components at level library, primitives.
@@ -402,6 +512,28 @@ Tests:
 - `tatarus-pep::fail_closed::the_ladder_permits_exactly_what_the_specification_lists`
 - `tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them`
 - `tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage`
+
+### MODE-181: While administration is down the timestamp keeps naming the last published bundle
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `RolloutPipeline::freshness_bundle_fields` continues naming `last_published`, and an Engine on that version reports `EngineBundleFreshness::Fresh` an hour later with no PAP activity.
+
+**Does not show.** Live Revocation authority process signing 1-second timestamps while PAP is stopped.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
+
+### MODE-182: An Engine that missed the last bundle before an administration outage still restricts itself
+
+Partial; security-critical; components at level library.
+
+**Shows.** An Engine stuck on `v1` while the last published bundle before idle/outage is `v4` transitions to `StaleRestrictHighImpactAndDelegations` once 15 minutes from `bundle_published_at` pass.
+
+**Does not show.** Multi-node cluster outage harness.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
 
 ### LIFE-014: Gate 1 validates a DPoP proof when one is offered
 
@@ -773,7 +905,7 @@ Tests:
 
 ### IDN-019: A route can require DPoP through requireDpop
 
-Partial; security-critical; components at level none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A route with requireDpop refuses a bearer request from a new session with 401 invalid_token and only the DPoP challenge; the same request on the route without the setting is admitted; a bound token with a valid proof is admitted on the route that requires it.
 
@@ -786,7 +918,7 @@ Tests:
 
 ### IDN-020: A route can require a recent sign-in through maxAuthAge
 
-Partial; security-critical; components at level none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** On a route with maxAuthAge, a token whose auth_time is older than the limit, or that has none, is refused with RFC 9470's 401 insufficient_user_authentication and max_age; one within the limit is served, to the second. A refused DPoP request does not use its proof.
 
@@ -1678,6 +1810,17 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-token::exchange_rules::the_renewal_window_closes_after_fifteen_minutes_and_reopens_on_the_agents_proof`
 
+### POL-009: Evaluator step 2c: the optional external policy advisor can object
+
+Partial; security-critical; components at level library.
+
+**Shows.** With `advisor: None`, `evaluate_with_advisor` returns Cedar's `Allow` directly with zero advisor calls; with a configured advisor returning `deny`, the same Cedar-permitted request is denied.
+
+**Does not show.** Network/Unix-socket transport to a live OPA server.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+
 ### POL-010: Evaluator step 3: the optional relationship check ties the user to the record and task scope
 
 Partial; security-critical; components at level library.
@@ -1691,7 +1834,7 @@ Tests:
 
 ### POL-018: A dependency outage or missed deadline gives 503 with Retry-After, never an allow
 
-Partial; security-critical; components at level library, none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A dependency that is unavailable or past its deadline, at any of the five ports, is refused as an outage with status 503 and a retry delay, and the call is not forwarded. When the Engine is the one that failed, the reservation is released and the refusal records the outcome as not sent. Over 20,000 generated combinations of answers, a call is forwarded exactly when a separately written oracle says that every step allows it, so no failure of any dependency produces a forward.
 
@@ -1702,6 +1845,244 @@ Tests:
 - `tatarus-pep::fail_closed::an_engine_that_is_down_or_late_is_an_outage_and_an_unusable_answer_is_a_deny`
 - `tatarus-pep::fail_closed::a_route_rule_that_does_not_hold_denies_and_an_evaluator_that_is_down_is_an_outage`
 - `tatarus-pep::fail_closed::a_call_is_forwarded_exactly_when_every_step_allows_it`
+
+### POL-020: Only Cedar can produce a permit
+
+Partial; security-critical; components at level library.
+
+**Shows.** `ComposedDecision::Allow` wraps `tatarus_policy::Permit` (unconstructible outside `tatarus-policy`), and `proptest` verifies across generated inputs and advisor answers that no advisor response ever turns a Cedar `Deny` or `RequireApproval` into `Allow`.
+
+**Does not show.** Relationship-store and argument-rule composition inside a full Engine daemon.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision`
+
+### POL-021: Cedar policies are evaluated natively against a schema generated from approved tool lists
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `generate_policy_schema_from_backends` synthesizes a strict Cedar `PolicySchema` from approved Registry tool `inputSchema` definitions, rejects conflicting cross-tool argument types, and causes policies referencing undeclared attributes to fail validation.
+
+**Does not show.** End-to-end controller build pipeline invoking `generate_policy_schema` on Registry updates.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::schema_generation_captures_approved_tool_types_and_rejects_conflicts`
+
+### POL-023: Rego runs only as an external OPA advisor that can only restrict
+
+Partial; security-critical; components at level library.
+
+**Shows.** No Rego evaluator is linked; external advisor integration is restrict-only (`Allow -> Allow|RequireApproval|Deny`).
+
+**Does not show.** Live external OPA Rego container execution.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision`
+
+### POL-029: The advisor receives the same decision input the Engine evaluates, over a fixed contract
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `AdvisorRequest::from_input` serializes every field of `DecisionInput` in RFC 8785 canonical JSON under `tatarusgate/policy-advisor-request/v1`.
+
+**Does not show.** mTLS wire framing to a remote OPA service.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+
+### POL-031: An advisor allow means only no objection and never turns a Cedar deny into a permit
+
+Partial; security-critical; components at level library.
+
+**Shows.** Advisor `"allow"` (`AdvisorVerdict::NoObjection`) never turns a Cedar `Deny` into `Allow` and never lifts a Cedar `RequireApproval` hold.
+
+**Does not show.** Full gateway end-to-end request lifecycle.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision`
+
+### POL-033: Advisor deadline is 5 ms on the same host and at most 50 ms for a remote advisor
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `AdvisorConfig::same_host` fixes a `5 ms` deadline, `AdvisorConfig::remote` accepts `1..=50 ms` and rejects `0` or `51 ms`, and a `6 ms` reply on a same-host config is treated as a deadline miss.
+
+**Does not show.** Asynchronous socket/HTTP cancellation timer.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+
+### POL-034: An advisor that misses its deadline gives 503
+
+Partial; security-critical; components at level library.
+
+**Shows.** Exceeding the advisor deadline returns `ComposedOutcome::DependencyUnavailable` (`http_status: 503` with `retry_after_secs`), never `policy_error` and never `Allow`.
+
+**Does not show.** HTTP wire response writer.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+
+### POL-035: An unusable advisor answer is a deny with policy_error, not a miss
+
+Partial; security-critical; components at level library.
+
+**Shows.** Malformed JSON and unknown advisor decision strings (`"maybe"`) return `ComposedDecision::Deny` with `Reason::PolicyError` (`403`) and never `503`.
+
+**Does not show.** HTTP wire response writer.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+
+### POL-036: An advisor require_approval that names no rule is a deny with policy_error
+
+Partial; security-critical; components at level library.
+
+**Shows.** `require_approval` with missing `holds`, missing `rule`, or a spoofed `platform::` rule returns `ComposedDecision::Deny` with `Reason::PolicyError`, whereas a valid rule opens a hold for that rule.
+
+**Does not show.** Ticket creation in the Token Service from the resulting `HeldCall`.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+
+### POL-043: The advisor runs third and only on a request that Cedar would let through
+
+Partial; not security-critical; components at level library.
+
+**Shows.** When Cedar denies a request, `StubAdvisor::call_count()` is `0`; when Cedar permits or holds, the advisor is consulted after Cedar.
+
+**Does not show.** Trace span ordering in OpenTelemetry.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision`
+
+### POL-044: The set of required approvals R is the union of floor, team and advisor holds
+
+Partial; security-critical; components at level library.
+
+**Shows.** `evaluate_with_advisor` collects the sorted union `R` of Cedar holds (`platform::floor-hold-over-500`) and advisor holds (`rego::cfo-review`) and rejects colliding rule IDs.
+
+**Does not show.** Multi-approver ticket redemption across all holds in `R` inside a running Engine daemon.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+
+### POL-047: Before opening an approval the Engine re-evaluates as if every hold were satisfied
+
+Partial; security-critical; components at level library.
+
+**Shows.** Before returning `RequireApproval`, `evaluate_with_advisor` re-evaluates both Cedar and the advisor assuming every rule in `R` is in `approved_rules`, denying immediately when the advisor still denies.
+
+**Does not show.** Integration with the Approval Broker ticket store.
+
+Tests:
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+
+### POL-052: An Engine refuses a bundle whose annotationSemantics version it does not implement
+
+Partial; security-critical; components at level library.
+
+**Shows.** `EngineBundleLoader` refuses a validly two-signer-signed bundle with `annotation_semantics: 99`, keeping the previous bundle (`v5`) active.
+
+**Does not show.** Structured audit log event emission on load failure.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults`
+
+### POL-055: Three known-bad policy patterns are required checks
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** All three required bad patterns (unparseable operator `===`, unguarded optional attribute in a forbid, and a `has` guard combined with `||`) are rejected by `prove_team_bundle`.
+
+**Does not show.** Dedicated bundle-repository CI workflow trigger on external policy repos.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
+
+### POL-056: The validator rejects a guard written with ||
+
+Partial; security-critical; components at level library.
+
+**Shows.** `prove_team_bundle` rejects a forbid combining `has` with `||` (`DisjunctiveGuardInForbid`), including `(context.input has retry_count && ...) || context.boundary`.
+
+**Does not show.** CLI formatting of the error in an authoring workflow.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
+
+### POL-060: The policy administration point refuses to sign a bundle unless three properties are proved
+
+Partial; security-critical; components at level library.
+
+**Shows.** `sign_platform_bundle` and `sign_team_bundle` refuse to sign any bundle that violates team confinement, floor monotonicity, or non-skippable guarded forbids, and sign once all three hold.
+
+**Does not show.** Full external SMT solver integration over arbitrary arithmetic tautologies; `tatarus-pap` uses sound conservative 3-valued AST proofs + structural subsumption + `tatarus_policy::evaluate` replay.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample`
+- `tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions`
+- `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
+
+### POL-061: Proof 1: every team policy is confined to the team's own principals and resources
+
+Partial; security-critical; components at level library.
+
+**Shows.** Permits unconfined on `principal` or `resource` (including `principal.namespace == "finance" || context.boundary`) fail with a `ConfinementCounterexample` confirmed by `tatarus_policy::evaluate`; confined permits pass.
+
+**Does not show.** Full SMT equivalence over general arithmetic expressions.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample`
+
+### POL-062: Proof 2: a floor change never loosens a prior deny or hold unless both signers name it
+
+Partial; security-critical; components at level library.
+
+**Shows.** Removing a floor forbid or weakening `@approver_count("2")` to `"1"` fails `sign_platform_bundle` with `FloorMonotonicityViolation`; naming the exception with one person (even with two keys) fails; naming the exception with two distinct `Role::PolicySigner` people succeeds.
+
+**Does not show.** Full SMT solver equivalence for arbitrary restructured expressions that preserve semantics without structural subsumption.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions`
+
+### POL-063: Proof 3: no forbid can be skipped because each guards every optional attribute it reads
+
+Partial; security-critical; components at level library.
+
+**Shows.** Forbids with unguarded optional reads or `||`-combined `has` guards fail `prove_team_bundle`; `if context.input has ... then ... else true` guards pass.
+
+**Does not show.** CLI bundle authoring integration.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
+
+### POL-064: Proofs 1 and 3 run for every bundle and proof 2 for every floor change
+
+Partial; security-critical; components at level library.
+
+**Shows.** `prove_team_bundle` runs Proofs 1 and 3 (`ProofReport`), and `prove_platform_bundle` with `previous_floor: Some(...)` runs Proofs 1, 2, and 3 before signing.
+
+**Does not show.** Control-plane persistence of `ProofReport` records.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample`
+- `tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions`
+
+### POL-070: An amount is never compared without its currency
+
+Partial; security-critical; components at level library.
+
+**Shows.** Comparing unqualified `context.input.amount` without an ISO 4217 `currency` equality check fails with `UnqualifiedAmountWithoutCurrency`; pairing `currency == "EUR"` or using `amount_usd` passes.
+
+**Does not show.** Runtime currency conversion at Gate 4.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
 
 ### POL-075: A trust tier runs from 0 to 3
 
@@ -1738,6 +2119,17 @@ Tests:
 - `tatarus-token::tool_limits::the_spend_carries_the_digest_of_the_very_bytes_its_amount_is_read_from`
 - `tatarus-token::running_totals::the_amount_reserved_is_read_from_the_request_the_intent_names`
 
+### POL-123: A per-call threshold is always paired with a velocity limit
+
+Partial; security-critical; components at level library.
+
+**Shows.** A policy defining a per-call monetary threshold on a `FinancialTransaction` tool whose Registry `ToolEntry` has `cumulative_limit: None` is rejected with `ThresholdWithoutVelocityLimit`.
+
+**Does not show.** PostgreSQL running-total enforcement in the Token Service (`POL-124..125`).
+
+Tests:
+- `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
+
 ### POL-125: The running total is reserved in the same transaction as the mint
 
 Partial; security-critical; components at level library.
@@ -1773,6 +2165,116 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope`
 - `tatarus-relationship::property_invariants::record_ref_rejects_tuple_injection_characters`
+
+### POL-131: The platform bundle needs two signers
+
+Partial; security-critical; components at level library.
+
+**Shows.** Platform bundles require two distinct `Role::PolicySigner` human signers at both signing and `EngineBundleLoader` verification time; single signers and same-person multi-key signatures fail.
+
+**Does not show.** Hardware key custody ceremony.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults`
+
+### POL-134: Policy changes roll out in the fixed stage order
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `RolloutPipeline` enforces the exact stage order `lint -> proofs -> unit_tests -> shadow_evaluation -> canary_started -> canary_passed -> published`, recording `stage_log()` and refusing out-of-order calls.
+
+**Does not show.** Kubernetes controller orchestration across live nodes.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
+
+### POL-135: Automatic rollback when denials or errors jump
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `RolloutPipeline::evaluate_canary` automatically transitions to `RolledBack` with recorded cause when canary denial or `policy_error` basis-point rates jump above baseline + threshold.
+
+**Does not show.** Live Prometheus/OTLP metric scraping into `TrafficWindow`.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
+
+### POL-136: Lint reports a rule that can never match
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `lint_bundle` detects contradictory conditions (`resource.name == "issue_refund" && resource.name == "cancel_refund"`) and reports `PapLintKind::UnmatchableRule` naming the rule.
+
+**Does not show.** General SAT/SMT contradiction solving over arbitrary arithmetic expressions.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
+
+### POL-137: Lint reports a permit that a forbid always overrides
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `lint_bundle` detects a team permit structurally covered by a plain forbid and reports `PapLintKind::PermitAlwaysOverridden` naming both rules, confirmed by `tatarus_policy::evaluate`.
+
+**Does not show.** General semantic equivalence when the forbid covers the permit only through multi-rule disjunction.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold`
+
+### POL-138: Shadow evaluation lists every recorded request whose decision would change
+
+Partial; not security-critical; components at level library.
+
+**Shows.** `shadow_evaluate` replays 4 recorded requests against baseline and candidate stores and lists exact `DecisionDiff`s for the 2 changed requests (`req-600`, `req-500-01`) and no others.
+
+**Does not show.** Live traffic mirroring into `shadow_evaluate`.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
+
+### POL-139: tatarusctl policy rollback re-signs the last good bundle under a higher version
+
+Partial; security-critical; components at level library.
+
+**Shows.** `tatarusctl policy rollback` (backed by `rollback_platform_bundle`) re-signs good `v4` on top of bad `v5` as version `6` with two `Role::PolicySigner` keys, verified end-to-end via the `tatarusctl` binary.
+
+**Does not show.** Automatic pushing of the resulting `v6` file to remote fleet nodes.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults`
+
+### POL-140: An Engine never accepts an older bundle version
+
+Partial; security-critical; components at level library.
+
+**Shows.** `EngineBundleLoader` and `tatarusctl policy verify --version-state` refuse validly signed older bundle `v4` once `v5` or `v6` has been accepted.
+
+**Does not show.** Running network Engine daemon.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults`
+
+### POL-141: A bundle is published only after its canary has passed
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `RolloutPipeline::publish` fails with `StageOrderViolation` before canary passes and succeeds once `evaluate_canary` returns `CanaryOutcome::Passed`.
+
+**Does not show.** Deployed controller enforcement.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
+
+### POL-142: Every Engine must run a published bundle within the rollout window
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `check_fleet_rollout_lag` and `check_engine_bundle_freshness` track Engine versions against the rollout window, firing alerts at 7.5 minutes and marking lagging nodes `window_exceeded: true` past 15 minutes.
+
+**Does not show.** Live controller polling of remote Engine endpoints.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
 
 ### APR-026: The signing page shows tool, target and arguments in a fixed template with real values and sources
 
@@ -2175,7 +2677,7 @@ Tests:
 
 ### INS-134: A route that carries code execution or financial transactions cannot be fast only
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** `RouteInspectionConfig::new` rejects `RouterMode::FastOnly` with `RouterError::FastOnlyForbidden` whenever the route carries `ActionClass::CodeExecution` or `ActionClass::FinancialTransaction`.
 
@@ -2282,6 +2784,132 @@ Tests:
 - `tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current`
 - `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
 - `tatarus-registry::suite::validation::an_instruction_pin_in_another_scheme_is_refused`
+
+### REV-012: The Token Service refuses to mint for anything on the revocation list
+
+Partial; security-critical; components at level library.
+
+**Shows.** `TokenService::mint_root` and `TokenService::exchange` consult `RevocationSet` synchronously before issuing any token and refuse with `MintError::Revoked` across all seven selector classes: `txn`, `spiffe_id`, `pod_uid`, `sub` (and `SessionCutoff`), `tool`, `backend`, `namespace` and `agent_label`, while exchanges and mints that match no entry succeed.
+
+**Does not show.** The push/pull network transport from the Revocation service that populates the `RevocationSet` on a running deployment.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
+
+### REV-013: The Token Service refuses to renew for anything on the revocation list
+
+Partial; security-critical; components at level library.
+
+**Shows.** A live delegation tree is renewed once successfully via `TokenService::renew`, then revoked in `RevocationSet`; the subsequent renewal request is refused with `MintError::Revoked` in the same manner as an initial mint.
+
+**Does not show.** Persistence of the tree record in an external database across service restarts.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
+
+### REV-014: The mint-time path bounds a kill by the 60-second token lifetime
+
+Partial; security-critical; components at level library.
+
+**Shows.** Every minted token carries `exp - iat <= 60 s` (`TOKEN_MAX_TTL`), and `OAuthResourceServer` refuses any token presented after `exp` (`T0 + 61 s`) with `ExpiredOrInvalidWindow`, while `TokenService` refuses further mints or renewals once the revocation entry is present.
+
+**Does not show.** A disconnected cluster gateway measured against wall-clock time under live traffic.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+- `tatarus-token-service::phase1_attack_matrix::audience_replay`
+
+### REV-015: A delegation tree can be revoked by txn
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Inserting `RevocationSelector::Txn(txn)` refuses renewal on that tree (`kind: "txn"`) while a second tree belonging to the same user and workload under a distinct `txn` continues to renew.
+
+**Does not show.** Gate 2 push-set enforcement at a connected gateway replica (covered separately by `tatarus-pep`).
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-016: A workload can be revoked by SPIFFE ID
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Inserting `RevocationSelector::Workload(spiffe_id)` refuses token exchange for that workload (`kind: "spiffe_id"`) while a workload with a different `SpiffeId` continues to mint.
+
+**Does not show.** Gate 2 enforcement at the gateway and removal of the SPIRE registration entry.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-017: One instance of a workload can be revoked by pod_uid
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** For two pod replicas sharing the same workload `SpiffeId`, inserting `RevocationSelector::PodInstance(pod_r1)` refuses minting for `pod_r1` (`kind: "pod_uid"`) while minting for `pod_r2` succeeds.
+
+**Does not show.** Gate 2 enforcement on inbound requests at a gateway node.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-018: A user can be revoked by sub, which ends every tree that user started
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Inserting `RevocationSelector::Subject(sub)` refuses renewals and mints for that user (`kind: "sub"`) while another user's delegation tree continues to mint.
+
+**Does not show.** Gate 2 push-set enforcement across multiple connected gateway nodes.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-019: A tool or a backend can be revoked
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Inserting `RevocationSelector::Tool` refuses mints naming that `(backend, tool)` (`kind: "tool"`), and inserting `RevocationSelector::Backend` refuses mints targeting that backend (`kind: "backend"`), while mints targeting unrevoked backends succeed.
+
+**Does not show.** Gate 2 refusal on the gateway's request pipeline.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-021: Under a tenant kill the Token Service mints nothing for an actor or an audience in the namespace
+
+Partial; security-critical; components at level library.
+
+**Shows.** Under `RevocationSelector::TenantNamespace(finance)`, `TokenService` refuses both (a) a mint for an actor in `finance` targeting `support-mcp` in `support` and (b) a mint for an actor in `support` targeting `ledger-mcp` in `finance` (`kind: "tenant_namespace"`), while `support -> support` succeeds.
+
+**Does not show.** Multi-node revocation distribution from the Revocation service.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-022: A logical agent in a shared runtime can be revoked by its label, which stops the trees carrying it
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** On a shared workload hosting trees tagged `label-alpha` and `label-beta`, inserting `RevocationSelector::AdvisoryAgentLabel("label-alpha")` refuses renewals on the `label-alpha` tree while the `label-beta` tree on the same workload continues.
+
+**Does not show.** Gate 2 push-set enforcement on a gateway node.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
+
+### REV-023: A label revocation is recorded as advisory
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Every refusal caused by `RevocationSelector::AdvisoryAgentLabel` returns `MintError::Revoked { kind: "agent_label", advisory: true }`, explicitly marking the label kill as advisory in contrast to workload kills (`advisory: false`).
+
+**Does not show.** Console/CLI operator response formatting and operator runbook inspection.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
 
 ### REV-134: Three signals end a user's trees: a pushed event, a poll and expiry
 
@@ -2544,7 +3172,7 @@ Tests:
 
 ### OBS-066: The evidence pack lists every gap in a node's chain
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** `AuditLedger::export_evidence_pack` includes the open `ChainGap` naming `node_a` and `after_seq: 2`.
 
@@ -3125,7 +3753,7 @@ Tests:
 
 ### DEP-234: A kill that was not yet global was flagged as such to the operator who issued it
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** A kill accepted while partitioned from the global tier returns KillPropagationStatus::LocalOnlyNotYetGlobal to the operator at issue time.
 
@@ -3159,7 +3787,7 @@ Tests:
 
 ### OPS-026: A bypass cannot lift a revocation
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** ClusterRevocationNode::is_revoked continues returning true for revoked targets even when break_glass_bypass is true.
 
@@ -3170,7 +3798,7 @@ Tests:
 
 ### OPS-030: A bypass cannot release a credential outside its pinned origin
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
 **Shows.** Even with break_glass_bypass enabled, EgressGateway refuses releasing a credential outside its PinnedOrigin.
 
@@ -3239,31 +3867,72 @@ Tests:
 - `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
 - `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
 
+### RMP-020: Phase 0 writes the token profile as a conformance suite
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `OAuthResourceServer` and `TokenService` accept a profile-compliant `at+jwt` token carrying `client_id`, opaque `usr_<16hex>` `sub` and pinned ES256 signature (`SignatureAlgorithm::Ed25519` working keys are refused at `TokenService::new`), and reject an empty `client_id`, a non-opaque e-mail `sub` (`Subject::parse`), forged `alg: HS256` or `alg: EdDSA` headers naming the active `kid`, and an unsigned `alg: none` token.
+
+**Does not show.** Standalone cross-language conformance runner outside Cargo's test harness.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithms`
+
+### RMP-028: Phase 1 enforces one agent per identity at admission
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** `SignedEntryCatalog::check_agent_admission` and `sign_minimal_entry_catalog` refuse a second agent entry claiming a `SpiffeId` already assigned to an existing agent with `CatalogError::DuplicateWorkloadIdentity`.
+
+**Does not show.** Kubernetes ValidatingAdmissionWebhook / SPIRE controller admission wiring in a live cluster.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::registration_spoofing`
+
 ### RMP-029: Phase 1 binds tokens to the pod instance
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** Every exchanged delegation token cryptographically binds the caller's attested `pod_uid` and key confirmation (`cnf.x5t#S256`) inside the signed `at+jwt` claims, and the wire round-trip verifies both claims.
+**Shows.** Every exchanged delegation token cryptographically binds the caller's attested `pod_uid` and key confirmation (`cnf.x5t#S256`) inside the signed `at+jwt` claims (`tatarus-token`), and both `OAuthResourceServer::verify_access_token` and `TokenService::exchange` refuse a token presented from another pod replica or certificate of the same workload (`PodInstanceMismatch` / `SenderConstraintMismatch`).
 
 **Does not show.** Live SPIRE pod-UID attestation and runtime mTLS peer extraction at an enforcement point or network Token Service endpoint are not built in this crate.
 
 Tests:
 - `tatarus-token::phase1_attack_suite::state_isolation`
 - `tatarus-token::token_profile::every_mintable_token_round_trips`
+- `tatarus-token-service::phase1_attack_matrix::audience_replay`
+- `tatarus-token-service::phase1_attack_matrix::confused_deputy`
+
+### RMP-030: Phase 1 delivers the OAuth 2.1 resource server
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** `OAuthResourceServer::verify_access_token` refuses a call with no token (`MissingToken`), an expired token (`ExpiredOrInvalidWindow`), and a valid token minted for another audience (`AudienceMismatch`), while accepting a valid token for its own `ResourceUri` and required scope.
+
+**Does not show.** HTTP wire status framing (`WWW-Authenticate`) at the gateway listener.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::audience_replay`
 
 ### RMP-031: Phase 1 delivers the Token Service with its Phase 1 feature set
 
 Partial; security-critical; components at level library.
 
-**Shows.** The Token Service's Phase 1 exchange rules, ES256 certified working-key signing and verification, scope attenuation across lineages, hop/call budgets, atomic mint transactions, and cumulative running-total reservations are verified at the library level.
+**Shows.** `tatarus-token` and `tatarus-token-service` compose to enforce ES256 certified `TokenSigning` keys under `RootKeyClass::Issuer`, `TxnRecord` `state_isolation` enforcement, hop spending strictly on `agentic = true` targets (`0` hops on deterministic MCP backends), lineage scope narrowing, atomic CAS mint transactions, cumulative running-total reservations, the 15-minute renewal window, separate forwarding-gateway egress keys (`ADR 0006`), and request-bound replay-protected SVID proofs via `TokenService::exchange_with_proof` over `tatarus-exchange-proof`.
 
-**Does not show.** The networked Token Service HTTP/mTLS server, PostgreSQL/Valkey storage adapters, RS256 signing, approval-ticket binding at mint, and live IdP federation endpoints are separate.
+**Does not show.** The networked Token Service HTTP/mTLS listener, external HSM custody, live PostgreSQL/Valkey deployments, RS256 legacy signing, and approval-ticket mint binding remain separate.
 
 Tests:
 - `tatarus-token::exchange_rules::authority_only_narrows_along_any_chain`
 - `tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves`
 - `tatarus-token::running_totals::a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves`
 - `tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified`
+- `tatarus-token-service::phase1_attack_matrix::authenticated_actor_and_gateway_keys_have_distinct_roles`
+- `tatarus-token-service::phase1_attack_matrix::confused_deputy`
+- `tatarus-token-service::phase1_attack_matrix::state_isolation`
+- `tatarus-token-service::phase1_attack_matrix::hop_budget`
+- `tatarus-token-service::phase1_attack_matrix::prop_hop_spending_and_monotonic_attenuation`
+- `tatarus-token-service::phase1_attack_matrix::forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay`
 
 ### RMP-032: Phase 1 tests two-legged and three-legged flows against Keycloak, Entra and Okta
 
@@ -3275,6 +3944,17 @@ Partial; security-critical; components at level library, none.
 
 Tests:
 - `tatarus-federation::federation_matrix::six_cell_matrix_two_legged_and_three_legged_across_keycloak_entra_and_okta`
+
+### RMP-033: Phase 1 delivers the identity-provider revocation endpoint, the session check and the expiry rule
+
+Partial; security-critical; components at level library.
+
+**Shows.** Delivering `RevocationSelector::SessionCutoff { sub, cutoff }` refuses both downstream exchanges and renewals for delegation trees started at or before `cutoff` (`idp_session_cutoff`), while allowing a fresh login started strictly after `cutoff`, and tokens past `TOKEN_MAX_TTL` (`60 s`) are refused.
+
+**Does not show.** HTTP `POST /v1/revocations/idp-events` Shared Signals parser and periodic RFC 7662 introspection poller (covered in `tatarus-idp-events` and `tatarus-idp-session`).
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
 
 ### RMP-034: Phase 1 delivers the Entra, Okta and cloud STS adapters
 
@@ -3386,11 +4066,22 @@ Partial; security-critical; components at level library, none.
 Tests:
 - `tatarus-state-store::state_store_security::enforces_three_zone_postgres_day_zero_encryption_and_valkey_separation`
 
+### RMP-043: A minimal signed entry file stands in for the Registry until Phase 2
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `SignedEntryCatalog` signs canonical `MinimalEntryCatalogDoc` bytes via DSSE under two `Role::RegistryReviewer` signers; flipping one byte of the envelope causes `load_from_bytes` to refuse it, and restoring the byte allows entries to load and resolve.
+
+**Does not show.** Filesystem hot-reload watcher in a deployed Phase 1 pod.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::registration_spoofing`
+
 ### RMP-045: Phase 1 exit: six identity and delegation attack tests pass
 
 Partial; security-critical; components at level library, none, primitives.
 
-**Shows.** All six named Phase 1 exit identity and delegation attack tests (`confused_deputy`, `audience_replay`, `registration_spoofing`, `idp_termination`, `state_isolation`, `hop`) execute and pass without skipping against `tatarus-token`'s exchange and verification rules.
+**Shows.** All six named Phase 1 exit identity and delegation attack tests (`confused_deputy`, `audience_replay`, `registration_spoofing`, `idp_termination`, `state_isolation`, and `hop` / `hop_budget`) execute and pass without skipping across both `tatarus-token::phase1_attack_suite` and `tatarus-token-service::phase1_attack_matrix`.
 
 **Does not show.** End-to-end execution across live SPIRE, IdP, enforcement point, and networked Token Service deployments is outside this library test suite.
 
@@ -3401,6 +4092,12 @@ Tests:
 - `tatarus-token::phase1_attack_suite::idp_termination`
 - `tatarus-token::phase1_attack_suite::state_isolation`
 - `tatarus-token::phase1_attack_suite::hop`
+- `tatarus-token-service::phase1_attack_matrix::confused_deputy`
+- `tatarus-token-service::phase1_attack_matrix::audience_replay`
+- `tatarus-token-service::phase1_attack_matrix::registration_spoofing`
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
+- `tatarus-token-service::phase1_attack_matrix::state_isolation`
+- `tatarus-token-service::phase1_attack_matrix::hop_budget`
 
 ### RMP-046: Phase 1 exit: a compromised node's key is revoked, its trees re-signed and the time published
 
@@ -3413,16 +4110,41 @@ Partial; security-critical; components at level library, none.
 Tests:
 - `tatarus-node-state::node_state_and_compromise::compromised_node_key_revocation_rejects_old_state_resigns_active_trees_and_records_duration`
 
+### RMP-047: Phase 1 exit: the cost of high-assurance mode is published
+
+Partial; not security-critical; components at level library, none.
+
+**Shows.** `measure_assurance_cost` executes 50 renewals per mode in-process, recording median and p99 nanoseconds alongside per-hop asymmetric operation counts (`2` in Standard Mode vs `4` in High-Assurance Mode with fresh ES256 actor challenge signing/verification and canonical WAL mint-record serialization).
+
+**Does not show.** Request-bound SVID proof verification, durable writes, or network overhead under production load.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::hop_budget`
+
 ### RMP-048: Phase 2 delivers the Engine with the floor, team rules, the OPA advisor, typed values and errors deny
 
-Partial; security-critical; components at level library, none.
+Partial; security-critical; components at level library.
 
-**Shows.** DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and denies on evaluation errors.
+**Shows.** DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and denies on evaluation errors. Platform floor forbids override team permits and advisor `allow`s, Cedar and compiled JSON team rules take effect, and the restrict-only OPA advisor narrows Cedar decisions without minting permits.
 
 **Does not show.** Live external OPA sidecar transport and full deployed Engine service.
 
 Tests:
 - `tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny`
+- `tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines`
+- `tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample`
+
+### RMP-049: Phase 2 delivers publish-time proofs built on the Engine's own evaluation code
+
+Partial; security-critical; components at level library.
+
+**Shows.** Publish-time proofs in `tatarus-pap` link `tatarus-policy` at the exact workspace version and call `tatarus_policy::evaluate` directly to confirm cross-team confinement counterexamples and floor monotonicity violations.
+
+**Does not show.** Full SMT decision procedure over arbitrary non-linear expressions.
+
+Tests:
+- `tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample`
+- `tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions`
 
 ### RMP-050: Phase 2 delivers action classes
 
@@ -3449,6 +4171,18 @@ Tests:
 - `tatarus-registry::phase2_rmp051::remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invariants`
 - `tatarus-registry::phase2_rmp051::spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_deployments`
 - `tatarus-registry::phase2_rmp051::gradual_review_expiry_alerts_stages_immediate_quarantine_and_two_person_owner_renewal`
+
+### RMP-052: Phase 2 delivers the policy administration point with signed bundles, shadow evaluation and canary
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `tatarus-pap` delivers two-signer DSSE bundles (rejecting invalid signatures), non-enforcing `shadow_evaluate` diffs, and `RolloutPipeline` canary qualification with automatic rollback.
+
+**Does not show.** Cluster-wide controller distribution daemon.
+
+Tests:
+- `tatarus-pap::bundles_and_rollout::platform_bundle_enforces_two_distinct_signers_and_engine_retains_last_good_across_faults`
+- `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
 
 ### RMP-053: Phase 2 delivers identity-keyed budgets
 
