@@ -1,9 +1,11 @@
-# 0024. Resolved addresses are checked at connect time, and the client dials what was checked
+# 0025. Resolved addresses are checked at connect time, and the client dials what was checked
 
 Status: Proposed. No ledger ballot has been held on it. The number is the next
-free one: 0021 and 0022 are used on `claude/confident-mayer-zdjd86`, and 0023 is
-claimed on the ledger for the identity-provider events endpoint
-([comment 7449503696](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7449503696)).
+free one: 0021 and 0022 are used on `claude/confident-mayer-zdjd86`, and 0023 and
+0024 are claimed on the ledger for the identity-provider events endpoint
+([comment 7449503696](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7449503696))
+and for the session check and the expiry rule
+([comment 7449915129](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7449915129)).
 It adds nothing to the deviations register.
 
 ## Context

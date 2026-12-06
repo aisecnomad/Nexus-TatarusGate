@@ -69,7 +69,7 @@ fn legacy_ipv4(host: &str) -> Option<Ipv4Addr> {
 #[test]
 fn the_reference_parser_agrees_with_the_resolver_on_known_spellings() {
     // The values the libc resolver was observed to return for these hosts in
-    // the container that wrote this test (see ADR 0024).
+    // the container that wrote this test (see ADR 0025).
     let observed = [
         ("0xa9fea9fe", Ipv4Addr::new(169, 254, 169, 254)),
         ("127.1", Ipv4Addr::new(127, 0, 0, 1)),

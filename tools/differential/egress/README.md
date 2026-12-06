@@ -1,7 +1,7 @@
 # Differential check of the egress address table
 
 `tatarus_net::classify` decides which addresses a hardened client may dial
-([ADR 0024](../../../docs/adr/0024-resolved-addresses-are-checked-at-connect-time.md)).
+([ADR 0025](../../../docs/adr/0025-resolved-addresses-are-checked-at-connect-time.md)).
 This tool compares it with Python's `ipaddress` module, which follows the IANA
 special-purpose address registries, over about 1.5 million addresses.
 
