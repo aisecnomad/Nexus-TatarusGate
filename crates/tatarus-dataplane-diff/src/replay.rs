@@ -1,6 +1,8 @@
 //! Cross-data-plane differential replay and supported data-plane conformance matrix
 //! (`RMP-054`, `RMP-056`, `RMP-064`).
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use tatarus_core::RouteId;
 use tatarus_core::{OperationId, Outcome, Reason, Refusal, Sha256Digest, Stage, TicketId, TraceId};
@@ -17,8 +19,6 @@ use tatarus_pep::{
 pub const MIN_ENVOY_MAJOR: u16 = 1;
 /// Minimum Envoy minor version when `major == 1`.
 pub const MIN_ENVOY_MINOR: u16 = 40;
-/// Minimum `ext_proc` per-message timeout (`250 ms`) required so Envoy's 200 ms default never preempts inspection.
-pub const MIN_EXT_PROC_TIMEOUT_MS: u32 = 250;
 
 /// Data planes declared as supported at Phase 2 (`RMP-064`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -62,7 +62,7 @@ pub enum TrafficProtocol {
 }
 
 /// Scripted Engine decision for Gates 4–7 inside a [`RecordedTrafficVector`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RecordedEngineDecision {
     /// Engine allows the call with resolved target, operation ID, and canonical request bytes.
     Allow {
@@ -93,8 +93,19 @@ pub enum RecordedEngineDecision {
     PortError(PortFailure),
 }
 
+impl fmt::Debug for RecordedEngineDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Allow { .. } => f.write_str("Allow { .. }"),
+            Self::Refuse { refusal, .. } => f.debug_tuple("Refuse").field(&refusal.reason).finish(),
+            Self::Pause { .. } => f.write_str("Pause { .. }"),
+            Self::PortError(error) => f.debug_tuple("PortError").field(error).finish(),
+        }
+    }
+}
+
 /// Scripted backend transport outcome at Gate 7 once [`Forward::dispatch`] hands over the payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RecordedBackendOutcome {
     /// Backend connection failed before any request bytes left the node (`503 BackendUnavailable`).
     NotReached,
@@ -107,8 +118,18 @@ pub enum RecordedBackendOutcome {
     },
 }
 
+impl fmt::Debug for RecordedBackendOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotReached => "NotReached",
+            Self::NoAnswer => "NoAnswer",
+            Self::Answered { .. } => "Answered { .. }",
+        })
+    }
+}
+
 /// Scripted Gate 8 Engine response decision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RecordedGate8Decision {
     /// Engine releases sanitized response bytes with matching `(tag, operation)`.
     Release {
@@ -128,8 +149,18 @@ pub enum RecordedGate8Decision {
     PortError(PortFailure),
 }
 
-/// One deterministic recorded request/response scenario replayed identically across both data planes (`RMP-056`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for RecordedGate8Decision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Release { .. } => f.write_str("Release { .. }"),
+            Self::Withhold { .. } => f.write_str("Withhold { .. }"),
+            Self::PortError(error) => f.debug_tuple("PortError").field(error).finish(),
+        }
+    }
+}
+
+/// One scripted request/response scenario replayed through both in-process models (`RMP-056`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct RecordedTrafficVector {
     /// Unique human-readable scenario identifier.
     pub id: String,
@@ -165,6 +196,30 @@ pub struct RecordedTrafficVector {
     pub gate8_decision: RecordedGate8Decision,
 }
 
+impl fmt::Debug for RecordedTrafficVector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecordedTrafficVector")
+            .field("id", &self.id)
+            .field("protocol", &self.protocol)
+            .field("trace_id", &self.trace_id)
+            .field(
+                "inbound_bearer",
+                &self.inbound_bearer.as_deref().map(PresentedToken::new),
+            )
+            .field("engine_decision", &self.engine_decision)
+            .field(
+                "gate7_token_exchange",
+                &self
+                    .gate7_token_exchange
+                    .as_ref()
+                    .map(|token| PresentedToken::new(token)),
+            )
+            .field("backend_outcome", &self.backend_outcome)
+            .field("gate8_decision", &self.gate8_decision)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Envoy `ext_proc` body processing mode audited before allowing plain-Envoy traffic (`MODE-079..084`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvoyBodyMode {
@@ -189,7 +244,12 @@ pub struct EnvoyFilterSettings {
     pub observability_mode: bool,
     /// Request/response body mode.
     pub body_mode: EnvoyBodyMode,
-    /// Configured `ext_proc` message timeout in milliseconds (`>= 250 ms`).
+    /// Route can wait for the inline deep inspection deadline.
+    pub use_inline_deep_path: bool,
+    /// Route can wait for the hold-mode auditor before returning a pending ticket.
+    pub use_hold_path: bool,
+    /// Configured buffered `ext_proc` message timeout, in milliseconds.
+    /// Held full-duplex mode has no per-message timeout.
     pub message_timeout_ms: u32,
     /// Whether Envoy strips untrusted inbound `Authorization` before upstream.
     pub strips_inbound_authorization: bool,
@@ -205,7 +265,9 @@ impl EnvoyFilterSettings {
             failure_mode_allow: false,
             observability_mode: false,
             body_mode: EnvoyBodyMode::Buffered,
-            message_timeout_ms: 1_250,
+            use_inline_deep_path: true,
+            use_hold_path: false,
+            message_timeout_ms: 2_000,
             strips_inbound_authorization: true,
         }
     }
@@ -215,15 +277,27 @@ impl EnvoyFilterSettings {
     pub const fn is_compliant(&self) -> bool {
         let version_ok = self.envoy_major > MIN_ENVOY_MAJOR
             || (self.envoy_major == MIN_ENVOY_MAJOR && self.envoy_minor >= MIN_ENVOY_MINOR);
-        let body_ok = matches!(
-            self.body_mode,
-            EnvoyBodyMode::Buffered | EnvoyBodyMode::FullDuplexHeldUntilChecked
-        );
+        let body_ok = match self.body_mode {
+            EnvoyBodyMode::Buffered => {
+                use tatarus_core::limits::deadline;
+                let mut floor = deadline::ENGINE
+                    .saturating_add(deadline::FAST_PATH)
+                    .saturating_add(deadline::TOKEN_SERVICE);
+                if self.use_inline_deep_path {
+                    floor = floor.saturating_add(deadline::DEEP_PATH_INLINE);
+                }
+                if self.use_hold_path {
+                    floor = floor.saturating_add(deadline::DEEP_PATH_HOLD);
+                }
+                (self.message_timeout_ms as u128) > floor.as_millis()
+            }
+            EnvoyBodyMode::FullDuplexHeldUntilChecked => true,
+            EnvoyBodyMode::ForbiddenUnheldStream => false,
+        };
         version_ok
             && !self.failure_mode_allow
             && !self.observability_mode
             && body_ok
-            && self.message_timeout_ms >= MIN_EXT_PROC_TIMEOUT_MS
             && self.strips_inbound_authorization
     }
 }
@@ -638,7 +712,7 @@ impl Ports<Vec<u8>> for ForkPorts<'_> {
     }
 }
 
-/// Executes `vector` through the `agentgateway` fork in-process hook ([`tatarus_pep::decide`]).
+/// Exercises the fork hook's shared PEP ([`tatarus_pep::decide`]) with the scripted ports in `vector`.
 #[must_use]
 pub fn run_fork_dataplane(vector: &RecordedTrafficVector) -> DataPlaneObservation {
     let call = Call {
@@ -658,8 +732,8 @@ pub fn run_fork_dataplane(vector: &RecordedTrafficVector) -> DataPlaneObservatio
     }
 }
 
-/// Executes `vector` through the unmodified Envoy 1.40+ split-filter (`ext_authz` + `ext_proc`)
-/// decision pipeline, auditing `settings` before calling the Engine or Token Service (`RMP-054`).
+/// Models Envoy's `ext_authz` and `ext_proc` decision sequence with the shared PEP and scripted
+/// ports, checking `settings` before replaying Engine and Token Service results (`RMP-054`).
 #[must_use]
 pub fn run_plain_envoy_dataplane(
     vector: &RecordedTrafficVector,

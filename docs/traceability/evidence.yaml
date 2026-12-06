@@ -783,34 +783,46 @@ evidence:
       Deployment in one cluster, authorization policy delivery, stream distribution or continuous
       kill timing at a gateway.
 
+  - requirement: RMP-054
+    covers: partial
+    tests:
+      - tatarus-dataplane-diff::phase2_exit_gates::an_edge_user_without_an_inbound_bearer_still_requires_exchange
+      - tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence
+    shows: >
+      The in-process model reports a Gate 7 exchange for forwarded requests and detects a
+      scripted Envoy path that omits the exchange, including calls initiated by an edge user.
+    not_shown: >
+      Deployment of the external authorization and processing servers. Acceptance requires a
+      request through the tested Envoy listener and a backend observation of the exchanged
+      credential and request bytes.
+
   - requirement: RMP-056
     covers: partial
     tests:
       - tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence
       - tatarus-dataplane-diff::phase2_exit_gates::prop_differential_replay_catches_every_single_plane_mutation
     shows: >
-      `run_differential_replay` replays 16 recorded MCP, A2A and model traffic vectors across both
-      `run_fork_dataplane` (`tatarus_pep::decide`) and `run_plain_envoy_dataplane` (`ext_authz` Gates
-      1–3 + `ext_proc` Gates 4–8 with Gate 7 token exchange), reporting every field-level divergence
-      and failing deterministically when any single-plane fault (skipped Gate 7 revocation recheck,
-      unexchanged caller token, `503 -> 403` outage misclassification, or misconfigured Envoy stream)
-      is injected.
+      `run_differential_replay` compares 16 scripted MCP, A2A and model scenarios in memory.
+      One path invokes `tatarus_pep::decide` and the other drives the shared PEP in Envoy filter
+      order. The comparison detects all four injected differences in the suite.
     not_shown: >
-      Live network replay through compiled `agentgateway` and upstream `envoy` processes over sockets.
+      Replay through the tested fork and plain Envoy image listeners, including independent
+      observations of the backend credential and bytes for each input.
 
   - requirement: RMP-063
     covers: partial
     tests:
       - tatarus-dataplane-diff::phase2_exit_gates::changed_tool_definition_at_server_is_caught_on_list_and_call
     shows: >
-      Against a two-reviewer-signed `Registry` pinning `issue_refund` and `get_invoice` under
+      In process, against a two-reviewer-signed `Registry` pinning `issue_refund` and `get_invoice` under
       `rfc8785-jcs-v2`, mutating `issue_refund`'s `description` at the server causes
       `mediate_tools_list` (`Registry::check_tools_list` + `tatarus_mcp::filter_tools_list`) to flag
       `DriftedFromApprovedPin` and hide `issue_refund` while still serving `get_invoice`, and causes
       `mediate_tool_call` to refuse `issue_refund` with `Reason::ToolUnavailable` (`403`) at
       `Stage::Validate`.
     not_shown: >
-      End-to-end HTTP/SSE transport framing to an external MCP tool server process.
+      Requests through the deployed fork and plain Envoy listeners to a changed MCP tool server,
+      including backend confirmation that neither data plane dispatched a denied call.
 
   - requirement: RMP-064
     covers: partial
@@ -818,12 +830,13 @@ evidence:
       - tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence
       - tatarus-dataplane-diff::phase2_exit_gates::conformance_matrix_lists_only_data_planes_with_passing_rows
     shows: >
-      `evaluate_conformance_matrix` produces passing `DataPlaneRow`s (`16/16` vectors) for both
+      `evaluate_conformance_matrix` produces in-process model rows (`16/16` vectors) for both
       `SupportedDataPlane::AgentgatewayFork` and `SupportedDataPlane::PlainEnvoy`
       (`SUPPORTED_DATA_PLANES`), and fails if the corpus is empty or if any supported data plane lacks
       a passing row.
     not_shown: >
-      Live containerized Envoy 1.40+ and `agentgateway` binary smoke runs on a Kubernetes cluster.
+      Conformance rows for the deployed fork and plain Envoy images from requests through their
+      actual listeners and independently observed backend traffic.
 
   - requirement: RMP-066
     covers: partial

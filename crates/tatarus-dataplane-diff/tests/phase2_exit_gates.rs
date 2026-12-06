@@ -339,6 +339,46 @@ fn differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_
 }
 
 #[test]
+fn replay_diagnostics_omit_tokens_and_body_bytes() {
+    let mut vector = base_vector("diagnostic-vector", TrafficProtocol::McpToolsCall);
+    vector.inbound_bearer = Some("fixture-inbound-marker".to_owned());
+    vector.gate7_token_exchange = Ok("fixture-exchange-marker".to_owned());
+    let RecordedEngineDecision::Allow {
+        canonical_payload, ..
+    } = &mut vector.engine_decision
+    else {
+        panic!("expected an allowed fixture");
+    };
+    *canonical_payload = b"fixture-request-body".to_vec();
+    vector.backend_outcome = RecordedBackendOutcome::Answered {
+        raw_response: b"fixture-backend-body".to_vec(),
+    };
+    vector.gate8_decision = RecordedGate8Decision::Release {
+        sanitized_response: b"fixture-released-body".to_vec(),
+        corrupt_tag: false,
+        wrong_operation: None,
+    };
+
+    let diagnostic = format!(
+        "{vector:?} {:?} {:?} {:?}",
+        vector.engine_decision, vector.backend_outcome, vector.gate8_decision
+    );
+    for marker in [
+        "fixture-inbound-marker",
+        "fixture-exchange-marker",
+        "fixture-request-body",
+        "fixture-backend-body",
+        "fixture-released-body",
+    ] {
+        assert!(!diagnostic.contains(marker));
+        assert!(!diagnostic.contains(&format!("{:?}", marker.as_bytes())));
+    }
+    assert!(diagnostic.contains("diagnostic-vector"));
+    assert!(diagnostic.contains("Allow"));
+    assert!(diagnostic.contains("Release"));
+}
+
+#[test]
 fn an_edge_user_without_an_inbound_bearer_still_requires_exchange() {
     let mut request = base_vector("edge_user", TrafficProtocol::McpToolsCall);
     request.caller = Some(Caller::EdgeUser {
@@ -645,4 +685,31 @@ proptest! {
         };
         prop_assert!(run_differential_replay(&corpus, &settings, fault).is_err());
     }
+}
+
+#[test]
+fn envoy_requires_buffered_timeout_headroom_for_each_selected_inspection_path() {
+    use tatarus_dataplane_diff::EnvoyBodyMode;
+
+    let mut settings = EnvoyFilterSettings::hardened_default();
+    assert!(settings.is_compliant());
+    for (inline, hold, floor) in [
+        (false, false, 520_u32),
+        (true, false, 1520),
+        (false, true, 2520),
+        (true, true, 3520),
+    ] {
+        settings.use_inline_deep_path = inline;
+        settings.use_hold_path = hold;
+        settings.message_timeout_ms = floor;
+        assert!(!settings.is_compliant());
+        settings.message_timeout_ms = floor.saturating_add(1);
+        assert!(settings.is_compliant());
+    }
+
+    settings.body_mode = EnvoyBodyMode::FullDuplexHeldUntilChecked;
+    settings.message_timeout_ms = 0;
+    assert!(settings.is_compliant());
+    settings.body_mode = EnvoyBodyMode::ForbiddenUnheldStream;
+    assert!(!settings.is_compliant());
 }

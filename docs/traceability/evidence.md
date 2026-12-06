@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `antigravity/tatarus-dataplane-diff`. 38 of 3,889 requirements have an entry (32 of 2,757 security-critical): 1 full and 37 partial, over 116 named tests.
+Branch `antigravity/tatarus-dataplane-diff`. 39 of 3,889 requirements have an entry (33 of 2,757 security-critical): 1 full and 38 partial, over 117 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `antigravity/tatarus-dataplane-diff`. 38 of 3,889 requirements have an en
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 6 |
+| Roadmap | RMP | 171 | 0 | 7 |
 
 ## The entries
 
@@ -544,13 +544,25 @@ Tests:
 - `tatarus-revocation-api::pull::authorized_reader_replays_bounded_signed_pages_and_a_challenge_bound_heartbeat`
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 
+### RMP-054: Phase 2 delivers the Envoy servers, with token exchange at gate 7
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** The in-process model reports a Gate 7 exchange for forwarded requests and detects a scripted Envoy path that omits the exchange, including calls initiated by an edge user.
+
+**Does not show.** Deployment of the external authorization and processing servers. Acceptance requires a request through the tested Envoy listener and a backend observation of the exchanged credential and request bytes.
+
+Tests:
+- `tatarus-dataplane-diff::phase2_exit_gates::an_edge_user_without_an_inbound_bearer_still_requires_exchange`
+- `tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence`
+
 ### RMP-056: Phase 2 delivers the differential replay across data planes
 
 Partial; security-critical; components at level none, primitives.
 
-**Shows.** `run_differential_replay` replays 16 recorded MCP, A2A and model traffic vectors across both `run_fork_dataplane` (`tatarus_pep::decide`) and `run_plain_envoy_dataplane` (`ext_authz` Gates 1–3 + `ext_proc` Gates 4–8 with Gate 7 token exchange), reporting every field-level divergence and failing deterministically when any single-plane fault (skipped Gate 7 revocation recheck, unexchanged caller token, `503 -> 403` outage misclassification, or misconfigured Envoy stream) is injected.
+**Shows.** `run_differential_replay` compares 16 scripted MCP, A2A and model scenarios in memory. One path invokes `tatarus_pep::decide` and the other drives the shared PEP in Envoy filter order. The comparison detects all four injected differences in the suite.
 
-**Does not show.** Live network replay through compiled `agentgateway` and upstream `envoy` processes over sockets.
+**Does not show.** Replay through the tested fork and plain Envoy image listeners, including independent observations of the backend credential and bytes for each input.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence`
@@ -560,9 +572,9 @@ Tests:
 
 Partial; security-critical; components at level library, primitives.
 
-**Shows.** Against a two-reviewer-signed `Registry` pinning `issue_refund` and `get_invoice` under `rfc8785-jcs-v2`, mutating `issue_refund`'s `description` at the server causes `mediate_tools_list` (`Registry::check_tools_list` + `tatarus_mcp::filter_tools_list`) to flag `DriftedFromApprovedPin` and hide `issue_refund` while still serving `get_invoice`, and causes `mediate_tool_call` to refuse `issue_refund` with `Reason::ToolUnavailable` (`403`) at `Stage::Validate`.
+**Shows.** In process, against a two-reviewer-signed `Registry` pinning `issue_refund` and `get_invoice` under `rfc8785-jcs-v2`, mutating `issue_refund`'s `description` at the server causes `mediate_tools_list` (`Registry::check_tools_list` + `tatarus_mcp::filter_tools_list`) to flag `DriftedFromApprovedPin` and hide `issue_refund` while still serving `get_invoice`, and causes `mediate_tool_call` to refuse `issue_refund` with `Reason::ToolUnavailable` (`403`) at `Stage::Validate`.
 
-**Does not show.** End-to-end HTTP/SSE transport framing to an external MCP tool server process.
+**Does not show.** Requests through the deployed fork and plain Envoy listeners to a changed MCP tool server, including backend confirmation that neither data plane dispatched a denied call.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::changed_tool_definition_at_server_is_caught_on_list_and_call`
@@ -571,9 +583,9 @@ Tests:
 
 Partial; security-critical; components at level none, primitives.
 
-**Shows.** `evaluate_conformance_matrix` produces passing `DataPlaneRow`s (`16/16` vectors) for both `SupportedDataPlane::AgentgatewayFork` and `SupportedDataPlane::PlainEnvoy` (`SUPPORTED_DATA_PLANES`), and fails if the corpus is empty or if any supported data plane lacks a passing row.
+**Shows.** `evaluate_conformance_matrix` produces in-process model rows (`16/16` vectors) for both `SupportedDataPlane::AgentgatewayFork` and `SupportedDataPlane::PlainEnvoy` (`SUPPORTED_DATA_PLANES`), and fails if the corpus is empty or if any supported data plane lacks a passing row.
 
-**Does not show.** Live containerized Envoy 1.40+ and `agentgateway` binary smoke runs on a Kubernetes cluster.
+**Does not show.** Conformance rows for the deployed fork and plain Envoy images from requests through their actual listeners and independently observed backend traffic.
 
 Tests:
 - `tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence`
