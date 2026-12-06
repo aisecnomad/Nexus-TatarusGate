@@ -351,10 +351,10 @@ index 00000000..ae2995a5
 +serde = { version = "1.0", optional = true }
 diff --git a/crates/tatarus-vector-map/src/lib.rs b/crates/tatarus-vector-map/src/lib.rs
 new file mode 100644
-index 00000000..c4c27139
+index 00000000..734be1a2
 --- /dev/null
 +++ b/crates/tatarus-vector-map/src/lib.rs
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,613 @@
 +//! Clean-room permissive (`Apache-2.0 OR MIT`) linear-scan map replacement for `vector-map`.
 +
 +#![forbid(unsafe_code)]
@@ -575,7 +575,7 @@ index 00000000..c4c27139
 +	fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
 +		let iter = iter.into_iter();
 +		let (lower, _) = iter.size_hint();
-+		let mut map = Self::with_capacity(lower);
++		let mut map = Self::with_capacity(lower.min(4096));
 +		map.extend(iter);
 +		map
 +	}
@@ -787,7 +787,8 @@ index 00000000..c4c27139
 +		}
 +
 +		fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-+			let mut map = VecMap::with_capacity(access.size_hint().unwrap_or(0));
++			let cap = access.size_hint().unwrap_or(0).min(4096);
++			let mut map = VecMap::with_capacity(cap);
 +			while let Some((k, v)) = access.next_entry()? {
 +				map.insert(k, v);
 +			}
@@ -855,6 +856,82 @@ index 00000000..c4c27139
 +			*v += 1;
 +		}
 +		assert_eq!(Vec::from(map), vec![("k1", 7)]);
++	}
++
++	#[test]
++	fn oversized_size_hint_does_not_oom_on_collect() {
++		struct LyingHintIter(bool);
++		impl Iterator for LyingHintIter {
++			type Item = (&'static str, i32);
++			fn next(&mut self) -> Option<Self::Item> {
++				if self.0 {
++					None
++				} else {
++					self.0 = true;
++					Some(("k", 1))
++				}
++			}
++			fn size_hint(&self) -> (usize, Option<usize>) {
++				(usize::MAX, None)
++			}
++		}
++
++		let map: VecMap<_, _> = LyingHintIter(false).collect();
++		assert_eq!(map.len(), 1);
++		assert!(map.capacity() <= 4096);
++	}
++
++	#[cfg(feature = "serde_impl")]
++	#[test]
++	fn oversized_serde_size_hint_does_not_oom_on_deserialize() {
++		use serde::de::value::Error as DeError;
++		use serde::de::{Deserializer, IntoDeserializer, MapAccess, Visitor};
++		use serde::Deserialize;
++
++		struct HugeHintMapAccess(bool);
++		impl<'de> MapAccess<'de> for HugeHintMapAccess {
++			type Error = DeError;
++			fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
++				&mut self,
++				seed: K,
++			) -> Result<Option<K::Value>, Self::Error> {
++				if self.0 {
++					Ok(None)
++				} else {
++					self.0 = true;
++					seed.deserialize("k".into_deserializer()).map(Some)
++				}
++			}
++			fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
++				&mut self,
++				seed: V,
++			) -> Result<V::Value, Self::Error> {
++				seed.deserialize(1i32.into_deserializer())
++			}
++			fn size_hint(&self) -> Option<usize> {
++				Some(usize::MAX)
++			}
++		}
++
++		struct HugeHintDeserializer;
++		impl<'de> Deserializer<'de> for HugeHintDeserializer {
++			type Error = DeError;
++			fn deserialize_any<V: Visitor<'de>>(self, _v: V) -> Result<V::Value, Self::Error> {
++				unreachable!()
++			}
++			fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
++				visitor.visit_map(HugeHintMapAccess(false))
++			}
++			serde::forward_to_deserialize_any! {
++				bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
++				bytes byte_buf option unit unit_struct newtype_struct seq tuple
++				tuple_struct struct enum identifier ignored_any
++			}
++		}
++
++		let map: VecMap<String, i32> = VecMap::deserialize(HugeHintDeserializer).unwrap();
++		assert_eq!(map.get("k"), Some(&1));
++		assert!(map.capacity() <= 4096);
 +	}
 +
 +	#[test]
