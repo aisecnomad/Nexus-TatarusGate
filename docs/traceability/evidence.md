@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (28 of 2,757 security-critical): 1 full and 33 partial, over 113 named tests.
+Branch `antigravity/tatarus-token-service`. 54 of 3,889 requirements have an entry (47 of 2,757 security-critical): 1 full and 53 partial, over 123 named tests.
 
 ## By section
 
@@ -30,7 +30,7 @@ Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 2 |
-| Revocation and kill switch | REV | 151 | 0 | 0 |
+| Revocation and kill switch | REV | 151 | 0 | 11 |
 | Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 0 |
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 2 |
+| Roadmap | RMP | 171 | 0 | 11 |
 
 ## The entries
 
@@ -505,6 +505,132 @@ Tests:
 - `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
 - `tatarus-registry::suite::validation::an_instruction_pin_in_another_scheme_is_refused`
 
+### REV-012: The Token Service refuses to mint for anything on the revocation list
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `TokenService::mint_root` and `TokenService::exchange` consult `RevocationSet` synchronously before issuing any token and refuse with `MintError::Revoked` across all seven selector classes: `txn`, `spiffe_id`, `pod_uid`, `sub` (and `SessionCutoff`), `tool`, `backend`, `namespace` and `agent_label`, while exchanges and mints that match no entry succeed.
+
+**Does not show.** The push/pull network transport from the Revocation service that populates the `RevocationSet` on a running deployment.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
+
+### REV-013: The Token Service refuses to renew for anything on the revocation list
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** A live delegation tree is renewed once successfully via `TokenService::renew`, then revoked in `RevocationSet`; the subsequent renewal request is refused with `MintError::Revoked` in the same manner as an initial mint.
+
+**Does not show.** Persistence of the tree record in an external database across service restarts.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
+
+### REV-014: The mint-time path bounds a kill by the 60-second token lifetime
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Every minted token carries `exp - iat <= 60 s` (`TOKEN_MAX_TTL`), and `OAuthResourceServer` refuses any token presented after `exp` (`T0 + 61 s`) with `ExpiredOrInvalidWindow`, while `TokenService` refuses further mints or renewals once the revocation entry is present.
+
+**Does not show.** A disconnected cluster gateway measured against wall-clock time under live traffic.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+- `tatarus-token-service::phase1_attack_matrix::audience_replay`
+
+### REV-015: A delegation tree can be revoked by txn
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Inserting `RevocationSelector::Txn(txn)` refuses renewal on that tree (`kind: "txn"`) while a second tree belonging to the same user and workload under a distinct `txn` continues to renew.
+
+**Does not show.** Gate 2 push-set enforcement at a connected gateway replica (covered separately by `tatarus-pep`).
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-016: A workload can be revoked by SPIFFE ID
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Inserting `RevocationSelector::Workload(spiffe_id)` refuses token exchange for that workload (`kind: "spiffe_id"`) while a workload with a different `SpiffeId` continues to mint.
+
+**Does not show.** Gate 2 enforcement at the gateway and removal of the SPIRE registration entry.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-017: One instance of a workload can be revoked by pod_uid
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** For two pod replicas sharing the same workload `SpiffeId`, inserting `RevocationSelector::PodInstance(pod_r1)` refuses minting for `pod_r1` (`kind: "pod_uid"`) while minting for `pod_r2` succeeds.
+
+**Does not show.** Gate 2 enforcement on inbound requests at a gateway node.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-018: A user can be revoked by sub, which ends every tree that user started
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Inserting `RevocationSelector::Subject(sub)` refuses renewals and mints for that user (`kind: "sub"`) while another user's delegation tree continues to mint.
+
+**Does not show.** Gate 2 push-set enforcement across multiple connected gateway nodes.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-019: A tool or a backend can be revoked
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Inserting `RevocationSelector::Tool` refuses mints naming that `(backend, tool)` (`kind: "tool"`), and inserting `RevocationSelector::Backend` refuses mints targeting that backend (`kind: "backend"`), while mints targeting unrevoked backends succeed.
+
+**Does not show.** Gate 2 refusal on the gateway's request pipeline.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-021: Under a tenant kill the Token Service mints nothing for an actor or an audience in the namespace
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Under `RevocationSelector::TenantNamespace(finance)`, `TokenService` refuses both (a) a mint for an actor in `finance` targeting `support-mcp` in `support` and (b) a mint for an actor in `support` targeting `ledger-mcp` in `finance` (`kind: "tenant_namespace"`), while `support -> support` succeeds.
+
+**Does not show.** Multi-node revocation distribution from the Revocation service.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+
+### REV-022: A logical agent in a shared runtime can be revoked by its label, which stops the trees carrying it
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** On a shared workload hosting trees tagged `label-alpha` and `label-beta`, inserting `RevocationSelector::AdvisoryAgentLabel("label-alpha")` refuses renewals on the `label-alpha` tree while the `label-beta` tree on the same workload continues.
+
+**Does not show.** Gate 2 push-set enforcement on a gateway node.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
+
+### REV-023: A label revocation is recorded as advisory
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Every refusal caused by `RevocationSelector::AdvisoryAgentLabel` returns `MintError::Revoked { kind: "agent_label", advisory: true }`, explicitly marking the label kill as advisory in contrast to workload kills (`advisory: false`).
+
+**Does not show.** Console/CLI operator response formatting and operator runbook inspection.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage`
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
+
 ### KEY-018: Each key in the key manager is usable by exactly one workload identity
 
 Partial; security-critical; components at level library.
@@ -545,6 +671,115 @@ Tests:
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 - `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
 - `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
+
+### RMP-020: Phase 0 writes the token profile as a conformance suite
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** `OAuthResourceServer` and `TokenService` accept a profile-compliant `at+jwt` token carrying `client_id`, opaque `usr_<16hex>` `sub` and pinned EdDSA signature, and reject an empty `client_id`, a non-opaque e-mail `sub` (`Subject::parse`), a forged `alg: HS256` header naming the active `kid`, and an unsigned `alg: none` token.
+
+**Does not show.** Standalone cross-language conformance runner outside Cargo's test harness.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithms`
+
+### RMP-028: Phase 1 enforces one agent per identity at admission
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** `SignedEntryCatalog::check_agent_admission` and `sign_minimal_entry_catalog` refuse a second agent entry claiming a `SpiffeId` already assigned to an existing agent with `CatalogError::DuplicateWorkloadIdentity`.
+
+**Does not show.** Kubernetes ValidatingAdmissionWebhook / SPIRE controller admission wiring in a live cluster.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::registration_spoofing`
+
+### RMP-029: Phase 1 binds tokens to the pod instance
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Tokens minted by `TokenService` bind `pod_uid` and `cnf` (`x5t#S256`), and both `OAuthResourceServer::verify_access_token` and `TokenService::exchange` refuse a token presented from another pod replica of the same workload (`PodInstanceMismatch` / `CallerPodMismatch`).
+
+**Does not show.** Extraction of `pod_uid` and X.509-SVID thumbprints from a live TLS 1.3 socket.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::audience_replay`
+- `tatarus-token-service::phase1_attack_matrix::confused_deputy`
+
+### RMP-030: Phase 1 delivers the OAuth 2.1 resource server
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** `OAuthResourceServer::verify_access_token` refuses a call with no token (`MissingToken`), an expired token (`ExpiredOrInvalidWindow`), and a valid token minted for another audience (`AudienceMismatch`), while accepting a valid token for its own `ResourceUri` and required scope.
+
+**Does not show.** HTTP wire status framing (`WWW-Authenticate`) at the gateway listener.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::audience_replay`
+
+### RMP-031: Phase 1 delivers the Token Service with its Phase 1 feature set
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `TokenService` certifies working `TokenSigning` keys under `RootKeyClass::Issuer` (verified via `verify_key_certificate`), records `state_isolation` on every `TxnRecord`, spends hops strictly for `agentic = true` entries (`0` hops for deterministic MCP backends), enforces the 15-minute renewal window (a chain of active tokens renews through 15 minutes and is refused at 15m01s), and rejects expired compact credentials on renewal. A service test uses distinct authenticated actor and gateway keys. The resource accepts the gateway-bound child only from its gateway, and a direct high-assurance renewal requires the signed actor’s pod and certificate.
+
+**Does not show.** The network server, external HSM custody, and request-bound, replay-protected actor proofs for high-assurance forwarded requests.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::authenticated_actor_and_gateway_keys_have_distinct_roles`
+- `tatarus-token-service::phase1_attack_matrix::confused_deputy`
+- `tatarus-token-service::phase1_attack_matrix::state_isolation`
+- `tatarus-token-service::phase1_attack_matrix::hop_budget`
+- `tatarus-token-service::phase1_attack_matrix::prop_hop_spending_and_monotonic_attenuation`
+
+### RMP-033: Phase 1 delivers the identity-provider revocation endpoint, the session check and the expiry rule
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Delivering `RevocationSelector::SessionCutoff { sub, cutoff }` refuses both downstream exchanges and renewals for delegation trees started at or before `cutoff` (`idp_session_cutoff`), while allowing a fresh login started strictly after `cutoff`, and tokens past `TOKEN_MAX_TTL` (`60 s`) are refused.
+
+**Does not show.** HTTP `POST /v1/revocations/idp-events` Shared Signals parser and periodic RFC 7662 introspection poller (covered in `tatarus-idp-events` and `tatarus-idp-session`).
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
+
+### RMP-043: A minimal signed entry file stands in for the Registry until Phase 2
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `SignedEntryCatalog` signs canonical `MinimalEntryCatalogDoc` bytes via DSSE under two `Role::RegistryReviewer` signers; flipping one byte of the envelope causes `load_from_bytes` to refuse it, and restoring the byte allows entries to load and resolve.
+
+**Does not show.** Filesystem hot-reload watcher in a deployed Phase 1 pod.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::registration_spoofing`
+
+### RMP-045: Phase 1 exit: six identity and delegation attack tests pass
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** Six named, non-skipped tests execute and pass in `tatarus-token-service::phase1_attack_matrix`: `confused_deputy`, `audience_replay`, `registration_spoofing`, `idp_termination`, `state_isolation`, and `hop_budget`.
+
+**Does not show.** End-to-end execution over live Kubernetes mTLS sockets rather than in-process `TokenService`, `OAuthResourceServer`, and `SignedEntryCatalog` APIs.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::confused_deputy`
+- `tatarus-token-service::phase1_attack_matrix::audience_replay`
+- `tatarus-token-service::phase1_attack_matrix::registration_spoofing`
+- `tatarus-token-service::phase1_attack_matrix::idp_termination`
+- `tatarus-token-service::phase1_attack_matrix::state_isolation`
+- `tatarus-token-service::phase1_attack_matrix::hop_budget`
+
+### RMP-047: Phase 1 exit: the cost of high-assurance mode is published
+
+Partial; not security-critical; components at level none, primitives.
+
+**Shows.** `measure_assurance_cost` executes 50 renewals per mode. Both verify the input credential and sign its replacement. The high-assurance harness also signs and checks a synthetic challenge and serializes the mint record. The benchmark boundary is documented in `docs/phase-1.md`.
+
+**Does not show.** Request-bound SVID proof verification, durable writes, or network overhead under production load.
+
+Tests:
+- `tatarus-token-service::phase1_attack_matrix::hop_budget`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
