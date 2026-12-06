@@ -415,7 +415,11 @@ mod tests {
                 assert!(flags.contains(&"pii".to_owned()));
                 assert!(flags.contains(&"financial".to_owned()));
             }
-            other => panic!("expected OpaTaint, got {other:?}"),
+            CombinedDecision::Allow
+            | CombinedDecision::CedarDeny
+            | CombinedDecision::OpaDeny(_)
+            | CombinedDecision::OpaRequireApproval(_)
+            | CombinedDecision::OpaUnavailable(_) => panic!("expected OpaTaint, got {d:?}"),
         }
     }
 

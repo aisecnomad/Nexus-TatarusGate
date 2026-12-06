@@ -79,7 +79,7 @@ impl<'a> HttpSigner<'a> {
             key_id.to_string(),
             nonce,
             self.tag.clone(),
-        );
+        )?;
 
         let params_line = params.to_input_string();
         let base = build_signature_base(covered, components, &params_line)?;

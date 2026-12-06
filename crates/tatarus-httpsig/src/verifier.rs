@@ -86,34 +86,34 @@ impl<'a> HttpVerifier<'a> {
         let params = SignatureParams::from_input_string(input_value)?;
 
         // Check algorithm.
-        if params.alg != "ed25519" {
+        if params.alg() != "ed25519" {
             return Err(HttpSigError::MalformedInput(format!(
                 "unsupported algorithm: {}",
-                params.alg
+                params.alg()
             )));
         }
 
         let now_secs = self.clock.now().0.checked_div(1000).unwrap_or(0);
 
         // Check not from the future (with skew tolerance).
-        if params.created > now_secs.saturating_add(self.config.clock_skew_secs) {
+        if params.created() > now_secs.saturating_add(self.config.clock_skew_secs) {
             return Err(HttpSigError::NotYetValid);
         }
 
         // Check expiry.
-        if let Some(expires) = params.expires
+        if let Some(expires) = params.expires()
             && now_secs > expires.saturating_add(self.config.clock_skew_secs)
         {
             return Err(HttpSigError::Expired);
         }
 
         // Check freshness (signature must not be older than the window).
-        if now_secs.saturating_sub(params.created) > self.config.freshness_secs.saturating_add(self.config.clock_skew_secs) {
+        if now_secs.saturating_sub(params.created()) > self.config.freshness_secs.saturating_add(self.config.clock_skew_secs) {
             return Err(HttpSigError::Expired);
         }
 
         // Check nonce replay.
-        if let Some(ref nonce) = params.nonce
+        if let Some(nonce) = params.nonce()
             && let Some(store) = nonce_store
             && store.seen(nonce)
         {
@@ -122,7 +122,7 @@ impl<'a> HttpVerifier<'a> {
 
         // Reconstruct signature base.
         let params_line = params.to_input_string();
-        let base = build_signature_base(&params.covered, components, &params_line)?;
+        let base = build_signature_base(params.covered(), components, &params_line)?;
 
         // Decode the signature.
         let sig_bytes = b64url_decode_strict(sig_b64)

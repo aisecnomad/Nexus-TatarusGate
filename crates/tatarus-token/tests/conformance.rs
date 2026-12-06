@@ -255,7 +255,7 @@ fn c10_child_cannot_outlive_parent() {
         )
         .unwrap();
 
-    clock.advance(Duration::from_secs(20));
+    clock.advance(Duration::from_secs(50));
 
     let exchange = TokenExchange::new(ISSUER, &key, &clock);
     let child = exchange
@@ -281,7 +281,7 @@ fn c11_expired_token_rejected_with_skew_tolerance() {
     let (key, clock) = setup();
     let minted = mint_root(&key, &clock);
 
-    clock.advance(Duration::from_secs(34));
+    clock.advance(Duration::from_secs(64));
     let verifier = TokenVerifier::new(ISSUER, &clock);
     let result = verifier.verify(
         minted.compact(),

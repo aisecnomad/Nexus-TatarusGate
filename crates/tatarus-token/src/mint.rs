@@ -9,22 +9,6 @@ use crate::claims::{CnfClaim, DelegationClaims, token_header};
 use crate::error::TokenError;
 use crate::record::MintRecord;
 
-/// A request to mint a delegation token with explicit parameters.
-pub struct MintRequest {
-    /// The originating principal.
-    pub sub: Subject,
-    /// The audience (single resource URI).
-    pub aud: ResourceUri,
-    /// The presenter's proof-of-possession key (JWK thumbprint).
-    pub presenter_key: KeyId,
-    /// How many agentic hops to allow (at most [`HOPS_CEILING`]).
-    pub hops: u8,
-    /// State-isolation mode.
-    pub state_isolation: StateIsolation,
-    /// Lifetime in seconds (1..=60).
-    pub lifetime_secs: u16,
-}
-
 /// The result of a successful mint.
 #[derive(Debug)]
 pub struct MintedToken {
@@ -76,35 +60,6 @@ impl<'a> TokenMint<'a> {
     ///
     /// The token carries the full hop budget ([`HOPS_CEILING`]) and the
     /// maximum lifetime ([`TOKEN_MAX_TTL`]). Each exchange narrows from here.
-    /// Mints a token from explicit parameters.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidClaims`] when the hop budget or lifetime
-    /// violates the specification ceiling.
-    pub fn mint(&self, req: MintRequest) -> Result<MintedToken, TokenError> {
-        if req.hops > HOPS_CEILING {
-            return Err(TokenError::InvalidClaims(
-                "hop budget exceeds HOPS_CEILING",
-            ));
-        }
-        if req.lifetime_secs == 0 {
-            return Err(TokenError::InvalidClaims("lifetime must be positive"));
-        }
-        let max_ttl = u16::try_from(TOKEN_MAX_TTL.as_secs()).unwrap_or(u16::MAX);
-        if req.lifetime_secs > max_ttl {
-            return Err(TokenError::InvalidClaims(
-                "lifetime exceeds TOKEN_MAX_TTL",
-            ));
-        }
-        self.mint_inner(
-            req.sub, req.aud, req.presenter_key, req.state_isolation,
-            None, req.hops, Some(req.lifetime_secs),
-        )
-    }
-
-    /// Mints a root token for a new delegation tree.
-    ///
-    /// Uses the full hop budget and maximum lifetime from the specification.
     pub fn mint_root(
         &self,
         sub: Subject,
@@ -112,7 +67,7 @@ impl<'a> TokenMint<'a> {
         cnf_jkt: KeyId,
         state_isolation: StateIsolation,
     ) -> Result<MintedToken, TokenError> {
-        self.mint_inner(sub, aud, cnf_jkt, state_isolation, None, HOPS_CEILING, None)
+        self.mint_inner(sub, aud, cnf_jkt, state_isolation, None, HOPS_CEILING)
     }
 
     /// Re-mints a token within an existing delegation tree.
@@ -133,7 +88,7 @@ impl<'a> TokenMint<'a> {
                 "hop_remaining exceeds HOPS_CEILING",
             ));
         }
-        self.mint_inner(sub, aud, cnf_jkt, state_isolation, Some(txn), hop_remaining, None)
+        self.mint_inner(sub, aud, cnf_jkt, state_isolation, Some(txn), hop_remaining)
     }
 
     fn mint_inner(
@@ -144,17 +99,14 @@ impl<'a> TokenMint<'a> {
         state_isolation: StateIsolation,
         existing_txn: Option<Txn>,
         hop_remaining: u8,
-        custom_lifetime_secs: Option<u16>,
     ) -> Result<MintedToken, TokenError> {
         let now = self.clock.now();
         let iat = now.0.checked_div(1000).ok_or(
             TokenError::InvalidClaims("clock returned an invalid time"),
         )?;
 
-        let lifetime_secs = match custom_lifetime_secs {
-            Some(s) => i64::from(s),
-            None => i64::try_from(TOKEN_MAX_TTL.as_secs()).unwrap_or(i64::MAX),
-        };
+        let lifetime_secs = i64::try_from(TOKEN_MAX_TTL.as_secs())
+            .unwrap_or(i64::MAX);
         let exp = iat.checked_add(lifetime_secs).ok_or(
             TokenError::InvalidClaims("expiry overflow"),
         )?;

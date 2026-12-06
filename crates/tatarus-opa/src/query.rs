@@ -157,9 +157,12 @@ mod tests {
             restriction: None,
             taint_flags: Vec::new(),
         };
-        match result.into_verdict() {
-            OpaVerdict::Deny(reason) => assert_eq!(reason, "nope"),
-            other => panic!("expected Deny, got {other:?}"),
+        let v = result.into_verdict();
+        match v {
+            OpaVerdict::Deny(ref reason) => assert_eq!(reason, "nope"),
+            OpaVerdict::Allow
+            | OpaVerdict::RequireApproval(_)
+            | OpaVerdict::RaiseTaint(_) => panic!("expected Deny, got {v:?}"),
         }
     }
 
@@ -171,9 +174,12 @@ mod tests {
             restriction: Some("require_approval".into()),
             taint_flags: Vec::new(),
         };
-        match result.into_verdict() {
-            OpaVerdict::RequireApproval(reason) => assert_eq!(reason, "needs human"),
-            other => panic!("expected RequireApproval, got {other:?}"),
+        let v = result.into_verdict();
+        match v {
+            OpaVerdict::RequireApproval(ref reason) => assert_eq!(reason, "needs human"),
+            OpaVerdict::Allow
+            | OpaVerdict::Deny(_)
+            | OpaVerdict::RaiseTaint(_) => panic!("expected RequireApproval, got {v:?}"),
         }
     }
 
@@ -185,11 +191,14 @@ mod tests {
             restriction: Some("raise_taint".into()),
             taint_flags: vec!["pii".into(), "financial".into()],
         };
-        match result.into_verdict() {
-            OpaVerdict::RaiseTaint(flags) => {
-                assert_eq!(flags, vec!["pii", "financial"]);
+        let v = result.into_verdict();
+        match v {
+            OpaVerdict::RaiseTaint(ref flags) => {
+                assert_eq!(*flags, vec!["pii", "financial"]);
             }
-            other => panic!("expected RaiseTaint, got {other:?}"),
+            OpaVerdict::Allow
+            | OpaVerdict::Deny(_)
+            | OpaVerdict::RequireApproval(_) => panic!("expected RaiseTaint, got {v:?}"),
         }
     }
 }
