@@ -628,3 +628,132 @@ fn enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes()
         ReleaseOutcome::Outage(ref o) if o.http_status == 503 && o.retry_after_secs >= 1
     ));
 }
+
+#[test]
+fn secret_references_validate_each_input_and_preserve_the_wire_format() {
+    let reference = secret_ref(
+        ExternalVaultKind::CustomExternal,
+        "test.tenant",
+        "service/key",
+    );
+    let encoded = serde_json::to_value(&reference).unwrap();
+    let decoded: VaultSecretRef = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(decoded.vault_kind(), ExternalVaultKind::CustomExternal);
+    assert_eq!(decoded.tenant_id(), "test.tenant");
+    assert_eq!(decoded.secret_path(), "service/key");
+    assert_eq!(decoded, reference);
+
+    for tenant in [".", "..", "a..b"] {
+        assert!(
+            VaultSecretRef::new(reference.vault_kind(), tenant, reference.secret_path()).is_err()
+        );
+        let mut bad = encoded.clone();
+        bad["tenant_id"] = tenant.into();
+        assert!(serde_json::from_value::<VaultSecretRef>(bad).is_err());
+    }
+    let mut bad_path = encoded.clone();
+    bad_path["secret_path"] = "a/./b".into();
+    assert!(serde_json::from_value::<VaultSecretRef>(bad_path).is_err());
+    let mut extra_field = encoded;
+    extra_field["unrecognized"] = true.into();
+    assert!(serde_json::from_value::<VaultSecretRef>(extra_field).is_err());
+}
+
+#[test]
+fn headers_require_an_ascii_field_name_and_visible_prefix_and_value() {
+    use tatarus_vault::{DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential};
+    for (name, prefix, value, expected) in [
+        ("x-ü", "", "valid", CredentialError::InvalidHeaderName),
+        ("x(y)", "", "valid", CredentialError::InvalidHeaderName),
+        (" x-key", "", "valid", CredentialError::InvalidHeaderName),
+        (
+            "x-key",
+            "préfix",
+            "valid",
+            CredentialError::InvalidHeaderName,
+        ),
+        (
+            "x-key",
+            "two words",
+            "valid",
+            CredentialError::InvalidHeaderName,
+        ),
+        ("x-key", "", "välue", CredentialError::InvalidSecretValue),
+    ] {
+        let result = EgressCredential::new(
+            name,
+            prefix,
+            value.to_owned(),
+            CredentialKind::ShortLivedApiKey,
+            T0.plus(Duration::from_secs(10)),
+            T0,
+            DEFAULT_MAX_CREDENTIAL_TTL,
+        );
+        assert_eq!(result.unwrap_err(), expected);
+    }
+}
+
+#[test]
+fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
+    let sref = secret_ref(
+        ExternalVaultKind::CustomExternal,
+        "tenant-a",
+        "provider/key",
+    );
+    let target = backend("provider-api");
+    let proof = valid_token(
+        "tenant-a",
+        "provider-api",
+        T0.plus(Duration::from_secs(120)),
+    );
+    let request = CredentialReleaseRequest {
+        caller_role: CallerRole::EgressGateway,
+        route_kind: RouteKind::ModelProvider,
+        target_backend: &target,
+        requires_brokered_credential: true,
+        secret_ref: Some(&sref),
+        proof: Some(&proof),
+        required_approval_digest: None,
+    };
+    let expires_at = T0.plus(Duration::from_secs(10));
+    let mut vault = InMemoryExternalVault::new();
+    vault.insert(
+        sref.clone(),
+        StoredVaultSecret {
+            header_name: "x-key".to_owned(),
+            header_prefix: String::new(),
+            secret: "test-value".to_owned(),
+            kind: CredentialKind::ShortLivedApiKey,
+            expires_at,
+        },
+    );
+    for (error, now) in [
+        (VaultError::Unavailable, UnixMillis(T0.0 - 1)),
+        (VaultError::Unavailable, expires_at),
+        (VaultError::SecretNotFound, T0),
+        (
+            VaultError::NonCompliantCredential(CredentialError::InvalidHeaderName),
+            T0,
+        ),
+    ] {
+        let mut broker = VaultBroker::default();
+        vault.forced_error = None;
+        assert!(matches!(
+            broker.release_for_egress(&request, &mut vault, T0),
+            ReleaseOutcome::Released {
+                served_from_model_lease: false,
+                ..
+            }
+        ));
+        vault.forced_error = Some(error);
+        assert!(matches!(
+            broker.release_for_egress(&request, &mut vault, now),
+            ReleaseOutcome::Outage(_)
+        ));
+        vault.forced_error = Some(VaultError::Unavailable);
+        assert!(matches!(
+            broker.release_for_egress(&request, &mut vault, T0),
+            ReleaseOutcome::Outage(_)
+        ));
+    }
+}
