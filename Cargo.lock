@@ -2251,6 +2251,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-egress"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "proptest",
+ "serde",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "tatarus-engine"
 version = "0.1.0"
 dependencies = [

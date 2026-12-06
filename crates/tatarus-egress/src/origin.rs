@@ -1,0 +1,334 @@
+//! SSRF-hardened canonical HTTPS origins and destination IP validation
+//! (`SUP-056`, `OPS-030`, `DEP-035`, `REL-074`).
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Errors returned when parsing or validating an outbound destination origin.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum OriginError {
+    /// Destination scheme is missing or not `https`.
+    #[error("outbound origin must use the https scheme")]
+    NonHttpsScheme,
+    /// Origin contained userinfo (`@`), backslash, whitespace, control bytes or path segments.
+    #[error("outbound origin contains forbidden syntax or path/userinfo components")]
+    MalformedOrigin,
+    /// Hostname is empty, too long, a literal IP address, or fails RFC 1035/1123 syntax.
+    #[error("outbound host is invalid or a disallowed literal IP address")]
+    InvalidHost,
+    /// Port is zero or unparseable.
+    #[error("outbound port is invalid")]
+    InvalidPort,
+    /// Resolved IP address set is empty or contains a non-globally-routable IP (SSRF defense).
+    #[error("resolved destination IP is empty or non-globally-routable")]
+    NonGlobalResolvedIp,
+}
+
+/// Canonical, SSRF-hardened HTTPS origin (`https://<lowercase-hostname>:<port>`).
+///
+/// Rejects userinfo, paths, queries, fragments, control characters, trailing
+/// dots, literal IP addresses and non-HTTPS schemes at construction time so
+/// pinned-origin equality (`SUP-056`, `OPS-030`) is exact and unambiguous.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PinnedOrigin {
+    host: String,
+    port: u16,
+}
+
+impl PinnedOrigin {
+    /// Parses and canonicalizes an HTTPS origin such as `https://api.partner.example`
+    /// or `https://api.partner.example:8443`.
+    ///
+    /// # Errors
+    /// Returns [`OriginError`] if the input is not a strict `https://host[:port]`
+    /// origin with a valid DNS hostname (no literal IPs, no userinfo, no paths).
+    pub fn parse(raw: &str) -> Result<Self, OriginError> {
+        if raw.is_empty()
+            || raw.len() > 300
+            || raw.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
+        {
+            return Err(OriginError::MalformedOrigin);
+        }
+
+        let Some((scheme, rest)) = raw.split_once("://") else {
+            return Err(OriginError::NonHttpsScheme);
+        };
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(OriginError::NonHttpsScheme);
+        }
+        if rest.is_empty()
+            || rest.contains('@')
+            || rest.contains('/')
+            || rest.contains('?')
+            || rest.contains('#')
+        {
+            return Err(OriginError::MalformedOrigin);
+        }
+
+        let (host_raw, port) = if let Some((h, p_str)) = rest.rsplit_once(':') {
+            if h.contains(':') {
+                // Rejects IPv6 brackets or multiple colons.
+                return Err(OriginError::InvalidHost);
+            }
+            let p: u16 = p_str.parse().map_err(|_| OriginError::InvalidPort)?;
+            if p == 0 {
+                return Err(OriginError::InvalidPort);
+            }
+            (h, p)
+        } else {
+            (rest, 443_u16)
+        };
+
+        let host = host_raw.to_ascii_lowercase();
+        if !is_valid_external_hostname(&host) {
+            return Err(OriginError::InvalidHost);
+        }
+
+        Ok(Self { host, port })
+    }
+
+    /// Lowercase canonical DNS hostname.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Canonical TCP port (443 by default).
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Canonical serialized origin string (`https://<host>:<port>`).
+    #[must_use]
+    pub fn canonical_string(&self) -> String {
+        format!("https://{}:{}", self.host, self.port)
+    }
+}
+
+impl fmt::Display for PinnedOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "https://{}:{}", self.host, self.port)
+    }
+}
+
+/// Validates a lowercase DNS hostname and rejects literal IPs, trailing dots,
+/// single-label internal names (like `localhost` or `metadata`), and invalid labels.
+fn is_valid_external_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.ends_with('.') || host.starts_with('.') {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    // Reject single-label hostnames (`localhost`, `metadata`, `kubernetes`) and `.local`/`.internal`.
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    if matches!(
+        labels.last().copied(),
+        Some("localhost" | "local" | "internal" | "localdomain")
+    ) {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+    }
+    // Reject all-numeric final label (catches decimal/octal IPv4 obfuscation).
+    if let Some(tld) = labels.last()
+        && tld.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` strictly if `ip` is a globally routable unicast address,
+/// blocking every SSRF target class:
+/// - IPv4 loopback (`127.0.0.0/8`), unspecified (`0.0.0.0/8`), RFC 1918 private
+///   (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64.0.0/10`), link-local /
+///   cloud metadata (`169.254.0.0/16`), benchmark (`198.18.0.0/15`), documentation
+///   (`192.0.2/24`, `198.51.100/24`, `203.0.113/24`), multicast (`224/4`),
+///   reserved/broadcast (`240/4`).
+/// - IPv6 loopback (`::1`), unspecified (`::`), unique local (`fc00::/7`, including
+///   AWS EC2 IMDSv2 `fd00:ec2::254`), link-local (`fe80::/10`), multicast (`ff00::/8`),
+///   documentation (`2001:db8::/32`), IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible,
+///   and NAT64 well-known prefix (`64:ff9b::/96` & `64:ff9b:1::/48`) carrying a
+///   non-global IPv4 address.
+#[must_use]
+pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_globally_routable_v4(v4),
+        IpAddr::V6(v6) => is_globally_routable_v6(v6),
+    }
+}
+
+fn is_globally_routable_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, _d] = v4.octets();
+    if a == 0 // 0.0.0.0/8
+        || a == 10 // 10.0.0.0/8 RFC 1918
+        || a == 127 // 127.0.0.0/8 loopback
+        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 CGNAT
+        || (a == 169 && b == 254) // 169.254.0.0/16 link-local & cloud IMDS
+        || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 RFC 1918
+        || (a == 192 && b == 168) // 192.168.0.0/16 RFC 1918
+        || (a == 192 && b == 0 && (c == 0 || c == 2)) // IETF protocol / TEST-NET-1
+        || (a == 192 && b == 88 && c == 99) // deprecated 6to4 relays
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+        || (a == 198 && b == 51 && c == 100) // TEST-NET-2
+        || (a == 203 && b == 0 && c == 113) // TEST-NET-3
+        || a >= 224
+    // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+    {
+        return false;
+    }
+    true
+}
+
+fn is_globally_routable_v6(v6: Ipv6Addr) -> bool {
+    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+        return false;
+    }
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_globally_routable_v4(mapped);
+    }
+    let segs = v6.segments();
+    // Unique local addresses fc00::/7 (includes fd00:ec2::254 IMDSv2).
+    if (segs[0] & 0xfe00) == 0xfc00 {
+        return false;
+    }
+    // Link-local unicast fe80::/10 and deprecated site-local fec0::/10.
+    if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xffc0) == 0xfec0 {
+        return false;
+    }
+    // Tunnel, benchmark, ORCHID/ORCHIDv2 and documentation prefixes.
+    if segs[0] == 0x2002
+        || (segs[0] == 0x2001
+            && (segs[1] == 0
+                || (segs[1] == 2 && segs[2] == 0)
+                || (0x10..=0x2f).contains(&segs[1])
+                || segs[1] == 0xdb8))
+        || (segs[0] == 0x3fff && segs[1] <= 0xfff)
+    {
+        return false;
+    }
+    // IPv4-compatible ::a.b.c.d (deprecated, high SSRF bypass risk).
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+    {
+        return false;
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 -> inspect embedded IPv4 address.
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_globally_routable_v4(embedded);
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48 -> always non-global.
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return false;
+    }
+    // Only allow global unicast space 2000::/3.
+    (segs[0] & 0xe000) == 0x2000
+}
+
+/// Verifies that a DNS resolution result is non-empty and that EVERY resolved
+/// address is globally routable (DNS-rebinding and SSRF defense).
+///
+/// # Errors
+/// Returns [`OriginError::NonGlobalResolvedIp`] if `resolved` is empty or any
+/// entry is private, loopback, link-local, metadata, multicast or reserved.
+pub fn validate_resolved_ips(resolved: &[IpAddr]) -> Result<(), OriginError> {
+    if resolved.is_empty() {
+        return Err(OriginError::NonGlobalResolvedIp);
+    }
+    if resolved.iter().all(|ip| is_globally_routable_ip(*ip)) {
+        Ok(())
+    } else {
+        Err(OriginError::NonGlobalResolvedIp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_valid_https_origins_and_rejects_ssrf_variants() {
+        let o = PinnedOrigin::parse("HTTPS://API.Partner.Example").unwrap();
+        assert_eq!(o.host(), "api.partner.example");
+        assert_eq!(o.port(), 443);
+        assert_eq!(o.canonical_string(), "https://api.partner.example:443");
+
+        assert!(PinnedOrigin::parse("http://api.partner.example").is_err());
+        assert!(PinnedOrigin::parse("https://169.254.169.254").is_err());
+        assert!(PinnedOrigin::parse("https://localhost").is_err());
+        assert!(PinnedOrigin::parse("https://metadata.google.internal").is_err());
+        assert!(PinnedOrigin::parse("https://allowed.example@evil.example").is_err());
+        assert!(PinnedOrigin::parse("https://api.partner.example/path").is_err());
+        assert!(PinnedOrigin::parse("https://api.partner.example.").is_err());
+        assert!(PinnedOrigin::parse("https://api.partner.example:0").is_err());
+    }
+
+    #[test]
+    fn blocks_all_ssrf_ip_ranges_including_ipv4_mapped_and_nat64() {
+        let blocked = [
+            "192.88.99.1",
+            "2002::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:1f::1",
+            "2001:2f::1",
+            "3fff::1",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::ffff:127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+        ];
+        for s in blocked {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!is_globally_routable_ip(ip), "expected {s} to be blocked");
+        }
+
+        assert!(is_globally_routable_ip("93.184.216.34".parse().unwrap()));
+        assert!(is_globally_routable_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        ));
+    }
+}

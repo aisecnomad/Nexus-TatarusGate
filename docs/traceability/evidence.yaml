@@ -984,6 +984,27 @@ evidence:
     and header values an HTTP server would pass, and no request crosses a network.
 
     '
+- requirement: IDN-139
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: CredentialInjectionReceipt records provider_ttl_secs for every brokered credential injected at
+    egress.
+  not_shown: Signing and durable persistence of the receipt into the live Audit Ledger / Receipt WAL.
+- requirement: IDN-140
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration
+  shows: EgressGateway::kill_tree stops use of an unexpired brokered credential immediately at the egress
+    boundary.
+  not_shown: Live propagation from the Revocation service over a cluster network.
+- requirement: IDN-142
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: Every credential injection emits a CredentialInjectionReceipt and denied injections emit zero
+    receipts.
+  not_shown: Live signed WAL/ledger persistence on a deployed egress proxy.
 - requirement: IDN-143
   covers: partial
   tests:
@@ -1211,6 +1232,12 @@ evidence:
     and so is not listed. I ran it there: it passes, and it fails when the pinned-algorithm check is removed.
 
     '
+- requirement: DEL-080
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration
+  shows: EgressGateway refuses model and agent routes targeting any server not registered as agentic.
+  not_shown: Live Registry sync and HTTP proxy wiring on a deployed cluster.
 - requirement: DEL-084
   covers: partial
   tests:
@@ -1467,6 +1494,13 @@ evidence:
     holds for different content only.
 
     '
+- requirement: SUP-056
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: Remote-server credentials are injected at egress strictly toward their PinnedOrigin, and cross-origin
+    redirects are refused.
+  not_shown: Live reverse proxy TLS transport and Registry origin sync.
 - requirement: SUP-108
   covers: partial
   tests:
@@ -1624,6 +1658,12 @@ evidence:
   shows: Revoking a compromised node key rejects subsequent records from it while preserving previously
     applied restrictive budget consumption.
   not_shown: Cluster-wide node key revocation propagation.
+- requirement: OBS-008
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: Exactly one CredentialInjectionReceipt is written per outbound credential injection.
+  not_shown: Live WAL persistence and Audit Ledger countersigning.
 - requirement: OBS-037
   covers: partial
   tests:
@@ -1903,6 +1943,12 @@ evidence:
   not_shown: 'mTLS peer-identity enforcement at the network socket layer.
 
     '
+- requirement: OBS-126
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: EgressGateway strips all inbound baggage headers before forwarding requests to external destinations.
+  not_shown: Live HTTP proxy forwarding and OpenTelemetry collector verification.
 - requirement: OBS-161
   covers: partial
   tests:
@@ -1917,6 +1963,12 @@ evidence:
   shows: BudgetLedger keys every identity counter by tenant_id so exhausting one tenant never reads, spends,
     or affects another tenant.
   not_shown: Per-tenant isolation across policies, caches, keys, vault entries, and audit partitions.
+- requirement: DEP-035
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration
+  shows: An egress point in EgressPool::UntrustedTier refuses requests targeting DestinationClass::InternalBackend.
+  not_shown: Kubernetes NetworkPolicy enforcement between trust-tier pods.
 - requirement: DEP-058
   covers: partial
   tests:
@@ -2164,6 +2216,13 @@ evidence:
   shows: ClusterRevocationNode::is_revoked continues returning true for revoked targets even when break_glass_bypass
     is true.
   not_shown: End-to-end break-glass policy evaluation across all gateway gates.
+- requirement: OPS-030
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: Even with break_glass_bypass enabled, EgressGateway refuses releasing a credential outside its
+    PinnedOrigin.
+  not_shown: Live break-glass operator workflow and full cluster policy stack.
 - requirement: OPS-086
   covers: partial
   tests:
@@ -2372,6 +2431,14 @@ evidence:
   shows: Exhausting one identity's budget refuses its next call with HTTP 429 while a second identity
     on the same route still succeeds.
   not_shown: Live distributed state store synchronization.
+- requirement: RMP-055
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper_rejection
+  - tatarus-egress::property_invariants::any_body_mutation_breaks_partner_message_verification
+  shows: Outbound partner routes emit verifiable Ed25519/ES256 message signatures and inbound verification
+    rejects missing, tampered, expired, untrusted-key, and replayed signatures.
+  not_shown: Live multi-cluster HTTP transport between two partner deployments.
 - requirement: RMP-059
   covers: partial
   tests:

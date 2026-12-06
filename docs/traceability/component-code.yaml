@@ -120,11 +120,16 @@ components:
       evidence pack export, and three-way WAL/mint completeness reconciliation. No network server or external
       database is built here.
   egress:
-    level: primitives
+    level: library
     crates:
     - tatarus-core
     - tatarus-net
-    note: Host and address spelling checks and the bounded HTTP client exist. No egress proxy or policy.
+    - tatarus-egress
+    note: SSRF-hardened canonical HTTPS origin parsing and IP validation, RFC 9421 partner-route
+      Ed25519/ES256 message signing and anti-replay verification, pinned-origin credential injection
+      (immune to break-glass origin widening), immediate workload/tree kill enforcement, trace baggage
+      stripping, untrusted-tier pool isolation, and exactly-one injection receipts. Live reverse
+      proxy deployment and network policy wiring are separate.
   cli:
     level: none
     elsewhere:
