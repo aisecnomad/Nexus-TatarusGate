@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (27 of 2,757 security-critical): 1 full and 32 partial, over 109 named tests.
+Branch `claude/confident-mayer-zdjd86`. 40 of 3,889 requirements have an entry (34 of 2,757 security-critical): 1 full and 39 partial, over 138 named tests.
 
 ## By section
 
@@ -20,7 +20,7 @@ Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 2 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
 | Request lifecycle | LIFE | 236 | 0 | 15 |
-| Identity and trust | IDN | 152 | 0 | 0 |
+| Identity and trust | IDN | 152 | 0 | 4 |
 | Delegation | DEL | 124 | 0 | 2 |
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
@@ -30,7 +30,7 @@ Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 2 |
-| Revocation and kill switch | REV | 151 | 0 | 0 |
+| Revocation and kill switch | REV | 151 | 0 | 3 |
 | Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 0 |
@@ -44,7 +44,7 @@ Branch `claude/confident-mayer-zdjd86`. 33 of 3,889 requirements have an entry (
 
 ### PRIN-079: A stale freshness timestamp stops high-impact work
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** At a gateway the state of the enforcement point's revocation copy is a function of the age of its newest timestamp, and the edges are pinned on both sides: 2,499 ms is fresh, 2,500 and 4,999 ms are a warning, 5,000 and 29,999 ms are restricted, 30,000 and 899,999 ms are a sustained partition, 900,000 ms is contained, and a node that has never had a timestamp is unverified. Fresh and warning permit every call. From restricted on, the ladder permits only model routes that read or add, and read-only tools and additive writes of tools whose only class is the internal record, and only on a tree that is already live; once contained it permits only model routes that read and read-only tools of that kind. A call to an agent (a new delegation), a read-only payment tool and a destructive tool are refused. The crate's rule is compared with a second copy of the table, written out separately, over 6 states, 36 targets and a live or new tree (432 cases); a staler state never permits what a fresher one refuses; a target the registry does not know runs only while the copy is fresh or a warning. In the pipeline, a restricted copy refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`, before admission is asked and with the budget untouched, and still forwards a read-only tool of the internal record on a live tree. A call whose token began after the copy went quiet is refused in every state from restricted on, even a harmless read, and so is a user at the edge, who has no tree yet, when the copy is restricted. The state is asked again when the Engine's reply arrives: for every pair of states in which gate 2 lets the call through, and each of the 36 targets the Engine can resolve, the call is forwarded only if the ladder lets the resolved target run in both, and otherwise it is refused as `StaleFreshness` with the Engine's operation closed as not sent; a copy that was a warning at gate 2 and is restricted at dispatch stops a destructive high-impact tool. A copy that now says the tree began after its last heartbeat refuses even a harmless read at dispatch in each state from restricted on (restricted, sustained partition, contained and unverified), although gate 2 let the call through, and forwards it in a fresh copy or a warning. A copy that is fresh at dispatch does not undo a restricted state seen at gate 2. What counts as high-impact is pinned as well: a target that is not a model route and is in a high-impact class, and a target the registry does not know.
 
@@ -84,7 +84,7 @@ Tests:
 
 ### ARCH-259: A node with a stale freshness timestamp refuses high-impact calls
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A gateway whose copy is restricted refuses a destructive tool in every high-impact class at gate 2 as `StaleFreshness`, with the budget untouched and only the token verifier and the revocation copy asked, while a read-only tool of the internal record on a live tree is forwarded in the same state. The ladder's rows are read one phrase at a time: a read-only payment tool and a call to an agent are refused when restricted, a read-only tool of the internal record runs on a live tree and is refused on a tree that is not live. At a gateway the restricted state begins at 5,000 ms.
 
@@ -98,7 +98,7 @@ Tests:
 
 ### ARCH-261: The staleness limit is 5 seconds on a gateway
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** `Freshness::at_gateway` maps a staleness of 4,999 ms to the warning state and 5,000 ms to the restricted state (and 2,499 ms and 2,500 ms to fresh and warning, the alert of the register's note). The warning state permits every call (each of the 36 targets, on a live tree and on a new one, against a second copy of the table); the restricted state refuses a destructive tool in every high-impact class and a read-only payment tool.
 
@@ -297,7 +297,7 @@ Tests:
 
 ### LIFE-200: A stale freshness timestamp returns 503 with Retry-After
 
-Partial; security-critical; components at level primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A call that the node's freshness state does not let run is refused as `StaleFreshness`, a reason of kind outage, so with status 503 and a delay, and nothing is forwarded. At gate 2 this happens before admission is asked, and also when the revocation copy cannot be read at all (asserted as 503). When the Engine allowed a target that the state refuses, the refusal is the same, the reservation is released and the operation the Engine opened is closed as not sent; and a copy that went stale while the Engine worked stops the call at dispatch in the same way.
 
@@ -352,6 +352,77 @@ Partial; security-critical; components at level primitives.
 Tests:
 - `tatarus-core::lib::refusal::tests::wire_form_has_no_free_text`
 - `tatarus-pep::fail_closed::only_what_fits_the_reason_survives_from_an_engine_refusal`
+
+### IDN-144: Phase 1 ships the authenticated endpoint POST /v1/revocations/idp-events
+
+Partial; security-critical; components at level library.
+
+**Shows.** The receiver's handler answers `POST /v1/revocations/idp-events`. A body that is not a security event token signed by a key pinned for its issuer is refused and nothing is written: the table of 58 cases covers an empty or non-canonical body, an issuer nobody pinned, a kid the issuer did not pin, a token signed by an unpinned key under a pinned kid, one bit of the signature flipped, an ES256 signature for an issuer that pins RS256, a header naming ES384, none, HS256 or RS512, and a key of one issuer signing for another. Each case asserts the refusal, that the revocation sink received nothing, that the Token Service's resolver was never asked, and that the replay store kept nothing. 512 random byte strings and every single-character change of an ES256 and an RS256 token (over 1,000 each) are refused with nothing written. A forged token carrying a jti the real issuer later uses does not block the real token. The same event signed by the pinned key is answered 202 and written.
+
+**Does not show.** "Authenticated" is read as signed by a key pinned for the issuer (ADR 0023); no transport credential (mutual TLS or a bearer token) is checked, which the ADR leaves to the deployment. No service hosts the handler and no TLS listener exists: the tests call the handler with in-memory requests. No real identity provider is used.
+
+Tests:
+- `tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing`
+- `tatarus-idp-events::suite::refusals::a_body_that_is_not_utf8_is_not_compact`
+- `tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object`
+- `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
+- `tatarus-idp-events::suite::isolation::a_key_of_one_issuer_cannot_sign_for_another`
+- `tatarus-idp-events::suite::replay_and_outages::a_refused_token_is_never_remembered_so_it_cannot_block_the_real_one`
+- `tatarus-idp-events::suite::properties::arbitrary_bytes_are_never_accepted`
+- `tatarus-idp-events::suite::properties::no_single_character_change_of_a_valid_token_is_accepted`
+
+### IDN-145: The endpoint accepts signed session-revocation and user-deactivation events from Entra, Okta and SCIM hooks
+
+Partial; security-critical; components at level library.
+
+**Shows.** Signed session-revocation (CAEP session-revoked) and user-deactivation events (RISC account-disabled, RISC account-purged, SCIM prov:deactivate) are accepted from an ES256 issuer shaped like Okta (two keys selected by kid, users named by a separate authorisation-server issuer) and from an RS256 issuer shaped like Entra ID (one key, no kid); each writes the user's handle in the issuer's tenant with the cause the event type maps to. A complex subject is read through its user member. An event type the issuer is not configured for, including the draft capital-letter spelling of the SCIM URN, is refused. The RS256 check agrees with vectors that Python's cryptography package wrote on its own OpenSSL: accepted 2048-, 3072- and 4096-bit keys, refused 1024- and 4104-bit keys, exponent 3, leading zeros, an even modulus, RS384 and PS256 signatures, and a header naming RS512, none or crit.
+
+**Does not show.** The tokens are this repository's, in the shape of those providers' events; none is a recorded output of Entra ID, Okta or a SCIM server, and whether Entra ID transmits security event tokens at all was not established. The event type URIs and RFC 9967's subject format were not read in their final text (ADR 0023, "Not verified"). Raw SCIM requests are refused by design, not tested against a SCIM client.
+
+Tests:
+- `tatarus-idp-events::suite::deliveries::an_es256_session_revocation_writes_the_user_in_the_issuers_tenant`
+- `tatarus-idp-events::suite::deliveries::an_rs256_account_disablement_writes_the_user_of_the_other_tenant`
+- `tatarus-idp-events::suite::deliveries::a_deletion_records_its_own_cause`
+- `tatarus-idp-events::suite::deliveries::a_scim_deactivation_is_a_disablement`
+- `tatarus-idp-events::suite::deliveries::a_complex_subject_is_read_through_its_user_member`
+- `tatarus-idp-events::suite::deliveries::both_keys_of_a_rotation_are_accepted_by_their_kid`
+- `tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing`
+- `tatarus-idp-events::suite::properties::only_configured_event_types_are_accepted`
+- `tatarus-crypto::rs256::every_token_gets_the_answer_the_vector_names`
+- `tatarus-crypto::rs256::every_refused_key_is_refused_for_its_reason`
+
+### IDN-146: The endpoint accepts security event tokens pushed over HTTP (RFC 8935)
+
+Partial; security-critical; components at level library.
+
+**Shows.** A token POSTed as application/secevent+jwt is answered 202 with an empty body once it is written. A token with a signature that does not verify is answered 400 with Content-Type application/json and the body {"err":"invalid_key","description":...}, and revokes nothing; every refusal maps to one of the RFC 8935 codes (invalid_request, invalid_key, invalid_issuer, invalid_audience, access_denied) and its body parses back to the fixed code and text, never quoting the request. Another media type, two Content-Type headers, or no Content-Type is refused; case and parameters of the media type are not. Methods other than POST are 405 with Allow: POST. A dependency outage is 503 with Retry-After: 5. A repeat delivery is 202 and writes nothing.
+
+**Does not show.** RFC 8935's text was not re-read in this environment (ADR 0023); the codes and status lines are from the author's reading. No transmitter's implementation was used.
+
+Tests:
+- `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
+- `tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object`
+- `tatarus-idp-events::suite::http::each_refusal_reports_its_rfc_8935_code`
+- `tatarus-idp-events::suite::http::an_outage_is_503_with_retry_after_and_no_body`
+- `tatarus-idp-events::suite::http::the_media_type_must_be_that_of_a_security_event_token`
+- `tatarus-idp-events::suite::http::only_post_on_the_path_is_a_delivery`
+- `tatarus-idp-events::suite::http::an_error_never_quotes_the_request`
+- `tatarus-idp-events::suite::replay_and_outages::a_repeat_is_accepted_without_a_second_write`
+
+### IDN-147: An accepted IdP event writes the sub to the revocation list at once
+
+Partial; security-critical; components at level library.
+
+**Shows.** The write comes before the answer. With the Phase 0 journal as the list, an accepted event leaves a signed user entry that is on disk when the handler returns 202: the journal is closed, reopened and verified under the authority's key, and holds exactly that entry, owned by the issuer's name with the event's cause as its reason. A gateway replica that verifies the record refuses that user's calls and still admits another user of the tenant. A second event for the same user leaves one entry. If the list or the subject mapping cannot answer, the answer is 503, nothing is remembered, and the retry is written in full.
+
+**Does not show.** The next mint is not shown refused: the Token Service's mint is not on main. "At once" has no figure (IDN-Q8), and nothing is timed. The journal is the Phase 0 file-backed one, not the PostgreSQL-backed list of Phase 1.
+
+Tests:
+- `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
+- `tatarus-idp-events::suite::journal::two_events_for_one_user_leave_one_entry`
+- `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
+- `tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed`
+- `tatarus-idp-events::suite::replay_and_outages::a_resolver_that_cannot_answer_gives_503_and_the_retry_is_processed`
 
 ### DEL-012: Issuer algorithm and keys are pinned; other, symmetric or none algorithms are refused
 
@@ -504,6 +575,48 @@ Tests:
 - `tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current`
 - `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
 - `tatarus-registry::suite::validation::an_instruction_pin_in_another_scheme_is_refused`
+
+### REV-135: POST /v1/revocations/idp-events accepts signed session-revocation and user-deactivation events
+
+Partial; security-critical; components at level library.
+
+**Shows.** As for IDN-145: signed session-revocation and user-deactivation events in the shapes of an Okta-like ES256 issuer, an Entra-like RS256 issuer and a SCIM deactivation are accepted and write the user; the same events with a signature that does not verify, from an unpinned key or under a header naming another algorithm are refused and write nothing. The tenant of every entry is the one configuration pins for the issuer, whatever tenant the token names, and an issuer cannot name users of another identity provider.
+
+**Does not show.** No recorded output of Entra ID, Okta or a SCIM server; the final texts of the event type URIs and of RFC 9967's subject format were not read (ADR 0023).
+
+Tests:
+- `tatarus-idp-events::suite::deliveries::an_es256_session_revocation_writes_the_user_in_the_issuers_tenant`
+- `tatarus-idp-events::suite::deliveries::an_rs256_account_disablement_writes_the_user_of_the_other_tenant`
+- `tatarus-idp-events::suite::deliveries::a_scim_deactivation_is_a_disablement`
+- `tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing`
+- `tatarus-idp-events::suite::isolation::an_issuer_cannot_name_users_of_another_tenants_identity_provider`
+- `tatarus-idp-events::suite::isolation::the_tenant_comes_from_configuration_whatever_the_token_says`
+
+### REV-136: The idp-events endpoint accepts security event tokens pushed over HTTP (RFC 8935)
+
+Partial; security-critical; components at level library.
+
+**Shows.** As for IDN-146: a pushed security event token is acknowledged with 202 and no body once written, and a token with a bad signature receives 400 with the RFC 8935 error object and revokes nothing.
+
+**Does not show.** RFC 8935 was not re-read in this environment; no transmitter's implementation was used.
+
+Tests:
+- `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
+- `tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object`
+- `tatarus-idp-events::suite::http::each_refusal_reports_its_rfc_8935_code`
+
+### REV-137: The idp-events endpoint writes the sub to the revocation list at once
+
+Partial; security-critical; components at level library.
+
+**Shows.** A user entry is on the list when the endpoint answers: the Phase 0 journal is reopened from disk after the 202 and holds the signed entry, and a gateway replica that applies it refuses the user's calls. A list that cannot write turns the answer into 503.
+
+**Does not show.** Nothing is timed, so the in-cluster kill figure is not measured from this write; connected gateways are represented by one replica in the same process, not by the push stream.
+
+Tests:
+- `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
+- `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
+- `tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed`
 
 ### KEY-018: Each key in the key manager is usable by exactly one workload identity
 

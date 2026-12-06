@@ -516,6 +516,107 @@ evidence:
       ID is not compared in text. The answers a transport adds (headers, a JSON-RPC message) are not in
       the crate and not examined.
 
+  - requirement: IDN-144
+    covers: partial
+    tests:
+      - tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing
+      - tatarus-idp-events::suite::refusals::a_body_that_is_not_utf8_is_not_compact
+      - tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object
+      - tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body
+      - tatarus-idp-events::suite::isolation::a_key_of_one_issuer_cannot_sign_for_another
+      - tatarus-idp-events::suite::replay_and_outages::a_refused_token_is_never_remembered_so_it_cannot_block_the_real_one
+      - tatarus-idp-events::suite::properties::arbitrary_bytes_are_never_accepted
+      - tatarus-idp-events::suite::properties::no_single_character_change_of_a_valid_token_is_accepted
+    shows: >
+      The receiver's handler answers `POST /v1/revocations/idp-events`. A body that is not a security
+      event token signed by a key pinned for its issuer is refused and nothing is written: the table of
+      58 cases covers an empty or non-canonical body, an issuer nobody pinned, a kid the issuer did not
+      pin, a token signed by an unpinned key under a pinned kid, one bit of the signature flipped, an
+      ES256 signature for an issuer that pins RS256, a header naming ES384, none, HS256 or RS512, and a
+      key of one issuer signing for another. Each case asserts the refusal, that the revocation sink
+      received nothing, that the Token Service's resolver was never asked, and that the replay store
+      kept nothing. 512 random byte strings and every single-character change of an ES256 and an RS256
+      token (over 1,000 each) are refused with nothing written. A forged token carrying a jti the real
+      issuer later uses does not block the real token. The same event signed by the pinned key is
+      answered 202 and written.
+    not_shown: >
+      "Authenticated" is read as signed by a key pinned for the issuer (ADR 0023); no transport
+      credential (mutual TLS or a bearer token) is checked, which the ADR leaves to the deployment. No
+      service hosts the handler and no TLS listener exists: the tests call the handler with in-memory
+      requests. No real identity provider is used.
+  - requirement: IDN-145
+    covers: partial
+    tests:
+      - tatarus-idp-events::suite::deliveries::an_es256_session_revocation_writes_the_user_in_the_issuers_tenant
+      - tatarus-idp-events::suite::deliveries::an_rs256_account_disablement_writes_the_user_of_the_other_tenant
+      - tatarus-idp-events::suite::deliveries::a_deletion_records_its_own_cause
+      - tatarus-idp-events::suite::deliveries::a_scim_deactivation_is_a_disablement
+      - tatarus-idp-events::suite::deliveries::a_complex_subject_is_read_through_its_user_member
+      - tatarus-idp-events::suite::deliveries::both_keys_of_a_rotation_are_accepted_by_their_kid
+      - tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing
+      - tatarus-idp-events::suite::properties::only_configured_event_types_are_accepted
+      - tatarus-crypto::rs256::every_token_gets_the_answer_the_vector_names
+      - tatarus-crypto::rs256::every_refused_key_is_refused_for_its_reason
+    shows: >
+      Signed session-revocation (CAEP session-revoked) and user-deactivation events (RISC
+      account-disabled, RISC account-purged, SCIM prov:deactivate) are accepted from an ES256 issuer
+      shaped like Okta (two keys selected by kid, users named by a separate authorisation-server
+      issuer) and from an RS256 issuer shaped like Entra ID (one key, no kid); each writes the user's
+      handle in the issuer's tenant with the cause the event type maps to. A complex subject is read
+      through its user member. An event type the issuer is not configured for, including the draft
+      capital-letter spelling of the SCIM URN, is refused. The RS256 check agrees with vectors that
+      Python's cryptography package wrote on its own OpenSSL: accepted 2048-, 3072- and 4096-bit keys,
+      refused 1024- and 4104-bit keys, exponent 3, leading zeros, an even modulus, RS384 and PS256
+      signatures, and a header naming RS512, none or crit.
+    not_shown: >
+      The tokens are this repository's, in the shape of those providers' events; none is a recorded
+      output of Entra ID, Okta or a SCIM server, and whether Entra ID transmits security event tokens
+      at all was not established. The event type URIs and RFC 9967's subject format were not read in
+      their final text (ADR 0023, "Not verified"). Raw SCIM requests are refused by design, not
+      tested against a SCIM client.
+  - requirement: IDN-146
+    covers: partial
+    tests:
+      - tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body
+      - tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object
+      - tatarus-idp-events::suite::http::each_refusal_reports_its_rfc_8935_code
+      - tatarus-idp-events::suite::http::an_outage_is_503_with_retry_after_and_no_body
+      - tatarus-idp-events::suite::http::the_media_type_must_be_that_of_a_security_event_token
+      - tatarus-idp-events::suite::http::only_post_on_the_path_is_a_delivery
+      - tatarus-idp-events::suite::http::an_error_never_quotes_the_request
+      - tatarus-idp-events::suite::replay_and_outages::a_repeat_is_accepted_without_a_second_write
+    shows: >
+      A token POSTed as application/secevent+jwt is answered 202 with an empty body once it is written.
+      A token with a signature that does not verify is answered 400 with Content-Type application/json
+      and the body {"err":"invalid_key","description":...}, and revokes nothing; every refusal maps to
+      one of the RFC 8935 codes (invalid_request, invalid_key, invalid_issuer, invalid_audience,
+      access_denied) and its body parses back to the fixed code and text, never quoting the request.
+      Another media type, two Content-Type headers, or no Content-Type is refused; case and
+      parameters of the media type are not. Methods other than POST are 405 with Allow: POST. A
+      dependency outage is 503 with Retry-After: 5. A repeat delivery is 202 and writes nothing.
+    not_shown: >
+      RFC 8935's text was not re-read in this environment (ADR 0023); the codes and status lines are
+      from the author's reading. No transmitter's implementation was used.
+  - requirement: IDN-147
+    covers: partial
+    tests:
+      - tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user
+      - tatarus-idp-events::suite::journal::two_events_for_one_user_leave_one_entry
+      - tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body
+      - tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed
+      - tatarus-idp-events::suite::replay_and_outages::a_resolver_that_cannot_answer_gives_503_and_the_retry_is_processed
+    shows: >
+      The write comes before the answer. With the Phase 0 journal as the list, an accepted event leaves
+      a signed user entry that is on disk when the handler returns 202: the journal is closed, reopened
+      and verified under the authority's key, and holds exactly that entry, owned by the issuer's name
+      with the event's cause as its reason. A gateway replica that verifies the record refuses that
+      user's calls and still admits another user of the tenant. A second event for the same user leaves
+      one entry. If the list or the subject mapping cannot answer, the answer is 503, nothing is
+      remembered, and the retry is written in full.
+    not_shown: >
+      The next mint is not shown refused: the Token Service's mint is not on main. "At once" has no
+      figure (IDN-Q8), and nothing is timed. The journal is the Phase 0 file-backed one, not the
+      PostgreSQL-backed list of Phase 1.
   - requirement: DEL-012
     covers: partial
     tests:
@@ -731,6 +832,49 @@ evidence:
       version guard with no scheme name beside it (read in `registry.rs`, not tested). A test that a
       pin with an empty scheme name is refused is missing; the refusal shown is for two named schemes.
 
+  - requirement: REV-135
+    covers: partial
+    tests:
+      - tatarus-idp-events::suite::deliveries::an_es256_session_revocation_writes_the_user_in_the_issuers_tenant
+      - tatarus-idp-events::suite::deliveries::an_rs256_account_disablement_writes_the_user_of_the_other_tenant
+      - tatarus-idp-events::suite::deliveries::a_scim_deactivation_is_a_disablement
+      - tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing
+      - tatarus-idp-events::suite::isolation::an_issuer_cannot_name_users_of_another_tenants_identity_provider
+      - tatarus-idp-events::suite::isolation::the_tenant_comes_from_configuration_whatever_the_token_says
+    shows: >
+      As for IDN-145: signed session-revocation and user-deactivation events in the shapes of an
+      Okta-like ES256 issuer, an Entra-like RS256 issuer and a SCIM deactivation are accepted and write
+      the user; the same events with a signature that does not verify, from an unpinned key or under a
+      header naming another algorithm are refused and write nothing. The tenant of every entry is the
+      one configuration pins for the issuer, whatever tenant the token names, and an issuer cannot name
+      users of another identity provider.
+    not_shown: >
+      No recorded output of Entra ID, Okta or a SCIM server; the final texts of the event type URIs and
+      of RFC 9967's subject format were not read (ADR 0023).
+  - requirement: REV-136
+    covers: partial
+    tests:
+      - tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body
+      - tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object
+      - tatarus-idp-events::suite::http::each_refusal_reports_its_rfc_8935_code
+    shows: >
+      As for IDN-146: a pushed security event token is acknowledged with 202 and no body once written,
+      and a token with a bad signature receives 400 with the RFC 8935 error object and revokes nothing.
+    not_shown: >
+      RFC 8935 was not re-read in this environment; no transmitter's implementation was used.
+  - requirement: REV-137
+    covers: partial
+    tests:
+      - tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user
+      - tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body
+      - tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed
+    shows: >
+      A user entry is on the list when the endpoint answers: the Phase 0 journal is reopened from disk
+      after the 202 and holds the signed entry, and a gateway replica that applies it refuses the
+      user's calls. A list that cannot write turns the answer into 503.
+    not_shown: >
+      Nothing is timed, so the in-cluster kill figure is not measured from this write; connected
+      gateways are represented by one replica in the same process, not by the push stream.
   - requirement: KEY-018
     covers: partial
     tests:

@@ -1974,6 +1974,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-idp-events"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "proptest",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-revocation-state",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-mcp"
 version = "0.1.0"
 dependencies = [
