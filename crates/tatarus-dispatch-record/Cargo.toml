@@ -1,0 +1,28 @@
+[package]
+name = "tatarus-dispatch-record"
+description = "No record, no action: the dispatch intent is made durable on the Receipt WAL before a forward's payload is released, and the outcome is recorded after."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-pep = { path = "../tatarus-pep", version = "0.1.0" }
+tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tatarus-devpki.workspace = true
+tatarus-trust.workspace = true
+tatarus-net.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

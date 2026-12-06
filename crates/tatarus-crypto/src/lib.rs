@@ -16,8 +16,10 @@
 //! | [`ct`] | Constant-time comparison |
 //! | [`aead`] | AES-256-GCM with a random nonce |
 //! | [`sig`] | ES256 and Ed25519 keys, signatures, JWK and SPKI encodings |
+//! | [`rsa`] | RS256 public keys, for checking tokens identity providers sign (verification only) |
 //! | [`dsse`] | DSSE envelopes |
 //! | [`jws`] | JWS compact serialisation and the base64 helpers |
+//! | [`pinned`] | Keys pinned for an identity provider (RS256 or ES256), chosen by `kid` |
 //! | [`keymanager`] | The key manager interface |
 //! | [`keystore`] | The software key store for evaluation deployments (Unix) |
 //!
@@ -34,9 +36,10 @@
 //!   `Display` and no `Serialize`, and is erased when dropped where the
 //!   library allows it.
 //! * **A verified value has its own type.** [`dsse::verify`] returns a
-//!   [`dsse::VerifiedEnvelope`], and [`jws::verify_compact`] and
-//!   [`jws::verify_compact_pinned`] return a [`jws::VerifiedCompact`]; a
-//!   payload cannot be read as trusted without one.
+//!   [`dsse::VerifiedEnvelope`], and [`jws::verify_compact`],
+//!   [`jws::verify_compact_pinned`] and [`jws::verify_compact_rs256_pinned`]
+//!   return a [`jws::VerifiedCompact`]; a payload cannot be read as trusted
+//!   without one.
 //!
 //! # ECDSA signatures are not identifiers
 //!
@@ -62,7 +65,9 @@ pub mod keymanager;
 #[cfg(unix)]
 pub mod keystore;
 pub mod mac;
+pub mod pinned;
 pub mod random;
+pub mod rsa;
 mod secret;
 pub mod sig;
 
@@ -79,7 +84,9 @@ pub use keystore::{KeyStoreError, SoftwareKeyStore};
 pub use mac::{
     HmacKey, hmac_sha256, hmac_sha256_fields, verify_hmac_sha256, verify_hmac_sha256_fields,
 };
+pub use pinned::{IssuerKey, KeySelection, NotEs256, PinnedKey};
 pub use random::RandomError;
+pub use rsa::RsaPublicKey;
 pub use secret::Secret;
 pub use sig::{
     JwkError, KeyError, PublicKey, SignError, SignatureAlgorithm, SignatureError, Signer,

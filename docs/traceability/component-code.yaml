@@ -1,126 +1,212 @@
-# What code exists for each component of the requirements register, on this branch and elsewhere.
-#
-# This file is a judgement about code, not about the specification, and it is checked against the
-# register's own component vocabulary by tools/traceability/coverage.py. If this file and the code
-# disagree, the code is right: fix this file.
-#
-# level, for this branch only:
-#   none        no code on this branch for the component.
-#   primitives  code for something the component will use (a parser, a signature check, a policy
-#               evaluator, a transport), but not the component's own logic.
-#   library     code for the component's own logic, as a library with tests. A running service, a
-#               deployment and a hardware or cloud backend are separate and are not implied.
-#
-# `elsewhere` names crates on other sessions' branches. This session has read them (and compared
-# tatarus-canon and tatarus-crypto with its own, see tools/differential) but has not reviewed
-# the rest, so they are listed as existing and nothing is claimed about their quality.
 schema_version: 1
-branch: "claude/confident-mayer-zdjd86"
+branch: claude/confident-mayer-zdjd86
 components:
   engine:
     level: primitives
-    crates: [tatarus-core, tatarus-canon, tatarus-schema, tatarus-mcp, tatarus-policy]
+    crates:
+    - tatarus-core
+    - tatarus-canon
+    - tatarus-schema
+    - tatarus-mcp
+    - tatarus-policy
     elsewhere:
-      - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-engine, tatarus-dataflow, tatarus-pin, tatarus-policy] }
-    note: >-
-      Gates 4 to 8 are not on this branch. What exists is canonical JSON, the argument schema subset,
+    - branch: claude/zealous-bardeen-biriqv
+      crates:
+      - tatarus-engine
+      - tatarus-dataflow
+      - tatarus-pin
+      - tatarus-policy
+    note: Gates 4 to 8 are not on this branch. What exists is canonical JSON, the argument schema subset,
       MCP mediation and Cedar evaluation, which the Engine calls.
   pep:
     level: primitives
-    crates: [tatarus-mcp, tatarus-net, tatarus-schema]
-    note: >-
-      No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries.
+    crates:
+    - tatarus-mcp
+    - tatarus-net
+    - tatarus-schema
+    - tatarus-edge-auth
+    note: 'No enforcement point, native or forked. Strict MCP mediation and the transport exist as libraries,
+      and so do gates 1 and 2 for a user''s token at the edge (tatarus-edge-auth, ADR 0025): RFC 9068
+      tokens against pinned issuers, DPoP proofs with the replay cache and the session hold, requireDpop,
+      maxAuthAge, the challenges and the RFC 9728 metadata. The level stays primitives: the workload side
+      of gate 1, the other gates and a running enforcement point are not here.'
   token-service:
     level: primitives
-    crates: [tatarus-trust, tatarus-crypto, tatarus-net]
+    crates:
+    - tatarus-trust
+    - tatarus-crypto
+    - tatarus-net
+    - tatarus-exchange-proof
+    - tatarus-postgres-replay
+    - tatarus-idp-session
+    - tatarus-federation
     elsewhere:
-      - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-token] }
+    - branch: claude/zealous-bardeen-biriqv
+      crates:
+      - tatarus-token
     note: >-
-      Held for the ruling on the trust-service language. Signed statements, JWS and mutual TLS exist;
-      delegation tokens and exchange do not on this branch.
+      ADR 0001 places the Token Service in Rust. Includes the SVID exchange-proof library
+      (tatarus-exchange-proof), synchronous PostgreSQL replay store (tatarus-postgres-replay),
+      IdP session check and expiry rules (tatarus-idp-session, ADR 0024), and Entra/Okta/Keycloak/AWS
+      STS/GCP STS federation adapters (tatarus-federation). The production mint endpoint awaits the
+      exchange kernel (held under V25).
   approval-verifier:
     level: primitives
-    crates: [tatarus-trust, tatarus-crypto]
+    crates:
+    - tatarus-trust
+    - tatarus-crypto
     elsewhere:
-      - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-approval] }
-    note: >-
-      Thresholds of distinct people exist in tatarus-trust. WebAuthn, tickets and the verifier do not.
+    - branch: claude/zealous-bardeen-biriqv
+      crates:
+      - tatarus-approval
+    note: Thresholds of distinct people exist in tatarus-trust. WebAuthn, tickets and the verifier do
+      not.
   revocation:
     level: library
-    crates: [tatarus-revocation, tatarus-revocation-state, tatarus-revocation-api]
-    note: >-
-      Signed journal, retained checkpoints, freshness ladder and authenticated pull and push.
-      Deployment, continuous drill and global distribution need separate evidence.
+    crates:
+    - tatarus-revocation
+    - tatarus-revocation-state
+    - tatarus-revocation-api
+    - tatarus-idp-events
+    - tatarus-revocation-global
+    note: Signed journal, retained checkpoints, freshness ladder, authenticated pull and push (tatarus-revocation-api),
+      identity-provider event receiver checking pushed security event tokens against pinned issuers
+      (tatarus-idp-events, ADR 0023), and Enterprise global revocation tier, region partition-mode
+      enforcement, and continuous drill verification (tatarus-revocation-global). Live multi-region
+      deployment still needs separate operational evidence.
   registry:
     level: library
-    crates: [tatarus-registry]
+    crates:
+    - tatarus-registry
     elsewhere:
-      - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-pin] }
-    note: >-
-      Entries, two-reviewer load, drift verdicts, isolation rules. The pin module is a stand-in for
+    - branch: claude/zealous-bardeen-biriqv
+      crates:
+      - tatarus-pin
+    note: Entries, two-reviewer load, drift verdicts, isolation rules. The pin module is a stand-in for
       tatarus-pin. No service, no store, no controller.
   key-manager:
     level: library
-    crates: [tatarus-crypto]
-    note: >-
-      The key manager interface and a software key store. No KMS or HSM backend and no rotation
-      schedule, so what it proves is the interface and the custody classes, not custody.
+    crates:
+    - tatarus-crypto
+    note: The key manager interface and a software key store. No KMS or HSM backend and no rotation schedule,
+      so what it proves is the interface and the custody classes, not custody.
   receipt-wal:
     level: library
-    crates: [tatarus-wal]
+    crates:
+    - tatarus-wal
+    - tatarus-dispatch-record
     elsewhere:
-      - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-receipt] }
-    note: >-
-      Framed log, signed statements, replica server, quorum client and reconciliation. Receipts as the
-      specification defines them (two layers, chain) are on the other branch.
+    - branch: claude/zealous-bardeen-biriqv
+      crates:
+      - tatarus-receipt
+    note: Framed log, signed statements, replica server, quorum client, reconciliation, and the dispatch-boundary
+      recorder (intent durable before forward payload release, outcome after). Receipts as the specification
+      defines them (two layers, chain) are on the other branch.
   audit-ledger:
-    level: primitives
-    crates: [tatarus-wal]
-    note: The write-ahead log is the substrate; the ledger itself is not built.
+    level: library
+    crates:
+    - tatarus-audit-ledger
+    - tatarus-wal
+    - tatarus-trust
+    - tatarus-crypto
+    note: SVID-attested Ed25519 node audit key enrolment, per-node RFC 8785 canonical receipt chains,
+      RFC 6962 Merkle trees (0x00/0x01 domain separation, inclusion and consistency proofs), Key-Manager
+      countersigned checkpoints with lag alerts, unflushed stream gap markers, verified spool gap closure,
+      evidence pack export, and three-way WAL/mint completeness reconciliation. No network server or external
+      database is built here.
   egress:
     level: primitives
-    crates: [tatarus-core, tatarus-net]
+    crates:
+    - tatarus-core
+    - tatarus-net
     note: Host and address spelling checks and the bounded HTTP client exist. No egress proxy or policy.
   cli:
     level: none
     elsewhere:
-      - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarusctl] }
+    - branch: claude/zealous-bardeen-biriqv
+      crates:
+      - tatarusctl
     note: tatarusctl is held for the ruling.
-  fast-path: { level: none }
-  deep-path: { level: none }
-  approval-broker: { level: none }
-  vault: { level: none }
-  relationship-store: { level: none }
-  policy-advisor: { level: none }
-  pap: { level: none }
+  fast-path:
+    level: none
+  deep-path:
+    level: none
+  approval-broker:
+    level: none
+  vault:
+    level: none
+  relationship-store:
+    level: library
+    crates:
+    - tatarus-relationship
+    note: >-
+      OpenFGA/ReBAC relationship and task-scope adapter enforcing both user-to-record relationship
+      and record-in-task-scope membership, monotonically narrowing TaskScope, 50 ms deadline,
+      fail-closed HTTP 503 with Retry-After on outage, read-only-only <= 5 s cache fallback, and
+      cycle-safe bounded traversal. Live OpenFGA HTTP/gRPC client wiring is separate.
+  policy-advisor:
+    level: none
+  pap:
+    level: none
   controller:
     level: none
-    note: >-
-      Go stdlib-only off-path control plane reconciler exists at controller/pkg/reconcile (ADR-M001:
-      fail-closed Envoy/Gateway API route admission, two-reviewer Registry admission & quarantine,
-      policy canary rollback & Engine convergence). Held at level: none in this Rust crate map
-      until coverage.py indexes Go packages alongside crates.
-  sandbox: { level: none }
-  shim: { level: none }
-  hook-daemon: { level: none }
-  middleware-adapter: { level: none }
-  sidecar: { level: none }
-  memory-guard: { level: none }
-  discovery-scanner: { level: none }
-  agentbom-compiler: { level: none }
-  console: { level: none }
-  release-pipeline: { level: none, note: "The CI lane is proposed on the ledger and not merged." }
-  operations: { level: none }
-  docs: { level: none, note: "ADRs, a status page and known limits exist; the tutorial, how-to and reference sets do not." }
-  deployment: { level: none }
+    note: 'Go stdlib-only off-path control plane reconciler exists at controller/pkg/reconcile (ADR-M001:
+      fail-closed Envoy/Gateway API route admission, two-reviewer Registry admission & quarantine, policy
+      canary rollback & Engine convergence). Held at level: none in this Rust crate map until coverage.py
+      indexes Go packages alongside crates.'
+  sandbox:
+    level: none
+  shim:
+    level: none
+  hook-daemon:
+    level: none
+  middleware-adapter:
+    level: none
+  sidecar:
+    level: none
+  memory-guard:
+    level: none
+  discovery-scanner:
+    level: none
+  agentbom-compiler:
+    level: none
+  console:
+    level: none
+  release-pipeline:
+    level: none
+    note: The CI lane is proposed on the ledger and not merged.
+  operations:
+    level: none
+  docs:
+    level: none
+    note: ADRs, a status page and known limits exist; the tutorial, how-to and reference sets do not.
+  deployment:
+    level: none
   envoy-servers:
     level: library
-    crates: [tatarus-envoy, tatarus-pep]
-    note: >-
-      Fail-closed Envoy 1.40+ configuration and per-stream conformance audit, ext_authz (gates 1-3),
+    crates:
+    - tatarus-envoy
+    - tatarus-pep
+    note: Fail-closed Envoy 1.40+ configuration and per-stream conformance audit, ext_authz (gates 1-3),
       ext_proc (gates 4-8 + gate 7 Token Service credential injection with inbound Authorization
       stripping), and cross-data-plane differential replay against tatarus-pep. gRPC wire server
       glue and live upstream Envoy 1.40 deployment are separate.
-  sdk: { level: none }
-  behaviour-detector: { level: none }
-  state-store: { level: none }
+  sdk:
+    level: none
+  behaviour-detector:
+    level: none
+  state-store:
+    level: library
+    crates:
+    - tatarus-state-store
+    - tatarus-node-state
+    note: >-
+      Phase 1 state-store contracts: 3-zone PostgreSQL fenced-failover primary database with
+      monotonic fencing epochs, atomic mint transactions (high-impact running totals, single-use
+      approval consumption, monotonic taint watermarks), 50 ms deadline, live-tree replica reads
+      during failover, 60 s tree expiry on primary loss, day-0 encryption and Valkey security vs
+      volatile separation checks, fail-closed volatile replay cache with post-rebuild cutoff,
+      single-record erasable subject-to-person directory, and per-node certified Ed25519 signed
+      security state, authenticated time + freshness ladder binding, and node-compromise key
+      revocation & active-tree re-signing (`tatarus-node-state`). Live PostgreSQL/Valkey drivers
+      and Kubernetes deployment manifests are separate.

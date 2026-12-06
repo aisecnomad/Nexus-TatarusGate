@@ -83,3 +83,25 @@ func TestPinnedSymbioteChain(t *testing.T) {
 		t.Fatal("mismatched trust anchor accepted")
 	}
 }
+
+func TestRejectsSmallOrderEd25519PublicKeys(t *testing.T) {
+	for i, base := range smallOrderEd25519 {
+		for _, signBit := range []byte{0x00, 0x80} {
+			pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
+			copy(pub, base[:])
+			pub[31] |= signBit
+
+			if id, err := signingKeyID(pub); err == nil {
+				t.Fatalf("small-order point %d (sign=%#x) produced key ID %s", i, signBit, id)
+			}
+			if _, err := VerifyChain(bytes.NewReader(nil), pub, nil); err == nil {
+				t.Fatalf("VerifyChain accepted small-order point %d (sign=%#x)", i, signBit)
+			}
+			if _, err := Verify([]byte("{}\n"), map[string]ed25519.PublicKey{
+				"0000000000000000000000000000000000000000000000000000000000000000": pub,
+			}); err == nil {
+				t.Fatalf("Verify accepted small-order point %d (sign=%#x)", i, signBit)
+			}
+		}
+	}
+}

@@ -15,59 +15,60 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 
 | Class | Requirements | Security-critical |
 | --- | ---: | ---: |
-| names a component with no code on any branch | 2,261 | 1,424 |
+| names a component with no code on any branch | 2,097 | 1,290 |
 | every component has code, but at least one only on another branch | 23 | 19 |
-| every component has code on this branch, at least one only as primitives | 1,479 | 1,208 |
-| every component has a library on this branch | 126 | 106 |
+| every component has code on this branch, at least one only as primitives | 1,558 | 1,273 |
+| every component has a library on this branch | 211 | 175 |
 | **All** | **3,889** | **2,757** |
 
 ## By section
 
 | Section | Prefix | Total | No code anywhere | Other branch | Primitives | Library |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 87 | 0 | 65 | 2 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 155 | 0 | 102 | 9 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 81 | 0 | 68 | 5 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 147 | 0 | 101 | 18 |
 | Enforcement modes | MODE | 182 | 162 | 0 | 16 | 4 |
-| Request lifecycle | LIFE | 236 | 72 | 0 | 164 | 0 |
-| Identity and trust | IDN | 152 | 56 | 0 | 88 | 8 |
-| Delegation | DEL | 124 | 28 | 0 | 94 | 2 |
-| Authorization and policy | POL | 142 | 72 | 0 | 68 | 2 |
-| Human approval | APR | 129 | 40 | 0 | 88 | 1 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 64 | 0 | 137 | 8 |
-| Inspection | INS | 248 | 136 | 0 | 111 | 1 |
-| Data protection | DAT | 172 | 106 | 1 | 61 | 4 |
+| Request lifecycle | LIFE | 236 | 64 | 0 | 167 | 5 |
+| Identity and trust | IDN | 152 | 55 | 0 | 88 | 9 |
+| Delegation | DEL | 124 | 12 | 0 | 110 | 2 |
+| Authorization and policy | POL | 142 | 66 | 0 | 74 | 2 |
+| Human approval | APR | 129 | 39 | 0 | 89 | 1 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 56 | 0 | 145 | 8 |
+| Inspection | INS | 248 | 135 | 0 | 112 | 1 |
+| Data protection | DAT | 172 | 77 | 1 | 75 | 19 |
 | Persistent memory | MEM | 144 | 131 | 0 | 2 | 11 |
 | Sandboxed execution | SBX | 84 | 50 | 0 | 29 | 5 |
-| Supply chain and closed-loop governance | SUP | 138 | 114 | 2 | 18 | 4 |
-| Revocation and kill switch | REV | 151 | 63 | 0 | 56 | 32 |
-| Key management | KEY | 146 | 83 | 1 | 51 | 11 |
-| Threat model | THR | 218 | 112 | 0 | 101 | 5 |
-| Observability and audit | OBS | 171 | 53 | 2 | 112 | 4 |
-| Deployment, availability and performance | DEP | 310 | 239 | 1 | 63 | 7 |
-| Operations | OPS | 122 | 104 | 0 | 18 | 0 |
+| Supply chain and closed-loop governance | SUP | 138 | 112 | 2 | 19 | 5 |
+| Revocation and kill switch | REV | 151 | 58 | 0 | 57 | 36 |
+| Key management | KEY | 146 | 72 | 1 | 54 | 19 |
+| Threat model | THR | 218 | 108 | 0 | 103 | 7 |
+| Observability and audit | OBS | 171 | 52 | 2 | 92 | 25 |
+| Deployment, availability and performance | DEP | 310 | 190 | 1 | 98 | 21 |
+| Operations | OPS | 122 | 103 | 0 | 19 | 0 |
 | Build and release integrity | REL | 99 | 88 | 3 | 6 | 2 |
-| Compliance and certification posture | CMP | 121 | 104 | 13 | 4 | 0 |
-| Roadmap | RMP | 171 | 142 | 0 | 25 | 4 |
+| Compliance and certification posture | CMP | 121 | 103 | 13 | 4 | 1 |
+| Roadmap | RMP | 171 | 136 | 0 | 30 | 5 |
 
 ## By component
 
 | Component | Level on this branch | Crates here | Elsewhere | Requirements naming it |
 | --- | --- | --- | --- | ---: |
 | `registry` | library | `tatarus-registry` | `claude/zealous-bardeen-biriqv`: `tatarus-pin` | 398 |
-| `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api` | none | 314 |
+| `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarus-idp-events`, `tatarus-revocation-global` | none | 314 |
+| `state-store` | library | `tatarus-state-store`, `tatarus-node-state` | none | 234 |
+| `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto` | none | 200 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
-| `receipt-wal` | library | `tatarus-wal` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
+| `receipt-wal` | library | `tatarus-wal`, `tatarus-dispatch-record` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
 | `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep` | none | 64 |
+| `relationship-store` | library | `tatarus-relationship` | none | 25 |
 | `engine` | primitives | `tatarus-core`, `tatarus-canon`, `tatarus-schema`, `tatarus-mcp`, `tatarus-policy` | `claude/zealous-bardeen-biriqv`: `tatarus-engine`, `tatarus-dataflow`, `tatarus-pin`, `tatarus-policy` | 1,489 |
-| `pep` | primitives | `tatarus-mcp`, `tatarus-net`, `tatarus-schema` | none | 948 |
-| `token-service` | primitives | `tatarus-trust`, `tatarus-crypto`, `tatarus-net` | `claude/zealous-bardeen-biriqv`: `tatarus-token` | 716 |
-| `audit-ledger` | primitives | `tatarus-wal` | none | 200 |
+| `pep` | primitives | `tatarus-mcp`, `tatarus-net`, `tatarus-schema`, `tatarus-edge-auth` | none | 948 |
+| `token-service` | primitives | `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-exchange-proof`, `tatarus-postgres-replay`, `tatarus-idp-session`, `tatarus-federation` | `claude/zealous-bardeen-biriqv`: `tatarus-token` | 716 |
 | `egress` | primitives | `tatarus-core`, `tatarus-net` | none | 137 |
 | `approval-verifier` | primitives | `tatarus-trust`, `tatarus-crypto` | `claude/zealous-bardeen-biriqv`: `tatarus-approval` | 128 |
 | `docs` | none | none | none | 364 |
 | `operations` | none | none | none | 347 |
 | `deployment` | none | none | none | 246 |
-| `state-store` | none | none | none | 234 |
 | `release-pipeline` | none | none | none | 218 |
 | `fast-path` | none | none | none | 207 |
 | `controller` | none | none | none | 187 |
@@ -85,7 +86,6 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | `discovery-scanner` | none | none | none | 38 |
 | `policy-advisor` | none | none | none | 38 |
 | `shim` | none | none | none | 26 |
-| `relationship-store` | none | none | none | 25 |
 | `console` | none | none | none | 23 |
 | `sdk` | none | none | none | 20 |
 | `behaviour-detector` | none | none | none | 14 |
