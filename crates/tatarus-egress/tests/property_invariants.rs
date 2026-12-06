@@ -56,6 +56,7 @@ proptest! {
         body in proptest::collection::vec(any::<u8>(), 1..256),
         flip_idx in 0_usize..256,
         flip_mask in 1_u8..=255,
+        nonce in "[A-Za-z0-9_-]{22,32}",
     ) {
         let origin = PinnedOrigin::parse("https://partner.example.org").unwrap();
         let signer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
@@ -73,7 +74,7 @@ proptest! {
             &signer,
             "partner-prop",
             &msg,
-            "prop_nonce_0123456789",
+            &nonce,
             t0,
             Duration::from_secs(60),
         ).unwrap();

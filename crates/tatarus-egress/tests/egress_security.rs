@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use tatarus_core::{Reason, SpiffeId, TrustTier, Txn, UnixMillis};
-use tatarus_crypto::{SignatureAlgorithm, SigningKey};
+use tatarus_crypto::{SignatureAlgorithm, SigningKey, b64url_encode, random};
 use tatarus_egress::{
     DestinationClass, EgressDenyReason, EgressGateway, EgressOutcome, EgressPool, EgressRequest,
     EgressRoutePolicy, EgressTrafficKind, PartnerKeyRing, PartnerMessage, PartnerMessageVerifier,
@@ -27,6 +27,13 @@ fn txn(id: &str) -> Txn {
 
 fn public_ip() -> Vec<IpAddr> {
     vec!["93.184.216.34".parse().unwrap()]
+}
+
+fn fresh_nonce() -> String {
+    let mut raw = Vec::with_capacity(16);
+    raw.resize(16, 1_u8);
+    random::fill(&mut raw).unwrap();
+    b64url_encode(&raw)
 }
 
 #[test]
@@ -49,6 +56,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
     let ips = public_ip();
 
     // 1. Outbound partner route attaches a verifiable Ed25519 signature (`RMP-055`).
+    let nonce_one = fresh_nonce();
     let EgressOutcome::Allow(approved) = gw.prepare_outbound(
         &EgressRequest {
             tenant_id: "tenant-a",
@@ -66,7 +74,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
             ],
             body,
             credential: None,
-            partner_nonce: Some("nonce_partner_msg_00001"),
+            partner_nonce: Some(&nonce_one),
             break_glass_bypass: false,
         },
         Some(&signer),
@@ -183,6 +191,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
     );
 
     // Outbound partner route without a signer fails closed.
+    let nonce_two = fresh_nonce();
     assert!(matches!(
         gw.prepare_outbound(
             &EgressRequest {
@@ -198,7 +207,7 @@ fn partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper
                 inbound_headers: &[],
                 body,
                 credential: None,
-                partner_nonce: Some("nonce_partner_msg_00002"),
+                partner_nonce: Some(&nonce_two),
                 break_glass_bypass: false,
             },
             None,
