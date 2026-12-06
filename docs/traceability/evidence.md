@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 37 of 3,889 requirements have an entry (31 of 2,757 security-critical): 1 full and 36 partial, over 116 named tests.
+Branch `claude/confident-mayer-zdjd86`. 37 of 3,889 requirements have an entry (31 of 2,757 security-critical): 1 full and 36 partial, over 118 named tests.
 
 ## By section
 
@@ -572,13 +572,15 @@ Tests:
 
 Partial; security-critical; components at level library, none.
 
-**Shows.** The loopback service authenticates a SPIFFE reader over mutual TLS. That reader resumes a synthetic journal over two bounded pages, verifies the entries and accepts the final freshness heartbeat only against its own pull challenge. The replica recognizes the final kill. A mismatched cursor gets a typed freshness outage, and an unrelated identity from the same trust domain is refused before the service parses its request body.
+**Shows.** The loopback service authenticates a SPIFFE reader over mutual TLS. That reader resumes a synthetic journal over two bounded pages, verifies the entries and accepts the final freshness heartbeat only against its own pull challenge. The replica recognizes the final kill. A mismatched cursor gets a typed freshness outage, and an unrelated identity from the same trust domain is refused before the service parses its request body. Over a subscription, a reader verifies an initial heartbeat, observes a durable transaction kill and denies it after applying the signed entry. A verified journal hash resumes at a heartbeat, a mismatched hash is refused, and the subscription ends at shutdown. The TLS source rotates valid key material for its own identity and refuses a different SPIFFE ID.
 
-**Does not show.** Deployment in one cluster, authorization policy delivery, stream distribution or continuous kill timing at a gateway.
+**Does not show.** Cluster deployment, policy delivery from the controller, or continuous kill timing at a gateway.
 
 Tests:
 - `tatarus-revocation-api::pull::authorized_reader_replays_bounded_signed_pages_and_a_challenge_bound_heartbeat`
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
+- `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
+- `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 

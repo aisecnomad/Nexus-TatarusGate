@@ -162,6 +162,9 @@ pub enum IdentityError {
     /// read again.
     #[error("this identity source is not backed by files")]
     NotFileBacked,
+    /// The reloaded certificate names a different workload from the pin.
+    #[error("the reloaded certificate changes the pinned SPIFFE identity")]
+    SpiffeIdChanged,
 }
 
 /// Where the three parts of an identity are on disk, as PEM files.
@@ -354,6 +357,7 @@ pub struct IdentitySource {
     current: watch::Sender<Arc<WorkloadIdentity>>,
     paths: Option<IdentityPaths>,
     clock: Arc<dyn Clock>,
+    pin: Option<SpiffeId>,
 }
 
 impl IdentitySource {
@@ -367,6 +371,7 @@ impl IdentitySource {
             current,
             paths: None,
             clock,
+            pin: None,
         })
     }
 
@@ -383,13 +388,42 @@ impl IdentitySource {
         paths: IdentityPaths,
         clock: Arc<dyn Clock>,
     ) -> Result<Arc<Self>, IdentityError> {
+        Self::load_files(paths, clock, false)
+    }
+
+    /// Load the identity and keep its exact SPIFFE ID across file rotations.
+    ///
+    /// A service can use its initial certificate to verify an identity-scoped
+    /// deployment policy, then replace certificate material for that same ID.
+    ///
+    /// # Errors
+    /// Fails for an invalid or expired identity, or one not yet usable.
+    pub fn from_files_pinned(
+        paths: IdentityPaths,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Arc<Self>, IdentityError> {
+        Self::load_files(paths, clock, true)
+    }
+
+    fn load_files(
+        paths: IdentityPaths,
+        clock: Arc<dyn Clock>,
+        pin_current: bool,
+    ) -> Result<Arc<Self>, IdentityError> {
         let identity = WorkloadIdentity::from_files(&paths)?;
         ensure_not_expired(&identity, clock.as_ref())?;
+        let pin = if pin_current {
+            ensure_started(&identity, clock.as_ref())?;
+            Some(identity.spiffe_id().clone())
+        } else {
+            None
+        };
         let (current, _) = watch::channel(Arc::new(identity));
         Ok(Arc::new(Self {
             current,
             paths: Some(paths),
             clock,
+            pin,
         }))
     }
 
@@ -465,6 +499,13 @@ impl IdentitySource {
     pub fn reload(&self) -> Result<(), IdentityError> {
         let paths = self.paths.as_ref().ok_or(IdentityError::NotFileBacked)?;
         let identity = WorkloadIdentity::from_files(paths)?;
+        if self
+            .pin
+            .as_ref()
+            .is_some_and(|pin| identity.spiffe_id() != pin)
+        {
+            return Err(IdentityError::SpiffeIdChanged);
+        }
         // Checked here and not in `from_pem`, which has no clock: the clock
         // of this source is the one the certificate will be presented under.
         ensure_not_expired(&identity, self.clock.as_ref())?;
