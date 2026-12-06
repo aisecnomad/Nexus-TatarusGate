@@ -73,7 +73,9 @@ class Provider:
             return response.headers, body
 
     def document(self, url, data=None):
-        _, body = self.request(url, data)
+        headers, body = self.request(url, data)
+        if headers.get_content_type() != "application/json":
+            raise ValueError("unexpected Keycloak response media type")
         return json.loads(body, object_pairs_hook=unique)
 
     def verify(self, token, audience):

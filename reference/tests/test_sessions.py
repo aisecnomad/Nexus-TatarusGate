@@ -1,9 +1,12 @@
 import tempfile
 import unittest
+from email.message import Message
 from pathlib import Path
+from unittest.mock import patch
 
 from tatarusgate import evidence, lab
 from tatarusgate.sessions import EdgeGrant, SessionTrees
+from tests.keycloak_flows import Provider
 
 
 class SessionChecks(unittest.TestCase):
@@ -115,3 +118,13 @@ class SessionChecks(unittest.TestCase):
         results = list(self.registry.scheduled_checks(self.grant, introspect, clock=lambda: elapsed[0], sleep=sleep))
         self.assertEqual(results, [(10.0, "unavailable"), (70.0, "active"), (130.0, "inactive")])
         self.assertEqual(calls, [10.0, 70.0, 130.0])
+
+    def test_wrong_media_type_or_duplicate_status_cannot_close_the_session(self):
+        provider = object.__new__(Provider)
+        for media, body in (("text/plain", b'{"active":false}'),
+                            ("application/json", b'{"active":true,"active":false}')):
+            headers = Message()
+            headers["Content-Type"] = media
+            with patch.object(provider, "request", return_value=(headers, body)):
+                self.assertEqual(self.registry.poll(self.grant, lambda _: provider.document("unused")), "unavailable")
+        self.assertTrue(self.registry.mint(self.grant, self.txn, lambda *_: True))
