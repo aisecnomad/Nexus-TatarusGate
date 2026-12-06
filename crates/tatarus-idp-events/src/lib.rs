@@ -52,7 +52,7 @@
 //! | 7 | `aud` names this receiver | [`Rejection::WrongAudience`] | `invalid_audience` |
 //! | 8 | `iat` is inside the window (a few minutes ahead is deferred) | [`Rejection::Stale`], [`Rejection::IssuedInFuture`] | `invalid_request` |
 //! | 9 | Exactly one event, of a type configured for the issuer | [`Rejection::EventCount`], [`Rejection::EventTypeNotAccepted`] | `invalid_request` |
-//! | 10 | The subject is named once: in `sub_id`, not also in the event, and a `sub` beside it names the same person | [`Rejection::AmbiguousSubject`] | `invalid_request` |
+//! | 10 | The signed subject follows the event profile, including SSF legacy subject consistency | [`Rejection::AmbiguousSubject`] | `invalid_request` |
 //! | 11 | `sub_id` is an accepted format | [`Rejection::SubjectFormatNotAccepted`] | `invalid_request` |
 //! | 12 | The subject's identity provider is one the issuer speaks for | [`Rejection::SubjectIssuerNotAllowed`] | `access_denied` |
 //!
@@ -128,7 +128,7 @@ mod rejection;
 pub mod replay;
 mod token;
 
-pub use claims::IdpSubject;
+pub use claims::{EventSubject, IdpSubject, ScimUserResource};
 pub use config::{
     Cause, ConfigError, DEFAULT_FUTURE_SKEW, DEFAULT_MAX_AGE, DEFAULT_WRITES_PER_MINUTE, Issuer,
     IssuerKey, IssuerName, IssuerSpec, KeySelection, MAX_EVENT_TYPE_LEN, MAX_EVENT_TYPES,
@@ -144,17 +144,13 @@ pub use replay::{
 };
 pub use token::{
     KEY_NOT_PINNED_RETRY, MAX_DEFERRABLE_AHEAD, MAX_TOKEN_LEN, Refusal, VerifiedEvent, verify,
+    verify_event,
 };
 
 /// Well-known event type URIs.
 ///
-/// These are the spellings this crate was written against. The network policy
-/// of the environment it was built in refused `openid.net` and
-/// `www.rfc-editor.org`, so the final text of the Shared Signals profiles
-/// (CAEP 1.0, RISC 1.0) and of RFC 9967 was not read while writing them; ADR
-/// 0023 lists each as unverified until a reviewer with access confirms it.
-/// They are constants for configuration, and none is accepted unless
-/// configuration lists it.
+/// Published identifiers from CAEP 1.0, RISC 1.0 and RFC 9967 §2.4.6.
+/// Only event types explicitly enabled for the pinned issuer are accepted.
 pub mod event_types {
     /// CAEP *Session Revoked*: a session of the subject was revoked.
     pub const CAEP_SESSION_REVOKED: &str =

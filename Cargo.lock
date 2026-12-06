@@ -1996,6 +1996,7 @@ dependencies = [
  "rcgen",
  "serde",
  "serde_json",
+ "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-revocation-state",
