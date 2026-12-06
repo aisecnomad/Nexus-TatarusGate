@@ -36,8 +36,9 @@ components:
       maxAuthAge, the challenges and the RFC 9728 metadata. The level stays primitives: the workload side
       of gate 1, the other gates and a running enforcement point are not here.'
   token-service:
-    level: primitives
+    level: library
     crates:
+    - tatarus-token
     - tatarus-trust
     - tatarus-crypto
     - tatarus-net
@@ -49,10 +50,14 @@ components:
     - branch: claude/zealous-bardeen-biriqv
       crates:
       - tatarus-token
-    note: ADR 0001 places the Token Service in Rust. Includes the SVID exchange-proof library (tatarus-exchange-proof),
-      synchronous PostgreSQL replay store (tatarus-postgres-replay), IdP session check and expiry rules
-      (tatarus-idp-session, ADR 0024), and Entra/Okta/Keycloak/AWS STS/GCP STS federation adapters (tatarus-federation).
-      The production mint endpoint awaits the exchange kernel (held under V25).
+    note: ADR 0001 places the Token Service in Rust. tatarus-token supplies the transactional exchange
+      and mint core (RFC 9068 ES256 profile with certified replica keys, lineage narrowing, hop/call
+      budgets, CAS tree/lineage/mint-log transactions, sliding-window cumulative running totals,
+      and ToolLimit dispatch-intent checks) alongside the SVID exchange-proof library
+      (tatarus-exchange-proof), synchronous PostgreSQL replay store (tatarus-postgres-replay),
+      IdP session check and expiry rules (tatarus-idp-session, ADR 0024), and Entra/Okta/Keycloak/AWS
+      STS/GCP STS federation adapters (tatarus-federation). Complementary service adapters
+      (tatarus-token-service, V25 part 2) and live service deployment remain separate.
   approval-verifier:
     level: library
     crates:
