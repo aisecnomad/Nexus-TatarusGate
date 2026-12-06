@@ -7,6 +7,7 @@ use tatarus_core::{TrustDomain, UnixMillis};
 use crate::agent::{AgentEntry, EdgeEntry};
 use crate::approval::{ApproverEntry, GroupEntry, RotaEntry};
 use crate::backend::{BackendEntry, RouteEntry};
+use crate::remote::RemoteSaasMcpEntry;
 
 /// The value of the `schema` member of a Registry file.
 pub const SCHEMA: &str = "tatarusgate/registry/v1";
@@ -40,6 +41,9 @@ pub struct RegistryFile {
     pub edges: Vec<EdgeEntry>,
     /// The backends and their tools.
     pub backends: Vec<BackendEntry>,
+    /// Third-party-hosted MCP servers admitted on the `remote_saas_mcp` track (`RMP-051`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_saas_mcp: Vec<RemoteSaasMcpEntry>,
     /// The routes.
     pub routes: Vec<RouteEntry>,
     /// The approvers and their authenticators.
@@ -62,6 +66,7 @@ impl RegistryFile {
             agents: Vec::new(),
             edges: Vec::new(),
             backends: Vec::new(),
+            remote_saas_mcp: Vec::new(),
             routes: Vec::new(),
             approvers: Vec::new(),
             groups: Vec::new(),
@@ -87,6 +92,13 @@ impl RegistryFile {
     #[must_use]
     pub fn with_backend(mut self, backend: BackendEntry) -> Self {
         self.backends.push(backend);
+        self
+    }
+
+    /// Adds a third-party-hosted MCP server on the `remote_saas_mcp` track (`RMP-051`).
+    #[must_use]
+    pub fn with_remote_saas_mcp(mut self, remote: RemoteSaasMcpEntry) -> Self {
+        self.remote_saas_mcp.push(remote);
         self
     }
 

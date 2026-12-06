@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 184 of 3,889 requirements have an entry (164 of 2,757 security-critical): 1 full and 183 partial, over 300 named tests.
+Branch `claude/confident-mayer-zdjd86`. 185 of 3,889 requirements have an entry (165 of 2,757 security-critical): 1 full and 184 partial, over 299 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 184 of 3,889 requirements have an entry 
 | Operations | OPS | 122 | 0 | 4 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 22 |
+| Roadmap | RMP | 171 | 0 | 23 |
 
 ## The entries
 
@@ -855,7 +855,6 @@ Partial; security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
-- `tatarus-idp-events::suite::journal::scim_deactivation_survives_reopen_and_refuses_the_enrolled_oidc_user`
 - `tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees`
 - `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
 - `tatarus-idp-session::suite::signals::idn_150_a_failing_check_is_never_proof_and_the_refusal_names_it`
@@ -884,18 +883,15 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Signed session-revocation (CAEP session-revoked) and user-deactivation events (RISC account-disabled, RISC account-purged, SCIM prov:deactivate) are accepted from an ES256 issuer shaped like Okta (two keys selected by kid, users named by a separate authorisation-server issuer) and from an RS256 issuer shaped like Entra ID (one key, no kid); each writes the user's handle in the issuer's tenant with the cause the event type maps to. Identical SCIM paths in two directories resolve to distinct users. An unregistered resource or mismapped provider writes nothing. Final SSF claims and optional legacy subject consistency are exercised. A complex subject is read through its user member. An event type the issuer is not configured for, including the draft capital-letter spelling of the SCIM URN, is refused. The RS256 check agrees with vectors that Python's cryptography package wrote on its own OpenSSL: accepted 2048-, 3072- and 4096-bit keys, refused 1024- and 4104-bit keys, exponent 3, leading zeros, an even modulus, RS384 and PS256 signatures, and a header naming RS512, none or crit.
+**Shows.** Signed session-revocation (CAEP session-revoked) and user-deactivation events (RISC account-disabled, RISC account-purged, SCIM prov:deactivate) are accepted from an ES256 issuer shaped like Okta (two keys selected by kid, users named by a separate authorisation-server issuer) and from an RS256 issuer shaped like Entra ID (one key, no kid); each writes the user's handle in the issuer's tenant with the cause the event type maps to. A complex subject is read through its user member. An event type the issuer is not configured for, including the draft capital-letter spelling of the SCIM URN, is refused. The RS256 check agrees with vectors that Python's cryptography package wrote on its own OpenSSL: accepted 2048-, 3072- and 4096-bit keys, refused 1024- and 4104-bit keys, exponent 3, leading zeros, an even modulus, RS384 and PS256 signatures, and a header naming RS512, none or crit.
 
-**Does not show.** The tokens are this repository's, in the shape of those providers' events; none is a recorded output of Entra ID, Okta or a SCIM server, and whether Entra ID transmits security event tokens at all was not established. SCIM enrollment uses an in-process directory fixture. Live provider enrollment and delivery into a deployed Revocation service require separate runs.
+**Does not show.** The tokens are this repository's, in the shape of those providers' events; none is a recorded output of Entra ID, Okta or a SCIM server, and whether Entra ID transmits security event tokens at all was not established. The event type URIs and RFC 9967's subject format were not read in their final text (ADR 0023, "Not verified"). Raw SCIM requests are refused by design, not tested against a SCIM client.
 
 Tests:
 - `tatarus-idp-events::suite::deliveries::an_es256_session_revocation_writes_the_user_in_the_issuers_tenant`
 - `tatarus-idp-events::suite::deliveries::an_rs256_account_disablement_writes_the_user_of_the_other_tenant`
 - `tatarus-idp-events::suite::deliveries::a_deletion_records_its_own_cause`
 - `tatarus-idp-events::suite::deliveries::a_scim_deactivation_is_a_disablement`
-- `tatarus-idp-events::suite::deliveries::scim_lookup_is_scoped_to_the_transmitter_and_tenant_and_uses_only_an_enrolled_user`
-- `tatarus-idp-events::suite::deliveries::unmapped_and_out_of_scope_scim_resources_make_no_write`
-- `tatarus-idp-events::suite::deliveries::final_ssf_reconciles_the_whole_legacy_subject_and_refuses_any_jwt_exp`
 - `tatarus-idp-events::suite::deliveries::a_complex_subject_is_read_through_its_user_member`
 - `tatarus-idp-events::suite::deliveries::both_keys_of_a_rotation_are_accepted_by_their_kid`
 - `tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing`
@@ -907,9 +903,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** A token POSTed as application/secevent+jwt is answered 202 with an empty body once it is written. A token with a signature that does not verify is answered 400 with Content-Type application/json and Content-Language en. Its body contains {"err":"invalid_key","description":...}, and it revokes nothing; every refusal maps to one of the RFC 8935 codes (invalid_request, invalid_key, invalid_issuer, invalid_audience, access_denied) and its body parses back to the fixed code and text, never quoting the request. Another media type, two Content-Type headers, or no Content-Type is refused; case and parameters of the media type are not. Methods other than POST are 405 with Allow: POST. A dependency outage is 503 with Retry-After: 5, and a deferred token (a kid not yet pinned) 503 with Retry-After: 300. A repeat delivery is 202 and writes nothing.
+**Shows.** A token POSTed as application/secevent+jwt is answered 202 with an empty body once it is written. A token with a signature that does not verify is answered 400 with Content-Type application/json and the body {"err":"invalid_key","description":...}, and revokes nothing; every refusal maps to one of the RFC 8935 codes (invalid_request, invalid_key, invalid_issuer, invalid_audience, access_denied) and its body parses back to the fixed code and text, never quoting the request. Another media type, two Content-Type headers, or no Content-Type is refused; case and parameters of the media type are not. Methods other than POST are 405 with Allow: POST. A dependency outage is 503 with Retry-After: 5, and a deferred token (a kid not yet pinned) 503 with Retry-After: 300. A repeat delivery is 202 and writes nothing.
 
-**Does not show.** The handler receives in-memory HTTP requests. A deployed listener and a real event transmitter still need an end-to-end delivery run.
+**Does not show.** RFC 8935's text was not re-read in this environment (ADR 0023); the codes and status lines are from the author's reading. No transmitter's implementation was used.
 
 Tests:
 - `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
@@ -932,7 +928,6 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
-- `tatarus-idp-events::suite::journal::scim_deactivation_survives_reopen_and_refuses_the_enrolled_oidc_user`
 - `tatarus-idp-events::suite::journal::two_events_for_one_user_leave_one_entry`
 - `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
 - `tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed`
@@ -1255,7 +1250,6 @@ Partial; security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
-- `tatarus-idp-events::suite::journal::scim_deactivation_survives_reopen_and_refuses_the_enrolled_oidc_user`
 - `tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees`
 - `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
 - `tatarus-idp-session::suite::signals::each_provider_kind_gets_its_rule`
@@ -1266,15 +1260,12 @@ Partial; security-critical; components at level library.
 
 **Shows.** As for IDN-145: signed session-revocation and user-deactivation events in the shapes of an Okta-like ES256 issuer, an Entra-like RS256 issuer and a SCIM deactivation are accepted and write the user; the same events with a signature that does not verify, from an unpinned key or under a header naming another algorithm are refused and write nothing. The tenant of every entry is the one configuration pins for the issuer, whatever tenant the token names, and an issuer cannot name users of another identity provider.
 
-**Does not show.** The tests use locally signed event fixtures. Live Entra, Okta and SCIM transmitter delivery and the deployed directory remain open.
+**Does not show.** No recorded output of Entra ID, Okta or a SCIM server; the final texts of the event type URIs and of RFC 9967's subject format were not read (ADR 0023).
 
 Tests:
 - `tatarus-idp-events::suite::deliveries::an_es256_session_revocation_writes_the_user_in_the_issuers_tenant`
 - `tatarus-idp-events::suite::deliveries::an_rs256_account_disablement_writes_the_user_of_the_other_tenant`
 - `tatarus-idp-events::suite::deliveries::a_scim_deactivation_is_a_disablement`
-- `tatarus-idp-events::suite::deliveries::scim_lookup_is_scoped_to_the_transmitter_and_tenant_and_uses_only_an_enrolled_user`
-- `tatarus-idp-events::suite::deliveries::unmapped_and_out_of_scope_scim_resources_make_no_write`
-- `tatarus-idp-events::suite::deliveries::final_ssf_reconciles_the_whole_legacy_subject_and_refuses_any_jwt_exp`
 - `tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing`
 - `tatarus-idp-events::suite::isolation::an_issuer_cannot_name_users_of_another_tenants_identity_provider`
 - `tatarus-idp-events::suite::isolation::the_tenant_comes_from_configuration_whatever_the_token_says`
@@ -1285,7 +1276,7 @@ Partial; security-critical; components at level library.
 
 **Shows.** As for IDN-146: a pushed security event token is acknowledged with 202 and no body once written, and a token with a bad signature receives 400 with the RFC 8935 error object and revokes nothing.
 
-**Does not show.** A live RFC 8935 transmitter and deployed listener still need a delivery run.
+**Does not show.** RFC 8935 was not re-read in this environment; no transmitter's implementation was used.
 
 Tests:
 - `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
@@ -1302,7 +1293,6 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
-- `tatarus-idp-events::suite::journal::scim_deactivation_survives_reopen_and_refuses_the_enrolled_oidc_user`
 - `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
 - `tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed`
 
@@ -2301,6 +2291,21 @@ Partial; security-critical; components at level library.
 
 Tests:
 - `tatarus-engine::engine_conformance::decision_record_captures_every_high_impact_action_class`
+
+### RMP-051: Phase 2 delivers the Registry with its Phase 2 feature set
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A Phase 2 Registry file carries `rfc8785-jcs-v2` tool pins verified on load, requires two distinct `registry_reviewer` signatures, admits third-party MCP servers on the `remote_saas_mcp` track (pinned HTTPS DNS origin, TLS SPKI or HTTPS OAuth issuer pin, Tier 2/3 only, Zone 3 only, tainted start, zero SPIFFE identity), emits SPIRE workload registrations carrying `k8s:pod-image-digest:sha256:<hex>` for workload entries while refusing entries lacking a digest and excluding remote entries, and implements gradual review expiry (30/14/7/1-day owner alerts, deployment blocking on due date, write-approval gate at +7 days, immediate quarantine for temporary exceptions and Tier 3, and owner + second-person signed review renewals).
+
+**Does not show.** Live SPIRE Server registration reconciliation in a Kubernetes cluster, egress TLS SPKI pinning on a live connection, or human-approval ticket issuance in Phase 3a.
+
+Tests:
+- `tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads`
+- `tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count`
+- `tatarus-registry::phase2_rmp051::remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invariants`
+- `tatarus-registry::phase2_rmp051::spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_deployments`
+- `tatarus-registry::phase2_rmp051::gradual_review_expiry_alerts_stages_immediate_quarantine_and_two_person_owner_renewal`
 
 ### RMP-053: Phase 2 delivers identity-keyed budgets
 
