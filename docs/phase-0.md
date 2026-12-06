@@ -119,6 +119,29 @@ chmod u+x /tmp/tatarus-baseline/agentgateway-linux-amd64
 python3 examples/upstream_baseline.py /tmp/tatarus-baseline/agentgateway-linux-amd64
 ```
 
+The [Kubernetes baseline](../examples/upstream-cluster/) runs the same executable in
+a disposable kind cluster with a control plane and two workers. It verifies the
+packaged binary before launch and reads the running process's SHA-256 from its
+node. The probe checks the permitted first-party read, the missing-header
+refusal, the backend's request count and the client's inability to connect
+directly to the backend. The workload namespace uses restricted admission and
+allows only the client-to-gateway and gateway-to-backend connections.
+
+```bash
+gh release download v0.33.0 --repo kubernetes-sigs/kind \
+  --pattern kind-linux-amd64 --dir /tmp/tatarus-baseline
+chmod u+x /tmp/tatarus-baseline/kind-linux-amd64
+bash examples/upstream-cluster/run.sh \
+  /tmp/tatarus-baseline/kind-linux-amd64 \
+  /tmp/tatarus-baseline/agentgateway-linux-amd64
+```
+
+The script uses a Docker host that supports kind, creates a fresh cluster with
+its own kubeconfig, and emits a JSON report. The hosted job saves that report
+with the run. The test exercises the shipped kind network policy controller
+while healthy. Production CNI fault behavior, the fork's performance
+comparison and deployed kill propagation require their own qualification.
+
 | Classification | Pinned upstream evidence and TatarusGate work |
 | --- | --- |
 | Inherited | HTTP routing and external authorization and processing adapters. The source exposes MCP guardrail interfaces and MCP transport tests. [HTTP filters](https://github.com/agentgateway/agentgateway/tree/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/agentgateway/src/http) · [MCP](https://github.com/agentgateway/agentgateway/tree/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/agentgateway/src/mcp) |
