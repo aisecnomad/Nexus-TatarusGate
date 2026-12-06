@@ -1,0 +1,33 @@
+//! Phase 2 egress enforcement point (`egress` component):
+//!
+//! - **SSRF-hardened canonical HTTPS origins** ([`PinnedOrigin`],
+//!   [`is_globally_routable_ip`], [`validate_resolved_ips`]) blocking RFC 1918,
+//!   loopback, CGNAT, link-local / cloud metadata (`169.254.169.254`,
+//!   `fd00:ec2::254`), IPv4-mapped IPv6 and NAT64 bypasses.
+//! - **Partner-route cryptographic message signatures** (`RMP-055`):
+//!   domain-separated Ed25519/ES256 outbound signing ([`sign_partner_message`])
+//!   and replay-safe inbound verification ([`PartnerMessageVerifier`]).
+//! - **Pinned-origin credential injection & break-glass immutability**
+//!   (`SUP-056`, `OPS-030`, `IDN-139`, `IDN-140`, `IDN-142`, `OBS-008`):
+//!   credentials are attached solely to their pinned origin—even under
+//!   break-glass bypass—and emit exactly one [`CredentialInjectionReceipt`].
+//! - **Egress isolation & hygiene** (`OBS-126`, `DEL-080`, `REV-032`, `DEP-035`):
+//!   strips `baggage` headers toward external destinations, refuses model/agent
+//!   routes to non-agentic servers, blocks killed workloads at egress without a
+//!   token, and isolates untrusted-tier pools from internal backends.
+
+pub mod gateway;
+pub mod origin;
+pub mod partner;
+
+pub use gateway::{
+    ApprovedEgressRequest, CredentialInjectionReceipt, DestinationClass, EgressDenyReason,
+    EgressGateway, EgressOutcome, EgressPool, EgressRequest, EgressRoutePolicy, EgressTrafficKind,
+    PinnedCredentialError, PinnedEgressCredential,
+};
+pub use origin::{OriginError, PinnedOrigin, is_globally_routable_ip, validate_resolved_ips};
+pub use partner::{
+    DEFAULT_MAX_CLOCK_SKEW, DEFAULT_MAX_SIGNATURE_TTL, DEFAULT_REPLAY_CACHE_CAPACITY,
+    PARTNER_SIGNATURE_DOMAIN, PartnerKeyRing, PartnerMessage, PartnerMessageSignature,
+    PartnerMessageVerifier, PartnerSignatureError, VerifiedPartnerMessage, sign_partner_message,
+};

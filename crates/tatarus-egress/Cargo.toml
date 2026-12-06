@@ -1,0 +1,22 @@
+[package]
+name = "tatarus-egress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Phase 2 egress enforcement point: SSRF-safe pinned-origin routing, partner-route message signatures, credential injection receipts and trace baggage stripping"
+
+[lints]
+workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
