@@ -1,0 +1,35 @@
+//! Phase 1 Token Service, Minimal Signed Entry Catalog, and Resource Server Adapters
+//! (`RMP-020`, `RMP-028..031`, `RMP-033`, `RMP-043`, `RMP-045`, `RMP-047`, `REV-012..023`).
+//!
+//! Composes directly over [`tatarus_token`] (Round 13 `V25` decision):
+//! - **Single Token Profile & Transactional Mint Core ([`tatarus_token`]):** Canonical ES256
+//!   `at+jwt` [`DelegationClaims`], [`WorkingKey`]/[`IssuerKeys`] certification pinning,
+//!   [`tatarus_token::TreeRecord`] call/hop/window state, [`tatarus_token::Lineage`] scope
+//!   narrowing, and [`tatarus_token::mint`] CAS transactions.
+//! - **Minimal Signed Entry Catalog (`RMP-028`, `RMP-043`):** Two-reviewer DSSE stand-in catalog
+//!   enforcing one-agent-per-identity admission and single-byte tamper rejection.
+//! - **Mint & Renewal Revocation Set (`REV-012..023`, `RMP-033`, `V23`):** Synchronous checks across
+//!   all seven revocation selector classes plus authenticated IdP [`RevocationSelector::SessionCutoff`].
+//! - **Service & Forwarding-Gateway Egress Binding (`ADR 0006`, `RMP-031`):** Supports direct actor
+//!   mTLS, endpoint-vouched gateway forwarding within the 15-minute renewal window, and
+//!   request-bound SVID proof exchange via [`tatarus_exchange_proof`].
+
+pub mod claims;
+pub mod entry_file;
+pub mod service;
+
+pub use claims::{
+    AT_JWT_TYP, DelegationActorChain, DelegationClaims, MAX_COMPACT_TOKEN_BYTES,
+    OAuthResourceServer, PeerBinding, ResourceVerifyError, SenderConfirmation, TokenScope,
+    VerifiedAccessToken, pin_certified_issuer_keys, verify_token_cryptography_and_profile,
+};
+pub use entry_file::{
+    CatalogError, MinimalAgentEntry, MinimalBackendEntry, MinimalEntryCatalogDoc,
+    SignedEntryCatalog, sign_minimal_entry_catalog,
+};
+pub use service::{
+    ExchangeCaller, ExchangeRequest, ForwardedProof, HighAssuranceCostSample, MintError,
+    MintedToken, RenewalRequest, RevocationSelector, RevocationSet, RootMintRequest, TokenService,
+    TxnRecord, measure_assurance_cost,
+};
+pub use tatarus_token::{ActorChain, Confirmation, IssuerKeys, Scope, VerifiedToken, WorkingKey};

@@ -2628,6 +2628,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-token-service"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "proptest",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-exchange-proof",
+ "tatarus-net",
+ "tatarus-registry",
+ "tatarus-token",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "tatarus-trust"
 version = "0.1.0"
 dependencies = [

@@ -3491,6 +3491,99 @@ evidence:
     a pin with an empty scheme name is refused is missing; the refusal shown is for two named schemes.
 
     '
+- requirement: REV-012
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  shows: |
+    `TokenService::mint_root` and `TokenService::exchange` consult `RevocationSet` synchronously before issuing any token and refuse with `MintError::Revoked` across all seven selector classes: `txn`, `spiffe_id`, `pod_uid`, `sub` (and `SessionCutoff`), `tool`, `backend`, `namespace` and `agent_label`, while exchanges and mints that match no entry succeed.
+  not_shown: |
+    The push/pull network transport from the Revocation service that populates the `RevocationSet` on a running deployment.
+- requirement: REV-013
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  shows: |
+    A live delegation tree is renewed once successfully via `TokenService::renew`, then revoked in `RevocationSet`; the subsequent renewal request is refused with `MintError::Revoked` in the same manner as an initial mint.
+  not_shown: |
+    Persistence of the tree record in an external database across service restarts.
+- requirement: REV-014
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  - tatarus-token-service::phase1_attack_matrix::audience_replay
+  shows: |
+    Every minted token carries `exp - iat <= 60 s` (`TOKEN_MAX_TTL`), and `OAuthResourceServer` refuses any token presented after `exp` (`T0 + 61 s`) with `ExpiredOrInvalidWindow`, while `TokenService` refuses further mints or renewals once the revocation entry is present.
+  not_shown: |
+    A disconnected cluster gateway measured against wall-clock time under live traffic.
+- requirement: REV-015
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    Inserting `RevocationSelector::Txn(txn)` refuses renewal on that tree (`kind: "txn"`) while a second tree belonging to the same user and workload under a distinct `txn` continues to renew.
+  not_shown: |
+    Gate 2 push-set enforcement at a connected gateway replica (covered separately by `tatarus-pep`).
+- requirement: REV-016
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    Inserting `RevocationSelector::Workload(spiffe_id)` refuses token exchange for that workload (`kind: "spiffe_id"`) while a workload with a different `SpiffeId` continues to mint.
+  not_shown: |
+    Gate 2 enforcement at the gateway and removal of the SPIRE registration entry.
+- requirement: REV-017
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    For two pod replicas sharing the same workload `SpiffeId`, inserting `RevocationSelector::PodInstance(pod_r1)` refuses minting for `pod_r1` (`kind: "pod_uid"`) while minting for `pod_r2` succeeds.
+  not_shown: |
+    Gate 2 enforcement on inbound requests at a gateway node.
+- requirement: REV-018
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    Inserting `RevocationSelector::Subject(sub)` refuses renewals and mints for that user (`kind: "sub"`) while another user's delegation tree continues to mint.
+  not_shown: |
+    Gate 2 push-set enforcement across multiple connected gateway nodes.
+- requirement: REV-019
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    Inserting `RevocationSelector::Tool` refuses mints naming that `(backend, tool)` (`kind: "tool"`), and inserting `RevocationSelector::Backend` refuses mints targeting that backend (`kind: "backend"`), while mints targeting unrevoked backends succeed.
+  not_shown: |
+    Gate 2 refusal on the gateway's request pipeline.
+- requirement: REV-021
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  shows: |
+    Under `RevocationSelector::TenantNamespace(finance)`, `TokenService` refuses both (a) a mint for an actor in `finance` targeting `support-mcp` in `support` and (b) a mint for an actor in `support` targeting `ledger-mcp` in `finance` (`kind: "tenant_namespace"`), while `support -> support` succeeds.
+  not_shown: |
+    Multi-node revocation distribution from the Revocation service.
+- requirement: REV-022
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  shows: |
+    On a shared workload hosting trees tagged `label-alpha` and `label-beta`, inserting `RevocationSelector::AdvisoryAgentLabel("label-alpha")` refuses renewals on the `label-alpha` tree while the `label-beta` tree on the same workload continues.
+  not_shown: |
+    Gate 2 push-set enforcement on a gateway node.
+- requirement: REV-023
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  shows: |
+    Every refusal caused by `RevocationSelector::AdvisoryAgentLabel` returns `MintError::Revoked { kind: "agent_label", advisory: true }`, explicitly marking the label kill as advisory in contrast to workload kills (`advisory: false`).
+  not_shown: |
+    Console/CLI operator response formatting and operator runbook inspection.
 - requirement: REV-134
   covers: partial
   tests:
@@ -4395,20 +4488,41 @@ evidence:
     gateway.
 
     '
+- requirement: RMP-020
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::token_profile_rejects_missing_client_id_non_opaque_sub_and_unpinned_algorithms
+  shows: |
+    `OAuthResourceServer` and `TokenService` accept a profile-compliant `at+jwt` token carrying `client_id`, opaque `usr_<16hex>` `sub` and pinned ES256 signature (`SignatureAlgorithm::Ed25519` working keys are refused at `TokenService::new`), and reject an empty `client_id`, a non-opaque e-mail `sub` (`Subject::parse`), forged `alg: HS256` or `alg: EdDSA` headers naming the active `kid`, and an unsigned `alg: none` token.
+  not_shown: |
+    Standalone cross-language conformance runner outside Cargo's test harness.
+- requirement: RMP-028
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::registration_spoofing
+  shows: |
+    `SignedEntryCatalog::check_agent_admission` and `sign_minimal_entry_catalog` refuse a second agent entry claiming a `SpiffeId` already assigned to an existing agent with `CatalogError::DuplicateWorkloadIdentity`.
+  not_shown: |
+    Kubernetes ValidatingAdmissionWebhook / SPIRE controller admission wiring in a live cluster.
 - requirement: RMP-029
   covers: partial
   tests:
   - tatarus-token::phase1_attack_suite::state_isolation
   - tatarus-token::token_profile::every_mintable_token_round_trips
-  shows: 'Every exchanged delegation token cryptographically binds the caller''s attested `pod_uid` and
-    key confirmation (`cnf.x5t#S256`) inside the signed `at+jwt` claims, and the wire round-trip verifies
-    both claims.
-
-    '
-  not_shown: 'Live SPIRE pod-UID attestation and runtime mTLS peer extraction at an enforcement point
-    or network Token Service endpoint are not built in this crate.
-
-    '
+  - tatarus-token-service::phase1_attack_matrix::audience_replay
+  - tatarus-token-service::phase1_attack_matrix::confused_deputy
+  shows: |
+    Every exchanged delegation token cryptographically binds the caller's attested `pod_uid` and key confirmation (`cnf.x5t#S256`) inside the signed `at+jwt` claims (`tatarus-token`), and both `OAuthResourceServer::verify_access_token` and `TokenService::exchange` refuse a token presented from another pod replica or certificate of the same workload (`PodInstanceMismatch` / `SenderConstraintMismatch`).
+  not_shown: |
+    Live SPIRE pod-UID attestation and runtime mTLS peer extraction at an enforcement point or network Token Service endpoint are not built in this crate.
+- requirement: RMP-030
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::audience_replay
+  shows: |
+    `OAuthResourceServer::verify_access_token` refuses a call with no token (`MissingToken`), an expired token (`ExpiredOrInvalidWindow`), and a valid token minted for another audience (`AudienceMismatch`), while accepting a valid token for its own `ResourceUri` and required scope.
+  not_shown: |
+    HTTP wire status framing (`WWW-Authenticate`) at the gateway listener.
 - requirement: RMP-031
   covers: partial
   tests:
@@ -4416,15 +4530,16 @@ evidence:
   - tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves
   - tatarus-token::running_totals::a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves
   - tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified
-  shows: 'The Token Service''s Phase 1 exchange rules, ES256 certified working-key signing and verification,
-    scope attenuation across lineages, hop/call budgets, atomic mint transactions, and cumulative running-total
-    reservations are verified at the library level.
-
-    '
-  not_shown: 'The networked Token Service HTTP/mTLS server, PostgreSQL/Valkey storage adapters, RS256
-    signing, approval-ticket binding at mint, and live IdP federation endpoints are separate.
-
-    '
+  - tatarus-token-service::phase1_attack_matrix::authenticated_actor_and_gateway_keys_have_distinct_roles
+  - tatarus-token-service::phase1_attack_matrix::confused_deputy
+  - tatarus-token-service::phase1_attack_matrix::state_isolation
+  - tatarus-token-service::phase1_attack_matrix::hop_budget
+  - tatarus-token-service::phase1_attack_matrix::prop_hop_spending_and_monotonic_attenuation
+  - tatarus-token-service::phase1_attack_matrix::forwarded_high_assurance_exchange_verifies_svid_proof_and_blocks_replay
+  shows: |
+    `tatarus-token` and `tatarus-token-service` compose to enforce ES256 certified `TokenSigning` keys under `RootKeyClass::Issuer`, `TxnRecord` `state_isolation` enforcement, hop spending strictly on `agentic = true` targets (`0` hops on deterministic MCP backends), lineage scope narrowing, atomic CAS mint transactions, cumulative running-total reservations, the 15-minute renewal window, separate forwarding-gateway egress keys (`ADR 0006`), and request-bound replay-protected SVID proofs via `TokenService::exchange_with_proof` over `tatarus-exchange-proof`.
+  not_shown: |
+    The networked Token Service HTTP/mTLS listener, external HSM custody, live PostgreSQL/Valkey deployments, RS256 legacy signing, and approval-ticket mint binding remain separate.
 - requirement: RMP-032
   covers: partial
   tests:
@@ -4439,6 +4554,14 @@ evidence:
     end-to-end Token Service delegation-token minting.
 
     '
+- requirement: RMP-033
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  shows: |
+    Delivering `RevocationSelector::SessionCutoff { sub, cutoff }` refuses both downstream exchanges and renewals for delegation trees started at or before `cutoff` (`idp_session_cutoff`), while allowing a fresh login started strictly after `cutoff`, and tokens past `TOKEN_MAX_TTL` (`60 s`) are refused.
+  not_shown: |
+    HTTP `POST /v1/revocations/idp-events` Shared Signals parser and periodic RFC 7662 introspection poller (covered in `tatarus-idp-events` and `tatarus-idp-session`).
 - requirement: RMP-034
   covers: partial
   tests:
@@ -4542,6 +4665,14 @@ evidence:
   shows: StoreDeploymentConfig::validate fails closed whenever any store reports encryption_at_rest or
     tls_in_transit disabled.
   not_shown: Live cloud KMS/volume encryption inspection across cluster storage classes.
+- requirement: RMP-043
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::registration_spoofing
+  shows: |
+    `SignedEntryCatalog` signs canonical `MinimalEntryCatalogDoc` bytes via DSSE under two `Role::RegistryReviewer` signers; flipping one byte of the envelope causes `load_from_bytes` to refuse it, and restoring the byte allows entries to load and resolve.
+  not_shown: |
+    Filesystem hot-reload watcher in a deployed Phase 1 pod.
 - requirement: RMP-045
   covers: partial
   tests:
@@ -4551,15 +4682,16 @@ evidence:
   - tatarus-token::phase1_attack_suite::idp_termination
   - tatarus-token::phase1_attack_suite::state_isolation
   - tatarus-token::phase1_attack_suite::hop
-  shows: 'All six named Phase 1 exit identity and delegation attack tests (`confused_deputy`, `audience_replay`,
-    `registration_spoofing`, `idp_termination`, `state_isolation`, `hop`) execute and pass without skipping
-    against `tatarus-token`''s exchange and verification rules.
-
-    '
-  not_shown: 'End-to-end execution across live SPIRE, IdP, enforcement point, and networked Token Service
-    deployments is outside this library test suite.
-
-    '
+  - tatarus-token-service::phase1_attack_matrix::confused_deputy
+  - tatarus-token-service::phase1_attack_matrix::audience_replay
+  - tatarus-token-service::phase1_attack_matrix::registration_spoofing
+  - tatarus-token-service::phase1_attack_matrix::idp_termination
+  - tatarus-token-service::phase1_attack_matrix::state_isolation
+  - tatarus-token-service::phase1_attack_matrix::hop_budget
+  shows: |
+    All six named Phase 1 exit identity and delegation attack tests (`confused_deputy`, `audience_replay`, `registration_spoofing`, `idp_termination`, `state_isolation`, and `hop` / `hop_budget`) execute and pass without skipping across both `tatarus-token::phase1_attack_suite` and `tatarus-token-service::phase1_attack_matrix`.
+  not_shown: |
+    End-to-end execution across live SPIRE, IdP, enforcement point, and networked Token Service deployments is outside this library test suite.
 - requirement: RMP-046
   covers: partial
   tests:
@@ -4569,6 +4701,14 @@ evidence:
     with KeyRevoked, re-signs all 25 active trees under a fresh certified node key at key_epoch + 1, verifies
     all 25 under the replacement key, and records monotonic elapsed_micros in ResignDrillReport.
   not_shown: A live Phase 1 production cluster compromise drill with published operational exit timings.
+- requirement: RMP-047
+  covers: partial
+  tests:
+  - tatarus-token-service::phase1_attack_matrix::hop_budget
+  shows: |
+    `measure_assurance_cost` executes 50 renewals per mode in-process, recording median and p99 nanoseconds alongside per-hop asymmetric operation counts (`2` in Standard Mode vs `4` in High-Assurance Mode with fresh ES256 actor challenge signing/verification and canonical WAL mint-record serialization).
+  not_shown: |
+    Request-bound SVID proof verification, durable writes, or network overhead under production load.
 - requirement: RMP-048
   covers: partial
   tests:
