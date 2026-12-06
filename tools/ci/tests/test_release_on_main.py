@@ -314,7 +314,7 @@ SECOND_CHECK_STEP = [
     '          python3 -I tools/ci/release_gate.py \\',
     '            --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
     '            --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
-    '            --tag "$TAG"',
+    '            --tag "$TAG" --commit "$GITHUB_SHA"',
 ]
 
 # The two steps that give the first check its verifier and its pins. Another
@@ -471,112 +471,149 @@ GATE_UNTIL_SECOND_CHECK = (
 # The drills after the checks. They decide nothing, but each is the evidence
 # that a check refuses, so an `exit 0` at the top of one, or the right
 # repository in the wrong-source drill, must not pass unseen.
-DRILLS_AFTER_THE_CHECKS = [
-    '      - name: Drill — a dispatched build is not a release',
-    "        if: github.ref_type != 'tag'",
-    '        env:',
-    '          REPOSITORY: ${{ steps.pins.outputs.repository }}',
-    '          BUILDER: ${{ steps.pins.outputs.builder }}',
-    '        run: |',
-    '          set -euo pipefail',
-    '          if "$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
-    '               --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
-    '               --source-uri "github.com/$REPOSITORY" \\',
-    '               --source-tag v0.0.0 --builder-id "$BUILDER" >"$RUNNER_TEMP/verifier.out" 2>&1; then',
-    '            echo "::error::slsa-verifier accepted a dispatched branch build as tag v0.0.0"; exit 1',
-    '          fi',
-    '          grep -q "FAILED" "$RUNNER_TEMP/verifier.out"',
-    '          echo "slsa-verifier refused:"; sed \'s/^/  /\' "$RUNNER_TEMP/verifier.out"',
-    '          if python3 -I tools/ci/release_gate.py \\',
-    '               --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
-    '               --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
-    '               --tag v0.0.0 2>"$RUNNER_TEMP/gate.err"; then',
-    '            echo "::error::release_gate.py accepted a dispatched branch build"; exit 1',
-    '          fi',
-    '          grep -q "github_event_name is \'workflow_dispatch\'" "$RUNNER_TEMP/gate.err"',
-    '          grep -q "github_ref_type is \'branch\'" "$RUNNER_TEMP/gate.err"',
-    '          echo "refused as expected:"; sed \'s/^/  /\' "$RUNNER_TEMP/gate.err"',
-    '      - name: Drill — the wrong source is refused',
-    '        env:',
-    "          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}",
-    '          BUILDER: ${{ steps.pins.outputs.builder }}',
-    "          IS_TAG: ${{ github.ref_type == 'tag' }}",
-    '        run: |',
-    '          set -euo pipefail',
-    '          if "$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
-    '               --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
-    '               --source-uri github.com/aisecnomad/not-tatarusgate \\',
-    '               --source-tag "$TAG" --builder-id "$BUILDER" >"$RUNNER_TEMP/verifier.out" 2>&1; then',
-    '            echo "::error::slsa-verifier accepted a provenance for another repository"; exit 1',
-    '          fi',
-    '          grep -q "FAILED" "$RUNNER_TEMP/verifier.out"',
-    '          if [ "$IS_TAG" = "true" ]; then grep -q "not-tatarusgate" "$RUNNER_TEMP/verifier.out"; fi',
-    '          echo "slsa-verifier refused:"; sed \'s/^/  /\' "$RUNNER_TEMP/verifier.out"',
-    "          sed 's#^RELEASE_SOURCE_REPOSITORY=.*#RELEASE_SOURCE_REPOSITORY=aisecnomad/not-tatarusgate#' \\",
-    '            tools/ci/release.lock > "$RUNNER_TEMP/wrong-source.lock"',
-    '          grep -q \'RELEASE_SOURCE_REPOSITORY=aisecnomad/not-tatarusgate\' "$RUNNER_TEMP/wrong-source.lock"',
-    '          if python3 -I tools/ci/release_gate.py \\',
-    '               --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
-    '               --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
-    '               --tag "$TAG" --lock "$RUNNER_TEMP/wrong-source.lock" 2>"$RUNNER_TEMP/gate.err"; then',
-    '            echo "::error::release_gate.py accepted a provenance for another repository"; exit 1',
-    '          fi',
-    '          grep -q \'refused: source is\' "$RUNNER_TEMP/gate.err"',
-    '          echo "wrong source refused by both checks"',
-    '      - name: Drill — a tampered archive is refused',
-    '        env:',
-    "          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}",
-    '          REPOSITORY: ${{ steps.pins.outputs.repository }}',
-    '          BUILDER: ${{ steps.pins.outputs.builder }}',
-    "          IS_TAG: ${{ github.ref_type == 'tag' }}",
-    '        run: |',
-    '          set -euo pipefail',
-    '          cp "$RUNNER_TEMP/subject/$ARTIFACT" "$RUNNER_TEMP/tampered.tar.gz"',
-    '          printf \'\\0\' >> "$RUNNER_TEMP/tampered.tar.gz"',
-    '          if "$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/tampered.tar.gz" \\',
-    '               --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
-    '               --source-uri "github.com/$REPOSITORY" \\',
-    '               --source-tag "$TAG" --builder-id "$BUILDER" >"$RUNNER_TEMP/verifier.out" 2>&1; then',
-    '            echo "::error::slsa-verifier accepted an archive whose digest the attestation does not name"; exit 1',
-    '          fi',
-    '          grep -q "FAILED" "$RUNNER_TEMP/verifier.out"',
-    '          if [ "$IS_TAG" = "true" ]; then grep -q "$(sha256sum "$RUNNER_TEMP/tampered.tar.gz" | cut -d\' \' -f1)" "$RUNNER_TEMP/verifier.out"; fi',
-    '          echo "slsa-verifier refused:"; sed \'s/^/  /\' "$RUNNER_TEMP/verifier.out"',
-    '          if python3 -I tools/ci/release_gate.py \\',
-    '               --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \\',
-    '               --artifact "$RUNNER_TEMP/tampered.tar.gz" \\',
-    '               --tag "$TAG" 2>"$RUNNER_TEMP/gate.err"; then',
-    '            echo "::error::release_gate.py accepted an archive whose digest the attestation does not name"; exit 1',
-    '          fi',
-    '          grep -q "is not the artifact\'s" "$RUNNER_TEMP/gate.err"',
-    '          echo "tampered archive refused by both checks"',
-    '      - name: Drill — a branch ref in the attestation is refused by the pinned-values check',
-    '        env:',
-    "          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}",
-    '        run: |',
-    '          set -euo pipefail',
-    '          python3 -I - "$RUNNER_TEMP/attestation/$PROVENANCE" "$RUNNER_TEMP/branch.intoto.jsonl" <<\'PY\'',
-    '          import base64, json, sys',
-    '          src, dst = sys.argv[1], sys.argv[2]',
-    '          env = json.load(open(src, encoding="utf-8"))',
-    '          st = json.loads(base64.b64decode(env["payload"]))',
-    '          cs = st["predicate"]["invocation"]["configSource"]',
-    '          cs["uri"] = cs["uri"].split("@", 1)[0] + "@refs/heads/main"',
-    '          st["predicate"]["invocation"].setdefault("environment", {})["github_ref"] = "refs/heads/main"',
-    '          st["predicate"]["invocation"]["environment"]["github_ref_type"] = "branch"',
-    '          env["payload"] = base64.b64encode(json.dumps(st).encode()).decode()',
-    '          json.dump(env, open(dst, "w", encoding="utf-8"))',
-    '          PY',
-    '          if python3 -I tools/ci/release_gate.py \\',
-    '               --provenance "$RUNNER_TEMP/branch.intoto.jsonl" \\',
-    '               --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \\',
-    '               --tag "$TAG" 2>"$RUNNER_TEMP/gate.err"; then',
-    '            echo "::error::release_gate.py accepted a branch build"; exit 1',
-    '          fi',
-    '          grep -q "refused: source is" "$RUNNER_TEMP/gate.err"',
-    '          grep -q "github_ref_type is \'branch\'" "$RUNNER_TEMP/gate.err"',
-    '          echo "branch ref refused"',
-]
+DRILLS_AFTER_THE_CHECKS = r"""      - name: Drill — a dispatched build is not a release
+        if: github.ref_type != 'tag'
+        env:
+          REPOSITORY: ${{ steps.pins.outputs.repository }}
+          BUILDER: ${{ steps.pins.outputs.builder }}
+        run: |
+          set -euo pipefail
+          verifier=("$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/subject/$ARTIFACT"
+                    --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE"
+                    --source-uri "github.com/$REPOSITORY" --builder-id "$BUILDER")
+          if ! "${verifier[@]}" --source-branch "$GITHUB_REF_NAME"; then
+            echo "::error::The signed branch build did not verify against its actual source and ref"
+            exit 1
+          fi
+          status=0
+          "${verifier[@]}" --source-tag v0.0.0 >"$RUNNER_TEMP/verifier.out" 2>&1 || status=$?
+          if [ "$status" != 1 ] ||
+             ! grep -Fq 'FAILED: SLSA verification failed: verifying tag: invalid ref' "$RUNNER_TEMP/verifier.out"; then
+            echo "::error::The signed branch build did not produce the expected tag refusal"
+            exit 1
+          fi
+          status=0
+          python3 -I tools/ci/release_gate.py \
+            --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \
+            --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \
+            --tag v0.0.0 --commit "$GITHUB_SHA" 2>"$RUNNER_TEMP/gate.err" || status=$?
+          if [ "$status" != 1 ] ||
+             [ "$(grep -c '^  refused: ' "$RUNNER_TEMP/gate.err")" != 4 ] ||
+             ! grep -Fq '  refused: source ref is ' "$RUNNER_TEMP/gate.err" ||
+             ! grep -Fq '  refused: environment github_ref is ' "$RUNNER_TEMP/gate.err" ||
+             ! grep -Fq "github_event_name is 'workflow_dispatch'" "$RUNNER_TEMP/gate.err" ||
+             ! grep -Fq "github_ref_type is 'branch'" "$RUNNER_TEMP/gate.err"; then
+            echo "::error::The pinned-values check did not find exactly the expected branch and dispatch refusals"
+            sed 's/^/  /' "$RUNNER_TEMP/gate.err"
+            exit 1
+          fi
+          echo "Both checks refused a verified branch dispatch as a release"
+      - name: Drill — the wrong source is refused
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}
+          BUILDER: ${{ steps.pins.outputs.builder }}
+          IS_TAG: ${{ github.ref_type == 'tag' }}
+        run: |
+          set -euo pipefail
+          source_ref=(--source-branch "$GITHUB_REF_NAME")
+          if [ "$IS_TAG" = "true" ]; then
+            source_ref=(--source-tag "$TAG")
+          fi
+          status=0
+          "$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/subject/$ARTIFACT" \
+            --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE" \
+            --source-uri github.com/aisecnomad/not-tatarusgate \
+            "${source_ref[@]}" --builder-id "$BUILDER" >"$RUNNER_TEMP/verifier.out" 2>&1 || status=$?
+          if [ "$status" != 1 ] ||
+             ! grep -Fq 'FAILED: SLSA verification failed: source used to generate the binary does not match provenance' "$RUNNER_TEMP/verifier.out" ||
+             ! grep -Fq 'aisecnomad/not-tatarusgate' "$RUNNER_TEMP/verifier.out"; then
+            echo "::error::The verifier did not report a source repository mismatch"
+            exit 1
+          fi
+          sed 's#^RELEASE_SOURCE_REPOSITORY=.*#RELEASE_SOURCE_REPOSITORY=aisecnomad/not-tatarusgate#' \
+            tools/ci/release.lock > "$RUNNER_TEMP/wrong-source.lock"
+          grep -q 'RELEASE_SOURCE_REPOSITORY=aisecnomad/not-tatarusgate' "$RUNNER_TEMP/wrong-source.lock"
+          status=0
+          python3 -I tools/ci/release_gate.py \
+            --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \
+            --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \
+            --tag "$TAG" --commit "$GITHUB_SHA" --lock "$RUNNER_TEMP/wrong-source.lock" \
+            2>"$RUNNER_TEMP/gate.err" || status=$?
+          if [ "$status" != 1 ] ||
+             ! grep -Fq '  refused: source repository is ' "$RUNNER_TEMP/gate.err"; then
+            echo "::error::The pinned-values check did not report a source repository mismatch"
+            exit 1
+          fi
+          echo "wrong source refused by both checks"
+      - name: Drill — a tampered archive is refused
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}
+          REPOSITORY: ${{ steps.pins.outputs.repository }}
+          BUILDER: ${{ steps.pins.outputs.builder }}
+          IS_TAG: ${{ github.ref_type == 'tag' }}
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/subject/$ARTIFACT" "$RUNNER_TEMP/tampered.tar.gz"
+          printf '\0' >> "$RUNNER_TEMP/tampered.tar.gz"
+          tampered_digest=$(sha256sum "$RUNNER_TEMP/tampered.tar.gz" | cut -d' ' -f1)
+          source_ref=(--source-branch "$GITHUB_REF_NAME")
+          if [ "$IS_TAG" = "true" ]; then
+            source_ref=(--source-tag "$TAG")
+          fi
+          status=0
+          "$RUNNER_TEMP/bin/slsa-verifier" verify-artifact "$RUNNER_TEMP/tampered.tar.gz" \
+            --provenance-path "$RUNNER_TEMP/attestation/$PROVENANCE" \
+            --source-uri "github.com/$REPOSITORY" \
+            "${source_ref[@]}" --builder-id "$BUILDER" >"$RUNNER_TEMP/verifier.out" 2>&1 || status=$?
+          if [ "$status" != 1 ] ||
+             ! grep -Fq 'artifact hash does not match provenance subject' "$RUNNER_TEMP/verifier.out" ||
+             ! grep -Fq "$tampered_digest" "$RUNNER_TEMP/verifier.out"; then
+            echo "::error::The verifier did not report the altered archive digest mismatch"
+            exit 1
+          fi
+          status=0
+          python3 -I tools/ci/release_gate.py \
+            --provenance "$RUNNER_TEMP/attestation/$PROVENANCE" \
+            --artifact "$RUNNER_TEMP/tampered.tar.gz" \
+            --tag "$TAG" --commit "$GITHUB_SHA" 2>"$RUNNER_TEMP/gate.err" || status=$?
+          if [ "$status" != 1 ] || ! grep -Fq "is not the artifact's" "$RUNNER_TEMP/gate.err"; then
+            echo "::error::The pinned-values check did not report the altered archive digest mismatch"
+            exit 1
+          fi
+          echo "tampered archive refused by both checks"
+      - name: Drill — a branch ref in the attestation is refused by the pinned-values check
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}
+        run: |
+          set -euo pipefail
+          python3 -I - "$RUNNER_TEMP/attestation/$PROVENANCE" "$RUNNER_TEMP/branch.intoto.jsonl" <<'PY'
+          import base64, json, sys
+          src, dst = sys.argv[1], sys.argv[2]
+          with open(src, encoding="utf-8") as source:
+              document = json.load(source)
+          env = document.get("dsseEnvelope", document)
+          st = json.loads(base64.b64decode(env["payload"]))
+          cs = st["predicate"]["invocation"]["configSource"]
+          cs["uri"] = cs["uri"].split("@", 1)[0] + "@refs/heads/main"
+          st["predicate"]["invocation"].setdefault("environment", {})["github_ref"] = "refs/heads/main"
+          st["predicate"]["invocation"]["environment"]["github_ref_type"] = "branch"
+          env["payload"] = base64.b64encode(json.dumps(st).encode()).decode()
+          with open(dst, "w", encoding="utf-8") as target:
+              json.dump(document, target)
+          PY
+          status=0
+          python3 -I tools/ci/release_gate.py \
+            --provenance "$RUNNER_TEMP/branch.intoto.jsonl" \
+            --artifact "$RUNNER_TEMP/subject/$ARTIFACT" \
+            --tag "$TAG" --commit "$GITHUB_SHA" 2>"$RUNNER_TEMP/gate.err" || status=$?
+          if [ "$status" != 1 ] ||
+             ! grep -Fq '  refused: source ref is ' "$RUNNER_TEMP/gate.err" ||
+             ! grep -Fq "github_ref_type is 'branch'" "$RUNNER_TEMP/gate.err"; then
+            echo "::error::The pinned-values check did not report the substituted branch ref"
+            exit 1
+          fi
+          echo "branch ref refused"
+""".splitlines()
 
 
 class TheReleaseStepsAreExactlyThese(unittest.TestCase):
