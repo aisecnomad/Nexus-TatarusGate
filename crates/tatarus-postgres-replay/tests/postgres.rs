@@ -4,6 +4,9 @@
 
 #![cfg(test)]
 
+#[path = "postgres/promotion.rs"]
+mod promotion;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
@@ -78,24 +81,32 @@ impl Database {
                GRANT EXECUTE ON FUNCTION tatarus_proof.consume(text,uuid,bigint) TO proof_writer;",
         );
         for (name, port) in REPLICAS {
-            let conninfo = format!(
-                "host={} port={PORT} user=postgres application_name={name}",
-                db.0.path().display()
-            );
-            command_ok(
-                Command::new("pg_basebackup")
-                    .args(["--checkpoint=fast", "-R", "-d", &conninfo, "-D"])
-                    .arg(db.0.path().join(name)),
-            );
+            db.base_backup(name, PORT);
             db.replica(name, port, "start");
         }
         db.sql("ALTER SYSTEM SET synchronous_standby_names = 'ANY 2 (r1, r2)'");
         db.sql("SELECT pg_reload_conf()");
-        db.wait_replicas();
+        db.wait_replicas(PORT, "r1,r2");
         // A streaming process can still be applying the base backup. Wait
         // for an actual WAL record to be applied on the configured quorum.
         db.sql("SET synchronous_commit=remote_apply; CREATE TABLE fixture_ready (id int)");
         db
+    }
+
+    fn replication_connection(&self, name: &str, primary: u16) -> String {
+        format!(
+            "host={} port={primary} user=postgres application_name={name}",
+            self.0.path().display()
+        )
+    }
+
+    fn base_backup(&self, name: &str, primary: u16) {
+        let conninfo = self.replication_connection(name, primary);
+        command_ok(
+            Command::new("pg_basebackup")
+                .args(["--checkpoint=fast", "-R", "-d", &conninfo, "-D"])
+                .arg(self.0.path().join(name)),
+        );
     }
 
     fn replica(&self, name: &str, port: u16, op: &str) {
@@ -125,10 +136,15 @@ impl Database {
         String::from_utf8(res.stdout).unwrap().trim().to_owned()
     }
 
-    fn wait_replicas(&self) {
+    fn wait_replicas(&self, primary: u16, names: &str) {
         let until = Instant::now().checked_add(Duration::from_secs(15)).unwrap();
-        while self.query(PORT, "SELECT count(*) FROM pg_stat_replication WHERE application_name IN ('r1','r2') AND state='streaming' AND sync_state='quorum'") != "2" {
-            assert!(Instant::now() < until, "both synchronous replicas must be present");
+        let members = "SELECT string_agg(application_name, ',' ORDER BY application_name)
+            FROM pg_stat_replication WHERE state='streaming' AND sync_state='quorum'";
+        while self.query(primary, members) != names {
+            assert!(
+                Instant::now() < until,
+                "synchronous standby membership did not become {names}"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -152,6 +168,8 @@ impl Database {
 
     fn psql(&self) -> Command {
         let mut cmd = Command::new("psql");
+        cmd.env("PGCONNECT_TIMEOUT", "2");
+        cmd.env("PGOPTIONS", "-c statement_timeout=5000");
         cmd.args(["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h"])
             .arg(self.0.path())
             .args(["-p", &PORT.to_string(), "-U", "postgres", "-d", "postgres"]);
@@ -165,7 +183,7 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
-        for (name, _) in REPLICAS {
+        for name in ["r1", "r2", "r3"] {
             let _stopped = Command::new("pg_ctl")
                 .arg("-D")
                 .arg(self.0.path().join(name))
@@ -389,7 +407,7 @@ async fn exercise() {
         Err(ReplayError::Unavailable)
     );
     db.replica("r2", 55434, "start");
-    db.wait_replicas();
+    db.wait_replicas(PORT, "r1,r2");
 
     db.control("stop");
     assert_eq!(
@@ -397,15 +415,55 @@ async fn exercise() {
         Err(ReplayError::Unavailable)
     );
     db.control("start");
-    db.wait_replicas();
+    db.wait_replicas(PORT, "r1,r2");
     let reopened = writer(&source, &server, addr).await;
     assert!(matches!(
         verify(&reopened).await,
         Err(ProofError::Replay(ReplayError::AlreadyUsed))
     ));
+    let canary = sign(&signer, &chain[0], &request, now).unwrap();
+    verify_and_consume_async(&source, &actor, &pod, &chain, &canary, &request, &reopened)
+        .await
+        .unwrap();
+    let cutover = Instant::now();
+    let promoted = promotion::rehearse(&db, &source, &server, &actor, expiry).await;
+    assert_eq!(
+        reopened.consume(&actor, &nonce, expiry).await,
+        Err(ReplayError::Unavailable)
+    );
+    for acknowledged in [&proof, &canary] {
+        let duplicate = verify_and_consume_async(
+            &source,
+            &actor,
+            &pod,
+            &chain,
+            acknowledged,
+            &request,
+            &promoted,
+        )
+        .await;
+        assert!(
+            matches!(duplicate, Err(ProofError::Replay(ReplayError::AlreadyUsed))),
+            "promoted writer returned {duplicate:?} for a committed proof"
+        );
+    }
+    let fresh = sign(&signer, &chain[0], &request, now).unwrap();
+    verify_and_consume_async(&source, &actor, &pod, &chain, &fresh, &request, &promoted)
+        .await
+        .unwrap();
+    let recovered = cutover.elapsed();
+    promotion::assert_same_rows(&db);
+    assert!(
+        recovered < Duration::from_secs(60),
+        "one-host recovery took {recovered:?}"
+    );
+    eprintln!(
+        "fenced promotion through first fresh accepted proof: {} ms",
+        recovered.as_millis()
+    );
     clock.advance(Duration::from_secs(3601));
     assert_eq!(
-        reopened
+        promoted
             .consume(&actor, &nonce, UnixMillis::from_secs(i64::MAX))
             .await,
         Err(ReplayError::Unavailable)
