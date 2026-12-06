@@ -135,9 +135,20 @@ components:
       - tatarusctl
     note: tatarusctl is held for the ruling.
   fast-path:
-    level: none
+    level: library
+    crates:
+    - tatarus-inspection
+    note: Normalisation, overlapping UTF-8-safe windows, pinned detector units, 15-minute content-addressed
+      window cache, deterministic local secrets/PII/injection/MNPI scanners, cloud-guardrail gating, data
+      zones, arg_zones keyed index, cache-stable spotlighting and 512B streaming hold-back with link tracking.
+      No GPU/ONNX classifier inference or cloud guardrail HTTP connectors yet.
   deep-path:
-    level: none
+    level: primitives
+    crates:
+    - tatarus-inspection
+    note: Risk router, structured auditor view without raw traces, bare-confirmation guard, distinct model-family
+      check, fail-closed auditor JSON parser, byte-bound pending audit tickets, deep-path outage rules
+      and multimodal policy. No auditor model inference service yet.
   approval-broker:
     level: library
     crates:

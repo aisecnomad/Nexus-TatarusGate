@@ -1813,6 +1813,175 @@ evidence:
   - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
   shows: BudgetLedger::settle replaces reserved budget with exact settled usage at Gate 8.
   not_shown: Live Token Service / Valkey settlement over network transport.
+- requirement: INS-003
+  covers: partial
+  tests:
+  - tatarus-inspection::property_invariants::inspection_action_restrict_is_monotonic_commutative_and_idempotent
+  - tatarus-inspection::adversarial_security::fast_path_is_strictly_restrict_only_and_detects_homoglyph_and_tag_smuggling
+  shows: '`InspectionAction::restrict` is verified across generated pairs to be monotonic, commutative
+    and idempotent (`Pass < TaintOnly < RequireApproval < Block`), so combining verdicts never weakens
+    an existing restriction. Applying a favourable cloud-guardrail `Pass` verdict to a locally blocked
+    `FastPathResult` leaves the action at `Block`.
+
+    '
+  not_shown: 'Integration inside a running Engine alongside Cedar policy evaluation: this crate holds
+    no Cedar evaluator and does not demonstrate that the Engine never converts an inspection pass into
+    a permit.
+
+    '
+- requirement: INS-039
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::zones::tests::block_attribution_defaults_to_zone3_on_alteration_or_unknown
+  - tatarus-inspection::property_invariants::block_tracker_and_arg_index_are_monotonic_toward_distrust
+  shows: '`BlockProvenanceTracker` records a keyed HMAC-SHA-256 digest of each normalised block alongside
+    its verified zone across turns, and re-recording the same block under another zone can only move its
+    recorded zone toward `Zone3`.
+
+    '
+  not_shown: 'Cross-node persistence in Valkey or the tree''s `txn` record: the tracker is an in-memory
+    per-tree structure with no backing store or network synchronisation.
+
+    '
+- requirement: INS-041
+  covers: partial
+  tests:
+  - tatarus-inspection::adversarial_security::zone_labels_in_content_are_ignored_and_tampered_blocks_drop_to_zone3
+  - tatarus-inspection::adversarial_security::unattributed_blocks_fail_closed_on_stateful_workloads_and_cap_at_zone2_on_mediated_ephemeral
+  shows: 'A block whose text is altered after recording, or whose digest was never recorded, is attributed
+    to `Zone3` by default. On `SingleUser` and `SharedMutable` workloads the fully-mediated exception
+    does not apply and unattributed blocks remain `Zone3`.
+
+    '
+  not_shown: 'Model-request message extraction in an HTTP proxy: tests pass raw strings directly to `BlockProvenanceTracker`.
+
+    '
+- requirement: INS-088
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::zones::tests::arg_zone_index_enforces_normalization_anti_laundering_and_forced_zone3
+  - tatarus-inspection::adversarial_security::arg_zones_blocks_laundering_via_short_values_padded_scalars_schema_literals_and_overflow
+  shows: '`ArgZoneIndex` hashes normalised identifiers with HMAC-SHA-256 (`tatarus_crypto::hmac_sha256_fields`)
+    and stores only 32-byte digests in its map, enforces the capacity ceiling by dropping overflowed new
+    entries to unmatched, and blocks trust inheritance for short values, low-entropy scalars and schema/prompt
+    literals.
+
+    '
+  not_shown: 'Persistence across nodes or automatic extraction of identifiers from arbitrary unstructured
+    tool outputs: callers supply extracted candidate values and their `ValueKind`.
+
+    '
+- requirement: INS-107
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::spotlight::tests::nested_and_split_marker_forgery_is_stripped_to_fixed_point
+  - tatarus-inspection::adversarial_security::spotlighting_strips_deeply_nested_and_cross_syntax_marker_forgeries
+  - tatarus-inspection::property_invariants::strip_marker_shapes_is_idempotent_and_leaves_no_sentinel_prefixes
+  shows: '`strip_marker_shapes` strips guillemet (`«TG:...»`), ASCII lookalike (`<<TG:...>>`) and datamark
+    (`^TG:...^`) sequences innermost-first to a fixed point, leaving no sentinel prefix in any generated
+    string and removing nested forgery payloads before `spotlight_block` wraps untrusted content.
+
+    '
+  not_shown: 'Model compliance with the spotlighting instruction or end-to-end prompt rewriting inside
+    a live gateway proxy.
+
+    '
+- requirement: INS-124
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::fast_path::tests::window_cache_hits_within_ttl_and_expires_after_15_minutes
+  - tatarus-inspection::adversarial_security::window_cache_isolates_tenants_policy_digests_pins_and_zones
+  shows: '`WindowCache` keys each entry by tenant, policy bundle digest, pinned detector digest, data
+    zone and SHA-256 of the normalised window; changing any one of those five components causes a cache
+    miss, and entries expire after the 15-minute TTL on the supplied `Clock`.
+
+    '
+  not_shown: 'A shared distributed cache service (Valkey) or GPU classifier invocation behind the cache:
+    tests exercise the in-memory `WindowCache` and local linear-time scanners.
+
+    '
+- requirement: INS-134
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::router::tests::fast_only_is_forbidden_on_code_execution_and_financial_routes
+  shows: '`RouteInspectionConfig::new` rejects `RouterMode::FastOnly` with `RouterError::FastOnlyForbidden`
+    whenever the route carries `ActionClass::CodeExecution` or `ActionClass::FinancialTransaction`.
+
+    '
+  not_shown: 'Nothing on the crate contract itself; configuration-file loading and Kubernetes CRD validation
+    live in other components.
+
+    '
+- requirement: INS-153
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::router::tests::distinct_model_family_and_multimodal_rules_fail_closed
+  - tatarus-inspection::adversarial_security::auditor_contract_rejects_malformed_json_same_family_and_ungrounded_partner_runs
+  shows: '`verify_distinct_model_family` rejects empty or matching model-family names (case- and whitespace-normalised)
+    with `RouterError::SameModelFamily` and accepts distinct families.
+
+    '
+  not_shown: 'Determining a model''s family from a provider''s Registry metadata or handling agents that
+    call several model families in one tree (`INS-Q18`).
+
+    '
+- requirement: INS-179
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::router::tests::pending_ticket_binds_exact_bytes_and_voids_on_retry_deny
+  - tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact
+  shows: '`PendingAuditTicket` stores the original canonical request bytes and their SHA-256 digest at
+    mint time; `redeem` takes no replacement body, returns the stored bytes verbatim once after `Aligned`
+    and a passing retry check, and permanently voids the ticket on a retry deny.
+
+    '
+  not_shown: 'HTTP retry handling in the gateway or persistence of pending tickets across process restarts.
+
+    '
+- requirement: INS-186
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::router::tests::high_impact_outage_routes_to_approval_or_503_and_never_passes_unaudited
+  - tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact
+  shows: 'For a high-impact call, `handle_deep_path_outage` returns `RequireApproval` only when an approver
+    is configured with queue capacity and returns `Block` with `Reason::DependencyUnavailable` (503) otherwise;
+    it never returns `Pass`.
+
+    '
+  not_shown: 'Actual deep-path RPC fault injection, `Retry-After` HTTP header emission or live Approval
+    Broker queue tracking.
+
+    '
+- requirement: INS-238
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::streaming::tests::hold_back_catches_secret_split_one_byte_at_a_time
+  - tatarus-inspection::property_invariants::stream_filter_preserves_clean_utf8_verbatim_across_arbitrary_chunk_boundaries
+  shows: '`StreamFilterConfig::default` sets `hold_back_bytes` to 512 bytes; `StreamFilter` holds back
+    up to that window on UTF-8 character boundaries, catches an AWS-format secret split one character
+    per chunk before any prefix byte leaves, and reproduces clean arbitrary UTF-8 verbatim across arbitrary
+    chunk splits.
+
+    '
+  not_shown: 'SSE/HTTP framing in a gateway proxy or scanning with GPU classifiers inside the hold-back
+    window.
+
+    '
+- requirement: INS-240
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught
+  - tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host
+  shows: '`StreamFilterConfig::default` enables `link_tracking`; `StreamFilter` tracks Markdown inline
+    links/images, reference-style definitions (`[id]: url`) and HTML `href`/`src` attributes across chunk
+    boundaries, blocks disallowed hosts, userinfo host-spoofing and `javascript:` schemes, and allows
+    permitted hosts split mid-hostname across chunks.
+
+    '
+  not_shown: 'Full CommonMark/HTML5 parsing beyond the tracked link/attribute forms or protocol-level
+    stream reset frames on the wire.
+
+    '
 - requirement: SUP-022
   covers: partial
   tests:
