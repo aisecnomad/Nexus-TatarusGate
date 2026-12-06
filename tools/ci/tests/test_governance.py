@@ -417,6 +417,31 @@ CONTRACTS_GATES = [
         "          done < <(find tests/fixtures/contracts -type f -name SHA256SUMS -print0)",
         '          [ "$found" = 1 ] || echo "::notice::no SHA256SUMS manifest under tests/fixtures/contracts"',
     ],
+    [
+        "      - name: Replay the captured contracts",
+        "        run: python3 -I tests/check_contracts.py",
+    ],
+    SETUP_PYTHON,
+    [
+        "      - name: Check out the producer of the ShadowScan fixtures",
+        "        uses: actions/checkout@<pinned>",
+        "        with:",
+        "          repository: aisecnomad/Nexus-ShadowScan",
+        "          ref: cecf6775edf99b39a03ad60da7eb59be4fe35889",
+        "          path: .ci/shadowscan",
+        "          persist-credentials: false",
+    ],
+    [
+        "      - name: Regenerate the four local ShadowScan cases and consume the generated card",
+        "        run: |",
+        '          source_tree="$GITHUB_WORKSPACE/.ci/shadowscan"',
+        '          peer="$RUNNER_TEMP/shadowscan-venv"',
+        '          python -I -m venv "$peer"',
+        '          "$peer/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: \\',
+        '            -r "$source_tree/requirements-build.lock" -r "$source_tree/requirements.lock"',
+        '          "$peer/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"',
+        '          "$peer/bin/python" -I tests/replay_shadowscan.py --source-commit "$(git -C "$source_tree" rev-parse HEAD)"',
+    ],
 ]
 
 # The lane each job runs for. The aggregate accepts a skipped job, so a lane job runs exactly
@@ -486,7 +511,7 @@ class TheGatesRunWhole(unittest.TestCase):
     def test_the_dependency_policy_job_runs_whole(self):
         self.assertEqual(job_parts(self.code, "deny"), DENY)
 
-    def test_the_contract_digests_are_checked_first_and_whole(self):
+    def test_the_contract_digests_and_replays_run_whole(self):
         header, steps = job_parts(self.code, "contracts")
         self.assertEqual(header, CONTRACTS_HEADER)
         self.assertEqual(steps[: len(CONTRACTS_GATES)], CONTRACTS_GATES)
