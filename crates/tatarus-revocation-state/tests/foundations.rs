@@ -29,11 +29,7 @@ fn selector(tenant: &str, kind: Kind, value: &str) -> Selector {
 }
 
 fn kill(selector: Selector) -> Kill {
-    Kill {
-        selector,
-        owner: "operator-1".into(),
-        reason_code: "drill".into(),
-    }
+    Kill::operator(selector, "operator-1", "drill")
 }
 
 #[test]
