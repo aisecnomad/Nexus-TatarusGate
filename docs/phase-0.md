@@ -4,6 +4,8 @@ This implementation is based on the supplied *TatarusGate — AI Agent Gateway A
 
 The maintainer selected MIT for TatarusGate. The supplied DOCX references separate Control matrix, Configuration reference, and Fork decision record tabs. The attachment contains the architecture narrative and six diagrams. Release acceptance criteria that depend on those tabs need the companion material. [License decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7383240070)
 
+Phase 0 covers capability 8 (OpenTelemetry, W3C Trace Context and signed receipts) and capability 11 (Envoy and agentgateway). The control inventory records what the pinned gateway supplies and which controls require deployment configuration or TatarusGate code. [Upstream control inventory](upstream-control-inventory.md)
+
 ## Run the local drill
 
 Install Rust with rustup and Python 3.11 or newer. The checkout pins Rust 1.100.0, matching agentgateway v1.8.1.
