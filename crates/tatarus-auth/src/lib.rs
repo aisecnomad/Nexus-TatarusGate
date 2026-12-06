@@ -8,9 +8,14 @@
 pub mod bearer;
 pub mod challenge;
 pub mod error;
+pub mod identity;
 pub mod resource_server;
 
 pub use bearer::{BearerToken, extract_bearer};
 pub use challenge::WwwAuthenticate;
 pub use error::AuthError;
+pub use identity::{
+    IdentityError, IdentityResolver, OidcClaims, OidcVerifier, SpiffeResolver, SpiffeVerifier,
+    TrustedDomains, TrustedOidcIssuer, VerifiedOidc, WorkloadIdentity,
+};
 pub use resource_server::{AuthenticatedCaller, KeyResolver, ResourceServer};

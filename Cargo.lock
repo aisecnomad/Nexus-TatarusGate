@@ -1941,6 +1941,8 @@ name = "tatarus-auth"
 version = "0.1.0"
 dependencies = [
  "http",
+ "serde",
+ "serde_json",
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
@@ -2013,6 +2015,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-envoy"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-global-revocation"
 version = "0.1.0"
 dependencies = [
@@ -2022,6 +2036,19 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-revocation",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-httpsig"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
  "thiserror",
 ]
 
@@ -2072,6 +2099,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "tatarus-opa"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2152,6 +2188,16 @@ dependencies = [
  "proptest",
  "serde_json",
  "tatarus-canon",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-session"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
  "tatarus-core",
  "thiserror",
 ]

@@ -15,12 +15,14 @@
 
 pub mod counter;
 pub mod error;
+pub mod identity;
 pub mod store;
 pub mod tree;
 pub mod window;
 
 pub use counter::{BudgetCounter, CounterSnapshot, Gauge};
 pub use error::TotalsError;
+pub use identity::{IdentityBudget, IdentityClass, IdentityClassConfig, IdentitySnapshot};
 pub use store::{TotalsStore, TreeConfig};
 pub use tree::{TreeBudget, TreeSnapshot};
 pub use window::{RateWindow, WindowSnapshot};

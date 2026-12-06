@@ -16,6 +16,7 @@ use tatarus_core::{Txn, UnixMillis};
 
 use crate::counter::BudgetCounter;
 use crate::error::TotalsError;
+use crate::identity::{IdentityBudget, IdentityClass, IdentityClassConfig, IdentitySnapshot};
 use crate::tree::{TreeBudget, TreeSnapshot};
 use crate::window::RateWindow;
 
@@ -50,25 +51,42 @@ struct CallerWindow {
 
 /// An in-memory counter store.
 ///
-/// Holds per-tree budgets and per-caller rate windows. Not thread-safe on its
-/// own; the gateway wraps it in a `RwLock` or similar.
+/// Holds per-tree budgets, per-caller rate windows, per-identity budgets, and
+/// named global counters. Not thread-safe on its own; the gateway wraps it in
+/// a `RwLock` or similar.
 pub struct TotalsStore {
     trees: HashMap<Txn, TreeBudget>,
     tree_config: TreeConfig,
     caller_windows: HashMap<String, CallerWindow>,
     global_counters: HashMap<String, BudgetCounter>,
+    identities: HashMap<String, IdentityBudget>,
+    identity_configs: HashMap<IdentityClass, IdentityClassConfig>,
 }
 
 impl TotalsStore {
     /// A new empty store.
     #[must_use]
     pub fn new(tree_config: TreeConfig) -> Self {
+        let mut identity_configs = HashMap::new();
+        identity_configs.insert(IdentityClass::User, IdentityClassConfig::user_defaults());
+        identity_configs.insert(
+            IdentityClass::Workload,
+            IdentityClassConfig::workload_defaults(),
+        );
+        identity_configs.insert(IdentityClass::Team, IdentityClassConfig::team_defaults());
         Self {
             trees: HashMap::new(),
             tree_config,
             caller_windows: HashMap::new(),
             global_counters: HashMap::new(),
+            identities: HashMap::new(),
+            identity_configs,
         }
+    }
+
+    /// Overrides the budget config for a given identity class.
+    pub fn set_identity_config(&mut self, class: IdentityClass, config: IdentityClassConfig) {
+        self.identity_configs.insert(class, config);
     }
 
     /// Looks up or creates the tree budget for `txn`. Returns a mutable
@@ -177,6 +195,50 @@ impl TotalsStore {
             counter.reset();
         }
     }
+
+    /// Looks up or creates the identity budget for the given key and class.
+    ///
+    /// `key` is the identity's unique identifier (e.g. a subject or SPIFFE ID).
+    ///
+    /// # Errors
+    /// Returns [`TotalsError::InvalidConfig`] if the rate windows cannot be
+    /// created.
+    pub fn identity(
+        &mut self,
+        key: &str,
+        class: IdentityClass,
+    ) -> Result<&mut IdentityBudget, TotalsError> {
+        if !self.identities.contains_key(key) {
+            let config = self
+                .identity_configs
+                .get(&class)
+                .cloned()
+                .unwrap_or_else(|| IdentityClassConfig::defaults_for(class));
+            let budget = IdentityBudget::new(class, &config)?;
+            self.identities.insert(key.to_owned(), budget);
+        }
+        self.identities
+            .get_mut(key)
+            .ok_or(TotalsError::InvalidConfig("identity not found after insert"))
+    }
+
+    /// Takes a snapshot of an identity's budget state. Returns `None` if the
+    /// identity is not tracked.
+    #[must_use]
+    pub fn identity_snapshot(&self, key: &str) -> Option<IdentitySnapshot> {
+        self.identities.get(key).map(IdentityBudget::snapshot)
+    }
+
+    /// Removes an identity's budget (the identity's session has ended).
+    pub fn remove_identity(&mut self, key: &str) {
+        self.identities.remove(key);
+    }
+
+    /// How many identities are tracked.
+    #[must_use]
+    pub fn identity_count(&self) -> usize {
+        self.identities.len()
+    }
 }
 
 impl Default for TotalsStore {
@@ -243,6 +305,71 @@ mod tests {
         assert!(store.spend_global("roots_per_user_hour:user-1", 3).is_err());
         store.reset_global("roots_per_user_hour:user-1");
         store.spend_global("roots_per_user_hour:user-1", 3).unwrap();
+    }
+
+    #[test]
+    fn store_identity_budgets() {
+        let mut store = TotalsStore::default();
+        let now = UnixMillis::from_secs(1_700_000_000);
+
+        store
+            .set_identity_config(
+                crate::identity::IdentityClass::User,
+                crate::identity::IdentityClassConfig {
+                    roots_per_hour: 2,
+                    approval_requests_per_hour: 1,
+                    tokens_per_second: 10,
+                },
+            );
+
+        let budget = store
+            .identity("user:alice", crate::identity::IdentityClass::User)
+            .unwrap();
+        budget.record_root(now).unwrap();
+        budget.record_root(now).unwrap();
+        assert!(budget.record_root(now).is_err());
+
+        let snap = store.identity_snapshot("user:alice").unwrap();
+        assert_eq!(snap.roots.total, 2);
+        assert_eq!(store.identity_count(), 1);
+
+        store.remove_identity("user:alice");
+        assert_eq!(store.identity_count(), 0);
+        assert!(store.identity_snapshot("user:alice").is_none());
+    }
+
+    #[test]
+    fn store_identities_are_independent() {
+        let mut store = TotalsStore::default();
+        let now = UnixMillis::from_secs(1_700_000_000);
+
+        store.set_identity_config(
+            crate::identity::IdentityClass::User,
+            crate::identity::IdentityClassConfig {
+                roots_per_hour: 1,
+                approval_requests_per_hour: 1,
+                tokens_per_second: 10,
+            },
+        );
+
+        store
+            .identity("user:alice", crate::identity::IdentityClass::User)
+            .unwrap()
+            .record_root(now)
+            .unwrap();
+        assert!(store
+            .identity("user:alice", crate::identity::IdentityClass::User)
+            .unwrap()
+            .record_root(now)
+            .is_err());
+
+        // bob is independent
+        store
+            .identity("user:bob", crate::identity::IdentityClass::User)
+            .unwrap()
+            .record_root(now)
+            .unwrap();
+        assert_eq!(store.identity_count(), 2);
     }
 
     #[test]
