@@ -1,0 +1,284 @@
+package rollout
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+)
+
+var baseTime = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+func highErrorRateTrigger(maxErrorBPS uint64) RollbackTrigger {
+	return func(s TelemetrySnapshot) (bool, string) {
+		if s.TotalRequests == 0 {
+			return false, ""
+		}
+		if s.Errors*10000 > s.TotalRequests*maxErrorBPS {
+			return true, fmt.Sprintf("error rate exceeded %d bps", maxErrorBPS)
+		}
+		return false, ""
+	}
+}
+
+func TestPhase0FoundationsCannotEnterOffOrAuditMode(t *testing.T) {
+	c, err := NewController(baseTime)
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+
+	foundations := []string{
+		"revocation_service",
+		"freshness_heartbeat",
+		"release_provenance_gate",
+		"local_receipt_spool",
+		"telemetry_tracing",
+		"spiffe_workload_mtls",
+	}
+	for _, id := range foundations {
+		st, err := c.State(id)
+		if err != nil {
+			t.Fatalf("State(%s): %v", id, err)
+		}
+		if st.Class != ClassPhase0Foundation || st.Stage != StageAlwaysEnforce {
+			t.Fatalf("foundation %s has class=%s stage=%s, want always_enforce", id, st.Class, st.Stage)
+		}
+		if err := c.RegisterTunable(id, MinAuditPeriod, StageAudit, baseTime); !errors.Is(err, ErrFoundationHasNoAuditMode) {
+			t.Fatalf("RegisterTunable(%s) = %v, want ErrFoundationHasNoAuditMode", id, err)
+		}
+		if err := c.EnterAudit(id, baseTime.Add(time.Minute)); !errors.Is(err, ErrFoundationHasNoAuditMode) {
+			t.Fatalf("EnterAudit(%s) = %v, want ErrFoundationHasNoAuditMode", id, err)
+		}
+		if err := c.Disable(id, baseTime.Add(time.Minute)); !errors.Is(err, ErrFoundationHasNoAuditMode) {
+			t.Fatalf("Disable(%s) = %v, want ErrFoundationHasNoAuditMode", id, err)
+		}
+		if _, err := c.CheckRollback(id, TelemetrySnapshot{ObservedAt: baseTime.Add(time.Minute), TotalRequests: 100, Errors: 100}); !errors.Is(err, ErrFoundationHasNoAuditMode) {
+			t.Fatalf("CheckRollback(%s) = %v, want ErrFoundationHasNoAuditMode", id, err)
+		}
+		// Candidate refusal on a foundation MUST refuse immediately.
+		res, err := c.Evaluate(id, "req-1", true, "revoked", baseTime.Add(time.Minute))
+		if err != nil {
+			t.Fatalf("Evaluate(%s): %v", id, err)
+		}
+		if res.Allow || res.Stage != StageAlwaysEnforce {
+			t.Fatalf("foundation %s did not enforce refusal: %+v", id, res)
+		}
+	}
+
+	// Custom registered Phase 0 foundation is equally protected.
+	if err := c.RegisterFoundation("custom_phase0_anchor", baseTime); err != nil {
+		t.Fatalf("RegisterFoundation: %v", err)
+	}
+	if err := c.EnterAudit("custom_phase0_anchor", baseTime.Add(time.Second)); !errors.Is(err, ErrFoundationHasNoAuditMode) {
+		t.Fatalf("EnterAudit(custom_phase0_anchor) = %v, want ErrFoundationHasNoAuditMode", err)
+	}
+}
+
+func TestTunableControlFullLifecycleOffAuditEnforceAndAutoRollback(t *testing.T) {
+	c, err := NewController(baseTime)
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+
+	const ctrl = "dlp_outbound_scanner"
+	if err := c.RegisterTunable(ctrl, MinAuditPeriod, StageAudit, baseTime); err != nil {
+		t.Fatalf("RegisterTunable: %v", err)
+	}
+
+	// 1. Default state is StageOff; candidate refusals are allowed without audit recording.
+	st, err := c.State(ctrl)
+	if err != nil || st.Stage != StageOff {
+		t.Fatalf("initial stage = %v (err=%v), want StageOff", st.Stage, err)
+	}
+	res, err := c.Evaluate(ctrl, "req-off", true, "dlp_secret_detected", baseTime.Add(time.Second))
+	if err != nil || !res.Allow || res.WouldRefuse {
+		t.Fatalf("StageOff Evaluate = %+v, err=%v; want Allow=true WouldRefuse=false", res, err)
+	}
+
+	// Cannot jump directly from StageOff -> StageEnforce.
+	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), baseTime.Add(20*24*time.Hour)); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("direct Off->Enforce = %v, want ErrInvalidTransition", err)
+	}
+
+	// 2. Enter StageAudit; would-be refusals are recorded without refusing traffic.
+	tAudit := baseTime.Add(time.Hour)
+	if err := c.EnterAudit(ctrl, tAudit); err != nil {
+		t.Fatalf("EnterAudit: %v", err)
+	}
+	res, err = c.Evaluate(ctrl, "req-audit-1", true, "dlp_secret_detected", tAudit.Add(time.Minute))
+	if err != nil || !res.Allow || !res.WouldRefuse || res.Stage != StageAudit {
+		t.Fatalf("StageAudit Evaluate = %+v, err=%v", res, err)
+	}
+	events, err := c.AuditEvents(ctrl)
+	if err != nil || len(events) != 1 || events[0].RequestID != "req-audit-1" {
+		t.Fatalf("AuditEvents = %+v, err=%v", events, err)
+	}
+
+	// Promotion 1 second short of 14 days MUST fail closed.
+	almostTwoWeeks := tAudit.Add(MinAuditPeriod - time.Second)
+	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), almostTwoWeeks); !errors.Is(err, ErrAuditWindowIncomplete) {
+		t.Fatalf("premature promote = %v, want ErrAuditWindowIncomplete", err)
+	}
+
+	// Promotion without a rollback trigger MUST fail closed.
+	twoWeeks := tAudit.Add(MinAuditPeriod)
+	if err := c.PromoteToEnforce(ctrl, nil, twoWeeks); !errors.Is(err, ErrMissingRollbackTrigger) {
+		t.Fatalf("nil trigger promote = %v, want ErrMissingRollbackTrigger", err)
+	}
+
+	// Clock rollback before AuditStartedAt MUST fail closed.
+	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), tAudit.Add(-time.Minute)); !errors.Is(err, ErrClockRollback) {
+		t.Fatalf("clock rollback promote = %v, want ErrClockRollback", err)
+	}
+
+	// 3. Valid promotion at exactly 14 days with rollback trigger attached.
+	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), twoWeeks); err != nil {
+		t.Fatalf("PromoteToEnforce: %v", err)
+	}
+	res, err = c.Evaluate(ctrl, "req-enforce-1", true, "dlp_secret_detected", twoWeeks.Add(time.Second))
+	if err != nil || res.Allow || res.Stage != StageEnforce {
+		t.Fatalf("StageEnforce Evaluate = %+v, err=%v; want Allow=false", res, err)
+	}
+
+	// Healthy telemetry keeps enforcement active.
+	ev, err := c.CheckRollback(ctrl, TelemetrySnapshot{
+		ObservedAt:    twoWeeks.Add(time.Minute),
+		TotalRequests: 1000,
+		Errors:        5, // 50 bps <= 100 bps
+	})
+	if err != nil || ev != nil {
+		t.Fatalf("healthy CheckRollback = %+v, err=%v; want nil", ev, err)
+	}
+
+	// 4. Elevated error rate trips automatic rollback to StageAudit and resets audit clock.
+	tRollback := twoWeeks.Add(2 * time.Minute)
+	ev, err = c.CheckRollback(ctrl, TelemetrySnapshot{
+		ObservedAt:    tRollback,
+		TotalRequests: 1000,
+		Errors:        50, // 500 bps > 100 bps
+	})
+	if err != nil || ev == nil {
+		t.Fatalf("tripped CheckRollback = %+v, err=%v; want RollbackEvent", ev, err)
+	}
+	if ev.FromStage != StageEnforce || ev.ToStage != StageAudit {
+		t.Fatalf("unexpected rollback event: %+v", ev)
+	}
+
+	// Immediately attempting to re-promote after rollback MUST fail (fresh 2-week window required).
+	if err := c.PromoteToEnforce(ctrl, highErrorRateTrigger(100), tRollback.Add(time.Hour)); !errors.Is(err, ErrAuditWindowIncomplete) {
+		t.Fatalf("re-promote right after rollback = %v, want ErrAuditWindowIncomplete", err)
+	}
+
+	// Traffic is allowed again in StageAudit after rollback.
+	res, err = c.Evaluate(ctrl, "req-post-rollback", true, "dlp_secret_detected", tRollback.Add(time.Second))
+	if err != nil || !res.Allow || !res.WouldRefuse || res.Stage != StageAudit {
+		t.Fatalf("post-rollback Evaluate = %+v, err=%v", res, err)
+	}
+}
+
+func TestStrictControlSpecParserRejectsInvalidAndPhase0Specs(t *testing.T) {
+	valid := []byte(`{"id":"prompt_injection_filter","initial_stage":"off","audit_period_days":14,"rollback_target":"audit"}`)
+	spec, err := ParseControlSpecStrictly(valid)
+	if err != nil {
+		t.Fatalf("ParseControlSpecStrictly(valid): %v", err)
+	}
+	if spec.ID != "prompt_injection_filter" || spec.InitialStage != StageOff || spec.AuditPeriodDays != 14 {
+		t.Fatalf("unexpected parsed spec: %+v", spec)
+	}
+
+	badCases := []struct {
+		name string
+		raw  string
+		want error
+	}{
+		{
+			name: "unknown_field",
+			raw:  `{"id":"new_ctrl","initial_stage":"off","audit_period_days":14,"bypass":true}`,
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "trailing_json",
+			raw:  `{"id":"new_ctrl","initial_stage":"off","audit_period_days":14}{"extra":1}`,
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "phase0_foundation",
+			raw:  `{"id":"revocation_service","initial_stage":"off","audit_period_days":14}`,
+			want: ErrFoundationHasNoAuditMode,
+		},
+		{
+			name: "ships_directly_in_enforce",
+			raw:  `{"id":"new_ctrl","initial_stage":"enforce","audit_period_days":14}`,
+			want: ErrInvalidTransition,
+		},
+		{
+			name: "ships_directly_in_audit",
+			raw:  `{"id":"new_ctrl","initial_stage":"audit","audit_period_days":14}`,
+			want: ErrInvalidTransition,
+		},
+		{
+			name: "audit_period_below_two_weeks",
+			raw:  `{"id":"new_ctrl","initial_stage":"off","audit_period_days":13}`,
+			want: ErrAuditPeriodTooShort,
+		},
+		{
+			name: "invalid_rollback_target",
+			raw:  `{"id":"new_ctrl","initial_stage":"off","audit_period_days":14,"rollback_target":"enforce"}`,
+			want: ErrInvalidRollbackTarget,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseControlSpecStrictly([]byte(tc.raw))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("ParseControlSpecStrictly(%s) = %v, want %v", tc.name, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestConcurrentEvaluationAndAuditLogBound(t *testing.T) {
+	c, err := NewController(baseTime)
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	const ctrl = "egress_domain_classifier"
+	if err := c.RegisterTunable(ctrl, MinAuditPeriod, StageOff, baseTime); err != nil {
+		t.Fatalf("RegisterTunable: %v", err)
+	}
+	if err := c.EnterAudit(ctrl, baseTime.Add(time.Second)); err != nil {
+		t.Fatalf("EnterAudit: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				_, evalErr := c.Evaluate(ctrl, fmt.Sprintf("w%d-%d", worker, i), true, "egress_blocked", baseTime.Add(time.Minute))
+				if evalErr != nil {
+					t.Errorf("Evaluate: %v", evalErr)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	st, err := c.State(ctrl)
+	if err != nil {
+		t.Fatalf("State: %v", err)
+	}
+	if st.AuditEventCount != 1600 {
+		t.Fatalf("AuditEventCount = %d, want 1600", st.AuditEventCount)
+	}
+	events, err := c.AuditEvents(ctrl)
+	if err != nil {
+		t.Fatalf("AuditEvents: %v", err)
+	}
+	if len(events) != DefaultMaxAuditEvents {
+		t.Fatalf("retained AuditEvents = %d, want bounded cap %d", len(events), DefaultMaxAuditEvents)
+	}
+}

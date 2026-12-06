@@ -768,6 +768,23 @@ evidence:
       replicas can hold a record the third lacks, and no test shows that a later read sees a record
       that only a quorum acknowledged. The Receipt WAL as a service of the platform is not built.
 
+  - requirement: RMP-003
+    covers: partial
+    tests:
+      - tatarus-revocation-api::no_audit_mode::signed_revocation_reader_policy_refuses_every_audit_or_log_only_key
+      - tatarus-revocation-api::no_audit_mode::revocation_wire_and_kill_schemas_reject_audit_and_log_only_keys
+    shows: >
+      Even when signed by a valid `PlatformAdmin`, a Phase 0 revocation reader allowlist carrying
+      any `audit`, `audit_mode`, `log_only`, `mode`, or `enforcement_mode` field is rejected by
+      strict schema deserialization, and the revocation pull, kill, and stream schemas reject those
+      keys as well. Companion Go control-plane (`controller/pkg/rollout`) and CI release-gate
+      (`tools/ci/tests/test_phase0_no_audit_mode.py`) tests additionally verify that Phase 0
+      foundations are permanently pinned to `always_enforce` and that `release.lock` and
+      `slsa-provenance.yml` carry no audit/log-only setting.
+    not_shown: >
+      Inspection of a live deployed cluster configuration across every operational manifest, or a
+      maintainer-finalized authoritative list of all Phase 0 foundation items (`RMP-Q2`).
+
   - requirement: RMP-015
     covers: partial
     tests:
