@@ -282,20 +282,19 @@ fn has_float(value: &Value) -> bool {
 
 /// A request translated for Cedar, apart from the approvals, which differ
 /// between the two evaluations of one decision.
-pub(crate) struct Prepared {
+pub(crate) struct Prepared<'a> {
     entities: Entities,
     principal: EntityUid,
     action: EntityUid,
     resource: EntityUid,
-    /// Every context attribute except `approved_rules`.
-    context: Map<String, Value>,
+    context: &'a CallContext,
 }
 
-impl Prepared {
+impl<'a> Prepared<'a> {
     /// Translates the input and checks the entities against the schema.
     pub(crate) fn build(
         schema: &PolicySchema,
-        input: &DecisionInput,
+        input: &'a DecisionInput,
         principal_namespace: &Namespace,
     ) -> Result<Self, DenialDetail> {
         // The bounds are checked before any copy is made. Cedar converts the
@@ -358,36 +357,12 @@ impl Prepared {
             PolicyAction::ToolsList => schema.tools_list().clone(),
         };
 
-        let context = &input.context;
-        let tree = context.tree.effective();
-        let scope: Vec<&str> = context.scope.iter().map(ScopeName::as_str).collect();
-        let fixed = json!({
-            "sub": context.sub.as_str(),
-            "sub_is_user": context.sub.as_user().is_some(),
-            "scope": scope,
-            "tree": {
-                "untrusted_content": tree.untrusted_content,
-                "sensitive_data": tree.sensitive_data,
-            },
-            "input": context.input,
-            "arg_zones": context.arg_zones,
-            "record_in_task_scope": context.record_in_task_scope,
-            "mode": context.mode.as_str(),
-            "boundary": context.mode.is_boundary(),
-            "high_assurance": context.high_assurance,
-            "hops_left": context.hops_left,
-            "key_custody": context.key_custody.as_str(),
-        });
-        let Value::Object(context) = fixed else {
-            return Err(DenialDetail::RequestInvalid(RequestFault::Context));
-        };
-
         Ok(Self {
             entities,
             principal,
             action,
             resource,
-            context,
+            context: &input.context,
         })
     }
 
@@ -403,14 +378,46 @@ impl Prepared {
         schema: &PolicySchema,
         approved: &BTreeSet<RuleId>,
     ) -> Result<Request, DenialDetail> {
-        let mut context = self.context.clone();
-        let approved: Vec<Value> = approved
-            .iter()
-            .map(|rule| Value::String(rule.as_str().to_owned()))
-            .collect();
-        context.insert("approved_rules".to_owned(), Value::Array(approved));
-        let context = Context::from_json_value(Value::Object(context), None)
-            .map_err(|_| DenialDetail::RequestInvalid(RequestFault::Context))?;
+        let facts = self.context;
+        let tree = facts.tree.effective();
+        let invalid = || DenialDetail::RequestInvalid(RequestFault::Context);
+        // Only these two records use Cedar's JSON representation, including
+        // explicit decimal escapes. Plain strings retain their original type.
+        let arguments = Value::Object(Map::from_iter([
+            ("input".into(), facts.input.clone()),
+            ("arg_zones".into(), facts.arg_zones.clone()),
+        ]));
+        let arguments = Context::from_json_value(arguments, None).map_err(|_| invalid())?;
+        let tree = RestrictedExpression::new_record([
+            flag("untrusted_content", tree.untrusted_content),
+            flag("sensitive_data", tree.sensitive_data),
+        ])
+        .map_err(|_| invalid())?;
+        let scope = RestrictedExpression::new_set(
+            facts
+                .scope
+                .iter()
+                .map(|s| RestrictedExpression::new_string(s.as_str().to_owned())),
+        );
+        let approvals = RestrictedExpression::new_set(
+            approved
+                .iter()
+                .map(|rule| RestrictedExpression::new_string(rule.as_str().to_owned())),
+        );
+        let context = Context::from_pairs(arguments.into_iter().chain([
+            text("sub", facts.sub.as_str()),
+            flag("sub_is_user", facts.sub.as_user().is_some()),
+            ("scope".into(), scope),
+            ("tree".into(), tree),
+            flag("record_in_task_scope", facts.record_in_task_scope),
+            text("mode", facts.mode.as_str()),
+            flag("boundary", facts.mode.is_boundary()),
+            flag("high_assurance", facts.high_assurance),
+            long("hops_left", facts.hops_left),
+            text("key_custody", facts.key_custody.as_str()),
+            ("approved_rules".into(), approvals),
+        ]))
+        .map_err(|_| invalid())?;
         Request::new(
             self.principal.clone(),
             self.action.clone(),
@@ -529,6 +536,50 @@ mod tests {
                 json!({ "note": "b", "dry_run": false }),
                 json!({ "note": 2 }),
             ),
+        }
+    }
+
+    #[test]
+    fn prepared_context_matches_cedars_json_form_on_both_approval_passes() {
+        let schema = PolicySchema::parse(
+            &crate::BASE_SCHEMA
+                .replace(
+                    "input: {}",
+                    "input: {amount: decimal, meta: {numbers: Set<Long>}, note: String}",
+                )
+                .replace("arg_zones: {}", "arg_zones: {note: Long}"),
+        )
+        .unwrap();
+        let mut call = decision_input();
+        let amount = json!({"__extn": {"fn": "decimal", "arg": "19.2500"}});
+        call.context.input = json!({
+            "amount": amount, "meta": {"numbers": [i64::MIN, 1, 1]}, "note": "value"
+        });
+        call.context.scope.insert(ScopeName::parse("read").unwrap());
+        call.context.high_assurance = true;
+        let namespace = call.principal.id.namespace().unwrap();
+        let prepared = Prepared::build(&schema, &call, &namespace).unwrap();
+        for approved in [
+            BTreeSet::new(),
+            BTreeSet::from([RuleId::parse("finance::refund").unwrap()]),
+        ] {
+            let expected = Context::from_json_value(
+                json!({
+                    "sub": "usr_3f9a1c2b7d4e5f60", "sub_is_user": true,
+                    "scope": ["read"],
+                    "tree": {"untrusted_content": true, "sensitive_data": true},
+                    "input": {"amount": amount, "meta": {"numbers": [1, i64::MIN]}, "note": "value"},
+                    "arg_zones": {"note": 2},
+                    "record_in_task_scope": true, "mode": EnforcementMode::Gateway.as_str(),
+                    "boundary": EnforcementMode::Gateway.is_boundary(), "high_assurance": true,
+                    "hops_left": 2, "key_custody": KeyCustody::Hardware.as_str(),
+                    "approved_rules": approved.iter().map(RuleId::as_str).collect::<Vec<_>>()
+                }),
+                None,
+            )
+            .unwrap();
+            let actual = prepared.request(&schema, &approved).unwrap();
+            assert_eq!(actual.context(), Some(&expected));
         }
     }
 

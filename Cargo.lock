@@ -2069,6 +2069,24 @@ name = "tatarus-revocation"
 version = "0.1.0"
 
 [[package]]
+name = "tatarus-revocation-api"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-revocation-state",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "tatarus-revocation-state"
 version = "0.1.0"
 dependencies = [
