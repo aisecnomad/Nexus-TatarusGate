@@ -1,0 +1,53 @@
+name: SPIRE Workload API rehearsal
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/spire-workload-api.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/tatarus-net/**'
+      - 'examples/spire-workload-api/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/spire-workload-api.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/tatarus-net/**'
+      - 'examples/spire-workload-api/**'
+permissions:
+  contents: read
+concurrency:
+  group: spire-workload-api-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  spire:
+    name: SPIRE enrollment, mutual TLS, rotation and withdrawal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the pinned SPIRE release
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
+            --output "$RUNNER_TEMP/spire.tar.gz" \
+            https://github.com/spiffe/spire/releases/download/v1.16.0/spire-1.16.0-linux-amd64-musl.tar.gz
+      - name: Exercise the native credential source
+        run: |
+          set -euo pipefail
+          cargo test --locked -p tatarus-net --test workload_api --no-run \
+            --message-format=json > "$RUNNER_TEMP/workload-build.json"
+          binary=$(jq -sr 'map(select(.reason == "compiler-artifact" and .target.name == "workload_api" and .executable)) | if length == 1 then .[0].executable else error("expected one Workload API test binary") end' "$RUNNER_TEMP/workload-build.json")
+          python3 -B examples/spire-workload-api/rehearse.py "$RUNNER_TEMP/spire.tar.gz" "$binary" \
+            | tee "$RUNNER_TEMP/spire-workload-api.json"
+      - name: Retain the rehearsal outcomes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spire-workload-api
+          path: ${{ runner.temp }}/spire-workload-api.json
+          if-no-files-found: error
+          retention-days: 14
