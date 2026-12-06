@@ -152,11 +152,15 @@ pub enum StateStoreError {
     /// Delegation tree (`Txn`) does not exist in the store.
     #[error("delegation tree record not found")]
     UnknownTxn,
+    /// Mint transaction tenant does not match the delegation tree owner (`DEP-086`).
+    #[error("mint transaction tenant does not match delegation tree tenant")]
+    TenantMismatch,
 }
 
 #[derive(Debug, Clone, Default)]
 struct ZoneReplicaState {
     online: bool,
+    commit_seq: u64,
     running_totals: BTreeMap<(String, String), u64>,
     consumed_approvals: BTreeSet<TicketId>,
     txns: BTreeMap<Txn, TxnRecord>,
@@ -247,6 +251,46 @@ impl FencedTokenDatabase {
         Ok(())
     }
 
+    /// Restores a previously lost availability zone, resynchronizing its replica
+    /// snapshot from the highest-commit online zone before marking it online.
+    ///
+    /// # Errors
+    /// Returns [`StateStoreError::ZoneUnavailable`] if `zone` is unknown or no
+    /// online replica remains to resynchronize from.
+    pub fn recover_zone(&mut self, zone: &str) -> Result<(), StateStoreError> {
+        if !self.zones.contains_key(zone) {
+            return Err(StateStoreError::ZoneUnavailable);
+        }
+        let source = self
+            .authoritative_online_replica()
+            .cloned()
+            .ok_or(StateStoreError::ZoneUnavailable)?;
+        let Some(target) = self.zones.get_mut(zone) else {
+            return Err(StateStoreError::ZoneUnavailable);
+        };
+        if !target.online {
+            target.commit_seq = source.commit_seq;
+            target.running_totals = source.running_totals;
+            target.consumed_approvals = source.consumed_approvals;
+            target.txns = source.txns;
+            target.online = true;
+        }
+        Ok(())
+    }
+
+    fn authoritative_online_replica(&self) -> Option<&ZoneReplicaState> {
+        if self.db_state == ClusterDbState::Healthy
+            && let Some(primary) = self.zones.get(&self.active_lease.zone)
+            && primary.online
+        {
+            return Some(primary);
+        }
+        self.zones
+            .values()
+            .filter(|r| r.online)
+            .max_by_key(|r| r.commit_seq)
+    }
+
     /// Begins a planned or unplanned failover (`DEP-166`, `DEP-168`).
     pub fn begin_failover(&mut self) {
         self.db_state = ClusterDbState::FailoverInProgress;
@@ -296,8 +340,9 @@ impl FencedTokenDatabase {
             ClusterDbState::FailoverInProgress => return Err(StateStoreError::FailoverWait),
             ClusterDbState::PrimaryLost { .. } => return Err(StateStoreError::PrimaryLostStopped),
         }
-        if lease.epoch.0 < self.active_lease.epoch.0
+        if lease.epoch != self.active_lease.epoch
             || lease.primary_id != self.active_lease.primary_id
+            || lease.zone != self.active_lease.zone
         {
             return Err(StateStoreError::FencedStalePrimary {
                 lease_epoch: lease.epoch.0,
@@ -321,6 +366,7 @@ impl FencedTokenDatabase {
         for replica in self.zones.values_mut() {
             if replica.online {
                 replica.txns.insert(record.txn.clone(), record.clone());
+                replica.commit_seq = replica.commit_seq.saturating_add(1);
             }
         }
         Ok(())
@@ -353,6 +399,9 @@ impl FencedTokenDatabase {
             .txns
             .get(&tx.txn)
             .ok_or(StateStoreError::UnknownTxn)?;
+        if existing_txn.tenant_id != tx.tenant_id {
+            return Err(StateStoreError::TenantMismatch);
+        }
 
         // 1. Validate single-use approval consumption (`DEP-076`).
         if let Some(ticket) = &tx.consume_approval
@@ -396,6 +445,7 @@ impl FencedTokenDatabase {
                 if let Some(rec) = replica.txns.get_mut(&tx.txn) {
                     rec.taint_watermark = new_watermark;
                 }
+                replica.commit_seq = replica.commit_seq.saturating_add(1);
                 replicated_zones = replicated_zones.saturating_add(1);
             }
         }
@@ -423,9 +473,7 @@ impl FencedTokenDatabase {
             return Err(StateStoreError::LiveTreeExpiredAfterPrimaryLoss);
         }
         let replica = self
-            .zones
-            .values()
-            .find(|r| r.online)
+            .authoritative_online_replica()
             .ok_or(StateStoreError::ZoneUnavailable)?;
         replica
             .txns
@@ -438,9 +486,7 @@ impl FencedTokenDatabase {
     /// an online zone replica (`RMP-037`, `DEP-077`).
     #[must_use]
     pub fn running_total(&self, tenant_id: &str, limit_bucket: &str) -> u64 {
-        self.zones
-            .values()
-            .find(|r| r.online)
+        self.authoritative_online_replica()
             .and_then(|r| {
                 r.running_totals
                     .get(&(tenant_id.to_owned(), limit_bucket.to_owned()))
@@ -452,9 +498,7 @@ impl FencedTokenDatabase {
     /// Whether `ticket` has been durably consumed in PostgreSQL (`DEP-076`).
     #[must_use]
     pub fn is_approval_consumed(&self, ticket: &TicketId) -> bool {
-        self.zones
-            .values()
-            .find(|r| r.online)
+        self.authoritative_online_replica()
             .is_some_and(|r| r.consumed_approvals.contains(ticket))
     }
 }

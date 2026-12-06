@@ -461,3 +461,109 @@ fn volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs
     assert!(dir.erase(&sub));
     assert_eq!(dir.resolve(&sub), None);
 }
+
+#[test]
+fn cross_tenant_mint_mismatched_lease_and_recovered_zone_resync_fail_closed() {
+    let (mut db, lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+    let txn_a = Txn::parse("del-00000000-0000-4000-8000-000000000701").unwrap();
+    let ticket = TicketId::parse("apr-00000000-0000-4000-8000-000000000701").unwrap();
+
+    db.open_txn(
+        &lease,
+        TxnRecord {
+            txn: txn_a.clone(),
+            tenant_id: "tenant-a".to_owned(),
+            taint_watermark: TaintFlags::CLEAN,
+            remaining_calls: 50,
+            remaining_hops: 2,
+            created_at: T0,
+        },
+        Duration::from_millis(4),
+    )
+    .unwrap();
+
+    // 1. Cross-tenant Txn confusion (`tenant-a` Txn used to charge `tenant-b`) MUST fail closed.
+    assert_eq!(
+        db.commit_mint_tx(
+            &lease,
+            &MintTransaction {
+                tenant_id: "tenant-b".to_owned(),
+                txn: txn_a.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 500,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(5),
+        ),
+        Err(StateStoreError::TenantMismatch)
+    );
+    assert_eq!(db.running_total("tenant-b", "refunds"), 0);
+
+    // 2. Forged future epoch or wrong-zone lease MUST fail closed.
+    let mut future_lease = lease.clone();
+    future_lease.epoch.0 = 99;
+    assert!(matches!(
+        db.commit_mint_tx(
+            &future_lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn_a.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 100,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(5),
+        ),
+        Err(StateStoreError::FencedStalePrimary { .. })
+    ));
+
+    let mut wrong_zone_lease = lease.clone();
+    wrong_zone_lease.zone = "az-2".to_owned();
+    assert!(matches!(
+        db.commit_mint_tx(
+            &wrong_zone_lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn_a.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 100,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(5),
+        ),
+        Err(StateStoreError::FencedStalePrimary { .. })
+    ));
+
+    // 3. Losing az-1, failing over to az-2, committing state, and recovering az-1 never
+    //    re-exposes stale lower-named zone data.
+    db.simulate_zone_loss("az-1").unwrap();
+    let new_lease = db.complete_failover("pg-primary-az2", "az-2").unwrap();
+    db.commit_mint_tx(
+        &new_lease,
+        &MintTransaction {
+            tenant_id: "tenant-a".to_owned(),
+            txn: txn_a,
+            limit_bucket: "refunds".to_owned(),
+            spend_amount: 600,
+            hard_limit: 1_000,
+            consume_approval: Some(ticket.clone()),
+            raise_taint: TaintFlags::CLEAN,
+        },
+        Duration::from_millis(5),
+    )
+    .unwrap();
+
+    db.recover_zone("az-1").unwrap();
+    assert_eq!(db.running_total("tenant-a", "refunds"), 600);
+    assert!(db.is_approval_consumed(&ticket));
+}
