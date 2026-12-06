@@ -2,6 +2,12 @@
 
 The test starts a disposable SPIRE 1.16.0 server and agent. It pins the server's public bundle during agent bootstrap and enrolls two identities for the local test workload. The Rust network layer selects the expected identity over the agent's Unix socket, verifies mutual TLS and waits for the identity to rotate. The rehearsal then withdraws the server registration and checks that new handshakes stop while its last certificate is still valid.
 
+A second trial pauses the disposable agent while the server holds a short-lived
+SVID. The server accepts a request on an existing HTTP/2 connection before
+expiry. At expiry it refuses the existing request path and new handshakes.
+After the agent resumes, the client sees a new serving certificate and the
+service handles a new request.
+
 Run on Linux amd64 with Python 3.11+, Rust and the workspace dependencies.
 
 ```sh

@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -70,7 +71,8 @@ def read_until(child, line, seconds):
         buffer += data
         if line in buffer:
             return
-    raise RuntimeError("the Rust lifecycle test did not observe rotation\n" + buffer.decode(errors="replace"))
+    raise RuntimeError(
+        f"the Rust lifecycle test did not report {line.decode()}\n" + buffer.decode(errors="replace"))
 
 
 def wait_for_identities(agent, workload_socket, identities):
@@ -111,6 +113,39 @@ def rehearse_revocation(server, agent, private_socket, workload_socket, parent, 
     if summary["outcomes"]["denied"] != readers * rounds or not summary["meets_local_target"]:
         raise RuntimeError("the revocation CLI did not verify every signed denial within the local target")
     return {"rounds": rounds, "readers": readers, "signed_denials": readers * rounds, "p99_ns": summary["p99_ns"]}
+
+
+def rehearse_expiry(server, agent, agent_process, private_socket, workload_socket, parent, test, env):
+    identities = []
+    for role, ttl in [("outage-server", "40"), ("outage-client", "120")]:
+        identity = f"spiffe://{DOMAIN}/workload/{role}"
+        run([server, "entry", "create", "-socketPath", private_socket,
+             "-parentID", parent, "-selector", f"unix:uid:{os.getuid()}",
+             "-spiffeID", identity, "-entryID", f"rehearsal-{role}", "-x509SVIDTTL", ttl])
+        identities.append(identity)
+    wait_for_identities(agent, workload_socket, identities)
+    args = [test, "live_spire_outage_stops_serving_at_expiry_and_recovers_after_renewal",
+            "--ignored", "--nocapture"]
+    with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as child:
+        try:
+            read_until(child, b"SPIRE_OUTAGE_READY", 20)
+            agent_process.send_signal(signal.SIGSTOP)
+            try:
+                wait_for(lambda: os.waitid(os.P_PID, agent_process.pid, os.WSTOPPED | os.WNOHANG),
+                         "paused SPIRE agent", seconds=5)
+                child.stdin.write(b"\n")
+                child.stdin.flush()
+                read_until(child, b"SPIRE_EXPIRY_REFUSED", 65)
+            finally:
+                agent_process.send_signal(signal.SIGCONT)
+            result = child.communicate(timeout=40)[0]
+            if child.returncode:
+                raise RuntimeError(result.decode(errors="replace"))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
 
 
 def rehearse(directory, server, agent, test, cli, fixture):
@@ -190,7 +225,7 @@ plugins {{
         with os.fdopen(fd, "w") as stream:
             stream.write(token[1] + "\n")
         with process([agent, "run", "-config", agent_config, "-joinTokenFile", join_file],
-                     directory / "agent.log"):
+                     directory / "agent.log") as agent_process:
             wait_for(workload_socket.is_socket, "SPIRE Workload API")
 
             def node_id():
@@ -236,6 +271,8 @@ plugins {{
             report = {"spire": VERSION, "archive_sha256": ARCHIVE_SHA256,
                       "identities_checked": 2, "mtls": "passed",
                       "rotation": "passed", "withdrawal_before_expiry": "passed"}
+            rehearse_expiry(server, agent, agent_process, private_socket, workload_socket, parent, test, env)
+            report["outage_expiry_refusal_and_recovery"] = "passed"
             if cli is not None:
                 report["native_revocation_cli"] = rehearse_revocation(
                     server, agent, private_socket, workload_socket, parent, cli, fixture)
