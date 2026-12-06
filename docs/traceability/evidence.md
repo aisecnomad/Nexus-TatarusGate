@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (28 of 2,757 security-critical): 1 full and 33 partial, over 113 named tests.
+Branch `claude/confident-mayer-zdjd86`. 35 of 3,889 requirements have an entry (29 of 2,757 security-critical): 1 full and 34 partial, over 116 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 2 |
+| Roadmap | RMP | 171 | 0 | 3 |
 
 ## The entries
 
@@ -545,6 +545,21 @@ Tests:
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 - `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
 - `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
+
+### RMP-051: Phase 2 delivers the Registry with its Phase 2 feature set
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A Phase 2 Registry file carries `rfc8785-jcs-v2` tool pins verified on load, requires two distinct `registry_reviewer` signatures, admits third-party MCP servers on the `remote_saas_mcp` track (pinned HTTPS DNS origin, TLS SPKI or HTTPS OAuth issuer pin, Tier 2/3 only, Zone 3 only, tainted start, zero SPIFFE identity), emits SPIRE workload registrations carrying `k8s:pod-image-digest:sha256:<hex>` for workload entries while refusing entries lacking a digest and excluding remote entries, and implements gradual review expiry (30/14/7/1-day owner alerts, deployment blocking on due date, write-approval gate at +7 days, immediate quarantine for temporary exceptions and Tier 3, and owner + second-person signed review renewals).
+
+**Does not show.** Live SPIRE Server registration reconciliation in a Kubernetes cluster, egress TLS SPKI pinning on a live connection, or human-approval ticket issuance in Phase 3a.
+
+Tests:
+- `tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads`
+- `tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count`
+- `tatarus-registry::phase2_rmp051::remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invariants`
+- `tatarus-registry::phase2_rmp051::spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_deployments`
+- `tatarus-registry::phase2_rmp051::gradual_review_expiry_alerts_stages_immediate_quarantine_and_two_person_owner_renewal`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
