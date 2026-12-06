@@ -2,8 +2,9 @@
 //!
 //! Unmodified Envoy only enforces Nexus TatarusGate's security invariants when
 //! both `ext_authz` and `ext_proc` are configured to fail closed, with
-//! non-bypassable route bindings, valid body buffering, timeouts sized above
-//! inspection deadlines and Envoy-native stripping of inbound `Authorization`.
+//! non-bypassable route bindings, `allow_mode_override = false`, valid body
+//! buffering, timeouts strictly greater than all applicable inspection and
+//! exchange deadlines, and Envoy-native stripping of inbound `Authorization`.
 //! [`audit_envoy_config`] checks a live Envoy configuration snapshot and
 //! returns every violation (`MODE-085`); [`audit_stream_settings`] checks the
 //! per-stream settings presented to `ext_proc` before any credential is
@@ -20,11 +21,20 @@ pub const MIN_ENVOY_MAJOR: u16 = 1;
 /// Minimum supported unmodified Envoy minor version (`MODE-074`).
 pub const MIN_ENVOY_MINOR: u16 = 40;
 
+/// Deterministic Engine policy & schema evaluation deadline: 20 ms.
+pub const ENGINE_DEADLINE: Duration = Duration::from_millis(20);
+
 /// Fast-path inspection deadline (`MODE-077`): 250 ms.
 pub const FAST_PATH_DEADLINE: Duration = Duration::from_millis(250);
 
+/// Gate 7 Token Service exchange deadline (`MODE-086`): 250 ms.
+pub const TOKEN_EXCHANGE_DEADLINE: Duration = Duration::from_millis(250);
+
 /// Inline deep-path inspection deadline (`MODE-078`): 1,000 ms.
 pub const INLINE_DEEP_PATH_DEADLINE: Duration = Duration::from_millis(1_000);
+
+/// Hold-mode deep-path inspection deadline: 2,000 ms.
+pub const HOLD_DEADLINE: Duration = Duration::from_millis(2_000);
 
 /// Envoy's built-in `ext_proc` default per-message timeout (`MODE-079`): 200 ms,
 /// which is shorter than the fast-path deadline and must never be inherited.
@@ -118,12 +128,18 @@ pub struct ExtProcConfig {
     pub body_mode: ExtProcBodyMode,
     /// Must be `false`: observability mode never enforces (`MODE-082`).
     pub observability_mode: bool,
+    /// Must be `false`: `ext_proc` processing mode must not be dynamically
+    /// downgraded per message (`MODE-081`, `MODE-082`).
+    pub allow_mode_override: bool,
     /// Explicit per-message timeout; `None` means Envoy's 200 ms default was
     /// inherited (`MODE-079`).
     pub message_timeout: Option<Duration>,
     /// Whether the route can wait on inline deep-path inspection (1,000 ms) in
-    /// addition to fast-path inspection (250 ms) (`MODE-077..079`).
+    /// addition to Engine (20 ms), fast-path (250 ms), and Gate 7 exchange
+    /// (250 ms) (`MODE-077..079`).
     pub route_uses_inline_deep_path: bool,
+    /// Whether the route can wait on hold-mode deep-path inspection (2,000 ms).
+    pub route_uses_hold_mode: bool,
     /// Whether Envoy's own route/filter configuration strips the caller's
     /// inbound `Authorization` header unconditionally, independent of
     /// `ext_proc` running (`MODE-087`, `MODE-088`).
@@ -153,12 +169,16 @@ pub struct StreamSettings {
     pub body_mode: ExtProcBodyMode,
     /// Whether Envoy opened the stream in observability mode.
     pub observability_mode: bool,
+    /// Whether `allow_mode_override` is enabled on this stream (must be `false`).
+    pub allow_mode_override: bool,
     /// Whether `failure_mode_allow` is enabled on this stream.
     pub failure_mode_allow: bool,
     /// Effective per-message timeout (`None` if inherited 200 ms default).
     pub message_timeout: Option<Duration>,
     /// Whether this route waits on inline deep-path inspection.
     pub route_uses_inline_deep_path: bool,
+    /// Whether this route waits on hold-mode inspection.
+    pub route_uses_hold_mode: bool,
     /// Whether Envoy stripped the caller's inbound `Authorization` header
     /// before forwarding (`MODE-087`, `MODE-088`).
     pub inbound_authorization_stripped: bool,
@@ -193,13 +213,16 @@ pub enum ConfigViolation {
     /// `ext_proc` is in observability mode (`MODE-082`).
     #[error("ext_proc observability_mode=true is forbidden on governed routes")]
     ObservabilityModeEnabled,
+    /// `ext_proc` permits runtime processing-mode overrides (`MODE-081`, `MODE-082`).
+    #[error("ext_proc allow_mode_override=true is forbidden on governed routes")]
+    ModeOverrideAllowed,
     /// `ext_proc` inherited Envoy's 200 ms default message timeout (`MODE-079`).
     #[error("ext_proc inherits Envoy's default 200ms message_timeout; must set explicit timeout")]
     DefaultMessageTimeoutInherited,
     /// `ext_proc` message timeout is not strictly greater than the sum of
-    /// inspection deadlines (`MODE-077..079`).
+    /// required processing deadlines (`MODE-077..079`).
     #[error(
-        "ext_proc message_timeout ({actual_ms}ms) must exceed required inspection deadline sum ({required_ms}ms)"
+        "ext_proc message_timeout ({actual_ms}ms) must exceed required deadline sum ({required_ms}ms)"
     )]
     MessageTimeoutTooShort {
         /// Configured timeout in milliseconds.
@@ -242,23 +265,39 @@ impl VerifiedEnvoyConfig {
         self.version
     }
 
-    /// Required inspection deadline sum verified for this route.
+    /// Required processing deadline sum verified for this route.
     #[must_use]
     pub const fn required_timeout_floor(&self) -> Duration {
         self.required_timeout_floor
     }
 }
 
-/// Computes the minimum inspection deadline sum that `ext_proc.message_timeout`
-/// must strictly exceed when not in full-duplex streamed mode (`MODE-077..079`).
+/// Computes the minimum deadline sum that `ext_proc.message_timeout` must
+/// strictly exceed when not in full-duplex streamed mode (`MODE-077..079`).
+///
+/// Includes Engine (`20 ms`) + fast-path (`250 ms`) + Gate 7 token exchange
+/// (`250 ms`) = `520 ms`, plus inline deep-path (`1,000 ms`) when enabled.
 #[must_use]
 pub const fn required_inspection_deadline(route_uses_inline_deep_path: bool) -> Duration {
+    required_route_deadline(route_uses_inline_deep_path, false)
+}
+
+/// Computes the full route deadline floor including optional hold-mode
+/// inspection (`2,000 ms`) (`MODE-077..079`).
+#[must_use]
+pub const fn required_route_deadline(
+    route_uses_inline_deep_path: bool,
+    route_uses_hold_mode: bool,
+) -> Duration {
+    // Base: Engine (20 ms) + Fast path (250 ms) + Token Exchange (250 ms) = 520 ms.
+    let mut ms: u64 = 20 + 250 + 250;
     if route_uses_inline_deep_path {
-        // 250 ms fast path + 1,000 ms inline deep path = 1,250 ms.
-        Duration::from_millis(1_250)
-    } else {
-        FAST_PATH_DEADLINE
+        ms = ms.saturating_add(1_000);
     }
+    if route_uses_hold_mode {
+        ms = ms.saturating_add(2_000);
+    }
+    Duration::from_millis(ms)
 }
 
 /// Audits a running Envoy configuration snapshot against `MODE-074` and
@@ -300,6 +339,9 @@ pub fn audit_envoy_config(
     if config.ext_proc.observability_mode {
         violations.push(ConfigViolation::ObservabilityModeEnabled);
     }
+    if config.ext_proc.allow_mode_override {
+        violations.push(ConfigViolation::ModeOverrideAllowed);
+    }
     for route in &config.ext_proc.disabled_route_overrides {
         violations.push(ConfigViolation::ExtProcBypassedOnRoute {
             route: route.clone(),
@@ -309,7 +351,10 @@ pub fn audit_envoy_config(
         violations.push(ConfigViolation::InboundAuthorizationNotStripped);
     }
 
-    let required_floor = required_inspection_deadline(config.ext_proc.route_uses_inline_deep_path);
+    let required_floor = required_route_deadline(
+        config.ext_proc.route_uses_inline_deep_path,
+        config.ext_proc.route_uses_hold_mode,
+    );
     check_timeout(
         config.ext_proc.body_mode,
         config.ext_proc.message_timeout,
@@ -344,6 +389,9 @@ pub fn audit_stream_settings(settings: &StreamSettings) -> Result<(), Vec<Config
     if settings.observability_mode {
         violations.push(ConfigViolation::ObservabilityModeEnabled);
     }
+    if settings.allow_mode_override {
+        violations.push(ConfigViolation::ModeOverrideAllowed);
+    }
     if settings.route_bypass_detected {
         violations.push(ConfigViolation::ExtProcBypassedOnRoute {
             route: "<active-stream>".to_owned(),
@@ -353,7 +401,10 @@ pub fn audit_stream_settings(settings: &StreamSettings) -> Result<(), Vec<Config
         violations.push(ConfigViolation::InboundAuthorizationNotStripped);
     }
 
-    let required_floor = required_inspection_deadline(settings.route_uses_inline_deep_path);
+    let required_floor = required_route_deadline(
+        settings.route_uses_inline_deep_path,
+        settings.route_uses_hold_mode,
+    );
     check_timeout(
         settings.body_mode,
         settings.message_timeout,
@@ -409,8 +460,10 @@ mod tests {
                 failure_mode_allow: false,
                 body_mode: ExtProcBodyMode::Buffered,
                 observability_mode: false,
-                message_timeout: Some(Duration::from_millis(1_500)),
+                allow_mode_override: false,
+                message_timeout: Some(Duration::from_millis(1_600)),
                 route_uses_inline_deep_path: true,
+                route_uses_hold_mode: false,
                 envoy_strips_inbound_authorization: true,
                 disabled_route_overrides: Vec::new(),
             },
@@ -423,7 +476,7 @@ mod tests {
         assert_eq!(verified.version().minor, 40);
         assert_eq!(
             verified.required_timeout_floor(),
-            Duration::from_millis(1_250)
+            Duration::from_millis(1_520)
         );
     }
 
@@ -438,6 +491,7 @@ mod tests {
         cfg.ext_proc.failure_mode_allow = true;
         cfg.ext_proc.body_mode = ExtProcBodyMode::BufferedPartial;
         cfg.ext_proc.observability_mode = true;
+        cfg.ext_proc.allow_mode_override = true;
         cfg.ext_proc.message_timeout = None;
         cfg.ext_proc.envoy_strips_inbound_authorization = false;
         cfg.ext_proc
@@ -455,6 +509,7 @@ mod tests {
             ExtProcBodyMode::BufferedPartial
         )));
         assert!(errs.contains(&ConfigViolation::ObservabilityModeEnabled));
+        assert!(errs.contains(&ConfigViolation::ModeOverrideAllowed));
         assert!(errs.contains(&ConfigViolation::DefaultMessageTimeoutInherited));
         assert!(errs.contains(&ConfigViolation::InboundAuthorizationNotStripped));
         assert!(
@@ -465,6 +520,27 @@ mod tests {
             errs.iter()
                 .any(|e| matches!(e, ConfigViolation::ExtProcBypassedOnRoute { .. }))
         );
+    }
+
+    #[test]
+    fn rejects_251ms_timeout_and_enforces_hold_mode_floor() {
+        let mut cfg = valid_config();
+        cfg.ext_proc.route_uses_inline_deep_path = false;
+        cfg.ext_proc.message_timeout = Some(Duration::from_millis(251));
+        assert!(audit_envoy_config(&cfg).is_err());
+
+        cfg.ext_proc.message_timeout = Some(Duration::from_millis(520));
+        assert!(audit_envoy_config(&cfg).is_err());
+
+        cfg.ext_proc.message_timeout = Some(Duration::from_millis(521));
+        assert!(audit_envoy_config(&cfg).is_ok());
+
+        cfg.ext_proc.route_uses_hold_mode = true;
+        cfg.ext_proc.message_timeout = Some(Duration::from_millis(2_520));
+        assert!(audit_envoy_config(&cfg).is_err());
+
+        cfg.ext_proc.message_timeout = Some(Duration::from_millis(2_521));
+        assert!(audit_envoy_config(&cfg).is_ok());
     }
 
     #[test]

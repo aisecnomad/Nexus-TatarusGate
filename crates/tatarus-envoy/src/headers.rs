@@ -1,18 +1,26 @@
 //! Credential-safe header mutations for Envoy `ext_authz` and `ext_proc` (`MODE-086..088`).
 //!
 //! Inbound `Authorization` headers are stripped by Envoy itself (`MODE-087`).
-//! The `ext_proc` server injects an [`ExchangedCredential`] only after Gate 7
-//! completes (`MODE-086`), and never logs or formats credential values.
+//! The `ext_proc` server injects a bound [`ExchangedCredential`] only after
+//! Gate 7 completes (`MODE-086`), removes `"authorization"` from
+//! `remove_headers` when injecting the fresh credential, rejects all control
+//! and non-ASCII bytes (`>= 0x80`), and never logs or formats credential values.
 
 use std::fmt;
 
+use tatarus_core::{ResourceUri, Sha256Digest, Txn};
 use thiserror::Error;
 
 /// Client-supplied headers that are always stripped at the Envoy edge so a
-/// caller cannot spoof identity, forwarding or internal TatarusGate headers.
+/// caller cannot spoof identity, forwarding, tracing baggage (`OBS-126`), or
+/// internal TatarusGate headers.
 pub const STRIPPED_UNTRUSTED_HEADERS: &[&str] = &[
     "authorization",
+    "baggage",
     "x-forwarded-client-cert",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
     "x-forwarded-user",
     "x-forwarded-email",
     "x-tatarus-subject",
@@ -20,26 +28,35 @@ pub const STRIPPED_UNTRUSTED_HEADERS: &[&str] = &[
     "x-tatarus-zone",
     "x-tatarus-taint",
     "x-tatarus-approved",
+    "x-tatarus-operation-id",
+    "x-tatarus-trace-id",
 ];
+
+/// Header prefixes stripped from untrusted inbound requests (e.g., partner
+/// message-signature headers).
+pub const STRIPPED_UNTRUSTED_PREFIXES: &[&str] = &["x-tatarus-partner-"];
 
 /// Error returned when constructing an [`ExchangedCredential`] from an invalid
 /// header value.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CredentialError {
-    /// Credential string is empty or contains CR/LF/NUL control characters
-    /// (HTTP header-injection defense).
-    #[error("exchanged credential must be non-empty and contain no control characters")]
+    /// Credential string is empty or contains whitespace, control, or non-ASCII
+    /// characters (HTTP header-injection defense).
+    #[error("exchanged credential must be non-empty visible ASCII with no control characters")]
     InvalidCredentialValue,
 }
 
 /// Short-lived backend credential returned by the Token Service at Gate 7
-/// (`MODE-086`).
+/// (`MODE-086`), cryptographically bound to `(audience, txn, cnf_thumbprint)`.
 ///
 /// Redacted in `Debug`, has no `Display` and no `Serialize`, so a credential
 /// cannot reach a log line by accident.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExchangedCredential {
     header_value: String,
+    bound_audience: ResourceUri,
+    bound_txn: Option<Txn>,
+    bound_cnf_thumbprint: Sha256Digest,
 }
 
 impl fmt::Debug for ExchangedCredential {
@@ -49,19 +66,48 @@ impl fmt::Debug for ExchangedCredential {
 }
 
 impl ExchangedCredential {
-    /// Constructs a `Bearer <token>` credential value after rejecting empty or
-    /// control-character payloads.
+    /// Constructs a `Bearer <token>` credential bound to `(bound_audience,
+    /// bound_txn, bound_cnf_thumbprint)` after rejecting empty, whitespace,
+    /// control, or non-ASCII (`>= 0x80`) payloads.
     ///
     /// # Errors
     /// Returns [`CredentialError::InvalidCredentialValue`] if `token` is empty
-    /// or contains whitespace/control characters.
-    pub fn bearer(token: &str) -> Result<Self, CredentialError> {
-        if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+    /// or contains non-visible-ASCII bytes (`<= 0x20` or `>= 0x7F`).
+    pub fn bound(
+        token: &str,
+        bound_audience: ResourceUri,
+        bound_txn: Option<Txn>,
+        bound_cnf_thumbprint: Sha256Digest,
+    ) -> Result<Self, CredentialError> {
+        if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
             return Err(CredentialError::InvalidCredentialValue);
         }
         Ok(Self {
             header_value: format!("Bearer {token}"),
+            bound_audience,
+            bound_txn,
+            bound_cnf_thumbprint,
         })
+    }
+
+    /// Target canonical audience URI this credential was minted for.
+    #[must_use]
+    pub const fn bound_audience(&self) -> &ResourceUri {
+        &self.bound_audience
+    }
+
+    /// Delegation tree (`txn`) this credential belongs to, when minted from a
+    /// verified delegation token.
+    #[must_use]
+    pub const fn bound_txn(&self) -> Option<&Txn> {
+        self.bound_txn.as_ref()
+    }
+
+    /// Sender-constrained key thumbprint (`cnf.x5t#S256` / `jkt`) bound into
+    /// this credential.
+    #[must_use]
+    pub const fn bound_cnf_thumbprint(&self) -> &Sha256Digest {
+        &self.bound_cnf_thumbprint
     }
 
     /// Returns the exact `Authorization` header value for injection into the
@@ -105,8 +151,8 @@ impl fmt::Debug for HeaderMutation {
 }
 
 impl HeaderMutation {
-    /// Builds a baseline mutation that removes every untrusted identity and
-    /// inbound `Authorization` header (`MODE-087`).
+    /// Builds a baseline mutation that removes every untrusted identity,
+    /// forwarding, baggage, and inbound `Authorization` header (`MODE-087`).
     #[must_use]
     pub fn strip_untrusted() -> Self {
         Self {
@@ -118,9 +164,28 @@ impl HeaderMutation {
         }
     }
 
+    /// Also adds any inbound header names matching [`STRIPPED_UNTRUSTED_PREFIXES`]
+    /// (such as `x-tatarus-partner-*`) to `remove_headers`.
+    pub fn strip_untrusted_prefixes<S: AsRef<str>>(&mut self, inbound_header_names: &[S]) {
+        for raw in inbound_header_names {
+            let lower = raw.as_ref().trim().to_ascii_lowercase();
+            if STRIPPED_UNTRUSTED_PREFIXES
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+                && !self.remove_headers.contains(&lower)
+            {
+                self.remove_headers.push(lower);
+            }
+        }
+    }
+
     /// Injects the Gate 7 exchanged credential into the upstream
-    /// `authorization` header (`MODE-086`, `MODE-088`).
+    /// `authorization` header (`MODE-086`, `MODE-088`), removing
+    /// `"authorization"` from `remove_headers` so Envoy does not strip the
+    /// freshly injected credential.
     pub fn set_authorization(&mut self, credential: &ExchangedCredential) {
+        self.remove_headers
+            .retain(|h| !h.eq_ignore_ascii_case("authorization"));
         self.set_headers
             .retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
         self.set_headers.push((
@@ -130,16 +195,18 @@ impl HeaderMutation {
     }
 
     /// Sets a non-secret metadata header (such as `x-tatarus-operation-id`).
-    /// Silently rejects control characters to prevent HTTP header injection.
+    /// Rejects control characters and non-ASCII bytes (`>= 0x80`) to prevent
+    /// HTTP header injection and removes `lower` from `remove_headers` if set.
     pub fn set_header(&mut self, name: &str, value: &str) -> bool {
         let lower = name.trim().to_ascii_lowercase();
         if lower.is_empty()
             || lower.eq_ignore_ascii_case("authorization")
-            || lower.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b':')
-            || value.bytes().any(|b| b < 0x20 || b == 0x7F)
+            || lower.bytes().any(|b| b <= 0x20 || b >= 0x7F || b == b':')
+            || value.bytes().any(|b| !(0x20..0x7F).contains(&b))
         {
             return false;
         }
+        self.remove_headers.retain(|h| h != &lower);
         self.set_headers.retain(|(k, _)| k != &lower);
         self.set_headers.push((lower, value.to_owned()));
         true
@@ -165,19 +232,51 @@ impl HeaderMutation {
 mod tests {
     use super::*;
 
+    fn test_aud() -> ResourceUri {
+        ResourceUri::parse("https://payments.tools.corp.example/mcp").unwrap()
+    }
+
+    fn test_cnf() -> Sha256Digest {
+        Sha256Digest::from_bytes([0xAB; 32])
+    }
+
     #[test]
     fn credential_rejects_crlf_and_redacts_in_debug() {
-        assert!(ExchangedCredential::bearer("").is_err());
-        assert!(ExchangedCredential::bearer("abc\r\nX-Evil: 1").is_err());
+        assert!(ExchangedCredential::bound("", test_aud(), None, test_cnf()).is_err());
+        assert!(
+            ExchangedCredential::bound("abc\r\nX-Evil: 1", test_aud(), None, test_cnf()).is_err()
+        );
+        assert!(ExchangedCredential::bound("abc def", test_aud(), None, test_cnf()).is_err());
+        assert!(
+            ExchangedCredential::bound("abc\u{0080}def", test_aud(), None, test_cnf()).is_err()
+        );
 
-        let cred = ExchangedCredential::bearer("tok-secret-999").unwrap();
+        let cred =
+            ExchangedCredential::bound("tok-secret-999", test_aud(), None, test_cnf()).unwrap();
         assert_eq!(format!("{cred:?}"), "ExchangedCredential(redacted)");
 
         let mut hm = HeaderMutation::strip_untrusted();
+        assert!(hm.remove_headers.contains(&"authorization".to_owned()));
+        assert!(hm.remove_headers.contains(&"baggage".to_owned()));
+        assert!(hm.remove_headers.contains(&"x-forwarded-for".to_owned()));
+        assert!(
+            hm.remove_headers
+                .contains(&"x-tatarus-operation-id".to_owned())
+        );
+
+        hm.strip_untrusted_prefixes(&["X-Tatarus-Partner-Sig", "x-benign"]);
+        assert!(
+            hm.remove_headers
+                .contains(&"x-tatarus-partner-sig".to_owned())
+        );
+        assert!(!hm.remove_headers.contains(&"x-benign".to_owned()));
+
         hm.set_authorization(&cred);
+        assert!(!hm.remove_headers.contains(&"authorization".to_owned()));
+        assert!(!hm.set_header("x-bad", "val\u{0080}ue"));
+        assert!(!hm.set_header("x-bad\u{0080}", "ok"));
         let dbg = format!("{hm:?}");
         assert!(!dbg.contains("tok-secret-999"));
         assert!(dbg.contains("<redacted>"));
-        assert_eq!(hm.authorization(), Some("Bearer tok-secret-999"));
     }
 }

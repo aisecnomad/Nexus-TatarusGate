@@ -8,10 +8,12 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::{OperationId, Reason, Refusal, Stage, TraceId};
+use tatarus_core::{
+    OperationId, Outcome, Reason, Refusal, ResourceUri, Sha256Digest, Stage, TraceId,
+};
 use tatarus_pep::{
-    Admitted, Call, Completion, Delivery, Dispatched, Forward, Orphan, Paused, Port, PortFailure,
-    Ports, Refused, ResponseReply, Ruling, Target, TokenFacts,
+    Admitted, Call, Caller, Completion, Delivery, Dispatched, Forward, Orphan, Paused, Port,
+    PortFailure, Ports, PresentedToken, Refused, ResponseReply, Ruling, Target, TokenFacts,
 };
 
 use crate::config::{ConfigViolation, StreamSettings, audit_stream_settings};
@@ -57,16 +59,40 @@ impl EnvoyImmediateResponse {
     }
 }
 
+/// Cryptographic RFC 8693 binding parameters required for Gate 7 token exchange
+/// on unmodified Envoy (`MODE-086`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExchangeBinding {
+    /// Target backend canonical audience URI (`aud`).
+    pub audience: ResourceUri,
+    /// Sender-constrained key thumbprint (`cnf.x5t#S256` / `jkt`) of the
+    /// forwarding Envoy egress identity.
+    pub sender_cnf_thumbprint: Sha256Digest,
+    /// Remaining hop budget carried from the verified parent token.
+    pub hops_left: u8,
+}
+
 /// Request handed to the Gate 7 Token Service exchange on plain Envoy
-/// (`MODE-086`).
+/// (`MODE-086`), carrying full RFC 8693 binding fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenExchangeRequest<'a> {
     /// Operation opened by the Engine.
     pub operation: &'a OperationId,
     /// Target resolved by the Engine.
     pub target: &'a Target,
-    /// Verified caller token facts, if any.
+    /// Canonical target audience URI (`aud`).
+    pub audience: &'a ResourceUri,
+    /// Verified caller identity from Gate 1, if any.
+    pub caller: Option<&'a Caller>,
+    /// Caller's presented subject token from Gate 1/2, if any.
+    pub subject_token: Option<PresentedToken<'a>>,
+    /// Verified caller token facts (`txn` + `subject`), if any.
     pub token: Option<&'a TokenFacts>,
+    /// Sender-constrained confirmation thumbprint (`cnf.x5t#S256` / `jkt`) to
+    /// bind into the exchanged backend credential.
+    pub sender_cnf_thumbprint: &'a Sha256Digest,
+    /// Remaining hop budget from the parent token.
+    pub hops_left: u8,
     /// Trace identifier of the call.
     pub trace_id: &'a TraceId,
 }
@@ -80,6 +106,38 @@ pub struct TokenExchangeRequest<'a> {
 pub trait TokenExchangePort {
     /// Exchanges for a short-lived backend credential bound to `request`.
     fn exchange(&mut self, request: &TokenExchangeRequest<'_>) -> Port<ExchangedCredential>;
+}
+
+/// Unified Gate 7 token-exchange refusal carrying the exact [`Refusal`] used on
+/// BOTH the wire [`EnvoyImmediateResponse`] and audit receipts, alongside the
+/// `tatarus-pep` `Outcome::NotSent` cleanup debt.
+#[derive(Debug)]
+pub struct TokenExchangeRefusal {
+    /// Authoritative refusal matching the wire response byte-for-byte.
+    refusal: Refusal,
+    /// Clean `NotSent` outcome recorded for the closed Gate 7 operation.
+    outcome: Outcome,
+    /// Optional settlement/reservation debt extracted from `tatarus-pep`.
+    debt: Option<Orphan>,
+}
+
+impl TokenExchangeRefusal {
+    /// Authoritative refusal reason & stage for audit receipts and metrics.
+    #[must_use]
+    pub const fn refusal(&self) -> &Refusal {
+        &self.refusal
+    }
+
+    /// Operation outcome (`Outcome::NotSent`).
+    #[must_use]
+    pub const fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    /// Takes the underlying `tatarus-pep` cleanup debt exactly once.
+    pub fn take_debt(&mut self) -> Option<Orphan> {
+        self.debt.take()
+    }
 }
 
 /// Result of running Envoy `ext_authz` (Gates 1–3, `MODE-075`).
@@ -201,12 +259,23 @@ pub enum ExtProcRequestOutcome<P> {
         /// Underlying `tatarus-pep` pause carrying ticket and debt.
         paused: Paused,
     },
-    /// Refused by the Engine, second-look revocation, or Gate 7 token exchange.
+    /// Refused by the Engine or second-look revocation (`response.refusal`
+    /// equals `refused.refusal()`).
     Deny {
         /// Immediate HTTP response to Envoy.
         response: EnvoyImmediateResponse,
         /// Underlying `tatarus-pep` refusal holding reservation/operation debt.
         refused: Refused,
+    },
+    /// Refused at Gate 7 token exchange (Token Service outage, timeout,
+    /// malformed reply, or mismatched `(aud, txn, cnf)` binding): `response`
+    /// and `exchange_refusal.refusal()` carry the exact same refusal reason,
+    /// ZERO credentials are injected, and the operation is closed `NotSent`.
+    TokenExchangeFailed {
+        /// Immediate HTTP response to Envoy (`503` or `403`).
+        response: EnvoyImmediateResponse,
+        /// Unified audit/receipt refusal and `tatarus-pep` `NotSent` cleanup debt.
+        exchange_refusal: TokenExchangeRefusal,
     },
     /// Rejected by `ext_proc` per-stream self-audit (`MODE-084`): ZERO
     /// credentials injected, Token Service never called, Gate 3 reservation
@@ -221,24 +290,46 @@ pub enum ExtProcRequestOutcome<P> {
     },
 }
 
+fn close_exchange_failure<P>(
+    forward: Forward<P>,
+    reason: Reason,
+    trace_id: TraceId,
+) -> ExtProcRequestOutcome<P> {
+    let (_unsent_payload, dispatched) = forward.dispatch();
+    let mut pep_refused = dispatched.not_sent();
+    let outcome = pep_refused.outcome().unwrap_or(Outcome::NotSent);
+    let debt = pep_refused.take_debt();
+    let refusal = Refusal::new(reason, Stage::Dispatch).with_trace(trace_id);
+    let response = EnvoyImmediateResponse::from_refusal(refusal.clone());
+    ExtProcRequestOutcome::TokenExchangeFailed {
+        response,
+        exchange_refusal: TokenExchangeRefusal {
+            refusal,
+            outcome,
+            debt,
+        },
+    }
+}
+
 /// Runs Envoy `ext_proc` request processing (per-stream self-audit + Gates
 /// 4–7 + Gate 7 token exchange) (`MODE-076`, `MODE-084`, `MODE-086..088`).
 ///
-/// * If [`audit_stream_settings`] finds ANY violation (forbidden body mode,
-///   observability mode, `failure_mode_allow`, default 200 ms timeout, missing
-///   inbound `Authorization` strip or per-route bypass), returns
+/// * If [`audit_stream_settings`] finds ANY violation, returns
 ///   [`ExtProcRequestOutcome::MisconfiguredStream`] immediately: neither the
 ///   Engine nor the Token Service is invoked, ZERO credentials are injected,
 ///   and the Gate 3 reservation is released cleanly.
 /// * Otherwise drives `Admitted::engine` -> `Cleared::revocation` ->
-///   `TokenExchangePort::exchange`. If token exchange fails, `Forward` is
-///   cleanly closed as `NotSent` (releasing the reservation and closing the
-///   Engine operation), returning `503` `DependencyUnavailable` (on outage /
-///   deadline) or `403` `PolicyError` (on malformed credential).
+///   `TokenExchangePort::exchange`. Verifies that the returned
+///   [`ExchangedCredential`] matches `(binding.audience, token.txn,
+///   binding.sender_cnf_thumbprint)` before injecting `Authorization`.
+/// * If token exchange fails or returns a misbound credential, `Forward` is
+///   cleanly closed as `NotSent` and [`ExtProcRequestOutcome::TokenExchangeFailed`]
+///   carries one unified refusal for both the wire response and audit receipt.
 pub fn process_ext_proc_request<P, D, T>(
     call: &Call<'_>,
     admitted: Admitted<'_>,
     stream_settings: &StreamSettings,
+    binding: &ExchangeBinding,
     ports: &mut D,
     token_exchange: &mut T,
 ) -> ExtProcRequestOutcome<P>
@@ -292,16 +383,29 @@ where
     };
 
     // MODE-086..088: Envoy has no token-exchange client, so ext_proc exchanges
-    // for a short-lived backend credential here and injects it via
+    // for a short-lived backend credential here and verifies its exact
+    // `(audience, txn, cnf_thumbprint)` bindings before injecting it via
     // HeaderMutation (after inbound Authorization was stripped by Envoy).
     let exchange_req = TokenExchangeRequest {
         operation: forward.operation(),
         target: forward.target(),
+        audience: &binding.audience,
+        caller: call.caller.as_ref(),
+        subject_token: call.token,
         token: token_facts.as_ref(),
+        sender_cnf_thumbprint: &binding.sender_cnf_thumbprint,
+        hops_left: binding.hops_left,
         trace_id: &call.trace_id,
     };
     match token_exchange.exchange(&exchange_req) {
         Ok(cred) => {
+            let expected_txn = token_facts.as_ref().map(|t| &t.txn);
+            if cred.bound_audience() != &binding.audience
+                || cred.bound_txn() != expected_txn
+                || cred.bound_cnf_thumbprint() != &binding.sender_cnf_thumbprint
+            {
+                return close_exchange_failure(forward, Reason::PolicyError, call.trace_id.clone());
+            }
             let mut header_mutation = HeaderMutation::strip_untrusted();
             header_mutation.set_authorization(&cred);
             let _ =
@@ -312,22 +416,13 @@ where
             })
         }
         Err(failure) => {
-            // Never forward without a valid exchanged credential. Cleanly close
-            // the Forward as NotSent so budget reservation is released and the
-            // open Engine operation is closed without leaking an orphan.
-            let (_unsent_payload, dispatched) = forward.dispatch();
-            let refused = dispatched.not_sent();
             let reason = match failure {
                 PortFailure::Unavailable | PortFailure::DeadlineExceeded => {
                     Reason::DependencyUnavailable
                 }
                 PortFailure::Malformed => Reason::PolicyError,
             };
-            let refusal = Refusal::new(reason, Stage::Dispatch).with_trace(call.trace_id.clone());
-            ExtProcRequestOutcome::Deny {
-                response: EnvoyImmediateResponse::from_refusal(refusal),
-                refused,
-            }
+            close_exchange_failure(forward, reason, call.trace_id.clone())
         }
     }
 }
@@ -368,6 +463,7 @@ pub fn process_ext_proc_response<R>(
 pub fn run_envoy_request_path<P, D, T>(
     call: &Call<'_>,
     stream_settings: &StreamSettings,
+    binding: &ExchangeBinding,
     ports: &mut D,
     token_exchange: &mut T,
 ) -> ExtProcRequestOutcome<P>
@@ -382,6 +478,13 @@ where
         ExtAuthzOutcome::Allow {
             admitted,
             header_mutation: _,
-        } => process_ext_proc_request(call, admitted, stream_settings, ports, token_exchange),
+        } => process_ext_proc_request(
+            call,
+            admitted,
+            stream_settings,
+            binding,
+            ports,
+            token_exchange,
+        ),
     }
 }
