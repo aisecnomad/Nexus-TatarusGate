@@ -925,41 +925,67 @@ fn scan_pii(text: &str) -> Vec<DetectorSpan> {
         let b = bytes.get(i).copied().unwrap_or(0);
         if b.is_ascii_digit() {
             let start = i;
-            let mut digits = Vec::with_capacity(20);
+            let mut digits = Vec::with_capacity(21);
             let mut j = i;
             let mut last_digit_end = i;
-            while j < bytes.len() && digits.len() <= 20 {
-                let c = bytes.get(j).copied().unwrap_or(0);
-                if c.is_ascii_digit() {
-                    digits.push(c.saturating_sub(b'0'));
-                    last_digit_end = j.saturating_add(1);
-                    j = j.saturating_add(1);
-                } else if matches!(c, b' ' | b'-') {
-                    j = j.saturating_add(1);
-                } else {
-                    break;
-                }
-            }
+            let mut first_sep: Option<u8> = None;
+            let mut best_ws_match: Option<usize> = None;
             let left_boundary = start == 0
                 || !bytes
                     .get(start.saturating_sub(1))
                     .copied()
                     .unwrap_or(0)
                     .is_ascii_alphanumeric();
+            while j < bytes.len() && digits.len() <= 20 {
+                let c = bytes.get(j).copied().unwrap_or(0);
+                if c.is_ascii_digit() {
+                    digits.push(c.saturating_sub(b'0'));
+                    last_digit_end = j.saturating_add(1);
+                    j = j.saturating_add(1);
+                } else if matches!(c, b' ' | b'-')
+                    && bytes
+                        .get(j.saturating_add(1))
+                        .is_some_and(u8::is_ascii_digit)
+                {
+                    let sep_switched = first_sep.is_some_and(|prev| prev != c);
+                    if first_sep.is_none() {
+                        first_sep = Some(c);
+                    }
+                    if left_boundary
+                        && (c == b' ' || sep_switched)
+                        && (13..=19).contains(&digits.len())
+                        && luhn_valid(&digits)
+                    {
+                        best_ws_match = Some(last_digit_end);
+                    }
+                    j = j.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
             let right_boundary = last_digit_end >= bytes.len()
                 || !bytes
                     .get(last_digit_end)
                     .copied()
                     .unwrap_or(0)
                     .is_ascii_alphanumeric();
+            let mut first_run_end = start;
+            while bytes.get(first_run_end).is_some_and(u8::is_ascii_digit) {
+                first_run_end = first_run_end.saturating_add(1);
+            }
             if left_boundary
                 && right_boundary
                 && (13..=19).contains(&digits.len())
                 && luhn_valid(&digits)
             {
                 hits.push(("local:pii-payment-card-luhn", (start, last_digit_end)));
+                i = last_digit_end.max(i.saturating_add(1));
+            } else if let Some(ws_end) = best_ws_match {
+                hits.push(("local:pii-payment-card-luhn", (start, ws_end)));
+                i = ws_end.max(i.saturating_add(1));
+            } else {
+                i = first_run_end.max(i.saturating_add(1));
             }
-            i = last_digit_end.max(i.saturating_add(1));
         } else {
             i = i.saturating_add(1);
         }
@@ -1467,5 +1493,52 @@ mod tests {
             enabled_cfg.authorize_extension(&ext, &matrix, &mnpi),
             Err(FastPathError::CloudDomainDenied(_))
         ));
+    }
+
+    #[test]
+    fn luhn_detector_catches_cards_preceded_or_suffixed_by_tokens_in_linear_time() {
+        for sample in [
+            "Invoice 2026 - 4111-1111-1111-1111",
+            "Invoice 2026  4111-1111-1111-1111",
+            "Order 1 4111 1111 1111 1111",
+            "Ref 123456 4111-1111-1111-1111",
+            "4111-1111-1111-1111 123",
+            "4111 1111 1111 1111 123",
+            "4111-1111-1111-1111 2026",
+            "4111-1111-1111-1111 - 2026",
+            "4111 1111 1111 1111-2026",
+        ] {
+            let hits = detect_pii(sample);
+            assert!(
+                hits.iter()
+                    .any(|(id, _)| *id == "local:pii-payment-card-luhn"),
+                "missed Luhn card in {sample:?}"
+            );
+        }
+
+        // Multiple Luhn cards separated by suffix tokens are still individually flagged.
+        let dual_hits = detect_pii("4111-1111-1111-1111 2026 4111-1111-1111-1111");
+        assert_eq!(
+            dual_hits
+                .iter()
+                .filter(|(id, _)| *id == "local:pii-payment-card-luhn")
+                .count(),
+            2
+        );
+
+        // Long non-card hyphenated tracking IDs (>19 digits total) must not match.
+        assert!(
+            !detect_pii("tracking 4111-1111-1111-1111-9998")
+                .iter()
+                .any(|(id, _)| *id == "local:pii-payment-card-luhn")
+        );
+
+        // Adversarial alternating short-digit flood remains linear time.
+        let flood = "1 ".repeat(25_000);
+        assert!(
+            !detect_pii(&flood)
+                .iter()
+                .any(|(id, _)| *id == "local:pii-payment-card-luhn")
+        );
     }
 }
