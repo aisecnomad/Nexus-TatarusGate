@@ -89,7 +89,16 @@ components:
   fast-path: { level: none }
   deep-path: { level: none }
   approval-broker: { level: none }
-  vault: { level: none }
+  vault:
+    level: library
+    crates: [tatarus-vault]
+    note: >-
+      External vault adapter port (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager,
+      Azure Key Vault) and egress credential broker enforcing delegation-token/call-handle proof,
+      zero agent credential exposure (Zeroize, Debug redaction, direct-agent-read refusal,
+      response scrubbing), short-lived credential ceilings, 250 ms deadline, 503 tool outage, and
+      single 60 s model-route outage lease. Live external vault HTTP/SDK adapters and Phase 4
+      native Token Vault storage are separate.
   relationship-store: { level: none }
   policy-advisor: { level: none }
   pap: { level: none }

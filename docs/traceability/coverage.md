@@ -15,39 +15,39 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 
 | Class | Requirements | Security-critical |
 | --- | ---: | ---: |
-| names a component with no code on any branch | 2,290 | 1,442 |
+| names a component with no code on any branch | 2,223 | 1,385 |
 | every component has code, but at least one only on another branch | 23 | 19 |
-| every component has code on this branch, at least one only as primitives | 1,516 | 1,251 |
-| every component has a library on this branch | 60 | 45 |
+| every component has code on this branch, at least one only as primitives | 1,557 | 1,286 |
+| every component has a library on this branch | 86 | 67 |
 | **All** | **3,889** | **2,757** |
 
 ## By section
 
 | Section | Prefix | Total | No code anywhere | Other branch | Primitives | Library |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 90 | 0 | 64 | 0 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 156 | 0 | 105 | 5 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 88 | 0 | 65 | 1 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 149 | 0 | 109 | 8 |
 | Enforcement modes | MODE | 182 | 168 | 0 | 14 | 0 |
-| Request lifecycle | LIFE | 236 | 75 | 0 | 161 | 0 |
-| Identity and trust | IDN | 152 | 56 | 0 | 94 | 2 |
+| Request lifecycle | LIFE | 236 | 71 | 0 | 165 | 0 |
+| Identity and trust | IDN | 152 | 33 | 0 | 104 | 15 |
 | Delegation | DEL | 124 | 28 | 0 | 94 | 2 |
 | Authorization and policy | POL | 142 | 72 | 0 | 68 | 2 |
-| Human approval | APR | 129 | 40 | 0 | 88 | 1 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 65 | 0 | 136 | 8 |
+| Human approval | APR | 129 | 37 | 0 | 90 | 2 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 61 | 0 | 140 | 8 |
 | Inspection | INS | 248 | 136 | 0 | 111 | 1 |
-| Data protection | DAT | 172 | 106 | 1 | 61 | 4 |
-| Persistent memory | MEM | 144 | 131 | 0 | 2 | 11 |
-| Sandboxed execution | SBX | 84 | 50 | 0 | 29 | 5 |
-| Supply chain and closed-loop governance | SUP | 138 | 114 | 2 | 18 | 4 |
-| Revocation and kill switch | REV | 151 | 63 | 0 | 88 | 0 |
-| Key management | KEY | 146 | 83 | 1 | 56 | 6 |
-| Threat model | THR | 218 | 112 | 0 | 103 | 3 |
-| Observability and audit | OBS | 171 | 62 | 2 | 106 | 1 |
-| Deployment, availability and performance | DEP | 310 | 240 | 1 | 66 | 3 |
+| Data protection | DAT | 172 | 103 | 1 | 62 | 6 |
+| Persistent memory | MEM | 144 | 130 | 0 | 3 | 11 |
+| Sandboxed execution | SBX | 84 | 49 | 0 | 30 | 5 |
+| Supply chain and closed-loop governance | SUP | 138 | 113 | 2 | 19 | 4 |
+| Revocation and kill switch | REV | 151 | 61 | 0 | 90 | 0 |
+| Key management | KEY | 146 | 81 | 1 | 58 | 6 |
+| Threat model | THR | 218 | 107 | 0 | 106 | 5 |
+| Observability and audit | OBS | 171 | 61 | 2 | 107 | 1 |
+| Deployment, availability and performance | DEP | 310 | 235 | 1 | 70 | 4 |
 | Operations | OPS | 122 | 104 | 0 | 18 | 0 |
 | Build and release integrity | REL | 99 | 92 | 3 | 4 | 0 |
 | Compliance and certification posture | CMP | 121 | 104 | 13 | 4 | 0 |
-| Roadmap | RMP | 171 | 143 | 0 | 26 | 2 |
+| Roadmap | RMP | 171 | 140 | 0 | 26 | 5 |
 
 ## By component
 
@@ -55,6 +55,7 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | --- | --- | --- | --- | ---: |
 | `registry` | library | `tatarus-registry` | `claude/zealous-bardeen-biriqv`: `tatarus-pin` | 398 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
+| `vault` | library | `tatarus-vault` | none | 113 |
 | `receipt-wal` | library | `tatarus-wal` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
 | `engine` | primitives | `tatarus-core`, `tatarus-canon`, `tatarus-schema`, `tatarus-mcp`, `tatarus-policy` | `claude/zealous-bardeen-biriqv`: `tatarus-engine`, `tatarus-dataflow`, `tatarus-pin`, `tatarus-policy` | 1,489 |
 | `pep` | primitives | `tatarus-mcp`, `tatarus-net`, `tatarus-schema` | none | 948 |
@@ -74,7 +75,6 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | `pap` | none | none | none | 161 |
 | `deep-path` | none | none | none | 143 |
 | `hook-daemon` | none | none | none | 142 |
-| `vault` | none | none | none | 113 |
 | `sidecar` | none | none | none | 95 |
 | `sandbox` | none | none | none | 87 |
 | `approval-broker` | none | none | none | 86 |
