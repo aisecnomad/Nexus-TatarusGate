@@ -2238,6 +2238,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-edge-auth"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-exchange-proof"
 version = "0.1.0"
 dependencies = [
@@ -2249,6 +2262,38 @@ dependencies = [
  "tatarus-crypto",
  "tatarus-devpki",
  "tatarus-net",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-idp-events"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "proptest",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-revocation-state",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-idp-session"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-idp-events",
+ "tatarus-revocation-state",
  "tempfile",
  "thiserror",
 ]

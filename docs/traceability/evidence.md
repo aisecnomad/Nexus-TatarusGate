@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 83 of 3,889 requirements have an entry (72 of 2,757 security-critical): 1 full and 82 partial, over 143 named tests.
+Branch `claude/confident-mayer-zdjd86`. 108 of 3,889 requirements have an entry (97 of 2,757 security-critical): 1 full and 107 partial, over 247 named tests.
 
 ## By section
 
@@ -19,8 +19,8 @@ Branch `claude/confident-mayer-zdjd86`. 83 of 3,889 requirements have an entry (
 | Guarantees, architecture principles and product capabilities | PRIN | 154 | 0 | 2 |
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 2 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
-| Request lifecycle | LIFE | 236 | 0 | 15 |
-| Identity and trust | IDN | 152 | 0 | 0 |
+| Request lifecycle | LIFE | 236 | 0 | 17 |
+| Identity and trust | IDN | 152 | 0 | 17 |
 | Delegation | DEL | 124 | 0 | 5 |
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
@@ -30,7 +30,7 @@ Branch `claude/confident-mayer-zdjd86`. 83 of 3,889 requirements have an entry (
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
 | Supply chain and closed-loop governance | SUP | 138 | 0 | 2 |
-| Revocation and kill switch | REV | 151 | 0 | 0 |
+| Revocation and kill switch | REV | 151 | 0 | 6 |
 | Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
 | Observability and audit | OBS | 171 | 0 | 24 |
@@ -125,6 +125,23 @@ Tests:
 - `tatarus-pep::fail_closed::the_ladder_rows_read_as_the_specification_words_them`
 - `tatarus-pep::fail_closed::a_stale_copy_refuses_what_the_ladder_refuses_as_an_outage`
 
+### LIFE-014: Gate 1 validates a DPoP proof when one is offered
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The register's test, at library level: a DPoP-bound token with a valid proof is admitted; a proof signed by another key, and one made for another method and URL, get 401. Each RFC 9449 section 4.3 check refuses on its own: a key that is not the signer's, an algorithm other than the key's, none, crit, a private or RSA or symmetric jwk, a missing or other typ, another method (case-sensitive), another endpoint after RFC 3986 normalisation (query and fragment ignored), an iat more than 60 s either way, a missing or other ath, and missing or ill-typed claims.
+
+**Does not show.** No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::life_014_gate_1_validates_an_offered_dpop_proof`
+- `tatarus-edge-auth::suite::gate::the_proof_must_fit_this_request`
+- `tatarus-edge-auth::suite::proofs::the_signature_is_under_the_proofs_own_key_and_its_algorithm`
+- `tatarus-edge-auth::suite::proofs::the_proof_is_for_this_method_and_this_endpoint`
+- `tatarus-edge-auth::suite::proofs::the_proof_is_recent_and_bound_to_the_token_presented`
+- `tatarus-edge-auth::suite::proofs::the_header_carries_a_public_key_and_the_type`
+- `tatarus-edge-auth::suite::proofs::the_claims_are_present_once_with_their_types`
+
 ### LIFE-017: A gate 1 failure refuses the connection or returns 401
 
 Partial; security-critical; components at level primitives.
@@ -136,6 +153,18 @@ Partial; security-critical; components at level primitives.
 Tests:
 - `tatarus-pep::fail_closed::a_call_with_no_proved_caller_is_refused_before_anything_is_asked`
 - `tatarus-core::reason_statuses::each_reason_is_answered_as_the_table_says`
+
+### LIFE-018: Gate 2 checks that the token type is at+jwt
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** For a user's access token at the edge: an otherwise valid token typed JWT, and an ID token from the same issuer and keys, are refused with 401; the same claims typed at+jwt pass. typ is read from the authenticated header, in any case, with or without the application/ prefix; JWT, secevent+jwt, dpop+jwt, a suffix, an empty or missing typ are refused, and a typ that is not a string is a malformed header.
+
+**Does not show.** Gate 2 at the other hops (the delegation tokens the Token Service mints) is not checked here. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::life_018_gate_2_accepts_only_at_jwt`
+- `tatarus-edge-auth::suite::access::only_a_token_typed_at_jwt_is_an_access_token`
 
 ### LIFE-027: A gate 2 failure returns 401
 
@@ -354,6 +383,276 @@ Tests:
 - `tatarus-core::lib::refusal::tests::wire_form_has_no_free_text`
 - `tatarus-pep::fail_closed::only_what_fits_the_reason_survives_from_an_engine_refusal`
 
+### IDN-017: The edge accepts DPoP when a client offers it
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** On a route without requireDpop, a DPoP-bound token with a valid proof (ES256 or Ed25519 key) is admitted with the key's thumbprint as its binding, and the session records DPoP: a later bearer request of the session is refused. A proof outside its window is refused with 401. Two DPoP headers, a DPoP scheme without a proof, a proof sent with the Bearer scheme and a proof that is not a compact JWS are each refused, and none of them uses up the proof.
+
+**Does not show.** The session records that DPoP was used, not the key (ADR 0025 decision 5): each token is held to its key through cnf.jkt. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_017_the_edge_accepts_dpop_when_offered`
+- `tatarus-edge-auth::suite::gate::a_bound_token_with_a_proof_from_its_key_is_admitted`
+- `tatarus-edge-auth::suite::gate::the_headers_must_be_one_credential_and_at_most_one_proof`
+
+### IDN-018: A session that has used DPoP is held to that key and cannot fall back to bearer
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The register's test: after a session presents a proof from key K, its token without a proof and with a proof from K2 are both refused, and a fresh proof from K is accepted. Another token of the same session, not bound, is refused as a bearer token for the configured hold after the last DPoP request (24 hours by default, to the millisecond) and admitted after it. The session is iss and sid, else iss, sub and client_id, and the user and client are held with it, so a token that names its session differently or not at all is held too; other users and other issuers are not held. A hold only lengthens, and a full store refuses rather than forgets.
+
+**Does not show.** A second token of the same session that its issuer bound to another key is admitted with a proof from that key: ADR 0025 decision 5 reads 'held to that key' as the token's key, which the maintainer should confirm. The hold is per process. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_018_a_dpop_session_cannot_fall_back_to_bearer`
+- `tatarus-edge-auth::suite::gate::a_session_that_used_dpop_cannot_fall_back_to_a_bearer_token`
+- `tatarus-edge-auth::suite::gate::a_bound_token_cannot_be_used_as_a_bearer_token_or_with_another_key`
+- `tatarus-edge-auth::suite::gate::without_sid_the_session_is_the_subject_and_the_client`
+- `tatarus-edge-auth::suite::gate::a_second_client_instance_with_its_own_key_is_not_locked_out`
+- `tatarus-edge-auth::suite::gate::a_configured_session_hold_is_used`
+- `tatarus-edge-auth::suite::review::r3_the_hold_cannot_be_stepped_around_by_the_sid`
+- `tatarus-edge-auth::lib::state::tests::a_session_hold_lengthens_expires_and_is_bounded`
+
+### IDN-019: A route can require DPoP through requireDpop
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** A route with requireDpop refuses a bearer request from a new session with 401 invalid_token and only the DPoP challenge; the same request on the route without the setting is admitted; a bound token with a valid proof is admitted on the route that requires it.
+
+**Does not show.** The type, default and refusal are chosen by ADR 0025 (IDN-Q4). The policy plane that would set requireDpop on a route (the pap component) is not built. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_019_a_route_can_require_dpop`
+- `tatarus-edge-auth::suite::gate::a_route_that_requires_dpop_refuses_a_bearer_token`
+- `tatarus-edge-auth::suite::challenges::when_only_dpop_can_succeed_only_the_dpop_challenge_is_sent`
+
+### IDN-020: A route can require a recent sign-in through maxAuthAge
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** On a route with maxAuthAge, a token whose auth_time is older than the limit, or that has none, is refused with RFC 9470's 401 insufficient_user_authentication and max_age; one within the limit is served, to the second. A refused DPoP request does not use its proof.
+
+**Does not show.** The unit, bounds and refusal are chosen by ADR 0025 (IDN-Q4). The policy plane that would set maxAuthAge is not built. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_020_a_route_can_require_a_recent_sign_in`
+- `tatarus-edge-auth::suite::gate::max_auth_age_asks_for_a_recent_sign_in`
+- `tatarus-edge-auth::suite::challenges::a_stale_sign_in_gets_a_step_up_challenge_with_max_age`
+
+### IDN-041: Where TLS ends early, tokens are bound to a DPoP key
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** At the edge, a token bound to a DPoP key is refused without a proof and with a proof from another key, and admitted with a proof from the bound key. A token bound some other way (a certificate thumbprint, a JWK, two methods) is refused rather than taken as unbound, and the DPoP scheme with an unbound token is refused.
+
+**Does not show.** The Token Service side (binding the tokens it mints to a DPoP key where TLS ends early) is not here, and no TLS terminator is in front of the test. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_041_a_token_bound_to_a_dpop_key_needs_that_key`
+- `tatarus-edge-auth::suite::gate::a_bound_token_cannot_be_used_as_a_bearer_token_or_with_another_key`
+- `tatarus-edge-auth::suite::gate::the_dpop_scheme_needs_a_bound_token`
+- `tatarus-edge-auth::suite::access::a_binding_is_one_dpop_thumbprint_or_the_token_is_refused`
+
+### IDN-043: The edge checks DPoP proofs against a replay cache
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The identical proof sent again is refused with 401, through the end of its 60 s window; past it, its age refuses it first. Over random orders of up to five uses within the window, a proof is admitted exactly once. After a rebuild, a proof the lost cache could have accepted, even one dated ahead, is refused. One key cannot take more than its share of the cache (429 beyond it) while other keys are admitted. A cache that cannot answer, or is full of live proofs, gets 503 with Retry-After and admits nothing; a full cache sweeps at most once a second. A request refused for any other reason leaves the cache and the session store empty.
+
+**Does not show.** The cache is per process: the shared cache of the state-store component (Valkey in the specification) is not built, so a proof replayed at another replica is not seen. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_043_the_edge_refuses_a_proof_it_has_seen`
+- `tatarus-edge-auth::suite::gate::a_proof_is_used_once`
+- `tatarus-edge-auth::suite::gate::a_proof_made_before_the_replay_memory_began_is_refused`
+- `tatarus-edge-auth::suite::gate::a_store_that_cannot_answer_admits_nothing`
+- `tatarus-edge-auth::suite::gate::a_full_store_refuses_rather_than_forgets`
+- `tatarus-edge-auth::suite::gate::refused_requests_write_nothing`
+- `tatarus-edge-auth::suite::properties::a_proof_is_admitted_exactly_once`
+- `tatarus-edge-auth::lib::state::tests::a_proof_is_new_once_per_key_and_jti_until_its_window_closes`
+- `tatarus-edge-auth::lib::state::tests::a_proof_acceptable_before_the_memory_began_is_refused`
+- `tatarus-edge-auth::lib::state::tests::a_full_replay_store_sweeps_then_refuses`
+- `tatarus-edge-auth::lib::state::tests::a_full_store_sweeps_at_most_once_a_second`
+- `tatarus-edge-auth::lib::state::tests::one_key_cannot_take_more_than_its_share`
+- `tatarus-edge-auth::suite::review::r1_a_proof_the_lost_store_could_have_seen_is_refused_after_a_rebuild`
+- `tatarus-edge-auth::suite::review::r2_one_client_cannot_exhaust_the_replay_store`
+
+### IDN-099: TatarusGate is an OAuth 2.1 resource server for every MCP endpoint it exposes
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** For three endpoints, each with and without requireDpop, a request with no token, an expired token and a token signed by an unpinned key is refused with 401 and a WWW-Authenticate challenge naming the metadata document. No byte of a valid token can be changed without its refusal (512 random changes), and the time checks match a model of RFC 9068 over 512 random iat, exp, nbf and clock values.
+
+**Does not show.** No MCP endpoint is exposed by a running gateway on this branch. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_099_every_endpoint_is_an_oauth_resource_server`
+- `tatarus-edge-auth::suite::challenges::no_credentials_get_both_challenges_without_an_error`
+- `tatarus-edge-auth::suite::challenges::a_bad_bearer_token_is_invalid_token_on_the_bearer_challenge`
+- `tatarus-edge-auth::suite::access::expiry_and_issue_times_hold_within_the_leeway`
+- `tatarus-edge-auth::suite::access::the_algorithm_is_the_pinned_keys_and_the_signature_must_verify`
+- `tatarus-edge-auth::suite::properties::an_altered_token_is_never_admitted`
+- `tatarus-edge-auth::suite::properties::time_checks_follow_the_model`
+
+### IDN-100: Protected resource metadata (RFC 9728) is published with a resource value fixed in configuration
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The RFC 9728 document is built from configuration alone (the function takes no request), so no Host header can change it: its resource is the configured value, byte for byte, and its URL is the well-known path inserted before the resource's path. The resource must be configured in RFC 3986 normal form, or without the path when it has none.
+
+**Does not show.** No HTTP endpoint serves the document, so the register's two-Host-header test is shown by construction, not with two requests. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_100_the_metadata_resource_is_fixed_by_configuration`
+- `tatarus-edge-auth::suite::metadata::the_document_is_made_from_configuration_alone`
+- `tatarus-edge-auth::suite::metadata::the_document_is_the_same_bytes_every_time`
+- `tatarus-edge-auth::suite::challenges::the_metadata_url_follows_rfc_9728`
+- `tatarus-edge-auth::suite::configuration::the_resource_is_an_https_uri_in_normal_form`
+- `tatarus-edge-auth::lib::metadata::tests::the_well_known_path_goes_between_the_host_and_the_path`
+- `tatarus-edge-auth::suite::review::r5_a_resource_without_a_path_is_configured_as_written`
+
+### IDN-101: The gateway requires the resource parameter (RFC 8707)
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A token whose audience is the issuer, the client or another resource is refused with 401; one for the gateway's resource is admitted. aud must hold exactly one value, equal to the configured resource as an exact string: two values, an empty list, a trailing slash, another case or an explicit default port are refused.
+
+**Does not show.** No identity provider issued the tokens: the tests sign them as one would. An issuer that cannot put the resource in aud (Entra, IDN-Q13) is not accepted, and the question stays open. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no request crosses a network.
+
+Tests:
+- `tatarus-edge-auth::suite::register::idn_101_the_token_must_name_this_resource`
+- `tatarus-edge-auth::suite::access::the_audience_is_this_resource_alone`
+
+### IDN-143: Three independent signals end a user's trees: a pushed event, a poll and expiry
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Each of the three signals ends a user's trees without operator action, at library level. A pushed event writes the user to the Phase 0 journal and a gateway replica refuses the user. With introspection, the check after the provider answers inactive ends the session's live trees. With neither signal, or when checks fail, no renewal is allowed past the expiry of the last edge access token. Over 512 random histories of answers, edge tokens and time, no ceiling is later than the later of the last edge token's expiry and the last active answer plus one interval and the timeout, a failed check never extends it, and an ended session refuses for good.
+
+**Does not show.** The identity-provider termination test of the exit gate is not run: there is no Token Service on main to apply the ceiling to real renewals, no fixture provider over the network, and no timing. With push only, the poll and the expiry rule set no bound, as the specification words it.
+
+Tests:
+- `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
+- `tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees`
+- `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
+- `tatarus-idp-session::suite::signals::idn_150_a_failing_check_is_never_proof_and_the_refusal_names_it`
+- `tatarus-idp-session::suite::properties::no_renewal_outlives_the_last_proof_of_life`
+
+### IDN-144: Phase 1 ships the authenticated endpoint POST /v1/revocations/idp-events
+
+Partial; security-critical; components at level library.
+
+**Shows.** The receiver's handler answers `POST /v1/revocations/idp-events`. A body that is not a security event token signed by a key pinned for its issuer is refused and nothing is written: the table of cases covers an empty or non-canonical body, an issuer nobody pinned, an issuer with two keys and no kid, a token signed by an unpinned key under a pinned kid, one bit of the signature flipped, an ES256 signature for an issuer that pins RS256, a header naming ES384, none, HS256 or RS512, and a key of one issuer signing for another. A kid the issuer has not pinned is deferred with 503 and nothing is written, and an Ed25519 key placed in the ES256 variant is refused at load. Each case asserts the refusal, that the revocation sink received nothing, that the Token Service's resolver was never asked, and that the replay store kept nothing. 512 random byte strings and every single-character change of an ES256 and an RS256 token (over 1,000 each) are refused with nothing written. A forged token carrying a jti the real issuer later uses does not block the real token. The same event signed by the pinned key is answered 202 and written.
+
+**Does not show.** "Authenticated" is read as signed by a key pinned for the issuer (ADR 0023); no transport credential (mutual TLS or a bearer token) is checked, which the ADR leaves to the deployment. No service hosts the handler and no TLS listener exists: the tests call the handler with in-memory requests. No real identity provider is used.
+
+Tests:
+- `tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing`
+- `tatarus-idp-events::suite::refusals::a_body_that_is_not_utf8_is_not_compact`
+- `tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object`
+- `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
+- `tatarus-idp-events::suite::isolation::a_key_of_one_issuer_cannot_sign_for_another`
+- `tatarus-idp-events::suite::configuration::an_ed25519_key_placed_in_the_es256_variant_is_refused_at_load`
+- `tatarus-idp-events::suite::replay_and_outages::a_refused_token_is_never_remembered_so_it_cannot_block_the_real_one`
+- `tatarus-idp-events::suite::properties::arbitrary_bytes_are_never_accepted`
+- `tatarus-idp-events::suite::properties::no_single_character_change_of_a_valid_token_is_accepted`
+
+### IDN-145: The endpoint accepts signed session-revocation and user-deactivation events from Entra, Okta and SCIM hooks
+
+Partial; security-critical; components at level library.
+
+**Shows.** Signed session-revocation (CAEP session-revoked) and user-deactivation events (RISC account-disabled, RISC account-purged, SCIM prov:deactivate) are accepted from an ES256 issuer shaped like Okta (two keys selected by kid, users named by a separate authorisation-server issuer) and from an RS256 issuer shaped like Entra ID (one key, no kid); each writes the user's handle in the issuer's tenant with the cause the event type maps to. A complex subject is read through its user member. An event type the issuer is not configured for, including the draft capital-letter spelling of the SCIM URN, is refused. The RS256 check agrees with vectors that Python's cryptography package wrote on its own OpenSSL: accepted 2048-, 3072- and 4096-bit keys, refused 1024- and 4104-bit keys, exponent 3, leading zeros, an even modulus, RS384 and PS256 signatures, and a header naming RS512, none or crit.
+
+**Does not show.** The tokens are this repository's, in the shape of those providers' events; none is a recorded output of Entra ID, Okta or a SCIM server, and whether Entra ID transmits security event tokens at all was not established. The event type URIs and RFC 9967's subject format were not read in their final text (ADR 0023, "Not verified"). Raw SCIM requests are refused by design, not tested against a SCIM client.
+
+Tests:
+- `tatarus-idp-events::suite::deliveries::an_es256_session_revocation_writes_the_user_in_the_issuers_tenant`
+- `tatarus-idp-events::suite::deliveries::an_rs256_account_disablement_writes_the_user_of_the_other_tenant`
+- `tatarus-idp-events::suite::deliveries::a_deletion_records_its_own_cause`
+- `tatarus-idp-events::suite::deliveries::a_scim_deactivation_is_a_disablement`
+- `tatarus-idp-events::suite::deliveries::a_complex_subject_is_read_through_its_user_member`
+- `tatarus-idp-events::suite::deliveries::both_keys_of_a_rotation_are_accepted_by_their_kid`
+- `tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing`
+- `tatarus-idp-events::suite::properties::only_configured_event_types_are_accepted`
+- `tatarus-crypto::rs256::every_token_gets_the_answer_the_vector_names`
+- `tatarus-crypto::rs256::every_refused_key_is_refused_for_its_reason`
+
+### IDN-146: The endpoint accepts security event tokens pushed over HTTP (RFC 8935)
+
+Partial; security-critical; components at level library.
+
+**Shows.** A token POSTed as application/secevent+jwt is answered 202 with an empty body once it is written. A token with a signature that does not verify is answered 400 with Content-Type application/json and the body {"err":"invalid_key","description":...}, and revokes nothing; every refusal maps to one of the RFC 8935 codes (invalid_request, invalid_key, invalid_issuer, invalid_audience, access_denied) and its body parses back to the fixed code and text, never quoting the request. Another media type, two Content-Type headers, or no Content-Type is refused; case and parameters of the media type are not. Methods other than POST are 405 with Allow: POST. A dependency outage is 503 with Retry-After: 5, and a deferred token (a kid not yet pinned) 503 with Retry-After: 300. A repeat delivery is 202 and writes nothing.
+
+**Does not show.** RFC 8935's text was not re-read in this environment (ADR 0023); the codes and status lines are from the author's reading. No transmitter's implementation was used.
+
+Tests:
+- `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
+- `tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object`
+- `tatarus-idp-events::suite::http::each_refusal_reports_its_rfc_8935_code`
+- `tatarus-idp-events::suite::http::an_outage_is_503_with_retry_after_and_no_body`
+- `tatarus-idp-events::suite::http::the_media_type_must_be_that_of_a_security_event_token`
+- `tatarus-idp-events::suite::http::only_post_on_the_path_is_a_delivery`
+- `tatarus-idp-events::suite::http::an_error_never_quotes_the_request`
+- `tatarus-idp-events::suite::http::a_deferred_token_is_503_with_its_own_retry_after`
+- `tatarus-idp-events::suite::replay_and_outages::a_repeat_is_accepted_without_a_second_write`
+
+### IDN-147: An accepted IdP event writes the sub to the revocation list at once
+
+Partial; security-critical; components at level library.
+
+**Shows.** The write comes before the answer. With the Phase 0 journal as the list, an accepted event leaves a signed user entry that is on disk when the handler returns 202: the journal is closed, reopened and verified under the authority's key, and holds exactly that entry, owned by the issuer's name with the event's cause as its reason. A gateway replica that verifies the record refuses that user's calls and still admits another user of the tenant. A second event for the same user leaves one entry. If the list or the subject mapping cannot answer, the answer is 503, nothing is remembered, and the retry is written in full.
+
+**Does not show.** The next mint is not shown refused: the Token Service's mint is not on main. "At once" has no figure (IDN-Q8), and nothing is timed. The journal is the Phase 0 file-backed one, not the PostgreSQL-backed list of Phase 1.
+
+Tests:
+- `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
+- `tatarus-idp-events::suite::journal::two_events_for_one_user_leave_one_entry`
+- `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
+- `tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed`
+- `tatarus-idp-events::suite::replay_and_outages::a_resolver_that_cannot_answer_gives_503_and_the_retry_is_processed`
+
+### IDN-148: Where the IdP offers introspection (RFC 7662), each session with a live tree is checked every 60 seconds
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A session with no live tree is not polled. With a live tree held for ten minutes, a scheduler driven by the session's next check calls the provider at once and then every 60 seconds: 11 calls, exactly 60 seconds apart. After the provider answers inactive, the next renewal is refused and the session is not polled again. An answer counts as active only if it is one JSON object with active once as a boolean and agrees on sub, iss, client_id and exp; 15 malformed or disagreeing answers are failed checks.
+
+**Does not show.** The calls are to a scripted provider in process, not to an introspection endpoint over TLS; the interval is the default 60 s (proposed in the specification) and nothing is timed on a real clock.
+
+Tests:
+- `tatarus-idp-session::suite::signals::idn_148_a_session_with_a_live_tree_is_checked_every_interval`
+- `tatarus-idp-session::suite::rules::a_check_follows_the_last_attempt_whatever_it_showed`
+- `tatarus-idp-session::suite::rules::the_policy_bounds_its_interval_and_timeout`
+- `tatarus-idp-session::lib::introspection::tests::an_active_answer_that_agrees_is_proof`
+- `tatarus-idp-session::lib::introspection::tests::anything_unclear_is_a_failed_check`
+
+### IDN-149: Where the IdP offers neither signal, a tree is not renewed past the last edge access token's expiry
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** With a provider that offers neither signal and an edge token that expires at T, a renewal ceiling at T minus 60 s is T itself, at T and after it is refused, and a newer token presented at the edge restores renewals up to its own expiry. A tree cannot start when a renewal would be refused.
+
+**Does not show.** The Token Service's renewal is not on main, so the ceiling is shown as the library's answer, not as a refused token request.
+
+Tests:
+- `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
+- `tatarus-idp-session::suite::rules::a_tree_cannot_start_when_a_renewal_could_not`
+
+### IDN-150: The expiry rule also applies when a session's checks fail or get no answer
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** After a good check, an endpoint that does not answer, or answers 503 or 500, puts the session under the expiry rule at once: before the last edge token's expiry T the ceiling is T, after T every renewal is refused, and the refusal names the failed check (session_check_no_answer, session_check_status). A good answer stands for one interval plus the timeout; one millisecond later it is overdue and the refusal names session_check_overdue. A failed check never extends the ceiling in any random history.
+
+**Does not show.** No receipt is written: the refusal carries the name a receipt would record. The point at which a failure switches the rule is this implementation's choice (ADR 0024, the first failure), since the specification gives no count (IDN-Q8).
+
+Tests:
+- `tatarus-idp-session::suite::signals::idn_150_a_failing_check_is_never_proof_and_the_refusal_names_it`
+- `tatarus-idp-session::suite::rules::an_answer_stands_for_one_interval_plus_the_timeout_and_no_longer`
+- `tatarus-idp-session::suite::rules::an_unanswered_call_is_a_failed_check`
+- `tatarus-idp-session::suite::properties::no_renewal_outlives_the_last_proof_of_life`
+
 ### DEL-012: Issuer algorithm and keys are pinned; other, symmetric or none algorithms are refused
 
 Partial; security-critical; components at level primitives.
@@ -541,6 +840,86 @@ Tests:
 - `tatarus-registry::suite::pin_vectors::a_pin_in_another_scheme_is_never_current`
 - `tatarus-registry::suite::validation::a_pin_in_another_scheme_is_refused_even_when_the_digest_is_right`
 - `tatarus-registry::suite::validation::an_instruction_pin_in_another_scheme_is_refused`
+
+### REV-134: Three signals end a user's trees: a pushed event, a poll and expiry
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** As for IDN-143: a push writes the user, a poll that finds the session inactive ends its trees, and with neither signal the expiry rule bounds renewals; each provider kind gets its rule.
+
+**Does not show.** The termination test is not run three times against fixture providers over the network, and no Token Service on main applies the rules.
+
+Tests:
+- `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
+- `tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees`
+- `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
+- `tatarus-idp-session::suite::signals::each_provider_kind_gets_its_rule`
+
+### REV-135: POST /v1/revocations/idp-events accepts signed session-revocation and user-deactivation events
+
+Partial; security-critical; components at level library.
+
+**Shows.** As for IDN-145: signed session-revocation and user-deactivation events in the shapes of an Okta-like ES256 issuer, an Entra-like RS256 issuer and a SCIM deactivation are accepted and write the user; the same events with a signature that does not verify, from an unpinned key or under a header naming another algorithm are refused and write nothing. The tenant of every entry is the one configuration pins for the issuer, whatever tenant the token names, and an issuer cannot name users of another identity provider.
+
+**Does not show.** No recorded output of Entra ID, Okta or a SCIM server; the final texts of the event type URIs and of RFC 9967's subject format were not read (ADR 0023).
+
+Tests:
+- `tatarus-idp-events::suite::deliveries::an_es256_session_revocation_writes_the_user_in_the_issuers_tenant`
+- `tatarus-idp-events::suite::deliveries::an_rs256_account_disablement_writes_the_user_of_the_other_tenant`
+- `tatarus-idp-events::suite::deliveries::a_scim_deactivation_is_a_disablement`
+- `tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing`
+- `tatarus-idp-events::suite::isolation::an_issuer_cannot_name_users_of_another_tenants_identity_provider`
+- `tatarus-idp-events::suite::isolation::the_tenant_comes_from_configuration_whatever_the_token_says`
+
+### REV-136: The idp-events endpoint accepts security event tokens pushed over HTTP (RFC 8935)
+
+Partial; security-critical; components at level library.
+
+**Shows.** As for IDN-146: a pushed security event token is acknowledged with 202 and no body once written, and a token with a bad signature receives 400 with the RFC 8935 error object and revokes nothing.
+
+**Does not show.** RFC 8935 was not re-read in this environment; no transmitter's implementation was used.
+
+Tests:
+- `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
+- `tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object`
+- `tatarus-idp-events::suite::http::each_refusal_reports_its_rfc_8935_code`
+
+### REV-137: The idp-events endpoint writes the sub to the revocation list at once
+
+Partial; security-critical; components at level library.
+
+**Shows.** A user entry is on the list when the endpoint answers: the Phase 0 journal is reopened from disk after the 202 and holds the signed entry, and a gateway replica that applies it refuses the user's calls. A list that cannot write turns the answer into 503.
+
+**Does not show.** Nothing is timed, so the in-cluster kill figure is not measured from this write; connected gateways are represented by one replica in the same process, not by the push stream.
+
+Tests:
+- `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
+- `tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body`
+- `tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed`
+
+### REV-138: Where the IdP offers introspection the Token Service checks each live tree's session every 60 seconds
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** With an introspection-only provider and three live trees, the checks run every 60 seconds; after the provider revokes the session, the next scheduled check (and no other) finds it inactive and ends all three trees. With the Phase 0 journal as the list, the ended trees are one signed transaction entry each, owned by the provider's name with the reason idp_session_inactive, and a gateway replica refuses those trees and neither another tree nor the user.
+
+**Does not show.** The Token Service's log is not shown, and the checks are against a scripted provider.
+
+Tests:
+- `tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees`
+- `tatarus-idp-session::suite::signals::idn_148_a_session_with_a_live_tree_is_checked_every_interval`
+- `tatarus-idp-session::suite::journal::an_ended_session_leaves_one_durable_entry_per_tree_and_the_gateway_refuses_them`
+
+### REV-139: With no IdP session signal a tree is not renewed past the expiry of the last access token presented
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** With neither signal and an access token that expires in 10 minutes, a renewal at 9 minutes is allowed up to the token's expiry and one at 11 minutes is refused.
+
+**Does not show.** As for IDN-149, the ceiling is the library's answer, not a refused request to a Token Service.
+
+Tests:
+- `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
 
 ### KEY-018: Each key in the key manager is usable by exactly one workload identity
 
