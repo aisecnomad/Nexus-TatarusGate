@@ -451,7 +451,8 @@ fn stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery() {
         &key_a,
     )
     .unwrap();
-    ledger
+    let mut wrong_link_ledger = ledger.clone();
+    let pending = ledger
         .submit_checkpoint(
             &cp4,
             &world.roots,
@@ -459,6 +460,47 @@ fn stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery() {
             T0.plus(Duration::from_secs(5)),
         )
         .unwrap();
+
+    assert_eq!(pending.status, CheckpointStatus::PendingReceiptVerification);
+    assert_eq!(
+        ledger
+            .countersign_pending_checkpoints(&world.km, T0.plus(Duration::from_secs(6)))
+            .unwrap(),
+        0
+    );
+
+    // A matching Merkle root alone cannot close a gap or authorize a signature.
+    let wrong_link = SignedCheckpoint::sign(
+        CheckpointPayload {
+            last_receipt_link_hash: Some(sha256(b"different receipt link")),
+            ..pending.payload.clone()
+        },
+        &key_a,
+    )
+    .unwrap();
+    let received = T0.plus(Duration::from_secs(5));
+    assert_eq!(
+        wrong_link_ledger
+            .submit_checkpoint(&wrong_link, &world.roots, &world.km, received)
+            .unwrap()
+            .status,
+        CheckpointStatus::PendingReceiptVerification
+    );
+    wrong_link_ledger
+        .mark_unflushed_disconnect(&node_a, received)
+        .unwrap();
+    assert!(matches!(
+        wrong_link_ledger.recover_spool_gap(&node_a, &spooled[2..], &world.roots, received),
+        Err(LedgerError::CheckpointRootMismatch { tree_size: 4, .. })
+    ));
+    assert_eq!(wrong_link_ledger.chain_len(&node_a), 2);
+    assert_eq!(wrong_link_ledger.gaps(&node_a)[0].status, GapStatus::Open);
+    assert_eq!(
+        wrong_link_ledger
+            .countersign_pending_checkpoints(&world.km, received)
+            .unwrap(),
+        0
+    );
 
     // `OBS-065`: Stream drops without flush -> ledger marks gap after seq 2 (and repeated disconnect is idempotent)!
     let gap = ledger
@@ -559,6 +601,27 @@ fn stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery() {
         }
     );
     assert_eq!(ledger.chain_len(&node_a), 4);
+
+    assert_eq!(
+        ledger
+            .countersign_pending_checkpoints(&world.km, T0.plus(Duration::from_secs(9)))
+            .unwrap(),
+        1
+    );
+    let checkpoint = &ledger.checkpoints(&node_a)[0];
+    assert!(matches!(
+        checkpoint.status,
+        CheckpointStatus::Countersigned { .. }
+    ));
+    checkpoint
+        .verify_signatures(&key_a.public_key(), &world.roots)
+        .unwrap();
+    assert_eq!(
+        ledger
+            .countersign_pending_checkpoints(&world.km, T0.plus(Duration::from_secs(10)))
+            .unwrap(),
+        0
+    );
 
     // `OBS-064`: Graceful flush closes the stream without opening any new gap!
     ledger.close_stream_flushed(&node_a).unwrap();
