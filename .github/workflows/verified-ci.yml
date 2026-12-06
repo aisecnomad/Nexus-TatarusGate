@@ -130,8 +130,16 @@ jobs:
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy --no-self-update
       - name: Test the locked workspace
         run: |
+          set -euo pipefail
           cd "$RUNNER_TEMP/fork-source"
-          env -u RUSTFLAGS -u NETWORK -u RUST_LOG -u LOG_FORMAT cargo +1.100.0 test --workspace --locked
+          unset RUSTFLAGS NETWORK RUST_LOG LOG_FORMAT
+          # This test looks up telemetry by an ephemeral endpoint in a process-wide
+          # log. Another test can release that port before this case starts.
+          snapshot=tests::connect::incoming_connect_snapshots_request_for_cel_logging
+          cargo +1.100.0 test --locked -p agentgateway --test integration -- --exact "$snapshot" --color never | tee "$RUNNER_TEMP/connect-snapshot.log"
+          # An exact filter with no matching tests also exits zero.
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/connect-snapshot.log"
+          cargo +1.100.0 test --workspace --locked -- --exact --skip "$snapshot"
       - name: Lint the locked workspace
         run: |
           cd "$RUNNER_TEMP/fork-source"
