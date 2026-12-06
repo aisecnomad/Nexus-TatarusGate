@@ -798,6 +798,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -2011,24 +2012,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tatarus-pap"
-version = "0.1.0"
-dependencies = [
- "cedar-policy",
- "proptest",
- "serde",
- "serde_json",
- "tatarus-canon",
- "tatarus-core",
- "tatarus-crypto",
- "tatarus-policy",
- "tatarus-registry",
- "tatarus-trust",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "tatarus-pep"
 version = "0.1.0"
 dependencies = [
@@ -2078,13 +2061,16 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
+ "serde",
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-devpki",
  "tatarus-net",
  "tatarus-revocation-state",
+ "tatarus-trust",
  "tempfile",
+ "thiserror",
  "tokio",
 ]
 
@@ -2164,8 +2150,9 @@ dependencies = [
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
- "tatarus-pap",
- "tatarus-policy",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-revocation-api",
  "tatarus-revocation-state",
  "tatarus-trust",
  "tempfile",
