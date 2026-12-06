@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import socket
 import stat
 import subprocess
 import sys
@@ -24,6 +25,7 @@ WINDOW_MS = 30 * 24 * 60 * 60 * 1_000
 OBSERVATION_NS = 5 * NS
 FRESHNESS_NS = 5 * NS
 SCHEMA = "tatarusgate-local-kill-drill-v1"
+MTLS_SCHEMA = "tatarusgate-local-mtls-kill-drill-v1"
 MAX_EVIDENCE_LINE = 64 * 1024
 OUTCOMES = ("denied", "disconnected", "unavailable", "missed", "invalid", "no_commit_evidence")
 
@@ -81,9 +83,10 @@ def classify(events, commit_ns, head):
     return {"outcome": before}
 
 
-def measure(binary, gateway_count):
+def measure(binary, gateway_count, tls_fixture=None):
     run_id = uuid.uuid4().hex
-    sample = {"schema": SCHEMA, "run": run_id, "unix_ms": time.time_ns() // 1_000_000}
+    schema = MTLS_SCHEMA if tls_fixture else SCHEMA
+    sample = {"schema": schema, "run": run_id, "unix_ms": time.time_ns() // 1_000_000}
     names = [f"watcher-{n}" for n in range(1, gateway_count + 1)]
     target = ["--tenant", "drill", "--kind", "transaction", "--value", run_id]
     runtime = {**os.environ, "TOKIO_WORKER_THREADS": "2"}
@@ -97,8 +100,20 @@ def measure(binary, gateway_count):
             run_cli(binary, "init-key", "--secret", secret, "--public", public)
             run_cli(binary, "init-key", "--secret", freshness_secret, "--public", freshness_public)
             run_cli(binary, "init-journal", "--journal", journal)
+            serve_route = route
+            watch_routes = [route for _ in names]
+            if tls_fixture:
+                with socket.socket() as reservation:
+                    reservation.bind(("127.0.0.1", 0))
+                    port = reservation.getsockname()[1]
+                    run_cli(tls_fixture, directory, port, gateway_count)
+                serve_route = [*route, "--network-config", directory / "server.json"]
+                watch_routes = [
+                    ["--network-config", directory / f"reader-{index}.json", "--cluster", "local-drill"]
+                    for index in range(gateway_count)
+                ]
             authority = stack.enter_context(child_process(
-                binary, "serve", *route, "--journal", journal, "--key", secret,
+                binary, "serve", *serve_route, "--journal", journal, "--key", secret,
                 "--freshness-key", freshness_secret, "--drill-timing",
                 env=runtime,
             ))
@@ -106,10 +121,10 @@ def measure(binary, gateway_count):
             commits = json_events(authority)
             watchers = {
                 name: (json_events(stack.enter_context(child_process(
-                    binary, "watch", *route, "--key", public, "--freshness-key", freshness_public,
+                    binary, "watch", *watch_route, "--key", public, "--freshness-key", freshness_public,
                     *target, "--drill-timing", env=runtime,
                 ))), [])
-                for name in names
+                for name, watch_route in zip(names, watch_routes, strict=True)
             }
             ready_by = time.monotonic_ns() + OBSERVATION_NS
             for events, history in watchers.values():
@@ -136,6 +151,10 @@ def measure(binary, gateway_count):
             for name, (events, history) in watchers.items():
                 collect(events, history, commit_ns + OBSERVATION_NS, "revoked")
                 sample["gateways"].append({"gateway": name, **classify(history, commit_ns, head)})
+            if tls_fixture:
+                authority.terminate()
+                if authority.wait(timeout=5) != 0:
+                    raise RuntimeError("network authority did not drain on shutdown")
     except (OSError, subprocess.SubprocessError, queue.Empty, TypeError, ValueError, KeyError,
             RuntimeError) as error:
         sample["error"] = str(error) or type(error).__name__
@@ -176,14 +195,14 @@ def evidence_file(path):
         yield file
 
 
-def load_evidence(file, now_ms):
+def load_evidence(file, now_ms, schema=SCHEMA):
     recent = []
     identities = set()
     for line in iter(lambda: file.readline(MAX_EVIDENCE_LINE), ""):
         if not line.endswith("\n"):
             raise ValueError("evidence contains an incomplete or oversized row")
         row = json.loads(line)
-        if (row["schema"] != SCHEMA or type(row["unix_ms"]) is not int
+        if (row["schema"] != schema or type(row["unix_ms"]) is not int
                 or not isinstance(row["run"], str) or len(row["run"]) != 32):
             raise ValueError("unknown evidence revision or invalid timestamp")
         gateways = row["gateways"]
@@ -218,6 +237,7 @@ def main():
     parser.add_argument("--rounds", type=int, help="Stop after this many rounds")
     parser.add_argument("--interval", type=float, default=60, help="Seconds between rounds")
     parser.add_argument("--evidence", type=Path, help="Append round evidence to this JSONL file")
+    parser.add_argument("--tls-fixture", type=Path, help="Use the revocation_fixture executable for SPIFFE mTLS")
     args = parser.parse_args()
     if (not 1 <= args.gateways <= 64 or (args.rounds is not None and args.rounds <= 0)
             or not math.isfinite(args.interval) or args.interval < 0):
@@ -226,13 +246,15 @@ def main():
     complete = True
     completed = 0
     binary = str(args.binary.resolve())
+    fixture = str(args.tls_fixture.resolve()) if args.tls_fixture else None
+    schema = MTLS_SCHEMA if fixture else SCHEMA
     try:
         with evidence_file(args.evidence) as evidence:
             now_ms = time.time_ns() // 1_000_000
-            recent = load_evidence(evidence, now_ms) if evidence is not None else []
+            recent = load_evidence(evidence, now_ms, schema) if evidence is not None else []
             while args.rounds is None or completed < args.rounds:
                 started = time.monotonic()
-                sample = measure(binary, args.gateways)
+                sample = measure(binary, args.gateways, fixture)
                 if evidence is not None:
                     evidence.write(json.dumps(sample, separators=(",", ":")) + "\n")
                     evidence.flush()
