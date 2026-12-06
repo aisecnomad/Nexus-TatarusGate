@@ -746,6 +746,252 @@ evidence:
       (the component is at level library), and the identity of the caller is whatever the caller passes
       in, not one authenticated by mTLS.
 
+  - requirement: OBS-037
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+    shows: >
+      A chain of 1,000 receipts on one node verifies with strictly increasing sequence numbers `1..=1000`
+      and no repeats; attempting to skip a sequence number (`1002` after `1000`) fails with `InvalidSequence`.
+    not_shown: >
+      Network stream transport from a live gateway process.
+
+  - requirement: OBS-038
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+    shows: >
+      Every receipt after `seq == 1` carries `prev_receipt_hash` equal to `SHA-256` of the preceding
+      receipt's canonical DSSE payload, and altering `prev_receipt_hash` fails with `BrokenHashChain`.
+    not_shown: >
+      Disk corruption recovery in a deployed ledger database.
+
+  - requirement: OBS-039
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+    shows: >
+      `ReceiptBody::canonical_hash` computes `SHA-256` over RFC 8785 canonical JSON, producing identical
+      hashes across pretty-printed / whitespace-altered representations and failing verification on field tampering.
+    not_shown: >
+      Cross-language canonicaliser comparison in this test file (covered separately by `tatarus-canon`).
+
+  - requirement: OBS-051
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+    shows: >
+      When a node crashes mid-call after writing `DispatchIntent` and `MintRecord` without a `DispatchOutcome`,
+      `reconcile_ledger_and_wal` joins the mint to the intent on `operation_id`, reporting `IntentWithoutOutcome`
+      and zero unexplained tokens.
+    not_shown: >
+      OS-level `SIGKILL` injection against a multi-process cluster.
+
+  - requirement: OBS-065
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery
+    shows: >
+      `AuditLedger::mark_unflushed_disconnect` marks an open `ChainGap` on `node_a` at `after_seq: 2`
+      when its stream ends before flushing spooled receipts `3` and `4`.
+    not_shown: >
+      TCP/mTLS connection EOF handling in a network server.
+
+  - requirement: OBS-066
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery
+    shows: >
+      `AuditLedger::export_evidence_pack` includes the open `ChainGap` naming `node_a` and `after_seq: 2`.
+    not_shown: >
+      `tatarusctl evidence export` CLI archive packaging.
+
+  - requirement: OBS-067
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery
+    shows: >
+      `recover_spool_gap` refuses spool receipts signed by another key or re-signed with altered fields
+      that disagree with checkpoint `tree_size = 4` (leaving the gap `Open`), and closes the gap once
+      genuine spool receipts matching both the hash chain and checkpoint root are supplied.
+    not_shown: >
+      On-disk spool reader shipping recovered segments over mTLS.
+
+  - requirement: OBS-068
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+    shows: >
+      Two enrolled nodes (`gateway-a` and `gateway-b`) sign independent chains with distinct Ed25519 keys,
+      and a receipt signed by `gateway-a`'s key claiming `gateway-b` is rejected.
+    not_shown: >
+      Deployed multi-node gateway pods.
+
+  - requirement: OBS-069
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_survives_svid_rotation
+    shows: >
+      `sign_enrolment_request` and `enrol_node_audit_key` require `SignatureAlgorithm::Ed25519` for node
+      audit keys, rejecting `Es256`, and verify the node's first receipt against the enrolled Ed25519 key.
+    not_shown: >
+      Automatic start-up hook inside the gateway binary.
+
+  - requirement: OBS-070
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_survives_svid_rotation
+    shows: >
+      `enrol_node_audit_key` requires a valid `VerifiedSvidAttestation` with dual proof-of-possession,
+      refusing `None`, an expired SVID, or another workload's SVID.
+    not_shown: >
+      Live TLS peer certificate extraction from `tatarus-net` at an HTTP endpoint.
+
+  - requirement: OBS-071
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_survives_svid_rotation
+    shows: >
+      Enrolling the SVID public key itself as the node audit key is refused (`SvidKeyReusedAsAuditKey`),
+      and receipts signed with the enrolled Ed25519 audit key still verify 48 hours later after both the
+      1-hour SVID and 12-hour enrolment-signing key have expired.
+    not_shown: >
+      Live SPIRE agent SVID rotation daemon.
+
+  - requirement: OBS-072
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+    shows: >
+      Node-signed Merkle checkpoints (`CHECKPOINT_INTERVAL = 10 s`) verify against the node's enrolled
+      Ed25519 key and match the RFC 6962 Merkle root of the chain prefix.
+    not_shown: >
+      Real-time 10-second background ticker task on a running node.
+
+  - requirement: OBS-073
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::merkle_rfc6962::rfc6962_domain_separation_defeats_inner_node_leaf_confusion_and_duplicate_leaf_collision
+      - tatarus-audit-ledger::merkle_rfc6962::prop_rfc6962_inclusion_and_consistency_proofs_verify_and_reject_tampering
+    shows: >
+      `MerkleTree` hashes leaves with `0x00` and inner nodes with `0x01` per RFC 6962 §2.1, produces a
+      different root from an unprefixed tree, defeats 64-byte inner-node-as-leaf second-preimage forgery,
+      and verifies inclusion and consistency proofs across generated tree sizes.
+    not_shown: >
+      External Certificate Transparency gossip auditor.
+
+  - requirement: OBS-074
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+    shows: >
+      `AuditLedger` accepts an intact 1,000-receipt chain and rejects sequence gaps, broken `prev_receipt_hash`
+      links, tampered payloads, and unenrolled/cross-node keys with diagnostics naming the node and sequence.
+    not_shown: >
+      Persistent SQL/log storage backend beneath `AuditLedger`.
+
+  - requirement: OBS-075
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+    shows: >
+      `AuditLedger::submit_checkpoint` countersigns verified checkpoints via `KeyManager`
+      (`RootKeyClass::LedgerCheckpoint`), refuses unauthorized workload identities (`AccessDenied`),
+      queues `PendingCountersignature` during transient `KeyManagerError::Unavailable`, and countersigns
+      queued checkpoints when the Key Manager recovers.
+    not_shown: >
+      Cloud KMS / PKCS#11 HSM hardware backend behind `KeyManager`.
+
+  - requirement: OBS-076
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+    shows: >
+      `reconcile_ledger_and_wal` passes when receipts and `MintRecord`s agree and reports both a removed
+      receipt (`RequestWithoutReceipt`) and an unrequested mint (`TokenWithoutMatchingRequest`).
+    not_shown: >
+      Scheduled background reconciliation worker polling live stores.
+
+  - requirement: OBS-077
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+    shows: >
+      `reconcile_ledger_and_wal` joins Audit Ledger receipts and Receipt WAL `DispatchIntent`s on
+      `OperationId`, flagging missing receipts and orphan intents/outcomes.
+    not_shown: >
+      Live cross-replica WAL streaming into the reconciler.
+
+  - requirement: OBS-078
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+    shows: >
+      Both a dispatch `MintRecord` with no matching `DispatchIntent` and a non-dispatch `MintRecord` with
+      no matching receipt `jti` raise `AuditAlertKind::TokenWithoutMatchingRequest`.
+    not_shown: >
+      External paging/SIEM webhook delivery.
+
+  - requirement: OBS-079
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+    shows: >
+      Removing the receipt for a committed operation attested by `DispatchIntent` + `MintRecord` +
+      `DispatchOutcome` raises `AuditAlertKind::RequestWithoutReceipt` naming `op1`.
+    not_shown: >
+      External paging/SIEM webhook delivery.
+
+  - requirement: OBS-080
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+    shows: >
+      An unclosed `DispatchIntent` past `call_deadline + INTENT_WITHOUT_OUTCOME_AFTER` raises
+      `AuditAlertKind::IntentWithoutOutcome` naming `op_crashed`.
+    not_shown: >
+      External paging/SIEM webhook delivery.
+
+  - requirement: OBS-081
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records
+    shows: >
+      A `DispatchIntent` signed by an unenrolled rogue key fails verification and raises
+      `AuditAlertKind::InvalidRecordSignature` naming the claimed operation ID without joining it.
+    not_shown: >
+      External paging/SIEM webhook delivery.
+
+  - requirement: OBS-085
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+    shows: >
+      A checkpoint arriving on schedule (`T0 + 10s`) has `arrived_late == false`, while a checkpoint
+      arriving after the next checkpoint was due (`T0 + 31s` after `T0 + 10s`) is stored with `arrived_late == true`.
+    not_shown: >
+      Real-time wall-clock arrival timestamps on a network listener.
+
+  - requirement: OBS-086
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+    shows: >
+      `AuditLedger::evaluate_checkpoint_lag` raises no alert at `30_000 ms` and raises a `LagAlert`
+      naming the lagging node at `30_001 ms`.
+    not_shown: >
+      External alerting sink integration.
+
+  - requirement: OBS-087
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+    shows: >
+      Submitting a receipt signed by `gateway-a`'s audit key claiming `gateway-b` fails signature
+      verification against `gateway-b`'s enrolled `NodeChain` and leaves `gateway-b`'s chain unchanged.
+    not_shown: >
+      mTLS peer-identity enforcement at the network socket layer.
+
   - requirement: DEP-058
     covers: partial
     tests:
@@ -767,6 +1013,17 @@ evidence:
       separate hosts or failure domains. A quorum here is a durability rule, not consensus (the crate says so): two
       replicas can hold a record the third lacks, and no test shows that a later read sees a record
       that only a quorum acknowledged. The Receipt WAL as a service of the platform is not built.
+
+  - requirement: RMP-036
+    covers: partial
+    tests:
+      - tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts
+      - tatarus-audit-ledger::merkle_rfc6962::prop_rfc6962_inclusion_and_consistency_proofs_verify_and_reject_tampering
+    shows: >
+      Receipts written to `AuditLedger` are verifiable in-chain and covered by node-signed and
+      Key-Manager-countersigned RFC 6962 Merkle checkpoints with verified inclusion and consistency proofs.
+    not_shown: >
+      Standalone network Audit Ledger daemon and PostgreSQL/object-store persistence.
 
   - requirement: RMP-161
     covers: partial
