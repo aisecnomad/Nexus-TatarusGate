@@ -29,6 +29,8 @@ pub const POLICY_BUNDLE: &str = "application/vnd.tatarusgate.policy-bundle.v1+js
 pub const REGISTRY: &str = "application/vnd.tatarusgate.registry.v1+json";
 /// An entry of the revocation list.
 pub const REVOCATION_ENTRY: &str = "application/vnd.tatarusgate.revocation-entry.v1+json";
+/// The deployment's authorized readers of its revocation journal.
+pub const REVOCATION_READERS: &str = "application/vnd.tatarusgate.revocation-readers.v1+json";
 /// A freshness statement: the signed timestamp that names the newest list and
 /// bundle.
 pub const FRESHNESS: &str = "application/vnd.tatarusgate.freshness.v1+json";
@@ -44,12 +46,13 @@ pub const BUNDLE_PUBLICATION: &str = "application/vnd.tatarusgate.bundle-publica
 pub const APPROVER_ENROLMENT: &str = "application/vnd.tatarusgate.approver-enrolment.v1+json";
 
 /// Every payload type in this module, for code that must cover all of them.
-pub const ALL: [&str; 11] = [
+pub const ALL: [&str; 12] = [
     TRUST_ROOTS,
     KEY_CERTIFICATE,
     POLICY_BUNDLE,
     REGISTRY,
     REVOCATION_ENTRY,
+    REVOCATION_READERS,
     FRESHNESS,
     RECEIPT,
     DISPATCH_INTENT,
@@ -78,7 +81,7 @@ mod tests {
             );
             assert!(kinds.insert(kind), "{kind} is named twice");
         }
-        assert_eq!(kinds.len(), 11);
+        assert_eq!(kinds.len(), 12);
     }
 
     #[test]
@@ -89,6 +92,7 @@ mod tests {
             POLICY_BUNDLE,
             REGISTRY,
             REVOCATION_ENTRY,
+            REVOCATION_READERS,
             FRESHNESS,
             RECEIPT,
             DISPATCH_INTENT,
