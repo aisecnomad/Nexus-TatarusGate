@@ -34,6 +34,7 @@
 pub mod builder;
 pub mod canary;
 pub mod manifest;
+pub mod proof;
 pub mod shadow;
 pub mod store;
 
@@ -43,5 +44,9 @@ mod tests;
 pub use builder::{BuildError, build_floor, build_team};
 pub use canary::{CanaryDecision, CanaryPercent, CanaryState, canary_evaluate, selects_candidate};
 pub use manifest::{BundleManifest, PublicationRecord};
+pub use proof::{
+    ProofCase, ProofError, ProofMismatch, ProofOutcome, ProofResult, ProofVerification,
+    PublishProof, generate_proof, verify_proof,
+};
 pub use shadow::{ShadowConfig, ShadowResult, ShadowSummary, shadow_evaluate};
 pub use store::{BundleLoadError, BundleStore, VerifiedFloor, VerifiedTeam, load_floor, load_team};
