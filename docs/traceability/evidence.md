@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 104 of 3,889 requirements have an entry (93 of 2,757 security-critical): 1 full and 103 partial, over 233 named tests.
+Branch `claude/confident-mayer-zdjd86`. 108 of 3,889 requirements have an entry (97 of 2,757 security-critical): 1 full and 107 partial, over 247 named tests.
 
 ## By section
 
@@ -21,7 +21,7 @@ Branch `claude/confident-mayer-zdjd86`. 104 of 3,889 requirements have an entry 
 | Enforcement modes | MODE | 182 | 0 | 1 |
 | Request lifecycle | LIFE | 236 | 0 | 17 |
 | Identity and trust | IDN | 152 | 0 | 17 |
-| Delegation | DEL | 124 | 0 | 2 |
+| Delegation | DEL | 124 | 0 | 5 |
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 104 of 3,889 requirements have an entry 
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 8 |
+| Roadmap | RMP | 171 | 0 | 9 |
 
 ## The entries
 
@@ -682,6 +682,42 @@ Tests:
 - `tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads`
 - `tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
+
+### DEL-100: High-assurance mode: DPoP or RFC 9421 proof bound to target, body hash, token hash, time and nonce
+
+Partial; security-critical; components at level none, primitives.
+
+**Shows.** The agent signs an ES256 proof with its test SVID key. Verification uses the service's own trust bundle and expected actor and pod. Omitting any signed claim or changing the protected key or certificate binding causes a refusal.
+
+**Does not show.** The tests call the public Rust verifier directly. The production SDK and mint endpoint must pass the actual request through it.
+
+Tests:
+- `tatarus-exchange-proof::exchange::authenticate_all_claims_and_the_closed_header_profile`
+- `tatarus-exchange-proof::exchange::service_checks_its_roots_certificate_key_actor_and_pod`
+
+### DEL-101: High-assurance proofs are checked against a replay cache
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Sixteen concurrent verifications of one signed proof share a nonce store and only one succeeds. A fresh proof succeeds. An unavailable store, expired proof and clock rollback during the store write all cause refusal. A separate required PostgreSQL CI drill checks durable replay. Sixteen concurrent verifications of one signed proof share a nonce store and only one succeeds. A fresh proof succeeds. An unavailable store, expired proof and clock rollback during the store write all cause refusal. The required native_postgres_exchange CI drill races two TLS-authenticated sessions, confirms the nonce on two real synchronous standbys, and refuses a blocked write, loss of quorum, and reuse after a primary restart.
+
+**Does not show.** The named tests use an in-process store. The three-zone production Token Service and its fenced database failover still require a deployed run.
+
+Tests:
+- `tatarus-exchange-proof::exchange::fresh_proofs_work_and_concurrent_reuse_has_one_winner`
+- `tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage`
+
+### DEL-102: A proof cannot be replayed for another target, body, token or later renewal
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** The verifier refuses changes to the target, method, body or parent token. A failed binding leaves the nonce available to the genuine request. The proof expires at the exclusive deadline.
+
+**Does not show.** The tests exercise the verification library. The production renewal handler must use it with the final canonical body and the authenticated actor.
+
+Tests:
+- `tatarus-exchange-proof::exchange::changed_request_components_are_refused_before_nonce_consumption`
+- `tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage`
 
 ### POL-018: A dependency outage or missed deadline gives 503 with Retry-After, never an allow
 
@@ -1371,6 +1407,25 @@ Tests:
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 - `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
 - `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
+
+### RMP-035: Phase 1 delivers the Receipt WAL with dispatch intents and outcomes
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** The dispatch boundary releases a `tatarus_pep::Forward` payload only after a signed `DispatchIntent` (binding the forward's operation ID, high-impact flag, and SHA-256 of the exact payload bytes) is acknowledged by a Receipt WAL quorum, and records the matching `DispatchOutcome` afterwards (including committed-and-withheld, not-sent, and unknown endings). Over three real loopback mTLS `tatarus-wal` replicas on disk, an auditor reads the intent, mint, and outcome records back, verifies them under pinned trust roots, and `tatarus_wal::reconcile()` reports zero findings. Stopping two of three replicas, quorum shortfall, deadline expiry, evaluation key custody on high-impact calls, expired keys, or invalid call deadlines refuse dispatch with a typed refusal (`503 record_unavailable`, `evaluation_key_custody`, or `policy_error`) without releasing the payload; failed outcome writes surface as `IntentWithoutOutcome` in reconciliation until a byte-identical retry on the same node succeeds.
+
+**Does not show.** A deployed Phase 1 gateway process wiring `DispatchRecorder` into agentgateway or Envoy live traffic, three-zone physical WAL deployment, or continuous production reconciliation.
+
+Tests:
+- `tatarus-dispatch-record::dispatch_record::high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile`
+- `tatarus-dispatch-record::dispatch_record::wal_unavailable_refuses_with_503_record_unavailable_and_never_dispatches`
+- `tatarus-dispatch-record::dispatch_record::wal_quorum_shortfall_refuses_dispatch_and_close_record_clears_minority_intent`
+- `tatarus-dispatch-record::dispatch_record::wal_deadline_exceeded_refuses_before_dispatch`
+- `tatarus-dispatch-record::dispatch_record::evaluation_key_custody_refuses_high_impact_intent_without_touching_wal`
+- `tatarus-dispatch-record::dispatch_record::withheld_response_on_committed_action_records_both_committed_and_withheld`
+- `tatarus-dispatch-record::dispatch_record::outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_it_and_rejects_other_node`
+- `tatarus-dispatch-record::dispatch_record::state_changing_or_high_impact_policy_skips_harmless_and_records_external_models`
+- `tatarus-dispatch-record::mtls_quorum_e2e::real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_on_quorum_loss`
 
 ### RMP-036: Phase 1 delivers the Audit Ledger and checkpoints
 

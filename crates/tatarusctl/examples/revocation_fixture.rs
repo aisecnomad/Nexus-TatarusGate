@@ -44,6 +44,22 @@ fn svid(ca: &DevCa, output: &Path, identity: &SpiffeId, pod: &str) -> Result<Val
     Ok(json!({"certificate_chain": cert, "private_key": key, "trust_bundle": bundle}))
 }
 
+enum FixtureIdentity {
+    Pem(Box<DevCa>),
+    WorkloadApi(PathBuf),
+}
+
+impl FixtureIdentity {
+    fn configuration(&self, output: &Path, id: &SpiffeId, pod: &str) -> Result<Value> {
+        match self {
+            Self::Pem(ca) => svid(ca, output, id, pod),
+            Self::WorkloadApi(socket) => Ok(json!({
+                "workload_api_socket": socket, "spiffe_id": id,
+            })),
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let output = PathBuf::from(args.next().context("fixture directory")?);
@@ -61,7 +77,23 @@ fn main() -> Result<()> {
         port > 0 && (1..=64).contains(&count),
         "use a nonzero loopback port and 1–64 readers"
     );
-    let pod_ids = args.next().map(read_pod_ids).transpose()?;
+    let (domain, identity_source, pod_ids) = match args.next() {
+        Some(flag) if flag == "--workload-api" => {
+            let socket = PathBuf::from(args.next().context("Workload API socket")?);
+            ensure!(
+                socket.is_absolute(),
+                "use an absolute Workload API socket path"
+            );
+            let domain = args.next().context("SPIRE trust domain")?;
+            let domain = TrustDomain::parse(domain.to_str().context("UTF-8 trust domain")?)?;
+            (domain, FixtureIdentity::WorkloadApi(socket), None)
+        }
+        uids => {
+            let domain = TrustDomain::parse("drill.example")?;
+            let identity_source = FixtureIdentity::Pem(Box::new(DevCa::generate(&domain)?));
+            (domain, identity_source, uids.map(read_pod_ids).transpose()?)
+        }
+    };
     if let Some(pods) = &pod_ids {
         ensure!(
             pods.len() == usize::from(count).saturating_add(1),
@@ -70,22 +102,21 @@ fn main() -> Result<()> {
     }
     ensure!(
         args.next().is_none(),
-        "expected a fixture directory, port, reader count and optional UID file"
+        "expected a fixture directory, port and reader count with an optional identity mode"
     );
-    let domain = TrustDomain::parse("drill.example")?;
-    let ca = DevCa::generate(&domain)?;
-    let authority = SpiffeId::parse("spiffe://drill.example/ns/rehearsal/sa/authority")?;
+    let authority = SpiffeId::parse(&format!("spiffe://{domain}/ns/rehearsal/sa/authority"))?;
     let server_pod = pod_ids
         .as_ref()
         .and_then(|pods| pods.first())
         .map_or("authority-pod", PodUid::as_str);
-    let server = svid(&ca, &output.join("authority"), &authority, server_pod)?;
+    let server =
+        identity_source.configuration(&output.join("authority"), &authority, server_pod)?;
     let root = SigningKey::generate(SignatureAlgorithm::Es256)?;
     let admin = SigningKey::generate(SignatureAlgorithm::Ed25519)?;
     let now = SystemClock.now();
     let expires = now.plus(Duration::from_secs(3600));
     let roots = TrustRootsDocument::new(
-        domain,
+        domain.clone(),
         1,
         KeyCustody::Evaluation,
         vec![TrustRoot {
@@ -106,15 +137,13 @@ fn main() -> Result<()> {
     let policy_path = output.join("readers.dsse.json");
     let mut readers = Vec::new();
     for index in 0..count {
-        let reader = SpiffeId::parse(&format!(
-            "spiffe://drill.example/ns/rehearsal/sa/reader-{index}"
-        ))?;
+        let reader = SpiffeId::parse(&format!("spiffe://{domain}/ns/rehearsal/sa/reader-{index}"))?;
         let local_reader = format!("reader-{index}");
         let pod = pod_ids
             .as_ref()
             .and_then(|pods| pods.get(usize::from(index).saturating_add(1)))
             .map_or(local_reader.as_str(), PodUid::as_str);
-        let identity = svid(&ca, &output.join(&local_reader), &reader, pod)?;
+        let identity = identity_source.configuration(&output.join(&local_reader), &reader, pod)?;
         write_new(
             &output.join(format!("reader-{index}.json")),
             &canonical_bytes_of(&json!({
