@@ -101,6 +101,9 @@ pub struct DelegationClaims {
     pub state_isolation: StateIsolation,
     /// Whether High-Assurance Mode is active on this delegation tree (`RMP-031`).
     pub high_assurance: bool,
+    /// Start of this credential chain's standard renewal window, signed at root mint or direct actor authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_window_started_at: Option<UnixMillis>,
     /// Optional logical agent label inside a shared runtime (`REV-022`, `REV-023`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisory_label: Option<String>,

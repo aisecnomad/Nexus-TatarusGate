@@ -141,6 +141,28 @@ impl RevocationSet {
         }
     }
 
+    fn check_transport_peer(&self, peer: &PeerIdentity, pod: &PodUid) -> Result<(), MintError> {
+        let namespace = peer
+            .spiffe_id()
+            .namespace()
+            .ok_or(MintError::InvalidParameter(
+                "authenticated peer has no platform namespace",
+            ))?;
+        let kind = if self.workloads.contains(peer.spiffe_id()) {
+            "spiffe_id"
+        } else if self.pods.contains(pod) {
+            "pod_uid"
+        } else if self.namespaces.contains(&namespace) {
+            "tenant_namespace"
+        } else {
+            return Ok(());
+        };
+        Err(MintError::Revoked {
+            kind,
+            advisory: false,
+        })
+    }
+
     fn check(&self, q: &RevocationQuery<'_>) -> Result<(), MintError> {
         if self.txns.contains(q.txn) {
             return Err(MintError::Revoked {
@@ -249,7 +271,7 @@ pub struct TxnRecord {
     pub started_at: UnixMillis,
     /// Timestamp when the tree expires (`<= started_at + 8h`).
     pub expires_at: UnixMillis,
-    /// Timestamp when the current actor last proved cryptographic possession (governs [`RENEWAL_WINDOW`]).
+    /// Most recent direct actor proof anywhere in the tree. Each signed token carries its own renewal deadline.
     pub last_actor_pop_at: UnixMillis,
     /// Remaining agentic hops on the root budget.
     pub initial_hops: u8,
@@ -796,6 +818,7 @@ impl TokenService {
             hops_left: token_hops_left,
             state_isolation: isolation,
             high_assurance: req.high_assurance,
+            renewal_window_started_at: Some(now),
             advisory_label: req.advisory_label,
             operation_id: op_id.clone(),
             request_digest: req_digest,
@@ -869,6 +892,7 @@ impl TokenService {
             ExchangeCaller::Direct(peer) => (peer, peer, None),
             ExchangeCaller::Gateway { peer, actor } => {
                 let gateway_pod = peer_pod(peer, now)?;
+                revocations.check_transport_peer(peer, gateway_pod)?;
                 if !self.catalog.is_forwarding_gateway(peer.spiffe_id()) {
                     return Err(MintError::UnregisteredEntry(
                         peer.spiffe_id().as_str().to_owned(),
@@ -1046,6 +1070,13 @@ impl TokenService {
             hops_left: child_hops_left,
             state_isolation: merged_isolation,
             high_assurance: effective_high_assurance,
+            renewal_window_started_at: Some(if direct_actor {
+                now
+            } else {
+                parent
+                    .renewal_window_started_at
+                    .unwrap_or(txn_snapshot.started_at)
+            }),
             advisory_label: parent.advisory_label.clone(),
             operation_id: op_id.clone(),
             request_digest: req_digest,
@@ -1082,7 +1113,7 @@ impl TokenService {
     ///
     /// - In High-Assurance Mode (`high_assurance == true`), a direct actor with the signed pod and certificate binding is required.
     /// - In Standard Mode, an authorized edge/PEP (`is_edge_initiator`) may renew while
-    ///   `now.since(txn.last_actor_pop_at) <= RENEWAL_WINDOW` (`15 min`); past 15 minutes without
+    ///   `now.since(token.renewal_window_started_at) <= RENEWAL_WINDOW` (`15 min`); past 15 minutes without
     ///   direct actor authentication, renewal is refused with [`MintError::RenewalWindowExpired`]!
     ///
     /// # Errors
@@ -1111,6 +1142,7 @@ impl TokenService {
 
         let caller = &req.caller;
         let pod = peer_pod(caller, now)?;
+        revocations.check_transport_peer(caller, pod)?;
         let is_actor_itself = caller.spiffe_id() == &prev.act && prev.forwarder.is_none();
         let is_edge = self.catalog.is_edge_initiator(caller.spiffe_id());
         let is_forwarder =
@@ -1205,7 +1237,10 @@ impl TokenService {
             return Err(MintError::HighAssuranceRequiresFreshPop);
         }
 
-        if !is_actor_itself && now.since(txn_rec.last_actor_pop_at) > RENEWAL_WINDOW {
+        // An actor proving its identity on a sibling branch must not extend this token's window.
+        // Older credentials carry no window anchor, so only the original tree window is available.
+        let window_start = prev.renewal_window_started_at.unwrap_or(txn_rec.started_at);
+        if !is_actor_itself && now.since(window_start) > RENEWAL_WINDOW {
             return Err(MintError::RenewalWindowExpired);
         }
 
@@ -1254,6 +1289,7 @@ impl TokenService {
             hops_left: prev.hops_left,
             state_isolation: prev.state_isolation.max(txn_rec.state_isolation),
             high_assurance,
+            renewal_window_started_at: Some(if is_actor_itself { now } else { window_start }),
             advisory_label: prev.advisory_label,
             operation_id: prev.operation_id.clone(),
             request_digest: prev.request_digest,

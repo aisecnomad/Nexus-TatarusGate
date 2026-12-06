@@ -67,16 +67,14 @@ fn cnf_for(tag: &[u8]) -> SenderConfirmation {
     }
 }
 
-fn tls_peer(id: &SpiffeId, pod: &PodUid) -> tatarus_net::PeerIdentity {
+fn tls_peer(ca: &tatarus_devpki::DevCa, id: &SpiffeId, pod: &PodUid) -> tatarus_net::PeerIdentity {
     use std::sync::Arc;
     use tatarus_core::ManualClock;
-    use tatarus_devpki::DevCa;
     use tatarus_net::{
         ExpectedServer, IdentitySource, ServerTlsPolicy, WorkloadIdentity, client_config,
         server_config,
     };
     let domain = TrustDomain::parse(DOMAIN).unwrap();
-    let ca = DevCa::generate(&domain).unwrap();
     let clock = Arc::new(ManualClock::new(T0));
     let source = |name: &SpiffeId, pod| {
         let issued = ca
@@ -115,12 +113,14 @@ fn tls_peer(id: &SpiffeId, pod: &PodUid) -> tatarus_net::PeerIdentity {
 
 fn edge_peer(world: &Phase1World) -> tatarus_net::PeerIdentity {
     tls_peer(
+        &world.transport_ca,
         &world.edge_spiffe,
         &PodUid::parse("pod-00000000-0000-4000-8000-000000000099").unwrap(),
     )
 }
 
 struct Phase1World {
+    transport_ca: tatarus_devpki::DevCa,
     _dir: TempDir,
     km: SoftwareKeyStore,
     roots: TrustRoots,
@@ -193,6 +193,8 @@ impl Phase1World {
         let roots = TrustRoots::load(&root_bytes, &root_digest).unwrap();
 
         Self {
+            transport_ca: tatarus_devpki::DevCa::generate(&TrustDomain::parse(DOMAIN).unwrap())
+                .unwrap(),
             _dir: dir,
             km,
             roots,
@@ -367,6 +369,7 @@ fn confused_deputy() {
         ExchangeRequest {
             subject_token: root.compact_jws.clone(),
             caller: ExchangeCaller::Direct(tls_peer(
+                &world.transport_ca,
                 &spiffe("finance", "specialist-agent"),
                 &pod_specialist,
             )),
@@ -389,6 +392,7 @@ fn confused_deputy() {
         ExchangeRequest {
             subject_token: root.compact_jws.clone(),
             caller: ExchangeCaller::Direct(tls_peer(
+                &world.transport_ca,
                 &spiffe("finance", "ledger-mcp"),
                 &PodUid::parse("pod-00000000-0000-4000-8000-000000000009").unwrap(),
             )),
@@ -626,6 +630,7 @@ fn idp_termination() {
             ExchangeRequest {
                 subject_token: root.compact_jws.clone(),
                 caller: ExchangeCaller::Direct(tls_peer(
+                    &world.transport_ca,
                     &spiffe("finance", "specialist-agent"),
                     &PodUid::parse("pod-00000000-0000-4000-8000-000000000022").unwrap()
                 )),
@@ -903,6 +908,7 @@ fn all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_dam
             ExchangeRequest {
                 subject_token: tree_a1.compact_jws.clone(),
                 caller: ExchangeCaller::Direct(tls_peer(
+                    &world.transport_ca,
                     &spiffe("finance", "specialist-agent"),
                     &PodUid::parse("pod-00000000-0000-4000-8000-000000000103").unwrap()
                 )),
@@ -1319,6 +1325,7 @@ fn state_isolation() {
         ExchangeRequest {
             subject_token: first_tree.compact_jws,
             caller: ExchangeCaller::Direct(tls_peer(
+                &world.transport_ca,
                 &spiffe("finance", "specialist-agent"),
                 &pod_single_user,
             )),
@@ -1361,6 +1368,7 @@ fn state_isolation() {
         ExchangeRequest {
             subject_token: mallory_tree.compact_jws,
             caller: ExchangeCaller::Direct(tls_peer(
+                &world.transport_ca,
                 &spiffe("finance", "specialist-agent"),
                 &pod_single_user,
             )),
@@ -1436,6 +1444,7 @@ fn hop_budget() {
             ExchangeRequest {
                 subject_token: root.compact_jws.clone(),
                 caller: ExchangeCaller::Direct(tls_peer(
+                    &world.transport_ca,
                     &spiffe("finance", "specialist-agent"),
                     &spec_pod,
                 )),
@@ -1458,6 +1467,7 @@ fn hop_budget() {
             ExchangeRequest {
                 subject_token: root.compact_jws.clone(),
                 caller: ExchangeCaller::Direct(tls_peer(
+                    &world.transport_ca,
                     &spiffe("finance", "specialist-agent"),
                     &spec_pod
                 )),
@@ -1504,6 +1514,26 @@ fn hop_budget() {
             .unwrap()
             .compact_jws;
     }
+    // A different actor authenticating on this tree cannot extend the root actor's window.
+    let sibling = ExchangeRequest {
+        subject_token: current.clone(),
+        caller: ExchangeCaller::Direct(tls_peer(
+            &world.transport_ca,
+            &spiffe("finance", "specialist-agent"),
+            &spec_pod,
+        )),
+        target_backend: BackendName::parse("payments-mcp").unwrap(),
+        target_tool: None,
+        requested_scopes: BTreeSet::from([ScopeName::parse("payments:refund").unwrap()]),
+        operation_binding: None,
+    };
+    svc.exchange(
+        sibling,
+        &world.roots,
+        &rev,
+        T0.plus(Duration::from_secs(900)),
+    )
+    .unwrap();
     assert_eq!(
         svc.renew(
             renewal(current),
@@ -1517,7 +1547,11 @@ fn hop_budget() {
 
     // Compare renewal through the standard edge and the authenticated actor on a high-assurance tree.
     let bench_actor_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000049").unwrap();
-    let bench_actor = tls_peer(&spiffe("finance", "specialist-agent"), &bench_actor_pod);
+    let bench_actor = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &bench_actor_pod,
+    );
     let bench_edge = edge_peer(&world);
     let sample = measure_assurance_cost(
         &mut svc,
@@ -1723,7 +1757,7 @@ proptest! {
         let second = svc.exchange(
             ExchangeRequest {
                 subject_token: root.compact_jws.clone(),
-                caller: ExchangeCaller::Direct(tls_peer(&spiffe("finance", "specialist-agent"), &PodUid::parse("pod-00000000-0000-4000-8000-000000000062").unwrap())),
+                caller: ExchangeCaller::Direct(tls_peer(&world.transport_ca, &spiffe("finance", "specialist-agent"), &PodUid::parse("pod-00000000-0000-4000-8000-000000000062").unwrap())),
                 target_backend: BackendName::parse(target).unwrap(),
                 target_tool: None,
                 requested_scopes: BTreeSet::from([ScopeName::parse(scope).unwrap()]),
@@ -1907,10 +1941,19 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         .unwrap();
 
     let pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000017").unwrap();
-    let actor = tls_peer(&spiffe("finance", "specialist-agent"), &pod);
-    let gateway = tls_peer(&spiffe("tatarus-system", "gateway-egress"), &pod);
+    let actor = tls_peer(
+        &world.transport_ca,
+        &spiffe("finance", "specialist-agent"),
+        &pod,
+    );
+    let gateway_pod = PodUid::parse("pod-00000000-0000-4000-8000-000000000018").unwrap();
+    let gateway = tls_peer(
+        &world.transport_ca,
+        &spiffe("tatarus-system", "gateway-egress"),
+        &gateway_pod,
+    );
     let edge = edge_peer(&world);
-    let replacement = tls_peer(actor.spiffe_id(), &pod);
+    let replacement = tls_peer(&world.transport_ca, actor.spiffe_id(), &pod);
     let revocations = RevocationSet::new();
     let root_request = RootMintRequest {
         edge_caller: world.edge_spiffe.clone(),
@@ -2004,6 +2047,35 @@ fn authenticated_actor_and_gateway_keys_have_distinct_roles() {
         )
         .is_err()
     );
+
+    // Revoking the transport gateway or its replica refuses the same request even while the
+    // actor, tenant's backend, and signed catalog entry remain authorized.
+    for selector in [
+        RevocationSelector::Workload(gateway.spiffe_id().clone()),
+        RevocationSelector::PodInstance(gateway.pod_uid().unwrap().clone()),
+        RevocationSelector::TenantNamespace(gateway.spiffe_id().namespace().unwrap()),
+    ] {
+        let mut revoked = RevocationSet::new();
+        revoked.insert(selector);
+        assert!(matches!(
+            svc.exchange(
+                exchange(&root.compact_jws, &gateway),
+                &world.roots,
+                &revoked,
+                T0
+            ),
+            Err(MintError::Revoked { .. })
+        ));
+        assert!(matches!(
+            svc.renew(
+                renewal(&child.compact_jws, &target, &gateway),
+                &world.roots,
+                &revoked,
+                T0
+            ),
+            Err(MintError::Revoked { .. })
+        ));
+    }
 
     let mut strong = root_request;
     strong.high_assurance = true;
