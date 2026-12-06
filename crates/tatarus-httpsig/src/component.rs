@@ -124,13 +124,9 @@ impl MessageComponents {
 /// Builds the signature base string per RFC 9421 section 2.5.
 ///
 /// The signature base is a concatenation of component lines followed by
-/// the `@signature-params` line. Each component line is:
-///
-///     "<component-id>": <value>\n
-///
-/// The `@signature-params` line is:
-///
-///     "@signature-params": <params-value>
+/// the `@signature-params` line. Each component line is
+/// `"<component-id>": <value>\n` and the final line is
+/// `"@signature-params": <params-value>`.
 ///
 /// # Errors
 /// Returns an error if a required component is missing from the message.
