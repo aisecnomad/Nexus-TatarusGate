@@ -83,7 +83,7 @@ def main(root):
         head = invoke(cmd + ["verify", "--head", denied["receipt"]], 0)
         assert head["count"] == 7
         with (root / "receipts.jsonl").open("xb") as output:
-            subprocess.run(cmd + ["export"], stdout=output, check=True)
+            subprocess.run(cmd + ["export", "--head", denied["receipt"]], stdout=output, check=True)
         print(json.dumps(head))
 
 

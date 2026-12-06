@@ -74,10 +74,13 @@ txn=del-99481a0c-3e12-4b77-88c1-0029a8f71c44
 
 The revoked call returns HTTP 401 and the CLI exits with status 1. A new transaction can still read the catalog. Mints and the final decision check revocation inside SQLite write transactions. The kill survives a node restart. A read already accepted by the backend may finish.
 
-In a fresh rig, the two successful requests, revocation and refused call above produce seven signed records. Each local record commits to a signed Nexus-Symbiote v1 receipt stored in the same transaction. The JSONL export is that wire format. A verifier can take its trusted audit public key from a separate path. Retaining a terminal digest externally lets the verifier detect removal of the tail.
+In a fresh rig, the two successful requests, revocation and refused call above produce seven signed records. Each local record commits to a signed Nexus-Symbiote v1 receipt stored in the same transaction. Before writing the first JSONL line, `export` verifies every local signature, chain link and wire commitment in one SQLite snapshot. Receipts appended during verification are available on the next export.
+
+Supply an independently retained audit public key and the exact local terminal digest to verify or export a particular history. A shorter valid chain or one that has since grown fails the digest check. Without a retained digest, a valid prefix can pass verification.
 
 ```sh
 .venv/bin/python -m tatarusgate verify --public-key /path/to/audit.pub --head EXPECTED_LOCAL_DIGEST
+.venv/bin/python -m tatarusgate export --public-key /path/to/audit.pub --head EXPECTED_LOCAL_DIGEST > receipts.jsonl
 ```
 
 Keys, pins and the SQLite database live in `.state/`, which Git ignores. Create a fresh rig under a new path after certificate expiry. Pass `--state PATH` before the command in every terminal. Stop either service with Ctrl-C.
