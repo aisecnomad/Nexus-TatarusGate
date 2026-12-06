@@ -121,4 +121,14 @@ components:
   envoy-servers: { level: none }
   sdk: { level: none }
   behaviour-detector: { level: none }
-  state-store: { level: none }
+  state-store:
+    level: library
+    crates: [tatarus-state-store]
+    note: >-
+      Phase 1 state-store contracts: 3-zone PostgreSQL fenced-failover primary database with
+      monotonic fencing epochs, atomic mint transactions (high-impact running totals, single-use
+      approval consumption, monotonic taint watermarks), 50 ms deadline, live-tree replica reads
+      during failover, 60 s tree expiry on primary loss, day-0 encryption and Valkey security vs
+      volatile separation checks, fail-closed volatile replay cache with post-rebuild cutoff, and
+      single-record erasable subject-to-person directory. Live PostgreSQL/Valkey drivers and
+      Kubernetes deployment manifests are separate.

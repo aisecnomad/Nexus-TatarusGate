@@ -15,39 +15,39 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 
 | Class | Requirements | Security-critical |
 | --- | ---: | ---: |
-| names a component with no code on any branch | 2,290 | 1,442 |
+| names a component with no code on any branch | 2,145 | 1,320 |
 | every component has code, but at least one only on another branch | 23 | 19 |
-| every component has code on this branch, at least one only as primitives | 1,398 | 1,150 |
-| every component has a library on this branch | 178 | 146 |
+| every component has code on this branch, at least one only as primitives | 1,516 | 1,248 |
+| every component has a library on this branch | 205 | 170 |
 | **All** | **3,889** | **2,757** |
 
 ## By section
 
 | Section | Prefix | Total | No code anywhere | Other branch | Primitives | Library |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Guarantees, architecture principles and product capabilities | PRIN | 154 | 90 | 0 | 59 | 5 |
-| Architecture at a glance, terms, scope and components | ARCH | 266 | 156 | 0 | 93 | 17 |
+| Guarantees, architecture principles and product capabilities | PRIN | 154 | 84 | 0 | 65 | 5 |
+| Architecture at a glance, terms, scope and components | ARCH | 266 | 152 | 0 | 97 | 17 |
 | Enforcement modes | MODE | 182 | 168 | 0 | 13 | 1 |
-| Request lifecycle | LIFE | 236 | 75 | 0 | 156 | 5 |
-| Identity and trust | IDN | 152 | 56 | 0 | 87 | 9 |
-| Delegation | DEL | 124 | 28 | 0 | 94 | 2 |
-| Authorization and policy | POL | 142 | 72 | 0 | 68 | 2 |
-| Human approval | APR | 129 | 40 | 0 | 88 | 1 |
-| Tool, MCP, A2A and model mediation | MED | 209 | 65 | 0 | 136 | 8 |
+| Request lifecycle | LIFE | 236 | 68 | 0 | 163 | 5 |
+| Identity and trust | IDN | 152 | 55 | 0 | 88 | 9 |
+| Delegation | DEL | 124 | 12 | 0 | 110 | 2 |
+| Authorization and policy | POL | 142 | 68 | 0 | 72 | 2 |
+| Human approval | APR | 129 | 39 | 0 | 89 | 1 |
+| Tool, MCP, A2A and model mediation | MED | 209 | 61 | 0 | 140 | 8 |
 | Inspection | INS | 248 | 136 | 0 | 111 | 1 |
-| Data protection | DAT | 172 | 106 | 1 | 59 | 6 |
+| Data protection | DAT | 172 | 78 | 1 | 74 | 19 |
 | Persistent memory | MEM | 144 | 131 | 0 | 2 | 11 |
 | Sandboxed execution | SBX | 84 | 50 | 0 | 29 | 5 |
-| Supply chain and closed-loop governance | SUP | 138 | 114 | 2 | 18 | 4 |
-| Revocation and kill switch | REV | 151 | 63 | 0 | 56 | 32 |
-| Key management | KEY | 146 | 83 | 1 | 44 | 18 |
-| Threat model | THR | 218 | 112 | 0 | 99 | 7 |
-| Observability and audit | OBS | 171 | 62 | 2 | 83 | 24 |
-| Deployment, availability and performance | DEP | 310 | 240 | 1 | 55 | 14 |
-| Operations | OPS | 122 | 104 | 0 | 18 | 0 |
+| Supply chain and closed-loop governance | SUP | 138 | 113 | 2 | 18 | 5 |
+| Revocation and kill switch | REV | 151 | 58 | 0 | 57 | 36 |
+| Key management | KEY | 146 | 72 | 1 | 54 | 19 |
+| Threat model | THR | 218 | 108 | 0 | 103 | 7 |
+| Observability and audit | OBS | 171 | 61 | 2 | 83 | 25 |
+| Deployment, availability and performance | DEP | 310 | 195 | 1 | 93 | 21 |
+| Operations | OPS | 122 | 103 | 0 | 19 | 0 |
 | Build and release integrity | REL | 99 | 92 | 3 | 4 | 0 |
-| Compliance and certification posture | CMP | 121 | 104 | 13 | 3 | 1 |
-| Roadmap | RMP | 171 | 143 | 0 | 23 | 5 |
+| Compliance and certification posture | CMP | 121 | 103 | 13 | 4 | 1 |
+| Roadmap | RMP | 171 | 138 | 0 | 28 | 5 |
 
 ## By component
 
@@ -55,6 +55,7 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | --- | --- | --- | --- | ---: |
 | `registry` | library | `tatarus-registry` | `claude/zealous-bardeen-biriqv`: `tatarus-pin` | 398 |
 | `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api` | none | 314 |
+| `state-store` | library | `tatarus-state-store` | none | 234 |
 | `audit-ledger` | library | `tatarus-audit-ledger`, `tatarus-wal`, `tatarus-trust`, `tatarus-crypto` | none | 200 |
 | `key-manager` | library | `tatarus-crypto` | none | 180 |
 | `receipt-wal` | library | `tatarus-wal` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
@@ -66,7 +67,6 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | `docs` | none | none | none | 364 |
 | `operations` | none | none | none | 347 |
 | `deployment` | none | none | none | 246 |
-| `state-store` | none | none | none | 234 |
 | `release-pipeline` | none | none | none | 218 |
 | `fast-path` | none | none | none | 207 |
 | `controller` | none | none | none | 187 |
