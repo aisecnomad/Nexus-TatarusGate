@@ -1926,6 +1926,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-audit-ledger"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-canon"
 version = "0.1.0"
 dependencies = [
@@ -2114,6 +2130,16 @@ dependencies = [
  "proptest",
  "serde_json",
  "tatarus-canon",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-state-store"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
  "tatarus-core",
  "thiserror",
 ]

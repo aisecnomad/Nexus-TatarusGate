@@ -1174,7 +1174,7 @@ fn inspect_structure(
     if matches!(owner, BundleOwner::Team(_)) && policy.effect() == CedarEffect::Permit {
         let covers_everything = covers_whole_scope(policy, schema);
         if covers_everything {
-            match conditions.always_hold() {
+            match conditions.always_hold(Some(schema)) {
                 Ok(constant_true) => {
                     if constant_true || !facts.has_when {
                         kinds.push(FindingKind::UnscopedPermit);
@@ -1995,6 +1995,8 @@ mod tests {
         for scoped in [
             r#"@id("p") permit (principal, action == Tatarus::Action::"tools/call", resource) when { true };"#,
             r#"@id("p") permit (principal, action in [Tatarus::Action::"tools/call"], resource) when { true };"#,
+            r#"@id("p") permit (principal, action, resource) when { action in [Tatarus::Action::"tools/call"] };"#,
+            r#"@id("p") permit (principal, action, resource) when { principal is Tatarus::Agent && context.boundary };"#,
             r#"@id("p") permit (principal, action, resource) when { resource.backend == "erp" };"#,
             r#"@id("p") permit (principal, action, resource) when { true } when { context.boundary };"#,
             r#"@id("p") permit (principal, action, resource) when { true } unless { context.boundary };"#,
@@ -2003,6 +2005,24 @@ mod tests {
                 errors(&lint_team(scoped)),
                 Vec::<&FindingKind>::new(),
                 "{scoped}"
+            );
+        }
+
+        // Schema-guaranteed predicates in `when`/`unless` do not restrict the
+        // permit and must still be refused as `UnscopedPermit`.
+        for bypass in [
+            r#"@id("all") permit (principal, action, resource) when { principal is Tatarus::Agent };"#,
+            r#"@id("all") permit (principal, action, resource) when { resource is Tatarus::Tool };"#,
+            r#"@id("all") permit (principal, action, resource) when { principal is Tatarus::Agent && resource is Tatarus::Tool };"#,
+            r#"@id("all") permit (principal, action, resource) when { action in [Tatarus::Action::"tools/call", Tatarus::Action::"tools/list"] };"#,
+            r#"@id("all") permit (principal, action, resource) unless { !(principal is Tatarus::Agent) };"#,
+            r#"@id("all") permit (principal, action, resource) when { principal == principal };"#,
+            r#"@id("all") permit (principal, action, resource) unless { resource != resource };"#,
+        ] {
+            assert_eq!(
+                errors(&lint_team(bypass)),
+                [&FindingKind::UnscopedPermit],
+                "{bypass}"
             );
         }
     }

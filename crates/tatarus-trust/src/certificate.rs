@@ -355,6 +355,7 @@ pub struct CertifiedKey {
     class: WorkingKeyClass,
     subject: SpiffeId,
     pod_uid: Option<PodUid>,
+    issued_at: UnixMillis,
     not_before: UnixMillis,
     not_after: UnixMillis,
     custody: KeyCustody,
@@ -390,6 +391,12 @@ impl CertifiedKey {
     #[must_use]
     pub fn pod_uid(&self) -> Option<&PodUid> {
         self.pod_uid.as_ref()
+    }
+
+    /// The time of issue authenticated by the certificate's issuer.
+    #[must_use]
+    pub fn issued_at(&self) -> UnixMillis {
+        self.issued_at
     }
 
     /// The first moment the key may be used.
@@ -484,6 +491,7 @@ fn certified(cert: KeyCertificate, custody: KeyCustody) -> CertifiedKey {
         class: cert.class,
         subject: cert.subject,
         pod_uid: cert.pod_uid,
+        issued_at: cert.issued_at,
         not_before: cert.not_before,
         not_after: cert.not_after,
         custody,

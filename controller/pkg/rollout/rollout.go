@@ -1,0 +1,694 @@
+// Package rollout implements the off-path control-plane rollout lifecycle for
+// tunable controls (RMP-002) and the non-bypassable exclusion of Phase 0
+// foundations from audit or off modes (RMP-003).
+//
+// Per ADR-0001 and ADR-M001, this Go package lives strictly in the off-path
+// control plane with zero third-party dependencies and holds no signing keys.
+//
+// Security invariants enforced:
+//  1. Phase 0 foundations (RMP-003) have no off or audit mode: they are always
+//     enforced from deployment and any attempt to register them as tunable,
+//     enter audit mode, or disable them fails closed with
+//     ErrFoundationHasNoAuditMode.
+//  2. Every newly registered tunable control ships in StageOff (RMP-002). Direct
+//     registration in StageAudit or StageEnforce is refused.
+//  3. StageEnforce is reachable ONLY from StageAudit after at least
+//     MinAuditPeriod (default and minimum 14 days / 336 hours) of verified
+//     monotonic elapsed time AND only with an explicit non-nil RollbackTrigger
+//     attached (leaving the deployment-specific threshold predicate injectable
+//     until RMP-Q2 is resolved by the maintainer).
+//  4. In StageAudit, Evaluate records would-be refusals in a bounded audit log
+//     without refusing traffic.
+//  5. While in StageEnforce, CheckRollback evaluates the attached
+//     RollbackTrigger and automatically rolls the control back to its
+//     configured RollbackTarget (StageAudit or StageOff), recording a
+//     RollbackEvent and resetting AuditStartedAt so a tripped control cannot
+//     immediately flap back into StageEnforce without completing a fresh audit
+//     window.
+package rollout
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// MinAuditPeriod is the non-negotiable two-week (14 days) minimum audit
+	// window required by RMP-002 before any tunable control may enforce.
+	MinAuditPeriod = 14 * 24 * time.Hour
+
+	// MaxAuditPeriodDays caps declarative tunable audit windows at one year
+	// so AuditPeriodDays * 24h cannot overflow signed 64-bit time.Duration
+	// (~106,751 days) or create multi-decade promotion denial-of-service.
+	MaxAuditPeriodDays = 365
+
+	// MaxAuditPeriod is the maximum allowed tunable audit window (365 days).
+	MaxAuditPeriod = MaxAuditPeriodDays * 24 * time.Hour
+
+	// DefaultMaxAuditEvents bounds in-memory would-be-refusal audit records per
+	// control so an adversarial traffic burst cannot exhaust control-plane RAM.
+	DefaultMaxAuditEvents = 1024
+)
+
+var (
+	// ErrInvalidControlID is returned for an empty or malformed control name.
+	ErrInvalidControlID = errors.New("rollout: control ID must be non-empty lowercase ASCII [a-z0-9._-]")
+	// ErrFoundationHasNoAuditMode is returned when any caller attempts to
+	// register a Phase 0 foundation as tunable or transition it to off/audit
+	// mode (RMP-003).
+	ErrFoundationHasNoAuditMode = errors.New("rollout: Phase 0 foundation controls have no off or audit mode (RMP-003)")
+	// ErrControlAlreadyRegistered is returned on duplicate registration.
+	ErrControlAlreadyRegistered = errors.New("rollout: control is already registered")
+	// ErrControlNotFound is returned when referencing an unregistered control.
+	ErrControlNotFound = errors.New("rollout: control not found")
+	// ErrInvalidTransition is returned for any disallowed stage jump (e.g.
+	// Off -> Enforce directly, or starting a tunable control outside StageOff).
+	ErrInvalidTransition = errors.New("rollout: invalid rollout stage transition")
+	// ErrAuditPeriodTooShort is returned when a requested minimum audit period
+	// is below the two-week RMP-002 floor.
+	ErrAuditPeriodTooShort = errors.New("rollout: audit period cannot be shorter than 14 days (RMP-002)")
+	// ErrAuditPeriodTooLong is returned when a requested audit period exceeds
+	// MaxAuditPeriod (365 days), preventing duration overflow and unbounded holds.
+	ErrAuditPeriodTooLong = errors.New("rollout: audit period cannot exceed 365 days")
+	// ErrAuditWindowIncomplete is returned when promotion to StageEnforce is
+	// attempted before MinAuditPeriod has elapsed in StageAudit.
+	ErrAuditWindowIncomplete = errors.New("rollout: two-week audit window has not yet elapsed (RMP-002)")
+	// ErrClockRollback is returned when a supplied timestamp is zero or precedes
+	// the control's last state-transition timestamp (fail closed).
+	ErrClockRollback = errors.New("rollout: non-monotonic or zero timestamp refused")
+	// ErrMissingRollbackTrigger is returned when promotion to StageEnforce is
+	// attempted without an automatic rollback predicate attached (RMP-002).
+	ErrMissingRollbackTrigger = errors.New("rollout: automatic rollback trigger is required to enforce (RMP-002)")
+	// ErrInvalidRollbackTarget is returned when a rollback target is neither
+	// StageAudit nor StageOff.
+	ErrInvalidRollbackTarget = errors.New("rollout: rollback target must be audit or off")
+	// ErrInvalidConfig is returned when a serialized rollout configuration fails
+	// strict schema validation.
+	ErrInvalidConfig = errors.New("rollout: invalid or non-strict rollout configuration")
+)
+
+// ControlClass distinguishes Phase 0 always-enforced foundations (RMP-003) from
+// tunable controls governed by the off -> audit -> enforce lifecycle (RMP-002).
+type ControlClass string
+
+const (
+	// ClassPhase0Foundation denotes a Phase 0 foundation control that is in
+	// force from deployment and statically excluded from off/audit stages.
+	ClassPhase0Foundation ControlClass = "phase0_foundation"
+	// ClassTunable denotes a Phase 1+ tunable control governed by RMP-002.
+	ClassTunable ControlClass = "tunable"
+)
+
+// Stage is the lifecycle state of a control.
+type Stage string
+
+const (
+	// StageOff is the mandatory initial state of every newly introduced tunable
+	// control (RMP-002).
+	StageOff Stage = "off"
+	// StageAudit records would-be refusals without denying traffic (RMP-002).
+	StageAudit Stage = "audit"
+	// StageEnforce actively enforces refusals with automatic rollback active.
+	StageEnforce Stage = "enforce"
+	// StageAlwaysEnforce is the immutable state of Phase 0 foundations (RMP-003).
+	StageAlwaysEnforce Stage = "always_enforce"
+)
+
+// CanonicalPhase0Foundations lists the built-in Phase 0 foundation controls
+// that are statically barred from entering off or audit mode (RMP-003).
+var canonicalPhase0Foundations = map[string]struct{}{
+	"revocation_service":      {},
+	"freshness_heartbeat":     {},
+	"release_provenance_gate": {},
+	"local_receipt_spool":     {},
+	"telemetry_tracing":       {},
+	"spiffe_workload_mtls":    {},
+}
+
+// IsCanonicalPhase0Foundation reports whether id names a built-in Phase 0
+// foundation control (RMP-003).
+func IsCanonicalPhase0Foundation(id string) bool {
+	_, ok := canonicalPhase0Foundations[id]
+	return ok
+}
+
+// TelemetrySnapshot holds operational counters fed to an enforcing control's
+// injected RollbackTrigger predicate.
+type TelemetrySnapshot struct {
+	ObservedAt    time.Time
+	TotalRequests uint64
+	Refusals      uint64
+	Errors        uint64
+	LatencyP99Ms  uint64
+}
+
+// RollbackTrigger decides whether an enforcing control must automatically roll
+// back given current telemetry. Returning (true, reason) triggers automatic
+// rollback. The threshold definition itself is injected by the deployment or
+// maintainer (RMP-Q2), while the state machine guarantees the trigger is
+// present and honoured.
+type RollbackTrigger func(snapshot TelemetrySnapshot) (shouldRollback bool, reason string)
+
+// AuditRecord captures a single would-be refusal observed in StageAudit without
+// leaking request bodies or credentials.
+type AuditRecord struct {
+	ControlID         string
+	RequestID         string
+	WouldRefuseReason string
+	ObservedAt        time.Time
+}
+
+// RollbackEvent records an automatic rollback from StageEnforce.
+type RollbackEvent struct {
+	ControlID  string
+	FromStage  Stage
+	ToStage    Stage
+	Reason     string
+	OccurredAt time.Time
+}
+
+// EvaluationResult is the outcome of evaluating a control against a candidate
+// refusal decision.
+type EvaluationResult struct {
+	Stage       Stage
+	Allow       bool
+	WouldRefuse bool
+	RefuseCode  string
+}
+
+// ControlState is an immutable view of a registered control.
+type ControlState struct {
+	ID              string
+	Class           ControlClass
+	Stage           Stage
+	AuditPeriod     time.Duration
+	RollbackTarget  Stage
+	RegisteredAt    time.Time
+	LastTransition  time.Time
+	AuditStartedAt  time.Time
+	EnforcedAt      time.Time
+	AuditEventCount uint64
+	RollbackCount   uint64
+	LastRollback    *RollbackEvent
+}
+
+type controlEntry struct {
+	id              string
+	class           ControlClass
+	stage           Stage
+	auditPeriod     time.Duration
+	rollbackTarget  Stage
+	trigger         RollbackTrigger
+	registeredAt    time.Time
+	lastTransition  time.Time
+	auditStartedAt  time.Time
+	enforcedAt      time.Time
+	auditEvents     []AuditRecord
+	auditEventCount uint64
+	rollbackCount   uint64
+	lastRollback    *RollbackEvent
+}
+
+// Controller manages rollout stages for tunable controls (RMP-002) while
+// enforcing the no-audit-mode invariant on Phase 0 foundations (RMP-003).
+type Controller struct {
+	mu             sync.RWMutex
+	controls       map[string]*controlEntry
+	maxAuditEvents int
+}
+
+// NewController creates a rollout Controller pre-populated with all canonical
+// Phase 0 foundation controls pinned to StageAlwaysEnforce.
+func NewController(now time.Time) (*Controller, error) {
+	if now.IsZero() {
+		return nil, ErrClockRollback
+	}
+	utc := now.UTC()
+	c := &Controller{
+		controls:       make(map[string]*controlEntry),
+		maxAuditEvents: DefaultMaxAuditEvents,
+	}
+	for id := range canonicalPhase0Foundations {
+		c.controls[id] = &controlEntry{
+			id:             id,
+			class:          ClassPhase0Foundation,
+			stage:          StageAlwaysEnforce,
+			registeredAt:   utc,
+			lastTransition: utc,
+		}
+	}
+	return c, nil
+}
+
+// RegisterFoundation registers an additional Phase 0 foundation control as
+// permanently enforced (RMP-003).
+func (c *Controller) RegisterFoundation(id string, now time.Time) error {
+	if err := validateControlID(id); err != nil {
+		return err
+	}
+	if now.IsZero() {
+		return ErrClockRollback
+	}
+	utc := now.UTC()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.controls[id]; exists {
+		return ErrControlAlreadyRegistered
+	}
+	c.controls[id] = &controlEntry{
+		id:             id,
+		class:          ClassPhase0Foundation,
+		stage:          StageAlwaysEnforce,
+		registeredAt:   utc,
+		lastTransition: utc,
+	}
+	return nil
+}
+
+// RegisterTunable registers a new Phase 1+ tunable control in StageOff
+// (RMP-002). auditPeriod must be at least MinAuditPeriod (14 days); passing 0
+// selects MinAuditPeriod. rollbackTarget must be StageAudit (default when
+// empty) or StageOff.
+func (c *Controller) RegisterTunable(
+	id string,
+	auditPeriod time.Duration,
+	rollbackTarget Stage,
+	now time.Time,
+) error {
+	if err := validateControlID(id); err != nil {
+		return err
+	}
+	if IsCanonicalPhase0Foundation(id) {
+		return ErrFoundationHasNoAuditMode
+	}
+	if now.IsZero() {
+		return ErrClockRollback
+	}
+	if auditPeriod == 0 {
+		auditPeriod = MinAuditPeriod
+	}
+	if auditPeriod < MinAuditPeriod {
+		return ErrAuditPeriodTooShort
+	}
+	if auditPeriod > MaxAuditPeriod {
+		return ErrAuditPeriodTooLong
+	}
+	if rollbackTarget == "" {
+		rollbackTarget = StageAudit
+	}
+	if rollbackTarget != StageAudit && rollbackTarget != StageOff {
+		return ErrInvalidRollbackTarget
+	}
+
+	utc := now.UTC()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing, exists := c.controls[id]; exists {
+		if existing.class == ClassPhase0Foundation {
+			return ErrFoundationHasNoAuditMode
+		}
+		return ErrControlAlreadyRegistered
+	}
+	c.controls[id] = &controlEntry{
+		id:             id,
+		class:          ClassTunable,
+		stage:          StageOff,
+		auditPeriod:    auditPeriod,
+		rollbackTarget: rollbackTarget,
+		registeredAt:   utc,
+		lastTransition: utc,
+	}
+	return nil
+}
+
+// EnterAudit transitions a tunable control from StageOff to StageAudit and
+// records the verified audit start time. Phase 0 foundations are refused.
+func (c *Controller) EnterAudit(id string, now time.Time) error {
+	if now.IsZero() {
+		return ErrClockRollback
+	}
+	utc := now.UTC()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.controls[id]
+	if !ok {
+		return ErrControlNotFound
+	}
+	if entry.class == ClassPhase0Foundation {
+		return ErrFoundationHasNoAuditMode
+	}
+	if entry.stage != StageOff {
+		return fmt.Errorf("%w: %s is in stage %s, expected %s", ErrInvalidTransition, id, entry.stage, StageOff)
+	}
+	if utc.Before(entry.lastTransition) {
+		return ErrClockRollback
+	}
+	entry.stage = StageAudit
+	entry.auditStartedAt = utc
+	entry.lastTransition = utc
+	return nil
+}
+
+// PromoteToEnforce transitions a tunable control from StageAudit to
+// StageEnforce after verifying:
+//   - the control is not a Phase 0 foundation (already always_enforce),
+//   - it is currently in StageAudit (cannot jump directly from StageOff),
+//   - the clock did not roll back and now.Sub(auditStartedAt) >= auditPeriod,
+//   - a non-nil automatic RollbackTrigger is provided.
+func (c *Controller) PromoteToEnforce(id string, trigger RollbackTrigger, now time.Time) error {
+	if now.IsZero() {
+		return ErrClockRollback
+	}
+	utc := now.UTC()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.controls[id]
+	if !ok {
+		return ErrControlNotFound
+	}
+	if entry.class == ClassPhase0Foundation {
+		return ErrFoundationHasNoAuditMode
+	}
+	if entry.stage != StageAudit {
+		return fmt.Errorf("%w: %s is in stage %s, expected %s", ErrInvalidTransition, id, entry.stage, StageAudit)
+	}
+	if trigger == nil {
+		return ErrMissingRollbackTrigger
+	}
+	if utc.Before(entry.auditStartedAt) || utc.Before(entry.lastTransition) {
+		return ErrClockRollback
+	}
+	elapsed := utc.Sub(entry.auditStartedAt)
+	if elapsed < entry.auditPeriod {
+		return fmt.Errorf(
+			"%w: %s audited for %s, need %s",
+			ErrAuditWindowIncomplete,
+			id,
+			elapsed,
+			entry.auditPeriod,
+		)
+	}
+	entry.stage = StageEnforce
+	entry.trigger = trigger
+	entry.enforcedAt = utc
+	entry.lastTransition = utc
+	return nil
+}
+
+// Disable transitions a tunable control back to StageOff. Phase 0 foundations
+// cannot be disabled and fail closed with ErrFoundationHasNoAuditMode.
+func (c *Controller) Disable(id string, now time.Time) error {
+	if now.IsZero() {
+		return ErrClockRollback
+	}
+	utc := now.UTC()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.controls[id]
+	if !ok {
+		return ErrControlNotFound
+	}
+	if entry.class == ClassPhase0Foundation {
+		return ErrFoundationHasNoAuditMode
+	}
+	if utc.Before(entry.lastTransition) {
+		return ErrClockRollback
+	}
+	entry.stage = StageOff
+	entry.trigger = nil
+	entry.auditStartedAt = time.Time{}
+	entry.lastTransition = utc
+	return nil
+}
+
+// CheckRollback evaluates an enforcing control's RollbackTrigger against
+// snapshot. If the trigger fires, the control automatically transitions to its
+// configured RollbackTarget (resetting AuditStartedAt when rolling back to
+// StageAudit so it cannot immediately re-enforce without a fresh audit window)
+// and returns the RollbackEvent.
+func (c *Controller) CheckRollback(id string, snapshot TelemetrySnapshot) (*RollbackEvent, error) {
+	if snapshot.ObservedAt.IsZero() {
+		return nil, ErrClockRollback
+	}
+	utc := snapshot.ObservedAt.UTC()
+	snapshot.ObservedAt = utc
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.controls[id]
+	if !ok {
+		return nil, ErrControlNotFound
+	}
+	if entry.class == ClassPhase0Foundation {
+		return nil, ErrFoundationHasNoAuditMode
+	}
+	if entry.stage != StageEnforce {
+		return nil, nil
+	}
+	if utc.Before(entry.lastTransition) {
+		return nil, ErrClockRollback
+	}
+	if entry.trigger == nil {
+		// Defensive fail-safe: an enforcing control without a trigger rolls back immediately.
+		return c.applyRollbackLocked(entry, "missing rollback trigger", utc), nil
+	}
+	shouldRollback, reason := entry.trigger(snapshot)
+	if !shouldRollback {
+		return nil, nil
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "rollback trigger fired"
+	}
+	return c.applyRollbackLocked(entry, reason, utc), nil
+}
+
+func (c *Controller) applyRollbackLocked(entry *controlEntry, reason string, now time.Time) *RollbackEvent {
+	event := RollbackEvent{
+		ControlID:  entry.id,
+		FromStage:  entry.stage,
+		ToStage:    entry.rollbackTarget,
+		Reason:     reason,
+		OccurredAt: now,
+	}
+	entry.stage = entry.rollbackTarget
+	entry.trigger = nil
+	entry.lastTransition = now
+	if entry.rollbackTarget == StageAudit {
+		entry.auditStartedAt = now
+	} else {
+		entry.auditStartedAt = time.Time{}
+	}
+	entry.rollbackCount++
+	eventCopy := event
+	entry.lastRollback = &eventCopy
+	return &event
+}
+
+// Evaluate applies the control's current stage to a candidate decision:
+//   - StageOff: allows traffic without recording an audit refusal.
+//   - StageAudit: allows traffic; if candidateWouldRefuse is true, records an
+//     AuditRecord and marks WouldRefuse=true.
+//   - StageEnforce / StageAlwaysEnforce: refuses when candidateWouldRefuse is
+//     true, otherwise allows.
+func (c *Controller) Evaluate(
+	id string,
+	requestID string,
+	candidateWouldRefuse bool,
+	refuseReason string,
+	now time.Time,
+) (EvaluationResult, error) {
+	if now.IsZero() {
+		return EvaluationResult{}, ErrClockRollback
+	}
+	utc := now.UTC()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.controls[id]
+	if !ok {
+		return EvaluationResult{}, ErrControlNotFound
+	}
+	switch entry.stage {
+	case StageOff:
+		return EvaluationResult{
+			Stage: StageOff,
+			Allow: true,
+		}, nil
+	case StageAudit:
+		if candidateWouldRefuse {
+			entry.auditEventCount++
+			rec := AuditRecord{
+				ControlID:         entry.id,
+				RequestID:         requestID,
+				WouldRefuseReason: refuseReason,
+				ObservedAt:        utc,
+			}
+			if len(entry.auditEvents) >= c.maxAuditEvents {
+				copy(entry.auditEvents, entry.auditEvents[1:])
+				entry.auditEvents[len(entry.auditEvents)-1] = rec
+			} else {
+				entry.auditEvents = append(entry.auditEvents, rec)
+			}
+			return EvaluationResult{
+				Stage:       StageAudit,
+				Allow:       true,
+				WouldRefuse: true,
+				RefuseCode:  refuseReason,
+			}, nil
+		}
+		return EvaluationResult{
+			Stage: StageAudit,
+			Allow: true,
+		}, nil
+	case StageEnforce, StageAlwaysEnforce:
+		if candidateWouldRefuse {
+			return EvaluationResult{
+				Stage:       entry.stage,
+				Allow:       false,
+				WouldRefuse: true,
+				RefuseCode:  refuseReason,
+			}, nil
+		}
+		return EvaluationResult{
+			Stage: entry.stage,
+			Allow: true,
+		}, nil
+	default:
+		// Fail closed on any impossible stage.
+		return EvaluationResult{
+			Stage:      entry.stage,
+			Allow:      false,
+			RefuseCode: "invalid_rollout_stage",
+		}, ErrInvalidTransition
+	}
+}
+
+// State returns an immutable snapshot of a registered control.
+func (c *Controller) State(id string) (ControlState, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry, ok := c.controls[id]
+	if !ok {
+		return ControlState{}, ErrControlNotFound
+	}
+	var lastRB *RollbackEvent
+	if entry.lastRollback != nil {
+		cp := *entry.lastRollback
+		lastRB = &cp
+	}
+	return ControlState{
+		ID:              entry.id,
+		Class:           entry.class,
+		Stage:           entry.stage,
+		AuditPeriod:     entry.auditPeriod,
+		RollbackTarget:  entry.rollbackTarget,
+		RegisteredAt:    entry.registeredAt,
+		LastTransition:  entry.lastTransition,
+		AuditStartedAt:  entry.auditStartedAt,
+		EnforcedAt:      entry.enforcedAt,
+		AuditEventCount: entry.auditEventCount,
+		RollbackCount:   entry.rollbackCount,
+		LastRollback:    lastRB,
+	}, nil
+}
+
+// AuditEvents returns a copy of recorded would-be-refusal events for a control.
+func (c *Controller) AuditEvents(id string) ([]AuditRecord, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry, ok := c.controls[id]
+	if !ok {
+		return nil, ErrControlNotFound
+	}
+	out := make([]AuditRecord, len(entry.auditEvents))
+	copy(out, entry.auditEvents)
+	return out, nil
+}
+
+// ControlIDs returns all registered control IDs in sorted order.
+func (c *Controller) ControlIDs() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ids := make([]string, 0, len(c.controls))
+	for id := range c.controls {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// ControlSpec is the strict JSON configuration schema for declaring a new
+// tunable control in control-plane manifests.
+type ControlSpec struct {
+	ID              string `json:"id"`
+	InitialStage    Stage  `json:"initial_stage"`
+	AuditPeriodDays int    `json:"audit_period_days"`
+	RollbackTarget  Stage  `json:"rollback_target,omitempty"`
+}
+
+// ParseControlSpecStrictly decodes and validates a single JSON ControlSpec,
+// rejecting non-object/null inputs, unknown fields, trailing JSON tokens,
+// Phase 0 foundation IDs, initial stages other than StageOff, and audit
+// windows outside [14, MaxAuditPeriodDays] days.
+func ParseControlSpecStrictly(raw []byte) (ControlSpec, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ControlSpec{}, fmt.Errorf("%w: expected JSON object", ErrInvalidConfig)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	var spec ControlSpec
+	if err := dec.Decode(&spec); err != nil {
+		return ControlSpec{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
+	// Reject trailing garbage after the first JSON value.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return ControlSpec{}, fmt.Errorf("%w: trailing data after JSON object", ErrInvalidConfig)
+	}
+	if err := validateControlID(spec.ID); err != nil {
+		return ControlSpec{}, err
+	}
+	if IsCanonicalPhase0Foundation(spec.ID) {
+		return ControlSpec{}, ErrFoundationHasNoAuditMode
+	}
+	if spec.InitialStage != StageOff {
+		return ControlSpec{}, fmt.Errorf("%w: new tunable control %q must ship in %q, got %q", ErrInvalidTransition, spec.ID, StageOff, spec.InitialStage)
+	}
+	if spec.AuditPeriodDays < 14 {
+		return ControlSpec{}, ErrAuditPeriodTooShort
+	}
+	if spec.AuditPeriodDays > MaxAuditPeriodDays {
+		return ControlSpec{}, ErrAuditPeriodTooLong
+	}
+	if spec.RollbackTarget == "" {
+		spec.RollbackTarget = StageAudit
+	}
+	if spec.RollbackTarget != StageAudit && spec.RollbackTarget != StageOff {
+		return ControlSpec{}, ErrInvalidRollbackTarget
+	}
+	return spec, nil
+}
+
+func validateControlID(id string) error {
+	if len(id) == 0 || len(id) > 128 {
+		return ErrInvalidControlID
+	}
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		isLower := b >= 'a' && b <= 'z'
+		isDigit := b >= '0' && b <= '9'
+		isPunct := b == '.' || b == '_' || b == '-'
+		if !isLower && !isDigit && !isPunct {
+			return ErrInvalidControlID
+		}
+	}
+	return nil
+}
