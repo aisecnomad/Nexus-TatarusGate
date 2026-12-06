@@ -1,0 +1,211 @@
+diff --git a/crates/agentgateway/src/mcp/session.rs b/crates/agentgateway/src/mcp/session.rs
+index 1ac03f87a3c47989c7defe212f0f188073c4731e..7c2efe6dea5e26ff348ccfce9bec5630642eeca3 100644
+--- a/crates/agentgateway/src/mcp/session.rs
++++ b/crates/agentgateway/src/mcp/session.rs
+@@ -474,13 +474,18 @@ impl Session {
+ 			Err(UpstreamError::Unavailable(message)) if req_id.is_some() && downstream_modern => {
+ 				Err(mcp::Error::Unavailable(req_id, message).into())
+ 			},
+-			// Upstream connectivity failures are retriable (503), not generic server errors (500).
++			// Only loss of the transport or a timeout is an availability error.
++			// The SDK also reports completed protocol errors through ServiceError.
+ 			Err(
+ 				e @ (UpstreamError::Send
+ 				| UpstreamError::Recv
+ 				| UpstreamError::StdioShutdown
+ 				| UpstreamError::Stdio(_)
+-				| UpstreamError::ServiceError(_)),
++				| UpstreamError::ServiceError(
++					rmcp::ServiceError::TransportClosed
++					| rmcp::ServiceError::TransportSend(_)
++					| rmcp::ServiceError::Timeout { .. },
++				)),
+ 			) => Err(mcp::Error::Unavailable(req_id, e.to_string()).into()),
+ 			Err(e) => Err(mcp::Error::SendError(req_id, e.to_string()).into()),
+ 		}
+@@ -1314,3 +1319,38 @@ fn get_client_info() -> ClientConfig {
+ 		Implementation::new("agentgateway", BuildInfo::new().version.to_string());
+ 	client_info
+ }
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++
++	#[tokio::test]
++	async fn service_errors_distinguish_completed_requests_from_lost_transports() {
++		let id = RequestId::Number(27);
++		let refused = rmcp::ServiceError::McpError(rmcp::ErrorData::invalid_request("rejected", None));
++		for (cause, unavailable) in [
++			(refused, false),
++			(rmcp::ServiceError::UnexpectedResponse, false),
++			(rmcp::ServiceError::TransportClosed, true),
++			(
++				rmcp::ServiceError::Timeout {
++					timeout: Duration::from_secs(1),
++				},
++				true,
++			),
++		] {
++			let error = Session::handle_error(Some(id.clone()), Err(cause.into()), false)
++				.await
++				.unwrap_err();
++			match error {
++				ProxyError::MCP(mcp::Error::Unavailable(Some(actual), _)) if unavailable => {
++					assert_eq!(actual, id);
++				},
++				ProxyError::MCP(mcp::Error::SendError(Some(actual), _)) if !unavailable => {
++					assert_eq!(actual, id);
++				},
++				other => panic!("unexpected MCP classification: {other:?}"),
++			}
++		}
++	}
++}
+diff --git a/crates/agentgateway/src/mcp/upstream/stdio.rs b/crates/agentgateway/src/mcp/upstream/stdio.rs
+index 7367f1095f88433b243efd537a70ce4f91aa083f..ed3171ad40f9589614f65112d6d08699ce83e974 100644
+--- a/crates/agentgateway/src/mcp/upstream/stdio.rs
++++ b/crates/agentgateway/src/mcp/upstream/stdio.rs
+@@ -15,8 +15,10 @@ use tokio::sync::mpsc::Sender;
+ use tokio::sync::{mpsc, oneshot};
+ use tracing::{debug, error, warn};
+ 
++use crate::mcp::ClientError;
+ use crate::mcp::mergestream::Messages;
+ use crate::mcp::upstream::{IncomingRequestContext, UpstreamError};
++use crate::proxy::ProxyError;
+ 
+ pub struct Process {
+ 	sender: mpsc::Sender<QueuedMessage>,
+@@ -105,8 +107,8 @@ impl Process {
+ 		self.queue(msg, ctx).await
+ 	}
+ 
+-	/// Waits until the message is sent. Only a rejected client credential is returned; other send
+-	/// failures stop the transport, which fails pending requests.
++	/// A local credential or route-policy refusal belongs to this request. A transport failure
++	/// stops the shared stream and fails its pending requests.
+ 	async fn queue(
+ 		&self,
+ 		msg: ClientJsonRpcMessage,
+@@ -168,7 +170,10 @@ impl Process {
+ 						Some((msg, ctx, rejected)) => match proc.send(msg, &ctx).await {
+ 							Ok(()) => {},
+ 							// Rejected before anything was sent, so the transport is still usable.
+-							Err(e) if e.is_client_bearer_token_rejection() => {
++							Err(e) if e.is_client_bearer_token_rejection()
++								|| matches!(e, UpstreamError::Http(ClientError::Proxy(
++									ProxyError::AuthorizationFailed | ProxyError::DirectResponse { .. }
++								))) => {
+ 								let _ = rejected.send(e);
+ 							},
+ 							Err(e) => {
+@@ -378,6 +383,55 @@ mod tests {
+ 		}
+ 	}
+ 
++	struct LocalPolicyResponse;
++
++	impl MCPTransport for LocalPolicyResponse {
++		async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
++			std::future::pending().await
++		}
++
++		fn send(
++			&mut self,
++			_: ClientJsonRpcMessage,
++			_: &IncomingRequestContext,
++		) -> impl Future<Output = Result<(), UpstreamError>> + Send + 'static {
++			let response = ::http::Response::builder()
++				.status(::http::StatusCode::FORBIDDEN)
++				.body(crate::http::Body::empty())
++				.unwrap();
++			std::future::ready(Err(
++				ClientError::Proxy(ProxyError::direct_response(response)).into(),
++			))
++		}
++
++		async fn close(&mut self) -> Result<(), UpstreamError> {
++			Ok(())
++		}
++	}
++
++	#[tokio::test]
++	async fn local_policy_response_reaches_its_caller_without_closing_the_stream() {
++		let process = Process::new(LocalPolicyResponse);
++		for id in [1, 2] {
++			let req = JsonRpcRequest {
++				jsonrpc: Default::default(),
++				id: RequestId::Number(id),
++				request: ClientRequest::PingRequest(Default::default()),
++			};
++			let err = process
++				.send_message(req, &IncomingRequestContext::empty())
++				.await
++				.unwrap_err();
++			let UpstreamError::Http(ClientError::Proxy(ProxyError::DirectResponse { response, .. })) =
++				err
++			else {
++				panic!("expected the policy response for this request");
++			};
++			assert_eq!(response.status(), ::http::StatusCode::FORBIDDEN);
++			assert!(process.is_alive());
++		}
++	}
++
+ 	#[tokio::test]
+ 	async fn test_process_error_reply_resolves_pending_request() {
+ 		let (tx, rx) = mpsc::channel(4);
+diff --git a/crates/agentgateway/src/proxy/httpproxy.rs b/crates/agentgateway/src/proxy/httpproxy.rs
+index 39605fc0cd297cfc4e56925c14b46f67404eb6e4..d86dc356de7787e926889890d8f1625b886c90b7 100644
+--- a/crates/agentgateway/src/proxy/httpproxy.rs
++++ b/crates/agentgateway/src/proxy/httpproxy.rs
+@@ -1113,15 +1113,15 @@ impl HTTPProxy {
+ 
+ 		// For non-AI requests, run ext_proc request mutation now (no provider translation
+ 		// ahead). For AI requests it is deferred to after translation in make_backend_call.
+-		if request_protocol != RequestProtocol::AI {
+-			if let Some(x) = response_policies.ext_proc.as_mut() {
+-				x.mutate_request(&mut req)
+-					.assert_size::<{ EXT_PROC_REQUEST_FUTURE_SIZE }>()
+-					.boxed()
+-					.await
+-					.snapshot_on_err(log, &mut req)?;
+-				dtrace::snapshot!(Request, "ext proc", &req);
+-			}
++		if request_protocol != RequestProtocol::AI
++			&& let Some(x) = response_policies.ext_proc.as_mut()
++		{
++			x.mutate_request(&mut req)
++				.assert_size::<{ EXT_PROC_REQUEST_FUTURE_SIZE }>()
++				.boxed()
++				.await
++				.snapshot_on_err(log, &mut req)?;
++			dtrace::snapshot!(Request, "ext proc", &req);
+ 		}
+ 
+ 		// With no explicit retry policy, Substrate only retries stale actor assignments.
+diff --git a/crates/agentgateway/src/transport/peer_cred.rs b/crates/agentgateway/src/transport/peer_cred.rs
+index ba50fb5293499a32d6f97d14cd4bba107cd5ad8c..2a330e7d464a9ef94f50b8fbde356d2cd14aba93 100644
+--- a/crates/agentgateway/src/transport/peer_cred.rs
++++ b/crates/agentgateway/src/transport/peer_cred.rs
+@@ -7,18 +7,12 @@
+ use std::io;
+ 
+ /// Expected peer identity for a Unix domain socket connection.
+-#[derive(Debug, Clone)]
++#[derive(Debug, Clone, Default)]
+ pub struct PeerCredentialPolicy {
+     /// The uid the peer process must run as. `None` skips verification.
+     pub expected_uid: Option<u32>,
+ }
+ 
+-impl Default for PeerCredentialPolicy {
+-    fn default() -> Self {
+-        Self { expected_uid: None }
+-    }
+-}
+-
+ impl PeerCredentialPolicy {
+     /// Returns true when verification is configured.
+     pub fn is_enabled(&self) -> bool {

@@ -798,6 +798,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -2060,13 +2061,16 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
+ "serde",
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-devpki",
  "tatarus-net",
  "tatarus-revocation-state",
+ "tatarus-trust",
  "tempfile",
+ "thiserror",
  "tokio",
 ]
 
@@ -2159,8 +2163,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tatarus-canon",
+ "tatarus-core",
  "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-revocation-api",
  "tatarus-revocation-state",
+ "tatarus-trust",
  "tempfile",
  "thiserror",
  "tokio",
