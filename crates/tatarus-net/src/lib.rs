@@ -33,6 +33,7 @@
 
 pub mod body;
 pub mod client;
+pub mod forwarded;
 pub mod headers;
 pub mod identity;
 pub mod peer;

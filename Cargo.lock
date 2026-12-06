@@ -1974,6 +1974,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-exchange-proof"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-mcp"
 version = "0.1.0"
 dependencies = [
