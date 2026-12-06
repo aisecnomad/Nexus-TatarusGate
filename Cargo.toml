@@ -26,9 +26,12 @@ tatarus-canon = { path = "crates/tatarus-canon", version = "0.1.0" }
 tatarus-crypto = { path = "crates/tatarus-crypto", version = "0.1.0" }
 tatarus-trust = { path = "crates/tatarus-trust", version = "0.1.0" }
 tatarus-net = { path = "crates/tatarus-net", version = "0.1.0" }
+tatarus-exchange-proof = { path = "crates/tatarus-exchange-proof", version = "0.1.0" }
 tatarus-devpki = { path = "crates/tatarus-devpki", version = "0.1.0" }
 tatarus-revocation = { path = "crates/tatarus-revocation", version = "0.1.0" }
 tatarus-revocation-state = { path = "crates/tatarus-revocation-state", version = "0.1.0" }
+tatarus-pep = { path = "crates/tatarus-pep", version = "0.1.0" }
+tatarus-idp-events = { path = "crates/tatarus-idp-events", version = "0.1.0" }
 
 # Third-party crates: serialisation.
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
@@ -38,6 +41,7 @@ serde_json = { version = "=1.0.154", default-features = false, features = ["std"
 # ECMAScript Number-to-string, which RFC 8785 canonical JSON requires.
 ryu-js = { version = "=1.0.4", default-features = false }
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
+prost = { version = "=0.14.6", default-features = false, features = ["std", "derive"] }
 thiserror = { version = "=2.0.21", default-features = false, features = ["std"] }
 
 # Third-party crates: cryptography and TLS. All cryptography goes through
@@ -53,6 +57,7 @@ rustls-pki-types = { version = "=1.16.0", default-features = false, features = [
 
 # Third-party crates: async runtime and HTTP.
 tokio = { version = "=1.54.1", default-features = false, features = ["net", "io-util", "rt", "rt-multi-thread", "time", "sync", "macros", "signal", "fs"] }
+tokio-postgres = { version = "=0.7.19", default-features = false }
 hyper = { version = "=1.13.0", default-features = false, features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio", "server", "server-auto", "server-graceful", "client", "client-legacy", "http1", "http2", "service"] }
 http-body-util = { version = "=0.1.5", default-features = false }

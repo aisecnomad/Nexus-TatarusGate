@@ -61,17 +61,15 @@ development CA signs any pod UID, so the cap is not a security control there.
 
 | # | Severity | Limit | Do now | Structural fix |
 | --- | --- | --- | --- | --- |
-| W1 | Medium | `reconcile` joins statements by operation ID but does not compare the transaction, the request digest or the approval hash across the joined statements (inferred from the code, not shown by a test). | Treat a finding as a lead; compare those fields in the caller. | Compare them in the join and add findings for a mismatch. |
-| W2 | Medium | Single use of an approval ticket is neither enforced by the WAL nor reconciled. The Token Service must enforce it. | Rely on the Token Service ticket state machine only. | A reconcile finding for two uses of one ticket. |
-| W3 | Low | `reconcile` reports nothing for contradictory outcomes, and accepts a "resolution" outcome when nothing was unknown. | None. | Add the two findings. |
-| W4 | Low | `call_deadline` on an intent is unbounded. `NodeSigner::sign` does not apply the 60 s skew check that the replica applies, and a writer whose clock is more than 60 s off is refused with the same reason as a malformed request. | Keep node clocks synchronised. | Bound the deadline; add a distinct reason. |
-| W5 | Low | Whether a Mint is high-impact depends on the `approval_h` field the writer sets. | The Token Service must set it. | Derive it from the token. |
-| W6 | Low | There is no revocation lookup for a node chain on the write path. | None. | Check the revocation set in `verify_with_chain`. |
-| W7 | Low | Reopening a log with a smaller `max_record_bytes` truncates valid tail records as if they were torn. | Never lower the limit on an existing log. | Refuse to open instead of truncating. |
-| W8 | Info | The 15 ms write deadline was never measured on real storage or against a first TLS handshake. If `fdatasync` or the handshake exceeds it, the writer fails closed with 503. Writers should keep connections warm. | Measure before relying on the target. | Replica-side cache of verified node chains. |
-| W9 | Info | The in-memory index grows with every record and is rebuilt by a full scan at open. There is no compaction, retention, snapshot catch-up or anti-entropy between replicas. A poisoned replica recovers only by being reopened. | Size disks and restarts for it. | Design retention and catch-up. |
-| W10 | Info | A torn tail truncated at open can drop acknowledged records when the damage is mid-file on the last segment. With `Replication::single` that risk is accepted. The directory lock is advisory and may not be honoured on network file systems. | Use a quorum; use local disks. | None in this release. |
-| W11 | Info | There is no multi-replica reader that merges all replicas for `reconcile`. Callers page through `MtlsTransport::read_page`. | None. | Add the union reader. |
+| W1 | Low | `reconcile` reports nothing for contradictory outcomes, and accepts a "resolution" outcome when nothing was unknown. | None. | Add the two findings. |
+| W2 | Low | `call_deadline` on an intent is unbounded. `NodeSigner::sign` does not apply the 60 s skew check that the replica applies, and a writer whose clock is more than 60 s off is refused with the same reason as a malformed request. | Keep node clocks synchronised. | Bound the deadline; add a distinct reason. |
+| W3 | Low | Whether a Mint is high-impact depends on the `approval_h` field the writer sets. | The Token Service must set it. | Derive it from the token. |
+| W4 | Low | There is no revocation lookup for a node chain on the write path. | None. | Check the revocation set in `verify_with_chain`. |
+| W5 | Low | Reopening a log with a smaller `max_record_bytes` truncates valid tail records as if they were torn. | Never lower the limit on an existing log. | Refuse to open instead of truncating. |
+| W6 | Info | The 15 ms write deadline was never measured on real storage or against a first TLS handshake. If `fdatasync` or the handshake exceeds it, the writer fails closed with 503. Writers should keep connections warm. | Measure before relying on the target. | Replica-side cache of verified node chains. |
+| W7 | Info | The in-memory index grows with every record and is rebuilt by a full scan at open. There is no compaction, retention, snapshot catch-up or anti-entropy between replicas. A poisoned replica recovers only by being reopened. | Size disks and restarts for it. | Design retention and catch-up. |
+| W8 | Info | A torn tail truncated at open can drop acknowledged records when the damage is mid-file on the last segment. With `Replication::single` that risk is accepted. The directory lock is advisory and may not be honoured on network file systems. | Use a quorum; use local disks. | None in this release. |
+| W9 | Info | There is no multi-replica reader that merges all replicas for `reconcile`. Callers page through `MtlsTransport::read_page`. | None. | Add the union reader. |
 
 ## tatarus-registry
 
@@ -82,6 +80,48 @@ development CA signs any pod UID, so the cap is not a security control there.
 | R3 | Info | `pin` is a stand-in for `tatarus-pin`. It follows that crate's rules (`null` reads as absent for `inputSchema`, `annotations`, `title`, `outputSchema` and `_meta`; `description: null` is refused). A top-level member outside the seven covered ones (`icons`, `execution`, an unknown one) makes the definition unpinnable, as the specification and the reference release require ([0019](../adr/0019-unsupported-tool-members.md)); a conformant tool that carries one cannot be registered (spec issue S5). The gateway's `tools/list` filter refuses a `null` for an optional member that the pin reads as absent, which can only deny. | When `tatarus-pin` moves onto this foundation, delete the module and import it. Keep the covered members and the refusal of any other. Decide whether the filter reads `null` as absent too. | One owner of the digest. |
 | R4 | Info | An explicit empty `action_classes` list reads as every high-impact class, the same as an absent list; `tatarus-core`'s `ActionClasses::try_from` refuses an empty list as a mistake. | None. | Make the registry refuse an explicit empty list at decode. |
 | R5 | Info | `Registry::load` exists on Unix only, because `tatarus_trust::VersionGuard` does. | None. | A guard for other platforms. |
+
+## tatarus-idp-events
+
+The identity-provider event receiver (ADR 0023). Its own review and mutation
+results are recorded with the commit that adds it.
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| I1 | Medium | The endpoint checks no transport credential: anyone who can reach it can make it parse a body of up to 16 KiB and run one signature check. No event is believed without a signature by a pinned key, so this is load, not a way in. | Serve the endpoint behind the edge listener with a rate limit per source, or behind mutual TLS where the identity provider supports it. | A transport credential per issuer, checked before the signature, as a configuration option. |
+| I2 | Medium | The event type URIs (CAEP, RISC and RFC 9967 final texts) and RFC 9967's subject format were not read in their final text: the build environment refused `openid.net` and `www.rfc-editor.org`. If RFC 9967 names a SCIM resource rather than an `iss_sub`, every SCIM event is refused. | Confirm each URI against the published text before listing it for an issuer. | Read the final texts; add an RFC 9967 subject profile if needed. |
+| I3 | Low | `MemoryReplayStore` is per process, with a share per issuer. A repeat that reaches another replica, or this one after a restart, is written again; if the user's entry was lifted in between, the user is revoked again (fails toward revoking). | None needed for safety. | A shared store behind `ReplayStore`. |
+| I4 | Low | Issuer keys are pinned, never fetched. A rotation at the identity provider that is not pinned beforehand defers its events (`503`, five minutes) until it is; a transmitter that stops retrying first loses them. The other two signals still end trees. | Pin the next key before the provider switches; the configuration takes up to eight. | A signed configuration update path for issuer keys. |
+| I5 | Low | The receiver trusts the Token Service's subject mapping. A mapping that differs from the one applied at the edge names handles no tree carries. | None until the Token Service lands. | A conformance test across both services, with the Token Service. |
+| I6 | Info | Whether Microsoft Entra ID transmits security event tokens was not established; an Entra deployment may need a relay that signs Entra's events under a key pinned for it. | Pin the relay as the issuer. | None. |
+| I8 | High | The Phase 0 journal (`tatarus-revocation-state`) holds 10,000 records for every tenant and every kind together, and it has no bounded user entry. A flood that reaches the cap (one issuer's stolen key, within its write budget, given time) makes every tenant's revocations and the operator's own kills fail; and a session revocation is written unbounded, so the user's later sign-ins are refused until two people lift it. | Keep write budgets low enough that the operator can unpin a misbehaving issuer before the cap; watch `jti_reused` and deferrals. | In the list: capacity per tenant, headroom that only operator kills can use, and user entries bounded by `issued_before`. Reported to the list's owner on the ledger. |
+| I7 | Info | RSA keys above 4096 bits cannot be pinned (`tatarus-crypto` refuses them to cap verification cost). No identity provider this product names uses one. | None. | Raise the bound in `tatarus_crypto::rsa` if one does. |
+
+## tatarus-idp-session
+
+The session check and the expiry rule (ADR 0024).
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| S1 | Medium | With a provider that pushes and offers no introspection, no session is polled and these rules set no bound, as the specification words it. A push that is lost leaves a tree renewable until the tree's own lifetime (eight hours at most). | Prefer providers that offer introspection, or configure such a provider as `Neither` so that the expiry rule applies. | A specification change that applies the expiry rule to push-only providers too. |
+| S2 | Medium | No Token Service on `main` applies the ceiling yet: the rules are a library, and the renewal path that must call `Session::ceiling` is on `claude/zealous-bardeen-phase1`. | None until the Token Service lands. | Wire `start_tree`, `ceiling` and the scheduler into the mint and the renewal, with a conformance test. |
+| S3 | Low | The introspection call, its TLS trust and the signing key of the client assertion are ports with no implementation here. | None. | An `Introspector` over the egress client, and a key class for the client assertion in the key manager. |
+| S4 | Low | The interval and the proof lifetime are the defaults the claim proposed (60 s and 70 s); no measurement chose them. | None. | Measure provider latency on the reference deployment. |
+| S5 | Info | Sessions live in memory in this library. The Token Service's store (PostgreSQL, state isolation) is where they must persist, so that a restart neither forgets an ended session nor resets a failed one to unchecked. | None. | Persist `Session` with the txn records. |
+
+## tatarus-edge-auth
+
+Gates 1 and 2 for a user's token at the edge (ADR 0025).
+
+| # | Severity | Limit | Do now | Structural fix |
+| --- | --- | --- | --- | --- |
+| E1 | Medium | The replay cache and the session store are in memory, per process. With several edge replicas, a proof replayed at another replica is not seen, and a session held to DPoP at one replica can use a bearer token at another. | Run one edge replica per resource, or route a session to one replica, until the shared stores exist. | The shared stores of the state-store component (Valkey's volatile instance in the specification) behind `ProofReplayStore` and `DpopSessions`, with a test across two replicas. |
+| E2 | Low | After a restart, a failover or a rebuild of the replay cache, every proof is refused for 10 s, because a proof dated ahead could have been accepted by the lost copy. A client whose clock runs more than 10 s fast is refused until it corrects it. | Restart one replica at a time; keep client clocks synchronised. | Server nonces (RFC 9449 section 8), which take the client's clock out of both. |
+| E3 | Low | No server nonces (RFC 9449 section 8). A client whose key is stolen, or a compromised client, can make proofs ahead of time, each good for 60 s around its `iat`. | Keep `PROOF_MAX_AGE` at 60 s. | Nonces on routes that require DPoP. |
+| E4 | Medium | IDN-Q13 is open: an issuer that cannot put the resource in `aud` cannot be used at the edge. Entra rejects the resource parameter, types its access tokens `JWT` and does not bind them to DPoP keys, so Entra users cannot reach the edge as it stands. | Use an authorization server that issues `at+jwt` tokens for the resource, or decide IDN-Q13. | A decision on IDN-Q13 and, if it allows one, a per-issuer audience with its own test. |
+| E5 | Low | A hold covers the user and the client as well as the session (ADR 0025, R3). Once one session of a user with one client uses DPoP, the user's other sessions with that client cannot use bearer tokens until the hold lapses, even on another device. | Have every instance of a client use DPoP. | None needed: it fails toward DPoP. |
+| E6 | Low | A key rotation at an identity provider needs a configuration change first; until it is made, tokens under the new `kid` are refused with `401`. | Pin the next key before the provider switches to it. | Signed key updates through the trust bundle, as for other pinned keys. |
+| E7 | Info | The gate returns the verified subject, client, session and expiry; the token exchange at the Token Service and the rule that the token is never forwarded (IDN-021) belong to the enforcement point and the Token Service, which are not on `main`. | None. | Wire `Gate::admit` into the enforcement point's request path ahead of the exchange. |
 
 ## The workspace as a whole
 

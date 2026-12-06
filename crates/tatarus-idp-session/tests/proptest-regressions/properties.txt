@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 03996979d31e24669d5e5d14992893f5c43599ce68c846c76e3c27b8648f72ac # shrinks to signals = PushAndIntrospection, token_life = 0, steps = [Answer(Active), Wait(70)]
