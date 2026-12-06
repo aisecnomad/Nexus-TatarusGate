@@ -3,6 +3,7 @@
 use aws_lc_rs::hkdf;
 use zeroize::Zeroize;
 
+use crate::mac::HmacKey;
 use crate::secret::Secret;
 
 /// The longest output HKDF-SHA-256 can produce: 255 blocks of 32 bytes
@@ -91,6 +92,41 @@ pub fn hkdf_sha256_secret<const N: usize>(
     let mut secret = Secret::<N>::zeroed();
     hkdf_sha256(ikm, salt, info, secret.as_mut_slice())?;
     Ok(secret)
+}
+
+/// Derives a 32-byte audit key for a node at the given epoch.
+///
+/// Different nodes and epochs produce unrelated keys. The derivation uses
+/// [`frame_fields`](crate::frame_fields) so that a node whose identity is
+/// a prefix of another's cannot share a key.
+///
+/// # Errors
+/// Returns [`KdfError::EmptyKeyMaterial`] when `master` is empty.
+pub fn derive_node_audit_key(
+    master: &[u8],
+    node_id: &str,
+    epoch: u64,
+) -> Result<Secret<32>, KdfError> {
+    let info = crate::frame_fields(&[node_id.as_bytes(), &epoch.to_be_bytes()]);
+    hkdf_sha256_secret(master, b"tatarusgate:node-audit-key:v1", &[&info])
+}
+
+/// Derives an [`HmacKey`] for a node to authenticate its state records at
+/// the given epoch.
+///
+/// The salt differs from [`derive_node_audit_key`], so the two functions
+/// produce unrelated keys even from the same master, node and epoch.
+///
+/// # Errors
+/// Returns [`KdfError::EmptyKeyMaterial`] when `master` is empty.
+pub fn derive_node_hmac_key(
+    master: &[u8],
+    node_id: &str,
+    epoch: u64,
+) -> Result<HmacKey, KdfError> {
+    let info = crate::frame_fields(&[node_id.as_bytes(), &epoch.to_be_bytes()]);
+    let secret = hkdf_sha256_secret(master, b"tatarusgate:node-hmac-key:v1", &[&info])?;
+    Ok(HmacKey::from_secret(&secret))
 }
 
 #[cfg(test)]
@@ -185,6 +221,67 @@ mod tests {
             Err(KdfError::EmptyKeyMaterial)
         );
         assert_eq!(out, [0u8; 32]);
+    }
+
+    #[test]
+    fn node_audit_key_depends_on_all_inputs() {
+        let master = [0x42u8; 32];
+        let base = derive_node_audit_key(&master, "spiffe://example/node-a", 1).unwrap();
+        assert_eq!(
+            base,
+            derive_node_audit_key(&master, "spiffe://example/node-a", 1).unwrap(),
+        );
+        assert_ne!(
+            base,
+            derive_node_audit_key(&[0x43u8; 32], "spiffe://example/node-a", 1).unwrap(),
+        );
+        assert_ne!(
+            base,
+            derive_node_audit_key(&master, "spiffe://example/node-b", 1).unwrap(),
+        );
+        assert_ne!(
+            base,
+            derive_node_audit_key(&master, "spiffe://example/node-a", 2).unwrap(),
+        );
+    }
+
+    #[test]
+    fn node_hmac_key_differs_from_audit_key() {
+        let master = [0x42u8; 32];
+        let audit = derive_node_audit_key(&master, "spiffe://example/n", 1).unwrap();
+        let hmac_secret = hkdf_sha256_secret::<32>(
+            &master,
+            b"tatarusgate:node-hmac-key:v1",
+            &[&crate::frame_fields(&[b"spiffe://example/n", &1u64.to_be_bytes()])],
+        )
+        .unwrap();
+        assert_ne!(audit, hmac_secret);
+    }
+
+    #[test]
+    fn node_key_framing_prevents_prefix_collision() {
+        let master = [0x42u8; 32];
+        let a = derive_node_audit_key(&master, "spiffe://example/a", 0xBC).unwrap();
+        let b = derive_node_audit_key(&master, "spiffe://example/a\0", 0xBC).unwrap();
+        assert_ne!(a, b);
+        let c = derive_node_hmac_key(&master, "spiffe://example/a", 0xBC).unwrap();
+        let d = derive_node_hmac_key(&master, "spiffe://example/ab", 0xC).unwrap();
+        // If framing didn't separate them, the info bytes could collide.
+        let tag_c = crate::mac::hmac_sha256(&c, b"test");
+        let tag_d = crate::mac::hmac_sha256(&d, b"test");
+        assert_ne!(tag_c, tag_d);
+    }
+
+    #[test]
+    fn node_key_derivation_refuses_empty_master() {
+        assert_eq!(
+            derive_node_audit_key(&[], "spiffe://example/n", 1),
+            Err(KdfError::EmptyKeyMaterial),
+        );
+        assert!(matches!(
+            derive_node_hmac_key(&[], "spiffe://example/n", 1),
+            Err(KdfError::EmptyKeyMaterial),
+        ));
     }
 
     #[test]

@@ -40,6 +40,7 @@
 
 mod certificate;
 mod hex;
+pub mod node_state;
 mod payload;
 pub mod payload_type;
 mod role;
@@ -63,6 +64,10 @@ pub use rollback::{Accepted, MAX_ENTRIES, MAX_NAME_LEN, MAX_VERSION, RollbackErr
 pub use roots::{
     MAX_ROOTS, MAX_SIGNERS, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument,
     TrustRootsError, TrustSigner,
+};
+pub use node_state::{
+    BudgetKind, NodeStateError, NodeStatePayload, StateEntry, VerifiedNodeState,
+    authenticate_node_state, verify_node_state,
 };
 pub use statement::{
     MAX_STATEMENT_BYTES, StatementError, StatementSigner, VerifiedStatement, sign_statement,

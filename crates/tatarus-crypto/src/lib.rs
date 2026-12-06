@@ -70,7 +70,9 @@ pub use b64::{Base64Error, b64_decode_strict, b64_encode, b64url_decode_strict, 
 pub use ct::constant_time_eq;
 pub use digest::{Sha256, sha256};
 pub use framing::frame_fields;
-pub use kdf::{KdfError, hkdf_sha256, hkdf_sha256_secret};
+pub use kdf::{
+    KdfError, derive_node_audit_key, derive_node_hmac_key, hkdf_sha256, hkdf_sha256_secret,
+};
 pub use keymanager::{
     AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, RootKeyClass, RootSigner,
 };

@@ -42,9 +42,11 @@ pub const CHECKPOINT: &str = "application/vnd.tatarusgate.checkpoint.v1+json";
 pub const BUNDLE_PUBLICATION: &str = "application/vnd.tatarusgate.bundle-publication.v1+json";
 /// The enrolment of an approver's authenticator.
 pub const APPROVER_ENROLMENT: &str = "application/vnd.tatarusgate.approver-enrolment.v1+json";
+/// A node-signed security state record.
+pub const NODE_STATE: &str = "application/vnd.tatarusgate.node-state.v1+json";
 
 /// Every payload type in this module, for code that must cover all of them.
-pub const ALL: [&str; 11] = [
+pub const ALL: [&str; 12] = [
     TRUST_ROOTS,
     KEY_CERTIFICATE,
     POLICY_BUNDLE,
@@ -56,6 +58,7 @@ pub const ALL: [&str; 11] = [
     CHECKPOINT,
     BUNDLE_PUBLICATION,
     APPROVER_ENROLMENT,
+    NODE_STATE,
 ];
 
 #[cfg(test)]
@@ -78,7 +81,7 @@ mod tests {
             );
             assert!(kinds.insert(kind), "{kind} is named twice");
         }
-        assert_eq!(kinds.len(), 11);
+        assert_eq!(kinds.len(), 12);
     }
 
     #[test]
@@ -95,6 +98,7 @@ mod tests {
             CHECKPOINT,
             BUNDLE_PUBLICATION,
             APPROVER_ENROLMENT,
+            NODE_STATE,
         ] {
             assert!(ALL.contains(&expected));
         }
