@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (28 of 2,757 security-critical): 1 full and 33 partial, over 113 named tests.
+Branch `claude/confident-mayer-zdjd86`. 44 of 3,889 requirements have an entry (37 of 2,757 security-critical): 1 full and 43 partial, over 117 named tests.
 
 ## By section
 
@@ -20,8 +20,8 @@ Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (
 | Architecture at a glance, terms, scope and components | ARCH | 266 | 0 | 2 |
 | Enforcement modes | MODE | 182 | 0 | 1 |
 | Request lifecycle | LIFE | 236 | 0 | 15 |
-| Identity and trust | IDN | 152 | 0 | 0 |
-| Delegation | DEL | 124 | 0 | 2 |
+| Identity and trust | IDN | 152 | 0 | 3 |
+| Delegation | DEL | 124 | 0 | 3 |
 | Authorization and policy | POL | 142 | 0 | 2 |
 | Human approval | APR | 129 | 1 | 0 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 3 |
@@ -29,16 +29,16 @@ Branch `claude/confident-mayer-zdjd86`. 34 of 3,889 requirements have an entry (
 | Data protection | DAT | 172 | 0 | 0 |
 | Persistent memory | MEM | 144 | 0 | 0 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
-| Supply chain and closed-loop governance | SUP | 138 | 0 | 2 |
+| Supply chain and closed-loop governance | SUP | 138 | 0 | 3 |
 | Revocation and kill switch | REV | 151 | 0 | 0 |
 | Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
-| Observability and audit | OBS | 171 | 0 | 0 |
-| Deployment, availability and performance | DEP | 310 | 0 | 1 |
-| Operations | OPS | 122 | 0 | 0 |
+| Observability and audit | OBS | 171 | 0 | 2 |
+| Deployment, availability and performance | DEP | 310 | 0 | 2 |
+| Operations | OPS | 122 | 0 | 1 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 2 |
+| Roadmap | RMP | 171 | 0 | 3 |
 
 ## The entries
 
@@ -353,6 +353,39 @@ Tests:
 - `tatarus-core::lib::refusal::tests::wire_form_has_no_free_text`
 - `tatarus-pep::fail_closed::only_what_fits_the_reason_survives_from_an_engine_refusal`
 
+### IDN-139: The receipt records how long the provider will honour a brokered credential
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** CredentialInjectionReceipt records provider_ttl_secs for every brokered credential injected at egress.
+
+**Does not show.** Signing and durable persistence of the receipt into the live Audit Ledger / Receipt WAL.
+
+Tests:
+- `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+
+### IDN-140: A kill stops the use of a provider credential at the gateway at once
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** EgressGateway::kill_tree stops use of an unexpired brokered credential immediately at the egress boundary.
+
+**Does not show.** Live propagation from the Revocation service over a cluster network.
+
+Tests:
+- `tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration`
+
+### IDN-142: Every credential injection writes a receipt
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** Every credential injection emits a CredentialInjectionReceipt and denied injections emit zero receipts.
+
+**Does not show.** Live signed WAL/ledger persistence on a deployed egress proxy.
+
+Tests:
+- `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+
 ### DEL-012: Issuer algorithm and keys are pinned; other, symmetric or none algorithms are refused
 
 Partial; security-critical; components at level primitives.
@@ -369,6 +402,17 @@ Tests:
 - `tatarus-crypto::lib::jws::tests::a_header_that_does_not_name_the_algorithm_of_the_key_is_refused`
 - `tatarus-crypto::lib::jws::tests::a_repeated_alg_is_refused_whichever_comes_first_and_however_it_is_spelled`
 - `tatarus-crypto::lib::jws::tests::the_pinned_verifier_checks_the_signature_before_it_reads_the_header`
+
+### DEL-080: Egress refuses a model route or agent for a server not registered as agentic
+
+Partial; security-critical; components at level library.
+
+**Shows.** EgressGateway refuses model and agent routes targeting any server not registered as agentic.
+
+**Does not show.** Live Registry sync and HTTP proxy wiring on a deployed cluster.
+
+Tests:
+- `tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration`
 
 ### DEL-084: Two reviewers sign stateIsolation with the entry's grants
 
@@ -491,6 +535,17 @@ Tests:
 - `tatarus-registry::suite::load::a_file_that_fails_validation_does_not_advance_the_version`
 - `tatarus-registry::suite::load::a_file_with_too_few_signatures_does_not_advance_the_version_either`
 
+### SUP-056: Remote-server credentials are injected at egress toward the pinned origin only
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Remote-server credentials are injected at egress strictly toward their PinnedOrigin, and cross-origin redirects are refused.
+
+**Does not show.** Live reverse proxy TLS transport and Registry origin sync.
+
+Tests:
+- `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+
 ### SUP-108: The Registry stores the scheme's name beside every digest
 
 Partial; security-critical; components at level library.
@@ -516,6 +571,39 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-crypto::lib::keymanager::tests::each_key_is_usable_by_exactly_its_own_workload`
 
+### OBS-008: One receipt is written for every vault injection
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Exactly one CredentialInjectionReceipt is written per outbound credential injection.
+
+**Does not show.** Live WAL persistence and Audit Ledger countersigning.
+
+Tests:
+- `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+
+### OBS-126: Trace baggage is never forwarded to an external destination
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** EgressGateway strips all inbound baggage headers before forwarding requests to external destinations.
+
+**Does not show.** Live HTTP proxy forwarding and OpenTelemetry collector verification.
+
+Tests:
+- `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+
+### DEP-035: An untrusted-tier pool cannot reach an internal backend
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** An egress point in EgressPool::UntrustedTier refuses requests targeting DestinationClass::InternalBackend.
+
+**Does not show.** Kubernetes NetworkPolicy enforcement between trust-tier pods.
+
+Tests:
+- `tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration`
+
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 
 Partial; security-critical; components at level library.
@@ -532,6 +620,17 @@ Tests:
 - `tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped`
 - `tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin`
 
+### OPS-030: A bypass cannot release a credential outside its pinned origin
+
+Partial; security-critical; components at level library, none, primitives.
+
+**Shows.** Even with break_glass_bypass enabled, EgressGateway refuses releasing a credential outside its PinnedOrigin.
+
+**Does not show.** Live break-glass operator workflow and full cluster policy stack.
+
+Tests:
+- `tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin`
+
 ### RMP-015: Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill
 
 Partial; security-critical; components at level library, none.
@@ -545,6 +644,18 @@ Tests:
 - `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
 - `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
 - `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
+
+### RMP-055: Phase 2 delivers message signatures on partner routes
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Outbound partner routes emit verifiable Ed25519/ES256 message signatures and inbound verification rejects missing, tampered, expired, untrusted-key, and replayed signatures.
+
+**Does not show.** Live multi-cluster HTTP transport between two partner deployments.
+
+Tests:
+- `tatarus-egress::egress_security::partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper_rejection`
+- `tatarus-egress::property_invariants::any_body_mutation_breaks_partner_message_verification`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
