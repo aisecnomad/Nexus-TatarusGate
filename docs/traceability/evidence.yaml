@@ -555,6 +555,41 @@ evidence:
     entry''s grants is not built.
 
     '
+- requirement: DEL-100
+  covers: partial
+  tests:
+  - tatarus-exchange-proof::exchange::authenticate_all_claims_and_the_closed_header_profile
+  - tatarus-exchange-proof::exchange::service_checks_its_roots_certificate_key_actor_and_pod
+  shows: >-
+    The agent signs an ES256 proof with its test SVID key. Verification uses the service's own
+    trust bundle and expected actor and pod. Omitting any signed claim or changing the protected
+    key or certificate binding causes a refusal.
+  not_shown: >-
+    The tests call the public Rust verifier directly. The production SDK and mint endpoint
+    must pass the actual request through it.
+- requirement: DEL-101
+  covers: partial
+  tests:
+  - tatarus-exchange-proof::exchange::fresh_proofs_work_and_concurrent_reuse_has_one_winner
+  - tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage
+  shows: >-
+    Sixteen concurrent verifications of one signed proof share a nonce store and only one succeeds.
+    A fresh proof succeeds. An unavailable store, expired proof and clock rollback during the
+    store write all cause refusal. A separate required PostgreSQL CI drill checks durable replay.
+  not_shown: >-
+    The named tests use an in-process store. The three-zone production Token Service and its
+    fenced database failover still require a deployed run.
+- requirement: DEL-102
+  covers: partial
+  tests:
+  - tatarus-exchange-proof::exchange::changed_request_components_are_refused_before_nonce_consumption
+  - tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage
+  shows: >-
+    The verifier refuses changes to the target, method, body or parent token. A failed binding
+    leaves the nonce available to the genuine request. The proof expires at the exclusive deadline.
+  not_shown: >-
+    The tests exercise the verification library. The production renewal handler must use it
+    with the final canonical body and the authenticated actor.
 - requirement: POL-018
   covers: partial
   tests:
