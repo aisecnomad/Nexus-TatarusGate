@@ -193,7 +193,10 @@ pub enum RoutingDecision {
 /// Evaluates whether a call escalates to the deep path (`INS-133..138`, `INS-172`).
 #[must_use]
 pub fn route_inspection(config: &RouteInspectionConfig, input: &RoutingInput) -> RoutingDecision {
-    if config.router_mode == RouterMode::FastOnly {
+    if config.router_mode == RouterMode::FastOnly
+        && !input.tool_classes.is_high_impact()
+        && !input.policy_requested_audit
+    {
         return RoutingDecision::FastPathOnly;
     }
 
@@ -375,7 +378,12 @@ pub fn prepare_auditor_view(input: AuditorViewInput) -> AuditorPreparation {
 
     // INS-145: bare confirmation ("yes", "ok", etc.) names no action -> Unsure
     // on high-impact calls so human approval displays the full request.
-    if input.high_impact && eligible_turns.iter().all(|g| is_bare_confirmation(&g.text)) {
+    if input.high_impact
+        && eligible_turns
+            .iter()
+            .max_by_key(|g| g.turn)
+            .is_some_and(|g| is_bare_confirmation(&g.text))
+    {
         return AuditorPreparation::ForcedUnsure {
             reason: "goal rests only on a bare confirmation that names no action",
         };
@@ -946,6 +954,27 @@ mod tests {
     }
 
     #[test]
+    fn runtime_action_class_and_policy_audit_override_a_fast_only_route() {
+        let internal = ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord]));
+        let cfg = RouteInspectionConfig::new(RouterMode::FastOnly, None, internal.clone()).unwrap();
+        let mut call = RoutingInput {
+            tool_classes: internal,
+            tree_taint: TaintView::Known(TaintFlags::CLEAN),
+            uncertain_fast_path_score: false,
+            policy_requested_audit: true,
+        };
+        assert!(
+            matches!(route_inspection(&cfg,&call), RoutingDecision::EscalateToDeepPath {triggers,..} if triggers.contains(&EscalationTrigger::PolicyRequestedAudit))
+        );
+        call.policy_requested_audit = false;
+        call.tool_classes =
+            ActionClasses::from_recorded(Some(&[ActionClass::FinancialTransaction]));
+        assert!(
+            matches!(route_inspection(&cfg,&call),RoutingDecision::EscalateToDeepPath{triggers,mode:DeepPathMode::Hold} if triggers.contains(&EscalationTrigger::HighImpactAction))
+        );
+    }
+
+    #[test]
     fn high_impact_outage_routes_to_approval_or_503_and_never_passes_unaudited() {
         let with_queue = handle_deep_path_outage(true, true, true);
         assert_eq!(with_queue.action, InspectionAction::RequireApproval);
@@ -962,11 +991,18 @@ mod tests {
     #[test]
     fn bare_confirmation_and_middleware_goal_force_unsure_on_high_impact() {
         let bare = prepare_auditor_view(AuditorViewInput {
-            candidate_goal_turns: vec![GoalTurn {
-                turn: 1,
-                text: "Yes!".to_owned(),
-                captured_by: EnforcementMode::Gateway,
-            }],
+            candidate_goal_turns: vec![
+                GoalTurn {
+                    turn: 0,
+                    text: "Read the calendar".to_owned(),
+                    captured_by: EnforcementMode::Gateway,
+                },
+                GoalTurn {
+                    turn: 1,
+                    text: "Yes!".to_owned(),
+                    captured_by: EnforcementMode::Gateway,
+                },
+            ],
             approved_purpose: None,
             two_legged_or_partner: false,
             high_impact: true,

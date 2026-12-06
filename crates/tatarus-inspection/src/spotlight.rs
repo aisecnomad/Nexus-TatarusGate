@@ -195,6 +195,11 @@ pub fn spotlight_block(
 
     let (sanitized, stripped) = strip_marker_shapes(raw);
 
+    let mode = if meta.zone == DataZone::Zone2 {
+        SpotlightingMode::Delimiting
+    } else {
+        mode
+    };
     let marked = match mode {
         SpotlightingMode::Delimiting => {
             format!("{start_marker}\n{sanitized}\n{end_marker}")
@@ -266,7 +271,8 @@ pub fn strip_marker_shapes(input: &str) -> (String, usize) {
     // survive.
     if current.contains("TG:") {
         let extra = current.matches("TG:").count();
-        current = current.replace("TG:", "");
+        // A space prevents the surviving fragments from forming another sentinel.
+        current = current.replace("TG:", " ");
         total_stripped = total_stripped.saturating_add(extra);
     }
 
@@ -497,6 +503,25 @@ mod tests {
         );
         assert!(!r2.was_marked);
         assert_eq!(r2.content, raw_reasoning);
+    }
+
+    #[test]
+    fn opted_in_zone_two_always_uses_delimiters() {
+        let seed = test_seed(0x22);
+        let meta = SpotlightBlock {
+            zone: DataZone::Zone2,
+            first_turn: 1,
+            block_id: "user",
+            is_provider_signed_reasoning: false,
+            mark_zone2: true,
+        };
+        let delimited = spotlight_block(&seed, SpotlightingMode::Delimiting, &meta, "plain text");
+        for mode in [SpotlightingMode::Datamarking, SpotlightingMode::Encoding] {
+            assert_eq!(
+                spotlight_block(&seed, mode, &meta, "plain text").content,
+                delimited.content
+            );
+        }
     }
 
     #[test]

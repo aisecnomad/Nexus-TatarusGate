@@ -38,6 +38,8 @@ serde_json = { version = "=1.0.154", default-features = false, features = ["std"
 # ECMAScript Number-to-string, which RFC 8785 canonical JSON requires.
 ryu-js = { version = "=1.0.4", default-features = false }
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
+# Already locked transitively; used directly for Unicode compatibility decomposition.
+unicode-normalization = { version = "=0.1.26", default-features = false }
 thiserror = { version = "=2.0.21", default-features = false, features = ["std"] }
 
 # Third-party crates: cryptography and TLS. All cryptography goes through

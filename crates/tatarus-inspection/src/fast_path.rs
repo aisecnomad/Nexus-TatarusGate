@@ -271,6 +271,7 @@ pub struct CachedWindowVerdict {
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
+    source_digest: Sha256Digest,
     stored_at: UnixMillis,
     generation: u64,
     verdict: CachedWindowVerdict,
@@ -319,6 +320,17 @@ impl WindowCache {
     /// Inserts a window verdict at `clock.now()`, evicting oldest entries when
     /// at capacity.
     pub fn put(&mut self, clock: &dyn Clock, key: WindowCacheKey, verdict: CachedWindowVerdict) {
+        let source_digest = key.window_digest;
+        self.put_source(clock, key, source_digest, verdict);
+    }
+
+    fn put_source(
+        &mut self,
+        clock: &dyn Clock,
+        key: WindowCacheKey,
+        source_digest: Sha256Digest,
+        verdict: CachedWindowVerdict,
+    ) {
         let now = clock.now();
         let generation = self.next_generation;
         self.next_generation = self.next_generation.saturating_add(1);
@@ -337,10 +349,21 @@ impl WindowCache {
                 }
             }
         }
+        // Expired and superseded entries may still have a queued generation. Compact
+        // periodically so dormant queue entries stay bounded even on repeated overwrites.
+        if self.insertion_order.len() >= self.max_entries.saturating_mul(2) {
+            self.insertion_order
+                .retain(|(queued_key, queued_generation)| {
+                    self.entries
+                        .get(queued_key)
+                        .is_some_and(|entry| entry.generation == *queued_generation)
+                });
+        }
         self.insertion_order.push_back((key.clone(), generation));
         self.entries.insert(
             key,
             CacheEntry {
+                source_digest,
                 stored_at: now,
                 generation,
                 verdict,
@@ -644,12 +667,19 @@ pub fn screen_fast_path(
         );
 
         let verdict = if let Some(ref mut c) = cache {
-            if let Some(hit) = c.get(clock, &cache_key) {
+            // The normalized key identifies classifier input, but raw case and byte
+            // offsets also affect sensitive-data verdicts stored in the same entry.
+            let source_digest = sha256(win.slice.as_bytes());
+            if c.entries
+                .get(&cache_key)
+                .is_some_and(|e| e.source_digest == source_digest)
+                && let Some(hit) = c.get(clock, &cache_key)
+            {
                 result.windows_cached = result.windows_cached.saturating_add(1);
                 hit
             } else {
                 let computed = scan_window(detector_pin, input.zone, win.slice, &win_norm.text);
-                c.put(clock, cache_key, computed.clone());
+                c.put_source(clock, cache_key, source_digest, computed.clone());
                 computed
             }
         } else {
@@ -695,7 +725,7 @@ fn scan_window(
             detector_id: detector_id.to_owned(),
             score_bps: score,
             action: InspectionAction::Block,
-            span: Some(span),
+            span,
         });
     }
 
@@ -719,7 +749,7 @@ fn scan_window(
             detector_id: detector_id.to_owned(),
             score_bps: score,
             action: act,
-            span: Some(span),
+            span,
         });
     }
 
@@ -763,7 +793,30 @@ fn scan_window(
 }
 
 /// Linear-time high-precision secret scanner (zero regex backtracking).
-pub(crate) fn detect_secrets(text: &str) -> Vec<(&'static str, (usize, usize))> {
+pub(crate) fn detect_secrets(text: &str) -> Vec<DetectorHit> {
+    scan_detection_view(text, scan_secrets)
+}
+
+type DetectorHit = (&'static str, Option<(usize, usize)>);
+type DetectorSpan = (&'static str, (usize, usize));
+
+fn scan_detection_view(text: &str, scan: fn(&str) -> Vec<DetectorSpan>) -> Vec<DetectorHit> {
+    let view = crate::normalize::detection_view(text, &mut Default::default());
+    let mut hits: Vec<_> = scan(text)
+        .into_iter()
+        .map(|(id, span)| (id, Some(span)))
+        .collect();
+    if view != text {
+        for (id, _) in scan(&view) {
+            if !hits.iter().any(|(known, _)| *known == id) {
+                hits.push((id, None));
+            }
+        }
+    }
+    hits
+}
+
+fn scan_secrets(text: &str) -> Vec<DetectorSpan> {
     let mut hits = Vec::new();
 
     // PEM private key header.
@@ -777,8 +830,9 @@ pub(crate) fn detect_secrets(text: &str) -> Vec<(&'static str, (usize, usize))> 
 
     // Token-prefix scanners on whitespace/delimiter-separated tokens.
     for (start, token) in split_tokens_with_offsets(text) {
-        let trimmed = token
-            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '<' | '>'));
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | ',' | ';' | '.' | ')' | '(' | '<' | '>')
+        });
         let end = start.saturating_add(token.len());
 
         // AWS access key IDs: AKIA / ASIA + 16 uppercase alphanumeric characters.
@@ -857,7 +911,11 @@ fn is_compact_jwt(s: &str) -> bool {
 
 /// Linear-time local PII detector (Luhn payment cards, ISO 13616 MOD-97 IBANs,
 /// US SSNs, email addresses) (`DAT-002..004`).
-pub(crate) fn detect_pii(text: &str) -> Vec<(&'static str, (usize, usize))> {
+pub(crate) fn detect_pii(text: &str) -> Vec<DetectorHit> {
+    scan_detection_view(text, scan_pii)
+}
+
+fn scan_pii(text: &str) -> Vec<DetectorSpan> {
     let mut hits = Vec::new();
 
     // 1. Luhn-verified payment card sequences (13 to 19 digits, allowing space or hyphen separators).
@@ -962,6 +1020,7 @@ pub fn iban_mod97_valid(candidate: &str) -> bool {
     let cleaned: String = candidate
         .chars()
         .filter(|c| !matches!(c, ' ' | '-'))
+        .map(|c| c.to_ascii_uppercase())
         .collect();
     let bytes = cleaned.as_bytes();
     if bytes.len() < 15 || bytes.len() > 34 {
@@ -1019,8 +1078,8 @@ fn detect_ibans(text: &str) -> Vec<(usize, usize)> {
                 .unwrap_or(0)
                 .is_ascii_alphanumeric();
         if left_ok
-            && b0.is_ascii_uppercase()
-            && b1.is_ascii_uppercase()
+            && b0.is_ascii_alphabetic()
+            && b1.is_ascii_alphabetic()
             && b2.is_ascii_digit()
             && b3.is_ascii_digit()
         {
@@ -1029,7 +1088,7 @@ fn detect_ibans(text: &str) -> Vec<(usize, usize)> {
             let mut matched_end: Option<usize> = None;
             while j < bytes.len() && alnum <= 34 {
                 let c = bytes.get(j).copied().unwrap_or(0);
-                if c.is_ascii_uppercase() || c.is_ascii_digit() {
+                if c.is_ascii_alphanumeric() {
                     alnum = alnum.saturating_add(1);
                     let cand_end = j.saturating_add(1);
                     j = cand_end;
@@ -1161,6 +1220,10 @@ fn is_token_separator(ch: char) -> bool {
                 | '<'
                 | '>'
                 | '`'
+                | '&'
+                | '?'
+                | '#'
+                | '/'
         )
 }
 
@@ -1283,6 +1346,70 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r3.windows_cached, 0);
+    }
+
+    #[test]
+    fn case_sensitive_views_have_distinct_cache_verdicts_and_bounded_history() {
+        let clock = ManualClock::new(UnixMillis(1_000_000));
+        let mut cache = WindowCache::new(DEFAULT_CACHE_TTL, 2);
+        let pin = pin();
+        let policy = Sha256Digest::from_bytes([1; 32]);
+        let input = FastPathInput {
+            tenant: "tenant",
+            policy_bundle_digest: policy,
+            zone: DataZone::Zone2,
+            is_pinned_system_prompt: false,
+            content: "akiaiosfodnn7example",
+        };
+        let lower = screen_fast_path(
+            &clock,
+            &pin,
+            WindowConfig::default(),
+            None,
+            Some(&mut cache),
+            &input,
+        )
+        .unwrap();
+        let upper = screen_fast_path(
+            &clock,
+            &pin,
+            WindowConfig::default(),
+            None,
+            Some(&mut cache),
+            &FastPathInput {
+                content: "AKIAIOSFODNN7EXAMPLE",
+                ..input
+            },
+        )
+        .unwrap();
+        assert!(!lower.detected_classes.contains(&DataClass::Secret));
+        assert!(upper.detected_classes.contains(&DataClass::Secret));
+        let key = WindowCacheKey::for_window(
+            "tenant",
+            policy,
+            pin.pin_digest(),
+            DataZone::Zone2,
+            "akiaiosfodnn7example",
+        );
+        let cached = cache.get(&clock, &key).unwrap();
+        for _ in 0..100 {
+            cache.put(&clock, key.clone(), cached.clone());
+        }
+        assert!(cache.insertion_order.len() <= cache.max_entries.saturating_mul(2));
+    }
+
+    #[test]
+    fn personal_data_is_recognized_in_folded_text_and_query_values() {
+        let hits =
+            detect_pii("account=de89 3704 0044 0532 0130 00&recipient=jan\u{200B}e@example.org.");
+        assert!(hits.iter().any(|(id, _)| *id == "local:pii-iban-mod97"));
+        assert!(hits.iter().any(|(id, _)| *id == "local:pii-email"));
+        let fixture = ["AKIA", "IOSFODNN7EXAMPLE"].join("\u{200B}");
+        assert!(
+            detect_secrets(&format!("token={fixture}."))
+                .iter()
+                .any(|(id, span)| *id == "local:secret-aws-access-key" && span.is_none())
+        );
     }
 
     #[test]

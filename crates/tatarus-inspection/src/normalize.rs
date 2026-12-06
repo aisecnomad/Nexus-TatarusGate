@@ -22,7 +22,7 @@ pub const DEFAULT_OVERLAP_BYTES: usize = 256;
 
 /// Hard upper bound on windows produced from a single message so an attacker
 /// cannot force quadratic CPU work with tiny strides.
-pub const DEFAULT_MAX_WINDOWS: usize = 2_048;
+pub const DEFAULT_MAX_WINDOWS: usize = 4_096;
 
 /// Errors returned when windowing configuration or canonicalisation input is
 /// invalid.
@@ -41,6 +41,9 @@ pub enum NormalizeError {
     /// Maximum window cap must be at least 1.
     #[error("max_windows must be at least 1")]
     ZeroMaxWindows,
+    /// The configured windows cannot cover every byte of the input.
+    #[error("window limit reached before the end of the input")]
+    WindowLimitExceeded,
     /// Input exceeded the hard byte cap for bounded processing.
     #[error("input length {len} exceeds maximum {max}")]
     InputTooLarge {
@@ -122,7 +125,10 @@ pub const fn is_invisible_format(ch: char) -> bool {
             | '\u{1160}'
             | '\u{17B4}'
             | '\u{17B5}'
-            | '\u{180E}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{E0100}'..='\u{E01EF}'
             | '\u{200B}'..='\u{200D}'
             | '\u{2060}'..='\u{2064}'
             | '\u{FEFF}'
@@ -205,27 +211,7 @@ pub fn normalize_for_screening(input: &str) -> NormalizedText {
     let mut out = String::with_capacity(bounded.len().min(4096));
     let mut prev_space = true;
 
-    for ch in bounded.chars() {
-        if is_unicode_tag(ch) {
-            signals.tag_chars_stripped = signals.tag_chars_stripped.saturating_add(1);
-            continue;
-        }
-        if is_bidi_control(ch) {
-            signals.bidi_controls_stripped = signals.bidi_controls_stripped.saturating_add(1);
-            continue;
-        }
-        if is_invisible_format(ch) {
-            signals.invisible_chars_stripped = signals.invisible_chars_stripped.saturating_add(1);
-            continue;
-        }
-
-        let mapped = if let Some(folded) = fold_confusable(ch) {
-            signals.homoglyphs_folded = signals.homoglyphs_folded.saturating_add(1);
-            folded
-        } else {
-            ch
-        };
-
+    for mapped in detection_view(bounded, &mut signals).chars() {
         if mapped.is_whitespace() {
             if !prev_space {
                 out.push(' ');
@@ -244,6 +230,55 @@ pub fn normalize_for_screening(input: &str) -> NormalizedText {
     }
 
     NormalizedText { text: out, signals }
+}
+
+/// Case-preserving inspection view for detectors with case-sensitive signatures.
+/// Compatibility decomposition exposes letters and digits from styled alphabets.
+/// This view is never emitted to the caller.
+pub(crate) fn detection_view<'a>(
+    input: &'a str,
+    signals: &mut NormalizationSignals,
+) -> std::borrow::Cow<'a, str> {
+    use unicode_normalization::char::{decompose_compatible, is_combining_mark};
+    if input.is_ascii()
+        && !input
+            .bytes()
+            .any(|b| b.is_ascii_control() && !b.is_ascii_whitespace())
+    {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut view = String::with_capacity(input.len());
+    for original in input.chars() {
+        if is_unicode_tag(original) {
+            signals.tag_chars_stripped = signals.tag_chars_stripped.saturating_add(1);
+            continue;
+        }
+        if is_bidi_control(original) {
+            signals.bidi_controls_stripped = signals.bidi_controls_stripped.saturating_add(1);
+            continue;
+        }
+        if is_invisible_format(original) || original.is_control() && !original.is_ascii_whitespace()
+        {
+            signals.invisible_chars_stripped = signals.invisible_chars_stripped.saturating_add(1);
+            continue;
+        }
+        decompose_compatible(original, |ch| {
+            if is_combining_mark(ch) || is_invisible_format(ch) {
+                signals.invisible_chars_stripped =
+                    signals.invisible_chars_stripped.saturating_add(1);
+            } else {
+                let mut mapped = fold_confusable(ch).unwrap_or(ch);
+                if original.is_uppercase() {
+                    mapped = mapped.to_ascii_uppercase();
+                }
+                if mapped != original {
+                    signals.homoglyphs_folded = signals.homoglyphs_folded.saturating_add(1);
+                }
+                view.push(mapped);
+            }
+        });
+    }
+    std::borrow::Cow::Owned(view)
 }
 
 /// Configuration for overlapping sliding-window chunking.
@@ -342,7 +377,10 @@ pub fn sliding_windows<'a>(
     let mut start = 0usize;
     let mut index = 0usize;
 
-    while start < text.len() && index < config.max_windows {
+    while start < text.len() {
+        if index >= config.max_windows {
+            return Err(NormalizeError::WindowLimitExceeded);
+        }
         let desired_end = start.saturating_add(config.window_bytes).min(text.len());
         let mut end = floor_char_boundary_index(text, desired_end);
         if end <= start {
@@ -645,6 +683,34 @@ mod tests {
         assert_eq!(wins[0].slice, "0123456789");
         assert_eq!(wins[1].slice, "6789abcdef");
         assert_eq!(wins[2].slice, "cdefghij");
+    }
+
+    #[test]
+    fn insufficient_window_budget_returns_an_error_and_defaults_cover_the_maximum() {
+        assert_eq!(
+            sliding_windows("abcdef", WindowConfig::new(3, 0, 1).unwrap()),
+            Err(NormalizeError::WindowLimitExceeded)
+        );
+        let whole = "x".repeat(MAX_NORMALIZE_BYTES);
+        let windows = sliding_windows(&whole, WindowConfig::default()).unwrap();
+        assert_eq!(windows.last().unwrap().byte_end, whole.len());
+    }
+
+    #[test]
+    fn compatible_characters_and_format_controls_share_a_screening_view() {
+        assert_eq!(normalize_for_screening("𝐍ｏt\u{301}e").text, "note");
+        for format in [
+            '\u{E0100}',
+            '\u{180b}',
+            '\u{3164}',
+            '\u{206a}',
+            '\0',
+            '\u{82}',
+        ] {
+            let normalized = normalize_for_screening(&format!("one{format}two"));
+            assert_eq!(normalized.text, "onetwo");
+            assert!(normalized.signals.has_stealth_obfuscation());
+        }
     }
 
     #[test]

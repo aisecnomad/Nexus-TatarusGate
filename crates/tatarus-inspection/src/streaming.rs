@@ -167,24 +167,13 @@ impl StreamFilter {
 
         self.pending.push_str(chunk);
 
-        if self.config.link_tracking {
-            self.link_tail.push_str(chunk);
-            if let Some(finding) = self.check_links(&self.link_tail, false) {
-                self.pending.clear();
-                self.terminated = Some(finding.clone());
-                return self.terminal_action(finding);
-            }
-            if self.link_tail.len() > LINK_TAIL_MAX_BYTES
-                && has_oversized_unresolved_link(&self.link_tail)
-            {
-                let finding = StreamFindingKind::DisallowedLink {
-                    host_or_scheme: "oversized_unclosed_link".to_owned(),
-                };
-                self.pending.clear();
-                self.terminated = Some(finding.clone());
-                return self.terminal_action(finding);
-            }
-            trim_front_to_max(&mut self.link_tail, LINK_TAIL_MAX_BYTES);
+        if self.config.link_tracking
+            && let Some(finding) =
+                check_link_chunk(&mut self.link_tail, chunk, &self.config.allowed_link_hosts)
+        {
+            self.pending.clear();
+            self.terminated = Some(finding.clone());
+            return self.terminal_action(finding);
         }
 
         if let Some(finding) = scan_prose_for_findings(&self.pending) {
@@ -218,7 +207,8 @@ impl StreamFilter {
             return self.terminal_action(existing.clone());
         }
         if self.config.link_tracking
-            && let Some(finding) = self.check_links(&self.link_tail, true)
+            && let Some(finding) =
+                link_finding(&self.link_tail, &self.config.allowed_link_hosts, true)
         {
             self.pending.clear();
             self.terminated = Some(finding.clone());
@@ -260,31 +250,6 @@ impl StreamFilter {
             }
         }
     }
-
-    fn check_links(&self, text: &str, is_eof: bool) -> Option<StreamFindingKind> {
-        for raw_url in extract_candidate_urls(text, is_eof) {
-            if let Some(disallowed) =
-                classify_disallowed_url(&raw_url, &self.config.allowed_link_hosts)
-            {
-                return Some(StreamFindingKind::DisallowedLink {
-                    host_or_scheme: disallowed,
-                });
-            }
-        }
-        if !is_eof {
-            for partial in extract_unclosed_urls(text) {
-                if partial_ready_for_check(&partial)
-                    && let Some(disallowed) =
-                        classify_disallowed_url(&partial, &self.config.allowed_link_hosts)
-                {
-                    return Some(StreamFindingKind::DisallowedLink {
-                        host_or_scheme: disallowed,
-                    });
-                }
-            }
-        }
-        None
-    }
 }
 
 /// Scans a whole tool result before any byte is released to the agent
@@ -297,16 +262,9 @@ pub fn scan_whole_tool_result(
     if let Some(finding) = scan_prose_for_findings(content) {
         return Some(finding);
     }
-    if let Some(allowlist) = allowed_link_hosts {
-        for raw_url in extract_candidate_urls(content, true) {
-            if let Some(disallowed) = classify_disallowed_url(&raw_url, allowlist) {
-                return Some(StreamFindingKind::DisallowedLink {
-                    host_or_scheme: disallowed,
-                });
-            }
-        }
-    }
-    None
+    let hosts = allowed_link_hosts?;
+    let mut tail = String::new();
+    check_link_chunk(&mut tail, content, hosts).or_else(|| link_finding(&tail, hosts, true))
 }
 
 fn scan_prose_for_findings(text: &str) -> Option<StreamFindingKind> {
@@ -323,253 +281,266 @@ fn scan_prose_for_findings(text: &str) -> Option<StreamFindingKind> {
     None
 }
 
-/// Extracts candidate URLs from Markdown inline links/images `](url)`,
-/// Markdown reference definitions `[label]: url`, and HTML `href=` / `src=`
-/// attributes.
-pub(crate) fn extract_candidate_urls(text: &str, is_eof: bool) -> Vec<String> {
-    let mut urls = Vec::new();
+/// A destination and the offset of the markup that introduced it. An unfinished
+/// destination still matters when it is empty (e.g. whitespace after an opener).
+struct LinkCandidate<'a> {
+    start: usize,
+    value: &'a str,
+    complete: bool,
+}
 
-    // 1. Markdown inline links/images: `](target)`
-    let mut rest = text;
-    while let Some(pos) = rest.find("](") {
-        let after = rest.get(pos.saturating_add(2)..).unwrap_or("");
-        if let Some(close) = after.find(')') {
-            let inside = after.get(..close).unwrap_or("").trim();
-            let raw = inside
-                .strip_prefix('<')
-                .and_then(|s| s.split_once('>').map(|(u, _)| u))
-                .unwrap_or_else(|| inside.split_whitespace().next().unwrap_or(""));
-            if !raw.is_empty() {
-                urls.push(raw.to_owned());
-            }
-            rest = after.get(close.saturating_add(1)..).unwrap_or("");
-        } else {
-            break;
+fn markdown_destination(text: &str) -> (&str, bool) {
+    let trimmed = text.trim_start();
+    if let Some(angled) = trimmed.strip_prefix('<') {
+        return angled
+            .split_once('>')
+            .map_or((angled, false), |(url, _)| (url, true));
+    }
+    match trimmed.find(|c: char| c.is_whitespace() || c == ')') {
+        Some(end) => (trimmed.get(..end).unwrap_or(""), true),
+        None => (trimmed, false),
+    }
+}
+
+fn link_candidates(text: &str) -> Vec<LinkCandidate<'_>> {
+    let mut candidates = Vec::new();
+    for marker in ["](", "]:"] {
+        for (start, _) in text.match_indices(marker) {
+            // The reference's destination may start on the following line.
+            let tail = text.get(start.saturating_add(marker.len())..).unwrap_or("");
+            let (value, complete) = markdown_destination(tail);
+            candidates.push(LinkCandidate {
+                start,
+                value,
+                complete,
+            });
         }
     }
 
-    // 2. Markdown reference definitions: `[label]: url`
-    // Only evaluate lines terminated by a newline unless `is_eof` is true, so a
-    // hostname split mid-chunk across an allowed domain never false-positives.
-    let mut line_rest = text;
-    while !line_rest.is_empty() {
-        let (line, has_newline, next_rest) = match line_rest.find('\n') {
-            Some(nl) => (
-                line_rest.get(..nl).unwrap_or(""),
-                true,
-                line_rest.get(nl.saturating_add(1)..).unwrap_or(""),
-            ),
-            None => (line_rest, false, ""),
-        };
-        if has_newline || is_eof {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[')
-                && let Some(colon_pos) = trimmed.find("]:")
+    // CommonMark URI autolinks contain a scheme and no whitespace or angle
+    // brackets. HTML tags (including anchors) are handled by the attribute scan.
+    for (start, _) in text.match_indices('<') {
+        let tail = text.get(start.saturating_add(1)..).unwrap_or("");
+        let end = tail.find(|c: char| c == '<' || c == '>' || c.is_whitespace());
+        let value = tail.get(..end.unwrap_or(tail.len())).unwrap_or("");
+        if url_scheme(value).is_some() {
+            candidates.push(LinkCandidate {
+                start,
+                value,
+                complete: end.is_some(),
+            });
+        }
+    }
+
+    let lower = text.to_ascii_lowercase();
+    for attribute in ["href", "src"] {
+        for (start, _) in lower.match_indices(attribute) {
+            if text
+                .get(..start)
+                .and_then(|prefix| prefix.chars().next_back())
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
             {
-                let after = trimmed
-                    .get(colon_pos.saturating_add(2)..)
-                    .unwrap_or("")
-                    .trim();
-                let raw = after
-                    .strip_prefix('<')
-                    .and_then(|s| s.split_once('>').map(|(u, _)| u))
-                    .unwrap_or_else(|| after.split_whitespace().next().unwrap_or(""));
-                if !raw.is_empty() {
-                    urls.push(raw.to_owned());
-                }
+                continue;
             }
-        }
-        line_rest = next_rest;
-    }
-
-    // 3. HTML `href=` and `src=` attributes (case-insensitive).
-    let lower = text.to_ascii_lowercase();
-    for attr in ["href=", "src="] {
-        let mut cursor = 0usize;
-        while let Some(slice) = lower.get(cursor..) {
-            let Some(rel) = slice.find(attr) else {
-                break;
+            let tail = text
+                .get(start.saturating_add(attribute.len())..)
+                .unwrap_or("");
+            let Some(after_equals) = tail.trim_start().strip_prefix('=') else {
+                // Bound whitespace before '=' just like whitespace after '='.
+                if tail.trim_start().is_empty() {
+                    candidates.push(LinkCandidate {
+                        start,
+                        value: "",
+                        complete: false,
+                    });
+                }
+                continue;
             };
-            let abs_start = cursor.saturating_add(rel).saturating_add(attr.len());
-            let left_ok = cursor.saturating_add(rel) == 0
-                || !lower
-                    .as_bytes()
-                    .get(cursor.saturating_add(rel).saturating_sub(1))
-                    .copied()
-                    .unwrap_or(b' ')
-                    .is_ascii_alphanumeric();
-            if left_ok && let Some(val_slice) = text.get(abs_start..) {
-                let trimmed = val_slice.trim_start();
-                let extracted = if let Some(after_q) = trimmed.strip_prefix('"') {
-                    after_q.split_once('"').map(|(u, _)| u)
-                } else if let Some(after_q) = trimmed.strip_prefix('\'') {
-                    after_q.split_once('\'').map(|(u, _)| u)
-                } else if let Some(end_pos) = trimmed.find(|c: char| c.is_whitespace() || c == '>')
-                {
-                    trimmed.get(..end_pos)
-                } else if is_eof {
-                    Some(trimmed)
-                } else {
-                    None
-                };
-                if let Some(u) = extracted.map(str::trim).filter(|s| !s.is_empty()) {
-                    urls.push(u.to_owned());
+            let attr_value = after_equals.trim_start();
+            let (value, end) = match attr_value.chars().next() {
+                Some(quote @ ('\'' | '"')) => {
+                    let quoted = attr_value.get(1..).unwrap_or("");
+                    (quoted, quoted.find(quote))
                 }
-            }
-            cursor = abs_start;
+                _ => (
+                    attr_value,
+                    attr_value.find(|c: char| c.is_whitespace() || c == '>'),
+                ),
+            };
+            candidates.push(LinkCandidate {
+                start,
+                value: value.get(..end.unwrap_or(value.len())).unwrap_or(""),
+                complete: end.is_some(),
+            });
         }
     }
-
-    urls
+    candidates
 }
 
-fn extract_unclosed_urls(text: &str) -> Vec<String> {
-    let mut partials = Vec::new();
-
-    // 1. Unclosed Markdown inline link: trailing `](...` with no closing `)`
-    if let Some(pos) = text.rfind("](") {
-        let after = text.get(pos.saturating_add(2)..).unwrap_or("");
-        if !after.contains(')') {
-            let trimmed = after.trim_start();
-            let raw = trimmed.strip_prefix('<').unwrap_or(trimmed);
-            let candidate = raw.split_whitespace().next().unwrap_or("");
-            if !candidate.is_empty() {
-                partials.push(candidate.to_owned());
-            }
-        }
-    }
-
-    // 2. Unclosed Markdown reference definition on trailing incomplete line
-    let last_line = text.rsplit('\n').next().unwrap_or(text).trim_start();
-    if last_line.starts_with('[')
-        && let Some(colon_pos) = last_line.find("]:")
-    {
-        let after = last_line
-            .get(colon_pos.saturating_add(2)..)
-            .unwrap_or("")
-            .trim_start();
-        let raw = after.strip_prefix('<').unwrap_or(after);
-        let candidate = raw.split_whitespace().next().unwrap_or("");
-        if !candidate.is_empty() {
-            partials.push(candidate.to_owned());
-        }
-    }
-
-    // 3. Unclosed HTML `href=` / `src=`
-    let lower = text.to_ascii_lowercase();
-    for attr in ["href=", "src="] {
-        if let Some(pos) = lower.rfind(attr) {
-            let left_ok = pos == 0
-                || !lower
-                    .as_bytes()
-                    .get(pos.saturating_sub(1))
-                    .copied()
-                    .unwrap_or(b' ')
-                    .is_ascii_alphanumeric();
-            if left_ok && let Some(val_slice) = text.get(pos.saturating_add(attr.len())..) {
-                let trimmed = val_slice.trim_start();
-                let unclosed = if let Some(after_q) = trimmed.strip_prefix('"') {
-                    (!after_q.contains('"')).then_some(after_q)
-                } else if let Some(after_q) = trimmed.strip_prefix('\'') {
-                    (!after_q.contains('\'')).then_some(after_q)
-                } else if !trimmed.chars().any(|c| c.is_whitespace() || c == '>') {
-                    Some(trimmed)
-                } else {
-                    None
-                };
-                if let Some(candidate) = unclosed.map(str::trim).filter(|s| !s.is_empty()) {
-                    partials.push(candidate.to_owned());
-                }
-            }
-        }
-    }
-
-    partials
+fn url_scheme(value: &str) -> Option<&str> {
+    let (scheme, _) = value.split_once(':')?;
+    let mut chars = scheme.chars();
+    (chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+    .then_some(scheme)
 }
 
-fn partial_ready_for_check(partial: &str) -> bool {
-    let compact_lower: String = partial
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_whitespace())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if compact_lower.starts_with("javascript:")
-        || compact_lower.starts_with("data:")
-        || compact_lower.starts_with("vbscript:")
-    {
-        return true;
+// Decode the URL delimiters and whitespace that can be expressed by named
+// character references, plus numeric references. Operate on the attribute
+// value only so decoded quotes never alter HTML tokenization.
+fn html_reference(tail: &str) -> Option<(char, &str)> {
+    if let Some(numeric) = tail.strip_prefix('#') {
+        let (digits, radix) = numeric
+            .strip_prefix(['x', 'X'])
+            .map_or((numeric, 10), |n| (n, 16));
+        let end = digits
+            .find(|c: char| !c.is_digit(radix))
+            .unwrap_or(digits.len());
+        if end == 0 {
+            return None;
+        }
+        let codepoint = u32::from_str_radix(digits.get(..end)?, radix)
+            .ok()
+            .and_then(char::from_u32)
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+        let suffix = digits.get(end..)?;
+        return Some((codepoint, suffix.strip_prefix(';').unwrap_or(suffix)));
     }
-    if let Some(rest) = compact_lower
+    [
+        ("colon;", ':'),
+        ("sol;", '/'),
+        ("bsol;", '\\'),
+        ("Tab;", '\t'),
+        ("NewLine;", '\n'),
+        ("period;", '.'),
+        ("commat;", '@'),
+        ("num;", '#'),
+        ("quest;", '?'),
+        ("amp;", '&'),
+        ("AMP;", '&'),
+    ]
+    .iter()
+    .find_map(|(name, ch)| tail.strip_prefix(name).map(|rest| (*ch, rest)))
+}
+
+fn link_spelling(value: &str) -> String {
+    let mut url = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(mut c) = rest.chars().next() {
+        rest = rest.get(c.len_utf8()..).unwrap_or("");
+        if c == '&'
+            && let Some((decoded, suffix)) = html_reference(rest)
+        {
+            c = decoded;
+            rest = suffix;
+        }
+        if !c.is_control() && !c.is_whitespace() {
+            url.push(if c == '\\' {
+                '/'
+            } else {
+                c.to_ascii_lowercase()
+            });
+        }
+    }
+    url
+}
+
+// An unfinished numeric reference can gain another digit in the next chunk.
+// Only use characters whose interpretation is already stable to accept a host.
+fn stable_url_prefix(raw: &str) -> &str {
+    if let Some((prefix, after_amp)) = raw.rsplit_once('&')
+        && (after_amp.is_empty()
+            || after_amp.starts_with('#')
+            || after_amp.starts_with(|c: char| c.is_ascii_alphabetic()))
+        && !after_amp.contains([';', '/', '?'])
+    {
+        return prefix;
+    }
+    raw
+}
+
+fn partial_ready_for_check(url: &str) -> bool {
+    if let Some(authority) = url
         .strip_prefix("https://")
-        .or_else(|| compact_lower.strip_prefix("http://"))
-        .or_else(|| compact_lower.strip_prefix("//"))
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("//"))
     {
-        return rest.contains('/') || rest.contains('?') || rest.contains('#');
+        return authority.contains(['/', '?', '#']);
     }
-    false
+    matches!(url_scheme(url), Some("javascript" | "vbscript" | "data"))
 }
 
-fn has_oversized_unresolved_link(text: &str) -> bool {
-    extract_unclosed_urls(text)
-        .into_iter()
-        .any(|partial| !partial_ready_for_check(&partial))
-}
-
-fn classify_disallowed_url(raw_url: &str, allowed_hosts: &BTreeSet<String>) -> Option<String> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
-        return None;
-    }
-    let compact_lower: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_whitespace())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if compact_lower.starts_with("javascript:")
-        || compact_lower.starts_with("data:")
-        || compact_lower.starts_with("vbscript:")
-    {
-        let scheme = compact_lower
-            .split(':')
-            .next()
-            .unwrap_or("unsafe")
-            .to_owned();
-        return Some(scheme);
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || trimmed.starts_with("//") {
-        let to_norm = if trimmed.starts_with("//") {
-            format!("https:{trimmed}")
+fn link_finding(
+    text: &str,
+    allowed_hosts: &BTreeSet<String>,
+    is_eof: bool,
+) -> Option<StreamFindingKind> {
+    let drop_before = text.len().saturating_sub(LINK_TAIL_MAX_BYTES);
+    for candidate in link_candidates(text) {
+        let value = if candidate.complete || is_eof {
+            candidate.value
         } else {
-            trimmed.to_owned()
+            stable_url_prefix(candidate.value)
         };
-        let Ok(canon) = normalize_url(&to_norm) else {
-            return Some("malformed_url".to_owned());
-        };
-        let after_scheme = canon.split_once("://").map_or("", |(_, r)| r);
-        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-        let host = if authority.starts_with('[') {
-            authority
-                .find(']')
-                .and_then(|end| authority.get(..end.saturating_add(1)))
-                .unwrap_or(authority)
+        let url = link_spelling(value);
+        let refused = if candidate.complete || is_eof || partial_ready_for_check(&url) {
+            classify_disallowed_url(&url, allowed_hosts)
+        } else if candidate.start < drop_before {
+            // Dropping the opener would lose the ability to inspect subsequent chunks.
+            Some("oversized_unclosed_link".to_owned())
         } else {
-            authority.split(':').next().unwrap_or(authority)
-        };
-        if allowed_hosts.contains(host) {
             None
-        } else {
-            Some(host.to_owned())
+        };
+        if let Some(host_or_scheme) = refused {
+            return Some(StreamFindingKind::DisallowedLink { host_or_scheme });
         }
-    } else if lower.contains("://") {
-        let scheme = lower.split("://").next().unwrap_or("unknown").to_owned();
-        Some(scheme)
-    } else {
-        None
     }
+    None
+}
+
+fn classify_disallowed_url(url: &str, allowed_hosts: &BTreeSet<String>) -> Option<String> {
+    let to_norm = if url.starts_with("//") {
+        format!("https:{url}")
+    } else {
+        let scheme = url_scheme(url)?;
+        if !matches!(scheme, "http" | "https") {
+            return Some(scheme.to_owned());
+        }
+        url.to_owned()
+    };
+    let Ok(canon) = normalize_url(&to_norm) else {
+        return Some("malformed_url".to_owned());
+    };
+    let after_scheme = canon.split_once("://").map_or("", |(_, r)| r);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+            .find(']')
+            .and_then(|end| authority.get(..end.saturating_add(1)))
+            .unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    (!allowed_hosts.contains(host)).then(|| host.to_owned())
+}
+
+// The bound applies even when a caller delivers an entire response in one chunk.
+fn check_link_chunk(
+    tail: &mut String,
+    mut chunk: &str,
+    hosts: &BTreeSet<String>,
+) -> Option<StreamFindingKind> {
+    while !chunk.is_empty() {
+        let count = floor_char_boundary_index(chunk, chunk.len().min(LINK_TAIL_MAX_BYTES));
+        let (part, rest) = chunk.split_at(count);
+        tail.push_str(part);
+        if let Some(finding) = link_finding(tail, hosts, false) {
+            return Some(finding);
+        }
+        trim_front_to_max(tail, LINK_TAIL_MAX_BYTES);
+        chunk = rest;
+    }
+    None
 }
 
 fn trim_front_to_max(buf: &mut String, max_bytes: usize) {
@@ -647,6 +618,57 @@ impl ToolCallDeltaBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_link_forms_use_the_same_allowlist_across_chunks() {
+        let hosts = BTreeSet::from(["docs.example".to_owned()]);
+        for markup in [
+            "<a href = \"https&#58;//docs.example/guide\">",
+            "<img SRC='https&colon;&sol;&sol;docs.example/image'>",
+            "[guide]:\n  <https://docs.example/guide>\n",
+            "<https://docs.example/guide>",
+            r"<a href='/\docs.example/guide'>",
+            "<a href='\u{1}//docs.example/guide'>",
+        ] {
+            assert_eq!(scan_whole_tool_result(markup, Some(&hosts)), None);
+            for split in 0..=markup.len() {
+                let (first, second) = markup.split_at(split);
+                for allowed in [&hosts, &BTreeSet::new()] {
+                    let mut filter = StreamFilter::new(StreamFilterConfig {
+                        allowed_link_hosts: allowed.clone(),
+                        ..StreamFilterConfig::default()
+                    });
+                    let _first = filter.push_chunk(first);
+                    let _second = filter.push_chunk(second);
+                    assert_eq!(
+                        matches!(filter.finish(), StreamAction::Emit(_)),
+                        !allowed.is_empty(),
+                        "markup={markup:?}, split={split}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_prose_allows_a_recent_opener_but_never_evicts_a_pending_destination() {
+        let mut pending = StreamFilter::new(StreamFilterConfig::default());
+        assert!(matches!(
+            pending.push_chunk(&"a".repeat(LINK_TAIL_MAX_BYTES)),
+            StreamAction::Emit(_)
+        ));
+        assert!(matches!(
+            pending.push_chunk("<a href = \""),
+            StreamAction::Emit(_)
+        ));
+        assert!(matches!(
+            pending.push_chunk(&" ".repeat(LINK_TAIL_MAX_BYTES)),
+            StreamAction::WithholdAndNotice {
+                finding: StreamFindingKind::DisallowedLink { .. },
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn hold_back_catches_secret_split_one_byte_at_a_time() {
