@@ -615,11 +615,16 @@ fn cross_task_scope_zero_ttl_non_outage_fallback_and_deserialized_scope_limit_fa
             if self.idx == 1 {
                 seed.deserialize("task_alpha".into_deserializer())
             } else {
-                let items =
-                    (0..=tatarus_relationship::MAX_TASK_RECORDS).map(|i| format!("doc:r_{i}"));
+                let items = (0..=tatarus_relationship::MAX_TASK_RECORDS)
+                    .map(|i| format!("doc:r_{i}"))
+                    .chain(std::iter::once("invalid-record-after-the-limit".to_owned()));
                 seed.deserialize(serde::de::value::SeqDeserializer::new(items))
             }
         }
     }
-    assert!(<TaskScope as serde::Deserialize>::deserialize(TooManyScopeDe).is_err());
+    let error = <TaskScope as serde::Deserialize>::deserialize(TooManyScopeDe).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        tatarus_relationship::TypeError::TooManyRecords.to_string()
+    );
 }

@@ -209,34 +209,50 @@ impl From<TaskId> for String {
 
 /// Monotonically narrowing set of records permitted within a task (`POL-128`, `POL-129`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawTaskScope", into = "RawTaskScope")]
+#[serde(deny_unknown_fields)]
 pub struct TaskScope {
     task_id: TaskId,
+    #[serde(deserialize_with = "read_scope_records")]
     records: BTreeSet<RecordRef>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawTaskScope {
-    task_id: TaskId,
-    records: BTreeSet<RecordRef>,
-}
-
-impl TryFrom<RawTaskScope> for TaskScope {
-    type Error = TypeError;
-
-    fn try_from(raw: RawTaskScope) -> Result<Self, Self::Error> {
-        Self::new(raw.task_id, raw.records)
+fn insert_scope_record(set: &mut BTreeSet<RecordRef>, record: RecordRef) -> Result<(), TypeError> {
+    if set.len() >= MAX_TASK_RECORDS && !set.contains(&record) {
+        return Err(TypeError::TooManyRecords);
     }
+    set.insert(record);
+    Ok(())
 }
 
-impl From<TaskScope> for RawTaskScope {
-    fn from(scope: TaskScope) -> Self {
-        Self {
-            task_id: scope.task_id,
-            records: scope.records,
+fn read_scope_records<'de, D>(deserializer: D) -> Result<BTreeSet<RecordRef>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Records;
+
+    impl<'de> serde::de::Visitor<'de> for Records {
+        type Value = BTreeSet<RecordRef>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "a sequence of at most {MAX_TASK_RECORDS} distinct records"
+            )
+        }
+
+        fn visit_seq<A>(self, mut records: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut set = BTreeSet::new();
+            while let Some(record) = records.next_element()? {
+                insert_scope_record(&mut set, record).map_err(serde::de::Error::custom)?;
+            }
+            Ok(set)
         }
     }
+
+    deserializer.deserialize_seq(Records)
 }
 
 impl TaskScope {
@@ -250,10 +266,7 @@ impl TaskScope {
     ) -> Result<Self, TypeError> {
         let mut set = BTreeSet::new();
         for rec in records {
-            if set.len() >= MAX_TASK_RECORDS && !set.contains(&rec) {
-                return Err(TypeError::TooManyRecords);
-            }
-            set.insert(rec);
+            insert_scope_record(&mut set, rec)?;
         }
         Ok(Self {
             task_id,
