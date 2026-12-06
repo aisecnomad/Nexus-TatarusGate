@@ -11,8 +11,8 @@ The architecture specification requires Phase 2 to take and record an explicit d
 
 Ground-truth evidence gathered during Phases 0–2:
 
-1. **Thin-fork patch footprint is well inside budget (`open PR #108`, `docs/agentgateway-patches.md`)**:
-   - The integration fork (`aisecnomad/agentgateway` at `a8198af23c96565dd5641e03f6f1f981814f6a26` over upstream `v1.8.1` `b22a72a024a29699b559ea8df2deb32c7bcb4ccf`) touches **14 paths** (under the 20-file patch budget), replays cleanly via `tools/ci/agentgateway/rehearse.sh` (in open PR #108), and passed 3,914 tests with zero failures.
+1. **Thin-fork patch footprint is well inside budget (`merged PR #108` at `d788627`, `docs/agentgateway-patches.md`)**:
+   - The integration fork (`aisecnomad/agentgateway` at `a8198af23c96565dd5641e03f6f1f981814f6a26` over upstream `v1.8.1` `b22a72a024a29699b559ea8df2deb32c7bcb4ccf`) touches **14 paths** (under the 20-file patch budget), replays cleanly via `tools/ci/agentgateway/rehearse.sh` (merged in PR #108), and passed 3,914 tests with zero failures.
 2. **Upstream hook gaps remain open in `agentgateway v1.8.1` (`docs/phase-0-hooks.md`)**:
    - **Byte-exact mutation & post-translation hook**: Upstream route-level `ext_proc` executes prior to LLM/MCP translation, leaving a gap for byte-exact enforcement of mutated payloads.
    - **Server-to-client notifications & legacy SSE response mediation**: Upstream hooks cover terminal responses only and require the fork compatibility patch to preserve completed policy responses on legacy MCP streams and distinguish SDK protocol errors from outages.
