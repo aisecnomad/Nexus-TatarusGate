@@ -282,3 +282,55 @@ func TestConcurrentEvaluationAndAuditLogBound(t *testing.T) {
 		t.Fatalf("retained AuditEvents = %d, want bounded cap %d", len(events), DefaultMaxAuditEvents)
 	}
 }
+
+func TestAuditPeriodUpperBoundAndNullJSONRefused(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want error
+	}{
+		{
+			name: "top_level_null",
+			raw:  "null",
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "top_level_array",
+			raw:  "[]",
+			want: ErrInvalidConfig,
+		},
+		{
+			name: "exceeds_max_days",
+			raw:  `{"id":"new_ctrl","initial_stage":"off","audit_period_days":366}`,
+			want: ErrAuditPeriodTooLong,
+		},
+		{
+			name: "int64_duration_overflow_boundary",
+			raw:  `{"id":"new_ctrl","initial_stage":"off","audit_period_days":106752}`,
+			want: ErrAuditPeriodTooLong,
+		},
+		{
+			name: "int64_duration_wraparound_to_positive",
+			raw:  `{"id":"new_ctrl","initial_stage":"off","audit_period_days":213518}`,
+			want: ErrAuditPeriodTooLong,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseControlSpecStrictly([]byte(tc.raw)); !errors.Is(err, tc.want) {
+				t.Fatalf("ParseControlSpecStrictly(%s) = %v, want %v", tc.name, err, tc.want)
+			}
+		})
+	}
+
+	c, err := NewController(baseTime)
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	if err := c.RegisterTunable("bounded_ctrl", MaxAuditPeriod+time.Second, StageAudit, baseTime); !errors.Is(err, ErrAuditPeriodTooLong) {
+		t.Fatalf("RegisterTunable(> MaxAuditPeriod) = %v, want ErrAuditPeriodTooLong", err)
+	}
+	if err := c.RegisterTunable("max_ctrl", MaxAuditPeriod, StageAudit, baseTime); err != nil {
+		t.Fatalf("RegisterTunable(MaxAuditPeriod) unexpected error: %v", err)
+	}
+}

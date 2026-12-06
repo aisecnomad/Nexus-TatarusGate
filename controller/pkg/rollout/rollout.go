@@ -44,6 +44,14 @@ const (
 	// window required by RMP-002 before any tunable control may enforce.
 	MinAuditPeriod = 14 * 24 * time.Hour
 
+	// MaxAuditPeriodDays caps declarative tunable audit windows at one year
+	// so AuditPeriodDays * 24h cannot overflow signed 64-bit time.Duration
+	// (~106,751 days) or create multi-decade promotion denial-of-service.
+	MaxAuditPeriodDays = 365
+
+	// MaxAuditPeriod is the maximum allowed tunable audit window (365 days).
+	MaxAuditPeriod = MaxAuditPeriodDays * 24 * time.Hour
+
 	// DefaultMaxAuditEvents bounds in-memory would-be-refusal audit records per
 	// control so an adversarial traffic burst cannot exhaust control-plane RAM.
 	DefaultMaxAuditEvents = 1024
@@ -66,6 +74,9 @@ var (
 	// ErrAuditPeriodTooShort is returned when a requested minimum audit period
 	// is below the two-week RMP-002 floor.
 	ErrAuditPeriodTooShort = errors.New("rollout: audit period cannot be shorter than 14 days (RMP-002)")
+	// ErrAuditPeriodTooLong is returned when a requested audit period exceeds
+	// MaxAuditPeriod (365 days), preventing duration overflow and unbounded holds.
+	ErrAuditPeriodTooLong = errors.New("rollout: audit period cannot exceed 365 days")
 	// ErrAuditWindowIncomplete is returned when promotion to StageEnforce is
 	// attempted before MinAuditPeriod has elapsed in StageAudit.
 	ErrAuditWindowIncomplete = errors.New("rollout: two-week audit window has not yet elapsed (RMP-002)")
@@ -285,6 +296,9 @@ func (c *Controller) RegisterTunable(
 	}
 	if auditPeriod < MinAuditPeriod {
 		return ErrAuditPeriodTooShort
+	}
+	if auditPeriod > MaxAuditPeriod {
+		return ErrAuditPeriodTooLong
 	}
 	if rollbackTarget == "" {
 		rollbackTarget = StageAudit
@@ -620,10 +634,15 @@ type ControlSpec struct {
 }
 
 // ParseControlSpecStrictly decodes and validates a single JSON ControlSpec,
-// rejecting unknown fields, trailing JSON tokens, Phase 0 foundation IDs,
-// initial stages other than StageOff, and audit windows below 14 days.
+// rejecting non-object/null inputs, unknown fields, trailing JSON tokens,
+// Phase 0 foundation IDs, initial stages other than StageOff, and audit
+// windows outside [14, MaxAuditPeriodDays] days.
 func ParseControlSpecStrictly(raw []byte) (ControlSpec, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ControlSpec{}, fmt.Errorf("%w: expected JSON object", ErrInvalidConfig)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	var spec ControlSpec
 	if err := dec.Decode(&spec); err != nil {
@@ -645,6 +664,9 @@ func ParseControlSpecStrictly(raw []byte) (ControlSpec, error) {
 	}
 	if spec.AuditPeriodDays < 14 {
 		return ControlSpec{}, ErrAuditPeriodTooShort
+	}
+	if spec.AuditPeriodDays > MaxAuditPeriodDays {
+		return ControlSpec{}, ErrAuditPeriodTooLong
 	}
 	if spec.RollbackTarget == "" {
 		spec.RollbackTarget = StageAudit
