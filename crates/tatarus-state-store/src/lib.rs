@@ -1,0 +1,34 @@
+//! Phase 1 durable state store contracts (`state-store` component):
+//!
+//! - **Fenced-failover Token Service database** ([`FencedTokenDatabase`]):
+//!   atomic mint transactions for high-impact running totals, single-use
+//!   approval consumption, and monotonic taint watermarks; monotonic
+//!   [`FencingEpoch`] rejecting stale-primary writes; 50 ms deadline; live-tree
+//!   replica reads during failover; 60 s tree expiry on total primary loss
+//!   (`RMP-037`, `RMP-038`, `DEP-076..078`, `DEP-086..087`, `DEP-097`,
+//!   `DEP-155`, `DEP-165..172`).
+//! - **Three-zone & encryption-from-day-0 deployment guard**
+//!   ([`StoreDeploymentConfig`]): refuses any store with encryption at rest or
+//!   TLS in transit off, enforces >= 3 distinct PostgreSQL availability zones,
+//!   and enforces Valkey security-vs-volatile instance separation (`RMP-041`,
+//!   `RMP-042`, `DEP-063`).
+//! - **Fail-closed volatile replay cache & erasable subject directory**
+//!   ([`VolatileReplayCache`], [`ErasableSubjectDirectory`]): refuses proofs
+//!   with HTTP `503` when unreachable or > 10 ms, refuses pre-rebuild proofs
+//!   after failover, and holds `sub -> PersonId` in one erasable record
+//!   (`DEP-092`, `DEP-093`, `DEP-153`, `CMP-067`).
+
+pub mod fenced_db;
+pub mod topology;
+pub mod volatile;
+
+pub use fenced_db::{
+    ClusterDbState, FencedTokenDatabase, FencingEpoch, MintCommitReceipt, MintTransaction,
+    PRIMARY_DB_DEADLINE, PRIMARY_LOSS_TREE_SURVIVAL, PrimaryLease, StateStoreError, TxnRecord,
+};
+pub use topology::{
+    MIN_POSTGRES_ZONES, StoreDeploymentConfig, StoreEncryptionConfig, TopologyError,
+};
+pub use volatile::{
+    ErasableSubjectDirectory, ReplayCacheError, VALKEY_DEADLINE, VolatileReplayCache,
+};
