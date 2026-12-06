@@ -1,11 +1,102 @@
 //! The compiled form of a schema.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::hash::{BuildHasher, Hash, Hasher};
 
 use tatarus_canon::{Number, Value};
 
 use crate::policy::{OpaqueProperty, PolicyType};
+
+/// Hashes a canonical [`Value`] iteratively without allocating intermediate
+/// strings, returning `(hash, visited_nodes)`.
+///
+/// Equal `tatarus_canon::Value`s always produce the same hash: `Number`
+/// canonicalizes every safe integer (`1`, `1.0`, `-0.0`) via `as_i64()`, and
+/// `Object` iterates keys in canonical sorted order.
+pub(crate) fn hash_value_counted(state_builder: &RandomState, root: &Value) -> (u64, usize) {
+    let mut hasher = state_builder.build_hasher();
+    let mut visited: usize = 0;
+    let mut stack: Vec<&Value> = vec![root];
+    while let Some(value) = stack.pop() {
+        visited = visited.saturating_add(1);
+        match value {
+            Value::Null => 0_u8.hash(&mut hasher),
+            Value::Bool(b) => {
+                1_u8.hash(&mut hasher);
+                b.hash(&mut hasher);
+            }
+            Value::Number(n) => {
+                2_u8.hash(&mut hasher);
+                if let Some(i) = n.as_i64() {
+                    0_u8.hash(&mut hasher);
+                    i.hash(&mut hasher);
+                } else {
+                    1_u8.hash(&mut hasher);
+                    n.as_f64().to_bits().hash(&mut hasher);
+                }
+            }
+            Value::String(s) => {
+                3_u8.hash(&mut hasher);
+                s.hash(&mut hasher);
+            }
+            Value::Array(items) => {
+                4_u8.hash(&mut hasher);
+                items.len().hash(&mut hasher);
+                for item in items.iter().rev() {
+                    stack.push(item);
+                }
+            }
+            Value::Object(obj) => {
+                5_u8.hash(&mut hasher);
+                obj.len().hash(&mut hasher);
+                // `Object::iter()` yields keys in canonical order, so equal
+                // objects hash keys and push values in identical order.
+                for (key, val) in obj.iter() {
+                    key.hash(&mut hasher);
+                    stack.push(val);
+                }
+            }
+        }
+    }
+    (hasher.finish(), visited)
+}
+
+/// DoS-resistant hash index over a compiled `enum` list, avoiding O(|enum|)
+/// linear scans per instance value.
+#[derive(Debug)]
+pub(crate) struct EnumIndex {
+    hasher: RandomState,
+    buckets: HashMap<u64, Vec<usize>>,
+}
+
+impl PartialEq for EnumIndex {
+    fn eq(&self, _other: &Self) -> bool {
+        // Semantic equality of `Rules` is carried by `Rules::enumeration`.
+        true
+    }
+}
+
+impl EnumIndex {
+    pub(crate) fn build(items: &[Value]) -> Self {
+        let hasher = RandomState::new();
+        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let (h, _) = hash_value_counted(&hasher, item);
+            buckets.entry(h).or_default().push(idx);
+        }
+        Self { hasher, buckets }
+    }
+
+    pub(crate) fn hasher(&self) -> &RandomState {
+        &self.hasher
+    }
+
+    pub(crate) fn bucket(&self, hash: u64) -> Option<&[usize]> {
+        self.buckets.get(&hash).map(Vec::as_slice)
+    }
+}
 
 /// The place of a subschema in [`CompiledSchema`]'s arena.
 ///
@@ -32,6 +123,7 @@ pub(crate) enum Node {
 pub(crate) struct Rules {
     pub(crate) types: Option<TypeSet>,
     pub(crate) enumeration: Option<Vec<Value>>,
+    pub(crate) enum_index: Option<EnumIndex>,
     pub(crate) constant: Option<Value>,
     pub(crate) required: BTreeSet<String>,
     pub(crate) properties: BTreeMap<String, NodeId>,
