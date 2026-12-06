@@ -1,0 +1,27 @@
+[package]
+name = "tatarus-idp-session"
+description = "The session check (RFC 7662) and the expiry rule of Nexus TatarusGate: the second and third identity-provider signals that end a user's delegation trees."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-idp-events.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tatarus-revocation-state.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

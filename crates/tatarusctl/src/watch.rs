@@ -336,11 +336,7 @@ mod tests {
     }
 
     fn kill(value: &str) -> Kill {
-        Kill {
-            selector: selector(value),
-            owner: "test-operator".into(),
-            reason_code: "drill".into(),
-        }
+        Kill::operator(selector(value), "test-operator", "drill")
     }
 
     #[tokio::test]

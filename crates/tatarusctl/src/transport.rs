@@ -426,15 +426,15 @@ mod tests {
         let mut authority =
             Authority::open(&path, "local", key, signing_key_from_seed(&[94; 32])?)?;
         for number in 0..=PULL_PAGE_ENTRIES {
-            authority.kill(Kill {
-                selector: Selector {
+            authority.kill(Kill::operator(
+                Selector {
                     tenant: "drill".into(),
                     kind: Kind::Transaction,
                     value: format!("txn-{number}"),
                 },
-                owner: "test-operator".into(),
-                reason_code: "drill".into(),
-            })?;
+                "test-operator",
+                "drill",
+            ))?;
         }
 
         let first = authority

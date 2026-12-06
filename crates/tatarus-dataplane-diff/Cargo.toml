@@ -1,0 +1,32 @@
+[package]
+name = "tatarus-dataplane-diff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Phase 2 cross-data-plane differential replay verifier, pin-drift gateway gate, and Cedar CI conformance scenarios for Nexus TatarusGate."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tatarus-canon.workspace = true
+tatarus-core.workspace = true
+tatarus-crypto.workspace = true
+tatarus-mcp = { path = "../tatarus-mcp", version = "0.1.0" }
+tatarus-pep = { path = "../tatarus-pep", version = "0.1.0" }
+tatarus-policy = { path = "../tatarus-policy", version = "0.1.0" }
+tatarus-registry = { path = "../tatarus-registry", version = "0.1.0" }
+tatarus-revocation.workspace = true
+tatarus-trust.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

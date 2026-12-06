@@ -359,11 +359,7 @@ async fn main() -> Result<()> {
                     .as_bytes()
                     .try_into()
                     .context("invalid Ed25519 key length")?,
-                kill: Kill {
-                    selector: selector.into(),
-                    owner,
-                    reason_code,
-                },
+                kill: Kill::operator(selector.into(), owner, reason_code),
                 challenge,
             };
             let mut io = BufReader::new(transport::connect(&dir, Endpoint::Operator).await?);
@@ -385,7 +381,10 @@ async fn main() -> Result<()> {
             drill_timing,
         } => {
             let checkpoint = checkpoint.as_deref().map(read_checkpoint).transpose()?;
-            let client = network_config.as_deref().map(network::client).transpose()?;
+            let client = match network_config.as_deref() {
+                Some(config) => Some(network::client(config).await?),
+                None => None,
+            };
             let source = match (dir.as_deref(), client.as_ref()) {
                 (Some(dir), None) => watch::Source::Unix(dir),
                 (None, Some(client)) => watch::Source::Network(client),

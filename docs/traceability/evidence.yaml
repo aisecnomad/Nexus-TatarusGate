@@ -86,6 +86,127 @@ evidence:
     pin the crate''s choice.
 
     '
+- requirement: PRIN-133
+  covers: partial
+  tests:
+  - tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed
+  - tatarus-vault::lib::credential::tests::rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug
+  shows: '`VaultBroker::release_for_egress` refuses any direct request from `CallerRole::AgentWorkload`
+    (403 `DirectAgentReadForbidden`) with zero vault calls. Released `EgressCredential` values zeroize
+    on drop, redact in `Debug`, omit `Display`/`Serialize`, and scrub echoed canary credentials from agent-visible
+    responses via `scrub_agent_visible_text`.
+
+    '
+  not_shown: 'Running a live egress proxy and external API fixture with end-to-end model-context capture.
+
+    '
+- requirement: ARCH-071
+  covers: partial
+  tests:
+  - tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs
+  shows: '`VaultBroker::release_for_egress` fetches third-party credentials through `ExternalVaultPort`
+    for `ExternalVaultKind` targets (HashiCorp Vault, AWS Secrets Manager, GCP Secret Manager) and formats
+    them strictly for egress header injection.
+
+    '
+  not_shown: 'Live network adapters to external vault products and the Phase 4 native Token Vault store.
+
+    '
+- requirement: ARCH-072
+  covers: partial
+  tests:
+  - tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed
+  shows: 'A canary credential planted in `InMemoryExternalVault` is released only to `CallerRole::EgressGateway`,
+    refused to `CallerRole::AgentWorkload`, omitted from `Debug` output, and scrubbed from upstream error
+    text before delivery to an agent.
+
+    '
+  not_shown: 'End-to-end byte search across live gateway HTTP headers, SSE streams and model context.
+
+    '
+- requirement: ARCH-155
+  covers: partial
+  tests:
+  - tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves
+  - tatarus-token::mint_transaction::concurrent_mints_never_spend_one_call_twice
+  - tatarus-token::mint_transaction::a_refused_mint_writes_nothing
+  - tatarus-token::mint_transaction::a_dependency_that_cannot_answer_is_an_outage_and_no_token_leaves
+  shows: 'An exchange through `mint` returns a token that verifies under the Token Service''s pinned working
+    key and carries the claims the rules allowed. Before the token is returned, the mint log holds one
+    entry for it, with those claims, the signing key''s identifier and the time of the mint. With eight
+    threads minting from one tree, every token that leaves verifies and has its entry. A mint that the
+    rules refuse, or that a store, the source of identifiers or the mint log stops, returns no token.
+    In these tests only the mint log''s failure, which comes after the commit, leaves the call charged.
+
+    '
+  not_shown: 'An exchange at a hop of a running system: there is no Token Service and no enforcement point.
+    `mint` is called directly, and the mint log is an in-memory list in the test, not the Receipt WAL.
+    The entry carries an operation ID only for a call under a cumulative limit; the Receipt WAL''s `MintRecord`
+    has one for every call, and the Audit Ledger joins on it.
+
+    '
+- requirement: ARCH-176
+  covers: partial
+  tests:
+  - tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs
+  shows: '`VaultBroker::release_for_egress` releases a credential for a valid unexpired delegation token
+    or call handle matching tenant, audience and optional approval digest `H`, and refuses missing proof,
+    expired token, revoked handle, consumed handle, audience mismatch and tenant mismatch with zero vault
+    calls.
+
+    '
+  not_shown: 'Cryptographic verification of the presented delegation token JWS and call-handle MAC inside
+    the broker (the caller supplies already-verified proof structs).
+
+    '
+- requirement: ARCH-177
+  covers: partial
+  tests:
+  - tatarus-vault::vault_broker_security::enforces_short_lived_credentials_and_rejects_refresh_tokens_and_path_traversal
+  - tatarus-vault::lib::credential::tests::rejects_refresh_tokens_expired_overlong_and_crlf_and_redacts_debug
+  shows: '`EgressCredential::new` accepts only `ShortLivedAccessToken` and `ShortLivedApiKey` whose expiry
+    lies within `max_ttl.min(MAX_SHORT_LIVED_CREDENTIAL_TTL)`, rejecting refresh tokens, long-lived static
+    secrets, over-TTL expiries and already-expired credentials.
+
+    '
+  not_shown: 'Verifying that a live third-party API rejects the released credential after its expiry time.
+
+    '
+- requirement: ARCH-179
+  covers: partial
+  tests:
+  - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
+  shows: 'When `requires_brokered_credential` is `false`, `VaultBroker::release_for_egress` returns `ReleaseOutcome::NotRequired`
+    and issues zero calls to `ExternalVaultPort`; when `true`, it issues one release call at egress.
+
+    '
+  not_shown: 'Distributed tracing spans across a deployed gateway egress proxy.
+
+    '
+- requirement: ARCH-181
+  covers: partial
+  tests:
+  - tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope
+  - tatarus-relationship::rebac_conformance::cyclic_and_overdeep_group_graphs_terminate_safely_and_injection_is_rejected
+  shows: '`RelationshipAdapter::evaluate` queries `RelationshipStorePort` for both user-to-record relationship
+    and task-scope membership, allowing a record when both hold and returning 403 `PolicyDenied` when
+    either is absent.
+
+    '
+  not_shown: 'Calling a live external OpenFGA service over HTTP/gRPC from a running Engine process.
+
+    '
+- requirement: ARCH-183
+  covers: partial
+  tests:
+  - tatarus-relationship::rebac_conformance::optional_route_and_recordless_call_never_query_store
+  shows: 'When `route_requires_check` is `false`, `RelationshipAdapter::evaluate` returns `Skipped` and
+    issues zero queries to `RelationshipStorePort`.
+
+    '
+  not_shown: 'Per-route CRD configuration on a deployed gateway.
+
+    '
 - requirement: ARCH-259
   covers: partial
   tests:
@@ -124,6 +245,212 @@ evidence:
     and refused "once it is older": a staleness of exactly 5 s is outside both phrases, and the crate
     refuses it. No clock is read, so the 500 ms cadence of the procedure is not run, and the two halves
     (age to state, state to calls) are tested separately: no test sends a call at a given age.
+
+    '
+- requirement: MODE-074
+  covers: partial
+  tests:
+  - tatarus-envoy::lib::config::tests::valid_envoy_1_40_buffered_config_passes_conformance
+  - tatarus-envoy::property_invariants::envoy_version_floor_is_strictly_1_40
+  shows: '`EnvoyVersion::is_supported` and `audit_envoy_config` require unmodified Envoy 1.40.0 or later
+    and reject every version below 1.40.0 across property-tested `(major, minor, patch)` triples.
+
+    '
+  not_shown: 'Deploying an actual upstream Envoy 1.40 container image, verifying its upstream image digest,
+    or exercising live gRPC `ext_authz`/`ext_proc` streams over the network.
+
+    '
+- requirement: MODE-075
+  covers: partial
+  tests:
+  - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
+  shows: '`check_ext_authz` runs gates 1 to 3 (transport identity, token verification, revocation copy
+    and freshness ladder, admission rate/budget checks, and route CEL rules) via `tatarus-pep` and returns
+    identical HTTP status, reason code, `Retry-After` and receipt-debt semantics to native `tatarus-pep::decide`
+    across bad token, revoked caller, rate/budget refusal, CEL refusal and stale-freshness scenarios.
+
+    '
+  not_shown: 'Running a live Envoy `ext_authz` gRPC server over the network with real Token Service, Revocation
+    and CEL evaluators attached.
+
+    '
+- requirement: MODE-076
+  covers: partial
+  tests:
+  - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
+  - tatarus-envoy::differential_replay::gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec
+  shows: '`process_ext_proc_request` and `process_ext_proc_response` front the Engine for gates 4 to 8
+    over `tatarus-pep`''s typestate transitions: request-path allow/deny/pause, dispatch-time revocation
+    recheck, and response-path release, withhold (`403 ResponseWithheld`) and high-impact uncertain-outcome
+    handling (`504 OutcomeUnknown` carrying the operation ID).
+
+    '
+  not_shown: 'A live Envoy `ext_proc` gRPC server connected to a running Engine process and end-to-end
+    receipt emission for gates 4 to 8.
+
+    '
+- requirement: MODE-079
+  covers: partial
+  tests:
+  - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+  - tatarus-envoy::lib::config::tests::full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout
+  - tatarus-envoy::differential_replay::gate8_response_release_withhold_and_high_impact_outcome_unknown_match_spec
+  - tatarus-envoy::property_invariants::buffered_timeout_must_exceed_or_equal_inspection_deadline
+  shows: '`audit_envoy_config` and `audit_stream_settings` reject Envoy''s inherited 200 ms default (`None`)
+    and any explicit `message_timeout` shorter than `required_inspection_deadline` (250 ms fast path,
+    1,250 ms with inline deep path) on `Buffered` routes, while exempting `FullDuplexStreamed { server_holds_body_until_checked:
+    true }` from per-message timeouts.
+
+    '
+  not_shown: 'Reading live Envoy admin configuration from a running proxy or measuring a 900 ms inspection
+    request end to end through Envoy.
+
+    '
+- requirement: MODE-080
+  covers: partial
+  tests:
+  - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+  - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
+  shows: 'Both `audit_envoy_config` and `audit_stream_settings` reject `failure_mode_allow: true` on either
+    `ext_authz` or `ext_proc`, and `process_ext_proc_request` refuses the stream with zero credentials
+    injected when `failure_mode_allow` is enabled.
+
+    '
+  not_shown: 'Stopping live `ext_authz` / `ext_proc` gRPC servers behind a running Envoy binary and observing
+    that Envoy itself withholds forwarding to a backend fixture.
+
+    '
+- requirement: MODE-081
+  covers: partial
+  tests:
+  - tatarus-envoy::lib::config::tests::valid_envoy_1_40_buffered_config_passes_conformance
+  - tatarus-envoy::lib::config::tests::full_duplex_streamed_requires_server_hold_back_and_exempts_message_timeout
+  - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
+  shows: '`ExtProcBodyMode::is_permitted`, `audit_envoy_config` and `audit_stream_settings` accept only
+    `Buffered` and `FullDuplexStreamed { server_holds_body_until_checked: true }`, rejecting `FullDuplexStreamed
+    { server_holds_body_until_checked: false }` and every other mode.
+
+    '
+  not_shown: 'Streaming chunks through a live Envoy full-duplex route to confirm no byte reaches a backend
+    fixture before the final chunk is checked.
+
+    '
+- requirement: MODE-082
+  covers: partial
+  tests:
+  - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+  - tatarus-envoy::differential_replay::misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service
+  - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
+  shows: '`audit_envoy_config` and `audit_stream_settings` reject `Streamed`, `BufferedPartial`, `None`,
+    and `observability_mode: true`, and `process_ext_proc_request` refuses those streams as `MisconfiguredStream`
+    without calling the Token Service or injecting credentials.
+
+    '
+  not_shown: 'The Envoy configuration generator / Kubernetes controller refusing to emit those modes into
+    xDS snapshots.
+
+    '
+- requirement: MODE-083
+  covers: partial
+  tests:
+  - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+  - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
+  shows: '`audit_envoy_config` reports every non-empty `disabled_route_overrides` entry on `ext_authz`
+    or `ext_proc`, and `audit_stream_settings` refuses any stream with `route_bypass_detected`.
+
+    '
+  not_shown: 'The Kubernetes controller rejecting a route CRD with per-route filter disables, or observing
+    a live Envoy proxy with forced bypass config.
+
+    '
+- requirement: MODE-084
+  covers: partial
+  tests:
+  - tatarus-envoy::differential_replay::misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service
+  - tatarus-envoy::property_invariants::stream_audit_fails_closed_on_any_misconfiguration
+  shows: '`process_ext_proc_request` audits `StreamSettings` before invoking the Engine or Token Service;
+    on any misconfiguration (plain streamed, partial, observability mode, missing inbound-Authorization
+    stripping, `failure_mode_allow`, short timeout, or route bypass) it returns `ExtProcRequestOutcome::MisconfiguredStream`
+    with zero `TokenExchangePort` calls and no credential mutation.
+
+    '
+  not_shown: 'Extracting `StreamSettings` from a live Envoy gRPC stream metadata / xDS inspection channel
+    and emitting structured operational alert logs.
+
+    '
+- requirement: MODE-085
+  covers: partial
+  tests:
+  - tatarus-envoy::lib::config::tests::valid_envoy_1_40_buffered_config_passes_conformance
+  - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+  - tatarus-envoy::property_invariants::envoy_version_floor_is_strictly_1_40
+  shows: '`audit_envoy_config` checks an `EnvoyRuntimeConfig` snapshot against version, failure mode,
+    body mode, observability mode, per-message timeout, inbound `Authorization` stripping and per-route
+    bypass overrides, returning every concrete `ConfigViolation` found.
+
+    '
+  not_shown: 'Polling a running Envoy instance''s `/config_dump` admin endpoint and wiring violations
+    to an external alerting backend.
+
+    '
+- requirement: MODE-086
+  covers: partial
+  tests:
+  - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
+  - tatarus-envoy::differential_replay::gate7_token_exchange_outage_returns_503_and_closes_operation_as_not_sent
+  - tatarus-envoy::lib::headers::tests::credential_rejects_crlf_and_redacts_in_debug
+  - tatarus-envoy::property_invariants::credential_rejects_control_or_whitespace_and_never_leaks_in_debug
+  shows: 'After `Cleared::revocation` succeeds, `process_ext_proc_request` calls `TokenExchangePort` for
+    the target backend audience and returns a `HeaderMutation` stripping inbound `authorization` and setting
+    the short-lived exchanged `Bearer` credential (rejecting CRLF/control characters and redacting tokens
+    in `Debug`). On Token Service failure it closes the operation as `NotSent` and returns `503 DependencyUnavailable`
+    with `Retry-After`.
+
+    '
+  not_shown: 'Calling the production Token Service over mTLS and forwarding the mutated request through
+    a live Envoy proxy to a backend fixture.
+
+    '
+- requirement: MODE-087
+  covers: partial
+  tests:
+  - tatarus-envoy::lib::config::tests::rejects_every_forbidden_setting_and_default_200ms_timeout
+  - tatarus-envoy::differential_replay::misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service
+  shows: '`audit_envoy_config` requires `envoy_strips_inbound_authorization: true` in Envoy''s own configuration,
+    and `audit_stream_settings` refuses streams where Envoy did not strip inbound `Authorization`, independent
+    of `ext_proc`''s own `HeaderMutation::strip_untrusted()`.
+
+    '
+  not_shown: 'Running an unmodified Envoy instance with the `ext_proc` filter disabled to verify Envoy''s
+    route-level `request_headers_to_remove` strips `Authorization` on the wire.
+
+    '
+- requirement: MODE-088
+  covers: partial
+  tests:
+  - tatarus-envoy::differential_replay::misconfigured_envoy_stream_injects_zero_credentials_and_never_calls_token_service
+  - tatarus-envoy::differential_replay::gate7_token_exchange_outage_returns_503_and_closes_operation_as_not_sent
+  shows: 'No caller token is ever forwarded: `HeaderMutation::strip_untrusted()` strips inbound `authorization`
+    and identity headers, `ExchangedCredential` is injected only after Gate 7 exchange succeeds, and misconfigured
+    or failed-exchange streams return zero credentials.
+
+    '
+  not_shown: 'Live Envoy route bypass tests confirming the backend fixture receives no `Authorization`
+    header when `ext_proc` is turned off in Envoy''s config.
+
+    '
+- requirement: MODE-097
+  covers: partial
+  tests:
+  - tatarus-envoy::differential_replay::differential_conformance_matrix_matches_native_pep_across_all_scenarios
+  shows: 'A 13-scenario differential replay harness runs identical `Call` inputs and `ScriptedPorts` through
+    both native `tatarus_pep::decide` and `tatarus_envoy::run_envoy_request_path`, asserting byte-identical
+    forwarded payloads, identical verdict/reason/stage/HTTP-status/ `Retry-After`/ticket outputs, and
+    identical receipt-debt emission on every scenario.
+
+    '
+  not_shown: 'Replaying recorded network traffic through both a running forked gateway and a running unmodified
+    Envoy 1.40 instance as a release-pipeline gate.
 
     '
 - requirement: MODE-153
@@ -281,6 +608,28 @@ evidence:
   not_shown: 'Multi-node cluster outage harness.
 
     '
+- requirement: LIFE-014
+  covers: partial
+  tests:
+  - tatarus-edge-auth::suite::register::life_014_gate_1_validates_an_offered_dpop_proof
+  - tatarus-edge-auth::suite::gate::the_proof_must_fit_this_request
+  - tatarus-edge-auth::suite::proofs::the_signature_is_under_the_proofs_own_key_and_its_algorithm
+  - tatarus-edge-auth::suite::proofs::the_proof_is_for_this_method_and_this_endpoint
+  - tatarus-edge-auth::suite::proofs::the_proof_is_recent_and_bound_to_the_token_presented
+  - tatarus-edge-auth::suite::proofs::the_header_carries_a_public_key_and_the_type
+  - tatarus-edge-auth::suite::proofs::the_claims_are_present_once_with_their_types
+  shows: 'The register''s test, at library level: a DPoP-bound token with a valid proof is admitted; a
+    proof signed by another key, and one made for another method and URL, get 401. Each RFC 9449 section
+    4.3 check refuses on its own: a key that is not the signer''s, an algorithm other than the key''s,
+    none, crit, a private or RSA or symmetric jwk, a missing or other typ, another method (case-sensitive),
+    another endpoint after RFC 3986 normalisation (query and fragment ignored), an iat more than 60 s
+    either way, a missing or other ath, and missing or ill-typed claims.
+
+    '
+  not_shown: 'No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth
+    with the method and header values an HTTP server would pass, and no request crosses a network.
+
+    '
 - requirement: LIFE-017
   covers: partial
   tests:
@@ -298,6 +647,23 @@ evidence:
     so "refuses the connection", a mutual-TLS listener without a client certificate and an invalid OIDC
     token at an edge route are not run. No span is produced, so "no gate 2 span appears" is shown only
     as "no later dependency was asked".
+
+    '
+- requirement: LIFE-018
+  covers: partial
+  tests:
+  - tatarus-edge-auth::suite::register::life_018_gate_2_accepts_only_at_jwt
+  - tatarus-edge-auth::suite::access::only_a_token_typed_at_jwt_is_an_access_token
+  shows: 'For a user''s access token at the edge: an otherwise valid token typed JWT, and an ID token
+    from the same issuer and keys, are refused with 401; the same claims typed at+jwt pass. typ is read
+    from the authenticated header, in any case, with or without the application/ prefix; JWT, secevent+jwt,
+    dpop+jwt, a suffix, an empty or missing typ are refused, and a typ that is not a string is a malformed
+    header.
+
+    '
+  not_shown: 'Gate 2 at the other hops (the delegation tokens the Token Service mints) is not checked
+    here. No enforcement point runs these gates on this branch: the tests call the library tatarus-edge-auth
+    with the method and header values an HTTP server would pass, and no request crosses a network.
 
     '
 - requirement: LIFE-027
@@ -411,6 +777,65 @@ evidence:
     The fixtures were not re-fetched from the source in this session.
 
     '
+- requirement: LIFE-051
+  covers: partial
+  tests:
+  - tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope
+  - tatarus-relationship::rebac_conformance::optional_route_and_recordless_call_never_query_store
+  shows: 'When a request names a record on a checked route, `RelationshipAdapter::evaluate` returns 403
+    `PolicyDenied` if the user lacks a relationship or the record is outside task scope, and allows when
+    both hold; a request naming no record (`record: None`) returns `Skipped` with zero relationship-store
+    queries.
+
+    '
+  not_shown: 'Extracting record IDs from live tool arguments inside a running Engine Gate 5 pipeline.
+
+    '
+- requirement: LIFE-087
+  covers: partial
+  tests:
+  - tatarus-token::running_totals::concurrent_calls_through_two_trees_never_both_mint_past_the_ceiling
+  - tatarus-token::running_totals::a_call_that_loses_the_race_through_another_tree_decides_again_on_what_the_winner_left
+  - tatarus-token::running_totals::many_concurrent_calls_never_take_a_total_over_its_ceiling
+  - tatarus-token::running_totals::a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves
+  shows: 'With a ceiling of 1,000 on one user''s running total, two threads mint calls of 600 at once
+    against one shared store, for 64 rounds. In every round exactly one mint succeeds and the total holds
+    600. The two calls come through two of the user''s trees, so the tree''s own record does not order
+    them; only the total''s version does. A call that loses the race reads again and decides on what the
+    winner left. With many threads under several limits, no total ever passes its ceiling. A call that
+    is admitted is reserved under every running total it is under, in the same commit as the tree''s record,
+    before its token leaves.
+
+    '
+  not_shown: 'Two nodes: the threads share one in-memory store, standing in for the Token Service''s PostgreSQL
+    database, which is not built, and there is no Token Service. Which limits a call is under, and its
+    amount, are inputs to `mint`: `ToolLimit` maps the Registry''s limit and reads the amount from the
+    canonical request (see POL-084), and mapping policy''s own limits is not built. One cluster only:
+    a store that is not the tenant''s home answers 503, and the share of a ceiling divided by `activeClusterCount`
+    is not built.
+
+    '
+- requirement: LIFE-089
+  covers: partial
+  tests:
+  - tatarus-token::running_totals::a_failure_after_the_check_and_before_the_commit_reserves_nothing
+  - tatarus-token::running_totals::a_store_that_cannot_answer_for_its_totals_reserves_nothing
+  - tatarus-token::running_totals::an_operation_reserves_once
+  shows: 'The reservation and the mint are one commit. The store records the tree''s charge, the child''s
+    lineage record and the reservation under every running total together, on the condition that none
+    of what was read has changed, or it records nothing. When the key manager fails after the limits are
+    checked and before the commit, no token leaves, nothing is committed, and the tree and every running
+    total are as they were. A store that cannot answer for its totals (down, not serving, or answering
+    with too few, too many or repeated totals) refuses the call before anything is written, and an operation
+    that has reserved once cannot reserve again.
+
+    '
+  not_shown: 'The approval half. `mint` refuses every call that needs an approval, because verifying the
+    approval signatures and the taint watermark at the mint, and redeeming an approval, are not built.
+    So "the approval is still unredeemed" and "redeem one approval concurrently from two nodes" are not
+    tested. The transaction is the test''s in-memory store; the PostgreSQL adapter is not built.
+
+    '
 - requirement: LIFE-114
   covers: partial
   tests:
@@ -494,6 +919,58 @@ evidence:
     by design (see PRIN-085), and these tests do not treat it as a dependency being down.
 
     '
+- requirement: LIFE-136
+  covers: partial
+  tests:
+  - tatarus-token::running_totals::a_call_under_limits_is_minted_only_against_a_durable_dispatch_intent
+  - tatarus-token::running_totals::an_intent_for_another_call_is_refused_before_any_other_read
+  - tatarus-token::running_totals::a_receipt_wal_that_cannot_answer_is_an_outage_and_never_a_missing_intent
+  - tatarus-token::running_totals::an_operation_with_two_intents_has_none
+  - tatarus-token::running_totals::the_intent_is_read_once_however_many_attempts_the_mint_takes
+  shows: 'The Token Service''s side of the order, for a call under cumulative limits. The mint reads the
+    call''s dispatch intent before anything else and mints nothing without a durable one: the call is
+    refused as `policy_error`, nothing else is read and nothing is reserved. An intent for another tree,
+    user, workload, target or request, one not written as high-impact, and one at or past its call deadline
+    are refused the same way; one millisecond before the deadline the call is minted. Two different intents
+    under one operation are none. A Receipt WAL that cannot answer, or that answers with another operation''s
+    intent, is an outage (503) and never a missing intent. The intent is read once however many attempts
+    the mint takes.
+
+    '
+  not_shown: 'The Engine''s side: no Engine on main writes an intent or asks the Token Service for a token,
+    so the order of the WAL commit and the mint request is not measured, and "with the Receipt WAL unavailable,
+    the Token Service receives no mint request" is not tested. The reader of intents is the test''s: the
+    WAL''s replicas offer no read by operation, and verifying each intent''s signature under a certified
+    node audit key, and reading enough replicas to see every intent a quorum acknowledged, are not built.
+    A high-impact call under no cumulative limit is minted without reading its intent, because the mint
+    is not told that the call is high-impact.
+
+    '
+- requirement: LIFE-138
+  covers: partial
+  tests:
+  - tatarus-token::running_totals::the_amount_reserved_is_read_from_the_request_the_intent_names
+  - tatarus-token::running_totals::a_call_under_limits_is_minted_only_against_a_durable_dispatch_intent
+  - tatarus-token::tool_limits::the_spend_carries_the_digest_of_the_very_bytes_its_amount_is_read_from
+  shows: 'For a call under cumulative limits, the mint log entry carries the operation ID of the call''s
+    dispatch intent, the amount reserved and the request digest of the bytes the amount was read from,
+    and the mint refuses the call unless that digest is the one the intent names. So the intent and the
+    mint log join on the operation ID and describe the same request digest. The digest is the SHA-256
+    of the canonical bytes, checked against a value computed outside the crate.
+
+    '
+  not_shown: 'The receipt''s side, and the query by one operation ID across the dispatch intents, the
+    mint log and the receipts, are not shown here. The mint log entry of a call under no cumulative limit
+    carries no operation ID.
+
+    '
+- requirement: LIFE-147
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  - tatarus-engine::property_invariants::release_restores_exact_usage_and_is_idempotent
+  shows: BudgetLedger::release returns reserved units and call count idempotently after a rejected call.
+  not_shown: Release of spend reservations in a live PostgreSQL Token Service database.
 - requirement: LIFE-178
   covers: partial
   tests:
@@ -637,6 +1114,472 @@ evidence:
     the crate and not examined.
 
     '
+- requirement: IDN-017
+  covers: partial
+  tests:
+  - tatarus-edge-auth::suite::register::idn_017_the_edge_accepts_dpop_when_offered
+  - tatarus-edge-auth::suite::gate::a_bound_token_with_a_proof_from_its_key_is_admitted
+  - tatarus-edge-auth::suite::gate::the_headers_must_be_one_credential_and_at_most_one_proof
+  shows: 'On a route without requireDpop, a DPoP-bound token with a valid proof (ES256 or Ed25519 key)
+    is admitted with the key''s thumbprint as its binding, and the session records DPoP: a later bearer
+    request of the session is refused. A proof outside its window is refused with 401. Two DPoP headers,
+    a DPoP scheme without a proof, a proof sent with the Bearer scheme and a proof that is not a compact
+    JWS are each refused, and none of them uses up the proof.
+
+    '
+  not_shown: 'The session records that DPoP was used, not the key (ADR 0025 decision 5): each token is
+    held to its key through cnf.jkt. No enforcement point runs these gates on this branch: the tests call
+    the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no
+    request crosses a network.
+
+    '
+- requirement: IDN-018
+  covers: partial
+  tests:
+  - tatarus-edge-auth::suite::register::idn_018_a_dpop_session_cannot_fall_back_to_bearer
+  - tatarus-edge-auth::suite::gate::a_session_that_used_dpop_cannot_fall_back_to_a_bearer_token
+  - tatarus-edge-auth::suite::gate::a_bound_token_cannot_be_used_as_a_bearer_token_or_with_another_key
+  - tatarus-edge-auth::suite::gate::without_sid_the_session_is_the_subject_and_the_client
+  - tatarus-edge-auth::suite::gate::a_second_client_instance_with_its_own_key_is_not_locked_out
+  - tatarus-edge-auth::suite::gate::a_configured_session_hold_is_used
+  - tatarus-edge-auth::suite::review::r3_the_hold_cannot_be_stepped_around_by_the_sid
+  - tatarus-edge-auth::lib::state::tests::a_session_hold_lengthens_expires_and_is_bounded
+  shows: 'The register''s test: after a session presents a proof from key K, its token without a proof
+    and with a proof from K2 are both refused, and a fresh proof from K is accepted. Another token of
+    the same session, not bound, is refused as a bearer token for the configured hold after the last DPoP
+    request (24 hours by default, to the millisecond) and admitted after it. The session is iss and sid,
+    else iss, sub and client_id, and the user and client are held with it, so a token that names its session
+    differently or not at all is held too; other users and other issuers are not held. A hold only lengthens,
+    and a full store refuses rather than forgets.
+
+    '
+  not_shown: 'A second token of the same session that its issuer bound to another key is admitted with
+    a proof from that key: ADR 0025 decision 5 reads ''held to that key'' as the token''s key, which the
+    maintainer should confirm. The hold is per process. No enforcement point runs these gates on this
+    branch: the tests call the library tatarus-edge-auth with the method and header values an HTTP server
+    would pass, and no request crosses a network.
+
+    '
+- requirement: IDN-019
+  covers: partial
+  tests:
+  - tatarus-edge-auth::suite::register::idn_019_a_route_can_require_dpop
+  - tatarus-edge-auth::suite::gate::a_route_that_requires_dpop_refuses_a_bearer_token
+  - tatarus-edge-auth::suite::challenges::when_only_dpop_can_succeed_only_the_dpop_challenge_is_sent
+  shows: 'A route with requireDpop refuses a bearer request from a new session with 401 invalid_token
+    and only the DPoP challenge; the same request on the route without the setting is admitted; a bound
+    token with a valid proof is admitted on the route that requires it.
+
+    '
+  not_shown: 'The type, default and refusal are chosen by ADR 0025 (IDN-Q4). The policy plane that would
+    set requireDpop on a route (the pap component) is not built. No enforcement point runs these gates
+    on this branch: the tests call the library tatarus-edge-auth with the method and header values an
+    HTTP server would pass, and no request crosses a network.
+
+    '
+- requirement: IDN-020
+  covers: partial
+  tests:
+  - tatarus-edge-auth::suite::register::idn_020_a_route_can_require_a_recent_sign_in
+  - tatarus-edge-auth::suite::gate::max_auth_age_asks_for_a_recent_sign_in
+  - tatarus-edge-auth::suite::challenges::a_stale_sign_in_gets_a_step_up_challenge_with_max_age
+  shows: 'On a route with maxAuthAge, a token whose auth_time is older than the limit, or that has none,
+    is refused with RFC 9470''s 401 insufficient_user_authentication and max_age; one within the limit
+    is served, to the second. A refused DPoP request does not use its proof.
+
+    '
+  not_shown: 'The unit, bounds and refusal are chosen by ADR 0025 (IDN-Q4). The policy plane that would
+    set maxAuthAge is not built. No enforcement point runs these gates on this branch: the tests call
+    the library tatarus-edge-auth with the method and header values an HTTP server would pass, and no
+    request crosses a network.
+
+    '
+- requirement: IDN-041
+  covers: partial
+  tests:
+  - tatarus-edge-auth::suite::register::idn_041_a_token_bound_to_a_dpop_key_needs_that_key
+  - tatarus-edge-auth::suite::gate::a_bound_token_cannot_be_used_as_a_bearer_token_or_with_another_key
+  - tatarus-edge-auth::suite::gate::the_dpop_scheme_needs_a_bound_token
+  - tatarus-edge-auth::suite::access::a_binding_is_one_dpop_thumbprint_or_the_token_is_refused
+  shows: 'At the edge, a token bound to a DPoP key is refused without a proof and with a proof from another
+    key, and admitted with a proof from the bound key. A token bound some other way (a certificate thumbprint,
+    a JWK, two methods) is refused rather than taken as unbound, and the DPoP scheme with an unbound token
+    is refused.
+
+    '
+  not_shown: 'The Token Service side (binding the tokens it mints to a DPoP key where TLS ends early)
+    is not here, and no TLS terminator is in front of the test. No enforcement point runs these gates
+    on this branch: the tests call the library tatarus-edge-auth with the method and header values an
+    HTTP server would pass, and no request crosses a network.
+
+    '
+- requirement: IDN-043
+  covers: partial
+  tests:
+  - tatarus-edge-auth::suite::register::idn_043_the_edge_refuses_a_proof_it_has_seen
+  - tatarus-edge-auth::suite::gate::a_proof_is_used_once
+  - tatarus-edge-auth::suite::gate::a_proof_made_before_the_replay_memory_began_is_refused
+  - tatarus-edge-auth::suite::gate::a_store_that_cannot_answer_admits_nothing
+  - tatarus-edge-auth::suite::gate::a_full_store_refuses_rather_than_forgets
+  - tatarus-edge-auth::suite::gate::refused_requests_write_nothing
+  - tatarus-edge-auth::suite::properties::a_proof_is_admitted_exactly_once
+  - tatarus-edge-auth::lib::state::tests::a_proof_is_new_once_per_key_and_jti_until_its_window_closes
+  - tatarus-edge-auth::lib::state::tests::a_proof_acceptable_before_the_memory_began_is_refused
+  - tatarus-edge-auth::lib::state::tests::a_full_replay_store_sweeps_then_refuses
+  - tatarus-edge-auth::lib::state::tests::a_full_store_sweeps_at_most_once_a_second
+  - tatarus-edge-auth::lib::state::tests::one_key_cannot_take_more_than_its_share
+  - tatarus-edge-auth::suite::review::r1_a_proof_the_lost_store_could_have_seen_is_refused_after_a_rebuild
+  - tatarus-edge-auth::suite::review::r2_one_client_cannot_exhaust_the_replay_store
+  shows: 'The identical proof sent again is refused with 401, through the end of its 60 s window; past
+    it, its age refuses it first. Over random orders of up to five uses within the window, a proof is
+    admitted exactly once. After a rebuild, a proof the lost cache could have accepted, even one dated
+    ahead, is refused. One key cannot take more than its share of the cache (429 beyond it) while other
+    keys are admitted. A cache that cannot answer, or is full of live proofs, gets 503 with Retry-After
+    and admits nothing; a full cache sweeps at most once a second. A request refused for any other reason
+    leaves the cache and the session store empty.
+
+    '
+  not_shown: 'The cache is per process: the shared cache of the state-store component (Valkey in the specification)
+    is not built, so a proof replayed at another replica is not seen. No enforcement point runs these
+    gates on this branch: the tests call the library tatarus-edge-auth with the method and header values
+    an HTTP server would pass, and no request crosses a network.
+
+    '
+- requirement: IDN-099
+  covers: partial
+  tests:
+  - tatarus-edge-auth::suite::register::idn_099_every_endpoint_is_an_oauth_resource_server
+  - tatarus-edge-auth::suite::challenges::no_credentials_get_both_challenges_without_an_error
+  - tatarus-edge-auth::suite::challenges::a_bad_bearer_token_is_invalid_token_on_the_bearer_challenge
+  - tatarus-edge-auth::suite::access::expiry_and_issue_times_hold_within_the_leeway
+  - tatarus-edge-auth::suite::access::the_algorithm_is_the_pinned_keys_and_the_signature_must_verify
+  - tatarus-edge-auth::suite::properties::an_altered_token_is_never_admitted
+  - tatarus-edge-auth::suite::properties::time_checks_follow_the_model
+  shows: 'For three endpoints, each with and without requireDpop, a request with no token, an expired
+    token and a token signed by an unpinned key is refused with 401 and a WWW-Authenticate challenge naming
+    the metadata document. No byte of a valid token can be changed without its refusal (512 random changes),
+    and the time checks match a model of RFC 9068 over 512 random iat, exp, nbf and clock values.
+
+    '
+  not_shown: 'No MCP endpoint is exposed by a running gateway on this branch. No enforcement point runs
+    these gates on this branch: the tests call the library tatarus-edge-auth with the method and header
+    values an HTTP server would pass, and no request crosses a network.
+
+    '
+- requirement: IDN-100
+  covers: partial
+  tests:
+  - tatarus-edge-auth::suite::register::idn_100_the_metadata_resource_is_fixed_by_configuration
+  - tatarus-edge-auth::suite::metadata::the_document_is_made_from_configuration_alone
+  - tatarus-edge-auth::suite::metadata::the_document_is_the_same_bytes_every_time
+  - tatarus-edge-auth::suite::challenges::the_metadata_url_follows_rfc_9728
+  - tatarus-edge-auth::suite::configuration::the_resource_is_an_https_uri_in_normal_form
+  - tatarus-edge-auth::lib::metadata::tests::the_well_known_path_goes_between_the_host_and_the_path
+  - tatarus-edge-auth::suite::review::r5_a_resource_without_a_path_is_configured_as_written
+  shows: 'The RFC 9728 document is built from configuration alone (the function takes no request), so
+    no Host header can change it: its resource is the configured value, byte for byte, and its URL is
+    the well-known path inserted before the resource''s path. The resource must be configured in RFC 3986
+    normal form, or without the path when it has none.
+
+    '
+  not_shown: 'No HTTP endpoint serves the document, so the register''s two-Host-header test is shown by
+    construction, not with two requests. No enforcement point runs these gates on this branch: the tests
+    call the library tatarus-edge-auth with the method and header values an HTTP server would pass, and
+    no request crosses a network.
+
+    '
+- requirement: IDN-101
+  covers: partial
+  tests:
+  - tatarus-edge-auth::suite::register::idn_101_the_token_must_name_this_resource
+  - tatarus-edge-auth::suite::access::the_audience_is_this_resource_alone
+  shows: 'A token whose audience is the issuer, the client or another resource is refused with 401; one
+    for the gateway''s resource is admitted. aud must hold exactly one value, equal to the configured
+    resource as an exact string: two values, an empty list, a trailing slash, another case or an explicit
+    default port are refused.
+
+    '
+  not_shown: 'No identity provider issued the tokens: the tests sign them as one would. An issuer that
+    cannot put the resource in aud (Entra, IDN-Q13) is not accepted, and the question stays open. No enforcement
+    point runs these gates on this branch: the tests call the library tatarus-edge-auth with the method
+    and header values an HTTP server would pass, and no request crosses a network.
+
+    '
+- requirement: IDN-139
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: CredentialInjectionReceipt records provider_ttl_secs for every brokered credential injected at
+    egress.
+  not_shown: Signing and durable persistence of the receipt into the live Audit Ledger / Receipt WAL.
+- requirement: IDN-140
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration
+  shows: EgressGateway::kill_tree stops use of an unexpired brokered credential immediately at the egress
+    boundary.
+  not_shown: Live propagation from the Revocation service over a cluster network.
+- requirement: IDN-142
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: Every credential injection emits a CredentialInjectionReceipt and denied injections emit zero
+    receipts.
+  not_shown: Live signed WAL/ledger persistence on a deployed egress proxy.
+- requirement: IDN-143
+  covers: partial
+  tests:
+  - tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user
+  - tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees
+  - tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token
+  - tatarus-idp-session::suite::signals::idn_150_a_failing_check_is_never_proof_and_the_refusal_names_it
+  - tatarus-idp-session::suite::properties::no_renewal_outlives_the_last_proof_of_life
+  shows: 'Each of the three signals ends a user''s trees without operator action, at library level. A
+    pushed event writes the user to the Phase 0 journal and a gateway replica refuses the user. With introspection,
+    the check after the provider answers inactive ends the session''s live trees. With neither signal,
+    or when checks fail, no renewal is allowed past the expiry of the last edge access token. Over 512
+    random histories of answers, edge tokens and time, no ceiling is later than the later of the last
+    edge token''s expiry and the last active answer plus one interval and the timeout, a failed check
+    never extends it, and an ended session refuses for good.
+
+    '
+  not_shown: 'The identity-provider termination test of the exit gate is not run: there is no Token Service
+    on main to apply the ceiling to real renewals, no fixture provider over the network, and no timing.
+    With push only, the poll and the expiry rule set no bound, as the specification words it.
+
+    '
+- requirement: IDN-144
+  covers: partial
+  tests:
+  - tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing
+  - tatarus-idp-events::suite::refusals::a_body_that_is_not_utf8_is_not_compact
+  - tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object
+  - tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body
+  - tatarus-idp-events::suite::isolation::a_key_of_one_issuer_cannot_sign_for_another
+  - tatarus-idp-events::suite::configuration::an_ed25519_key_placed_in_the_es256_variant_is_refused_at_load
+  - tatarus-idp-events::suite::replay_and_outages::a_refused_token_is_never_remembered_so_it_cannot_block_the_real_one
+  - tatarus-idp-events::suite::properties::arbitrary_bytes_are_never_accepted
+  - tatarus-idp-events::suite::properties::no_single_character_change_of_a_valid_token_is_accepted
+  shows: 'The receiver''s handler answers `POST /v1/revocations/idp-events`. A body that is not a security
+    event token signed by a key pinned for its issuer is refused and nothing is written: the table of
+    cases covers an empty or non-canonical body, an issuer nobody pinned, an issuer with two keys and
+    no kid, a token signed by an unpinned key under a pinned kid, one bit of the signature flipped, an
+    ES256 signature for an issuer that pins RS256, a header naming ES384, none, HS256 or RS512, and a
+    key of one issuer signing for another. A kid the issuer has not pinned is deferred with 503 and nothing
+    is written, and an Ed25519 key placed in the ES256 variant is refused at load. Each case asserts the
+    refusal, that the revocation sink received nothing, that the Token Service''s resolver was never asked,
+    and that the replay store kept nothing. 512 random byte strings and every single-character change
+    of an ES256 and an RS256 token (over 1,000 each) are refused with nothing written. A forged token
+    carrying a jti the real issuer later uses does not block the real token. The same event signed by
+    the pinned key is answered 202 and written.
+
+    '
+  not_shown: '"Authenticated" is read as signed by a key pinned for the issuer (ADR 0023); no transport
+    credential (mutual TLS or a bearer token) is checked, which the ADR leaves to the deployment. No service
+    hosts the handler and no TLS listener exists: the tests call the handler with in-memory requests.
+    No real identity provider is used.
+
+    '
+- requirement: IDN-145
+  covers: partial
+  tests:
+  - tatarus-idp-events::suite::deliveries::an_es256_session_revocation_writes_the_user_in_the_issuers_tenant
+  - tatarus-idp-events::suite::deliveries::an_rs256_account_disablement_writes_the_user_of_the_other_tenant
+  - tatarus-idp-events::suite::deliveries::a_deletion_records_its_own_cause
+  - tatarus-idp-events::suite::deliveries::a_scim_deactivation_is_a_disablement
+  - tatarus-idp-events::suite::deliveries::a_complex_subject_is_read_through_its_user_member
+  - tatarus-idp-events::suite::deliveries::both_keys_of_a_rotation_are_accepted_by_their_kid
+  - tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing
+  - tatarus-idp-events::suite::properties::only_configured_event_types_are_accepted
+  - tatarus-crypto::rs256::every_token_gets_the_answer_the_vector_names
+  - tatarus-crypto::rs256::every_refused_key_is_refused_for_its_reason
+  shows: 'Signed session-revocation (CAEP session-revoked) and user-deactivation events (RISC account-disabled,
+    RISC account-purged, SCIM prov:deactivate) are accepted from an ES256 issuer shaped like Okta (two
+    keys selected by kid, users named by a separate authorisation-server issuer) and from an RS256 issuer
+    shaped like Entra ID (one key, no kid); each writes the user''s handle in the issuer''s tenant with
+    the cause the event type maps to. A complex subject is read through its user member. An event type
+    the issuer is not configured for, including the draft capital-letter spelling of the SCIM URN, is
+    refused. The RS256 check agrees with vectors that Python''s cryptography package wrote on its own
+    OpenSSL: accepted 2048-, 3072- and 4096-bit keys, refused 1024- and 4104-bit keys, exponent 3, leading
+    zeros, an even modulus, RS384 and PS256 signatures, and a header naming RS512, none or crit.
+
+    '
+  not_shown: 'The tokens are this repository''s, in the shape of those providers'' events; none is a recorded
+    output of Entra ID, Okta or a SCIM server, and whether Entra ID transmits security event tokens at
+    all was not established. The event type URIs and RFC 9967''s subject format were not read in their
+    final text (ADR 0023, "Not verified"). Raw SCIM requests are refused by design, not tested against
+    a SCIM client.
+
+    '
+- requirement: IDN-146
+  covers: partial
+  tests:
+  - tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body
+  - tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object
+  - tatarus-idp-events::suite::http::each_refusal_reports_its_rfc_8935_code
+  - tatarus-idp-events::suite::http::an_outage_is_503_with_retry_after_and_no_body
+  - tatarus-idp-events::suite::http::the_media_type_must_be_that_of_a_security_event_token
+  - tatarus-idp-events::suite::http::only_post_on_the_path_is_a_delivery
+  - tatarus-idp-events::suite::http::an_error_never_quotes_the_request
+  - tatarus-idp-events::suite::http::a_deferred_token_is_503_with_its_own_retry_after
+  - tatarus-idp-events::suite::replay_and_outages::a_repeat_is_accepted_without_a_second_write
+  shows: 'A token POSTed as application/secevent+jwt is answered 202 with an empty body once it is written.
+    A token with a signature that does not verify is answered 400 with Content-Type application/json and
+    the body {"err":"invalid_key","description":...}, and revokes nothing; every refusal maps to one of
+    the RFC 8935 codes (invalid_request, invalid_key, invalid_issuer, invalid_audience, access_denied)
+    and its body parses back to the fixed code and text, never quoting the request. Another media type,
+    two Content-Type headers, or no Content-Type is refused; case and parameters of the media type are
+    not. Methods other than POST are 405 with Allow: POST. A dependency outage is 503 with Retry-After:
+    5, and a deferred token (a kid not yet pinned) 503 with Retry-After: 300. A repeat delivery is 202
+    and writes nothing.
+
+    '
+  not_shown: 'RFC 8935''s text was not re-read in this environment (ADR 0023); the codes and status lines
+    are from the author''s reading. No transmitter''s implementation was used.
+
+    '
+- requirement: IDN-147
+  covers: partial
+  tests:
+  - tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user
+  - tatarus-idp-events::suite::journal::two_events_for_one_user_leave_one_entry
+  - tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body
+  - tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed
+  - tatarus-idp-events::suite::replay_and_outages::a_resolver_that_cannot_answer_gives_503_and_the_retry_is_processed
+  shows: 'The write comes before the answer. With the Phase 0 journal as the list, an accepted event leaves
+    a signed user entry that is on disk when the handler returns 202: the journal is closed, reopened
+    and verified under the authority''s key, and holds exactly that entry, owned by the issuer''s name
+    with the event''s cause as its reason. A gateway replica that verifies the record refuses that user''s
+    calls and still admits another user of the tenant. A second event for the same user leaves one entry.
+    If the list or the subject mapping cannot answer, the answer is 503, nothing is remembered, and the
+    retry is written in full.
+
+    '
+  not_shown: 'The next mint is not shown refused: the Token Service''s mint is not on main. "At once"
+    has no figure (IDN-Q8), and nothing is timed. The journal is the Phase 0 file-backed one, not the
+    PostgreSQL-backed list of Phase 1.
+
+    '
+- requirement: IDN-148
+  covers: partial
+  tests:
+  - tatarus-idp-session::suite::signals::idn_148_a_session_with_a_live_tree_is_checked_every_interval
+  - tatarus-idp-session::suite::rules::a_check_follows_the_last_attempt_whatever_it_showed
+  - tatarus-idp-session::suite::rules::the_policy_bounds_its_interval_and_timeout
+  - tatarus-idp-session::lib::introspection::tests::an_active_answer_that_agrees_is_proof
+  - tatarus-idp-session::lib::introspection::tests::anything_unclear_is_a_failed_check
+  shows: 'A session with no live tree is not polled. With a live tree held for ten minutes, a scheduler
+    driven by the session''s next check calls the provider at once and then every 60 seconds: 11 calls,
+    exactly 60 seconds apart. After the provider answers inactive, the next renewal is refused and the
+    session is not polled again. An answer counts as active only if it is one JSON object with active
+    once as a boolean and agrees on sub, iss, client_id and exp; 15 malformed or disagreeing answers are
+    failed checks.
+
+    '
+  not_shown: 'The calls are to a scripted provider in process, not to an introspection endpoint over TLS;
+    the interval is the default 60 s (proposed in the specification) and nothing is timed on a real clock.
+
+    '
+- requirement: IDN-149
+  covers: partial
+  tests:
+  - tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token
+  - tatarus-idp-session::suite::rules::a_tree_cannot_start_when_a_renewal_could_not
+  shows: 'With a provider that offers neither signal and an edge token that expires at T, a renewal ceiling
+    at T minus 60 s is T itself, at T and after it is refused, and a newer token presented at the edge
+    restores renewals up to its own expiry. A tree cannot start when a renewal would be refused.
+
+    '
+  not_shown: 'The Token Service''s renewal is not on main, so the ceiling is shown as the library''s answer,
+    not as a refused token request.
+
+    '
+- requirement: IDN-150
+  covers: partial
+  tests:
+  - tatarus-idp-session::suite::signals::idn_150_a_failing_check_is_never_proof_and_the_refusal_names_it
+  - tatarus-idp-session::suite::rules::an_answer_stands_for_one_interval_plus_the_timeout_and_no_longer
+  - tatarus-idp-session::suite::rules::an_unanswered_call_is_a_failed_check
+  - tatarus-idp-session::suite::properties::no_renewal_outlives_the_last_proof_of_life
+  shows: 'After a good check, an endpoint that does not answer, or answers 503 or 500, puts the session
+    under the expiry rule at once: before the last edge token''s expiry T the ceiling is T, after T every
+    renewal is refused, and the refusal names the failed check (session_check_no_answer, session_check_status).
+    A good answer stands for one interval plus the timeout; one millisecond later it is overdue and the
+    refusal names session_check_overdue. A failed check never extends the ceiling in any random history.
+
+    '
+  not_shown: 'No receipt is written: the refusal carries the name a receipt would record. The point at
+    which a failure switches the rule is this implementation''s choice (ADR 0024, the first failure),
+    since the specification gives no count (IDN-Q8).
+
+    '
+- requirement: DEL-001
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  - tatarus-token::exchange_rules::a_mint_succeeds_exactly_when_the_scope_is_within_every_bound
+  - tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach
+  - tatarus-token::exchange_rules::a_token_lives_sixty_seconds_at_most
+  - tatarus-token::exchange_rules::a_round_trip_through_another_audience_never_widens_scope
+  shows: '`tatarus_token::exchange` mints a child for exactly one resource, named once in its canonical
+    spelling. Along random chains of up to eleven exchanges over seven Registry targets, with scope requests
+    that are sometimes wider than the tree allows and random lifetimes, proofs and taint, every child
+    it mints has a scope within the tree''s ceiling and the policy maximum at its audience (and within
+    the scope of every earlier token of its lineage at that audience, the parent''s included when the
+    audience is the parent''s), no more hops than its parent, and an `exp` between 1 and 60 seconds after
+    its `iat` and never past the tree''s end. A second property samples 512 combinations of ceiling, policy
+    maximum, parent scope and request over six scope names: a mint succeeds exactly when the scope asked
+    for is within every bound that applies.
+
+    '
+  not_shown: '"Never carries more scope than the token it replaces" across two audiences. Rule 12 forbids
+    comparing scope strings across audiences, so a child for another audience than its parent''s is checked
+    against the tree''s ceiling and the policy maximum for that target, and against an earlier token of
+    its lineage only if one was for that target, never against the parent''s string. The properties sample;
+    they do not prove. The token endpoint and the stored txn record are not built. `exchange` takes its
+    parent only as a `VerifiedToken`, which `verify` alone makes, and each parent in these tests is signed
+    and verified first; that the Token Service pins its own keys for that call is configuration that no
+    test here reaches.
+
+    '
+- requirement: DEL-010
+  covers: partial
+  tests:
+  - tatarus-token::token_profile::a_signed_token_verifies_to_the_same_claims
+  - tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling
+  - tatarus-token::token_profile::every_mintable_token_round_trips
+  - tatarus-token::token_profile::every_signed_token_fits_and_verifies
+  - tatarus-token::token_profile::a_token_longer_than_any_reader_accepts_is_never_signed
+  - tatarus-token::exchange_rules::a_token_too_long_for_any_reader_is_never_minted
+  - tatarus-token::exchange_rules::exchange_and_sign_stop_at_the_same_byte
+  - tatarus-token::token_profile::verify_reads_exactly_the_limit
+  shows: '`sign` writes a compact JWS whose header is exactly `{"alg":"ES256","kid":…,"typ":"at+jwt"}`,
+    with the signing key''s id, and whose payload is the claims'' one encoding. `verify` with the issuer''s
+    pinned key returns the same claims and names that key. The specification''s example token is written
+    member by member as the test spells it out, with the immediate caller in `act.sub` and the earlier
+    actor in `act.act.sub`. Over 256 random claim sets (a user or a service subject, from no actor to
+    the deepest chain the platform allows, either kind of `cnf`, with and without `approval`), the payload
+    decodes to the same claims, and the signed token verifies to them at a random second of its life and
+    is refused as expired at or after its `exp`. `sign` refuses claims whose token would be longer than
+    the 8,192 bytes `verify` reads (`OutOfBounds`): eight 588-byte actors with a 2,000-byte audience are
+    refused, a token grown to exactly 8,192 bytes is signed and verifies, and one byte more is refused.
+    Over 256 random sets of actor identities (none to eight, 43 to 2,048 bytes each) and audiences (40
+    to 2,040 bytes), every token `sign` returns is at most 8,192 bytes and verifies to its claims, and
+    every refusal is of claims whose token would be longer. `exchange` refuses a child whose token would
+    be too long (`TokenTooLong`); it returns the tree''s charged record only with a mint, so the refusal
+    charges nothing. The same chain toward a short URI is minted, signed and verified. `exchange` and
+    `sign` stop at the same byte: from the deepest chain, toward a resource whose path grows one byte
+    at a time, no mint follows a refusal, every minted token signs, the last is 8,191 or 8,192 bytes long,
+    and at every longer path the last minted claims are refused by `sign` (`OutOfBounds`). `verify` reads
+    exactly 8,192 bytes: a correctly signed token of that length verifies and one of 8,193 bytes is refused
+    (`Malformed`).
+
+    '
+  not_shown: 'That the Token Service signs what it mints: no endpoint calls `exchange` and then `sign`.
+    The tests check the members and the header this profile defines, not every sentence of RFC 9068. RS256,
+    for a backend that can verify nothing else (DEL-011), is not built.
+
+    '
 - requirement: DEL-012
   covers: partial
   tests:
@@ -647,6 +1590,13 @@ evidence:
   - tatarus-crypto::lib::jws::tests::a_header_that_does_not_name_the_algorithm_of_the_key_is_refused
   - tatarus-crypto::lib::jws::tests::a_repeated_alg_is_refused_whichever_comes_first_and_however_it_is_spelled
   - tatarus-crypto::lib::jws::tests::the_pinned_verifier_checks_the_signature_before_it_reads_the_header
+  - tatarus-token::token_profile::the_algorithm_comes_from_the_pin_and_never_from_the_header
+  - tatarus-token::token_profile::the_kid_chooses_a_pinned_key_and_the_signature_must_be_that_keys
+  - tatarus-token::token_profile::only_es256_keys_are_pinned_each_key_once_under_one_kid
+  - tatarus-token::token_profile::a_verified_token_names_its_key_by_the_thumbprint
+  - tatarus-token::token_profile::a_signer_whose_kid_is_not_its_keys_thumbprint_signs_nothing
+  - tatarus-token::token_profile::rotation_keeps_the_old_key_until_it_is_unpinned
+  - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check
   shows: 'A token whose header says `alg: none` has no signature segment and is refused when it is split
     (`EmptySegment`, or `SegmentCount` with two segments). A token that claims HS256 and carries an HMAC
     computed with the public key (raw bytes or SPKI) as the MAC key is refused under both the ES256 and
@@ -660,7 +1610,31 @@ evidence:
     spellings of Ed25519 are accepted. The same test file shows that the unpinned `verify_compact` accepts
     the header that lies.
 
-    '
+
+    A token whose header says `alg: none` has no signature segment and is refused when it is split (`EmptySegment`,
+    or `SegmentCount` with two segments). A token that claims HS256 and carries an HMAC computed with
+    the public key (raw bytes or SPKI) as the MAC key is refused under both the ES256 and the Ed25519
+    key (`InvalidLength`): verification uses the algorithm of the key the caller chose, never the header''s,
+    and the module has no MAC verification to be confused into. `verify_compact_pinned` then requires
+    the authenticated header to name the key''s algorithm. A token that is genuinely signed and whose
+    header says `none`, `HS256`, `RS256`, `ES384`, the other key''s algorithm, another spelling (`es256`,
+    `ES256 `), no `alg`, an empty `alg` or an `alg` that is not a string is refused (`AlgMismatch`). A
+    repeated `alg`, in either order or written with an escape, is refused (`Header`). A forged header
+    fails on the signature before the header is read. The RFC 7515 and RFC 8037 examples and both JOSE
+    spellings of Ed25519 are accepted. The same test file shows that the unpinned `verify_compact` accepts
+    the header that lies. `tatarus-token`''s `verify` is the caller that pins. It takes the key that `kid`
+    names from the keys pinned for the issuer (`IssuerKeys`: ES256 keys only, each key once under one
+    `kid`, at most 64) and calls `verify_compact_pinned`. Through it, `alg: none` with an empty signature
+    is refused as malformed, an HS256 tag keyed with the issuer''s public key fails on the signature,
+    and a genuine ES256 signature under a header naming `none`, `HS256`, `RS256`, `ES384`, `EdDSA` or
+    `es256` is refused on the header. A token signed by a key that is not pinned, under a pinned `kid`,
+    fails on the signature, as does one signed by one pinned key under another pinned key''s `kid`. A
+    `kid` nobody pinned is refused (`UnknownKey`), and so is the old key once a rotation unpins it. The
+    Phase 0 corpus''s `unpinned-signing-key` and `rs256-with-es256-issuer-pin` cases fail on the signature.
+    A key pinned a second time under another `kid` is refused (`DuplicateKey`), so no key has an alias.
+    A verified token names its key by the key''s RFC 7638 thumbprint, whatever `kid` the key was pinned
+    under and the token''s header named. `sign` refuses a signer whose `kid` is not the thumbprint of
+    its own public key (`SigningError::KeyId`).'
   not_shown: 'That anything calls the pinned verifier. Nothing else on this branch does, because the Token
     Service and the PEP, which would, are built to the level of primitives only; and `verify_compact`
     stays public and does not read the header, so a caller that picks it gets the gap back. Making it
@@ -671,6 +1645,631 @@ evidence:
     and so is not listed. I ran it there: it passes, and it fails when the pinned-algorithm check is removed.
 
     '
+- requirement: DEL-013
+  covers: partial
+  tests:
+  - tatarus-token::token_profile::the_header_is_exactly_alg_kid_and_typ
+  - tatarus-token::token_profile::a_signed_token_verifies_to_the_same_claims
+  - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check
+  shows: '`verify` refuses a correctly signed token (`Header`) whose `typ` is `JWT`, `id_token+jwt`, `application/at+jwt`,
+    `AT+JWT` or null, is given twice, or is absent, and the same claims as `sign` writes them, with `typ`
+    `at+jwt`, verify. RFC 9068 would let a reader also take `application/at+jwt`; this one takes only
+    the spelling its issuer writes. The header must be exactly `alg`, `kid` and `typ`: one with `jku`
+    or `crit`, a second `kid`, no `kid` or no `alg`, an empty `kid` or one outside the key-id grammar,
+    or an array, is refused. The Phase 0 corpus''s `wrong-token-type` case is refused on the header.
+
+    '
+  not_shown: 'That a resource server refuses such a token: the enforcement point''s gate 2 is not wired
+    to `verify` yet.
+
+    '
+- requirement: DEL-015
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  - tatarus-token::exchange_rules::the_specifications_example_chain_is_minted
+  - tatarus-token::exchange_rules::a_parent_of_another_tree_or_subject_is_refused
+  shows: 'Every child that `exchange` mints carries the parent''s `sub`. Along random chains, every token
+    minted has the root''s `sub`, and the specification''s example chain ends with `usr_7c1f3a9e5b2d4f08`.
+    A parent whose `sub` differs from the tree record''s is refused (`WrongTree`).
+
+    '
+  not_shown: 'The root token, where `sub` is first written, is not minted by this crate. The map from
+    the identity provider''s issuer and subject to the opaque handle is not built.
+
+    '
+- requirement: DEL-016
+  covers: partial
+  tests:
+  - tatarus-token::token_profile::the_decoder_refuses_every_other_shape
+  - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check
+  - tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration
+  shows: 'A payload whose `sub` is an e-mail address is refused (`Malformed("sub")`). The Phase 0 corpus''s
+    `email-subject` and `named-subject` cases are refused at `sub`, by the decoder and through `verify`.
+    The corpus''s valid case decodes with `sub` equal to its registered subject.
+
+    '
+  not_shown: 'The mapping: that the Token Service derives `sub` once from the IdP''s issuer and subject,
+    that the same user signing in twice gets the same `sub`, and that another issuer''s user with the
+    same subject string gets a different one. None of it is built.
+
+    '
+- requirement: DEL-018
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::the_specifications_example_chain_is_minted
+  - tatarus-token::exchange_rules::an_unregistered_caller_is_refused_first
+  - tatarus-token::token_profile::the_corpus_is_replayed_and_each_case_meets_its_own_check
+  - tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration
+  shows: 'The child''s `client_id` is the Registry entry of the caller that asked for it: `reconciliation-agent`
+    on the example''s third token, while its `act` names the same workload by SPIFFE ID. A caller with
+    no Registry entry is refused (`CallerNotRegistered`, OAuth `invalid_client`). On the wire, the Phase
+    0 corpus''s `missing-client-id` and `empty-client-id` cases are refused at `client_id` by `verify`,
+    and its valid case is accepted and carries the registered client.
+
+    '
+  not_shown: 'The lookup from the caller''s verified SPIFFE ID to its entry is an input (`Caller::entry`),
+    not a call into `tatarus-registry`. `verify` does not check that a token''s `client_id` is registered:
+    it accepts the corpus''s `unregistered-client-id` case, a well-formed token signed by the pinned key,
+    and the 401 the corpus expects for it belongs to the resource''s registration check, which is not
+    built.
+
+    '
+- requirement: DEL-019
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::the_specifications_example_chain_is_minted
+  - tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling
+  - tatarus-token::token_profile::an_actor_chain_deeper_than_the_platform_allows_is_refused
+  - tatarus-token::token_profile::the_decoder_refuses_every_other_shape
+  shows: 'In the specification''s example chain, the first child''s `act` is the coordinator alone, and
+    on the third token the actors are the reconciliation agent, then the coordinator. Encoded, that token''s
+    `act.sub` is the reconciliation agent''s SPIFFE ID and `act.act.sub` the coordinator''s, as in the
+    specification''s example. A chain as deep as the platform allows decodes; one level deeper is refused,
+    as are an actor that is not a SPIFFE ID, a level with no `sub`, a level with another member, and a
+    null `act`.
+
+    '
+  not_shown: 'That the caller''s SPIFFE ID was verified: `exchange` takes it as given (`Caller`), from
+    a mutual TLS handshake that is not built here.
+
+    '
+- requirement: DEL-020
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach
+  - tatarus-token::exchange_rules::the_registry_record_must_be_for_the_resource_asked_for
+  shows: 'The child''s `aud` is the one resource of the request, parsed as a `ResourceUri`, which accepts
+    only the canonical spelling: a trailing slash, an upper-case host and an explicit `:443` are each
+    refused with `InvalidTarget`. The Registry record passed in must be for that same resource.
+
+    '
+  not_shown: 'That the audience is never a virtual endpoint fronting several backends: that is a property
+    of the Registry''s entries, which this crate takes as given.
+
+    '
+- requirement: DEL-027
+  covers: partial
+  tests:
+  - tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling
+  - tatarus-token::token_profile::absent_claims_are_left_out_and_the_rest_round_trip
+  - tatarus-token::token_profile::the_decoder_refuses_every_other_shape
+  - tatarus-token::token_profile::the_corpus_claims_decode_to_its_registration
+  shows: '`cnf` is written as `{"x5t#S256":…}` for an SVID thumbprint (RFC 8705) and `{"jkt":…}` for a
+    DPoP key (RFC 9449), each 32 bytes in unpadded base64url, and decodes back to the same method and
+    bytes. A payload with no `cnf`, with both methods, with neither, with a padded value or with 31 bytes
+    is refused. The Phase 0 corpus''s `x5t#S256` is the SHA-256 of its peer certificate''s DER.
+
+    '
+  not_shown: 'That the presenter must prove the key: comparing `cnf` with the connection''s certificate
+    or with the DPoP proof is gate 2''s, which is not wired to `verify` yet.
+
+    '
+- requirement: DEL-029
+  covers: full
+  tests:
+  - tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling
+  - tatarus-token::token_profile::every_mintable_token_round_trips
+  - tatarus-token::token_profile::the_decoder_refuses_every_other_shape
+  - tatarus-token::token_profile::the_service_signs_only_what_every_reader_accepts
+  shows: 'The example token''s payload carries `iss`, `iat`, `exp` and `jti`, and every claims value has
+    them: the tests build each one with all four, as the type requires. Over 256 random claim sets, each
+    signed token verifies with the four unchanged. A payload without `iss`, `iat`, `exp` or `jti` is refused,
+    each by name, so no token lacking one verifies. `sign` refuses claims whose `exp` is more than 60
+    seconds after `iat`, equal to it or before it, so no token it writes lives longer than 60 seconds.
+
+    '
+- requirement: DEL-034
+  covers: partial
+  tests:
+  - tatarus-token::token_profile::the_example_token_is_encoded_in_one_spelling
+  - tatarus-token::token_profile::the_decoder_refuses_every_other_shape
+  - tatarus-token::token_profile::claims_outside_the_platforms_bounds_are_refused_even_when_signed
+  shows: 'The example token''s payload, spelled out member by member in the test, has no tenant member,
+    and the claims type has no field that could hold one. A payload with a `tenant` member is refused
+    (`Shape`), and so is a signed token that carries one.
+
+    '
+  not_shown: '"A tenant is a namespace": resolving the tenant from the verified route and actor namespaces
+    is the enforcement point''s (DEL-035 to DEL-037) and is not built here.
+
+    '
+- requirement: DEL-038
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  - tatarus-token::exchange_rules::every_refusal_maps_to_one_reason_and_one_oauth_code
+  - tatarus-token::exchange_rules::a_refusal_is_never_an_outage_and_carries_only_its_reason
+  shows: '`exchange` either keeps a rule by construction or refuses with its own `ExchangeError`. Rule
+    1 is kept by construction: the actor is always the verified caller, nested in front of the parent''s
+    chain, and a chain that would pass eight actors is refused. Rules 2 to 9 and 12 each have a refusal
+    and tests, listed under their own requirements. Rule 11 refuses a destructive scope, and a mint toward
+    an external sink for a tree with untrusted content and sensitive data. Every refusal maps to one reason
+    from the platform''s list and one OAuth code, none of them an outage, and the refusal a caller sees
+    carries only the reason and the stage.
+
+    '
+  not_shown: 'Rule 10, linked roots, is not built. Rule 11 is only its refusal: no approval can be attached,
+    so a mint that needs one is always refused. Rule 12''s typed grants are not built. Nor is the service
+    that would call `exchange`.
+
+    '
+- requirement: DEL-039
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::the_specifications_example_chain_is_minted
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  shows: 'The current actor of every minted child is `Caller::spiffe_id`, the caller''s verified SPIFFE
+    ID, and nothing in the request names it. On the example''s third token it is `spiffe://prod.corp.example/ns/agents/sa/reconciliation-agent`;
+    the registered client name is in `client_id`, a separate claim.
+
+    '
+  not_shown: 'The verification itself: mutual TLS, or the agent''s own proof, happens before `exchange`
+    and is not built here. `exchange` trusts its caller to fill `Caller::spiffe_id` from that verification.
+
+    '
+- requirement: DEL-040
+  covers: full
+  tests:
+  - tatarus-token::lib::claims::tests::nesting_puts_the_new_actor_in_front_and_keeps_the_rest_unchanged
+  - tatarus-token::exchange_rules::the_specifications_example_chain_is_minted
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  - tatarus-token::exchange_rules::the_actor_chain_is_bounded
+  shows: '`ActorChain::nest_under` puts the new actor in front and keeps the earlier actors in their order.
+    Along random chains, each child''s earlier actors are exactly its parent''s actors and its `sub` is
+    the root''s. On the wire, along the same chains, the child''s `act` member is `{"sub":<the caller>,"act":<the
+    parent''s act member>}` byte for byte, or the caller alone when the parent has none. The example ends
+    with the reconciliation agent in front of the FinOps coordinator. A parent already carrying eight
+    actors is refused (`ChainTooDeep`) rather than cut short.
+
+    '
+- requirement: DEL-041
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::only_the_audience_exchanges
+  - tatarus-token::exchange_rules::a_caller_that_is_not_the_audience_learns_nothing_about_the_tree
+  shows: 'An exchange is refused with `NotAudience` unless the caller''s verified SPIFFE ID is the identity
+    the Registry holds for the parent''s `aud`. Three cases are refused: a sibling workload holding a
+    copy of the token; the same service account name in another namespace; and an `aud` with no Registry
+    entry. A non-audience caller gets `NotAudience` even when the tree is revoked and suspended, so it
+    learns nothing about the tree.
+
+    '
+  not_shown: 'That the presenter proved the parent''s `cnf` key. Possession is checked when the token
+    is presented, before `exchange`, and is not built here. The Registry lookup of the audience''s identity
+    is an input (`ExchangeContext::audience_identity`).
+
+    '
+- requirement: DEL-042
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach
+  - tatarus-token::exchange_rules::the_registry_record_must_be_for_the_resource_asked_for
+  shows: 'A request with no resource, the same resource twice, or two different resources is refused with
+    `InvalidTarget`, whose OAuth code is `invalid_target`. So is a resource that is not in canonical spelling,
+    one the tree may not reach, and one for which the Registry record passed in is for another resource
+    or missing.
+
+    '
+  not_shown: 'The token endpoint that parses repeated `resource` parameters from the form body, and its
+    handling of the RFC 8693 `audience` parameter, are not built: `ExchangeRequest::resources` is already
+    a list.
+
+    '
+- requirement: DEL-043
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::a_mint_succeeds_exactly_when_the_scope_is_within_every_bound
+  - tatarus-token::exchange_rules::scope_never_passes_the_trees_ceiling_or_the_policy_maximum
+  - tatarus-token::exchange_rules::at_the_same_audience_the_child_never_holds_more_than_its_parent
+  - tatarus-token::exchange_rules::a_round_trip_through_another_audience_never_widens_scope
+  shows: 'The child''s scope must be within the policy maximum for the caller at the target, within the
+    tree''s ceiling there, and within the scope that the nearest earlier token of its lineage held at
+    the target: the parent''s, at the parent''s own audience, or an earlier token''s, when the lineage
+    reached the target before. Otherwise the mint is refused with `ScopeTooWide`, OAuth `invalid_scope`.
+    The oracle property checks both directions over 512 sampled combinations, including a lineage that
+    reached the requested audience earlier: no wider scope is minted, and no scope within every bound
+    is refused.
+
+    '
+  not_shown: 'The policy maximum is an input (`Target::policy_max`). `tatarus-registry` computes the maximum
+    grants of an agent, but this crate does not call it. The lineage record is an input as well: that
+    the Token Service stores each child''s record under its `jti` and reads the parent''s back is not
+    built. The typed grants of rule 12 are not built.
+
+    '
+- requirement: DEL-044
+  covers: partial
+  tests:
+  - tatarus-token::lib::tree::tests::targets_only_shrink
+  - tatarus-token::exchange_rules::a_removed_audience_cannot_delegate_onward
+  - tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach
+  shows: 'A `TreeRecord`''s targets are set when it is opened. `narrow_target` can lower a target''s ceiling
+    or remove the target, and refuses a wider ceiling or an unknown target (`WouldWiden`); the type has
+    no method that adds one. A target outside the tree is refused at exchange (`InvalidTarget`). After
+    a target is removed, a token already minted for it cannot be exchanged onward (`ParentAudienceRemoved`).
+
+    '
+  not_shown: 'Storage: the record is kept in memory by the caller. The PostgreSQL txn record, and a check
+    that no write path can widen it, are not built.
+
+    '
+- requirement: DEL-045
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::a_token_lives_sixty_seconds_at_most
+  - tatarus-token::exchange_rules::no_token_is_minted_with_less_than_a_second_to_live
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  - tatarus-token::exchange_rules::a_parent_these_rules_could_not_have_minted_is_refused
+  - tatarus-token::lib::exchange::tests::a_parent_outside_the_bounds_is_refused_however_it_arrived
+  - tatarus-token::token_profile::the_service_signs_only_what_every_reader_accepts
+  - tatarus-token::token_profile::claims_outside_the_platforms_bounds_are_refused_even_when_signed
+  - tatarus-token::token_profile::a_token_is_current_from_one_second_before_its_iat_until_its_exp
+  shows: 'A child lives 60 seconds when no lifetime is asked for and when an hour is asked for, 30 seconds
+    when 30 are asked for, and 2 seconds when 2 are asked for. A request for less than two seconds (none,
+    999 ms, 1 s, 1,999 ms) is refused (`MalformedLifetime`): `exp` is rounded down to a whole second,
+    so a shorter request could leave less than a second to live. No token is minted with less than a second
+    to live from the moment of the mint, and a 2-second request leaves at least that at any millisecond.
+    Along random chains, `exp - iat` is between 1 and 60 for every minted token. `sign` refuses claims
+    whose `exp` is 61 seconds after `iat`, equal to it or before it (`SigningError::OutOfBounds`), and
+    `verify` refuses a validly signed token that carries such claims (`TokenError::OutOfBounds`), so no
+    such token can become a parent; `exchange` checks the parent''s lifetime again with the same function.
+    `verify` refuses a token from its `exp` on (`Expired`), and accepts it from one second before its
+    `iat`.
+
+    '
+  not_shown: 'That an enforcement point or a backend refuses an expired token: `verify` does, and gate
+    2 is not wired to it yet.
+
+    '
+- requirement: DEL-046
+  covers: partial
+  tests:
+  - tatarus-token::lib::tree::tests::defaults_are_the_specifications
+  - tatarus-token::lib::tree::tests::bounds_are_refused_not_clamped
+  - tatarus-token::exchange_rules::nothing_is_minted_for_a_revoked_suspended_or_ended_tree
+  shows: 'A tree opened without a lifetime expires 15 minutes after it opens. Eight hours is accepted.
+    Eight hours and a millisecond, and zero, are refused rather than clamped. The numbers are written
+    out in the test, not read from `tatarus-core`. At the tree''s expiry `exchange` refuses with `TreeEnded`,
+    even for a fresh parent.
+
+    '
+  not_shown: 'That the lifetime lives in the txn record in PostgreSQL. The record here is a value the
+    caller keeps.
+
+    '
+- requirement: DEL-047
+  covers: partial
+  tests:
+  - tatarus-token::lib::tree::tests::a_users_tree_needs_a_live_session_and_never_outlives_it
+  - tatarus-token::lib::tree::tests::the_session_end_only_moves_earlier
+  - tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree
+  - tatarus-token::exchange_rules::no_token_is_minted_with_less_than_a_second_to_live
+  shows: 'Opening a user''s tree requires the end of the user''s session, which must still be in the future.
+    The tree ends at its expiry or the session''s end, whichever comes first. `end_session` only ever
+    moves that end earlier. At mint, a child''s `exp` is capped at the session''s end. With half a second
+    of session left, or none, the exchange is refused (`TreeEnded`). So is a mint 1, 900 or 999 ms into
+    the session''s last second, or 59,999 ms into a 60-second session, because the token would have less
+    than a second to live; a mint at the start of that second gets an `exp` at the session''s end.
+
+    '
+  not_shown: 'How the identity provider''s logout or session end reaches the Token Service. A token minted
+    before the session ended stays valid until its own `exp`, at most 60 seconds later.
+
+    '
+- requirement: DEL-049
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does
+  - tatarus-token::exchange_rules::the_hop_budget_ends_a_chain_of_agents
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  shows: 'A child''s `hops_left` is its parent''s minus one exactly when the target''s `CalleeKind` spends
+    a hop, and equal to the parent''s otherwise, along random chains. The request carries no protocol,
+    so only the kind decides. The coordinator-to-reconciler-to-coordinator chain spends both hops of the
+    default budget, and the third delegation to an agent is refused.
+
+    '
+  not_shown: 'The Registry''s classification is an input (`Target::kind`). `tatarus-registry` has `Registry::spends_a_hop`,
+    which makes the same decision, but this crate does not call it.
+
+    '
+- requirement: DEL-050
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::at_zero_hops_tools_and_models_remain_and_agents_do_not
+  shows: 'With a parent at zero hops, an exchange toward an agent, and toward an agentic tool server,
+    is refused with `HopBudgetExhausted`. An exchange toward a plain tool server, and toward a model,
+    is minted, and the child also has zero hops.
+
+    '
+  not_shown: 'The calls themselves at an enforcement point, which is not built here.
+
+    '
+- requirement: DEL-051
+  covers: full
+  tests:
+  - tatarus-token::lib::tree::tests::defaults_are_the_specifications
+  - tatarus-token::lib::tree::tests::bounds_are_refused_not_clamped
+  - tatarus-token::exchange_rules::a_parent_these_rules_could_not_have_minted_is_refused
+  shows: 'A tree opened without a hop budget has 2. A budget of 3 is accepted and 4 is refused (`HopBudgetTooHigh`);
+    the numbers are written out in the test. A parent claiming more hops than its tree started with (3
+    in a tree of 2) is refused (`ParentOutOfBounds`), so no token can raise the budget a tree began with.
+
+    '
+- requirement: DEL-052
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  - tatarus-token::exchange_rules::the_specifications_example_chain_is_minted
+  - tatarus-token::exchange_rules::a_parent_of_another_tree_or_subject_is_refused
+  shows: 'Every child carries its parent''s `txn`, and along random chains every token has the root''s.
+    A parent whose `txn` is not the tree record''s is refused (`WrongTree`).
+
+    '
+  not_shown: 'The root token, which first carries `txn`, is not minted here. Trace baggage is not built.
+
+    '
+- requirement: DEL-053
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::nothing_is_minted_for_a_revoked_suspended_or_ended_tree
+  - tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree
+  shows: 'Nothing is minted when the revocation list names the tree, its user, the caller or the target
+    (`Revoked`). Nothing is minted for a suspended tree (`TreeSuspended`), or after the tree''s expiry
+    or the end of its session (`TreeEnded`), even with a fresh parent.
+
+    '
+  not_shown: 'Reading the revocation list. It is an input (`ExchangeContext::revoked`), and `tatarus-revocation`
+    is not wired to this crate. The context''s documentation requires that a failed read be answered as
+    an outage (503) rather than as `revoked: false`, but no test can show that here.
+
+    '
+- requirement: DEL-054
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::an_unbound_token_is_never_issued
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  - tatarus-token::token_profile::the_decoder_refuses_every_other_shape
+  shows: '`DelegationClaims::cnf` is not optional, so no claims value can lack one. A caller that proved
+    no key is refused (`NoKeyToBind`). A child is bound to the caller''s key, either an SVID thumbprint
+    or a DPoP key, and never to its parent''s key. The decoder that `verify` uses refuses a payload with
+    no `cnf`, with both methods or with neither.
+
+    '
+  not_shown: 'That the caller proved the key. Mutual TLS and DPoP verification happen before `exchange`,
+    which takes `Caller::key` as given. The root token is not minted here.
+
+    '
+- requirement: DEL-056
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  - tatarus-token::exchange_rules::at_the_same_audience_the_child_never_holds_more_than_its_parent
+  - tatarus-token::exchange_rules::a_scope_string_grants_nothing_at_another_audience
+  - tatarus-token::exchange_rules::a_round_trip_through_another_audience_never_widens_scope
+  - tatarus-token::exchange_rules::sibling_branches_do_not_narrow_each_other
+  - tatarus-token::exchange_rules::the_lineage_record_must_be_the_parents
+  - tatarus-token::exchange_rules::only_a_root_token_starts_a_lineage
+  - tatarus-token::exchange_rules::the_deepest_lineage_is_stored_and_read_back_whole
+  - tatarus-token::exchange_rules::a_child_never_takes_its_parents_jti
+  - tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves
+  - tatarus-token::mint_transaction::a_jti_already_kept_is_never_given_to_another_token
+  - tatarus-token::mint_transaction::a_lost_record_is_an_outage_and_never_a_new_lineage
+  - tatarus-token::lib::lineage::tests::a_child_replaces_the_scope_at_its_audience_and_keeps_the_rest
+  - tatarus-token::lib::lineage::tests::a_stored_record_is_one_scope_for_each_audience_and_never_too_many
+  shows: 'Along random chains (hop budget 2 or 3, agents with two scope names), compared with its parent,
+    a child never has more hops, never a scope outside the tree''s ceiling, and never an `exp` past the
+    tree''s end, and its `sub`, `txn` and earlier actors are unchanged. At its own audience, every child''s
+    scope is within the scope of every earlier token of its lineage at that audience, and the lineage
+    record it is minted with equals, for each audience, the nearest token''s scope as the test works it
+    out from the tokens. A round trip through another audience gains nothing: the reconciler''s token
+    holds `agent:invoke`, the summariser delegates back, and `agent:invoke agent:admin` or `agent:admin`
+    at the reconciler is refused (`ScopeTooWide`) although the ceiling and the policy maximum there allow
+    both. Two children of one token do not narrow each other, and the tree''s ceiling is unchanged. A
+    lineage record kept for another `jti`, naming another scope or none at the parent''s audience, or
+    naming more audiences than the parent''s actor chain allows, is refused (`LineageMismatch`); a caller
+    that is not the audience is refused for that first. A scope the parent holds at one audience gains
+    nothing at another. `Lineage::root` makes a record only for a token with no actor chain, and every
+    token `exchange` mints has one, so a child is never given a new lineage in place of its record. Eight
+    tool servers, each a new audience, reach the deepest chain with nine audiences in its record; each
+    record the last seven mints return is read back unchanged through `Lineage::new`, and from the end
+    of the chain a wider scope at the first audience is `ScopeTooWide` and the same scope is `ChainTooDeep`.
+    A child is refused its parent''s `jti` (`JtiReused`, told `policy_error`), under which its record
+    would replace the parent''s. Through `mint`, the child''s record is stored under its own `jti` in
+    the commit that charges the tree, and it is the record the child''s own exchange reads: the reconciler''s
+    mint toward the ERP tool reads it and returns a record of three audiences. A `jti` the store already
+    keeps is refused with nothing written and the earlier token''s record unchanged (`JtiTaken`, told
+    `record_unavailable`, a 503). A parent whose record is missing is answered 503 (`LineageMissing`,
+    told `dependency_unavailable`) and is never given a new lineage. Removing any one of these checks,
+    or the child''s own entry in its record, makes at least one of these tests fail.
+
+    '
+  not_shown: 'The Token Service''s database: the tests keep the records in an in-memory store, behind
+    a lock, that `mint` reaches through `MintPorts`. The record is the only memory of what earlier tokens
+    held. A record that leaves out an audience passes every check `exchange` can make, since a self-exchange
+    adds an actor and no audience, and the round-trip test shows that a record which forgot the reconciler
+    allows the widening again: the record''s integrity is the mint log''s. Lifetime is not compared with
+    the parent''s (DEL-074 records why that cap was rejected). Typed grants (DEL-071) are not built.
+
+    '
+- requirement: DEL-068
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::an_external_sink_needs_an_approval_once_the_tree_holds_untrusted_content_and_sensitive_data
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  shows: 'Toward a target marked as an external sink, a mint is refused with `ApprovalRequired` when the
+    tree''s taint holds both untrusted content and sensitive data, and also when the taint is `Unknown`
+    (missing, unsigned or stale), which counts as fully tainted. It is minted when the tree is clean or
+    has only one of the two flags. An internal target is reached even with `Unknown` taint.
+
+    '
+  not_shown: 'An attached approval: none can be attached yet, so in that state the mint is always refused.
+    Reading the authoritative taint record is an input (`ExchangeContext::taint`).
+
+    '
+- requirement: DEL-069
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::a_destructive_scope_needs_an_approval
+  shows: 'A request whose scope names any of the scopes the Registry marks destructive at the target is
+    refused with `ApprovalRequired`, OAuth `invalid_scope`, whether alone or with other scopes. The target''s
+    other scopes are minted.
+
+    '
+  not_shown: 'A token that carries an approval and so receives the destructive scope: the `approval` claim
+    is never set. The backend or enforcement point that refuses the tool without the scope. Which scopes
+    are destructive is an input (`Target::destructive`).
+
+    '
+- requirement: DEL-072
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::a_mint_succeeds_exactly_when_the_scope_is_within_every_bound
+  - tatarus-token::exchange_rules::a_scope_string_grants_nothing_at_another_audience
+  - tatarus-token::exchange_rules::scope_must_be_asked_for_and_well_formed
+  shows: 'When the requested audience is not the parent''s, the parent''s scope plays no part: the oracle
+    property mints exactly when the request is within the ceiling and the policy maximum at the requested
+    audience. A parent holding `hook:send` at one audience does not let a child have `hook:send` at the
+    partner hook, where the tree''s ceiling lacks it. Scope is never copied from the parent: a request
+    with no scope is refused (`MalformedScope`). A scope is compared only with scopes held at the same
+    audience: the ceiling and the policy maximum there, and the scope an earlier token of the lineage
+    held there, never a token''s scope at another audience.
+
+    '
+  not_shown: 'The typed grants that rule 12 checks narrowing on (DEL-071). The comparison here is between
+    scope names at one audience.
+
+    '
+- requirement: DEL-073
+  covers: partial
+  tests:
+  - tatarus-token::lib::tree::tests::defaults_are_the_specifications
+  - tatarus-token::lib::tree::tests::bounds_are_refused_not_clamped
+  - tatarus-token::exchange_rules::the_call_budget_is_spent_one_mint_at_a_time
+  - tatarus-token::mint_transaction::a_mint_that_loses_the_race_decides_again_on_what_the_winner_left
+  - tatarus-token::mint_transaction::a_mint_that_loses_every_race_is_an_outage_and_charges_nothing
+  - tatarus-token::mint_transaction::concurrent_mints_never_spend_one_call_twice
+  shows: 'A tree opened without a call budget may make 200 calls. A budget of 200 is accepted, and 0 or
+    201 is refused. Each mint charges one call, and in a tree with a budget of 2 the third mint is refused
+    (`CallBudgetExhausted`). Through `mint`, the charged record is stored only if the stored record is
+    still at the version read. With one call left and another exchange committing between the read and
+    the commit, the second attempt decides on what that exchange left and is refused (`CallBudgetExhausted`),
+    so one token exists; with two left, the second attempt takes the other. Eight threads minting from
+    one tree with a budget of 24 get exactly 24 tokens: each charged once, in the mint log once, with
+    distinct `jti`s, and each verifies. A mint that loses three races is answered 503 (`record_unavailable`)
+    and is neither charged nor in the mint log.
+
+    '
+  not_shown: 'Calls made with a token after it is minted: only mints are charged, and a token can serve
+    several calls in its 60 seconds. The store is an in-memory reference behind a lock; the database and
+    the isolation its conditional write needs are not built.
+
+    '
+- requirement: DEL-074
+  covers: full
+  tests:
+  - tatarus-token::exchange_rules::a_child_is_not_capped_at_its_parents_remaining_lifetime
+  - tatarus-token::exchange_rules::the_identity_providers_logout_ends_the_tree
+  shows: 'A parent with 5 seconds left yields a child that lives 60 seconds, past the parent''s `exp`.
+    What caps a child is the tree''s record: its expiry and the session''s end (a session ending in 30
+    seconds gives a 30-second child). Every token stays at most 60 seconds.
+
+    '
+- requirement: DEL-075
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does
+  - tatarus-token::exchange_rules::at_zero_hops_tools_and_models_remain_and_agents_do_not
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  shows: 'Whether a hop is spent is read only from `Target::kind`, what the Registry says the callee is.
+    The request has no protocol field. An agentic tool server (the summariser in the fixture) spends a
+    hop like an agent and is refused at zero hops. A tool server entry that records nothing for `agentic`
+    is read as agentic, so a missing declaration cannot extend a chain for free.
+
+    '
+  not_shown: 'The egress enforcement point that refuses a model route or an agent to a server not registered
+    as agentic, and the finding raised against the entry. Those are the other half of "cannot be skipped
+    quietly" and are not built.
+
+    '
+- requirement: DEL-076
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does
+  - tatarus-token::exchange_rules::the_hop_budget_ends_a_chain_of_agents
+  shows: '`CalleeKind::Agent` spends a hop. Each delegation from agent to agent in the example chain lowers
+    `hops_left` by one, and at zero the next one is refused.
+
+    '
+  not_shown: 'The protocols themselves (A2A, MCP, HTTP) are not modelled, because the kind alone decides.
+    The classification comes from the Registry as an input.
+
+    '
+- requirement: DEL-077
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does
+  - tatarus-token::exchange_rules::at_zero_hops_tools_and_models_remain_and_agents_do_not
+  shows: '`CalleeKind::tool_server(Some(true))` is `AgenticToolServer`, which spends a hop. A parent at
+    zero hops is refused toward the agentic summariser tool server (`HopBudgetExhausted`).
+
+    '
+  not_shown: 'The Registry entry the flag is read from, which is an input.
+
+    '
+- requirement: DEL-078
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does
+  - tatarus-token::exchange_rules::at_zero_hops_tools_and_models_remain_and_agents_do_not
+  shows: '`CalleeKind::tool_server(Some(false))` is `ToolServer`, which spends no hop. With a parent at
+    zero hops, a token for the ERP tool server is minted, and it also has zero hops.
+
+    '
+  not_shown: 'An entry that records nothing for `agentic` is read as agentic and spends a hop, the same
+    reading `tatarus-registry` gives. So "not marked agentic" here means marked `agentic: false`, which
+    is stricter than one reading of the statement.
+
+    '
+- requirement: DEL-079
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::agents_and_agentic_tool_servers_spend_a_hop_and_nothing_else_does
+  - tatarus-token::exchange_rules::at_zero_hops_tools_and_models_remain_and_agents_do_not
+  shows: '`CalleeKind::Model` spends no hop. With a parent at zero hops, a token for the model route is
+    minted, and it also has zero hops.
+
+    '
+  not_shown: 'Model routes as Registry entries, and the provider''s API, are not built. The kind is an
+    input.
+
+    '
+- requirement: DEL-080
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration
+  shows: EgressGateway refuses model and agent routes targeting any server not registered as agentic.
+  not_shown: Live Registry sync and HTTP proxy wiring on a deployed cluster.
 - requirement: DEL-084
   covers: partial
   tests:
@@ -689,6 +2288,97 @@ evidence:
     entry''s grants is not built.
 
     '
+- requirement: DEL-100
+  covers: partial
+  tests:
+  - tatarus-exchange-proof::exchange::authenticate_all_claims_and_the_closed_header_profile
+  - tatarus-exchange-proof::exchange::service_checks_its_roots_certificate_key_actor_and_pod
+  shows: The agent signs an ES256 proof with its test SVID key. Verification uses the service's own trust
+    bundle and expected actor and pod. Omitting any signed claim or changing the protected key or certificate
+    binding causes a refusal.
+  not_shown: The tests call the public Rust verifier directly. The production SDK and mint endpoint must
+    pass the actual request through it.
+- requirement: DEL-101
+  covers: partial
+  tests:
+  - tatarus-exchange-proof::exchange::fresh_proofs_work_and_concurrent_reuse_has_one_winner
+  - tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage
+  shows: Sixteen concurrent verifications of one signed proof share a nonce store and only one succeeds.
+    A fresh proof succeeds. An unavailable store, expired proof and clock rollback during the store write
+    all cause refusal. A separate required PostgreSQL CI drill checks durable replay. Sixteen concurrent
+    verifications of one signed proof share a nonce store and only one succeeds. A fresh proof succeeds.
+    An unavailable store, expired proof and clock rollback during the store write all cause refusal. The
+    required native_postgres_exchange CI drill races two TLS-authenticated sessions, confirms the nonce
+    on two real synchronous standbys, and refuses a blocked write, loss of quorum, and reuse after a primary
+    restart.
+  not_shown: The named tests use an in-process store. The three-zone production Token Service and its
+    fenced database failover still require a deployed run.
+- requirement: DEL-102
+  covers: partial
+  tests:
+  - tatarus-exchange-proof::exchange::changed_request_components_are_refused_before_nonce_consumption
+  - tatarus-exchange-proof::exchange::issue_time_and_expiry_are_enforced_before_and_after_storage
+  shows: The verifier refuses changes to the target, method, body or parent token. A failed binding leaves
+    the nonce available to the genuine request. The proof expires at the exclusive deadline.
+  not_shown: The tests exercise the verification library. The production renewal handler must use it with
+    the final canonical body and the authenticated actor.
+- requirement: DEL-104
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::a_high_impact_route_needs_the_agents_own_proof
+  - tatarus-token::exchange_rules::an_agent_another_agent_delegated_to_must_prove_itself
+  shows: 'When only the enforcement point vouched for the actor (`ActorProof::EndpointVouched`), two kinds
+    of exchange are refused with `AgentProofRequired` (reason `proof_required`). The first is an exchange
+    toward a target whose route is high-impact. The second is an exchange by a caller whose parent token
+    already has an actor chain, meaning another agent delegated to it. The same exchanges are minted when
+    the agent proved itself (`ActorProof::AgentProven`).
+
+    '
+  not_shown: 'The agent''s proof itself: a direct exchange over mutual TLS, a DPoP or RFC 9421 proof,
+    and the replay cache. `exchange` takes the kind of proof as an input. Whether a route is high-impact
+    is also an input (`Target::high_assurance`). A parent with an actor chain also identifies a tool server
+    that an agent called, so such a caller must prove itself too. That is stricter than the statement.
+
+    '
+- requirement: DEL-105
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::the_renewal_window_closes_after_fifteen_minutes_and_reopens_on_the_agents_proof
+  - tatarus-token::lib::tree::tests::defaults_are_the_specifications
+  shows: 'An exchange the enforcement point vouched for is minted 15 minutes less 1 millisecond after
+    the root, and refused (`AgentProofRequired`) at exactly 15 minutes, in a tree that lives an hour.
+    The tree test writes out the 15 minutes.
+
+    '
+  not_shown: 'Renewal: a fresh token for a live record without a live parent token is not built, so the
+    window is only exercised on exchange.
+
+    '
+- requirement: DEL-106
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::the_renewal_window_closes_after_fifteen_minutes_and_reopens_on_the_agents_proof
+  - tatarus-token::lib::tree::tests::defaults_are_the_specifications
+  shows: 'The window is open as soon as the tree opens. An exchange the agent proved at the 15-minute
+    mark reopens it: the record returned with that mint accepts the enforcement point''s word again ten
+    minutes later. An exchange the enforcement point vouched for does not reopen it.
+
+    '
+  not_shown: 'Storage of the last agent-proven time in the txn record (DEL-122). The record is a value
+    the caller keeps.
+
+    '
+- requirement: DEL-107
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::the_renewal_window_closes_after_fifteen_minutes_and_reopens_on_the_agents_proof
+  shows: 'Once the window has closed, an exchange the enforcement point vouched for is refused (`AgentProofRequired`),
+    and the same exchange proved by the agent is minted.
+
+    '
+  not_shown: 'Renewal, which is not built. Only the exchange path is shown.
+
+    '
 - requirement: POL-009
   covers: partial
   tests:
@@ -698,6 +2388,19 @@ evidence:
 
     '
   not_shown: 'Network/Unix-socket transport to a live OPA server.
+
+    '
+- requirement: POL-010
+  covers: partial
+  tests:
+  - tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope
+  shows: 'With an OpenFGA tuple store holding user-to-record and task-scope tuples, a request naming a
+    record the user has no relationship to is denied (403 `NoUserRelationship`), a related record outside
+    the task''s record set is denied (403 `RecordOutsideTaskScope`), and a related record inside the task''s
+    record set is allowed.
+
+    '
+  not_shown: 'Calling a live external OpenFGA process over the network from the Engine.
 
     '
 - requirement: POL-018
@@ -986,6 +2689,52 @@ evidence:
     policy does with a tier is not shown here (the policy crate''s use of it was not read for this entry).
 
     '
+- requirement: POL-084
+  covers: partial
+  tests:
+  - tatarus-token::running_totals::each_of_the_three_counters_stops_the_call_that_would_take_it_over_its_ceiling
+  - tatarus-token::running_totals::the_running_total_slides_with_the_window
+  - tatarus-token::running_totals::a_reservation_counts_until_its_calls_outcome_releases_it
+  - tatarus-token::running_totals::a_sum_that_does_not_fit_is_over_any_ceiling
+  - tatarus-token::running_totals::no_sequence_of_calls_takes_a_total_over_its_ceiling
+  - tatarus-token::running_totals::the_registrys_limit_on_a_tool_reserves_the_amount_in_the_request_under_the_users_and_the_agents_totals
+  - tatarus-token::tool_limits::the_registrys_limit_puts_each_call_under_its_users_and_its_agents_running_totals
+  - tatarus-token::tool_limits::an_amount_that_is_not_a_whole_positive_number_of_minor_units_is_refused
+  - tatarus-token::tool_limits::an_amount_that_a_reader_ignoring_case_could_take_from_another_member_is_refused
+  - tatarus-token::tool_limits::the_spend_carries_the_digest_of_the_very_bytes_its_amount_is_read_from
+  - tatarus-token::running_totals::the_amount_reserved_is_read_from_the_request_the_intent_names
+  shows: 'A limit is kept per user, per agent or overall, each over its own sliding window. For each of
+    the three, calls that each fit pass until the next would take the running total over its ceiling;
+    that call is refused as `budget_exhausted` and reserves nothing. A reservation stops counting once
+    its window has passed. Only a `rejected` or `not_sent` outcome releases a reservation; `outcome_unknown`
+    and `committed` keep it counting. A sum that does not fit in 64 bits is over any ceiling. Over generated
+    sequences of calls, outcomes and clock steps, the mint admits exactly the calls an independent model
+    admits, and no total passes its ceiling. The Registry''s limit on a tool puts each call under its
+    user''s and its agent''s running totals, with the Registry''s ceiling and window, kept under a name
+    that includes the tenant, backend and tool. The amount is read from the canonical bytes of the request:
+    an integer from 1 to 2^53 - 1, and anything else is refused, as is a call whose arguments hold another
+    member that a backend ignoring case could read as the amount (`amountminor` beside `amountMinor`,
+    or the Kelvin sign for `k`). With a ceiling of 1,000, Alice''s 600 through the coordinator stops Bob''s
+    600 through the coordinator (the agent''s total) and Alice''s 600 through the reconciler (hers), and
+    Bob''s 600 through the reconciler passes. The spend carries the SHA-256 of the same bytes, checked
+    against a digest computed outside the crate, and the mint reserves it only when the call''s dispatch
+    intent names that digest: asked to reserve 9, or 900 in another currency, against an intent that names
+    a request of 900, the Token Service mints nothing and reserves nothing.
+
+    '
+  not_shown: 'Which tools are financial transactions is the Registry''s: a tool with a `cumulative_limit`.
+    Looking the tool''s entry up is the Token Service''s and is not built. Policy''s own limits are not
+    mapped to `Limit`s. A node that names bytes A in its intent and forwards bytes B is not stopped: only
+    the backend sees B, and no request binding that the backend checks exists yet. Two readings of text
+    that does not settle them, agreed on the ledger (Q1 and Q2, comment 7424151701) and open to an `Item:`:
+    the Registry''s one ceiling applies to the user''s and the agent''s totals, with no total over every
+    user; and a breach is `budget_exhausted`, never `approval_required`, since a cumulative ceiling is
+    a hard limit. "Needs approval when the call is above the limit" (Financial transaction row) is read
+    as the per-call limit, which is policy''s, at gate 5, and is not here. The store that keeps the totals
+    is the test''s; the PostgreSQL adapter and the receipt path that settles outcomes through `Standing::after`
+    are not built.
+
+    '
 - requirement: POL-123
   covers: partial
   tests:
@@ -995,6 +2744,51 @@ evidence:
 
     '
   not_shown: 'PostgreSQL running-total enforcement in the Token Service (`POL-124..125`).
+
+    '
+- requirement: POL-125
+  covers: partial
+  tests:
+  - tatarus-token::running_totals::a_failure_after_the_check_and_before_the_commit_reserves_nothing
+  - tatarus-token::running_totals::a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves
+  - tatarus-token::running_totals::a_call_that_loses_the_race_through_another_tree_decides_again_on_what_the_winner_left
+  shows: 'The reservation is part of the mint''s one commit, with the tree''s record and the child''s
+    lineage record, and that commit holds only if no running total it read has changed. A call that is
+    admitted has its reservation under every total it is under before its token leaves. When the key manager
+    fails after the limits are checked, nothing is committed and every total is as it was. When the commit
+    itself does not answer, no token leaves. A call whose commit loses a race reads the totals again and
+    decides on what the winner left.
+
+    '
+  not_shown: 'A database transaction. The store is the test''s reference, whose commit is atomic because
+    it takes one lock; the Token Service''s PostgreSQL adapter is not built, so rolling a real transaction
+    back and killing a node mid-transaction are not tested. There is no cache and no node to lose or restart.
+
+    '
+- requirement: POL-128
+  covers: partial
+  tests:
+  - tatarus-relationship::rebac_conformance::task_scope_only_narrows_across_hops_and_intersects_live_check
+  shows: '`TaskScope::narrow` allows shrinking `{A, B}` to `{A}` and refuses adding `C` or restoring `B`
+    (`TypeError::ScopeWidening`). Intersecting a narrowed `token_task_scope` with OpenFGA''s wider task
+    set denies records outside the narrowed hop scope.
+
+    '
+  not_shown: 'Carrying `TaskScope` claims inside signed RFC 8693 delegation tokens minted by the Token
+    Service.
+
+    '
+- requirement: POL-129
+  covers: partial
+  tests:
+  - tatarus-relationship::rebac_conformance::four_case_truth_table_requires_both_user_relationship_and_task_scope
+  - tatarus-relationship::property_invariants::record_ref_rejects_tuple_injection_characters
+  shows: 'All four truth-table combinations of `(user_has_relationship, record_in_task_scope)` are exercised:
+    only `(true, true)` passes; `(true, false)`, `(false, true)` and `(false, false)` are all refused
+    with HTTP 403 `PolicyDenied` naming the missing condition.
+
+    '
+  not_shown: 'Running against a live external OpenFGA server inside the Engine binary.
 
     '
 - requirement: POL-131
@@ -1110,6 +2904,154 @@ evidence:
   not_shown: 'Live controller polling of remote Engine endpoints.
 
     '
+- requirement: APR-026
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  - tatarus-approval::display_and_throughput::sanitizer_neutralizes_bidi_controls_zero_width_and_truncates_safely
+  shows: '`render_views` builds `SigningPageView` from the stored ticket in a fixed struct layout with
+    the sanitised backend, raw tool name, target URI and canonical JSON arguments in deterministic member
+    order, recording each argument''s referenced record name, provenance source label and sorted, deduplicated
+    `DataZone` list (defaulting unattributed arguments to `Zone3`), while replacing control, zero-width
+    and Unicode bidirectional-override characters with `U+FFFD`.
+
+    '
+  not_shown: 'An HTTP server or HTML template rendering `SigningPageView` in a browser, or the upstream
+    Engine populating `DisplayInput.argument_metadata` from live Gate 6 provenance records.
+
+    '
+- requirement: APR-027
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  shows: '`SigningPageView` marks pasted or unattested arguments (`pasted_or_unattested = true`, including
+    any argument lacking provenance metadata) and carries the delegation tree''s `TaintFlags`.
+
+    '
+  not_shown: 'Browser UI rendering of those fields, or live propagation of `TaintFlags` from the state
+    store.
+
+    '
+- requirement: APR-028
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  shows: 'When `CumulativeSpendSummary` is present, `SigningPageView` exposes `running_total_minor`, `call_amount_minor`,
+    `ceiling_minor` and `projected_total_minor()` (`500_000 + 250_000 = 750_000`, saturating on overflow).
+
+    '
+  not_shown: 'Reading the running total from the Token Service''s store or serving the page over HTTPS.
+
+    '
+- requirement: APR-030
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  shows: '`AuditorVerdict` is a closed enum with no free-text carrier; `Aligned` and `Unsure` produce
+    `auditor_finding_label == None`, whereas non-aligned verdicts emit only a static `&''static str` label
+    (`auditor_finding:prompt_injection_suspected`, etc.).
+
+    '
+  not_shown: 'The deep-path auditor model itself producing the verdict, or HTML page rendering.
+
+    '
+- requirement: APR-031
+  covers: partial
+  tests:
+  - tatarus-approval::webauthn_and_der::webauthn_level2_accepts_valid_es256_and_ed25519_and_enforces_every_check
+  - tatarus-approval::webauthn_and_der::strict_minimal_der_rejects_all_ber_and_non_canonical_respellings
+  shows: '`verify_assertion` accepts a WebAuthn `webauthn.get` assertion over an enrolled Registry ES256
+    credential only when both `UP` (`0x01`) and `UV` (`0x04`) flags are set in `authenticatorData` and
+    the signature passes strict minimal ASN.1 DER and AWS-LC P-256 verification; clearing `UV` fails with
+    `AssertionError::UserNotVerified`.
+
+    '
+  not_shown: 'Browser `navigator.credentials.get` invocation or physical hardware security-key ceremonies.
+
+    '
+- requirement: APR-032
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::challenge_single_use_and_five_minute_boundary_are_enforced
+  - tatarus-approval::webauthn_and_der::webauthn_level2_accepts_valid_es256_and_ed25519_and_enforces_every_check
+  shows: '`Ticket::issue_challenge` draws 32 random bytes from `tatarus-crypto` and derives `SHA-256("tatarusgate/webauthn-challenge/v1\x00"
+    || challenge_id || H)`; an assertion at `issued_at + 5m` is accepted and one at `issued_at + 5m +
+    1ms` is refused as `ChallengeInvalid`.
+
+    '
+  not_shown: 'Real wall-clock passage across an HTTP signing-page load and submission.
+
+    '
+- requirement: APR-035
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::mid_flight_group_removal_deactivation_preview_drift_and_pause_signals
+  - tatarus-approval::adversarial_properties::prop_terminal_ticket_states_are_strictly_absorbing
+  shows: 'When `recomputed_subject.preview` differs from the ticket''s bound `PreviewBinding` on retry,
+    `Ticket::verify_for_engine` transitions the ticket irreversibly to `TicketState::Void(VoidReason::PreviewChanged)`
+    and returns `Reason::ApprovalVoid`, and no later operation leaves that terminal state.
+
+    '
+  not_shown: 'The Engine re-invoking a live backend''s read-only preview tool over MCP.
+
+    '
+- requirement: APR-042
+  covers: partial
+  tests:
+  - tatarus-approval::digest_and_codes::canonical_digest_h_matches_independent_rfc8785_sha256
+  - tatarus-approval::digest_and_codes::changing_any_single_field_of_subject_changes_h
+  - tatarus-approval::digest_and_codes::argument_member_order_does_not_change_h_or_request_key
+  - tatarus-approval::digest_and_codes::invalid_subjects_fail_closed
+  shows: '`ApprovalSubject::digest` computes `SHA-256` over RFC 8785 canonical JSON covering `backend`,
+    `tool`, `tool_pin`, `arguments`, `idempotency_key`, `target`, `sub`, `actor_chain` (order-sensitive),
+    `txn`, `policy_version`, `holding_rules`, `ticket_nonce`, `expires_at_ms` and `preview`; mutating
+    any single field changes `H`, while reordering object keys in `arguments` or `holding_rules` leaves
+    `H` unchanged.
+
+    '
+  not_shown: 'Networked Engine, Token Service and Token Vault processes independently constructing `ApprovalSubject`
+    from wire requests.
+
+    '
+- requirement: APR-064
+  covers: partial
+  tests:
+  - tatarus-approval::webauthn_and_der::relying_party_enforces_https_origin_and_domain_suffix_rules
+  - tatarus-approval::webauthn_and_der::webauthn_level2_accepts_valid_es256_and_ed25519_and_enforces_every_check
+  shows: '`RelyingParty::new` enforces an exact `https://` origin and DNS label-boundary `rp_id`, and
+    `verify_assertion` checks `credential.rp_id`, `clientDataJSON.origin`, absence of `crossOrigin` /
+    `topOrigin` framing, and `authenticatorData.rpIdHash == SHA-256(rp_id)` in constant time.
+
+    '
+  not_shown: 'The Token Service running as a network service over mTLS.
+
+    '
+- requirement: APR-066
+  covers: partial
+  tests:
+  - tatarus-approval::digest_and_codes::entry_codes_and_compare_codes_are_domain_separated_redacted_and_normalized
+  - tatarus-approval::digest_and_codes::prop_entry_code_roundtrips_under_formatting_noise
+  shows: '`EntryCodeKey` derives a per-tenant, per-UTC-day HMAC-SHA-256 key via HKDF-SHA-256 and encodes
+    the top 40 bits of `HMAC-SHA-256` over `H` into 8 Crockford Base32 characters, distinct across tenants,
+    days and `CompareCode`.
+
+    '
+  not_shown: 'Custody of the master secret inside a production HSM/KMS key manager.
+
+    '
+- requirement: APR-067
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  - tatarus-approval::digest_and_codes::entry_codes_and_compare_codes_are_domain_separated_redacted_and_normalized
+  shows: '`SigningPageCode` has no variant capable of holding `EntryCode`; in entry mode `render_views`
+    sets `SigningPageCode::PromptForEntryCode` on `SigningPageView` and places `EntryCode` only inside
+    `IndependentNoticeView`, with `Debug` output redacted on both `EntryCode` and `IndependentNoticeView`.
+
+    '
+  not_shown: 'The HTTP handler and HTML response served by a deployed Approval Verifier process.
+
+    '
 - requirement: APR-079
   covers: full
   tests:
@@ -1127,6 +3069,126 @@ evidence:
     one. The three other classes need none. Naming a preview tool while declaring none is a contradiction
     and is refused; a preview tool that is not read-only is refused, including one that records no effect.
     A file that fails validation is not loaded.
+
+    '
+- requirement: APR-083
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  - tatarus-approval::digest_and_codes::changing_any_single_field_of_subject_changes_h
+  shows: '`ToolEntry.backend_enforces_preview_digest` is recorded in `tatarus-registry`, bound into `H`
+    via `PreviewBinding::Digest { enforced_at_commit }`, and when `false`, `render_views` emits `PreviewBanner::UnenforcedAfterDispatchWarning`
+    stating that changes made after dispatch are not caught.
+
+    '
+  not_shown: 'HTML rendering of `SigningPageView` in the Approval Verifier service.
+
+    '
+- requirement: APR-084
+  covers: partial
+  tests:
+  - tatarus-approval::display_and_throughput::signing_page_and_notice_exclude_entry_code_show_zones_taint_spend_preview_and_static_auditor_labels
+  - tatarus-approval::digest_and_codes::changing_any_single_field_of_subject_changes_h
+  shows: '`PreviewBinding::NotSupported` is distinct in `H` from both `Digest` and `NotRequired`, and
+    `render_views` emits `PreviewBanner::NoLivePreviewExists` stating explicitly that no live preview
+    exists for the change.
+
+    '
+  not_shown: 'HTML rendering of `SigningPageView` in the Approval Verifier service.
+
+    '
+- requirement: APR-089
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::end_to_end_cedar_hold_to_two_person_webauthn_approval_permit_and_single_use_wal_record
+  - tatarus-approval::ticket_lifecycle_and_e2e::challenge_single_use_and_five_minute_boundary_are_enforced
+  - tatarus-approval::adversarial_properties::ecdsa_malleable_twin_signature_cannot_replay_an_assertion_or_satisfy_second_approver
+  - tatarus-approval::adversarial_properties::intercepted_assertion_after_wrong_entry_code_cannot_be_replayed_with_guessed_code
+  - tatarus-approval::adversarial_properties::prop_terminal_ticket_states_are_strictly_absorbing
+  shows: 'Each `ChallengeId` is consumed on its first valid assertion (rejecting both direct replay and
+    an ECDSA `(r, n - s)` malleable twin), and `Ticket::redeem_at_mint` transitions the ticket irreversibly
+    to `TicketState::Redeemed` while emitting `tatarus_wal::statement::ApprovalUse`, refusing any second
+    redemption with `ApprovalError::AlreadyRedeemed` (`Reason::ApprovalVoid`).
+
+    '
+  not_shown: 'Atomic persistence of ticket redemption alongside token minting inside the Token Service''s
+    journal.
+
+    '
+- requirement: APR-090
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding
+  - tatarus-approval::ticket_lifecycle_and_e2e::end_to_end_cedar_hold_to_two_person_webauthn_approval_permit_and_single_use_wal_record
+  shows: '`Ticket::register` and `check_on_duty_availability` refuse `Approvers::SelfUser` when `sub`
+    is `Subject::Service(_)` (`WorkloadCannotSelfApprove`), and `ApproverEntry` in `tatarus-registry`
+    represents human `PersonId` principals only.
+
+    '
+  not_shown: 'Enforcement inside the full Engine and Token Service network daemons.
+
+    '
+- requirement: APR-091
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding
+  - tatarus-approval::ticket_lifecycle_and_e2e::end_to_end_cedar_hold_to_two_person_webauthn_approval_permit_and_single_use_wal_record
+  shows: 'For any group hold, `ExclusionContext` resolves every `SpiffeId` in `subject.actor_chain` against
+    `Registry::agent_by_spiffe_id` (refusing unregistered workloads) and rejects both the user in `sub`
+    and the accountable `owner` of every agent in `actor_chain`, as well as duplicate assertions from
+    two credentials of the same `PersonId`.
+
+    '
+  not_shown: 'Integration with the Token Service''s live `txn` journal and mint log.
+
+    '
+- requirement: APR-092
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding
+  shows: '`ExclusionContext` excludes every `UserHandle` in `linked_subjects` and the Registry-resolved
+    `owner` of every workload in `linked_actor_chains` from approving any group hold on the ticket.
+
+    '
+  not_shown: 'Populating `linked_subjects` and `linked_actor_chains` by traversing linked-root records
+    in the Token Service''s store.
+
+    '
+- requirement: APR-097
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::mid_flight_group_removal_deactivation_preview_drift_and_pause_signals
+  shows: '`Ticket::deactivate_person` voids an unredeemed self-approval ticket when `sub` is deactivated
+    and withdraws unredeemed group assertions from a deactivated person (reverting `Approved` to `Pending`),
+    while `verify_for_engine` and `redeem_at_mint` re-check live revocation and group membership before
+    permitting use.
+
+    '
+  not_shown: 'Ingestion of IdP deactivation events into the Registry and Token Service ticket store.
+
+    '
+- requirement: APR-115
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding
+  shows: '`check_on_duty_availability` filters `Registry::on_duty(rota, now)` through full rule eligibility
+    for the specific call; when only `person:owner-reconciler` is on duty for a call made by `reconciler`,
+    that person is not counted and availability fails.
+
+    '
+  not_shown: 'Wire routing in a standalone Approval Broker process.
+
+    '
+- requirement: APR-116
+  covers: partial
+  tests:
+  - tatarus-approval::ticket_lifecycle_and_e2e::separation_of_duties_linked_trees_rota_availability_and_wrong_code_voiding
+  shows: 'When fewer eligible approvers are on duty than `hold.approver_count`, `Ticket::register` refuses
+    immediately with `ApprovalError::ApproverUnavailable`, which maps to `Reason::ApproverUnavailable`
+    without creating a pending ticket.
+
+    '
+  not_shown: 'End-to-end Engine and PEP wire refusal handling when `Ticket::register` returns `ApproverUnavailable`.
 
     '
 - requirement: MED-052
@@ -1175,15 +3237,17 @@ evidence:
     them.
 
     '
-  not_shown: "That the Engine computes the pin over the descriptor a model can actually see: the Engine\
-    \ and the AgentBOM compiler are not built. That the Registry and the gateway never disagree: the pin\
-    \ reads `null` as absent for five optional members and the filter refuses it, which can only deny,\
-    \ and a test records it (`a_null_for_an_optional_member_is_where_the_two_differ`). The fourteen vectors\
-    \ are the reference tool's file as this repository holds it. The file is byte-identical (SHA-256 `f736e12f\u2026\
-    474c`, compared) to the copy under `tests/fixtures/contracts/symbiote/` on `origin/feat/tatarusgate-architecture-v1`,\
-    \ whose PROVENANCE.md says it came from Nexus-Symbiote at `76c28be`. The 27 descriptors are byte-identical\
-    \ (SHA-256 `791cbabc\u20263580`, checked by a test) to PR 12's file; their outcomes are recorded there\
-    \ and were not re-derived from the reference release here. No test runs the reference tool.\n"
+  not_shown: 'That the Engine computes the pin over the descriptor a model can actually see: the Engine
+    and the AgentBOM compiler are not built. That the Registry and the gateway never disagree: the pin
+    reads `null` as absent for five optional members and the filter refuses it, which can only deny, and
+    a test records it (`a_null_for_an_optional_member_is_where_the_two_differ`). The fourteen vectors
+    are the reference tool''s file as this repository holds it. The file is byte-identical (SHA-256 `f736e12f…474c`,
+    compared) to the copy under `tests/fixtures/contracts/symbiote/` on `origin/feat/tatarusgate-architecture-v1`,
+    whose PROVENANCE.md says it came from Nexus-Symbiote at `76c28be`. The 27 descriptors are byte-identical
+    (SHA-256 `791cbabc…3580`, checked by a test) to PR 12''s file; their outcomes are recorded there and
+    were not re-derived from the reference release here. No test runs the reference tool.
+
+    '
 - requirement: MED-070
   covers: partial
   tests:
@@ -1199,6 +3263,188 @@ evidence:
   not_shown: 'That one digest serves both the pin and an AgentBOM: the AgentBOM compiler is not built.
     The match with the reference tool is a match with its vectors (byte-identical to the copy with a provenance
     note on the architecture branch, see MED-068), not with a run of the tool.
+
+    '
+- requirement: MED-166
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  shows: BudgetLedger::check_stream_usage returns StreamBudgetVerdict::Cut as soon as cumulative stream
+    usage crosses remaining budget.
+  not_shown: Live SSE/HTTP2 stream termination in a deployed enforcement point.
+- requirement: MED-167
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  shows: BudgetLedger::settle replaces reserved budget with exact settled usage at Gate 8.
+  not_shown: Live Token Service / Valkey settlement over network transport.
+- requirement: INS-003
+  covers: partial
+  tests:
+  - tatarus-inspection::property_invariants::inspection_action_restrict_is_monotonic_commutative_and_idempotent
+  - tatarus-inspection::adversarial_security::fast_path_is_strictly_restrict_only_and_detects_homoglyph_and_tag_smuggling
+  shows: '`InspectionAction::restrict` is verified across generated pairs to be monotonic, commutative
+    and idempotent (`Pass < TaintOnly < RequireApproval < Block`), so combining verdicts never weakens
+    an existing restriction. Applying a favourable cloud-guardrail `Pass` verdict to a locally blocked
+    `FastPathResult` leaves the action at `Block`.
+
+    '
+  not_shown: 'Integration inside a running Engine alongside Cedar policy evaluation: this crate holds
+    no Cedar evaluator and does not demonstrate that the Engine never converts an inspection pass into
+    a permit.
+
+    '
+- requirement: INS-039
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::zones::tests::block_attribution_defaults_to_zone3_on_alteration_or_unknown
+  - tatarus-inspection::property_invariants::block_tracker_and_arg_index_are_monotonic_toward_distrust
+  shows: '`BlockProvenanceTracker` records a keyed HMAC-SHA-256 digest of each normalised block alongside
+    its verified zone across turns, and re-recording the same block under another zone can only move its
+    recorded zone toward `Zone3`.
+
+    '
+  not_shown: 'Cross-node persistence in Valkey or the tree''s `txn` record: the tracker is an in-memory
+    per-tree structure with no backing store or network synchronisation.
+
+    '
+- requirement: INS-041
+  covers: partial
+  tests:
+  - tatarus-inspection::adversarial_security::zone_labels_in_content_are_ignored_and_tampered_blocks_drop_to_zone3
+  - tatarus-inspection::adversarial_security::unattributed_blocks_fail_closed_on_stateful_workloads_and_cap_at_zone2_on_mediated_ephemeral
+  shows: 'A block whose text is altered after recording, or whose digest was never recorded, is attributed
+    to `Zone3` by default. On `SingleUser` and `SharedMutable` workloads the fully-mediated exception
+    does not apply and unattributed blocks remain `Zone3`.
+
+    '
+  not_shown: 'Model-request message extraction in an HTTP proxy: tests pass raw strings directly to `BlockProvenanceTracker`.
+
+    '
+- requirement: INS-088
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::zones::tests::arg_zone_index_enforces_normalization_anti_laundering_and_forced_zone3
+  - tatarus-inspection::adversarial_security::arg_zones_blocks_laundering_via_short_values_padded_scalars_schema_literals_and_overflow
+  shows: '`ArgZoneIndex` hashes normalised identifiers with HMAC-SHA-256 (`tatarus_crypto::hmac_sha256_fields`)
+    and stores only 32-byte digests in its map, enforces the capacity ceiling by dropping overflowed new
+    entries to unmatched, and blocks trust inheritance for short values, low-entropy scalars and schema/prompt
+    literals.
+
+    '
+  not_shown: 'Persistence across nodes or automatic extraction of identifiers from arbitrary unstructured
+    tool outputs: callers supply extracted candidate values and their `ValueKind`.
+
+    '
+- requirement: INS-107
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::spotlight::tests::nested_and_split_marker_forgery_is_stripped_to_fixed_point
+  - tatarus-inspection::adversarial_security::spotlighting_strips_deeply_nested_and_cross_syntax_marker_forgeries
+  - tatarus-inspection::property_invariants::strip_marker_shapes_is_idempotent_and_leaves_no_sentinel_prefixes
+  shows: '`strip_marker_shapes` strips guillemet (`«TG:...»`), ASCII lookalike (`<<TG:...>>`) and datamark
+    (`^TG:...^`) sequences innermost-first to a fixed point, leaving no sentinel prefix in any generated
+    string and removing nested forgery payloads before `spotlight_block` wraps untrusted content.
+
+    '
+  not_shown: 'Model compliance with the spotlighting instruction or end-to-end prompt rewriting inside
+    a live gateway proxy.
+
+    '
+- requirement: INS-124
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::fast_path::tests::window_cache_hits_within_ttl_and_expires_after_15_minutes
+  - tatarus-inspection::adversarial_security::window_cache_isolates_tenants_policy_digests_pins_and_zones
+  shows: '`WindowCache` keys each entry by tenant, policy bundle digest, pinned detector digest, data
+    zone and SHA-256 of the normalised window; changing any one of those five components causes a cache
+    miss, and entries expire after the 15-minute TTL on the supplied `Clock`.
+
+    '
+  not_shown: 'A shared distributed cache service (Valkey) or GPU classifier invocation behind the cache:
+    tests exercise the in-memory `WindowCache` and local linear-time scanners.
+
+    '
+- requirement: INS-134
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::router::tests::fast_only_is_forbidden_on_code_execution_and_financial_routes
+  shows: '`RouteInspectionConfig::new` rejects `RouterMode::FastOnly` with `RouterError::FastOnlyForbidden`
+    whenever the route carries `ActionClass::CodeExecution` or `ActionClass::FinancialTransaction`.
+
+    '
+  not_shown: 'Nothing on the crate contract itself; configuration-file loading and Kubernetes CRD validation
+    live in other components.
+
+    '
+- requirement: INS-153
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::router::tests::distinct_model_family_and_multimodal_rules_fail_closed
+  - tatarus-inspection::adversarial_security::auditor_contract_rejects_malformed_json_same_family_and_ungrounded_partner_runs
+  shows: '`verify_distinct_model_family` rejects empty or matching model-family names (case- and whitespace-normalised)
+    with `RouterError::SameModelFamily` and accepts distinct families.
+
+    '
+  not_shown: 'Determining a model''s family from a provider''s Registry metadata or handling agents that
+    call several model families in one tree (`INS-Q18`).
+
+    '
+- requirement: INS-179
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::router::tests::pending_ticket_binds_exact_bytes_and_voids_on_retry_deny
+  - tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact
+  shows: '`PendingAuditTicket` stores the original canonical request bytes and their SHA-256 digest at
+    mint time; `redeem` takes no replacement body, returns the stored bytes verbatim once after `Aligned`
+    and a passing retry check, and permanently voids the ticket on a retry deny.
+
+    '
+  not_shown: 'HTTP retry handling in the gateway or persistence of pending tickets across process restarts.
+
+    '
+- requirement: INS-186
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::router::tests::high_impact_outage_routes_to_approval_or_503_and_never_passes_unaudited
+  - tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact
+  shows: 'For a high-impact call, `handle_deep_path_outage` returns `RequireApproval` only when an approver
+    is configured with queue capacity and returns `Block` with `Reason::DependencyUnavailable` (503) otherwise;
+    it never returns `Pass`.
+
+    '
+  not_shown: 'Actual deep-path RPC fault injection, `Retry-After` HTTP header emission or live Approval
+    Broker queue tracking.
+
+    '
+- requirement: INS-238
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::streaming::tests::hold_back_catches_secret_split_one_byte_at_a_time
+  - tatarus-inspection::property_invariants::stream_filter_preserves_clean_utf8_verbatim_across_arbitrary_chunk_boundaries
+  shows: '`StreamFilterConfig::default` sets `hold_back_bytes` to 512 bytes; `StreamFilter` holds back
+    up to that window on UTF-8 character boundaries, catches an AWS-format secret split one character
+    per chunk before any prefix byte leaves, and reproduces clean arbitrary UTF-8 verbatim across arbitrary
+    chunk splits.
+
+    '
+  not_shown: 'SSE/HTTP framing in a gateway proxy or scanning with GPU classifiers inside the hold-back
+    window.
+
+    '
+- requirement: INS-240
+  covers: partial
+  tests:
+  - tatarus-inspection::lib::streaming::tests::reference_style_markdown_link_split_across_chunks_is_caught
+  - tatarus-inspection::adversarial_security::streaming_blocks_userinfo_host_spoof_javascript_scheme_and_allows_split_permitted_host
+  shows: '`StreamFilterConfig::default` enables `link_tracking`; `StreamFilter` tracks Markdown inline
+    links/images, reference-style definitions (`[id]: url`) and HTML `href`/`src` attributes across chunk
+    boundaries, blocks disallowed hosts, userinfo host-spoofing and `javascript:` schemes, and allows
+    permitted hosts split mid-hostname across chunks.
+
+    '
+  not_shown: 'Full CommonMark/HTML5 parsing beyond the tracked link/attribute forms or protocol-level
+    stream reset frames on the wire.
 
     '
 - requirement: SUP-022
@@ -1220,6 +3466,13 @@ evidence:
     holds for different content only.
 
     '
+- requirement: SUP-056
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: Remote-server credentials are injected at egress strictly toward their PinnedOrigin, and cross-origin
+    redirects are refused.
+  not_shown: Live reverse proxy TLS transport and Registry origin sync.
 - requirement: SUP-108
   covers: partial
   tests:
@@ -1238,6 +3491,97 @@ evidence:
     a pin with an empty scheme name is refused is missing; the refusal shown is for two named schemes.
 
     '
+- requirement: REV-134
+  covers: partial
+  tests:
+  - tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user
+  - tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees
+  - tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token
+  - tatarus-idp-session::suite::signals::each_provider_kind_gets_its_rule
+  shows: 'As for IDN-143: a push writes the user, a poll that finds the session inactive ends its trees,
+    and with neither signal the expiry rule bounds renewals; each provider kind gets its rule.
+
+    '
+  not_shown: 'The termination test is not run three times against fixture providers over the network,
+    and no Token Service on main applies the rules.
+
+    '
+- requirement: REV-135
+  covers: partial
+  tests:
+  - tatarus-idp-events::suite::deliveries::an_es256_session_revocation_writes_the_user_in_the_issuers_tenant
+  - tatarus-idp-events::suite::deliveries::an_rs256_account_disablement_writes_the_user_of_the_other_tenant
+  - tatarus-idp-events::suite::deliveries::a_scim_deactivation_is_a_disablement
+  - tatarus-idp-events::suite::refusals::every_case_is_refused_for_its_reason_and_writes_nothing
+  - tatarus-idp-events::suite::isolation::an_issuer_cannot_name_users_of_another_tenants_identity_provider
+  - tatarus-idp-events::suite::isolation::the_tenant_comes_from_configuration_whatever_the_token_says
+  shows: 'As for IDN-145: signed session-revocation and user-deactivation events in the shapes of an Okta-like
+    ES256 issuer, an Entra-like RS256 issuer and a SCIM deactivation are accepted and write the user;
+    the same events with a signature that does not verify, from an unpinned key or under a header naming
+    another algorithm are refused and write nothing. The tenant of every entry is the one configuration
+    pins for the issuer, whatever tenant the token names, and an issuer cannot name users of another identity
+    provider.
+
+    '
+  not_shown: 'No recorded output of Entra ID, Okta or a SCIM server; the final texts of the event type
+    URIs and of RFC 9967''s subject format were not read (ADR 0023).
+
+    '
+- requirement: REV-136
+  covers: partial
+  tests:
+  - tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body
+  - tatarus-idp-events::suite::http::a_refused_event_is_400_with_the_rfc_8935_error_object
+  - tatarus-idp-events::suite::http::each_refusal_reports_its_rfc_8935_code
+  shows: 'As for IDN-146: a pushed security event token is acknowledged with 202 and no body once written,
+    and a token with a bad signature receives 400 with the RFC 8935 error object and revokes nothing.
+
+    '
+  not_shown: 'RFC 8935 was not re-read in this environment; no transmitter''s implementation was used.
+
+    '
+- requirement: REV-137
+  covers: partial
+  tests:
+  - tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user
+  - tatarus-idp-events::suite::http::an_accepted_event_is_202_with_no_body
+  - tatarus-idp-events::suite::replay_and_outages::a_list_that_cannot_write_gives_503_and_the_retry_is_processed
+  shows: 'A user entry is on the list when the endpoint answers: the Phase 0 journal is reopened from
+    disk after the 202 and holds the signed entry, and a gateway replica that applies it refuses the user''s
+    calls. A list that cannot write turns the answer into 503.
+
+    '
+  not_shown: 'Nothing is timed, so the in-cluster kill figure is not measured from this write; connected
+    gateways are represented by one replica in the same process, not by the push stream.
+
+    '
+- requirement: REV-138
+  covers: partial
+  tests:
+  - tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees
+  - tatarus-idp-session::suite::signals::idn_148_a_session_with_a_live_tree_is_checked_every_interval
+  - tatarus-idp-session::suite::journal::an_ended_session_leaves_one_durable_entry_per_tree_and_the_gateway_refuses_them
+  shows: 'With an introspection-only provider and three live trees, the checks run every 60 seconds; after
+    the provider revokes the session, the next scheduled check (and no other) finds it inactive and ends
+    all three trees. With the Phase 0 journal as the list, the ended trees are one signed transaction
+    entry each, owned by the provider''s name with the reason idp_session_inactive, and a gateway replica
+    refuses those trees and neither another tree nor the user.
+
+    '
+  not_shown: 'The Token Service''s log is not shown, and the checks are against a scripted provider.
+
+    '
+- requirement: REV-139
+  covers: partial
+  tests:
+  - tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token
+  shows: 'With neither signal and an access token that expires in 10 minutes, a renewal at 9 minutes is
+    allowed up to the token''s expiry and one at 11 minutes is refused.
+
+    '
+  not_shown: 'As for IDN-149, the ceiling is the library''s answer, not a refused request to a Token Service.
+
+    '
 - requirement: KEY-018
   covers: partial
   tests:
@@ -1254,6 +3598,145 @@ evidence:
     in, not one authenticated by mTLS.
 
     '
+- requirement: KEY-029
+  covers: partial
+  tests:
+  - tatarus-token::certified_keys::a_working_key_is_made_only_from_the_signers_own_certificate
+  - tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified
+  - tatarus-token::certified_keys::only_es256_token_signing_keys_certified_for_the_token_service_are_pinned
+  shows: 'A signing key for `sign` (a `WorkingKey`) is made only with a certificate for the signer''s
+    own key, issued by the issuer root of a software key store at the request of the Token Service (`issue_key_certificate`)
+    and checked against roots pinned by the digest of their file (`verify_key_certificate`). These are
+    refused (`SigningError::Certificate`): another replica''s certificate, a revocation-entry certificate
+    for the same key, a token-signing certificate naming another workload, and the replica''s own certificate
+    offered for another service. An Ed25519 key with its own token-signing certificate is refused as not
+    ES256. A verifier pins only token-signing certificates for the Token Service''s workload and ES256
+    keys. A certificate signed by the issuer root of another key manager verifies under no pinned root.
+
+    '
+  not_shown: 'That a replica obtains its certificate before its first mint: there is no replica, start-up
+    or key manager service, and `WorkingKey::certified` takes a certificate the caller already holds.
+    `sign` can still be given a key with no certificate (`WorkingKey::uncertified`, kept for the Phase
+    0 corpus and tests), and nothing here stops a service from doing that. A verifier that pins by certificate
+    refuses the tokens of such a key (`UnknownKey`). The key manager''s log is not built. Only a software
+    key store certifies here, so every certificate is evaluation custody, except where a test wraps the
+    store to report hardware.
+
+    '
+- requirement: KEY-030
+  covers: partial
+  tests:
+  - tatarus-token::certified_keys::a_key_kept_past_its_certificate_signs_nothing_a_reader_accepts
+  - tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified
+  - tatarus-token::certified_keys::the_next_key_can_be_pinned_before_it_starts
+  - tatarus-token::certified_keys::the_issuer_signs_exactly_what_its_readers_accept
+  - tatarus-token::lib::signed::tests::a_window_covers_tokens_from_its_first_second_to_its_last_millisecond
+  shows: 'Each replica in the tests is certified for twelve hours. A verifier that pinned a key by its
+    certificate accepts the last token the key may sign, whose `exp` is the certificate''s end, until
+    the millisecond before the end, and refuses it from the end on (`Expired`). After the end, a token
+    the key signs with a current `iat` is refused as outside the certificate (`KeyNotInForce`), and so
+    is one that straddles the end. A token backdated to lie inside the certificate has expired by then.
+    A token whose `iat` is before the certificate''s first second is refused, and the first token of that
+    second is accepted. `verify_key_certificate` accepts a certificate in its last millisecond and refuses
+    it from its end on, so an expired one is never pinned. A property test over windows that start and
+    end inside and on whole seconds checks `sign` and `verify` against a rule computed in the test.
+
+    '
+  not_shown: 'That twelve hours is the longest certificate a verifier accepts. That is the `max_lifetime`
+    check of `tatarus-trust`, not tested here; no test here offers a longer certificate. The verifier''s
+    clock is an argument, not an authenticated clock. The rule is checked on the token''s own `iat` and
+    `exp`: a token is refused once its key''s certificate has ended because its `exp` cannot be later
+    than the end and no token is current after its `exp`. The tests show that composition at a few instants;
+    they do not prove it.
+
+    '
+- requirement: KEY-039
+  covers: partial
+  tests:
+  - tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified
+  - tatarus-token::certified_keys::only_es256_token_signing_keys_certified_for_the_token_service_are_pinned
+  - tatarus-token::certified_keys::a_key_kept_past_its_certificate_signs_nothing_a_reader_accepts
+  - tatarus-token::certified_keys::the_next_key_can_be_pinned_before_it_starts
+  - tatarus-token::certified_keys::a_token_carries_the_weakest_custody_of_its_keys_chain
+  shows: 'For delegation tokens, the requirement''s verification as written. A verifier pins the Token
+    Service''s keys from certificates checked against roots pinned by the digest of their file. A token
+    from a key with a valid certificate from the pinned issuer root is accepted and names its key by the
+    key''s thumbprint. A token with a valid ES256 signature from a key with no certificate is refused
+    (`UnknownKey`). A certificate is refused from the moment it ends (it is accepted in its last millisecond),
+    and one signed by the issuer root of another key manager verifies under no pinned root (`CertificateError::Dsse`),
+    so neither key is ever pinned. A token from a key used after its certificate ended is refused. Only
+    a token-signing certificate for the Token Service''s workload and an ES256 key is pinned; a revocation-entry
+    certificate, one for another workload, an Ed25519 key, one key twice, no key and more than 64 keys
+    are refused. A token carries the weakest custody of its key''s chain, and a key pinned with no certificate
+    (`IssuerKeys::uncertified`) gives evaluation custody.
+
+    '
+  not_shown: 'That every verifier pins by certificate. `IssuerKeys::uncertified` still exists, for the
+    Phase 0 corpus and tests, and nothing refuses it yet: its tokens carry evaluation custody, and no
+    gate here refuses a route on that. No enforcement point, Engine, Envoy server or SDK reads tokens
+    through this crate yet. Revocation entries and freshness timestamps, which the statement also covers,
+    are not verified here. How a verifier gets the certificates, from the Token Service and again as replicas
+    rotate, is not built.
+
+    '
+- requirement: KEY-101
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
+  shows: BudgetLedger::apply_signed_consume accepts restrictive budget consumption records signed by any
+    enrolled node key.
+  not_shown: Multi-node Valkey replication and taint-raising state records.
+- requirement: KEY-102
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
+  shows: BudgetLedger::apply_signed_window_reset accepts permissive resets only when signed by the Token
+    Service authority key and rejects enrolled node keys.
+  not_shown: Opening clean trees and lifting holds in the live Token Service.
+- requirement: KEY-106
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
+  shows: An enrolled node audit key cannot sign a budget window reset for any identity.
+  not_shown: Taint clearing and hold lifting in the live distributed state store.
+- requirement: KEY-114
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::asymmetric_state_authority_prevents_compromised_node_from_resetting_budget
+  shows: Revoking a compromised node key rejects subsequent records from it while preserving previously
+    applied restrictive budget consumption.
+  not_shown: Cluster-wide node key revocation propagation.
+- requirement: KEY-120
+  covers: partial
+  tests:
+  - tatarus-token::certified_keys::the_service_never_signs_a_token_its_keys_certificate_does_not_cover
+  - tatarus-token::certified_keys::the_next_key_can_be_pinned_before_it_starts
+  - tatarus-token::certified_keys::the_issuer_signs_exactly_what_its_readers_accept
+  - tatarus-token::mint_transaction::certified::a_key_whose_certificate_ends_before_the_token_charges_nothing
+  - tatarus-token::mint_transaction::a_key_that_cannot_sign_charges_nothing
+  shows: '`sign` with a replica''s certified key refuses a token the certificate does not cover: one ending
+    a second after the certificate, one issued at its end, and one issued a second before it starts (`SigningError::KeyNotInForce`).
+    The refusal is classed as a dependency failure (`is_dependency_failure`), the class answered with
+    503. A request that no key could sign, a 61-second lifetime, is refused as out of bounds and is not
+    a dependency failure. After the current key''s certificate ends it signs nothing, and the next key,
+    already certified, does. Through `mint`, a replica whose certificate ends 30 seconds after the mint
+    is refused its 60-second token before the commit: the caller is told `dependency_unavailable`, a 503,
+    and the tree''s record, the lineage records and the mint log are unchanged. A signer that does not
+    answer is answered the same way.
+
+    '
+  not_shown: 'The HTTP response: there is no service, and the 503 is the class of the reason `mint` gives.
+    The key manager is not made unreachable: the certificate''s end is simply passed, and the signer that
+    does not answer is a test double. "No token is minted under an uncertified key" is not shown: `WorkingKey::uncertified`
+    signs with no certificate, for the Phase 0 corpus and tests.
+
+    '
+- requirement: OBS-008
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: Exactly one CredentialInjectionReceipt is written per outbound credential injection.
+  not_shown: Live WAL persistence and Audit Ledger countersigning.
 - requirement: OBS-037
   covers: partial
   tests:
@@ -1399,9 +3882,11 @@ evidence:
   tests:
   - tatarus-audit-ledger::merkle_rfc6962::rfc6962_domain_separation_defeats_inner_node_leaf_confusion_and_duplicate_leaf_collision
   - tatarus-audit-ledger::merkle_rfc6962::prop_rfc6962_inclusion_and_consistency_proofs_verify_and_reject_tampering
-  shows: "`MerkleTree` hashes leaves with `0x00` and inner nodes with `0x01` per RFC 6962 \xA72.1, produces\
-    \ a different root from an unprefixed tree, defeats 64-byte inner-node-as-leaf second-preimage forgery,\
-    \ and verifies inclusion and consistency proofs across generated tree sizes.\n"
+  shows: '`MerkleTree` hashes leaves with `0x00` and inner nodes with `0x01` per RFC 6962 §2.1, produces
+    a different root from an unprefixed tree, defeats 64-byte inner-node-as-leaf second-preimage forgery,
+    and verifies inclusion and consistency proofs across generated tree sizes.
+
+    '
   not_shown: 'External Certificate Transparency gossip auditor.
 
     '
@@ -1531,6 +4016,32 @@ evidence:
   not_shown: 'mTLS peer-identity enforcement at the network socket layer.
 
     '
+- requirement: OBS-126
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: EgressGateway strips all inbound baggage headers before forwarding requests to external destinations.
+  not_shown: Live HTTP proxy forwarding and OpenTelemetry collector verification.
+- requirement: OBS-161
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review
+  shows: PartitionModeController requires two distinct authorized PersonId signatures to declare partition
+    mode and rejects single or duplicate signers.
+  not_shown: Live multi-cluster operator workflow and hardware-backed approver authentication.
+- requirement: DEP-031
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  shows: BudgetLedger keys every identity counter by tenant_id so exhausting one tenant never reads, spends,
+    or affects another tenant.
+  not_shown: Per-tenant isolation across policies, caches, keys, vault entries, and audit partitions.
+- requirement: DEP-035
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::enforces_kills_ssrf_untrusted_pool_isolation_and_agentic_registration
+  shows: An egress point in EgressPool::UntrustedTier refuses requests targeting DestinationClass::InternalBackend.
+  not_shown: Kubernetes NetworkPolicy enforcement between trust-tier pods.
 - requirement: DEP-058
   covers: partial
   tests:
@@ -1561,6 +4072,21 @@ evidence:
   shows: StoreDeploymentConfig::validate refuses configurations where Valkey security and volatile endpoints
     point to the same instance.
   not_shown: Live cluster deployment verification of separate Valkey pods and network policies.
+- requirement: DEP-072
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
+  shows: GlobalRevocationTier commits signed revocation entries across a multi-region quorum as an authoritative
+    global copy.
+  not_shown: Live PostgreSQL cluster database and cross-region network replication.
+- requirement: DEP-074
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
+  - tatarus-revocation-global::property_invariants::losing_any_single_region_preserves_all_committed_kills
+  shows: Simulating whole-region loss preserves every globally committed revocation entry in surviving
+    regions and other clusters.
+  not_shown: Live multi-region cloud infrastructure failover drill.
 - requirement: DEP-076
   covers: partial
   tests:
@@ -1610,12 +4136,113 @@ evidence:
   shows: Hard high-impact limits are enforced atomically from the Token Service mint transaction totals
     across concurrent callers.
   not_shown: Live PostgreSQL row-level locking under multi-pod Token Service load.
+- requirement: DEP-120
+  covers: partial
+  tests:
+  - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
+  - tatarus-vault::property_invariants::deadline_is_strictly_250_ms
+  shows: '`VAULT_DEADLINE` is 250 ms; `VaultBroker::release_for_egress` accepts replies with `elapsed
+    <= 250 ms` (including 240 ms) and treats replies with `elapsed > 250 ms` (including 260 ms) as `VaultError::Timeout`
+    (HTTP 503).
+
+    '
+  not_shown: 'Measuring wall-clock network timeouts against a live delayed external vault server.
+
+    '
+- requirement: DEP-121
+  covers: partial
+  tests:
+  - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
+  - tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease
+  shows: 'When `ExternalVaultPort` is unavailable or misses its 250 ms deadline on a `ToolBackend` route,
+    `VaultBroker::release_for_egress` ALWAYS returns `ReleaseOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable`
+    and a non-zero `Retry-After` delay, never using a cached lease and releasing no credential.
+
+    '
+  not_shown: 'Stopping a live external vault server behind a running egress proxy.
+
+    '
+- requirement: DEP-122
+  covers: partial
+  tests:
+  - tatarus-vault::vault_broker_security::enforces_250ms_deadline_503_for_tools_and_single_60s_lease_for_model_routes
+  - tatarus-vault::property_invariants::model_lease_lasts_at_most_60_seconds_and_tool_routes_never_use_lease
+  shows: 'While the vault is unavailable, a `ModelProvider` route continues on its existing provider credential
+    lease (`served_from_model_lease: true`) for at most `MODEL_ROUTE_OUTAGE_LEASE` (60,000 ms), and strictly
+    returns HTTP 503 + `Retry-After` at 60,001 ms and afterwards (evicting the expired lease).
+
+    '
+  not_shown: 'Wall-clock lease expiry against a live LLM provider proxy.
+
+    '
+- requirement: DEP-126
+  covers: partial
+  tests:
+  - tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s
+  - tatarus-relationship::property_invariants::deadline_is_strictly_50_ms
+  shows: '`RELATIONSHIP_DEADLINE` is 50 ms; `RelationshipAdapter::evaluate` accepts replies with `elapsed
+    <= 50 ms` (including 45 ms and 50 ms) and treats any reply with `elapsed > 50 ms` (including 55 ms)
+    as `StoreError::Timeout` (HTTP 503).
+
+    '
+  not_shown: 'Measuring wall-clock network latency against a live delayed OpenFGA server.
+
+    '
+- requirement: DEP-127
+  covers: partial
+  tests:
+  - tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s
+  - tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds
+  shows: 'When `RelationshipStorePort` returns `Unavailable` or exceeds 50 ms on a write call (`Effect::Additive`
+    or `Effect::Destructive`) or an uncached/expired read-only call, `RelationshipAdapter::evaluate` returns
+    `RelationshipOutcome::Outage` with HTTP 503, `Reason::DependencyUnavailable` and a non-zero `Retry-After`
+    delay, never allowing the call.
+
+    '
+  not_shown: 'Stopping a live OpenFGA container and verifying the HTTP `Retry-After` header at the gateway
+    edge.
+
+    '
+- requirement: DEP-128
+  covers: partial
+  tests:
+  - tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s
+  - tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds
+  shows: 'After warming the cache for a `(subject, relation, record, task_id)` key and stopping the store,
+    `Effect::ReadOnly` succeeds from the cache (`served_from_cache: true`) while `Effect::Additive` and
+    `Effect::Destructive` for the exact same pair fail closed with 503.
+
+    '
+  not_shown: 'End-to-end Engine + OpenFGA process outage drill.
+
+    '
+- requirement: DEP-129
+  covers: partial
+  tests:
+  - tatarus-relationship::rebac_conformance::deadline_is_50ms_outage_returns_503_and_cache_serves_only_readonly_within_5s
+  - tatarus-relationship::property_invariants::cache_fallback_is_readonly_only_and_strictly_bounded_to_5_seconds
+  shows: '`RelationshipAdapter::new` clamps cache TTL to `MAX_CACHE_TTL` (5 seconds). Under outage, a
+    read-only call at age 5,000 ms succeeds from cache while one at age 5,001 ms fails closed with HTTP
+    503.
+
+    '
+  not_shown: 'Wall-clock expiration in a running Engine process.
+
+    '
 - requirement: DEP-153
   covers: partial
   tests:
   - tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases
   shows: VolatileReplayCache enforces the 10 ms Valkey deadline and fails closed to HTTP 503 when exceeded.
   not_shown: Live Valkey network timeout measurement.
+- requirement: DEP-154
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  - tatarus-engine::property_invariants::outage_per_node_shares_never_exceed_global_cap
+  shows: OutageShare computes integer floor per-node cap shares when Valkey is down so the sum across
+    all cluster nodes never exceeds the global cap.
+  not_shown: Live Valkey outage detection and multi-node cluster integration test.
 - requirement: DEP-165
   covers: partial
   tests:
@@ -1651,6 +4278,78 @@ evidence:
   shows: After ClusterDbState::PrimaryLost, governed mint writes fail closed with PrimaryLostStopped until
     restored.
   not_shown: Live gateway traffic stoppage and database backup restore.
+- requirement: DEP-206
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
+  shows: GlobalRevocationTier refuses construction with fewer than three distinct regions.
+  not_shown: Live three-region deployment topology check.
+- requirement: DEP-207
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
+  - tatarus-revocation-global::property_invariants::losing_any_single_region_preserves_all_committed_kills
+  shows: Losing any single region loses zero committed revocation entries and serves authoritative entries
+    immediately with no restore step.
+  not_shown: Live multi-region production failover measurement.
+- requirement: DEP-233
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
+  shows: A kill forwarded to the global tier survives loss of the originating region and syncs to other
+    clusters.
+  not_shown: Live multi-cluster network transport and persistent replica storage.
+- requirement: DEP-234
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
+  shows: A kill accepted while partitioned from the global tier returns KillPropagationStatus::LocalOnlyNotYetGlobal
+    to the operator at issue time.
+  not_shown: Operator CLI/console warning presentation and retry reconciliation.
+- requirement: DEP-246
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  shows: BudgetLedger enforces the default 200-call cap per delegation tree (Txn), refusing the 201st
+    call with TxnCallCapExhausted.
+  not_shown: Distributed call-count synchronization across multiple nodes.
+- requirement: DEP-268
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles
+  - tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling
+  shows: CrossClusterKillDrill evaluates per-cluster kill latency against the 5-second ceiling and fails
+    when any sample exceeds 5,000 ms.
+  not_shown: Measured network propagation across live multi-region clusters.
+- requirement: OPS-026
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
+  shows: ClusterRevocationNode::is_revoked continues returning true for revoked targets even when break_glass_bypass
+    is true.
+  not_shown: End-to-end break-glass policy evaluation across all gateway gates.
+- requirement: OPS-030
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::pinned_origin_credential_injection_emits_exactly_one_receipt_and_bypass_cannot_widen_origin
+  shows: Even with break_glass_bypass enabled, EgressGateway refuses releasing a credential outside its
+    PinnedOrigin.
+  not_shown: Live break-glass operator workflow and full cluster policy stack.
+- requirement: OPS-086
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles
+  - tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling
+  shows: CrossClusterKillDrill enforces the 60-second schedule, evicts samples older than 30 days, and
+    computes rolling p50/p95/p99 percentiles.
+  not_shown: Continuous scheduled execution against live remote clusters.
+- requirement: OPS-121
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review
+  shows: Every partition-mode activation records a PartitionReviewRecord that remains incomplete until
+    both incident commander and security sign off.
+  not_shown: External ticketing/audit workflow integration.
 - requirement: CMP-067
   covers: partial
   tests:
@@ -1696,6 +4395,92 @@ evidence:
     gateway.
 
     '
+- requirement: RMP-029
+  covers: partial
+  tests:
+  - tatarus-token::phase1_attack_suite::state_isolation
+  - tatarus-token::token_profile::every_mintable_token_round_trips
+  shows: 'Every exchanged delegation token cryptographically binds the caller''s attested `pod_uid` and
+    key confirmation (`cnf.x5t#S256`) inside the signed `at+jwt` claims, and the wire round-trip verifies
+    both claims.
+
+    '
+  not_shown: 'Live SPIRE pod-UID attestation and runtime mTLS peer extraction at an enforcement point
+    or network Token Service endpoint are not built in this crate.
+
+    '
+- requirement: RMP-031
+  covers: partial
+  tests:
+  - tatarus-token::exchange_rules::authority_only_narrows_along_any_chain
+  - tatarus-token::mint_transaction::a_mint_charges_the_tree_and_records_itself_before_its_token_leaves
+  - tatarus-token::running_totals::a_call_reserves_what_it_spends_under_every_running_total_before_its_token_leaves
+  - tatarus-token::certified_keys::a_token_verifies_only_under_a_key_the_pinned_issuer_root_certified
+  shows: 'The Token Service''s Phase 1 exchange rules, ES256 certified working-key signing and verification,
+    scope attenuation across lineages, hop/call budgets, atomic mint transactions, and cumulative running-total
+    reservations are verified at the library level.
+
+    '
+  not_shown: 'The networked Token Service HTTP/mTLS server, PostgreSQL/Valkey storage adapters, RS256
+    signing, approval-ticket binding at mint, and live IdP federation endpoints are separate.
+
+    '
+- requirement: RMP-032
+  covers: partial
+  tests:
+  - tatarus-federation::federation_matrix::six_cell_matrix_two_legged_and_three_legged_across_keycloak_entra_and_okta
+  shows: 'Every cell of the 6-cell Phase 1 matrix (`{TwoLegged, ThreeLegged}` x `{Keycloak, Entra, Okta}`)
+    verifies pinned ES256/EdDSA JWS assertions with strict `tatarus-canon` JSON parsing, enforces flow
+    discrimination (rejecting cross-flow replay between 2-legged and 3-legged credentials), and produces
+    tenant-bound `ExchangeBootstrap` outputs.
+
+    '
+  not_shown: 'Live OIDC network runs against deployed Keycloak, Microsoft Entra ID, and Okta tenants and
+    end-to-end Token Service delegation-token minting.
+
+    '
+- requirement: RMP-034
+  covers: partial
+  tests:
+  - tatarus-federation::federation_matrix::cloud_sts_adapters_bootstrap_exchange_and_reject_rogue_account_tenant_or_expired_credentials
+  shows: 'With each adapter enabled in `FederationRouter` (Entra ID, Okta/Ping, AWS STS, Google Cloud
+    STS), verified federated credentials bootstrap a tenant-scoped token exchange while rogue accounts,
+    wrong Entra tenants, sibling/traversal GCP workload pool prefixes, rogue signing keys, future `nbf`,
+    expired credentials, duplicate JSON claim keys, and cross-tenant requests fail closed.
+
+    '
+  not_shown: 'Live AWS STS SigV4 `GetCallerIdentity` / Google Cloud STS network calls and live Token Service
+    mint wiring.
+
+    '
+- requirement: RMP-035
+  covers: partial
+  tests:
+  - tatarus-dispatch-record::dispatch_record::high_impact_call_writes_quorum_intent_before_payload_and_outcome_after_with_clean_reconcile
+  - tatarus-dispatch-record::dispatch_record::wal_unavailable_refuses_with_503_record_unavailable_and_never_dispatches
+  - tatarus-dispatch-record::dispatch_record::wal_quorum_shortfall_refuses_dispatch_and_close_record_clears_minority_intent
+  - tatarus-dispatch-record::dispatch_record::wal_deadline_exceeded_refuses_before_dispatch
+  - tatarus-dispatch-record::dispatch_record::evaluation_key_custody_refuses_high_impact_intent_without_touching_wal
+  - tatarus-dispatch-record::dispatch_record::withheld_response_on_committed_action_records_both_committed_and_withheld
+  - tatarus-dispatch-record::dispatch_record::outcome_write_failure_surfaces_orphan_then_byte_identical_retry_clears_it_and_rejects_other_node
+  - tatarus-dispatch-record::dispatch_record::state_changing_or_high_impact_policy_skips_harmless_and_records_external_models
+  - tatarus-dispatch-record::mtls_quorum_e2e::real_mtls_wal_quorum_enforces_intent_before_dispatch_and_fails_closed_on_quorum_loss
+  shows: 'The dispatch boundary releases a `tatarus_pep::Forward` payload only after a signed `DispatchIntent`
+    (binding the forward''s operation ID, high-impact flag, and SHA-256 of the exact payload bytes) is
+    acknowledged by a Receipt WAL quorum, and records the matching `DispatchOutcome` afterwards (including
+    committed-and-withheld, not-sent, and unknown endings). Over three real loopback mTLS `tatarus-wal`
+    replicas on disk, an auditor reads the intent, mint, and outcome records back, verifies them under
+    pinned trust roots, and `tatarus_wal::reconcile()` reports zero findings. Stopping two of three replicas,
+    quorum shortfall, deadline expiry, evaluation key custody on high-impact calls, expired keys, or invalid
+    call deadlines refuse dispatch with a typed refusal (`503 record_unavailable`, `evaluation_key_custody`,
+    or `policy_error`) without releasing the payload; failed outcome writes surface as `IntentWithoutOutcome`
+    in reconciliation until a byte-identical retry on the same node succeeds.
+
+    '
+  not_shown: 'A deployed Phase 1 gateway process wiring `DispatchRecorder` into agentgateway or Envoy
+    live traffic, three-zone physical WAL deployment, or continuous production reconciliation.
+
+    '
 - requirement: RMP-036
   covers: partial
   tests:
@@ -1723,6 +4508,25 @@ evidence:
   shows: FencedTokenDatabase rejects writes from a partitioned-but-alive former primary after failover
     with zero lost or duplicated updates.
   not_shown: Live network-partitioned PostgreSQL primary fencing drill.
+- requirement: RMP-039
+  covers: partial
+  tests:
+  - tatarus-node-state::node_state_and_compromise::per_node_signed_state_verifies_under_own_key_and_fails_cross_node_and_tamper_checks
+  shows: Two distinct nodes hold distinct certified Ed25519 keys under pinned TrustRoots; TreeSecurityState
+    signed by Node A verifies under Node A's key/identity and fails under Node B's identity or with a
+    swapped chain, and Node A cannot sign state claiming Node B's identity.
+  not_shown: Live gateway deployment persisting signed node state across cluster replicas or KMS/HSM-backed
+    root custody.
+- requirement: RMP-040
+  covers: partial
+  tests:
+  - tatarus-node-state::node_state_and_compromise::authenticated_time_refuses_unauthenticated_and_skewed_sources_and_steps_down_freshness_ladder
+  shows: AuthenticatedTimeGuard refuses unauthenticated NTP samples and clock skew above 2 s, verifies
+    DSSE-signed FreshnessStatement envelopes under RootKeyClass::Freshness, fails closed on clock rollback,
+    and steps down the Freshness ladder (Fresh -> Warning -> Restricted -> SustainedPartition -> Contained)
+    when statements are withheld, stopping high-impact and destructive operations first.
+  not_shown: A live RFC 8915 NTS daemon on cluster hosts or continuous multi-node freshness measurement
+    in production.
 - requirement: RMP-041
   covers: partial
   tests:
@@ -1738,18 +4542,47 @@ evidence:
   shows: StoreDeploymentConfig::validate fails closed whenever any store reports encryption_at_rest or
     tls_in_transit disabled.
   not_shown: Live cloud KMS/volume encryption inspection across cluster storage classes.
+- requirement: RMP-045
+  covers: partial
+  tests:
+  - tatarus-token::phase1_attack_suite::confused_deputy
+  - tatarus-token::phase1_attack_suite::audience_replay
+  - tatarus-token::phase1_attack_suite::registration_spoofing
+  - tatarus-token::phase1_attack_suite::idp_termination
+  - tatarus-token::phase1_attack_suite::state_isolation
+  - tatarus-token::phase1_attack_suite::hop
+  shows: 'All six named Phase 1 exit identity and delegation attack tests (`confused_deputy`, `audience_replay`,
+    `registration_spoofing`, `idp_termination`, `state_isolation`, `hop`) execute and pass without skipping
+    against `tatarus-token`''s exchange and verification rules.
+
+    '
+  not_shown: 'End-to-end execution across live SPIRE, IdP, enforcement point, and networked Token Service
+    deployments is outside this library test suite.
+
+    '
+- requirement: RMP-046
+  covers: partial
+  tests:
+  - tatarus-node-state::node_state_and_compromise::compromised_node_key_revocation_rejects_old_state_resigns_active_trees_and_records_duration
+  shows: execute_compromise_resign_drill revokes a compromised node key in NodeKeyRevocationList, proves
+    all 25 pre-revocation tree states (and any newly forged state under the revoked key) are rejected
+    with KeyRevoked, re-signs all 25 active trees under a fresh certified node key at key_epoch + 1, verifies
+    all 25 under the replacement key, and records monotonic elapsed_micros in ResignDrillReport.
+  not_shown: A live Phase 1 production cluster compromise drill with published operational exit timings.
 - requirement: RMP-048
   covers: partial
   tests:
+  - tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny
   - tatarus-pap::advisor_and_properties::advisor_is_strictly_restrict_only_never_called_on_cedar_deny_and_enforces_deadlines
   - tatarus-pap::proofs_and_lint::team_confinement_rejects_foreign_principal_or_resource_with_engine_counterexample
-  shows: 'Platform floor forbids override team permits and advisor `allow`s, Cedar and compiled JSON team
-    rules take effect, and the restrict-only OPA advisor narrows Cedar decisions without minting permits.
+  shows: 'DecisionEngine enforces the platform floor over team permits, evaluates both Cedar and compiled
+    JSON team rules, composes the restrict-only advisor port, rejects mistyped arguments at Gate 4, and
+    denies on evaluation errors.
 
-    '
-  not_shown: 'Full network Engine daemon wiring Gates 4 to 8.
 
-    '
+    Platform floor forbids override team permits and advisor `allow`s, Cedar and compiled JSON team rules
+    take effect, and the restrict-only OPA advisor narrows Cedar decisions without minting permits.'
+  not_shown: Live external OPA sidecar transport and full deployed Engine service.
 - requirement: RMP-049
   covers: partial
   tests:
@@ -1763,6 +4596,35 @@ evidence:
   not_shown: 'Full SMT decision procedure over arbitrary non-linear expressions.
 
     '
+- requirement: RMP-050
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::decision_record_captures_every_high_impact_action_class
+  shows: DecisionEngine records every high-impact ActionClass (code_execution, financial_transaction,
+    production_filesystem, production_database, external_sink) on EngineDecisionRecord.
+  not_shown: Signed Receipt WAL serialization of the decision record.
+- requirement: RMP-051
+  covers: partial
+  tests:
+  - tatarus-registry::suite::load::a_valid_file_signed_by_two_reviewers_loads
+  - tatarus-registry::suite::load::a_signer_without_the_registry_reviewer_role_does_not_count
+  - tatarus-registry::phase2_rmp051::remote_saas_mcp_admits_valid_entry_and_enforces_tier_zone_taint_and_pin_invariants
+  - tatarus-registry::phase2_rmp051::spire_registrations_carry_oci_image_digest_exclude_remote_and_block_lapsed_deployments
+  - tatarus-registry::phase2_rmp051::gradual_review_expiry_alerts_stages_immediate_quarantine_and_two_person_owner_renewal
+  shows: 'A Phase 2 Registry file carries `rfc8785-jcs-v2` tool pins verified on load, requires two distinct
+    `registry_reviewer` signatures, admits third-party MCP servers on the `remote_saas_mcp` track (pinned
+    HTTPS DNS origin, TLS SPKI or HTTPS OAuth issuer pin, Tier 2/3 only, Zone 3 only, tainted start, zero
+    SPIFFE identity), emits SPIRE workload registrations carrying `k8s:pod-image-digest:sha256:<hex>`
+    for workload entries while refusing entries lacking a digest and excluding remote entries, and implements
+    gradual review expiry (30/14/7/1-day owner alerts, deployment blocking on due date, write-approval
+    gate at +7 days, immediate quarantine for temporary exceptions and Tier 3, and owner + second-person
+    signed review renewals).
+
+    '
+  not_shown: 'Live SPIRE Server registration reconciliation in a Kubernetes cluster, egress TLS SPKI pinning
+    on a live connection, or human-approval ticket issuance in Phase 3a.
+
+    '
 - requirement: RMP-052
   covers: partial
   tests:
@@ -1773,6 +4635,130 @@ evidence:
 
     '
   not_shown: 'Cluster-wide controller distribution daemon.
+
+    '
+- requirement: RMP-053
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::identity_keyed_budgets_isolate_identities_and_tenants_settle_cut_streams_and_split_on_valkey_outage
+  shows: Exhausting one identity's budget refuses its next call with HTTP 429 while a second identity
+    on the same route still succeeds.
+  not_shown: Live distributed state store synchronization.
+- requirement: RMP-054
+  covers: partial
+  tests:
+  - tatarus-dataplane-diff::phase2_exit_gates::an_edge_user_without_an_inbound_bearer_still_requires_exchange
+  - tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence
+  shows: 'The in-process model reports a Gate 7 exchange for forwarded requests and detects a scripted
+    Envoy path that omits the exchange, including calls initiated by an edge user.
+
+    '
+  not_shown: 'Deployment of the external authorization and processing servers. Acceptance requires a request
+    through the tested Envoy listener and a backend observation of the exchanged credential and request
+    bytes.
+
+    '
+- requirement: RMP-055
+  covers: partial
+  tests:
+  - tatarus-egress::egress_security::partner_route_signs_outbound_and_verifies_inbound_with_anti_replay_and_tamper_rejection
+  - tatarus-egress::property_invariants::any_body_mutation_breaks_partner_message_verification
+  shows: Outbound partner routes emit verifiable Ed25519/ES256 message signatures and inbound verification
+    rejects missing, tampered, expired, untrusted-key, and replayed signatures.
+  not_shown: Live multi-cluster HTTP transport between two partner deployments.
+- requirement: RMP-056
+  covers: partial
+  tests:
+  - tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence
+  - tatarus-dataplane-diff::phase2_exit_gates::prop_differential_replay_catches_every_single_plane_mutation
+  shows: '`run_differential_replay` compares 16 scripted MCP, A2A and model scenarios in memory. One path
+    invokes `tatarus_pep::decide` and the other drives the shared PEP in Envoy filter order. The comparison
+    detects all four injected differences in the suite.
+
+    '
+  not_shown: 'Replay through the tested fork and plain Envoy image listeners, including independent observations
+    of the backend credential and bytes for each input.
+
+    '
+- requirement: RMP-058
+  covers: partial
+  tests:
+  - tatarus-vault::vault_broker_security::releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invalid_proofs
+  - tatarus-vault::vault_broker_security::agent_never_reads_third_party_credential_and_canary_is_scrubbed
+  - tatarus-vault::property_invariants::secret_ref_rejects_traversal_and_unsafe_paths
+  shows: 'Provides the external vault adapter port (`ExternalVaultPort`, `ExternalVaultKind`, path-traversal-safe
+    `VaultSecretRef`) and `VaultBroker` that attaches short-lived third-party credentials strictly at
+    the egress boundary while refusing direct agent reads and scrubbing echoed credentials.
+
+    '
+  not_shown: 'Concrete HTTP/TLS wire clients for HashiCorp Vault, AWS Secrets Manager and GCP Secret Manager.
+
+    '
+- requirement: RMP-059
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::requires_three_regions_survives_whole_region_loss_and_flags_local_only_kills
+  - tatarus-revocation-global::global_revocation_security::partition_mode_requires_two_distinct_signers_and_tracks_mandatory_review
+  shows: GlobalRevocationTier spreads signed kills across clusters and PartitionModeController governs
+    two-person entry into partition mode.
+  not_shown: Live multi-cluster Enterprise deployment and network transport.
+- requirement: RMP-062
+  covers: partial
+  tests:
+  - tatarus-engine::engine_conformance::cedar_policy_evaluation_latency_measured_for_phase_2_gate
+  shows: DecisionEngine instruments Cedar policy evaluation microseconds and enforces p50 < 100 us in
+    release builds on the reference policy bundle.
+  not_shown: Measurement on the dedicated reference rig hardware with the full production policy set.
+- requirement: RMP-063
+  covers: partial
+  tests:
+  - tatarus-dataplane-diff::phase2_exit_gates::changed_tool_definition_at_server_is_caught_on_list_and_call
+  shows: 'In process, against a two-reviewer-signed `Registry` pinning `issue_refund` and `get_invoice`
+    under `rfc8785-jcs-v2`, mutating `issue_refund`''s `description` at the server causes `mediate_tools_list`
+    (`Registry::check_tools_list` + `tatarus_mcp::filter_tools_list`) to flag `DriftedFromApprovedPin`
+    and hide `issue_refund` while still serving `get_invoice`, and causes `mediate_tool_call` to refuse
+    `issue_refund` with `Reason::ToolUnavailable` (`403`) at `Stage::Validate`.
+
+    '
+  not_shown: 'Requests through the deployed fork and plain Envoy listeners to a changed MCP tool server,
+    including backend confirmation that neither data plane dispatched a denied call.
+
+    '
+- requirement: RMP-064
+  covers: partial
+  tests:
+  - tatarus-dataplane-diff::phase2_exit_gates::differential_replay_across_fork_and_plain_envoy_passes_and_fails_on_injected_divergence
+  - tatarus-dataplane-diff::phase2_exit_gates::conformance_matrix_lists_only_data_planes_with_passing_rows
+  shows: '`evaluate_conformance_matrix` produces in-process model rows (`16/16` vectors) for both `SupportedDataPlane::AgentgatewayFork`
+    and `SupportedDataPlane::PlainEnvoy` (`SUPPORTED_DATA_PLANES`), and fails if the corpus is empty or
+    if any supported data plane lacks a passing row.
+
+    '
+  not_shown: 'Conformance rows for the deployed fork and plain Envoy images from requests through their
+    actual listeners and independently observed backend traffic.
+
+    '
+- requirement: RMP-065
+  covers: partial
+  tests:
+  - tatarus-revocation-global::global_revocation_security::cross_cluster_kill_drill_schedules_every_60s_and_reports_rolling_30d_percentiles
+  - tatarus-revocation-global::property_invariants::kill_drill_percentiles_are_monotonic_and_enforce_5s_ceiling
+  shows: CrossClusterKillDrill enforces the 5-second cross-cluster kill propagation gate across recorded
+    cluster samples.
+  not_shown: Measured propagation in the multi-cluster reference deployment.
+- requirement: RMP-066
+  covers: partial
+  tests:
+  - tatarus-dataplane-diff::phase2_exit_gates::phase2_cedar_scenarios_execute_and_pass_in_ci
+  shows: '`Verified CI` (`cargo test --workspace --locked` in `.github/workflows/verified-ci.yml`) runs
+    `run_phase2_cedar_scenarios` on every change across eight Cedar and JSON-compiled policy scenarios
+    (low-value allow + `Permit::covers` binding, platform floor override on evaluation key custody, JSON-compiled
+    `> $500` approval hold, verified approval assertion release, untrusted taint external-sink block,
+    unbundled namespace deny, foreign trust-domain deny, and type-error `PolicyError` deny), and all eight
+    pass.
+
+    '
+  not_shown: 'A passing run of the Cedar scenarios on the Phase 2 exit commit with the integrated Engine.
 
     '
 - requirement: RMP-161

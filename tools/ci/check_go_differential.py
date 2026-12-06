@@ -16,7 +16,7 @@ def main():
         if not manifest:
             continue
         graph = subprocess.check_output(
-            ["go", "list", "-mod=readonly", "-f", MAIN_DEPS, "./..."],
+            ["go", "list", "-buildvcs=false", "-mod=readonly", "-f", MAIN_DEPS, "./..."],
             cwd=(ROOT / manifest).parent, text=True)
         for line in graph.splitlines():
             if line.strip():
