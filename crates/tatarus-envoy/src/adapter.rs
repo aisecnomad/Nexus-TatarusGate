@@ -3,9 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use tatarus_core::{
-    OperationId, Reason, Refusal, Stage, Subject, TicketId, TraceId, UserHandle,
-};
+use tatarus_core::{OperationId, Refusal, Subject, TicketId, TraceId};
 
 use crate::error::ExtAuthzError;
 use crate::request::CheckRequest;
@@ -122,6 +120,7 @@ impl Default for ExtAuthzAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tatarus_core::{Reason, Stage, UserHandle};
 
     fn make_headers(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs

@@ -5,9 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use tatarus_core::{OperationId, Reason, Refusal, Stage, Subject, TicketId, TraceId};
+use tatarus_core::{OperationId, Refusal, Subject, TicketId, TraceId};
 
 use crate::headers;
 
@@ -181,7 +181,7 @@ fn refusal_body(refusal: &Refusal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tatarus_core::UserHandle;
+    use tatarus_core::{Reason, Stage, UserHandle};
 
     #[test]
     fn allow_response_has_trace_headers() {
