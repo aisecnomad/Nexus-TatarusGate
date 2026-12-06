@@ -20,6 +20,7 @@ shared contracts. The controller and Registry arrive in Phase 2.
 | `internal/dsse` | Verify-only DSSE v1 for Ed25519: distinct-signer counting, bounded envelopes, no zero-signer acceptance. |
 | `internal/receipts` | Shared runtime receipt schema, signature and chain verification, with key-ring and Merkle-root replay. |
 | `internal/receipt` | Single-key streaming interface for the shared verifier, with an optional trusted final head to detect suffix truncation. |
+| `pkg/reconcile` | Phase 2 off-path Go control-plane reconciler (stdlib-only, verify/reconcile-only, never signs): fail-closed Gateway API / Envoy route admission and xDS emission (`MODE-079..083`, `MODE-087`), monotonic two-reviewer Registry admission and drift quarantine (`RMP-051`), and staged policy canary rollback and Engine convergence tracking (`POL-135`, `POL-141`, `POL-142`). |
 
 For differential replay, `InventoryFingerprint` preserves the upstream digest of an explicit null description. Existing registration and drift checks call `HashToolDefinition`, which requires a string when a description is present. Both functions refuse unknown top-level fields. Raw JSON and typed numbers enforce the approved range before emitting canonical bytes. [Numeric decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7403249407) · [Descriptor decision](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7404179139)
 

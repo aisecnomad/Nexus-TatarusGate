@@ -46,11 +46,11 @@ components:
     note: >-
       Thresholds of distinct people exist in tatarus-trust. WebAuthn, tickets and the verifier do not.
   revocation:
-    level: primitives
-    crates: [tatarus-trust]
-    elsewhere:
-      - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-revocation] }
-    note: Rollback protection for signed state exists. The list, the heartbeat and the ladder do not.
+    level: library
+    crates: [tatarus-revocation, tatarus-revocation-state, tatarus-revocation-api]
+    note: >-
+      Signed journal, retained checkpoints, freshness ladder and an authenticated pull listener.
+      Deployment, continuous drill and global distribution need separate evidence.
   registry:
     level: library
     crates: [tatarus-registry]
@@ -102,7 +102,13 @@ components:
   relationship-store: { level: none }
   policy-advisor: { level: none }
   pap: { level: none }
-  controller: { level: none, note: "Held: a Go controller would be the Go side of the pending decision." }
+  controller:
+    level: none
+    note: >-
+      Go stdlib-only off-path control plane reconciler exists at controller/pkg/reconcile (ADR-M001:
+      fail-closed Envoy/Gateway API route admission, two-reviewer Registry admission & quarantine,
+      policy canary rollback & Engine convergence). Held at level: none in this Rust crate map
+      until coverage.py indexes Go packages alongside crates.
   sandbox: { level: none }
   shim: { level: none }
   hook-daemon: { level: none }
