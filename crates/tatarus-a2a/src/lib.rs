@@ -51,8 +51,9 @@
 //! same goes for `null`, an empty identifier, a part with two contents and a
 //! file with both `bytes` and `uri`. The cost is that a client that sends a
 //! member the specification does not give it is refused. `tests/
-//! differential.rs` compares what this crate and the reference
-//! implementation read from the same bodies.
+//! properties.rs` checks what this crate reads against what an independent
+//! JSON parser reads from the same bodies. The reference implementation
+//! itself has been read, not run: ADR 0026 says what that leaves open.
 //!
 //! # What a caller is never told
 //!
@@ -84,6 +85,7 @@
 //! # }
 //! ```
 
+mod card;
 mod directory;
 mod error;
 mod keys;
@@ -95,7 +97,12 @@ mod push;
 mod request;
 mod rewrite;
 mod version;
+mod webhook;
 
+pub use card::{
+    AgentCard, CARD_PATH, CardError, CardPin, DeclaredTypes, MAX_CARD_BYTES, Origin, PinnedKeys,
+    Signing, UndeclaredType,
+};
 pub use directory::{
     Authorised, DenialKind, Denied, Directory, DirectoryLimits, Entry, KillTarget,
     MAX_BACKEND_ID_BYTES, Owner, Placement, RegisterError,
@@ -108,3 +115,4 @@ pub use push::{PushRegistration, Secret, WebhookAuthentication};
 pub use request::{Request, classify};
 pub use rewrite::{Identifiers, RewriteError};
 pub use version::VERSION_HEADER;
+pub use webhook::{Delivery, PushPolicy, PushRefusal, WebhookRegistry};

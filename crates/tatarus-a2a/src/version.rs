@@ -12,8 +12,8 @@
 //! it more strictly than anything behind it: the value is exactly `1.0` or
 //! exactly `0.3`, there is at most one such header, and a method name of one
 //! form never travels under the header of the other. That the agent then
-//! reads the same request is a property of this check, tested in
-//! `tests/differential.rs` against the reference implementation.
+//! reads the same request is argued from the reference implementation's
+//! source and is not shown by running it (see ADR 0026).
 
 use http::HeaderMap;
 
