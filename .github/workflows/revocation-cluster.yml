@@ -1,0 +1,71 @@
+name: Kubernetes revocation drill
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/revocation-cluster.yml'
+      - 'Cargo.lock'
+      - 'crates/tatarus-net/**'
+      - 'crates/tatarus-revocation-api/**'
+      - 'crates/tatarus-revocation-state/**'
+      - 'crates/tatarusctl/**'
+      - 'examples/local_drill.py'
+      - 'examples/revocation_latency.py'
+      - 'examples/revocation-cluster/**'
+      - 'examples/upstream-cluster/cluster.yaml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/revocation-cluster.yml'
+      - 'Cargo.lock'
+      - 'crates/tatarus-net/**'
+      - 'crates/tatarus-revocation-api/**'
+      - 'crates/tatarus-revocation-state/**'
+      - 'crates/tatarusctl/**'
+      - 'examples/local_drill.py'
+      - 'examples/revocation_latency.py'
+      - 'examples/revocation-cluster/**'
+      - 'examples/upstream-cluster/cluster.yaml'
+permissions:
+  contents: read
+concurrency:
+  group: revocation-cluster-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  distributed:
+    name: Two Kubernetes workers verify a signed kill
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the locked CLI and disposable fixture generator
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          cargo +1.100.0 build --locked -p tatarusctl --bin tatarusctl --example revocation_fixture
+      - name: Download the pinned kind executable
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
+            --output "$RUNNER_TEMP/kind-linux-amd64" \
+            https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          chmod u+x "$RUNNER_TEMP/kind-linux-amd64"
+      - name: Verify deny after the durable commit on both workers
+        run: |
+          set -euo pipefail
+          bash examples/revocation-cluster/run.sh "$RUNNER_TEMP/kind-linux-amd64" \
+            "${CARGO_TARGET_DIR:-target}/debug/tatarusctl" \
+            "${CARGO_TARGET_DIR:-target}/debug/examples/revocation_fixture" \
+            | tee "$RUNNER_TEMP/revocation-cluster.json"
+      - name: Retain the cluster drill evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: revocation-cluster-drill
+          path: ${{ runner.temp }}/revocation-cluster.json
+          if-no-files-found: error
+          retention-days: 14
