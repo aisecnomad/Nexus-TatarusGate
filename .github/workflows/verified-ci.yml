@@ -328,8 +328,26 @@ jobs:
           done < <(find tests/fixtures/contracts -type f -name SHA256SUMS -print0)
           [ "$found" = 1 ] || echo "::notice::no SHA256SUMS manifest under tests/fixtures/contracts"
       - name: Replay the captured contracts
-        if: hashFiles('tests/check_contracts.py') != ''
-        run: python3 tests/check_contracts.py
+        run: python3 -I tests/check_contracts.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Check out the producer of the ShadowScan fixtures
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: aisecnomad/Nexus-ShadowScan
+          ref: cecf6775edf99b39a03ad60da7eb59be4fe35889
+          path: .ci/shadowscan
+          persist-credentials: false
+      - name: Regenerate the four local ShadowScan cases and consume the generated card
+        run: |
+          source_tree="$GITHUB_WORKSPACE/.ci/shadowscan"
+          peer="$RUNNER_TEMP/shadowscan-venv"
+          python -I -m venv "$peer"
+          "$peer/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: \
+            -r "$source_tree/requirements-build.lock" -r "$source_tree/requirements.lock"
+          "$peer/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"
+          "$peer/bin/python" -I tests/replay_shadowscan.py --source-commit "$(git -C "$source_tree" rev-parse HEAD)"
       # The canonical-JSON oracles (PR 15) replay tests/fixtures/contracts/jcs
       # in two languages; a disagreement between them fails this lane.
       - name: Canonical-JSON oracle (Python, standard library)
