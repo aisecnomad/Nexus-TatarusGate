@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 78 of 3,889 requirements have an entry (67 of 2,757 security-critical): 1 full and 77 partial, over 127 named tests.
+Branch `claude/confident-mayer-zdjd86`. 79 of 3,889 requirements have an entry (68 of 2,757 security-critical): 1 full and 78 partial, over 129 named tests.
 
 ## By section
 
@@ -38,7 +38,7 @@ Branch `claude/confident-mayer-zdjd86`. 78 of 3,889 requirements have an entry (
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
 | Compliance and certification posture | CMP | 121 | 0 | 1 |
-| Roadmap | RMP | 171 | 0 | 7 |
+| Roadmap | RMP | 171 | 0 | 8 |
 
 ## The entries
 
@@ -966,6 +966,18 @@ Partial; not security-critical; components at level library, primitives.
 
 Tests:
 - `tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases`
+
+### RMP-003: The Phase 0 foundations have no audit mode
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Even when signed by a valid `PlatformAdmin`, a Phase 0 revocation reader allowlist carrying any `audit`, `audit_mode`, `log_only`, `mode`, or `enforcement_mode` field is rejected by strict schema deserialization, and the revocation pull, kill, and stream schemas reject those keys as well. Companion Go control-plane (`controller/pkg/rollout`) and CI release-gate (`tools/ci/tests/test_phase0_no_audit_mode.py`) tests additionally verify that Phase 0 foundations are permanently pinned to `always_enforce` and that `release.lock` and `slsa-provenance.yml` carry no audit/log-only setting.
+
+**Does not show.** Inspection of a live deployed cluster configuration across every operational manifest, or a maintainer-finalized authoritative list of all Phase 0 foundation items (`RMP-Q2`).
+
+Tests:
+- `tatarus-revocation-api::no_audit_mode::signed_revocation_reader_policy_refuses_every_audit_or_log_only_key`
+- `tatarus-revocation-api::no_audit_mode::revocation_wire_and_kill_schemas_reject_audit_and_log_only_keys`
 
 ### RMP-015: Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill
 
