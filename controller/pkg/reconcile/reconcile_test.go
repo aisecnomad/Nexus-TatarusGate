@@ -84,6 +84,13 @@ func TestValidateAndEmitEnvoyRoute_FailClosedAdmission(t *testing.T) {
 		}, "MODE-079"},
 		{"missing_inbound_auth_strip", func(s *RouteSpec) { s.StripInboundAuthorization = false }, "MODE-087"},
 		{"path_traversal", func(s *RouteSpec) { s.PathPrefix = "/v1/../admin" }, "RMP-051"},
+		{"path_percent_encoding", func(s *RouteSpec) { s.PathPrefix = "/v1/%2e%2e/admin" }, "RMP-051"},
+		{"path_query", func(s *RouteSpec) { s.PathPrefix = "/v1/mcp?debug=1" }, "RMP-051"},
+		{"path_fragment", func(s *RouteSpec) { s.PathPrefix = "/v1/mcp#frag" }, "RMP-051"},
+		{"path_semicolon", func(s *RouteSpec) { s.PathPrefix = "/v1/mcp;matrix=1" }, "RMP-051"},
+		{"path_dot_segment", func(s *RouteSpec) { s.PathPrefix = "/v1/./admin" }, "RMP-051"},
+		{"path_trailing_dot", func(s *RouteSpec) { s.PathPrefix = "/v1/." }, "RMP-051"},
+		{"path_root_dot", func(s *RouteSpec) { s.PathPrefix = "/." }, "RMP-051"},
 		{"wildcard_host", func(s *RouteSpec) { s.Host = "*.corp.example" }, "RMP-051"},
 	}
 
@@ -104,6 +111,31 @@ func TestValidateAndEmitEnvoyRoute_FailClosedAdmission(t *testing.T) {
 			}
 			if !matched {
 				t.Fatalf("case %s: expected requirement %s in violations %v", tc.name, tc.wantReq, v)
+			}
+		})
+	}
+}
+
+func TestBufferedMessageTimeoutExceedsSelectedInspectionDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		inline bool
+		floor  uint64
+	}{
+		{"fast inspection", false, FastPathDeadlineMS},
+		{"fast and inline deep inspection", true, FastPathDeadlineMS + InlineDeepPathDeadlineMS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := validBufferedRoute("payments")
+			route.UseInlineDeepPath = tc.inline
+			active := map[string]bool{"payments": true}
+			route.MessageTimeoutMS = tc.floor
+			if emitted, violations := ValidateAndEmitEnvoyRoute(route, active); emitted != nil || len(violations) != 1 || violations[0].Requirement != "MODE-079" {
+				t.Fatalf("timeout equal to %d ms must fail MODE-079, got %v", tc.floor, violations)
+			}
+			route.MessageTimeoutMS++
+			if emitted, violations := ValidateAndEmitEnvoyRoute(route, active); emitted == nil || len(violations) != 0 {
+				t.Fatalf("timeout above %d ms must pass, got %v", tc.floor, violations)
 			}
 		})
 	}

@@ -16,6 +16,7 @@ name: Verified CI
 
 on:
   pull_request:
+  workflow_dispatch:
   push:
     branches: [main]
     tags: ['v*']
@@ -61,10 +62,12 @@ jobs:
       has_contracts: ${{ steps.lanes.outputs.has_contracts }}
       has_conformance: ${{ steps.lanes.outputs.has_conformance }}
       has_traceability: ${{ steps.lanes.outputs.has_traceability }}
+      fork_mode: ${{ steps.fork.outputs.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: No Cargo build output is tracked, at the root or in a nested workspace
         run: python3 tools/ci/check_tracked_output.py
       - id: lanes
@@ -83,6 +86,63 @@ jobs:
       - name: No lane that exists on the base is switched off by this change
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: python3 tools/ci/lanes_guard.py --base .ci/base --head .
+
+      - name: Select the fork source rehearsal
+        id: fork
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          paths=(.github/workflows/verified-ci.yml tools/ci/agentgateway tools/ci/agentgateway.lock tools/ci/read_lock.sh deny.toml)
+          mode=pinned
+          if [[ "$EVENT" == schedule ]]; then
+            mode=latest
+          elif [[ -d .ci/base/.git ]]; then
+            before_tree=$(git -C .ci/base ls-tree -r HEAD -- "${paths[@]}")
+          elif [[ "$EVENT" == push && "$GITHUB_REF" == refs/heads/main && "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BEFORE^{commit}"; then
+            before_tree=$(git ls-tree -r "$BEFORE" -- "${paths[@]}")
+          fi
+          if [[ -v before_tree ]]; then
+            head_tree=$(git ls-tree -r HEAD -- "${paths[@]}")
+            if [[ "$before_tree" == "$head_tree" ]]; then mode=skip; fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+  fork:
+    name: Upstream rebase, patch budget and compatibility
+    needs: inventory
+    if: needs.inventory.outputs.fork_mode != 'skip'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Replay the reviewed fork onto the upstream release
+        env:
+          MODE: ${{ needs.inventory.outputs.fork_mode }}
+        run: bash tools/ci/agentgateway/rehearse.sh "$RUNNER_TEMP/fork-source" "$MODE"
+      - name: Install the reviewed toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy --no-self-update
+      - name: Test the locked workspace
+        run: |
+          cd "$RUNNER_TEMP/fork-source"
+          env -u RUSTFLAGS -u NETWORK -u RUST_LOG -u LOG_FORMAT cargo +1.100.0 test --workspace --locked
+      - name: Lint the locked workspace
+        run: |
+          cd "$RUNNER_TEMP/fork-source"
+          env -u RUSTFLAGS cargo +1.100.0 clippy --workspace --locked -- -D warnings
+      - name: Check the binary candidate against the product licence policy
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          env -u RUSTFLAGS cargo +1.100.0 install --locked --version 0.22.3 cargo-deny
+          cd "$RUNNER_TEMP/fork-source"
+          test -f "$GITHUB_WORKSPACE/deny.toml"
+          cargo +1.100.0 deny --locked --config "$GITHUB_WORKSPACE/deny.toml" --manifest-path crates/agentgateway-app/Cargo.toml check licenses
 
   workflows:
     name: Workflow hygiene (pins, permissions, zizmor)
@@ -406,6 +466,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+          # No package-manager cache: a cache restored into a verifying job
+          # is an input that the lockfile does not pin.
+          package-manager-cache: false
       - name: Install from the lockfile when there is one
         # `npm ci` refuses to run without package-lock.json; a dependency-free
         # lane has nothing to install, and nothing to pin.
@@ -494,7 +557,7 @@ jobs:
   verified-ci:
     name: Verified CI
     if: always()
-    needs: [inventory, workflows, secrets, reference, rust, deny, msrv, controller, contracts, conformance, traceability]
+    needs: [inventory, workflows, secrets, reference, rust, deny, msrv, controller, contracts, conformance, traceability, fork]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
