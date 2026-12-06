@@ -14,6 +14,7 @@ from .protocol import Refusal, parse
 ISSUER = "https://issuer.tatarusgate.test"
 AUDIENCE = "https://gateway.tatarusgate.test/mcp/catalog"
 ACTOR = "spiffe://tatarusgate.test/ns/reference/sa/reader"
+SERVICE_SUBJECT = "spiffe://tatarusgate.test/ns/reference/sa/catalog-owner"
 CLIENT = "catalog-reader"
 POD = "reference-reader-1"
 LEAF_ISSUER = "https://exchange.tatarusgate.test"
@@ -33,6 +34,10 @@ def thumbprint(der):
 
 def is_canonical_txn(value: object) -> bool:
     return isinstance(value, str) and _TXN.fullmatch(value) is not None
+
+
+def is_reference_subject(value: object) -> bool:
+    return isinstance(value, str) and (value == SERVICE_SUBJECT or _USER_SUBJECT.fullmatch(value) is not None)
 
 
 def authenticate(authorization, der, issuer_key, *, leaf=False):
@@ -68,7 +73,7 @@ def authenticate(authorization, der, issuer_key, *, leaf=False):
             raise ValueError()
         if not 0 < claims["exp"] - claims["iat"] <= 60 or claims["hops_left"] != 0:
             raise ValueError()
-        if not _USER_SUBJECT.fullmatch(claims["sub"]):
+        if not is_reference_subject(claims["sub"]):
             raise ValueError()
         if not _JTI.fullmatch(claims["jti"]) or not is_canonical_txn(claims["txn"]):
             raise ValueError()

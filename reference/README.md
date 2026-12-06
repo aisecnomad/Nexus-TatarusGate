@@ -147,6 +147,18 @@ On a completed run, the JSON result gives the outcome, counts of allows, denials
 
 Verified CI runs both paths and independently authenticates the exports with the pinned Nexus-Symbiote verifier. Each path produces 10 stable receipts. The built-in denial and healthy promotion produce 15 and 13 canary receipts respectively. Both probes exercise permitted reads of the two public catalog entries. A team policy that grants excessive access can also pass these probes. Authorization testing for a wider catalog requires expected-denial cases for the protected operations. Fleet traffic sampling, availability budgets, rollout timing and independent signer custody require deployment evidence. [Policy rollout in the specification](../docs/spec/architecture.md#authorization-and-policy)
 
+## Run both Keycloak identity flows
+
+From `reference/`, use Python 3.12 with the reference requirements installed and Java 21 on `PATH` or in `JAVA_HOME`. Download the upstream archive. The harness checks its SHA-256 before extraction and starts a disposable HTTPS realm on loopback. [Keycloak 26.8.2 release](https://github.com/keycloak/keycloak/releases/tag/26.8.2)
+
+```sh
+.venv/bin/python -m tests.keycloak_flows /path/to/keycloak-26.8.2.tar.gz
+```
+
+The scheduled client signs a private-key JWT to obtain its client-credentials grant. The interactive client signs in a fixture user with an authorization code, a nonce and PKCE S256. Keycloak must refuse a mismatched PKCE verifier before the client redeems a fresh code. The fixture issuer verifies the access token's signature, issuer, audience, client, scope and enrolled subject. It maps the service account to the registered owner SPIFFE ID and the user to an opaque handle. It issues a certificate-bound catalog token with its lifetime capped by the upstream credential. The refresh token stays with the interactive client.
+
+Each flow reads the catalog through two TLS 1.3 mutual-authentication hops. The run verifies the eight signed receipts, the terminal digest, and the originating subject and actor on both mints and each allowed call. The same catalog rejects a raw provider token presented directly. The fixture issuer and private database run on one host. The production Token Service and the Entra and Okta cells of the Phase 1 acceptance matrix need their own deployment runs. [Phase 1 roadmap](../docs/roadmap.md#phase-1--identity-delegation-and-durable-evidence)
+
 ## Compare a signed policy against recorded traffic
 
 Start the reference gateway with `serve --record-policy-inputs` to opt into capture. Each final decision that reached Cedar adds its scope names and Cedar outcome to its signed local receipt. The existing opaque subject and workload identity supply the other decision inputs. The wire export keeps its existing fields. Scope names may reveal entitlements. Use the protected rig directory and apply the site's retention rules to its database and backups.
