@@ -79,9 +79,24 @@ private socket directory on durable storage. Increase the signed version
 and restart the authority to change its reader policy. Certificate rotation
 reloads the PEM files for the same SPIFFE identity.
 
+On SPIRE deployments, use this identity block with the workload's own
+registered SPIFFE ID. Mount the local agent socket in the authority or watcher.
+The process acquires its SVID before starting network distribution and follows
+rotations on that socket. The PEM block above is also used by the disposable
+rehearsal.
+
+```json
+{
+  "identity": {
+    "workload_api_socket": "/run/spire/agent.sock",
+    "spiffe_id": "spiffe://example.org/ns/gateway/sa/revocation"
+  }
+}
+```
+
 On the watcher use `--network-config FILE` in place of `--dir`. The file
 contains `host`, `port`, `authority` (the server's exact SPIFFE ID), and
-`identity` with the same three PEM path fields for the watcher's own SVID.
+`identity` for the watcher's own SVID.
 Pass both journal verification keys and the transaction selector as in the
 local drill. The watcher verifies the latest consistent push and pull heads
 independently. Keep any rollback checkpoint outside the authority journal.

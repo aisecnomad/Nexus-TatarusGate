@@ -178,3 +178,18 @@ These are readings of the table, not profiles. Nothing inside the hook was instr
 - Real dependencies. All seven stand-in answers together take about 0.05 µs here. A real revocation copy, limiter or token verifier adds its own time, and the adapter adds parsing, TLS and serialisation. The hook's share of a call then falls further.
 - The reference rig. This is a shared cloud container, slower and noisier than that rig will be.
 - A change to the crate. The two guard tests keep the calls of the table honest after a change, but they do not measure anything. Take the numbers again before the Phase 2 exit.
+
+## Phase 1 high-assurance exchange proof
+
+The specification counts one agent signature and one Token Service verification for a forwarded high-assurance exchange. On 6 December 2026 the public Rust APIs ran three times on the same logical CPU of a shared AMD EPYC 9V74 with a four-CPU quota. The build used Rust 1.100.0, the locked AWS-LC provider, release optimisation and thin LTO. Each run used 2,000 warmups and 20,000 measured exchanges. Times are wall-clock microseconds.
+
+| Operation | Run 1 p50 / p95 / p99 | Run 2 p50 / p95 / p99 | Run 3 p50 / p95 / p99 |
+| --- | ---: | ---: | ---: |
+| Agent prepares and signs | 21.44 / 40.26 / 96.22 | 21.50 / 39.95 / 101.34 | 21.83 / 38.33 / 91.13 |
+| Service verifies and consumes | 114.23 / 191.10 / 363.85 | 114.52 / 197.41 / 396.54 | 115.97 / 189.11 / 336.99 |
+
+Each side hashed a 2,048-byte body and the same 798-byte signed ES256 access-token fixture. The agent created a fresh nonce and signed with its P-256 SVID key. The service validated the certificate chain against its own trust bundle, matched actor and pod, verified the signature and all bound fields, and consumed the nonce in an in-process store. Parent-token signature verification occurred before timing. The production mint path, database commit, network, HSM and three-zone failover costs require separate measurements.
+
+```sh
+cargo test --release --locked -p tatarus-exchange-proof --test exchange -- --ignored --exact high_assurance_cost --nocapture
+```

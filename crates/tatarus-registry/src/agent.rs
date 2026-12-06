@@ -8,10 +8,12 @@ use tatarus_core::limits::delegation::{
     TAINT_WINDOW,
 };
 use tatarus_core::{
-    AutonomyLevel, BackendName, PersonId, ResourceUri, ScopeName, SpiffeId, TrustTier,
+    AutonomyLevel, BackendName, PersonId, ResourceUri, ScopeName, Sha256Digest, SpiffeId,
+    TrustTier, UnixMillis,
 };
 
 use crate::isolation::StateIsolation;
+use crate::review::{ReviewPolicy, ReviewStatus};
 
 /// The most an agent may ever hold at one backend: a typed grant of scopes.
 ///
@@ -44,6 +46,13 @@ pub struct AgentEntry {
     /// The person accountable for the agent. The owner may not approve its calls
     /// (Architecture specification, "Delegation", exchange rule 11).
     pub owner: PersonId,
+    /// Optional OCI container image SHA-256 digest bound into the agent's SPIRE
+    /// registration (`SUP-047`, `RMP-051`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<Sha256Digest>,
+    /// Optional review schedule governing gradual expiry (`MED-021..MED-027`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trust_tier: Option<TrustTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +90,8 @@ impl AgentEntry {
             spiffe_id,
             resource,
             owner,
+            image_digest: None,
+            review: None,
             trust_tier: None,
             autonomy_level: None,
             state_isolation: None,
@@ -91,6 +102,29 @@ impl AgentEntry {
             taint_window_secs: TAINT_WINDOW.as_secs(),
             grants: Vec::new(),
             may_delegate_to: Vec::new(),
+        }
+    }
+
+    /// Records the OCI image digest bound into SPIRE registration (`SUP-047`, `RMP-051`).
+    #[must_use]
+    pub const fn with_image_digest(mut self, digest: Sha256Digest) -> Self {
+        self.image_digest = Some(digest);
+        self
+    }
+
+    /// Records the review schedule (`MED-021..MED-027`).
+    #[must_use]
+    pub fn with_review(mut self, review: ReviewPolicy) -> Self {
+        self.review = Some(review);
+        self
+    }
+
+    /// Evaluates this agent's gradual review expiry stage at `now`.
+    #[must_use]
+    pub fn review_status(&self, now: UnixMillis) -> ReviewStatus {
+        match &self.review {
+            Some(policy) => policy.evaluate(self.trust_tier(), now),
+            None => ReviewStatus::Approved,
         }
     }
 
