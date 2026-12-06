@@ -11,9 +11,9 @@ use rustix::{io::Errno, process::geteuid};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tatarus_canon::{Limits, ParseAsError, parse_as};
 use tatarus_revocation_state::revocation::{
-    Authority, Head, Heartbeat, Kill, KillAcknowledgment, KillRequest, PullChallenge, Record,
-    unix_ms,
+    Authority, Head, Heartbeat, Kill, KillAcknowledgment, KillRequest, PullEnd, Record, unix_ms,
 };
+pub(crate) use tatarus_revocation_state::revocation::{PULL_PAGE_ENTRIES, PullRequest};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, watch};
@@ -23,7 +23,6 @@ const LIMIT: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 pub(crate) const PULL_TIMEOUT: Duration = Duration::from_secs(1);
-pub(crate) const PULL_PAGE_ENTRIES: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,13 +38,6 @@ impl From<&Head> for Subscribe {
             after_hash: head.hash.clone(),
         }
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PullRequest {
-    pub(crate) head: Head,
-    pub(crate) challenge: PullChallenge,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -333,38 +325,6 @@ async fn stream_entries(
     }
 }
 
-struct PullPage {
-    entries: Vec<Record<Kill>>,
-    end: Frame,
-}
-
-impl PullPage {
-    fn snapshot(state: &Authority, request: &PullRequest) -> Result<Self> {
-        let mut entries = Vec::new();
-        if !state.can_resume(&request.head) {
-            return Ok(Self {
-                entries,
-                end: Frame::Rejected,
-            });
-        }
-
-        let mut cursor = request.head.sequence;
-        while entries.len() < PULL_PAGE_ENTRIES {
-            let Some(entry) = state.entry_after(cursor)? else {
-                break;
-            };
-            entries.push(entry.clone());
-            cursor = entry.body.sequence;
-        }
-        let end = if state.entry_after(cursor)?.is_some() {
-            Frame::More
-        } else {
-            Frame::Heartbeat(state.pull_heartbeat(unix_ms()?, request.challenge)?)
-        };
-        Ok(Self { entries, end })
-    }
-}
-
 async fn serve_pull(stream: UnixStream, state: Arc<Mutex<Authority>>) -> Result<()> {
     let mut io = BufReader::new(stream);
     let request = read(&mut io).await?;
@@ -372,16 +332,23 @@ async fn serve_pull(stream: UnixStream, state: Arc<Mutex<Authority>>) -> Result<
         let state = state
             .lock()
             .map_err(|_| anyhow::anyhow!("authority state unavailable"))?;
-        PullPage::snapshot(&state, &request)
+        state.pull_page(&request)
     })
     .await??;
 
     // The snapshot is bounded and no journal lock is held during socket writes.
     timeout(PULL_TIMEOUT, async {
+        let Some(page) = page else {
+            return write(io.get_mut(), &Frame::Rejected).await;
+        };
         for entry in page.entries {
             write(io.get_mut(), &Frame::Entry(entry)).await?;
         }
-        write(io.get_mut(), &page.end).await
+        let end = match page.end {
+            PullEnd::More => Frame::More,
+            PullEnd::Heartbeat(heartbeat) => Frame::Heartbeat(heartbeat),
+        };
+        write(io.get_mut(), &end).await
     })
     .await
     .context("pull response write timed out")?
@@ -428,15 +395,14 @@ mod tests {
             })?;
         }
 
-        let first = PullPage::snapshot(
-            &authority,
-            &PullRequest {
+        let first = authority
+            .pull_page(&PullRequest {
                 head: Head::default(),
                 challenge: [1; 32],
-            },
-        )?;
+            })?
+            .context("expected the first pull page")?;
         assert_eq!(first.entries.len(), PULL_PAGE_ENTRIES);
-        assert!(matches!(first.end, Frame::More));
+        assert!(matches!(first.end, PullEnd::More));
         let last = first.entries.last().unwrap();
         let mut request = PullRequest {
             head: Head {
@@ -445,15 +411,15 @@ mod tests {
             },
             challenge: [2; 32],
         };
-        let second = PullPage::snapshot(&authority, &request)?;
+        let second = authority
+            .pull_page(&request)?
+            .context("expected the final pull page")?;
         assert_eq!(second.entries.len(), 1);
         assert_eq!(second.entries[0].body.sequence, last.body.sequence + 1);
-        assert!(matches!(second.end, Frame::Heartbeat(_)));
+        assert!(matches!(second.end, PullEnd::Heartbeat(_)));
 
         request.head.hash = Some("0".repeat(64));
-        let wrong = PullPage::snapshot(&authority, &request)?;
-        assert!(wrong.entries.is_empty());
-        assert!(matches!(wrong.end, Frame::Rejected));
+        assert!(authority.pull_page(&request)?.is_none());
         Ok(())
     }
 }
