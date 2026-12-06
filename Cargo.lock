@@ -798,6 +798,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -1925,6 +1926,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatarus-audit-ledger"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-trust",
+ "tatarus-wal",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "tatarus-canon"
 version = "0.1.0"
 dependencies = [
@@ -2098,6 +2115,27 @@ name = "tatarus-revocation"
 version = "0.1.0"
 
 [[package]]
+name = "tatarus-revocation-api"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "serde",
+ "tatarus-canon",
+ "tatarus-core",
+ "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-revocation-state",
+ "tatarus-trust",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "tatarus-revocation-state"
 version = "0.1.0"
 dependencies = [
@@ -2121,6 +2159,16 @@ dependencies = [
  "proptest",
  "serde_json",
  "tatarus-canon",
+ "tatarus-core",
+ "thiserror",
+]
+
+[[package]]
+name = "tatarus-state-store"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
  "tatarus-core",
  "thiserror",
 ]
@@ -2171,8 +2219,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tatarus-canon",
+ "tatarus-core",
  "tatarus-crypto",
+ "tatarus-devpki",
+ "tatarus-net",
+ "tatarus-revocation-api",
  "tatarus-revocation-state",
+ "tatarus-trust",
  "tempfile",
  "thiserror",
  "tokio",

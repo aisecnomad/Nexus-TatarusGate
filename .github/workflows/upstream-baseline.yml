@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Download the pinned release executables
+      - name: Download the pinned upstream and Collector releases
         run: |
           set -euo pipefail
           curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
@@ -35,12 +35,19 @@ jobs:
           curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
             --output "$RUNNER_TEMP/agentgateway-linux-amd64" \
             https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/agentgateway-linux-amd64
+          curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
+            --output "$RUNNER_TEMP/agentgateway-previous-linux-amd64" \
+            https://github.com/agentgateway/agentgateway/releases/download/v1.8.0/agentgateway-linux-amd64
+          curl --fail --silent --show-error --location --proto '=https' --max-time 90 \
+            --output "$RUNNER_TEMP/otelcol-linux-amd64.tar.gz" \
+            https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.166.0/otelcol_0.166.0_linux_amd64.tar.gz
           chmod u+x "$RUNNER_TEMP/kind-linux-amd64"
-      - name: Check runtime identity, authorization and network isolation
+      - name: Check runtime identity, authorization, tracing and canary rollback
         run: |
           set -euo pipefail
           bash examples/upstream-cluster/run.sh \
             "$RUNNER_TEMP/kind-linux-amd64" "$RUNNER_TEMP/agentgateway-linux-amd64" \
+            "$RUNNER_TEMP/otelcol-linux-amd64.tar.gz" "$RUNNER_TEMP/agentgateway-previous-linux-amd64" \
             | tee "$RUNNER_TEMP/upstream-baseline.json"
       - name: Retain the baseline evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

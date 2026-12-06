@@ -54,16 +54,12 @@ components:
       Thresholds of distinct people exist in tatarus-trust. WebAuthn, tickets and the verifier do not.
   revocation:
     level: library
-    crates: [tatarus-trust, tatarus-revocation, tatarus-revocation-state, tatarus-idp-events]
-    elsewhere:
-      - { branch: "claude/zealous-bardeen-biriqv", crates: [tatarus-revocation] }
+    crates: [tatarus-revocation, tatarus-revocation-state, tatarus-revocation-api, tatarus-idp-events]
     note: >-
-      Rollback protection for signed state (tatarus-trust); the freshness ladder (tatarus-revocation);
-      the Phase 0 file-backed list with signed entries, heartbeats and acknowledgments
-      (tatarus-revocation-state); and the identity-provider event receiver, which checks pushed
-      security event tokens against pinned issuers and writes user entries through a port
-      (tatarus-idp-events, ADR 0023). No service binary hosts them, the list is not the PostgreSQL
-      one, and there is no global tier.
+      Signed journal, retained checkpoints, freshness ladder, authenticated pull and push
+      (tatarus-revocation-api), and the identity-provider event receiver checking pushed security
+      event tokens against pinned issuers (tatarus-idp-events, ADR 0023). Deployment, continuous
+      drill and global distribution need separate evidence.
   registry:
     level: library
     crates: [tatarus-registry]
@@ -87,9 +83,14 @@ components:
       Framed log, signed statements, replica server, quorum client and reconciliation. Receipts as the
       specification defines them (two layers, chain) are on the other branch.
   audit-ledger:
-    level: primitives
-    crates: [tatarus-wal]
-    note: The write-ahead log is the substrate; the ledger itself is not built.
+    level: library
+    crates: [tatarus-audit-ledger, tatarus-wal, tatarus-trust, tatarus-crypto]
+    note: >-
+      SVID-attested Ed25519 node audit key enrolment, per-node RFC 8785 canonical receipt chains,
+      RFC 6962 Merkle trees (0x00/0x01 domain separation, inclusion and consistency proofs),
+      Key-Manager countersigned checkpoints with lag alerts, unflushed stream gap markers,
+      verified spool gap closure, evidence pack export, and three-way WAL/mint completeness
+      reconciliation. No network server or external database is built here.
   egress:
     level: primitives
     crates: [tatarus-core, tatarus-net]
@@ -106,7 +107,13 @@ components:
   relationship-store: { level: none }
   policy-advisor: { level: none }
   pap: { level: none }
-  controller: { level: none, note: "Held: a Go controller would be the Go side of the pending decision." }
+  controller:
+    level: none
+    note: >-
+      Go stdlib-only off-path control plane reconciler exists at controller/pkg/reconcile (ADR-M001:
+      fail-closed Envoy/Gateway API route admission, two-reviewer Registry admission & quarantine,
+      policy canary rollback & Engine convergence). Held at level: none in this Rust crate map
+      until coverage.py indexes Go packages alongside crates.
   sandbox: { level: none }
   shim: { level: none }
   hook-daemon: { level: none }
@@ -123,4 +130,14 @@ components:
   envoy-servers: { level: none }
   sdk: { level: none }
   behaviour-detector: { level: none }
-  state-store: { level: none }
+  state-store:
+    level: library
+    crates: [tatarus-state-store]
+    note: >-
+      Phase 1 state-store contracts: 3-zone PostgreSQL fenced-failover primary database with
+      monotonic fencing epochs, atomic mint transactions (high-impact running totals, single-use
+      approval consumption, monotonic taint watermarks), 50 ms deadline, live-tree replica reads
+      during failover, 60 s tree expiry on primary loss, day-0 encryption and Valkey security vs
+      volatile separation checks, fail-closed volatile replay cache with post-rebuild cutoff, and
+      single-record erasable subject-to-person directory. Live PostgreSQL/Valkey drivers and
+      Kubernetes deployment manifests are separate.

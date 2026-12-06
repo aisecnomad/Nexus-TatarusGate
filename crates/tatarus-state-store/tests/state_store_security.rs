@@ -1,0 +1,569 @@
+//! Phase 1 durable state-store conformance and adversarial security tests
+//! (`RMP-037`, `RMP-038`, `RMP-041`, `RMP-042`, `DEP-063`, `DEP-076`,
+//! `DEP-077`, `DEP-078`, `DEP-086`, `DEP-087`, `DEP-092`, `DEP-093`,
+//! `DEP-097`, `DEP-153`, `DEP-155`, `DEP-165`, `DEP-166`, `DEP-168`,
+//! `DEP-171`, `DEP-172`, `CMP-067`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use tatarus_core::{PersonId, Sha256Digest, Subject, TaintFlags, TicketId, Txn, UnixMillis};
+use tatarus_state_store::{
+    ErasableSubjectDirectory, FencedTokenDatabase, MintTransaction, PRIMARY_LOSS_TREE_SURVIVAL,
+    ReplayCacheError, StateStoreError, StoreDeploymentConfig, StoreEncryptionConfig, TopologyError,
+    TxnRecord, VolatileReplayCache,
+};
+
+const T0: UnixMillis = UnixMillis(1_800_000_000_000);
+
+fn valid_deployment() -> StoreDeploymentConfig {
+    StoreDeploymentConfig {
+        postgres: StoreEncryptionConfig {
+            store_name: "postgres-token-db".to_owned(),
+            endpoint: "pg.internal:5432".to_owned(),
+            encryption_at_rest: true,
+            tls_in_transit: true,
+        },
+        postgres_zones: vec![
+            "us-east-1a".to_owned(),
+            "us-east-1b".to_owned(),
+            "us-east-1c".to_owned(),
+        ],
+        valkey_security: StoreEncryptionConfig {
+            store_name: "valkey-security".to_owned(),
+            endpoint: "valkey-sec.internal:6379".to_owned(),
+            encryption_at_rest: true,
+            tls_in_transit: true,
+        },
+        valkey_volatile: StoreEncryptionConfig {
+            store_name: "valkey-volatile".to_owned(),
+            endpoint: "valkey-vol.internal:6379".to_owned(),
+            encryption_at_rest: true,
+            tls_in_transit: true,
+        },
+        object_lock_receipts: StoreEncryptionConfig {
+            store_name: "receipts-object-lock".to_owned(),
+            endpoint: "s3-lock.internal".to_owned(),
+            encryption_at_rest: true,
+            tls_in_transit: true,
+        },
+    }
+}
+
+#[test]
+fn enforces_three_zone_postgres_day_zero_encryption_and_valkey_separation() {
+    // Valid 3-zone fully encrypted config passes (`RMP-041`, `RMP-042`, `DEP-063`).
+    valid_deployment().validate().unwrap();
+
+    // Any store reporting encryption_at_rest = false fails (`RMP-042`).
+    let mut unenc = valid_deployment();
+    unenc.postgres.encryption_at_rest = false;
+    assert_eq!(
+        unenc.validate().unwrap_err(),
+        TopologyError::UnencryptedStore {
+            store: "postgres-token-db".to_owned()
+        }
+    );
+
+    // Any store reporting tls_in_transit = false fails (`RMP-042`).
+    let mut no_tls = valid_deployment();
+    no_tls.valkey_security.tls_in_transit = false;
+    assert_eq!(
+        no_tls.validate().unwrap_err(),
+        TopologyError::UnencryptedStore {
+            store: "valkey-security".to_owned()
+        }
+    );
+
+    // Fewer than 3 distinct PostgreSQL zones fails (`RMP-041`).
+    let mut two_zones = valid_deployment();
+    two_zones.postgres_zones = vec!["us-east-1a".to_owned(), "us-east-1b".to_owned()];
+    assert_eq!(
+        two_zones.validate().unwrap_err(),
+        TopologyError::InsufficientPostgresZones { found: 2 }
+    );
+
+    // Sharing Valkey instance between security state and volatile caches fails (`DEP-063`).
+    let mut shared_valkey = valid_deployment();
+    shared_valkey.valkey_volatile.endpoint = shared_valkey.valkey_security.endpoint.clone();
+    assert_eq!(
+        shared_valkey.validate().unwrap_err(),
+        TopologyError::SharedValkeyInstance
+    );
+}
+
+#[test]
+fn concurrent_spending_from_multiple_nodes_sums_atomically_and_refuses_over_limit() {
+    let (mut db, lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-1",
+    )
+    .unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000201").unwrap();
+    db.open_txn(
+        &lease,
+        TxnRecord {
+            txn: txn.clone(),
+            tenant_id: "tenant-a".to_owned(),
+            taint_watermark: TaintFlags::CLEAN,
+            remaining_calls: 200,
+            remaining_hops: 3,
+            created_at: T0,
+        },
+        Duration::from_millis(5),
+    )
+    .unwrap();
+
+    // Two concurrent nodes spend against a 1,000 hard limit (`RMP-037`, `DEP-097`, `DEP-155`).
+    let shared_db = Arc::new(Mutex::new(db));
+    let lease_a = lease.clone();
+    let lease_b = lease;
+    let txn_a = txn.clone();
+    let txn_b = txn;
+
+    let db1 = Arc::clone(&shared_db);
+    let h1 = thread::spawn(move || {
+        let mut accepted = 0_u64;
+        for _ in 0..8 {
+            let tx = MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn_a.clone(),
+                limit_bucket: "daily_wire".to_owned(),
+                spend_amount: 100,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            };
+            if db1
+                .lock()
+                .unwrap()
+                .commit_mint_tx(&lease_a, &tx, Duration::from_millis(8))
+                .is_ok()
+            {
+                accepted = accepted.saturating_add(100);
+            }
+        }
+        accepted
+    });
+
+    let db2 = Arc::clone(&shared_db);
+    let h2 = thread::spawn(move || {
+        let mut accepted = 0_u64;
+        for _ in 0..8 {
+            let tx = MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn_b.clone(),
+                limit_bucket: "daily_wire".to_owned(),
+                spend_amount: 100,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            };
+            if db2
+                .lock()
+                .unwrap()
+                .commit_mint_tx(&lease_b, &tx, Duration::from_millis(8))
+                .is_ok()
+            {
+                accepted = accepted.saturating_add(100);
+            }
+        }
+        accepted
+    });
+
+    let sum_a = h1.join().unwrap();
+    let sum_b = h2.join().unwrap();
+    let total_recorded = shared_db
+        .lock()
+        .unwrap()
+        .running_total("tenant-a", "daily_wire");
+
+    // Exact sum of both nodes == recorded total == hard limit (zero over-spend, zero lost updates).
+    assert_eq!(sum_a.saturating_add(sum_b), 1_000);
+    assert_eq!(total_recorded, 1_000);
+}
+
+#[test]
+fn fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines()
+{
+    let (mut db, old_lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000202").unwrap();
+    let ticket = TicketId::parse("apr-00000000-0000-4000-8000-000000000202").unwrap();
+
+    db.open_txn(
+        &old_lease,
+        TxnRecord {
+            txn: txn.clone(),
+            tenant_id: "tenant-a".to_owned(),
+            taint_watermark: TaintFlags::CLEAN,
+            remaining_calls: 200,
+            remaining_hops: 2,
+            created_at: T0,
+        },
+        Duration::from_millis(5),
+    )
+    .unwrap();
+
+    // 1. Atomic mint commits running total + consumed approval + raised taint together (`DEP-076`).
+    let receipt = db
+        .commit_mint_tx(
+            &old_lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 400,
+                hard_limit: 1_000,
+                consume_approval: Some(ticket.clone()),
+                raise_taint: TaintFlags {
+                    untrusted_content: true,
+                    sensitive_data: false,
+                },
+            },
+            Duration::from_millis(12),
+        )
+        .unwrap();
+    assert_eq!(receipt.new_running_total, 400);
+    assert_eq!(receipt.replicated_zones, 3);
+    assert!(db.is_approval_consumed(&ticket));
+
+    // Reusing the same approval ticket fails closed (`DEP-076`).
+    assert_eq!(
+        db.commit_mint_tx(
+            &old_lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 100,
+                hard_limit: 1_000,
+                consume_approval: Some(ticket.clone()),
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(10),
+        )
+        .unwrap_err(),
+        StateStoreError::ApprovalAlreadyConsumed
+    );
+
+    // Primary deadline > 50 ms is rejected (`DEP-165`).
+    assert_eq!(
+        db.commit_mint_tx(
+            &old_lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 100,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(55),
+        )
+        .unwrap_err(),
+        StateStoreError::DeadlineExceeded
+    );
+
+    // 2. Lose AZ-1 (where the primary lived) -> FailoverInProgress (`RMP-041`, `DEP-166`, `DEP-168`).
+    db.simulate_zone_loss("az-1").unwrap();
+    assert_eq!(db.online_zone_count(), 2);
+
+    // Live trees STILL read from surviving replica during failover (`DEP-166`, `DEP-087`).
+    let live = db.read_live_txn(&txn, T0).unwrap();
+    assert!(live.taint_watermark.untrusted_content);
+
+    // New trees and mints WAIT during failover (`DEP-168`).
+    assert_eq!(
+        db.commit_mint_tx(
+            &old_lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 50,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(5),
+        )
+        .unwrap_err(),
+        StateStoreError::FailoverWait
+    );
+
+    // 3. Complete fenced failover to AZ-2 -> epoch increments (`RMP-038`, `DEP-078`).
+    let new_lease = db.complete_failover("pg-primary-az2", "az-2").unwrap();
+    assert!(new_lease.epoch > old_lease.epoch);
+
+    // Partitioned-but-alive former primary attempts a write -> REJECTED (`RMP-038`, `DEP-078`)!
+    assert!(matches!(
+        db.commit_mint_tx(
+            &old_lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 50,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(5),
+        ),
+        Err(StateStoreError::FencedStalePrimary { .. })
+    ));
+
+    // Running total and consumed approval survived AZ-1 loss intact (`DEP-077`).
+    assert_eq!(db.running_total("tenant-a", "refunds"), 400);
+    assert!(db.is_approval_consumed(&ticket));
+
+    // New primary commits cleanly (`RMP-038`).
+    let r2 = db
+        .commit_mint_tx(
+            &new_lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 250,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(10),
+        )
+        .unwrap();
+    assert_eq!(r2.new_running_total, 650);
+
+    // 4. Whole-region primary loss: live trees survive <= 60 s and end after 60 s (`DEP-171`),
+    //    governed writes stop immediately (`DEP-172`).
+    let lost_at = T0.plus(Duration::from_secs(100));
+    db.simulate_primary_loss(lost_at);
+    assert!(
+        db.read_live_txn(&txn, lost_at.plus(PRIMARY_LOSS_TREE_SURVIVAL))
+            .is_ok()
+    );
+    assert_eq!(
+        db.read_live_txn(&txn, lost_at.plus(Duration::from_secs(61)))
+            .unwrap_err(),
+        StateStoreError::LiveTreeExpiredAfterPrimaryLoss
+    );
+    assert_eq!(
+        db.commit_mint_tx(
+            &new_lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn,
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 10,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(5),
+        )
+        .unwrap_err(),
+        StateStoreError::PrimaryLostStopped
+    );
+}
+
+#[test]
+fn volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases()
+ {
+    let mut cache = VolatileReplayCache::new(T0);
+    let d1 = Sha256Digest::from_bytes([0x11; 32]);
+    let d2 = Sha256Digest::from_bytes([0x22; 32]);
+
+    // Normal proof accepted once, replay rejected.
+    cache
+        .check_and_record(
+            d1,
+            T0.plus(Duration::from_secs(1)),
+            T0.plus(Duration::from_secs(60)),
+            Duration::from_millis(4),
+            T0.plus(Duration::from_secs(2)),
+        )
+        .unwrap();
+    assert_eq!(
+        cache.check_and_record(
+            d1,
+            T0.plus(Duration::from_secs(1)),
+            T0.plus(Duration::from_secs(60)),
+            Duration::from_millis(4),
+            T0.plus(Duration::from_secs(3)),
+        ),
+        Err(ReplayCacheError::ReplayDetected)
+    );
+
+    // > 10 ms deadline -> HTTP 503 (`DEP-153`, `DEP-092`).
+    let late = cache
+        .check_and_record(
+            d2,
+            T0.plus(Duration::from_secs(5)),
+            T0.plus(Duration::from_secs(60)),
+            Duration::from_millis(12),
+            T0.plus(Duration::from_secs(5)),
+        )
+        .unwrap_err();
+    assert_eq!(late.http_status(), 503);
+
+    // Unreachable replay cache -> HTTP 503 (`DEP-092`).
+    cache.set_reachable(false);
+    assert_eq!(
+        cache.check_and_record(
+            d2,
+            T0.plus(Duration::from_secs(5)),
+            T0.plus(Duration::from_secs(60)),
+            Duration::from_millis(2),
+            T0.plus(Duration::from_secs(5)),
+        ),
+        Err(ReplayCacheError::Unavailable503)
+    );
+
+    // Rebuild after failover at T0 + 10s -> proof created at T0 + 9s is REFUSED (`DEP-093`)!
+    let rebuild_ts = T0.plus(Duration::from_secs(10));
+    cache.rebuild_after_failover(rebuild_ts);
+    assert_eq!(
+        cache.check_and_record(
+            d1,
+            T0.plus(Duration::from_secs(9)),
+            T0.plus(Duration::from_secs(60)),
+            Duration::from_millis(2),
+            T0.plus(Duration::from_secs(11)),
+        ),
+        Err(ReplayCacheError::PredatesFailoverRebuild)
+    );
+    // Fresh proof created at or after rebuild succeeds.
+    cache
+        .check_and_record(
+            d2,
+            rebuild_ts,
+            T0.plus(Duration::from_secs(60)),
+            Duration::from_millis(2),
+            T0.plus(Duration::from_secs(11)),
+        )
+        .unwrap();
+
+    // Single-record erasable subject-to-person mapping (`CMP-067`).
+    let mut dir = ErasableSubjectDirectory::new();
+    let sub = Subject::parse("usr_0000000000000077").unwrap();
+    let person = PersonId::parse("person_erasure_test").unwrap();
+    dir.bind(sub.clone(), person.clone());
+    assert_eq!(dir.resolve(&sub), Some(&person));
+    assert!(dir.erase(&sub));
+    assert_eq!(dir.resolve(&sub), None);
+}
+
+#[test]
+fn cross_tenant_mint_mismatched_lease_and_recovered_zone_resync_fail_closed() {
+    let (mut db, lease) = FencedTokenDatabase::new(
+        ["az-1".to_owned(), "az-2".to_owned(), "az-3".to_owned()],
+        "pg-primary-az1",
+    )
+    .unwrap();
+    let txn_a = Txn::parse("del-00000000-0000-4000-8000-000000000701").unwrap();
+    let ticket = TicketId::parse("apr-00000000-0000-4000-8000-000000000701").unwrap();
+
+    db.open_txn(
+        &lease,
+        TxnRecord {
+            txn: txn_a.clone(),
+            tenant_id: "tenant-a".to_owned(),
+            taint_watermark: TaintFlags::CLEAN,
+            remaining_calls: 50,
+            remaining_hops: 2,
+            created_at: T0,
+        },
+        Duration::from_millis(4),
+    )
+    .unwrap();
+
+    // 1. Cross-tenant Txn confusion (`tenant-a` Txn used to charge `tenant-b`) MUST fail closed.
+    assert_eq!(
+        db.commit_mint_tx(
+            &lease,
+            &MintTransaction {
+                tenant_id: "tenant-b".to_owned(),
+                txn: txn_a.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 500,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(5),
+        ),
+        Err(StateStoreError::TenantMismatch)
+    );
+    assert_eq!(db.running_total("tenant-b", "refunds"), 0);
+
+    // 2. Forged future epoch or wrong-zone lease MUST fail closed.
+    let mut future_lease = lease.clone();
+    future_lease.epoch.0 = 99;
+    assert!(matches!(
+        db.commit_mint_tx(
+            &future_lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn_a.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 100,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(5),
+        ),
+        Err(StateStoreError::FencedStalePrimary { .. })
+    ));
+
+    let mut wrong_zone_lease = lease.clone();
+    wrong_zone_lease.zone = "az-2".to_owned();
+    assert!(matches!(
+        db.commit_mint_tx(
+            &wrong_zone_lease,
+            &MintTransaction {
+                tenant_id: "tenant-a".to_owned(),
+                txn: txn_a.clone(),
+                limit_bucket: "refunds".to_owned(),
+                spend_amount: 100,
+                hard_limit: 1_000,
+                consume_approval: None,
+                raise_taint: TaintFlags::CLEAN,
+            },
+            Duration::from_millis(5),
+        ),
+        Err(StateStoreError::FencedStalePrimary { .. })
+    ));
+
+    // 3. Losing az-1, failing over to az-2, committing state, and recovering az-1 never
+    //    re-exposes stale lower-named zone data.
+    db.simulate_zone_loss("az-1").unwrap();
+    let new_lease = db.complete_failover("pg-primary-az2", "az-2").unwrap();
+    db.commit_mint_tx(
+        &new_lease,
+        &MintTransaction {
+            tenant_id: "tenant-a".to_owned(),
+            txn: txn_a,
+            limit_bucket: "refunds".to_owned(),
+            spend_amount: 600,
+            hard_limit: 1_000,
+            consume_approval: Some(ticket.clone()),
+            raise_taint: TaintFlags::CLEAN,
+        },
+        Duration::from_millis(5),
+    )
+    .unwrap();
+
+    db.recover_zone("az-1").unwrap();
+    assert_eq!(db.running_total("tenant-a", "refunds"), 600);
+    assert!(db.is_approval_consumed(&ticket));
+}

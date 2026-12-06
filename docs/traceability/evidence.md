@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `claude/confident-mayer-zdjd86`. 58 of 3,889 requirements have an entry (52 of 2,757 security-critical): 1 full and 57 partial, over 213 named tests.
+Branch `claude/confident-mayer-zdjd86`. 103 of 3,889 requirements have an entry (92 of 2,757 security-critical): 1 full and 102 partial, over 230 named tests.
 
 ## By section
 
@@ -33,12 +33,12 @@ Branch `claude/confident-mayer-zdjd86`. 58 of 3,889 requirements have an entry (
 | Revocation and kill switch | REV | 151 | 0 | 6 |
 | Key management | KEY | 146 | 0 | 1 |
 | Threat model | THR | 218 | 0 | 0 |
-| Observability and audit | OBS | 171 | 0 | 0 |
-| Deployment, availability and performance | DEP | 310 | 0 | 1 |
+| Observability and audit | OBS | 171 | 0 | 24 |
+| Deployment, availability and performance | DEP | 310 | 0 | 15 |
 | Operations | OPS | 122 | 0 | 0 |
 | Build and release integrity | REL | 99 | 0 | 0 |
-| Compliance and certification posture | CMP | 121 | 0 | 0 |
-| Roadmap | RMP | 171 | 0 | 1 |
+| Compliance and certification posture | CMP | 121 | 0 | 1 |
+| Roadmap | RMP | 171 | 0 | 7 |
 
 ## The entries
 
@@ -185,7 +185,7 @@ Tests:
 
 ### LIFE-031: Gate 3 reserves budget for the call
 
-Partial; security-critical; components at level none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** A call goes on only after admission has answered `Admitted` with a reservation: every other answer (a rate limit, a call cap, a budget, an overload, or a port that is down, late or unreadable) refuses the call at gate 3 with the budget untouched. Once a reservation is held, every later way for the call to stop hands it back to be released: a route rule that fails or an evaluator that is down, an Engine refusal or failure, and a pause for approval; a call given up before dispatch returns it, from the step after admission and from the step after the route rules. Over 20,000 generated combinations, a refused call carries a release of the reservation exactly when one had been made and leaves the budget untouched otherwise. At gate 8 a response that is delivered, and one that the Engine withholds, hand back the reservation to be settled.
 
@@ -455,7 +455,7 @@ Tests:
 
 ### IDN-043: The edge checks DPoP proofs against a replay cache
 
-Partial; security-critical; components at level none, primitives.
+Partial; security-critical; components at level library, primitives.
 
 **Shows.** The identical proof sent again is refused with 401, through the end of its 60 s window; past it, its age refuses it first. Over random orders of up to five uses within the window, a proof is admitted exactly once. After a rebuild, a proof the lost cache could have accepted, even one dated ahead, is refused. One key cannot take more than its share of the cache (429 beyond it) while other keys are admitted. A cache that cannot answer, or is full of live proofs, gets 503 with Retry-After and admits nothing; a full cache sweeps at most once a second. A request refused for any other reason leaves the cache and the session store empty.
 
@@ -895,6 +895,273 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-crypto::lib::keymanager::tests::each_key_is_usable_by_exactly_its_own_workload`
 
+### OBS-037: Each receipt has a sequence number
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** A chain of 1,000 receipts on one node verifies with strictly increasing sequence numbers `1..=1000` and no repeats; attempting to skip a sequence number (`1002` after `1000`) fails with `InvalidSequence`.
+
+**Does not show.** Network stream transport from a live gateway process.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-038: Each receipt carries the hash of the previous receipt
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Every receipt after `seq == 1` carries `prev_receipt_hash` equal to `SHA-256` of the preceding receipt's canonical DSSE payload, and altering `prev_receipt_hash` fails with `BrokenHashChain`.
+
+**Does not show.** Disk corruption recovery in a deployed ledger database.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-039: Each receipt carries its own hash over canonical JSON (RFC 8785)
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** `ReceiptBody::canonical_hash` computes `SHA-256` over RFC 8785 canonical JSON, producing identical hashes across pretty-printed / whitespace-altered representations and failing verification on field tampering.
+
+**Does not show.** Cross-language canonicaliser comparison in this test file (covered separately by `tatarus-canon`).
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-051: A node killed mid-call leaves no mint that reconciliation cannot explain
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** When a node crashes mid-call after writing `DispatchIntent` and `MintRecord` without a `DispatchOutcome`, `reconcile_ledger_and_wal` joins the mint to the intent on `operation_id`, reporting `IntentWithoutOutcome` and zero unexplained tokens.
+
+**Does not show.** OS-level `SIGKILL` injection against a multi-process cluster.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-065: An unflushed stream end makes the ledger mark the node's chain as a gap
+
+Partial; security-critical; components at level library.
+
+**Shows.** `AuditLedger::mark_unflushed_disconnect` marks an open `ChainGap` on `node_a` at `after_seq: 2` when its stream ends before flushing spooled receipts `3` and `4`.
+
+**Does not show.** TCP/mTLS connection EOF handling in a network server.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery`
+
+### OBS-066: The evidence pack lists every gap in a node's chain
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `AuditLedger::export_evidence_pack` includes the open `ChainGap` naming `node_a` and `after_seq: 2`.
+
+**Does not show.** `tatarusctl evidence export` CLI archive packaging.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery`
+
+### OBS-067: Recovered receipts close a gap only if they verify against the chain and checkpoints
+
+Partial; security-critical; components at level library.
+
+**Shows.** `recover_spool_gap` refuses spool receipts signed by another key or re-signed with altered fields that disagree with checkpoint `tree_size = 4` (leaving the gap `Open`), and closes the gap once genuine spool receipts matching both the hash chain and checkpoint root are supplied.
+
+**Does not show.** On-disk spool reader shipping recovered segments over mTLS.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::stream_flush_gap_marking_evidence_pack_and_verified_spool_recovery`
+
+### OBS-068: Each node signs its own receipt chain
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Enrolled nodes across distinct workloads (`gateway-a` vs `gateway-b`) and multiple pod replicas sharing one service-account `SpiffeId` (`pod-101` vs `pod-102`) maintain isolated Ed25519 receipt and checkpoint streams, preserve historical rotated keys per `(SpiffeId, PodUid)`, and reject cross-node and cross-replica forgery.
+
+**Does not show.** Deployed multi-node gateway pods.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+- `tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations`
+
+### OBS-069: An enforcement point enrols an Ed25519 audit key at start-up
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `sign_enrolment_request` and `enrol_node_audit_key` require `SignatureAlgorithm::Ed25519` for node audit keys, rejecting `Es256`, and verify the node's first receipt against the enrolled Ed25519 key.
+
+**Does not show.** Automatic start-up hook inside the gateway binary.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_survives_svid_rotation`
+
+### OBS-070: The enrolment of the audit key is attested by the enforcement point's SVID
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `enrol_node_audit_key` requires a valid `VerifiedSvidAttestation` with dual proof-of-possession, refusing `None`, an expired SVID, or another workload's SVID.
+
+**Does not show.** Live TLS peer certificate extraction from `tatarus-net` at an HTTP endpoint.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_survives_svid_rotation`
+
+### OBS-071: The SVID key is not used to sign receipts
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Enrolling the SVID public key itself as the node audit key is refused (`SvidKeyReusedAsAuditKey`), and receipts signed with the enrolled Ed25519 audit key still verify 48 hours later after both the 1-hour SVID and 12-hour enrolment-signing key have expired.
+
+**Does not show.** Live SPIRE agent SVID rotation daemon.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::enrolment_requires_valid_svid_rejects_non_ed25519_and_svid_key_reuse_and_survives_svid_rotation`
+
+### OBS-072: The node signs a Merkle checkpoint over its chain every 10 seconds
+
+Partial; security-critical; components at level primitives.
+
+**Shows.** Node-signed Merkle checkpoints (`CHECKPOINT_INTERVAL = 10 s`) verify against the node's enrolled Ed25519 key and match the RFC 6962 Merkle root of the chain prefix.
+
+**Does not show.** Real-time 10-second background ticker task on a running node.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-073: Merkle checkpoints use separate prefixes for leaves and inner nodes, as RFC 6962 prescribes
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `MerkleTree` hashes leaves with `0x00` and inner nodes with `0x01` per RFC 6962 §2.1, produces a different root from an unprefixed tree, defeats 64-byte inner-node-as-leaf second-preimage forgery, and verifies inclusion and consistency proofs across generated tree sizes.
+
+**Does not show.** External Certificate Transparency gossip auditor.
+
+Tests:
+- `tatarus-audit-ledger::merkle_rfc6962::rfc6962_domain_separation_defeats_inner_node_leaf_confusion_and_duplicate_leaf_collision`
+- `tatarus-audit-ledger::merkle_rfc6962::prop_rfc6962_inclusion_and_consistency_proofs_verify_and_reject_tampering`
+
+### OBS-074: The Audit Ledger verifies each node's chain
+
+Partial; security-critical; components at level library.
+
+**Shows.** `AuditLedger` accepts an intact 1,000-receipt chain and rejects sequence gaps, broken `prev_receipt_hash` links, tampered payloads, and unenrolled/cross-node keys with diagnostics naming the node and sequence.
+
+**Does not show.** Persistent SQL/log storage backend beneath `AuditLedger`.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-075: The Audit Ledger countersigns checkpoints with a key held in the key manager
+
+Partial; security-critical; components at level library.
+
+**Shows.** `AuditLedger::submit_checkpoint` countersigns verified checkpoints via `KeyManager` (`RootKeyClass::LedgerCheckpoint`), refuses unauthorized workload identities (`AccessDenied`), queues `PendingCountersignature` during transient `KeyManagerError::Unavailable`, and countersigns queued checkpoints when the Key Manager recovers.
+
+**Does not show.** Cloud KMS / PKCS#11 HSM hardware backend behind `KeyManager`.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-076: The ledger reconciles receipts against the Token Service's mint log
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** `reconcile_ledger_and_wal` passes when receipts and `MintRecord`s agree and reports both a removed receipt (`RequestWithoutReceipt`) and an unrequested mint (`TokenWithoutMatchingRequest`).
+
+**Does not show.** Scheduled background reconciliation worker polling live stores.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-077: The ledger reconciles receipts against dispatch intents, joined on the operation ID
+
+Partial; security-critical; components at level library.
+
+**Shows.** `reconcile_ledger_and_wal` joins Audit Ledger receipts and Receipt WAL `DispatchIntent`s on `OperationId`, flagging missing receipts and orphan intents/outcomes.
+
+**Does not show.** Live cross-replica WAL streaming into the reconciler.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-078: A token with no matching request raises an alert
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Both a dispatch `MintRecord` with no matching `DispatchIntent` and a non-dispatch `MintRecord` with no matching receipt `jti` raise `AuditAlertKind::TokenWithoutMatchingRequest`.
+
+**Does not show.** External paging/SIEM webhook delivery.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-079: A request with no receipt raises an alert
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** Removing the receipt for a committed operation attested by `DispatchIntent` + `MintRecord` + `DispatchOutcome` raises `AuditAlertKind::RequestWithoutReceipt` naming `op1`.
+
+**Does not show.** External paging/SIEM webhook delivery.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-080: A dispatch intent with no outcome raises an alert
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** An unclosed `DispatchIntent` past `call_deadline + INTENT_WITHOUT_OUTCOME_AFTER` raises `AuditAlertKind::IntentWithoutOutcome` naming `op_crashed`.
+
+**Does not show.** External paging/SIEM webhook delivery.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-081: A dispatch intent whose signature does not verify raises an alert
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** A `DispatchIntent` signed by an unenrolled rogue key fails verification and raises `AuditAlertKind::InvalidRecordSignature` naming the claimed operation ID without joining it.
+
+**Does not show.** External paging/SIEM webhook delivery.
+
+Tests:
+- `tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records`
+
+### OBS-085: The ledger marks as late each checkpoint that arrives after the next one was due
+
+Partial; security-critical; components at level library.
+
+**Shows.** A checkpoint arriving on schedule (`T0 + 10s`) has `arrived_late == false`, while a checkpoint arriving after the next checkpoint was due (`T0 + 31s` after `T0 + 10s`) is stored with `arrived_late == true`.
+
+**Does not show.** Real-time wall-clock arrival timestamps on a network listener.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-086: An alert fires once a node's checkpoint lag passes 30 seconds (proposed)
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** `AuditLedger::evaluate_checkpoint_lag` raises no alert at `30_000 ms` and raises a `LagAlert` naming the lagging node at `30_001 ms`.
+
+**Does not show.** External alerting sink integration.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+
+### OBS-087: The tamper window does not extend to other nodes' receipts
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Submitting a receipt signed by `gateway-a`'s audit key claiming `gateway-b`, or signed by `pod-101`'s audit key claiming `pod-102` on the same service-account `SpiffeId`, fails signature verification against the target replica's enrolled `NodeChain` and leaves its chain unchanged.
+
+**Does not show.** mTLS peer-identity enforcement at the network socket layer.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+- `tatarus-audit-ledger::enrolment_and_chains::two_pod_replicas_sharing_one_spiffe_id_maintain_isolated_chains_checkpoints_and_key_rotations`
+
 ### DEP-058: A Receipt WAL write is acknowledged by a quorum
 
 Partial; security-critical; components at level library.
@@ -910,6 +1177,245 @@ Tests:
 - `tatarus-wal::suite::e2e::a_write_is_durable_on_a_quorum_and_reaches_every_replica`
 - `tatarus-wal::suite::e2e::a_write_still_succeeds_with_one_replica_stopped`
 - `tatarus-wal::suite::e2e::with_two_replicas_stopped_a_write_fails_within_the_deadline_plus_a_margin`
+
+### DEP-063: Security state is kept apart from caches
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** StoreDeploymentConfig::validate refuses configurations where Valkey security and volatile endpoints point to the same instance.
+
+**Does not show.** Live cluster deployment verification of separate Valkey pods and network policies.
+
+Tests:
+- `tatarus-state-store::state_store_security::enforces_three_zone_postgres_day_zero_encryption_and_valkey_separation`
+
+### DEP-076: Consumed approvals, the taint watermark and high-impact running totals are written in the mint transaction
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** FencedTokenDatabase::commit_mint_tx atomically records consumed approval tickets, monotonic taint watermarks, and high-impact running totals and refuses approval replay.
+
+**Does not show.** Live PostgreSQL SQL transaction execution and WAL fsync durability.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-077: Consumed approvals, the watermark and running totals survive the loss of a zone
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Committed approvals, taint watermarks, and running totals survive simulated single-zone loss.
+
+**Does not show.** Live multi-AZ PostgreSQL synchronous replication test.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-078: Two database primaries never both mint
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Monotonic FencingEpoch leases reject any write from a superseded primary after failover so two primaries never both commit mints.
+
+**Does not show.** Live Kubernetes/Patroni/storage-layer fencing integration.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+- `tatarus-state-store::property_invariants::every_superseded_epoch_is_permanently_fenced`
+
+### DEP-087: Taint flags, call budgets and hop budgets survive the loss of a zone
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Authoritative TxnRecord taint flags and budgets survive loss of an availability zone.
+
+**Does not show.** Live multi-AZ PostgreSQL replica failover.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-092: While the replay cache is unreachable, a proof or signed message that needs it gets 503
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** VolatileReplayCache refuses proofs with HTTP 503 whenever unreachable or slower than 10 ms, never accepting unchecked.
+
+**Does not show.** Live Valkey client transport and HTTP gateway 503 response wiring.
+
+Tests:
+- `tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases`
+
+### DEP-093: After a replay-cache failover or rebuild, proofs created before that moment are refused
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** After VolatileReplayCache::rebuild_after_failover(now), every proof created before now is refused with PredatesFailoverRebuild.
+
+**Does not show.** Live Valkey restart detection and cluster-wide rebuild timestamp propagation.
+
+Tests:
+- `tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases`
+- `tatarus-state-store::property_invariants::any_proof_before_cache_rebuild_is_refused`
+
+### DEP-097: Every hard limit is enforced from the records written in the mint transaction
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Hard high-impact limits are enforced atomically from the Token Service mint transaction totals across concurrent callers.
+
+**Does not show.** Live PostgreSQL row-level locking under multi-pod Token Service load.
+
+Tests:
+- `tatarus-state-store::state_store_security::concurrent_spending_from_multiple_nodes_sums_atomically_and_refuses_over_limit`
+
+### DEP-153: The Valkey security instance's deadline is 10 ms
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** VolatileReplayCache enforces the 10 ms Valkey deadline and fails closed to HTTP 503 when exceeded.
+
+**Does not show.** Live Valkey network timeout measurement.
+
+Tests:
+- `tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases`
+
+### DEP-165: The primary database's deadline is 50 ms
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** FencedTokenDatabase enforces the 50 ms primary database deadline and rejects calls exceeding it.
+
+**Does not show.** Live PostgreSQL TCP/statement timeout configuration.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-166: During a database failover, live trees keep running on replica reads
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** During ClusterDbState::FailoverInProgress, already-live delegation trees continue reading from surviving zone replicas.
+
+**Does not show.** Live PostgreSQL read-replica routing during Patroni switchover.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-168: During a database failover, new trees, approvals and Registry changes wait
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** During ClusterDbState::FailoverInProgress, new writes wait (FailoverWait) until the new primary takes over.
+
+**Does not show.** Live Token Service retry queue and Registry write gating.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-171: If the region loses the primary database entirely, trees end within 60 seconds
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** After ClusterDbState::PrimaryLost, live trees expire once 60 seconds have elapsed since primary loss.
+
+**Does not show.** Live regional primary-loss chaos test across gateway nodes.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### DEP-172: Governed traffic stops until a lost primary database is restored
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** After ClusterDbState::PrimaryLost, governed mint writes fail closed with PrimaryLostStopped until restored.
+
+**Does not show.** Live gateway traffic stoppage and database backup restore.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### CMP-067: The map from sub to a person is a single record that can be erased
+
+Partial; not security-critical; components at level library, primitives.
+
+**Shows.** ErasableSubjectDirectory holds the Subject-to-PersonId link in one record and returns None immediately after erasure.
+
+**Does not show.** Live database table erasure and downstream audit/telemetry verification.
+
+Tests:
+- `tatarus-state-store::state_store_security::volatile_replay_cache_returns_503_when_unreachable_rejects_pre_rebuild_proofs_and_subject_erases`
+
+### RMP-015: Phase 0 delivers the Revocation service in one cluster with the heartbeat and the kill drill
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** The loopback service authenticates a SPIFFE reader over mutual TLS. That reader resumes a synthetic journal over two bounded pages, verifies the entries and accepts the final freshness heartbeat only against its own pull challenge. The replica recognizes the final kill. A mismatched cursor gets a typed freshness outage, and an unrelated identity from the same trust domain is refused before the service parses its request body. Over a subscription, a reader verifies an initial heartbeat, observes a durable transaction kill and denies it after applying the signed entry. A verified journal hash resumes at a heartbeat, a mismatched hash is refused, and the subscription ends at shutdown. The TLS source rotates valid key material for its own identity and refuses a different SPIFFE ID.
+
+**Does not show.** Cluster deployment, policy delivery from the controller, or continuous kill timing at a gateway.
+
+Tests:
+- `tatarus-revocation-api::pull::authorized_reader_replays_bounded_signed_pages_and_a_challenge_bound_heartbeat`
+- `tatarus-revocation-api::pull::authorization_uses_the_tls_identity_and_precedes_body_parsing`
+- `tatarus-revocation-api::pull::subscription_verifies_live_kill_resumes_by_hash_and_ends_on_shutdown`
+- `tatarus-net::loopback::rotation::a_pinned_source_rotates_keys_but_refuses_a_different_spiffe_identity`
+
+### RMP-036: Phase 1 delivers the Audit Ledger and checkpoints
+
+Partial; security-critical; components at level library.
+
+**Shows.** Receipts written to `AuditLedger` are verifiable in-chain and covered by node-signed and Key-Manager-countersigned RFC 6962 Merkle checkpoints with verified inclusion and consistency proofs.
+
+**Does not show.** Standalone network Audit Ledger daemon and PostgreSQL/object-store persistence.
+
+Tests:
+- `tatarus-audit-ledger::enrolment_and_chains::thousand_receipt_chain_cross_node_isolation_checkpoints_countersigning_and_lag_alerts`
+- `tatarus-audit-ledger::merkle_rfc6962::prop_rfc6962_inclusion_and_consistency_proofs_verify_and_reject_tampering`
+
+### RMP-037: Phase 1 keeps running totals for high-impact limits in the Token Service's database
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** Concurrent spending from two worker threads sums atomically in FencedTokenDatabase and refuses calls exceeding the high-impact limit.
+
+**Does not show.** Live multi-node Token Service cluster connected to PostgreSQL.
+
+Tests:
+- `tatarus-state-store::state_store_security::concurrent_spending_from_multiple_nodes_sums_atomically_and_refuses_over_limit`
+
+### RMP-038: Phase 1 delivers a fenced failover
+
+Partial; security-critical; components at level library, primitives.
+
+**Shows.** FencedTokenDatabase rejects writes from a partitioned-but-alive former primary after failover with zero lost or duplicated updates.
+
+**Does not show.** Live network-partitioned PostgreSQL primary fencing drill.
+
+Tests:
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+- `tatarus-state-store::property_invariants::every_superseded_epoch_is_permanently_fenced`
+
+### RMP-041: Phase 1 runs PostgreSQL in three zones
+
+Partial; not security-critical; components at level library, none.
+
+**Shows.** StoreDeploymentConfig and FencedTokenDatabase require >= 3 distinct availability zones and remain available when one zone is lost.
+
+**Does not show.** Live 3-AZ Kubernetes PostgreSQL deployment manifest.
+
+Tests:
+- `tatarus-state-store::state_store_security::enforces_three_zone_postgres_day_zero_encryption_and_valkey_separation`
+- `tatarus-state-store::state_store_security::fenced_failover_rejects_former_primary_preserves_state_across_zone_loss_and_enforces_deadlines`
+
+### RMP-042: Every store is encrypted from the day it is introduced
+
+Partial; security-critical; components at level library, none.
+
+**Shows.** StoreDeploymentConfig::validate fails closed whenever any store reports encryption_at_rest or tls_in_transit disabled.
+
+**Does not show.** Live cloud KMS/volume encryption inspection across cluster storage classes.
+
+Tests:
+- `tatarus-state-store::state_store_security::enforces_three_zone_postgres_day_zero_encryption_and_valkey_separation`
 
 ### RMP-161: Until Release 2 a Registry entry and its pins are approved by two-person review without an AgentBOM
 
