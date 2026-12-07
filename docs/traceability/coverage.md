@@ -67,7 +67,7 @@ Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 | `vault` | library | `tatarus-vault` | none | 113 |
 | `receipt-wal` | library | `tatarus-wal`, `tatarus-dispatch-record` | none | 105 |
 | `approval-broker` | library | `tatarus-approval`, `tatarus-registry` | none | 86 |
-| `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep` | none | 64 |
+| `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep`, `tatarus-dataplane-diff` | none | 64 |
 | `cli` | library | `tatarusctl`, `tatarus-pap`, `tatarus-revocation-state` | none | 58 |
 | `policy-advisor` | library | `tatarus-pap`, `tatarus-policy` | none | 38 |
 | `relationship-store` | library | `tatarus-relationship` | none | 25 |

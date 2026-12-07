@@ -11,8 +11,10 @@ TatarusGate follows [ADR 0001 — Language follows the plane](docs/adr/0001-lang
 | Component | Language | Build / Test |
 |-----------|----------|--------------|
 | Data plane, Engine, Token Service, Revocation Service, Approval, Inspection core, Audit/WAL, Vault/Federation adapters, CLI (`tatarusctl`) | Rust `1.100.0` (MSRV `1.97`, pinned in `rust-toolchain.toml`) | `cargo test --workspace --locked` |
-| Off-path control plane reconciler (`controller/`) | Go 1.23+ (stdlib-only, zero third-party deps) | `(cd controller && go test -race ./...)` |
-| Reference gateway (`reference/`), local drills (`examples/`), and traceability tooling (`tools/traceability/`) | Python 3.11+ | `python3 examples/local_drill.py` |
+| Off-path control plane reconciler (`controller/`) | Go `1.24+` (stdlib-only, zero third-party deps) | `go -C controller test -race ./...` |
+| Decision conformance suite (`conformance/`) | TypeScript (`Node 20+`) | `(cd conformance && npm ci && npm test)` |
+| Contract oracles (`contracts/`) | Go + Python | `(cd contracts/jcs/go && go test ./...)` |
+| Reference gateway (`reference/`), local drills (`examples/`), and traceability tooling (`tools/traceability/`) | Python `3.11+` | `python3 examples/local_drill.py` |
 | Admin console *(planned — Phase 5)* | TypeScript | *Not yet built* |
 
 ### Prerequisites
@@ -21,10 +23,13 @@ TatarusGate follows [ADR 0001 — Language follows the plane](docs/adr/0001-lang
 # Rust — rustup automatically installs the pinned 1.100.0 toolchain from rust-toolchain.toml
 rustc --version
 
-# Go (for off-path controller/)
-go version  # 1.23+
+# Go (for off-path controller/ and JCS contract oracle)
+go version  # 1.23+ (1.24+ in CI)
 
-# Python 3.11+ (for local drills, contract checks, and traceability tooling)
+# Node.js (for decision conformance suite under conformance/)
+node --version  # 20+
+
+# Python 3.11+ (for local drills, reference gateway, contract checks, and traceability tooling)
 python3 --version
 
 # Optional: local Kubernetes cluster for kind baseline rehearsals
@@ -36,12 +41,16 @@ kind --version
 ```bash
 # Rust workspace (format, clippy, tests, docs)
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTFLAGS="-D warnings" cargo test --workspace --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
-# Go off-path controller
-(cd controller && go test -race ./...)
+# Go off-path controller & JCS oracle
+go -C controller vet ./... && go -C controller test -race -count=1 ./...
+(cd contracts/jcs/go && go test ./...)
+
+# Decision conformance vectors (TypeScript)
+(cd conformance && npm ci && npm test)
 
 # Local Phase 0 revocation drill & contract fixtures
 python3 examples/local_drill.py
@@ -74,20 +83,14 @@ To propose a design change, open a pull request with a new ADR. Discussion happe
 
 ### CI Gates
 
-Every PR runs these checks. All must pass before merge.
+Every PR runs the `Verified CI` aggregate (`.github/workflows/verified-ci.yml`): the Rust lane (build, tests, `clippy` with warnings denied, `rustfmt`, `cargo doc`), `cargo-deny` advisories/bans/licences/sources against `deny.toml`, the declared-MSRV build (`1.97`), the Go `controller/`, `contracts/`, TypeScript `conformance/`, Python `reference/`, and `tools/traceability/` lanes, plus workflow-hygiene (`check_action_pins.py`, `zizmor`) and full-history secret-scan jobs. `.github/workflows/dependency-review.yml` runs on every pull request, and CodeQL default setup runs SAST.
 
-| Gate | What It Checks |
-|------|---------------|
-| **License check** | No dependency under AGPL, SSPL, RSAL, or BUSL |
-| **Performance regression** | The in-process path stays within 15% of upstream on the reference rig |
-| **Security regression pack** | Confused deputy, audience replay, changed tool definition, policy-merge weakening, registration spoofing, missed revocation, sandbox egress, policy evaluation error |
-| **Fixture replay** | Signed AgentBOM attestations, CycloneDX projections, Capability Card exports, findings reports, and all rejection fixtures replay correctly |
-| **Fuzz targets** | Parser fuzz targets run without new crashes |
+The `main` branch ruleset (`docs/governance/branch-protection.md`) enforces `Verified CI` (strict up-to-date) and CodeQL results as required checks on pull requests. Required approving reviews stay at zero until a second maintainer joins.
 
 ### Review requirements
 
-- One reviewer for most changes
-- Two reviewers for changes to the platform floor, trust services, key management, or the release pipeline
+- One reviewer for most changes — target rule once a second maintainer exists (currently 0 required approving reviews under the single-maintainer ruleset recorded in `docs/governance/branch-protection.md`)
+- Two reviewers for changes to the platform floor, trust services, key management, or the release pipeline once multi-maintainer review is active
 - Security review required for changes that cross a trust boundary
 
 ## Security Considerations

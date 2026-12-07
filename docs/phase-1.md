@@ -2,7 +2,7 @@
 
 Phase 1 delivers cryptographic workload identity, pod-bound short-lived delegation tokens, identity-provider termination signals, durable dispatch and receipt evidence, fenced failover state stores, and the Phase 1 exit security verification suite (`RMP-027` through `RMP-047`).
 
-> **Honesty invariant (CML Rule 5):** This document strictly separates **(a) verified code and test suites merged on `main@0fdda1d` (342 requirements with traceability evidence)** and **(b) live multi-zone / IdP / reference-rig operational exit gates** that require deployed infrastructure before Phase 1 operational sign-off can be declared closed. All Phase 1 implementation PRs — including finalized Round 13 decisions **V22** (`#149`), **V23** (`#149`), and **V25** (`#115` + `#118`) — are merged on `main`.
+> **Honesty invariant (CML Rule 5):** This document strictly separates **(a) verified code and test suites merged on `main@6170939` (342 requirements with traceability evidence)** and **(b) live multi-zone / IdP / reference-rig operational exit gates** that require deployed infrastructure before Phase 1 operational sign-off can be declared closed. All Phase 1 implementation PRs — including finalized Round 13 decisions **V22** (`#149`), **V23** (`#149`), and **V25** (`#115` + `#118`) — are merged on `main`.
 
 ---
 

@@ -18,7 +18,7 @@ categories = ["authentication", "network-programming"]
 # reviewable line, and every member builds each dependency with the same
 # features, so building one package never rebuilds what another already built.
 #
-# Adding a line here is a supply-chain decision. See CONTRIBUTING.md (Licensing) and deny.toml.
+# Adding a line here is a supply-chain decision. See docs/how-to/add-a-dependency.md.
 [workspace.dependencies]
 # Internal crates.
 tatarus-core = { path = "crates/tatarus-core", version = "0.1.0" }

@@ -13,7 +13,7 @@
 | Key manager | FIPS 140-3 Level 3 (AWS KMS, Azure Key Vault Managed HSM, Cloud KMS HSM, or on-premises HSM) | Root key custody |
 | Cedar CLI | Latest | Policy authoring and local validation |
 | `tatarusctl` | Matches your release | Cluster management, diagnostics, evidence export |
-| PostgreSQL | 16+ | Registry, delegation records, audit index |
+| PostgreSQL | 17+ | Registry, delegation records, audit index |
 | Valkey | 8+ | Security state, rate counters, caches |
 | Helm | 3.14+ | Installation |
 

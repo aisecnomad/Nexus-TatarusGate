@@ -12,7 +12,7 @@ This document records the Phase 2 architecture, the exact status of merged code 
 
 ## 1. Phase 2 Components & Traceability Matrix
 
-> **Snapshot (`main@0fdda1d`):** All **13 Phase 2 deliverables** — including finalized Round 13 decisions **V21** (`#150` at `0fdda1d`), **V24** (`#105` at `93419c1`, superseded `#96` closed), **V25** (`#115` at `d203e08` + `#118` at `fd556a2`), and **V26** (`#116` at `603ca80`) — are **merged on `main`** (**342 requirements with traceability evidence**, **0 open PRs**). Only live-rig/cluster deployment exit gates and Cedar `< 100 µs` latency optimization remain open.
+> **Snapshot (`main@6170939`):** All **13 Phase 2 deliverables** — including finalized Round 13 decisions **V21** (`#150` at `0fdda1d`), **V24** (`#105` at `93419c1`, superseded `#96` closed), **V25** (`#115` at `d203e08` + `#118` at `fd556a2`), and **V26** (`#116` at `603ca80`) — are **merged on `main`** (**342 requirements with traceability evidence**; no Phase 2 vote holds remain open). Only live-rig/cluster deployment exit gates and Cedar `< 100 µs` latency optimization remain open.
 
 | Roadmap ID | Deliverable | Primary Crate / Package | Merge Status & Honest Qualification Scope |
 | --- | --- | --- | --- |

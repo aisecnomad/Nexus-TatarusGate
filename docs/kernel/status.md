@@ -6,14 +6,16 @@ check it yourself. Measured latency numbers (on shared cloud runners, not the
 a hardware key store. If this page and the code disagree, the code is right:
 fix the page.
 
-**Current workspace snapshot (`main@0fdda1d`, pinned Rust `1.100.0` via
+**Current workspace snapshot (`main@6170939`, pinned Rust `1.100.0` via
 `rust-toolchain.toml`, MSRV `1.97.0`):**
 
 - **38 Rust crates** under `crates/` (expanded from the original 11 foundation
-  crates across Phases 0–2 and early Phases 3a/3b), containing **2,516**
-  `#[test]`/`#[tokio::test]` functions plus **67** `proptest!` suites.
-- **Go off-path controller** (`controller/`, Go stdlib-only, 34 `-race` tests)
-  and **Python reference gateway** (`reference/`, 123 unit tests).
+  crates across Phases 0–2 and early Phases 3a/3b), passing **`2,542`** tests
+  (`0` failed, `7` ignored) across `169` test and doctest suites via
+  `cargo test --workspace --locked`.
+- **Go off-path controller** (`controller/`, Go stdlib-only, `34` `-race` tests),
+  **Python reference gateway** (`reference/`, `123` unit tests), and **CI
+  verification suite** (`tools/ci/tests`, `158` unit tests).
 - **Traceability register:** `python3 tools/traceability/validate.py` accepts
   all **3,889** normative requirements across 23 files; `coverage.py --check`
   reports **20 of 36** components with code (`18` `library`, `2` `primitives`,
@@ -203,7 +205,7 @@ named component on `main`.
 
 Each crate is implemented against its specification/ADR contract and reviewed
 with adversarial negative tests; unfixed findings remain recorded in
-[known limits](known-limits.md). The workspace on `main@0fdda1d` contains **38
+[known limits](known-limits.md). The workspace on `main@6170939` contains **38
 Rust crates** under `crates/` (grouped below), plus the Go stdlib off-path
 reconciler under `controller/` and the Python reference gateway under
 `reference/`:

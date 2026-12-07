@@ -8,7 +8,7 @@ Every new tunable control ships off, runs in audit mode for two weeks, then enfo
 
 ---
 
-## Current Status (`main@0fdda1d`)
+## Current Status (`main@6170939`)
 
 > Per Coordination Merge Ledger Rule 5, **code/library delivery** on `main` is tracked separately from **operational exit gates** (live 8-vCPU/3-AZ rigs, clusters, and independent reviews). See [`docs/traceability/coverage.md`](traceability/coverage.md) (`58.8%` component-level upper bound across 3,889 requirements) and [`docs/traceability/evidence.md`](traceability/evidence.md) (`342` requirements with test-backed entries).
 

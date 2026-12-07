@@ -18,7 +18,7 @@ Every decision leaves a signed, chained receipt. The controls sit outside the mo
 [![Dependency Review][dep-review-badge]][dep-review-url]
 
 [![License: MIT][license-badge]][license-url]
-[![Tests: 2,700+][tests-badge]](#current-implementation-status)
+[![Tests: 2,880+][tests-badge]](#current-implementation-status)
 
 <br/>
 
@@ -58,7 +58,7 @@ Principles: deterministic policy evaluation, cryptographic delegation, hardware-
 
 ## Current Implementation Status
 
-> **Pre-Release 1a (active engineering on `main`):** TatarusGate currently ships **38 Rust crates** under `crates/`, a Go stdlib off-path reconciler under `controller/`, a Python reference gateway under `reference/`, and **2,700+ automated tests** (`2,516` Rust `#[test]`/`#[tokio::test]` functions + `67` `proptest!` suites, `34` Go `-race` tests, `123` Python reference tests, `29` traceability tests). Library code exists for **20 of 36** specified components (`58.8%` upper-bound coverage of the 3,889-requirement specification; **342 requirements** with test-backed entries in [`docs/traceability/evidence.md`](docs/traceability/evidence.md)). **No release (`1a`, `1b`, or `2`) has exited operational qualification yet.**
+> **Pre-Release 1a (active engineering on `main`):** TatarusGate currently ships **38 Rust crates** under `crates/`, a Go stdlib off-path reconciler under `controller/`, a Python reference gateway under `reference/`, and **2,880+ automated checks** (`2,542` passed, `7` ignored across `169` Rust workspace test/doctest suites, `34` Go `-race` tests, `123` Python reference tests, `158` CI Python tests, and `29` traceability tests). Library code exists for **20 of 36** specified components (`58.8%` upper-bound coverage of the 3,889-requirement specification; **342 requirements** with test-backed entries in [`docs/traceability/evidence.md`](docs/traceability/evidence.md)). **No release (`1a`, `1b`, or `2`) has exited operational qualification yet.**
 
 | Phase | Scope | Code / Library Status | Operational Exit Gate | Details |
 |-------|-------|-----------------------|-----------------------|---------|
@@ -162,11 +162,11 @@ Every dependency is a supply-chain decision. TatarusGate enforces this in CI:
 
 | Control | Enforcement |
 |---------|-------------|
-| **Exact version pins** | Every dependency uses `=` prefix — no semver ranges |
+| **Exact version pins** | Every third-party dependency in `Cargo.toml` uses `=` prefix — no semver ranges; toolchain pinned via `rust-toolchain.toml` (`1.100.0`) |
 | **`forbid(unsafe_code)`** | Workspace-wide, no exceptions |
 | **Crypto provider** | Single provider (`aws-lc-rs`); `ring`, `openssl`, `native-tls` banned |
 | **Network** | `reqwest` and ambient trust banned; all HTTP goes through `tatarus-net` |
-| **`deny.toml`** | Advisory audits, license allowlist, source restrictions |
+| **`deny.toml`** | Advisory audits, license allowlist, source restrictions (enforced in `Verified CI`) |
 | **SLSA provenance** | Source attestations verified in CI |
 | **Dependency review** | New dependencies reviewed on every pull request |
 | **OpenSSF Scorecard** | Automated security health checks |
@@ -188,6 +188,8 @@ cargo build --workspace --locked
 cargo test --workspace --locked
 cargo run --locked -p tatarusctl -- --help
 ```
+
+Implemented `tatarusctl` subcommands today cover local revocation authority/journal operations (`init-key`, `init-journal`, `repair-journal`, `serve`, `kill`, `watch`, `revocation-checkpoint`), receipt spool operations (`receipt-append`, `receipt-verify`), and two-signer policy bundles (`policy rollback`, `policy verify`).
 
 **Test the Go off-path controller and run the local Phase 0 revocation drill:**
 
@@ -245,7 +247,7 @@ Target Core vs. Enterprise packaging across the roadmap (see [Current Implementa
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, code standards, and the pull request process.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, code standards, and the pull request process. Who writes this code and what every line passes before it reaches `main` is on the [code provenance](docs/governance/code-provenance.md) page.
 
 ## Security
 
@@ -276,4 +278,4 @@ TatarusGate's own code is released under the [MIT License](LICENSE). Dependencie
 [dep-review-url]: https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/dependency-review.yml
 [license-badge]: https://img.shields.io/badge/License-MIT-blue.svg
 [license-url]: LICENSE
-[tests-badge]: https://img.shields.io/badge/tests-2%2C700%2B-brightgreen
+[tests-badge]: https://img.shields.io/badge/tests-2%2C880%2B-brightgreen
