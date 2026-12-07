@@ -14,8 +14,8 @@ use tatarus_wal::{
 };
 
 use crate::common::{
-    NOW, Node, Pki, approval_use, engine, high_impact_intent, intent, key_id, mint, op, outcome,
-    revocation, sorted, token_service,
+    NOW, Node, Pki, approval_use, approved_mint, engine, high_impact_intent, intent, key_id, mint,
+    op, outcome, revocation, sorted, token_service,
 };
 
 /// Every call in these tests is written at [`NOW`] and must end a minute
@@ -66,6 +66,13 @@ impl World {
         self.pki.verified(
             &self.tokens,
             &Statement::Mint(mint(&token_service(), token, operation, NOW)),
+        )
+    }
+
+    fn approved_mint(&self, token: u8, operation: u8) -> VerifiedRecord {
+        self.pki.verified(
+            &self.tokens,
+            &Statement::Mint(approved_mint(&token_service(), token, operation, NOW)),
         )
     }
 
@@ -123,7 +130,7 @@ fn records_that_agree_with_each_other_give_no_findings() {
     let records = vec![
         // A high-impact call, approved, minted for, committed, with a receipt.
         w.high_impact_intent(1),
-        w.mint(1, Some(1)),
+        w.approved_mint(1, 1),
         w.approval(1, NOW),
         w.outcome(1, Outcome::Committed, committed_at),
         // A call the backend rejected.
@@ -275,8 +282,9 @@ fn a_high_impact_intent_that_left_the_node_with_no_mint_is_reported() {
     for result in [Outcome::Committed, Outcome::Rejected, Outcome::Unknown] {
         let intent = w.high_impact_intent(4);
         let outcome = w.outcome(4, result, NOW);
+        let approval = w.approval(4, NOW);
         let findings = run(
-            vec![intent.clone(), outcome.clone()],
+            vec![intent.clone(), approval, outcome.clone()],
             &receipts(&[4]),
             &[],
             NOW,
@@ -299,7 +307,8 @@ fn a_high_impact_intent_is_not_reported_when_it_has_a_mint_or_never_left_the_nod
     let with_mint = run(
         vec![
             w.high_impact_intent(4),
-            w.mint(1, Some(4)),
+            w.approved_mint(1, 4),
+            w.approval(4, NOW),
             w.outcome(4, Outcome::Committed, NOW),
         ],
         &receipts(&[4]),
@@ -336,6 +345,7 @@ fn a_mint_for_another_operation_is_not_this_operations_mint() {
     let findings = run(
         vec![
             w.high_impact_intent(4),
+            w.approval(4, NOW),
             w.mint(1, Some(5)),
             w.outcome(4, Outcome::Committed, NOW),
         ],
@@ -355,7 +365,7 @@ fn an_approval_use_that_never_reached_an_outcome_is_reported_to_be_closed_as_unk
     let intent = w.high_impact_intent(5);
     let approval = w.approval(5, NOW);
     let findings = run(
-        vec![intent.clone(), w.mint(1, Some(5)), approval.clone()],
+        vec![intent.clone(), w.approved_mint(1, 5), approval.clone()],
         &no_receipts(),
         &[],
         overdue(),
@@ -376,7 +386,7 @@ fn an_approval_use_is_not_reported_while_the_call_may_still_be_running() {
     let w = world();
     let records = vec![
         w.high_impact_intent(5),
-        w.mint(1, Some(5)),
+        w.approved_mint(1, 5),
         w.approval(5, NOW),
     ];
     let findings = run(
@@ -393,7 +403,7 @@ fn an_approval_use_with_an_outcome_is_not_reported() {
     let w = world();
     let records = vec![
         w.high_impact_intent(5),
-        w.mint(1, Some(5)),
+        w.approved_mint(1, 5),
         w.approval(5, NOW),
         w.outcome(5, Outcome::Rejected, NOW),
     ];
@@ -803,4 +813,58 @@ fn operation_ids_in_the_findings_are_the_ones_the_records_name() {
     );
     let ids: Vec<Option<OperationId>> = findings.iter().map(|f| f.operation_id.clone()).collect();
     assert_eq!(ids, vec![Some(op(1)), Some(op(2))]);
+}
+
+#[test]
+fn approved_intent_with_unapproved_mint_or_missing_approval_use_is_reported() {
+    let w = world();
+    let intent = w.high_impact_intent(10);
+    let unapproved_mint = w.mint(10, Some(10));
+    let committed = w.outcome(10, Outcome::Committed, NOW);
+    let findings = run(
+        vec![intent.clone(), unapproved_mint.clone(), committed.clone()],
+        &receipts(&[10]),
+        &[],
+        NOW,
+    );
+    assert!(kinds(&findings).contains(&FindingKind::ApprovalDigestDisagreement));
+    assert!(kinds(&findings).contains(&FindingKind::ApprovedWithoutApprovalUse));
+
+    // Even when mint carries matching `approval_h`, omitting `ApprovalUse` on execution MUST fail.
+    let approved_mint = w.approved_mint(11, 10);
+    let findings_missing_use = run(
+        vec![intent, approved_mint, committed],
+        &receipts(&[10]),
+        &[],
+        NOW,
+    );
+    assert_eq!(
+        kinds(&findings_missing_use),
+        vec![FindingKind::ApprovedWithoutApprovalUse]
+    );
+}
+
+#[test]
+fn subject_and_outcome_node_disagreements_are_reported() {
+    let w = world();
+    let intent = w.intent(11);
+    let mut bad_mint = mint(&token_service(), 12, Some(11), NOW);
+    bad_mint.sub = tatarus_core::Subject::parse("usr_ffffffffffffffff").unwrap();
+    let bad_mint_rec = w.pki.verified(&w.tokens, &Statement::Mint(bad_mint));
+
+    let other_id = crate::common::spiffe("gateway", "other-engine");
+    let other_node = w.pki.node(&other_id);
+    let foreign_outcome = w.pki.verified(
+        &other_node,
+        &Statement::Outcome(outcome(&other_id, 11, NOW, Outcome::Committed)),
+    );
+
+    let findings = run(
+        vec![intent, bad_mint_rec, foreign_outcome],
+        &receipts(&[11]),
+        &[],
+        NOW,
+    );
+    assert!(kinds(&findings).contains(&FindingKind::SubjectDisagreement));
+    assert!(kinds(&findings).contains(&FindingKind::OutcomeNodeDisagreement));
 }

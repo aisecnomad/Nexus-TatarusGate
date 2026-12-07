@@ -30,5 +30,6 @@ pub use topology::{
     MIN_POSTGRES_ZONES, StoreDeploymentConfig, StoreEncryptionConfig, TopologyError,
 };
 pub use volatile::{
-    ErasableSubjectDirectory, ReplayCacheError, VALKEY_DEADLINE, VolatileReplayCache,
+    ErasableSubjectDirectory, MAX_REPLAY_CACHE_ENTRIES, MAX_REPLAY_CLOCK_SKEW,
+    MAX_REPLAY_PROOF_TTL, ReplayCacheError, VALKEY_DEADLINE, VolatileReplayCache,
 };
