@@ -10,8 +10,8 @@ use tatarus_core::{BackendName, Reason, Sha256Digest, Subject, UnixMillis};
 use tatarus_vault::{
     CallHandleProof, CallerRole, CredentialError, CredentialKind, CredentialReleaseRequest,
     DelegationTokenProof, ExternalVaultKind, InMemoryExternalVault, MODEL_ROUTE_OUTAGE_LEASE,
-    ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker, VaultDenyReason,
-    VaultError, VaultSecretRef,
+    RawVaultReply, ReleaseOutcome, ReleaseProof, RouteKind, StoredVaultSecret, VaultBroker,
+    VaultDenyReason, VaultError, VaultSecretRef,
 };
 
 const T0: UnixMillis = UnixMillis(1_800_000_000_000);
@@ -755,5 +755,64 @@ fn invalidated_or_expired_model_lease_is_never_used_in_a_later_outage() {
             broker.release_for_egress(&request, &mut vault, T0),
             ReleaseOutcome::Outage(_)
         ));
+    }
+}
+
+#[test]
+fn raw_vault_reply_and_stored_secret_redact_debug_and_zeroize_headers() {
+    let secret_value = "super-secret-value-123";
+    let stored = StoredVaultSecret {
+        header_name: "authorization".to_owned(),
+        header_prefix: "Bearer".to_owned(),
+        secret: secret_value.to_owned(),
+        kind: CredentialKind::ShortLivedAccessToken,
+        expires_at: T0.plus(Duration::from_secs(60)),
+    };
+    let stored_dbg = format!("{stored:?}");
+    assert!(stored_dbg.contains("<redacted>"));
+    assert!(!stored_dbg.contains(secret_value));
+
+    let raw = RawVaultReply {
+        header_name: "authorization".to_owned(),
+        header_prefix: "Bearer".to_owned(),
+        secret: secret_value.to_owned(),
+        kind: CredentialKind::ShortLivedAccessToken,
+        expires_at: T0.plus(Duration::from_secs(60)),
+        elapsed: Duration::from_millis(5),
+    };
+    let raw_dbg = format!("{raw:?}");
+    assert!(raw_dbg.contains("<redacted>"));
+    assert!(!raw_dbg.contains(secret_value));
+    drop(raw);
+
+    let sref = secret_ref(ExternalVaultKind::HashiCorpVault, "tenant-a", "stripe/key");
+    let target = backend("stripe-api");
+    let mut vault = InMemoryExternalVault::new();
+    vault.insert(sref.clone(), stored);
+
+    let mut broker = VaultBroker::default();
+    let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
+    match broker.release_for_egress(
+        &CredentialReleaseRequest {
+            caller_role: CallerRole::EgressGateway,
+            route_kind: RouteKind::ToolBackend,
+            target_backend: &target,
+            requires_brokered_credential: true,
+            secret_ref: Some(&sref),
+            proof: Some(&tok),
+            required_approval_digest: None,
+        },
+        &mut vault,
+        T0,
+    ) {
+        ReleaseOutcome::Released { credential, .. } => {
+            let header = credential.format_zeroizing_header_value();
+            assert_eq!(header.as_str(), "Bearer super-secret-value-123");
+        }
+        other @ (ReleaseOutcome::NotRequired
+        | ReleaseOutcome::Denied { .. }
+        | ReleaseOutcome::Outage(_)) => {
+            panic!("expected Released outcome, got {other:?}")
+        }
     }
 }

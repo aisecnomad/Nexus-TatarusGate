@@ -307,6 +307,15 @@ impl fmt::Debug for ApprovedEgressRequest {
     }
 }
 
+impl Drop for ApprovedEgressRequest {
+    fn drop(&mut self) {
+        for (name, value) in &mut self.headers {
+            name.zeroize();
+            value.zeroize();
+        }
+    }
+}
+
 /// Outcome of [`EgressGateway::prepare_outbound`].
 #[derive(Debug)]
 pub enum EgressOutcome {
@@ -393,6 +402,35 @@ impl EgressGateway {
         }
         if !self.routes.contains_key(&target) {
             return Err(EgressDenyReason::CrossOriginRedirectForbidden);
+        }
+        Ok(())
+    }
+
+    /// Evaluates an HTTP redirect target against the original pinned origin and
+    /// re-validates the redirect target's freshly resolved IP addresses against
+    /// DNS-rebinding / SSRF when the route is external (`SUP-056`, `OPS-030`).
+    ///
+    /// # Errors
+    /// Returns [`EgressDenyReason::CrossOriginRedirectForbidden`] on origin mismatch
+    /// and [`EgressDenyReason::SsrfBlocked`] if an external route resolves to a
+    /// non-globally-routable IP set.
+    pub fn validate_redirect_target_with_ips(
+        &self,
+        original_origin: &PinnedOrigin,
+        redirect_raw_origin: &str,
+        resolved_ips: &[IpAddr],
+        credential_was_injected: bool,
+    ) -> Result<(), EgressDenyReason> {
+        self.validate_redirect_target(
+            original_origin,
+            redirect_raw_origin,
+            credential_was_injected,
+        )?;
+        if let Some(route) = self.routes.get(original_origin)
+            && route.class != DestinationClass::InternalBackend
+            && let Err(err) = validate_resolved_ips(resolved_ips)
+        {
+            return Err(EgressDenyReason::SsrfBlocked(err));
         }
         Ok(())
     }
@@ -529,20 +567,30 @@ impl EgressGateway {
                     detail: EgressDenyReason::InvalidInboundHeader,
                 };
             }
-            if is_external && lower == "baggage" {
+            let folded = lower.replace('_', "-");
+            let collapsed = lower.replace('_', "");
+            if is_external && (folded == "baggage" || collapsed == "baggage") {
                 stripped_baggage_count = stripped_baggage_count.saturating_add(1);
                 continue;
             }
-            let folded = lower.replace('_', "-");
             if reserved_header(&folded) {
                 continue;
             }
             if let Some(target_hdr) = injected_header_name
-                && folded == target_hdr.replace('_', "-")
+                && (folded == target_hdr.replace('_', "-")
+                    || collapsed == target_hdr.replace('_', ""))
             {
                 continue;
             }
-            if is_external && lower == "authorization" && req.credential.is_some() {
+            if is_external
+                && (matches!(
+                    folded.as_str(),
+                    "authorization" | "proxy-authorization" | "cookie"
+                ) || matches!(
+                    collapsed.as_str(),
+                    "authorization" | "proxyauthorization" | "cookie"
+                ))
+            {
                 continue;
             }
             headers.push((lower, v.clone()));
@@ -639,7 +687,8 @@ fn reserved_header(name: &str) -> bool {
     matches!(
         name,
         "host" | "signature" | "signature-input" | "content-digest"
-    ) || name.starts_with("x-tatarus-partner-")
+    ) || name.starts_with("x-tatarus-")
+        || name.starts_with("x-forwarded-")
 }
 
 fn format_sig_err(err: &PartnerSignatureError) -> String {
