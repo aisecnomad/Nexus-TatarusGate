@@ -1,10 +1,15 @@
 """The V9 wire profile must read its own canonical output."""
 
+import hashlib
+import json
 import unittest
+from pathlib import Path
 
 import rfc8785
 
-from tatarusgate.protocol import Refusal, parse, rpc
+from tatarusgate.protocol import MAX_NUMBER_SPELLING, Refusal, parse, rpc
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class NumberProfile(unittest.TestCase):
@@ -36,6 +41,44 @@ class NumberProfile(unittest.TestCase):
             with self.subTest(raw=raw):
                 with self.assertRaises(Refusal) as refusal:
                     parse(b'{"v":[' + raw + b']}')
+                self.assertEqual((refusal.exception.status, refusal.exception.reason), (400, "invalid_json"))
+
+    def test_shared_jcs_contract_vectors_and_number_spelling_bounds(self):
+        vectors_path = ROOT / "tests" / "fixtures" / "contracts" / "jcs" / "vectors.json"
+        contents = vectors_path.read_bytes()
+        self.assertEqual(
+            (vectors_path.parent / "SHA256SUMS").read_text(),
+            hashlib.sha256(contents).hexdigest() + "  vectors.json\n",
+        )
+        contract = json.loads(contents)
+        self.assertGreater(len(contract["vectors"]), 0)
+        for index, vector in enumerate(contract["vectors"]):
+            raw = vector["input"].encode("utf-8")
+            with self.subTest(index=index, input=vector["input"]):
+                if vector["accepted"]:
+                    canonical = rfc8785.dumps(parse(raw)).decode("utf-8")
+                    self.assertEqual(canonical, vector["canonical"])
+                    self.assertEqual(rfc8785.dumps(parse(canonical.encode("utf-8"))).decode("utf-8"), canonical)
+                else:
+                    with self.assertRaises(Refusal) as refusal:
+                        parse(raw)
+                    self.assertEqual((refusal.exception.status, refusal.exception.reason), (400, "invalid_json"))
+
+        self.assertEqual(MAX_NUMBER_SPELLING, 4096)
+        at_bound_one = b"[1." + b"0" * (MAX_NUMBER_SPELLING - 2) + b"]"
+        at_bound_neg_zero = b"[-0." + b"0" * (MAX_NUMBER_SPELLING - 3) + b"]"
+        self.assertEqual(rfc8785.dumps(parse(at_bound_one)), b"[1]")
+        self.assertEqual(rfc8785.dumps(parse(at_bound_neg_zero)), b"[0]")
+        self.assertEqual(parse(b'["' + b"9" * 5000 + b'"]'), ["9" * 5000])
+
+        for over_bound in (
+            b"[1." + b"0" * (MAX_NUMBER_SPELLING - 1) + b"]",
+            b"[-0." + b"0" * (MAX_NUMBER_SPELLING - 2) + b"]",
+            b"[1" + b"0" * MAX_NUMBER_SPELLING + b"]",
+        ):
+            with self.subTest(length=len(over_bound)):
+                with self.assertRaises(Refusal) as refusal:
+                    parse(over_bound)
                 self.assertEqual((refusal.exception.status, refusal.exception.reason), (400, "invalid_json"))
 
     def test_rpc_keeps_id_type_and_rejects_invalid_numbers_before_admission(self):

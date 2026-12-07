@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator
 
 MAX_BODY = 1024 * 1024
 MAX_DEPTH = 32
+MAX_NUMBER_SPELLING = 4096
 VERSION = "2025-11-25"
 TOOL = {
     "name": "catalog_lookup",
@@ -42,8 +43,16 @@ def unique(pairs):
     return obj
 
 
+def _parse_int(token):
+    if len(token) > MAX_NUMBER_SPELLING:
+        raise ValueError("number spelling exceeds the canonical wire profile")
+    return int(token)
+
+
 def _parse_float(token):
     """Apply the wire profile while the sender's decimal spelling is available."""
+    if len(token) > MAX_NUMBER_SPELLING:
+        raise ValueError("number spelling exceeds the canonical wire profile")
     value = float(token)
     if abs(value) < 2**53:
         return value
@@ -71,7 +80,12 @@ def parse(data):
         elif char in (b"}", b"]"):
             depth -= 1
     try:
-        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_float=_parse_float)
+        obj = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=unique,
+            parse_int=_parse_int,
+            parse_float=_parse_float,
+        )
         # Also rejects non-finite values, invalid scalars and non-I-JSON integers.
         rfc8785.dumps(obj)
         return obj
@@ -109,7 +123,16 @@ def admission_pin(descriptor):
 
 
 def check_request_headers(headers):
-    """Reject ambiguous credentials and framing before choosing a header value."""
+    """Reject non-ASCII/control header bytes, ambiguous credentials, and ambiguous framing."""
+    if getattr(headers, "defects", ()):
+        raise Refusal(400, "invalid_header")
+    for raw_name, raw_value in headers.items():
+        if not isinstance(raw_name, str) or not isinstance(raw_value, str):
+            raise Refusal(400, "invalid_header")
+        if not raw_name or not all(0x21 <= ord(ch) <= 0x7E for ch in raw_name):
+            raise Refusal(400, "invalid_header")
+        if not all(ch == "\t" or 0x20 <= ord(ch) <= 0x7E for ch in raw_value):
+            raise Refusal(400, "invalid_header")
     for name in ("Authorization", "Content-Length", "Content-Type", "Mcp-Method",
                  "Mcp-Name", "MCP-Protocol-Version"):
         if len(headers.get_all(name, [])) > 1:
