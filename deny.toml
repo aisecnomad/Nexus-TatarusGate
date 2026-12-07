@@ -6,10 +6,23 @@
 all-features = true
 
 [advisories]
-# RustSec advisories fail the build; unmaintained crates are reported for
-# direct workspace dependencies.
-unmaintained = "workspace"
+# RustSec advisories fail the build. An unmaintained crate in the graph also
+# fails, unless it is one of the recorded acceptances below: unmaintained is
+# a supply-chain fact, not a warning, and each acceptance names its revisit
+# condition.
+unmaintained = "all"
 yanked = "deny"
+# Documented acceptances. Each entry is reviewed when its reason stops being
+# true; an acceptance here is not a pass on the crate, it is a recorded
+# decision with a revisit condition.
+ignore = [
+    # `chrono` 0.4.45 is unmaintained (informational, no vulnerability).
+    # It is transitive only — `cedar-policy-core` and `serde_with` pull it —
+    # and the workspace pins `cedar-policy =4.15.0` exactly. Revisit when the
+    # Cedar dependency chain moves off `chrono` or an advisory with impact
+    # lands. Recorded 2026-12-07 (repository grade follow-up, F5).
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained-only, transitive via cedar-policy-core/serde_with; revisit on the next cedar-policy pin" },
+]
 
 [licenses]
 confidence-threshold = 0.93
