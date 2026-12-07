@@ -10,6 +10,15 @@ all-features = true
 # direct workspace dependencies.
 unmaintained = "workspace"
 yanked = "deny"
+ignore = [
+    # chrono is unmaintained (RUSTSEC-2026-0543). It enters only through
+    # cedar-policy; no workspace crate names it, so `unmaintained =
+    # "workspace"` above does not flag it and an unmaintained replacement
+    # (jiff, time) is no improvement. This ignore is reviewed on every
+    # cedar-policy bump and removes itself when cedar-policy moves off
+    # chrono. Recorded as known limit SUP-1 in docs/kernel/known-limits.md.
+    { id = "RUSTSEC-2026-0543", reason = "transitive via cedar-policy; no maintained equivalent; review on every cedar-policy bump" },
+]
 
 [licenses]
 confidence-threshold = 0.93
