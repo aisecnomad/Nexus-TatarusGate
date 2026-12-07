@@ -1,38 +1,38 @@
 # Status of the Rust kernel workspace
 
-This page says what exists on this branch, what was verified and how to
-check it yourself. Numbers come from runs in one container (4 CPUs, Rust
-1.97.0 and 1.100.0); nothing here was measured for speed, and no run used a
-hardware key store. If this page and the code disagree, the code is right: fix
-the page.
+This page says what exists on `main`, what is verified in CI, and how to
+check it yourself. Measured latency numbers (on shared cloud runners, not the
+8-vCPU reference rig) live in [measurements](measurements.md); no run has used
+a hardware key store. If this page and the code disagree, the code is right:
+fix the page.
 
-**Verified on commit `4e199c0`, on Rust 1.100.0 (the pinned toolchain: ledger
-V5 makes it follow agentgateway's, whose `rust-toolchain.toml` at its commit
-`b22a72a` names 1.100.0) and on Rust 1.97.0 (the workspace minimum,
-`rust-version`):** `cargo fmt --all --check`,
-`cargo clippy --workspace --all-targets --locked -- -D warnings` and
-`cargo test --workspace --locked` pass on both, with 1,710 tests in 50 test
-binaries on each, none ignored and no failures (commit 6a14391 had 1,688), and
-`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` builds the
-documentation of all 11 crates without a warning. On
-the same tree `python3 tools/traceability/validate.py` accepts the requirements
-register (3,889 requirements in 23 files), `coverage.py --check` finds the
-coverage report current, `evidence.py --check` finds the 14 evidence entries
-and their tests, the 29 unit tests of the traceability tools pass, and
-`sha256sum -c SHA256SUMS` passes in `tests/fixtures/contracts/tatarus-canon`.
-The large-number rule, the HTTP/2 flood tests of `tatarus-net` and the pinned
-JWS verifier of `tatarus-crypto` are described in the
-[security review](security-review.md).
+**Current workspace snapshot (`main@0fdda1d`, pinned Rust `1.100.0` via
+`rust-toolchain.toml`, MSRV `1.97.0`):**
 
-`cargo-deny` 0.22.3 passes at `6f9e7d9` with `deny.toml` (`advisories ok, bans
-ok, licenses ok, sources ok`); no `Cargo.toml`, `Cargo.lock` or `deny.toml`
-differs between `6f9e7d9` and `4e199c0`, so the dependency graph is the one that
-was checked. It ran with `--offline` against the advisory
-database cached in the container, whose newest commit is from 3 December 2026;
-the `cargo-deny` step of the `Supply chain` workflow fetches the current
-database on GitHub. Since 7b4b075, `Cargo.lock` has gained one line and
-`crates/tatarus-registry/Cargo.toml` four: the `tatarus-mcp` dev-dependency
-that the member-list test needs (ADR 0019).
+- **38 Rust crates** under `crates/` (expanded from the original 11 foundation
+  crates across Phases 0–2 and early Phases 3a/3b), containing **2,516**
+  `#[test]`/`#[tokio::test]` functions plus **67** `proptest!` suites.
+- **Go off-path controller** (`controller/`, Go stdlib-only, 34 `-race` tests)
+  and **Python reference gateway** (`reference/`, 123 unit tests).
+- **Traceability register:** `python3 tools/traceability/validate.py` accepts
+  all **3,889** normative requirements across 23 files; `coverage.py --check`
+  reports **20 of 36** components with code (`18` `library`, `2` `primitives`,
+  `16` `none` — `2,285` requirements upper-bound, `1,604` naming unbuilt
+  components); `evidence.py --check` verifies **342** requirements with
+  test-backed evidence (`5` `full`, `337` `partial`, `0` `qualified` over
+  `484` named tests); all **29** traceability unit tests pass.
+- **CI gates on `main`:** [`Verified CI`](../../.github/workflows/verified-ci.yml)
+  enforces `cargo fmt --all --check`,
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+  `cargo test --workspace --locked`,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`,
+  `cargo-deny` (`deny.toml`), traceability checks, Go `-race` tests, and
+  contract fixture verification (`tests/fixtures/contracts/tatarus-canon/SHA256SUMS`).
+- The large-number rule, the HTTP/2 flood tests of `tatarus-net` and the
+  pinned JWS verifier of `tatarus-crypto` are described in the
+  [security review](security-review.md). For per-phase implementation ledgers
+  and open operational exit gates, see [Phase 0](../phase-0.md),
+  [Phase 1](../phase-1.md), and [Phase 2](../phase-2.md).
 
 ## Reproduce
 
@@ -188,73 +188,61 @@ adopt it or the ledger records the differences as accepted.
 
 ## Traceability
 
-No requirement is marked implemented or verified. [Evidence](../traceability/evidence.md) exists for a few
-requirements (the page has the count), by name of test and with what the test does not show; none is qualified. What exists beyond
-that is an upper bound ([coverage](../traceability/coverage.md), generated from a hand-kept
-[component map](../traceability/component-code.yaml)). Of the 3,889 requirements, 2,290 (1,442 of the 2,757
-security-critical ones) name a component that has no code on any branch, so no branch can meet them yet.
-The other 1,599 could be met by code that exists, and they are the candidates for requirement-level
-evidence (a named, passing test), of which a few have an entry so far.
+No requirement is marked qualified yet. [Evidence](../traceability/evidence.md)
+exists for **342 of 3,889** requirements (**303 of 2,757** security-critical:
+`5` `full`, `337` `partial`, `0` `qualified` over `484` named tests), by name of
+test and with what each test does not show. Beyond that is an upper bound
+([coverage](../traceability/coverage.md), generated from the hand-kept
+[component map](../traceability/component-code.yaml)): of the **3,889**
+requirements, **1,604** (**949** of the 2,757 security-critical ones) name at
+least one component with no Rust crate yet (`level: none`), while **2,285**
+(**58.8%**: `1,483` at `library`, `802` at `primitives`) have code for every
+named component on `main`.
 
 ## What is built
 
-Each crate was written against a contract, then attacked by a separate
-reviewer who fixed the defects they could demonstrate with a test. What a
-reviewer found and nobody fixed is in [known limits](known-limits.md).
+Each crate is implemented against its specification/ADR contract and reviewed
+with adversarial negative tests; unfixed findings remain recorded in
+[known limits](known-limits.md). The workspace on `main@0fdda1d` contains **38
+Rust crates** under `crates/` (grouped below), plus the Go stdlib off-path
+reconciler under `controller/` and the Python reference gateway under
+`reference/`:
 
-| Crate | Purpose | Tests | Source lines |
-| --- | --- | ---: | ---: |
-| `tatarus-core` | Shared vocabulary: identifiers, outcomes, reasons, limits, the clock | 53 | 3,629 |
-| `tatarus-canon` | Strict JSON parser and RFC 8785 canonical form | 163 | 4,448 |
-| `tatarus-crypto` | Signing, verification, hashing and key custody classes over aws-lc-rs | 205 | 6,944 |
-| `tatarus-trust` | Signed statements (DSSE), pinned roots, thresholds of distinct people, rollback protection | 109 | 5,230 |
-| `tatarus-net` | Mutual TLS 1.3 with SPIFFE identities, bounded HTTP server and client, Unix sockets | 197 | 6,896 |
-| `tatarus-devpki` | Development-only certificate authority for tests | 12 | 903 |
-| `tatarus-policy` | Cedar evaluation; a verified permit is a type only an evaluation can build | 209 | 7,799 |
-| `tatarus-schema` | Fail-closed JSON Schema subset and the typed projection policy reads | 147 | 3,425 |
-| `tatarus-mcp` | Strict MCP mediation for the 2025 and 2026 protocol eras | 179 | 7,580 |
-| `tatarus-wal` | Framed log, signed statements, replica server, quorum client, reconciliation | 211 | 5,311 |
-| `tatarus-registry` | The signed Registry: entries, two-reviewer load, drift verdicts | 203 | 3,335 |
+| Group | Crates on `main` (`38` total) | Reference Ledger |
+| --- | --- | --- |
+| **Foundation kernel (`11`)** | `tatarus-core`, `tatarus-canon`, `tatarus-crypto`, `tatarus-trust`, `tatarus-net`, `tatarus-devpki`, `tatarus-policy`, `tatarus-schema`, `tatarus-mcp`, `tatarus-wal`, `tatarus-registry` | Original foundation kernel (historically 1,688 tests at `6a14391`) |
+| **Phase 0 revocation & CLI (`4`)** | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarusctl` | [Phase 0](../phase-0.md) |
+| **Phase 1 identity, delegation & evidence (`12`)** | `tatarus-edge-auth`, `tatarus-token`, `tatarus-token-service`, `tatarus-exchange-proof`, `tatarus-postgres-replay`, `tatarus-idp-events`, `tatarus-idp-session`, `tatarus-federation`, `tatarus-dispatch-record`, `tatarus-audit-ledger`, `tatarus-state-store`, `tatarus-node-state` | [Phase 1](../phase-1.md) |
+| **Phase 2 policy, Envoy, egress, adapters & global revocation (`9`)** | `tatarus-engine`, `tatarus-pap`, `tatarus-pep`, `tatarus-envoy`, `tatarus-egress`, `tatarus-dataplane-diff`, `tatarus-relationship`, `tatarus-vault`, `tatarus-revocation-global` | [Phase 2](../phase-2.md) |
+| **Phase 3a / 3b kernels (`2`)** | `tatarus-approval` (WebAuthn/lanes/rotas kernel), `tatarus-inspection` (deterministic zones, spotlighting, PII/secrets/injection/MNPI scanners, risk router, streaming hold-back) | [Roadmap](../roadmap.md) |
 
-The test counts are what `cargo test -p <crate>` reports at 6a14391 (`tatarus-canon` recounted there at 163, and `tatarus-policy` at 209; `tatarus-net` at 25afb4d, 197; `tatarus-core` and `tatarus-crypto` at 7b4b075; the other rows at d21e80c or 7c3f23f, which later commits did not change), unit, integration and documentation tests together; they add up to the 1,688 above. The source-line counts were taken before the large-number rule and are not recounted. `tatarus-canon` has since gained `src/spelling.rs`, and `tatarus-crypto` gained the pinned JWS verifier: by `cat crates/<crate>/src/*.rs crates/<crate>/src/*/*.rs | wc -l` they are now 4,835 and 7,282 lines, a method that counts more than the column does.
+*(Count check: `11 + 4 + 12 + 9 + 2 = 38` crates matching `crates/*` in `Cargo.toml`.)*
 
-## What is not on this branch
+## What is not built yet
 
-These belong to other sessions or are held for a ruling on the
-[ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
-
-- **Owned by other sessions:** delegation tokens, approvals, revocation,
-  receipts, the Engine, dataflow and pinning (the `zealous-bardeen` branch),
-  the Python reference gateway (PR 2), a Go implementation (PR 3).
-- **Language decided, ownership not:** the vote that closed at 00:45 UTC on
-  2026-12-04 ([record](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7397124735))
-  approved Rust for `tatarusctl` and for the vault and cloud-federation
-  adapters, and the record accepted Rust for the data plane, the Engine and
-  the trust services, with Go limited to a control plane that never signs. It
-  did not approve the landing order and ownership table (item B) or the
-  contracts-and-CI letter (D), which went to the maintainer. So the Token
-  Service, Revocation service, Approval Verifier, gateway and `tatarusctl` are
-  still not built here; a Token Service verifier exists on the `zealous-bardeen`
-  branch.
-- **Not built by anyone yet:** see [deviations](deviations.md), "What the
-  specification asks for that is not built".
-- **Foundation overlap:** the other Rust workspace has its own `canon`,
-  `crypto` and `policy` crates under the same names. The ledger record says the
-  Rust branches are the core. Which pair lands is part of item B, which is not
-  approved; `zealous-bardeen` has said that `tatarus-canon` of this branch is
-  the one that lands under B.
+See [deviations](deviations.md) ("What the specification asks for that is not
+built") and [coverage](../traceability/coverage.md) for the exact list of
+unbuilt components (`16` components at `level: none`, plus networked production
+service binaries, Helm packaging, and GPU/auditor inference services).
 
 ## What is not verified
 
-- No performance number. The specification's targets (for example 15 ms for
-  a write-ahead-log write, one second for a kill) are not measured.
-- No hardware key store or KMS. The software key store always reports
-  evaluation custody, so every high-impact call is refused by design.
-- Real-disk durability: fsync ordering is tested by fault injection, not by
-  a power cut.
-- No fuzzing run beyond the property tests in the crates.
-- CI: the workflow `Rust workspace` runs on pushes to this branch and the
-  GitHub API lists it as successful for `468ec66`, `f15ae7c`, `3c1e289`,
-  `d1c4020` and `26861ae` (checked at 00:59 UTC on 2026-12-04). The traceability
-  steps added at `7aee401` had not finished a run at that time. The branch has no pull
-  request, and no check is required on `main`.
+- **Reference-rig performance:** Shared-runner measurements for Cedar policy
+  evaluation (`tatarus-policy`) and local high-assurance SVID proofs
+  (`tatarus-exchange-proof`) are recorded in [measurements](measurements.md).
+  No number has been collected on the dedicated 8-vCPU / 3-AZ reference rig,
+  and Cedar evaluation remains above the `< 100 µs` Phase 2 p99 target on
+  typical bundles.
+- **Hardware key custody:** No KMS or HSM backend is connected in CI. The
+  software key store reports `Evaluation` custody so high-impact calls fail
+  closed by design.
+- **Real-disk power-cut durability:** `fsync` ordering is tested by fault
+  injection, not by a physical power cut.
+- **Continuous fuzzing:** Beyond the `67` `proptest!` suites in the workspace,
+  dedicated continuous fuzzing corpora are not yet wired into CI.
+- **Live cluster operational gates:** `Verified CI` runs on every PR and push
+  to `main`, including local/kind rehearsals (`revocation-cluster.yml`,
+  `envoy-wire-baseline.yml`, `spire-workload-api.yml`, `upstream-baseline.yml`,
+  `fork-roundtrip.yml`), while 30-day rolling kill drills, 3-AZ PostgreSQL/WAL
+  failover drills, live multi-region revocation, and independent security
+  reviews remain open operational gates.

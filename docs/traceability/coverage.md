@@ -9,7 +9,7 @@ It does not say any requirement is implemented, tested or verified. Evidence for
 passing test per requirement, which [`evidence.md`](evidence.md) lists for the few requirements that
 have an entry so far and says in words what each test does not show.
 
-Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them security-critical.
+Branch `main`. 3,889 requirements, 2,757 of them security-critical.
 
 ## Requirements by what is needed
 
@@ -53,9 +53,9 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 
 | Component | Level on this branch | Crates here | Elsewhere | Requirements naming it |
 | --- | --- | --- | --- | ---: |
-| `engine` | library | `tatarus-core`, `tatarus-canon`, `tatarus-schema`, `tatarus-mcp`, `tatarus-policy`, `tatarus-engine` | `claude/zealous-bardeen-biriqv`: `tatarus-engine`, `tatarus-dataflow`, `tatarus-pin`, `tatarus-policy` | 1,489 |
-| `token-service` | library | `tatarus-token`, `tatarus-token-service`, `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-exchange-proof`, `tatarus-postgres-replay`, `tatarus-idp-session`, `tatarus-federation` | `claude/zealous-bardeen-biriqv`: `tatarus-token` | 716 |
-| `registry` | library | `tatarus-registry` | `claude/zealous-bardeen-biriqv`: `tatarus-pin` | 398 |
+| `engine` | library | `tatarus-core`, `tatarus-canon`, `tatarus-schema`, `tatarus-mcp`, `tatarus-policy`, `tatarus-engine` | none | 1,489 |
+| `token-service` | library | `tatarus-token`, `tatarus-token-service`, `tatarus-trust`, `tatarus-crypto`, `tatarus-net`, `tatarus-exchange-proof`, `tatarus-postgres-replay`, `tatarus-idp-session`, `tatarus-federation` | none | 716 |
+| `registry` | library | `tatarus-registry` | none | 398 |
 | `revocation` | library | `tatarus-revocation`, `tatarus-revocation-state`, `tatarus-revocation-api`, `tatarus-idp-events`, `tatarus-revocation-global` | none | 314 |
 | `state-store` | library | `tatarus-state-store`, `tatarus-node-state` | none | 234 |
 | `fast-path` | library | `tatarus-inspection` | none | 207 |
@@ -65,7 +65,7 @@ Branch `claude/confident-mayer-zdjd86`. 3,889 requirements, 2,757 of them securi
 | `egress` | library | `tatarus-core`, `tatarus-net`, `tatarus-egress` | none | 137 |
 | `approval-verifier` | library | `tatarus-approval`, `tatarus-registry`, `tatarus-trust`, `tatarus-crypto` | none | 128 |
 | `vault` | library | `tatarus-vault` | none | 113 |
-| `receipt-wal` | library | `tatarus-wal`, `tatarus-dispatch-record` | `claude/zealous-bardeen-biriqv`: `tatarus-receipt` | 105 |
+| `receipt-wal` | library | `tatarus-wal`, `tatarus-dispatch-record` | none | 105 |
 | `approval-broker` | library | `tatarus-approval`, `tatarus-registry` | none | 86 |
 | `envoy-servers` | library | `tatarus-envoy`, `tatarus-pep` | none | 64 |
 | `cli` | library | `tatarusctl`, `tatarus-pap`, `tatarus-revocation-state` | none | 58 |

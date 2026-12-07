@@ -186,7 +186,7 @@ Use separate receipt and revocation keys. Receipt callers supply opaque identifi
 - **Stale sockets after termination**. Confirm the authority process is stopped, then remove `subscribe.sock`, `pull.sock`, and `operator.sock` from the dedicated run directory before restarting with the same journal and key.
 - **Receipt verification failure**. Retain the original spool and expected head for investigation. The verifier checks signed records and continuity. With an independently retained head, it also checks completeness through that head.
 - **Resume a receipt writer**. Preserve the last trusted head outside the spool. Pass it to `tatarusctl receipt-append --checkpoint FILE` when resuming. The writer requires the exact hash at that sequence and verifies the entire remaining chain while holding the write lock. It refuses to create a missing spool in this mode. For a reader that expects an exact tip, use `receipt-verify --expected-head FILE`.
-- **Capacity**. The local reference caps the revocation journal at 10,000 entries and the spool at 100,000 receipts. The service bounds socket frames, I/O time, and concurrency. Each local pull has a one-second client deadline. Production rotation, retention, and backup policies remain part of the regional trust services.
+- **Capacity**. The local reference caps the revocation journal at 10,000 entries (with Round 13 V22/V23 capacity isolation reserving `2,000` entries exclusively for manual operator kills, capping automated IdP entries at `1,000` per tenant, and supporting monotonic `SessionCutoff` bounds; see `tatarus-revocation-state` PR `#149`) and the spool at 100,000 receipts. The service bounds socket frames, I/O time, and concurrency. Each local pull has a one-second client deadline. Production rotation, retention, and backup policies remain part of the regional trust services.
 
 ## Upstream baseline
 
@@ -258,12 +258,12 @@ ShadowScan `0.1.4` ran from `cecf6775edf99b39a03ad60da7eb59be4fe35889` with hash
 
 | Phase | Work still needed |
 | --- | --- |
-| 0 | Qualify proxy hooks and reference deployment, prove performance and periodic kill percentiles, implement tracing and release provenance with independent builders, choose and rehearse key custody, complete adapter fixture replay, and qualify the delegation token profile. |
-| 1 | Add SPIFFE and OIDC identity, single-audience, key-bound RFC 8693 delegation with ≤60 s tokens, session termination, authoritative transaction state, and a replicated receipt WAL. |
-| 2 | Implement the Cedar floor and team policies, restrict-only OPA, signed Registry grants and pin validation, Envoy integration, and vault adapters. |
-| 3a, Release 1a | Implement exact-request WebAuthn approval, static taint, sandbox operations, recovery, runbook drills, and independent reviews. |
-| 3b, Release 1b | Implement text data zones, spotlighting, fast and deep inspection, live taint, and streaming holdback. Calibrate quality, routing, and latency on the reference hardware. |
-| 4 | Implement boundary sidecars, cooperative middleware and hooks, persistent memory guards, native Vault, and image inspection. |
-| 5, Release 2 | Implement AgentBOM admission and discovery reconciliation, MNPI controls, processing domains, audio and video, erasure, and the qualified FIPS build. |
+| 0 | Submit the two generic hooks upstream (`RMP-010`), qualify the 8-vCPU `10k req/s` reference rig (`<= 15%` overhead), collect a rolling 30-day deployed kill p99, choose the HSM/KMS and run a live ceremony, clear remaining non-MPL `agentgateway` binary-distribution licence findings, and record the Phase 0 re-estimation. |
+| 1 | Libraries for all 17 Phase 1 deliverables are merged on `main` (see [Phase 1](phase-1.md)); networked service binaries, live 3-AZ PostgreSQL/Valkey and SPIRE deployment, live Entra/Okta/STS runs, live node-compromise re-sign drill, and 3-AZ high-assurance cost measurements remain open. |
+| 2 | Libraries for all 13 Phase 2 deliverables are merged on `main` (see [Phase 2](phase-2.md)); Cedar `< 100 µs` latency optimization, live paired fork-vs-Envoy wire differential replay, live MCP pin-mutation drill, live 3-region kill propagation (`<= 5 s`), and 8-vCPU deterministic unit costs remain open. |
+| 3a, Release 1a | `tatarus-approval` core and static taint are merged; own-origin Approval Verifier frontend & Token Service ticket binding, sandbox pods/shim/operation templates, behaviour detector, hourly control canary, runbooks & drills, regional restore/legal holds, and independent pentest/crypto review remain open. |
+| 3b, Release 1b | `tatarus-inspection` deterministic zones, spotlighting, PII/secrets/injection scanners, risk router, and streaming hold-back are merged; GPU fast-path and deep-path auditor inference services, calibrated quality/latency bars, live taint watermark/leases, and hosted-tool handling remain open. |
+| 4 | Implement boundary sidecars, cooperative middleware and hooks, persistent memory guards, native Vault, image inspection, and regional failover. |
+| 5, Release 2 | Implement AgentBOM admission and discovery reconciliation, MNPI barriers and processing domains, audio and video, erasure, Admin Console, and the qualified FIPS build. |
 
 Place the first production-shaped boundary on a first-party read-only route. Before opening write paths, verify default-deny agent egress, vault-only credential release, and applicable acceptance tests in the deployment.

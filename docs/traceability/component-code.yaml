@@ -1,5 +1,5 @@
 schema_version: 1
-branch: claude/confident-mayer-zdjd86
+branch: main
 components:
   engine:
     level: library
@@ -10,13 +10,6 @@ components:
     - tatarus-mcp
     - tatarus-policy
     - tatarus-engine
-    elsewhere:
-    - branch: claude/zealous-bardeen-biriqv
-      crates:
-      - tatarus-engine
-      - tatarus-dataflow
-      - tatarus-pin
-      - tatarus-policy
     note: Phase 2 Local Decision Engine wiring Gate 4 canonical schema validation and typed projection,
       Gate 5 Cedar platform floor and team Cedar/JSON rules with restrict-only external advisor port and
       fail-closed errors-deny, action-class decision recording, identity-keyed multi-tenant budgets (reserve/settle/release,
@@ -47,10 +40,6 @@ components:
     - tatarus-postgres-replay
     - tatarus-idp-session
     - tatarus-federation
-    elsewhere:
-    - branch: claude/zealous-bardeen-biriqv
-      crates:
-      - tatarus-token
     note: ADR 0001 places the Token Service in Rust. tatarus-token supplies the transactional exchange
       and mint core (RFC 9068 ES256 profile with certified replica keys, lineage narrowing, hop/call
       budgets, CAS tree/lineage/mint-log transactions, sliding-window cumulative running totals,
@@ -88,12 +77,9 @@ components:
     level: library
     crates:
     - tatarus-registry
-    elsewhere:
-    - branch: claude/zealous-bardeen-biriqv
-      crates:
-      - tatarus-pin
-    note: Entries, two-reviewer load, drift verdicts, isolation rules. The pin module is a stand-in for
-      tatarus-pin. No service, no store, no controller.
+    note: Entries, two-reviewer load, rfc8785-jcs-v2 tool pins, SPIRE image-digest registrations,
+      remote_saas_mcp track, gradual review expiry, drift verdicts, and isolation rules. Live Registry
+      service and database storage remain separate.
   key-manager:
     level: library
     crates:
@@ -105,13 +91,8 @@ components:
     crates:
     - tatarus-wal
     - tatarus-dispatch-record
-    elsewhere:
-    - branch: claude/zealous-bardeen-biriqv
-      crates:
-      - tatarus-receipt
     note: Framed log, signed statements, replica server, quorum client, reconciliation, and the dispatch-boundary
-      recorder (intent durable before forward payload release, outcome after). Receipts as the specification
-      defines them (two layers, chain) are on the other branch.
+      recorder (intent durable before forward payload release, outcome after).
   audit-ledger:
     level: library
     crates:
@@ -228,7 +209,10 @@ components:
     level: none
   release-pipeline:
     level: none
-    note: The CI lane is proposed on the ledger and not merged.
+    note: 'Verified CI, SLSA provenance, SBOM, dependency review, Scorecard, and fork/Envoy/SPIRE/revocation
+      rehearsal workflows are merged under .github/workflows/. Held at level: none in this Rust crate map
+      until coverage.py indexes CI workflow artifacts alongside crates and the second administrative-domain
+      builder and live 8-vCPU performance gate close.'
   operations:
     level: none
   docs:

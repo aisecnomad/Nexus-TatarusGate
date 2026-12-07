@@ -8,6 +8,21 @@ Every new tunable control ships off, runs in audit mode for two weeks, then enfo
 
 ---
 
+## Current Status (`main@0fdda1d`)
+
+> Per Coordination Merge Ledger Rule 5, **code/library delivery** on `main` is tracked separately from **operational exit gates** (live 8-vCPU/3-AZ rigs, clusters, and independent reviews). See [`docs/traceability/coverage.md`](traceability/coverage.md) (`58.8%` component-level upper bound across 3,889 requirements) and [`docs/traceability/evidence.md`](traceability/evidence.md) (`342` requirements with test-backed entries).
+
+| Phase | Code / Library Status on `main` | Operational Exit Gate | Detailed Ledger |
+|-------|---------------------------------|-----------------------|-----------------|
+| **Phase 0** | ~85% built (thin fork + V21 `MPL-2.0` replacement, CI gates, revocation service & local/kind drills, spool, fixtures, token conformance) | Open (8-vCPU rig, 30-day drill, upstream hooks, HSM ceremony, re-estimation) | [Phase 0](phase-0.md) |
+| **Phase 1** | **100% of libraries merged (`17/17`)** (`tatarus-token`, `tatarus-token-service`, `tatarus-exchange-proof`, `tatarus-edge-auth`, `tatarus-federation`, `tatarus-idp-*`, `tatarus-wal`, `tatarus-audit-ledger`, `tatarus-state-store`, `tatarus-node-state`) | Open (networked service binaries, live 3-AZ DB/SPIRE, rig costs) | [Phase 1](phase-1.md) |
+| **Phase 2** | **100% of libraries merged (`13/13`)** (`tatarus-engine`, `tatarus-policy`, `tatarus-pap`, `tatarus-registry`, `tatarus-envoy`, `tatarus-egress`, `tatarus-dataplane-diff`, `tatarus-relationship`, `tatarus-vault`, `tatarus-revocation-global`, Go `controller/`) | Open (`RMP-066` Cedar CI active; Cedar `< 100 µs`, live wire diff & 3-region kill open) | [Phase 2](phase-2.md) |
+| **Phase 3a (Release 1a)** | ~25% (`tatarus-approval` WebAuthn/lanes/rotas kernel + static taint merged) | Open (Approval Verifier origin, sandbox/shim, behaviour detector, runbooks, pentest) | Below |
+| **Phase 3b (Release 1b)** | ~55% (`tatarus-inspection` deterministic zones, spotlighting, PII/secrets/injection scanners, risk router, streaming hold-back merged) | Open (GPU fast-path & deep-path auditor inference, live taint watermark, hosted-tool handling) | Below |
+| **Phase 4–5 (Release 2)** | ~0–5% (deterministic MNPI scanner primitive + FIPS-ready `aws-lc-rs` hook) | Open (sidecar/middleware/hooks, memory guard, native vault, AgentBOM compiler, discovery loop, MNPI barriers, FIPS build) | Below |
+
+---
+
 ## Phases and Releases
 
 ```

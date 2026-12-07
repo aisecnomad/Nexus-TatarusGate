@@ -1,5 +1,5 @@
 schema_version: 1
-branch: claude/confident-mayer-zdjd86
+branch: main
 evidence:
 - requirement: PRIN-079
   covers: partial

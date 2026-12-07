@@ -6,47 +6,51 @@ All contributors are expected to follow our Code of Conduct. Be respectful, cons
 
 ## Development Setup
 
-TatarusGate is a polyglot project. Each component has its own toolchain:
+TatarusGate follows [ADR 0001 — Language follows the plane](docs/adr/0001-language-follows-the-plane.md). Each plane has its own toolchain:
 
-| Component | Language | Build |
-|-----------|----------|-------|
-| Enforcement point (agentgateway fork) | Rust | `cargo build` |
-| Engine (policy evaluation, pins, taint) | Rust | `cargo build` |
-| Token Service, Revocation Service | Go 1.23+ | `go build` |
-| Admin console | TypeScript | `npm run build` |
-| CLI (`tatarusctl`) | Go | `go build` |
-| Inspection services | Python 3.12+ | `uv sync` |
+| Component | Language | Build / Test |
+|-----------|----------|--------------|
+| Data plane, Engine, Token Service, Revocation Service, Approval, Inspection core, Audit/WAL, Vault/Federation adapters, CLI (`tatarusctl`) | Rust `1.100.0` (MSRV `1.97`, pinned in `rust-toolchain.toml`) | `cargo test --workspace --locked` |
+| Off-path control plane reconciler (`controller/`) | Go 1.23+ (stdlib-only, zero third-party deps) | `(cd controller && go test -race ./...)` |
+| Reference gateway (`reference/`), local drills (`examples/`), and traceability tooling (`tools/traceability/`) | Python 3.11+ | `python3 examples/local_drill.py` |
+| Admin console *(planned — Phase 5)* | TypeScript | *Not yet built* |
 
 ### Prerequisites
 
 ```bash
-# Rust (stable)
-rustup update stable
+# Rust — rustup automatically installs the pinned 1.100.0 toolchain from rust-toolchain.toml
+rustc --version
 
-# Go
+# Go (for off-path controller/)
 go version  # 1.23+
 
-# Node.js (for admin console)
-node --version  # 20+
+# Python 3.11+ (for local drills, contract checks, and traceability tooling)
+python3 --version
 
-# Development cluster
-kind create cluster --name tatarusgate-dev
+# Optional: local Kubernetes cluster for kind baseline rehearsals
+kind --version
 ```
 
 ### Running Tests
 
 ```bash
-# Rust components
-cargo test --workspace
+# Rust workspace (format, clippy, tests, docs)
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
-# Go components
-go test ./...
+# Go off-path controller
+(cd controller && go test -race ./...)
 
-# Full integration suite (requires a running cluster)
-make integration-test
+# Local Phase 0 revocation drill & contract fixtures
+python3 examples/local_drill.py
+python3 tests/check_contracts.py
 
-# Security regression pack
-make security-test
+# Traceability register, component coverage, and evidence checks (requires PyYAML)
+python3 tools/traceability/validate.py
+python3 tools/traceability/coverage.py --check
+python3 tools/traceability/evidence.py --check
 ```
 
 ## Architecture Decision Records
