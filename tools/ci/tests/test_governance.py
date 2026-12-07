@@ -237,8 +237,10 @@ class TheGatesCannotBeWeakenedQuietly(unittest.TestCase):
         runs = [line.strip() for line in self.job("deny") if line.strip().startswith("run:")]
         self.assertEqual(runs, [
             'run: test -f deny.toml || { echo "::error::deny.toml is missing; the Rust workspace needs its dependency policy"; exit 1; }',
+            'run: test -f fuzz/deny.toml || { echo "::error::fuzz/deny.toml is missing; the fuzz workspace needs its dependency policy"; exit 1; }',
             "run: cargo install --locked --version 0.22.3 cargo-deny",
             "run: cargo deny --locked --all-features check advisories bans licenses sources",
+            "run: cargo deny --locked --config fuzz/deny.toml --manifest-path fuzz/Cargo.toml --all-features check advisories bans licenses sources",
         ])
 
     def test_every_lane_a_job_waits_for_is_detected(self):
@@ -282,7 +284,7 @@ RUST_HEADER = [
     "    runs-on: ubuntu-24.04",
     "    timeout-minutes: 45",
 ]
-# The gates the rust job runs before anything else may run in it.
+# The gates the rust job runs, pinned whole so no tail step can be dropped.
 RUST_GATES = [
     CHECKOUT,
     ["      - run: rustup show active-toolchain && cargo --version"],
@@ -292,7 +294,6 @@ RUST_GATES = [
     ["      - run: cargo build --workspace --locked"],
     [
         "      - name: The development CA is a dev-dependency only",
-        "        if: hashFiles('crates/tatarus-devpki/Cargo.toml') != ''",
         "        run: |",
         """          dependents="$(cargo tree --locked --workspace -e normal,build -i tatarus-devpki --prefix none --format '{p}' | tail -n +2)\"""",
         '          if [ -n "$dependents" ]; then',
@@ -320,6 +321,35 @@ RUST_GATES = [
         "        env:",
         "          RUSTDOCFLAGS: -D warnings",
         "        run: cargo doc --workspace --no-deps --locked",
+    ],
+    [
+        "      - name: Local drill",
+        '        run: python3 -B examples/local_drill.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl"',
+    ],
+    [
+        "      - name: Durable commit to first denial drill",
+        "        run: |",
+        "          test -f tests/test_revocation_latency.py",
+        "          python3 -B -m unittest discover -s tests -p test_revocation_latency.py",
+        '          python3 -B examples/revocation_latency.py "${CARGO_TARGET_DIR:-target}/debug/tatarusctl" --rounds 3 --interval 0',
+    ],
+    [
+        "      - name: Consume an SVID-bound proof once across PostgreSQL sessions and restart",
+        "        shell: bash",
+        "        run: |",
+        "          set -euo pipefail",
+        "          cargo test --locked -p tatarus-exchange-proof --test exchange -- --exact --ignored postgres::durable_nonce_consumption \\",
+        '            | tee "$RUNNER_TEMP/exchange-proof-postgres.log"',
+        "          grep -Fx 'test postgres::durable_nonce_consumption ... ok' \"$RUNNER_TEMP/exchange-proof-postgres.log\"",
+    ],
+    [
+        "      - name: Authenticate the native replay client and wait for PostgreSQL replication",
+        "        shell: bash",
+        "        run: |",
+        "          set -euo pipefail",
+        "          cargo test --locked -p tatarus-postgres-replay --test postgres -- --exact --ignored native_postgres_exchange \\",
+        '            | tee "$RUNNER_TEMP/native-postgres-replay.log"',
+        "          grep -Fx 'test native_postgres_exchange ... ok' \"$RUNNER_TEMP/native-postgres-replay.log\"",
     ],
 ]
 
@@ -388,10 +418,18 @@ DENY = (
             "      - name: deny.toml is present",
             '        run: test -f deny.toml || { echo "::error::deny.toml is missing; the Rust workspace needs its dependency policy"; exit 1; }',
         ],
+        [
+            "      - name: fuzz/deny.toml is present",
+            '        run: test -f fuzz/deny.toml || { echo "::error::fuzz/deny.toml is missing; the fuzz workspace needs its dependency policy"; exit 1; }',
+        ],
         ["      - name: Install cargo-deny 0.22.3", "        run: cargo install --locked --version 0.22.3 cargo-deny"],
         [
             "      - name: Advisories, bans, licences and sources against deny.toml",
             "        run: cargo deny --locked --all-features check advisories bans licenses sources",
+        ],
+        [
+            "      - name: Fuzz workspace advisories, bans, licences and sources against fuzz/deny.toml",
+            "        run: cargo deny --locked --config fuzz/deny.toml --manifest-path fuzz/Cargo.toml --all-features check advisories bans licenses sources",
         ],
     ],
 )
@@ -441,6 +479,44 @@ CONTRACTS_GATES = [
         '            -r "$source_tree/requirements-build.lock" -r "$source_tree/requirements.lock"',
         '          "$peer/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"',
         '          "$peer/bin/python" -I tests/replay_shadowscan.py --source-commit "$(git -C "$source_tree" rev-parse HEAD)"',
+    ],
+    [
+        "      - name: Canonical-JSON oracle (Python, standard library)",
+        "        working-directory: contracts/jcs/python",
+        "        run: python3 test_canon.py",
+    ],
+    [
+        "      - uses: actions/setup-go@<pinned>",
+        "        with:",
+        "          go-version-file: contracts/jcs/go/go.mod",
+        "          cache: false",
+    ],
+    [
+        "      - name: Canonical-JSON oracle (Go, standard library)",
+        "        working-directory: contracts/jcs/go",
+        "        run: |",
+        "          test ! -e go.sum",
+        "          go vet ./...",
+        "          go test -count=1 ./...",
+    ],
+    [
+        "      - name: Check out the producer of the signed inventory fixtures",
+        "        uses: actions/checkout@<pinned>",
+        "        with:",
+        "          repository: aisecnomad/Nexus-Symbiote",
+        "          ref: 5be645f2baef2f300ad983ce45992b2dd164b434",
+        "          path: .ci/symbiote-inventory",
+        "          persist-credentials: false",
+    ],
+    [
+        "      - name: Regenerate the inventories and verify their DSSE contracts",
+        "        run: |",
+        '          source_tree="$GITHUB_WORKSPACE/.ci/symbiote-inventory"',
+        '          peer="$RUNNER_TEMP/symbiote-inventory-venv"',
+        '          python3.12 -I -m venv "$peer"',
+        '          "$peer/bin/python" -I -m pip install --isolated --require-hashes --only-binary=:all: -r "$source_tree/requirements-action.lock"',
+        '          "$peer/bin/python" -I -m pip install --isolated --no-index --no-deps --no-build-isolation "$source_tree"',
+        '          "$peer/bin/python" -I tests/replay_symbiote.py --source-commit "$(git -C "$source_tree" rev-parse HEAD)"',
     ],
 ]
 
@@ -525,7 +601,7 @@ class TheGatesRunWhole(unittest.TestCase):
     def test_the_rust_lane_runs_its_gates_first_and_whole(self):
         header, steps = job_parts(self.code, "rust")
         self.assertEqual(header, RUST_HEADER)
-        self.assertEqual(steps[: len(RUST_GATES)], RUST_GATES)
+        self.assertEqual(steps, RUST_GATES)
 
     def test_the_msrv_job_runs_whole(self):
         self.assertEqual(job_parts(self.code, "msrv"), MSRV)
@@ -562,7 +638,7 @@ class TheGatesRunWhole(unittest.TestCase):
     def test_the_contract_digests_and_replays_run_whole(self):
         header, steps = job_parts(self.code, "contracts")
         self.assertEqual(header, CONTRACTS_HEADER)
-        self.assertEqual(steps[: len(CONTRACTS_GATES)], CONTRACTS_GATES)
+        self.assertEqual(steps, CONTRACTS_GATES)
 
     def test_no_cargo_configuration_changes_how_the_gates_build_or_run(self):
         # A tracked .cargo/config.toml could set `[target.<triple>] runner = "true"`, and `cargo
