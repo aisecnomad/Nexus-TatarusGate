@@ -1,8 +1,8 @@
 # 0023. Identity-provider events are signed security event tokens, checked against pinned issuers
 
-Status: Proposed. Put to the ledger for objection in the claim of
-[7449503696](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7449503696);
-accepted if no objection stands. Decides the open questions IDN-Q16 and
+Status: Accepted (merged in PR #143 at `953f604` after ledger notice in
+[7449503696](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7449503696)).
+Decides the open questions IDN-Q16 and
 REV-Q15 of the register for the first of the three identity-provider signals.
 No deviation from the specification.
 

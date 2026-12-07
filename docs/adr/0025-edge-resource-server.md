@@ -1,10 +1,10 @@
 # 0025. The edge is an OAuth 2.1 resource server: pinned RFC 9068 tokens, DPoP when offered, sessions held to DPoP
 
-Status: Proposed. Put to the ledger for objection in the claim of
-[7450105070](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7450105070);
-accepted if no objection stands. Answers the open question IDN-Q4 of the
+Status: Accepted (merged in PR #143 at `953f604` after ledger notice in
+[7450105070](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1#issuecomment-7450105070)).
+Answers the open question IDN-Q4 of the
 register for `requireDpop` and `maxAuthAge`, and reads identity rule 3 for
-sessions in one way that the maintainer should confirm (decision 5). Leaves
+sessions in one way noted for maintainer confirmation (decision 5). Leaves
 IDN-Q13 open (decision 10).
 
 ## Context
