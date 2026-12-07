@@ -37,7 +37,7 @@ tatarus-idp-events = { path = "crates/tatarus-idp-events", version = "0.1.0" }
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
 # `float_roundtrip` makes number parsing correctly rounded. Canonical JSON and
 # decimal conversion both depend on reading the exact double a number denotes.
-serde_json = { version = "=1.0.154", default-features = false, features = ["std", "float_roundtrip"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std", "float_roundtrip"] }
 # ECMAScript Number-to-string, which RFC 8785 canonical JSON requires.
 ryu-js = { version = "=1.0.4", default-features = false }
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
