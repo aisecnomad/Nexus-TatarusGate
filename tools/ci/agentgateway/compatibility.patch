@@ -289,9 +289,10 @@ new file mode 100644
 index 00000000..1a65003d
 --- /dev/null
 +++ b/crates/tatarus-option-ext/src/lib.rs
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,38 @@
 +//! Clean-room permissive (`Apache-2.0 OR MIT`) replacement for `option-ext`.
 +
++#![no_std]
 +#![forbid(unsafe_code)]
 +
 +/// Extension operations on [`Option<T>`].
@@ -314,6 +315,7 @@ index 00000000..1a65003d
 +
 +#[cfg(test)]
 +mod tests {
++	extern crate std;
 +	use super::OptionExt;
 +
 +	#[test]
@@ -354,7 +356,7 @@ new file mode 100644
 index 00000000..734be1a2
 --- /dev/null
 +++ b/crates/tatarus-vector-map/src/lib.rs
-@@ -0,0 +1,613 @@
+@@ -0,0 +1,694 @@
 +//! Clean-room permissive (`Apache-2.0 OR MIT`) linear-scan map replacement for `vector-map`.
 +
 +#![forbid(unsafe_code)]
@@ -467,6 +469,25 @@ index 00000000..734be1a2
 +		ValuesMut {
 +			inner: self.entries.iter_mut(),
 +		}
++	}
++
++	/// Returns the underlying `(K, V)` slice.
++	#[must_use]
++	pub fn as_slice(&self) -> &[(K, V)] {
++		&self.entries
++	}
++
++	/// Returns borrowed key and value slices when `expose_pair_of_slices` is enabled.
++	#[cfg(feature = "expose_pair_of_slices")]
++	#[must_use]
++	pub fn as_key_value_vecs(&self) -> (Vec<&K>, Vec<&V>) {
++		let mut keys = Vec::with_capacity(self.entries.len());
++		let mut values = Vec::with_capacity(self.entries.len());
++		for (k, v) in &self.entries {
++			keys.push(k);
++			values.push(v);
++		}
++		(keys, values)
 +	}
 +}
 +
@@ -790,7 +811,10 @@ index 00000000..734be1a2
 +			let cap = access.size_hint().unwrap_or(0).min(4096);
 +			let mut map = VecMap::with_capacity(cap);
 +			while let Some((k, v)) = access.next_entry()? {
-+				map.insert(k, v);
++				if map.contains_key(&k) {
++					return Err(serde::de::Error::custom("duplicate key in VecMap"));
++				}
++				map.entries.push((k, v));
 +			}
 +			Ok(map)
 +		}
@@ -820,6 +844,7 @@ index 00000000..734be1a2
 +		assert_eq!(a.insert("beta", 2), None);
 +		assert_eq!(a.insert("alpha", 10), Some(1));
 +		assert_eq!(a.len(), 2);
++		assert_eq!(a.as_slice(), &[("alpha", 10), ("beta", 2)]);
 +		assert_eq!(a.get(&"alpha"), Some(&10));
 +		assert_eq!(a.get_key_value(&"alpha"), Some((&"alpha", &10)));
 +		if let Some(v) = a.get_mut(&"beta") {
@@ -932,6 +957,64 @@ index 00000000..734be1a2
 +		let map: VecMap<String, i32> = VecMap::deserialize(HugeHintDeserializer).unwrap();
 +		assert_eq!(map.get("k"), Some(&1));
 +		assert!(map.capacity() <= 4096);
++	}
++
++	#[cfg(feature = "serde_impl")]
++	#[test]
++	fn serde_deserialize_rejects_duplicate_keys() {
++		use serde::de::value::Error as DeError;
++		use serde::de::{Deserializer, IntoDeserializer, MapAccess, Visitor};
++		use serde::Deserialize;
++
++		struct DupMapAccess(u8);
++		impl<'de> MapAccess<'de> for DupMapAccess {
++			type Error = DeError;
++			fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
++				&mut self,
++				seed: K,
++			) -> Result<Option<K::Value>, Self::Error> {
++				if self.0 >= 2 {
++					Ok(None)
++				} else {
++					self.0 += 1;
++					seed.deserialize("k".into_deserializer()).map(Some)
++				}
++			}
++			fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
++				&mut self,
++				seed: V,
++			) -> Result<V::Value, Self::Error> {
++				seed.deserialize(1i32.into_deserializer())
++			}
++		}
++
++		struct DupDeserializer;
++		impl<'de> Deserializer<'de> for DupDeserializer {
++			type Error = DeError;
++			fn deserialize_any<V: Visitor<'de>>(self, _v: V) -> Result<V::Value, Self::Error> {
++				unreachable!()
++			}
++			fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
++				visitor.visit_map(DupMapAccess(0))
++			}
++			serde::forward_to_deserialize_any! {
++				bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
++				bytes byte_buf option unit unit_struct newtype_struct seq tuple
++				tuple_struct struct enum identifier ignored_any
++			}
++		}
++
++		let err = VecMap::<String, i32>::deserialize(DupDeserializer).unwrap_err();
++		assert!(err.to_string().contains("duplicate key in VecMap"), "{err}");
++	}
++
++	#[cfg(feature = "expose_pair_of_slices")]
++	#[test]
++	fn expose_pair_of_slices_returns_aligned_keys_and_values() {
++		let mut map = VecMap::new();
++		map.insert("a", 10);
++		map.insert("b", 20);
++		assert_eq!(map.as_key_value_vecs(), (vec![&"a", &"b"], vec![&10, &20]));
 +	}
 +
 +	#[test]

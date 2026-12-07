@@ -23,7 +23,8 @@ MAX_LARGE_SPELLING = 64
 # unbounded decimal parse. It is far above anything RFC 8785 serialises.
 MAX_NUMBER_SPELLING = 4096
 MAX_DEPTH = 64
-MAX_INPUT_BYTES = 1_000_000
+MAX_INPUT_BYTES = 1_048_576
+MAX_NODES = 200_000
 
 
 class CanonError(ValueError):
@@ -132,6 +133,12 @@ class _Parser:
         self.text = text
         self.n = len(text)
         self.i = 0
+        self.nodes = 0
+
+    def _charge_node(self) -> None:
+        self.nodes += 1
+        if self.nodes > MAX_NODES:
+            raise CanonError("JSON value count exceeds the node limit")
 
     def eof(self) -> bool:
         return self.i >= self.n
@@ -149,6 +156,7 @@ class _Parser:
         self.skip_ws()
         if self.eof():
             raise CanonError("unexpected end of JSON")
+        self._charge_node()
         char = self.peek()
         if char == "{":
             return self.parse_object(depth)
@@ -192,6 +200,7 @@ class _Parser:
             if key in seen:
                 raise CanonError("duplicate object key")
             seen.add(key)
+            self._charge_node()
             self.skip_ws()
             if self.peek() != ":":
                 raise CanonError("expected ':' after object key")

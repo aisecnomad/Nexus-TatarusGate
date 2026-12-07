@@ -116,6 +116,12 @@ class Existence(unittest.TestCase):
         have = {"jsonrpc::tests::a_test", "load::a_test", "load::b_test"}
         self.assertEqual(evidence.check_exist(self.groups(), lambda package, target: have), [])
 
+    def test_an_ignored_test_is_reported(self):
+        have = {"jsonrpc::tests::a_test", "load::a_test", "load::b_test"}
+        ignored = lambda _package, _target: {"load::b_test"}
+        errors = evidence.check_exist(self.groups(), lambda package, target: have, ignored_lister=ignored)
+        self.assertEqual(errors, ["tatarus-registry::suite::load::b_test: test is #[ignore]"])
+
 
 class TheCheckedInFile(unittest.TestCase):
     @classmethod
