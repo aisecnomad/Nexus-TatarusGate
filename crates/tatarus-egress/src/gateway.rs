@@ -138,7 +138,9 @@ impl PinnedEgressCredential {
         let header = HeaderName::from_bytes(header_name.as_bytes())
             .map_err(|_| PinnedCredentialError::InvalidHeader)?;
         let lower_header = header.as_str().to_owned();
-        if reserved_header(&lower_header.replace('_', "-"))
+        let folded_header = lower_header.replace('_', "-");
+        if reserved_header(&folded_header)
+            || folded_header.starts_with("mcp-")
             || header_prefix.bytes().any(|b| !(0x20..=0x7e).contains(&b))
         {
             return Err(PinnedCredentialError::InvalidHeader);
@@ -332,14 +334,55 @@ pub enum EgressOutcome {
     },
 }
 
+/// Default maximum number of [`CredentialInjectionReceipt`] entries buffered in
+/// memory on [`EgressGateway`] before oldest entries are evicted (`TG-AUD-058`).
+pub const MAX_IN_MEMORY_RECEIPTS: usize = 16_384;
+
+/// Errors returned when registering or updating an [`EgressRoutePolicy`] (`F104-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RouteRegistrationError {
+    /// An `ExternalPartner` route must specify a non-empty `partner_id`.
+    #[error("ExternalPartner route requires a non-empty partner_id")]
+    MissingPartnerId,
+    /// Non-partner routes must not carry a `partner_id`.
+    #[error("non-partner route must not declare a partner_id")]
+    UnexpectedPartnerId,
+    /// Overwriting an existing route attempted to change or downgrade its destination security class.
+    #[error(
+        "refusing destination class change from {existing:?} to {attempted:?} without explicit remove_route"
+    )]
+    SecurityClassDowngrade {
+        /// Currently registered destination class.
+        existing: DestinationClass,
+        /// Attempted replacement destination class.
+        attempted: DestinationClass,
+    },
+}
+
 /// Stateful egress enforcement point (`egress` component).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct EgressGateway {
     routes: BTreeMap<PinnedOrigin, EgressRoutePolicy>,
     agentic_callers: BTreeSet<SpiffeId>,
     killed_workloads: BTreeSet<String>,
     killed_trees: BTreeSet<String>,
     receipt_log: Vec<CredentialInjectionReceipt>,
+    max_in_memory_receipts: usize,
+    total_receipts_emitted: u64,
+}
+
+impl Default for EgressGateway {
+    fn default() -> Self {
+        Self {
+            routes: BTreeMap::new(),
+            agentic_callers: BTreeSet::new(),
+            killed_workloads: BTreeSet::new(),
+            killed_trees: BTreeSet::new(),
+            receipt_log: Vec::new(),
+            max_in_memory_receipts: MAX_IN_MEMORY_RECEIPTS,
+            total_receipts_emitted: 0,
+        }
+    }
 }
 
 impl EgressGateway {
@@ -349,9 +392,63 @@ impl EgressGateway {
         Self::default()
     }
 
-    /// Registers an explicitly allowlisted destination route (`REL-074`).
-    pub fn register_route(&mut self, policy: EgressRoutePolicy) {
+    /// Configures the maximum number of [`CredentialInjectionReceipt`] records
+    /// buffered in memory before oldest entries are evicted (`TG-AUD-058`).
+    #[must_use]
+    pub fn with_max_in_memory_receipts(mut self, max_receipts: usize) -> Self {
+        self.max_in_memory_receipts = max_receipts.max(1);
+        self
+    }
+
+    /// Validates and registers an explicitly allowlisted destination route,
+    /// refusing missing `partner_id` on `ExternalPartner` routes and refusing
+    /// destination security-class changes/downgrades (`REL-074`, `F104-2`).
+    ///
+    /// # Errors
+    /// Returns [`RouteRegistrationError`] if `policy` violates partner-ID or
+    /// class-immutability invariants.
+    pub fn try_register_route(
+        &mut self,
+        policy: EgressRoutePolicy,
+    ) -> Result<(), RouteRegistrationError> {
+        match policy.class {
+            DestinationClass::ExternalPartner => {
+                if policy
+                    .partner_id
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty())
+                {
+                    return Err(RouteRegistrationError::MissingPartnerId);
+                }
+            }
+            DestinationClass::ExternalRemoteSaas | DestinationClass::InternalBackend => {
+                if policy.partner_id.is_some() {
+                    return Err(RouteRegistrationError::UnexpectedPartnerId);
+                }
+            }
+        }
+        if let Some(existing) = self.routes.get(&policy.origin)
+            && existing.class != policy.class
+        {
+            return Err(RouteRegistrationError::SecurityClassDowngrade {
+                existing: existing.class,
+                attempted: policy.class,
+            });
+        }
         self.routes.insert(policy.origin.clone(), policy);
+        Ok(())
+    }
+
+    /// Explicitly removes a previously allowlisted destination route so an
+    /// operator can decommission or intentionally re-classify an origin (`F104-2`).
+    pub fn remove_route(&mut self, origin: &PinnedOrigin) -> Option<EgressRoutePolicy> {
+        self.routes.remove(origin)
+    }
+
+    /// Registers an explicitly allowlisted destination route (`REL-074`),
+    /// refusing silent security-class downgrades or malformed partner policies (`F104-2`).
+    pub fn register_route(&mut self, policy: EgressRoutePolicy) {
+        drop(self.try_register_route(policy));
     }
 
     /// Updates caller registration from the trusted Registry snapshot (`DEL-080`).
@@ -374,10 +471,23 @@ impl EgressGateway {
         self.killed_trees.insert(txn.as_str().to_owned());
     }
 
-    /// All [`CredentialInjectionReceipt`] records written by this gateway (`OBS-008`, `IDN-142`).
+    /// Currently buffered [`CredentialInjectionReceipt`] records (`OBS-008`, `IDN-142`).
     #[must_use]
     pub fn injection_receipts(&self) -> &[CredentialInjectionReceipt] {
         &self.receipt_log
+    }
+
+    /// Monotonic total count of [`CredentialInjectionReceipt`] records emitted
+    /// since gateway startup, independent of ring eviction or draining (`TG-AUD-058`).
+    #[must_use]
+    pub const fn total_injection_receipts_emitted(&self) -> u64 {
+        self.total_receipts_emitted
+    }
+
+    /// Drains all buffered [`CredentialInjectionReceipt`] records for durable
+    /// WAL/audit spool flushing while freeing gateway memory (`TG-AUD-058`).
+    pub fn drain_injection_receipts(&mut self) -> Vec<CredentialInjectionReceipt> {
+        std::mem::take(&mut self.receipt_log)
     }
 
     /// Evaluates an HTTP redirect target against the original pinned origin (`SUP-056`, `OPS-030`).
@@ -399,7 +509,7 @@ impl EgressGateway {
         };
         if &target != original_origin {
             return Err(EgressDenyReason::CrossOriginRedirectForbidden);
-        }
+        };
         if !self.routes.contains_key(&target) {
             return Err(EgressDenyReason::CrossOriginRedirectForbidden);
         }
@@ -573,7 +683,7 @@ impl EgressGateway {
                 stripped_baggage_count = stripped_baggage_count.saturating_add(1);
                 continue;
             }
-            if reserved_header(&folded) {
+            if reserved_header(&folded) || (is_external && folded.starts_with("mcp-")) {
                 continue;
             }
             if let Some(target_hdr) = injected_header_name
@@ -667,7 +777,17 @@ impl EgressGateway {
                 provider_ttl_secs: cred.provider_ttl().as_secs(),
                 injected_at: now,
             };
+            if self.receipt_log.len() >= self.max_in_memory_receipts {
+                let drop_count = if self.max_in_memory_receipts <= 1024 {
+                    1
+                } else {
+                    self.max_in_memory_receipts / 8
+                };
+                self.receipt_log
+                    .drain(0..drop_count.min(self.receipt_log.len()));
+            }
             self.receipt_log.push(receipt.clone());
+            self.total_receipts_emitted = self.total_receipts_emitted.saturating_add(1);
             Some(receipt)
         } else {
             None
@@ -686,9 +806,22 @@ impl EgressGateway {
 fn reserved_header(name: &str) -> bool {
     matches!(
         name,
-        "host" | "signature" | "signature-input" | "content-digest"
+        "host"
+            | "signature"
+            | "signature-input"
+            | "content-digest"
+            | "forwarded"
+            | "content-length"
+            | "transfer-encoding"
+            | "te"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "upgrade"
+            | "trailer"
     ) || name.starts_with("x-tatarus-")
         || name.starts_with("x-forwarded-")
+        || name.starts_with("x-envoy-")
 }
 
 fn format_sig_err(err: &PartnerSignatureError) -> String {

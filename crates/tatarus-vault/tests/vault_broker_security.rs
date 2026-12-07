@@ -49,6 +49,7 @@ fn valid_handle(tenant: &str, aud: &str, exp: UnixMillis) -> ReleaseProof {
         expires_at: exp,
         revoked: false,
         already_consumed: false,
+        approval_digest: None,
     })
 }
 
@@ -182,6 +183,7 @@ fn releases_credential_only_for_valid_token_or_call_handle_and_blocks_all_invali
         expires_at: T0.plus(Duration::from_secs(60)),
         revoked: true,
         already_consumed: false,
+        approval_digest: None,
     });
     assert!(matches!(
         broker.release_for_egress(
@@ -815,4 +817,274 @@ fn raw_vault_reply_and_stored_secret_redact_debug_and_zeroize_headers() {
             panic!("expected Released outcome, got {other:?}")
         }
     }
+}
+
+#[test]
+fn enforces_secret_backend_binding_server_side_approval_call_handle_replay_clamping_and_header_denylist()
+ {
+    use tatarus_vault::{
+        DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential, ExternalVaultPort, VAULT_DEADLINE,
+        compute_call_approval_digest,
+    };
+
+    // 1. `TG-AUD-091`: Reserved, framing, and internal headers are rejected by `EgressCredential::new`.
+    for bad_header in [
+        "Host",
+        "Transfer-Encoding",
+        "Content-Length",
+        "Connection",
+        "Signature",
+        "Signature-Input",
+        "Content-Digest",
+        "Baggage",
+        "Forwarded",
+        "X-Tatarus-Actor",
+        "X_Tatarus_Spiffe_Id",
+        "X-Forwarded-For",
+        "X-Envoy-Original-Path",
+        "Mcp-Param-Tenant",
+    ] {
+        assert_eq!(
+            EgressCredential::new(
+                bad_header,
+                "Bearer",
+                "tok".to_owned(),
+                CredentialKind::ShortLivedAccessToken,
+                T0.plus(Duration::from_secs(30)),
+                T0,
+                DEFAULT_MAX_CREDENTIAL_TTL,
+            )
+            .unwrap_err(),
+            CredentialError::InvalidHeaderName,
+            "reserved header {bad_header} must be rejected"
+        );
+    }
+
+    // 2. `TG-AUD-017`: A low-value backend proof (`weather-api`) cannot release `stripe-api`'s secret.
+    let stripe_ref = secret_ref(
+        ExternalVaultKind::HashiCorpVault,
+        "tenant-a",
+        "prod/stripe/api-key",
+    );
+    let unbound_ref = secret_ref(
+        ExternalVaultKind::HashiCorpVault,
+        "tenant-a",
+        "prod/unmapped/key",
+    );
+    let stripe_backend = backend("stripe-api");
+    let weather_backend = backend("weather-api");
+
+    let mut vault = InMemoryExternalVault::new();
+    vault.insert(
+        stripe_ref.clone(),
+        StoredVaultSecret {
+            header_name: "authorization".to_owned(),
+            header_prefix: "Bearer".to_owned(),
+            secret: "stripe_ephemeral_secret".to_owned(),
+            kind: CredentialKind::ShortLivedAccessToken,
+            expires_at: T0.plus(Duration::from_secs(300)),
+        },
+    );
+
+    let mut broker = VaultBroker::default().with_strict_backend_binding(true);
+    broker.bind_secret_to_backend(&stripe_ref, stripe_backend.clone());
+
+    let weather_tok = valid_token("tenant-a", "weather-api", T0.plus(Duration::from_secs(60)));
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &weather_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&weather_tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 403,
+            detail: VaultDenyReason::SecretBackendMismatch,
+            ..
+        }
+    ));
+    // Unmapped secret under `strict_backend_binding` also fails closed.
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &weather_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&unbound_ref),
+                proof: Some(&weather_tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 403,
+            detail: VaultDenyReason::SecretBackendMismatch,
+            ..
+        }
+    ));
+    assert_eq!(vault.fetch_count, 0);
+
+    // 3. `NTG-SWARM-002` + `TG-AUD-057`: Server-side approval digest `H` derivation, `CallHandle`
+    //    approval parity, stateful single-use `CallHandle` replay tracking, and clamping tool
+    //    credential `expires_at` to `proof.expires_at()`.
+    let action_digest = Sha256Digest::from_bytes([0x5A; 32]);
+    let deterministic_digest_fn = |transcript: &[u8]| -> Sha256Digest {
+        // Test-only transcript commitment (distinct inputs map to distinct 32-byte digests).
+        let mut acc = [0_u8; 32];
+        for (i, &b) in transcript.iter().enumerate() {
+            acc[i % 32] = acc[i % 32].wrapping_mul(31).wrapping_add(b);
+        }
+        Sha256Digest::from_bytes(acc)
+    };
+    let expected_h = broker.bind_route_approval_action_with(
+        stripe_backend.clone(),
+        &stripe_ref,
+        &action_digest,
+        deterministic_digest_fn,
+    );
+    assert_eq!(
+        expected_h,
+        compute_call_approval_digest(
+            "tenant-a",
+            &stripe_backend,
+            &stripe_ref,
+            &action_digest,
+            deterministic_digest_fn,
+        )
+    );
+    // Changing backend or secret_path changes the domain-separated approval transcript!
+    assert_ne!(
+        expected_h,
+        compute_call_approval_digest(
+            "tenant-a",
+            &weather_backend,
+            &stripe_ref,
+            &action_digest,
+            deterministic_digest_fn,
+        )
+    );
+
+    // Caller omitting `required_approval_digest: None` cannot bypass server-side approval policy!
+    let unapproved_tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(30)));
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&unapproved_tok),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0,
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 403,
+            detail: VaultDenyReason::MissingOrMismatchedApprovalDigest,
+            ..
+        }
+    ));
+
+    // Approved `CallHandle` with matching `expected_h` succeeds ONCE, clamps `expires_at` from
+    // `T0 + 300s` down to `proof.expires_at()` (`T0 + 25s`), and refuses replay even when
+    // re-presented with `already_consumed: false`!
+    let approved_handle = ReleaseProof::CallHandle(CallHandleProof {
+        handle_id: "ch_approved_single_use".to_owned(),
+        subject: subject(),
+        tenant_id: "tenant-a".to_owned(),
+        target_backend: stripe_backend.clone(),
+        expires_at: T0.plus(Duration::from_secs(25)),
+        revoked: false,
+        already_consumed: false,
+        approval_digest: Some(expected_h),
+    });
+    let ReleaseOutcome::Released { credential, .. } = broker.release_for_egress(
+        &CredentialReleaseRequest {
+            caller_role: CallerRole::EgressGateway,
+            route_kind: RouteKind::ToolBackend,
+            target_backend: &stripe_backend,
+            requires_brokered_credential: true,
+            secret_ref: Some(&stripe_ref),
+            proof: Some(&approved_handle),
+            required_approval_digest: None,
+        },
+        &mut vault,
+        T0,
+    ) else {
+        panic!("expected approved CallHandle to release credential");
+    };
+    assert_eq!(credential.expires_at(), T0.plus(Duration::from_secs(25)));
+
+    // Second attempt with the exact same `CallHandleProof` (`already_consumed: false`) is blocked!
+    assert!(matches!(
+        broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&approved_handle),
+                required_approval_digest: None,
+            },
+            &mut vault,
+            T0.plus(Duration::from_secs(1)),
+        ),
+        ReleaseOutcome::Denied {
+            http_status: 401,
+            detail: VaultDenyReason::ConsumedCallHandle,
+            ..
+        }
+    ));
+
+    // 4. `TG-AUD-057`: Monotonic `Instant` catches a slow adapter even if `raw.elapsed` lies!
+    struct LyingSlowVault;
+    impl ExternalVaultPort for LyingSlowVault {
+        fn fetch_short_lived_credential(
+            &mut self,
+            _secret_ref: &VaultSecretRef,
+            _deadline: Duration,
+        ) -> Result<RawVaultReply, VaultError> {
+            std::thread::sleep(VAULT_DEADLINE + Duration::from_millis(20));
+            Ok(RawVaultReply {
+                header_name: "authorization".to_owned(),
+                header_prefix: "Bearer".to_owned(),
+                secret: "late-secret".to_owned(),
+                kind: CredentialKind::ShortLivedAccessToken,
+                expires_at: T0.plus(Duration::from_secs(60)),
+                elapsed: Duration::from_millis(1),
+            })
+        }
+    }
+
+    let mut plain_broker = VaultBroker::default();
+    let mut slow_vault = LyingSlowVault;
+    let tok = valid_token("tenant-a", "stripe-api", T0.plus(Duration::from_secs(60)));
+    assert!(matches!(
+        plain_broker.release_for_egress(
+            &CredentialReleaseRequest {
+                caller_role: CallerRole::EgressGateway,
+                route_kind: RouteKind::ToolBackend,
+                target_backend: &stripe_backend,
+                requires_brokered_credential: true,
+                secret_ref: Some(&stripe_ref),
+                proof: Some(&tok),
+                required_approval_digest: None,
+            },
+            &mut slow_vault,
+            T0,
+        ),
+        ReleaseOutcome::Outage(ref o) if o.detail == VaultError::Timeout
+    ));
 }

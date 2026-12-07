@@ -874,6 +874,9 @@ impl Client {
                 Protocol::Http2 => {
                     let (sender, connection) = http2::Builder::new(TokioExecutor::new())
                         .timer(TokioTimer::new())
+                        .keep_alive_interval(Some(Duration::from_secs(30)))
+                        .keep_alive_timeout(Duration::from_secs(10))
+                        .keep_alive_while_idle(true)
                         .handshake(io)
                         .await
                         .map_err(|error| before_send(&link, error))?;

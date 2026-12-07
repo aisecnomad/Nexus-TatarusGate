@@ -286,16 +286,24 @@ impl ClientCertVerifier for SpiffeClientVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
+        let identity = self.source.current();
         // Chain validation is the TLS library's own: signatures, validity
         // period, path constraints and the client-authentication key usage,
         // against the trust bundle in use at this moment.
-        self.source
-            .current()
+        identity
             .client_chain_verifier()
             .verify_client_cert(end_entity, intermediates, now)?;
         // Only a certificate that passed is read for names.
         let peer = PeerIdentity::from_validated_leaf(end_entity).map_err(refusal)?;
         self.policy.check(&peer).map_err(refusal)?;
+        // When trust anchors are partitioned by TrustDomain, ensure the peer's
+        // certificate chain validates strictly against its own domain's CA (`TG-AUD-007`).
+        identity.verify_client_for_domain(
+            peer.spiffe_id().trust_domain(),
+            end_entity,
+            intermediates,
+            now,
+        )?;
         Ok(ClientCertVerified::assertion())
     }
 
@@ -371,6 +379,19 @@ impl ServerCertVerifier for SpiffeServerVerifier {
         if !self.expected.matches(peer.spiffe_id()) {
             return Err(refusal(PeerIdentityError::UnexpectedServer));
         }
+        // Enforce per-TrustDomain CA isolation on server certificates too (`TG-AUD-007`).
+        let domain_roots = identity
+            .roots_for_domain(peer.spiffe_id().trust_domain())
+            .ok_or(rustls::Error::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ))?;
+        rustls::client::verify_server_cert_signed_by_trust_anchor(
+            &certificate,
+            domain_roots,
+            intermediates,
+            now,
+            self.provider.signature_verification_algorithms.all,
+        )?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -530,10 +551,22 @@ impl Vouching {
             return true;
         }
         let verifies = match (self.chain.split_first(), unix_time(now)) {
-            (Some((leaf, intermediates)), Some(time)) => identity
-                .client_chain_verifier()
-                .verify_client_cert(leaf, intermediates, time)
-                .is_ok(),
+            (Some((leaf, intermediates)), Some(time)) => {
+                identity
+                    .client_chain_verifier()
+                    .verify_client_cert(leaf, intermediates, time)
+                    .is_ok()
+                    && PeerIdentity::from_validated_leaf(leaf).is_ok_and(|peer| {
+                        identity
+                            .verify_client_for_domain(
+                                peer.spiffe_id().trust_domain(),
+                                leaf,
+                                intermediates,
+                                time,
+                            )
+                            .is_ok()
+                    })
+            }
             // No chain, or no time to judge it at: nothing vouches for it.
             _ => false,
         };

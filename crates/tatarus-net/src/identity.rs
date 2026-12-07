@@ -192,6 +192,11 @@ pub struct IdentityPaths {
     pub trust_bundle: PathBuf,
 }
 
+struct DomainTrust {
+    roots: Arc<RootCertStore>,
+    client_verifier: Arc<dyn ClientCertVerifier>,
+}
+
 /// One generation of this workload's identity.
 ///
 /// A value exists only when the certificate chain parsed, the private key
@@ -201,6 +206,7 @@ pub struct WorkloadIdentity {
     certified_key: Arc<CertifiedKey>,
     roots: Arc<RootCertStore>,
     client_chain_verifier: Arc<dyn ClientCertVerifier>,
+    domain_verifiers: Option<std::collections::BTreeMap<String, DomainTrust>>,
     bundle: Vec<CertificateDer<'static>>,
     bundle_digest: Sha256Digest,
     own: PeerIdentity,
@@ -225,7 +231,47 @@ impl WorkloadIdentity {
         )?;
         let bundle = certificates(bundle, IdentityPart::TrustBundle, MAX_BUNDLE_CERTIFICATES)?;
         let signing_key = signing_key(key)?;
-        Self::from_parts(chain, signing_key, bundle)
+        Self::from_parts(chain, signing_key, bundle, None)
+    }
+
+    /// Parses an identity whose trust anchors are strictly partitioned by
+    /// [`tatarus_core::TrustDomain`] (`TG-AUD-007`), preventing a federated CA
+    /// for one trust domain from minting accepted SVIDs claiming another trust
+    /// domain.
+    ///
+    /// # Errors
+    /// Returns [`IdentityError`] when any PEM document is malformed, empty, or
+    /// exceeds limits, the private key mismatches the leaf, or any domain
+    /// bundle has no usable trust anchor.
+    pub fn from_federated_pem(
+        cert_chain: &[u8],
+        key: &[u8],
+        domain_bundles: &std::collections::BTreeMap<tatarus_core::TrustDomain, Vec<u8>>,
+    ) -> Result<Self, IdentityError> {
+        if domain_bundles.is_empty() {
+            return Err(IdentityError::Empty {
+                part: IdentityPart::TrustBundle,
+            });
+        }
+        let chain = certificates(
+            cert_chain,
+            IdentityPart::CertificateChain,
+            MAX_CHAIN_CERTIFICATES,
+        )?;
+        let signing_key = signing_key(key)?;
+        let mut all_anchors = Vec::new();
+        let mut partitioned = std::collections::BTreeMap::new();
+        for (domain, pem) in domain_bundles {
+            let anchors = certificates(pem, IdentityPart::TrustBundle, MAX_BUNDLE_CERTIFICATES)?;
+            if all_anchors.len().saturating_add(anchors.len()) > MAX_BUNDLE_CERTIFICATES {
+                return Err(IdentityError::TooMany {
+                    part: IdentityPart::TrustBundle,
+                });
+            }
+            all_anchors.extend(anchors.iter().cloned());
+            partitioned.insert(domain.as_str().to_owned(), anchors);
+        }
+        Self::from_parts(chain, signing_key, all_anchors, Some(partitioned))
     }
 
     pub(crate) fn from_spiffe_der(
@@ -246,13 +292,14 @@ impl WorkloadIdentity {
         let key = PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(pkcs8));
         let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
             .map_err(|_| IdentityError::UnsupportedKey)?;
-        Self::from_parts(chain, signing_key, bundle)
+        Self::from_parts(chain, signing_key, bundle, None)
     }
 
     fn from_parts(
         chain: Vec<CertificateDer<'static>>,
         signing_key: Arc<dyn rustls::sign::SigningKey>,
         bundle: Vec<CertificateDer<'static>>,
+        explicit_domains: Option<std::collections::BTreeMap<String, Vec<CertificateDer<'static>>>>,
     ) -> Result<Self, IdentityError> {
         let certified_key = CertifiedKey::new(chain, signing_key);
         // `keys_match` compares the public key of the leaf with the public
@@ -289,11 +336,45 @@ impl WorkloadIdentity {
                     part: IdentityPart::TrustBundle,
                 })?;
 
-        let bundle_digest = digest_of_bundle(&bundle);
+        let partitioned_map = match explicit_domains {
+            Some(map) => Some(map),
+            None => infer_spiffe_uri_anchor_domains(&bundle),
+        };
+
+        let (domain_verifiers, bundle_digest) = if let Some(ref map) = partitioned_map {
+            let mut built = std::collections::BTreeMap::new();
+            for (domain, anchors) in map {
+                let mut dom_roots = RootCertStore::empty();
+                for (index, anchor) in anchors.iter().enumerate() {
+                    dom_roots
+                        .add(anchor.clone())
+                        .map_err(|_| IdentityError::BadTrustAnchor { index })?;
+                }
+                let dom_roots = Arc::new(dom_roots);
+                let dom_verifier =
+                    WebPkiClientVerifier::builder_with_provider(dom_roots.clone(), provider())
+                        .build()
+                        .map_err(|_| IdentityError::Empty {
+                            part: IdentityPart::TrustBundle,
+                        })?;
+                built.insert(
+                    domain.clone(),
+                    DomainTrust {
+                        roots: dom_roots,
+                        client_verifier: dom_verifier,
+                    },
+                );
+            }
+            (Some(built), digest_of_partitioned_bundle(map))
+        } else {
+            (None, digest_of_bundle(&bundle))
+        };
+
         Ok(Self {
             certified_key: Arc::new(certified_key),
             roots,
             client_chain_verifier,
+            domain_verifiers,
             bundle,
             bundle_digest,
             own,
@@ -360,8 +441,38 @@ impl WorkloadIdentity {
         &self.roots
     }
 
+    pub(crate) fn roots_for_domain(&self, trust_domain: &str) -> Option<&RootCertStore> {
+        match &self.domain_verifiers {
+            Some(map) => map.get(trust_domain).map(|dt| dt.roots.as_ref()),
+            None => Some(self.roots.as_ref()),
+        }
+    }
+
     pub(crate) fn client_chain_verifier(&self) -> &dyn ClientCertVerifier {
         self.client_chain_verifier.as_ref()
+    }
+
+    pub(crate) fn verify_client_for_domain(
+        &self,
+        trust_domain: &str,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        match &self.domain_verifiers {
+            Some(map) => {
+                let dt = map
+                    .get(trust_domain)
+                    .ok_or(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::UnknownIssuer,
+                    ))?;
+                dt.client_verifier
+                    .verify_client_cert(end_entity, intermediates, now)
+            }
+            None => self
+                .client_chain_verifier
+                .verify_client_cert(end_entity, intermediates, now),
+        }
     }
 
     /// Whether the public parts are the same as `other`'s: the certificate
@@ -373,6 +484,50 @@ impl WorkloadIdentity {
     ) -> bool {
         self.certified_key.cert.as_slice() == chain && self.bundle.as_slice() == bundle
     }
+}
+
+/// Automatically partitions a flat CA bundle by trust domain whenever every
+/// anchor in the bundle carries an explicit `spiffe://<trust_domain>` URI SAN
+/// (per SPIFFE X.509-SVID §4.2 root CA profile, `TG-AUD-007`).
+fn infer_spiffe_uri_anchor_domains(
+    bundle: &[CertificateDer<'static>],
+) -> Option<std::collections::BTreeMap<String, Vec<CertificateDer<'static>>>> {
+    let mut by_domain: std::collections::BTreeMap<String, Vec<CertificateDer<'static>>> =
+        std::collections::BTreeMap::new();
+    for anchor in bundle {
+        let facts = crate::x509::leaf_facts(anchor.as_ref()).ok()?;
+        let [raw_uri] = facts.uri_names.as_slice() else {
+            return None;
+        };
+        let uri = std::str::from_utf8(raw_uri).ok()?;
+        let rest = uri.strip_prefix("spiffe://")?;
+        let raw_domain = rest.split('/').next()?;
+        let td = tatarus_core::TrustDomain::parse(raw_domain).ok()?;
+        by_domain
+            .entry(td.as_str().to_owned())
+            .or_default()
+            .push(anchor.clone());
+    }
+    if by_domain.is_empty() {
+        None
+    } else {
+        Some(by_domain)
+    }
+}
+
+fn digest_of_partitioned_bundle(
+    map: &std::collections::BTreeMap<String, Vec<CertificateDer<'static>>>,
+) -> Sha256Digest {
+    let mut framing = Vec::new();
+    framing.extend_from_slice(b"tatarusgate.partitioned-bundle.v1\0");
+    for (domain, anchors) in map {
+        let dom_len = u32::try_from(domain.len()).unwrap_or(u32::MAX);
+        framing.extend_from_slice(&dom_len.to_be_bytes());
+        framing.extend_from_slice(domain.as_bytes());
+        let sub_digest = digest_of_bundle(anchors);
+        framing.extend_from_slice(sub_digest.as_bytes());
+    }
+    tatarus_crypto::sha256(&framing)
 }
 
 fn der_certificates(
