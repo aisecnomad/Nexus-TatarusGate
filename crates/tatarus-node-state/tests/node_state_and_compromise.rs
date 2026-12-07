@@ -367,3 +367,115 @@ fn compromised_node_key_revocation_rejects_old_state_resigns_active_trees_and_re
         Err(NodeStateError::KeyRevoked { .. })
     ));
 }
+
+#[test]
+fn handles_positive_skew_untrusted_nts_keys_enrolment_revocation_and_atomic_drill_errors() {
+    let pki = TestPki::new();
+    let mut guard = AuthenticatedTimeGuard::new("cluster-sec", MAX_AUTH_TIME_SKEW);
+
+    // 1. `AG-AUD-061`: Positive skew (+500ms) within MAX_AUTH_TIME_SKEW keeps local_now Fresh.
+    let stmt = FreshnessStatement {
+        cluster: "cluster-sec".to_owned(),
+        revocation_seq: 1,
+        bundle_version: 1,
+        authenticated_at: NOW.plus(Duration::from_millis(500)),
+        time_source: "signed-freshness".to_owned(),
+    };
+    let env = sign_freshness_statement(&pki.store, &pki.policy.freshness, &stmt).unwrap();
+    guard
+        .accept_freshness_statement(&env, &pki.roots, NOW)
+        .unwrap();
+    assert_eq!(guard.freshness_at(NOW), Freshness::Fresh);
+
+    // 2. `NTG-SWARM-044`: Unregistered NTS key within skew is refused; registered key enforces monotonic rollback.
+    let untrusted_nts = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    assert_eq!(
+        guard
+            .accept_time_sample(
+                &TimeSourceKind::AuthenticatedNts {
+                    server_key_id: untrusted_nts.public_key().key_id(),
+                },
+                NOW.plus(Duration::from_millis(500)),
+                NOW.plus(Duration::from_millis(600)),
+            )
+            .unwrap_err(),
+        TimeError::UnauthenticatedSource
+    );
+    guard.register_nts_key(untrusted_nts.public_key().key_id());
+    guard
+        .accept_time_sample(
+            &TimeSourceKind::AuthenticatedNts {
+                server_key_id: untrusted_nts.public_key().key_id(),
+            },
+            NOW.plus(Duration::from_millis(900)),
+            NOW.plus(Duration::from_millis(1_000)),
+        )
+        .unwrap();
+    assert_eq!(
+        guard
+            .accept_time_sample(
+                &TimeSourceKind::AuthenticatedNts {
+                    server_key_id: untrusted_nts.public_key().key_id(),
+                },
+                NOW.plus(Duration::from_millis(800)),
+                NOW.plus(Duration::from_millis(1_000)),
+            )
+            .unwrap_err(),
+        TimeError::Rollback
+    );
+
+    // 3. `NTG-SWARM-014`: signed_at before cert validity window -> KeyNotInForce; revoked enrolment key -> KeyRevoked.
+    let node_id = spiffe("gateway", "node-window");
+    let signer = pki.enroll_node(&node_id, Some(pod(1)));
+    let mut backdated_state = tree_state(&node_id, Some(pod(1)), 1);
+    backdated_state.signed_at = NOW.minus(HOUR);
+    let backdated_signed = signer.sign_tree_state(&backdated_state, NOW).unwrap();
+    let empty_revocations = NodeKeyRevocationList::new();
+    assert!(matches!(
+        verify_node_state(
+            &backdated_signed,
+            Some(&node_id),
+            &pki.roots,
+            &empty_revocations,
+            NOW,
+        ),
+        Err(NodeStateError::KeyNotInForce)
+    ));
+
+    let valid_signed = signer
+        .sign_tree_state(&tree_state(&node_id, Some(pod(1)), 2), NOW)
+        .unwrap();
+    let enrol_cert = tatarus_trust::verify_key_certificate(
+        &signer.chain().enrolment_certificate,
+        &pki.roots,
+        WorkingKeyClass::EnrolmentSigning,
+        NOW,
+    )
+    .unwrap();
+    let mut enrol_revoked = NodeKeyRevocationList::new();
+    enrol_revoked.revoke(enrol_cert.key_id(), *enrol_cert.serial());
+    assert!(matches!(
+        verify_node_state(
+            &valid_signed,
+            Some(&node_id),
+            &pki.roots,
+            &enrol_revoked,
+            NOW,
+        ),
+        Err(NodeStateError::KeyRevoked { .. })
+    ));
+
+    // 4. Failed replacement signer in compromise drill leaves `revocations` completely unmutated.
+    let wrong_pod_repl = pki.enroll_node(&node_id, Some(pod(2)));
+    let mut intact_revocations = NodeKeyRevocationList::new();
+    let err = execute_compromise_resign_drill(
+        &[valid_signed],
+        &wrong_pod_repl,
+        &pki.roots,
+        &mut intact_revocations,
+        NOW,
+    )
+    .unwrap_err();
+    assert!(matches!(err, NodeStateError::DrillPrecondition(_)));
+    assert_eq!(intact_revocations.revoked_count(), 0);
+}
