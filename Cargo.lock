@@ -2312,6 +2312,7 @@ dependencies = [
  "tatarus-canon",
  "tatarus-core",
  "tatarus-crypto",
+ "tatarus-inspection",
  "tatarus-pep",
  "tatarus-policy",
  "tatarus-schema",

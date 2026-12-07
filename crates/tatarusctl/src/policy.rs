@@ -66,9 +66,12 @@ pub(crate) enum PolicyCommand {
         /// Path to the DSSE policy bundle JSON to verify.
         #[arg(long)]
         bundle: PathBuf,
-        /// Optional `VersionGuard` state file path to check and advance monotonic bundle state (`POL-140`).
+        /// Optional `VersionGuard` state file path to check (and by default advance) monotonic bundle state (`POL-140`).
         #[arg(long)]
         version_state: Option<PathBuf>,
+        /// Check `--version-state` against a temporary copy without mutating the durable state file (`AG-AUD-029`).
+        #[arg(long, default_value_t = false)]
+        read_only_version_state: bool,
         /// Optional explicit verification timestamp in Unix milliseconds.
         #[arg(long)]
         as_of_ms: Option<u64>,
@@ -151,6 +154,7 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             trust_roots_digest,
             bundle,
             version_state,
+            read_only_version_state,
             as_of_ms,
         } => {
             let roots = load_trust_roots(&trust_roots, &trust_roots_digest)?;
@@ -159,13 +163,101 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             let (doc, verified) = verify_policy_bundle_envelope(&env, &roots, as_of)
                 .context("verify policy bundle signature and schema")?;
 
+            // TG-AUD-055: Always validate annotationSemantics, Cedar PolicySchema, and
+            // PlatformFloor/TeamPolicy loadability even when `--version-state` is omitted!
+            ensure!(
+                doc.annotation_semantics == tatarus_policy::ANNOTATION_SEMANTICS,
+                "bundle requires annotationSemantics {}; engine implements {}",
+                doc.annotation_semantics,
+                tatarus_policy::ANNOTATION_SEMANTICS
+            );
+            let parsed_schema = tatarus_policy::PolicySchema::parse(&doc.policy_schema)
+                .context("parse policy_schema in verified bundle")?;
+            let bundle_ver = BundleVersion(doc.version);
+            match &doc.kind {
+                PolicyBundleKind::Platform {
+                    floor_cedar, teams, ..
+                } => {
+                    let floor =
+                        tatarus_policy::PlatformFloor::load(&tatarus_policy::BundleSource {
+                            annotation_semantics: doc.annotation_semantics,
+                            version: bundle_ver,
+                            schema: &parsed_schema,
+                            policies: floor_cedar,
+                        })
+                        .context("load platform floor Cedar policies")?;
+                    let mut loaded_teams = Vec::with_capacity(teams.len());
+                    for entry in teams {
+                        let loaded = tatarus_policy::TeamPolicy::load(
+                            entry.namespace.clone(),
+                            &tatarus_policy::BundleSource {
+                                annotation_semantics: doc.annotation_semantics,
+                                version: bundle_ver,
+                                schema: &parsed_schema,
+                                policies: &entry.cedar,
+                            },
+                        )
+                        .with_context(|| {
+                            format!("load team Cedar policy for `{}`", entry.namespace)
+                        })?;
+                        loaded_teams.push(loaded);
+                    }
+                    let _store = tatarus_policy::PolicyStore::new(
+                        doc.trust_domain.clone(),
+                        floor,
+                        loaded_teams,
+                    )
+                    .context("assemble PolicyStore")?;
+                }
+                PolicyBundleKind::Team { namespace, cedar } => {
+                    let _team = tatarus_policy::TeamPolicy::load(
+                        namespace.clone(),
+                        &tatarus_policy::BundleSource {
+                            annotation_semantics: doc.annotation_semantics,
+                            version: bundle_ver,
+                            schema: &parsed_schema,
+                            policies: cedar,
+                        },
+                    )
+                    .with_context(|| {
+                        format!("load standalone team Cedar policy for `{namespace}`")
+                    })?;
+                }
+            }
+
             if let Some(state_path) = version_state {
-                let guard = VersionGuard::open(&state_path).context("open VersionGuard state")?;
-                let mut loader =
-                    EngineBundleLoader::new(roots.trust_domain().clone(), roots, guard);
-                let _loaded_ver = loader
-                    .apply_envelope(&env, as_of)
-                    .context("load bundle into EngineBundleLoader")?;
+                if read_only_version_state {
+                    if state_path.exists() {
+                        let file = local_file::open_trusted_read(&state_path)
+                            .context("open existing VersionGuard state")?;
+                        let mut state_bytes = Vec::new();
+                        file.take(MAX_ROOTS_BYTES.saturating_add(1))
+                            .read_to_end(&mut state_bytes)?;
+                        let nonce = u64::from_be_bytes(
+                            tatarus_crypto::random::random_array::<8>()
+                                .context("generate temporary read-only state nonce")?,
+                        );
+                        let temp_state = state_path.with_extension(format!(
+                            "verify-ro-{}-{nonce:016x}.tmp",
+                            std::process::id()
+                        ));
+                        write_new(&temp_state, &state_bytes)
+                            .context("create temporary read-only VersionGuard copy")?;
+                        let check_res = (|| -> Result<()> {
+                            let guard = VersionGuard::open(&temp_state)
+                                .context("open read-only VersionGuard copy")?;
+                            check_bundle_against_guard(&doc, &verified, &roots, &env, guard, as_of)
+                        })();
+                        let cleanup_res = std::fs::remove_file(&temp_state)
+                            .context("remove temporary read-only VersionGuard copy");
+                        check_res?;
+                        cleanup_res?;
+                    }
+                } else {
+                    let guard =
+                        VersionGuard::open(&state_path).context("open VersionGuard state")?;
+                    check_bundle_against_guard(&doc, &verified, &roots, &env, guard, as_of)?;
+                }
             }
 
             let kind_label = match doc.kind {
@@ -193,6 +285,38 @@ pub(crate) fn run(cmd: PolicyCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn check_bundle_against_guard(
+    doc: &tatarus_pap::PolicyBundleDocument,
+    verified: &tatarus_trust::VerifiedStatement,
+    roots: &TrustRoots,
+    env: &Envelope,
+    guard: VersionGuard,
+    as_of: UnixMillis,
+) -> Result<()> {
+    match &doc.kind {
+        PolicyBundleKind::Platform { .. } => {
+            let mut loader =
+                EngineBundleLoader::new(roots.trust_domain().clone(), roots.clone(), guard);
+            let _loaded_ver = loader
+                .apply_envelope(env, as_of)
+                .context("load bundle into EngineBundleLoader")?;
+        }
+        PolicyBundleKind::Team { namespace, .. } => {
+            let scope = tatarus_pap::bundle::team_version_scope(namespace);
+            let digest = verified.payload_digest();
+            let _accepted = guard
+                .accept(
+                    tatarus_pap::POLICY_VERSION_KIND,
+                    &scope,
+                    doc.version,
+                    &digest,
+                )
+                .context("check standalone team bundle VersionGuard anti-rollback")?;
+        }
+    }
+    Ok(())
 }
 
 fn load_trust_roots(path: &Path, raw_digest: &str) -> Result<TrustRoots> {

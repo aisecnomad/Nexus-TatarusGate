@@ -556,3 +556,200 @@ fn shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window(
     // Both `engine-a` (v3) and `engine-b` (v1) are < v4, so 2 alerts fire (`MODE-167`)!
     assert_eq!(alerts.len(), 2);
 }
+
+#[test]
+fn engine_hot_reload_enforces_floor_monotonicity_rollback_computes_weakened_exceptions_and_publish_rejects_empty_fleet()
+ {
+    let keyring = make_keyring();
+    let backend = make_payments_backend(true);
+    let schema = generate_policy_schema_from_backends(&[&backend]).unwrap();
+    let finance = Namespace::parse("finance").unwrap();
+    let inventory = TeamInventory::from_owned_backends([(finance.clone(), backend)]);
+    let as_of = UnixMillis(NOW_MS);
+    let two_signers: [&dyn Signer; 2] = [&keyring.alice, &keyring.bob];
+
+    let team_cedar = r#"
+        @id("allow-refund")
+        permit (principal, action, resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance"
+        };
+    "#;
+    // v1 has a weaker threshold (> 1000); v2 tightens the same rule ID to (> 100).
+    let floor_v1 = r#"
+        @id("cap-refund")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            if context.input has amount_usd then
+                context.input.amount_usd.greaterThan(decimal("1000.0000"))
+            else
+                true
+        };
+    "#;
+    let floor_v2 = r#"
+        @id("cap-refund")
+        forbid (principal, action == Tatarus::Action::"tools/call", resource)
+        when {
+            if context.input has amount_usd then
+                context.input.amount_usd.greaterThan(decimal("100.0000"))
+            else
+                true
+        };
+    "#;
+
+    let (env_v1, _, _) = sign_platform_bundle(SignPlatformRequest {
+        trust_domain: keyring.trust_domain.clone(),
+        version: BundleVersion(1),
+        schema: &schema,
+        floor_cedar: floor_v1.to_owned(),
+        teams: vec![TeamBundleEntry {
+            namespace: finance.clone(),
+            cedar: team_cedar.to_owned(),
+        }],
+        previous_floor: None,
+        floor_exceptions: Vec::new(),
+        inventory: &inventory,
+        recorded_corpus: &[],
+        roots: &keyring.roots,
+        signers: &two_signers,
+        as_of,
+    })
+    .unwrap();
+
+    let (env_v2, _, _) = sign_platform_bundle(SignPlatformRequest {
+        trust_domain: keyring.trust_domain.clone(),
+        version: BundleVersion(2),
+        schema: &schema,
+        floor_cedar: floor_v2.to_owned(),
+        teams: vec![TeamBundleEntry {
+            namespace: finance.clone(),
+            cedar: team_cedar.to_owned(),
+        }],
+        previous_floor: Some((floor_v1, &schema)),
+        floor_exceptions: Vec::new(),
+        inventory: &inventory,
+        recorded_corpus: &[],
+        roots: &keyring.roots,
+        signers: &two_signers,
+        as_of,
+    })
+    .unwrap();
+
+    // 1. `EngineBundleLoader` loads v1 -> v2, then REJECTS an out-of-band v3 signed with
+    // `previous_floor: None` that weakens `cap-refund` back to `1000.0000` without `floor_exceptions` (`TG-AUD-054`).
+    let (env_v3_sneaky, _, _) = sign_platform_bundle(SignPlatformRequest {
+        trust_domain: keyring.trust_domain.clone(),
+        version: BundleVersion(3),
+        schema: &schema,
+        floor_cedar: floor_v1.to_owned(),
+        teams: vec![TeamBundleEntry {
+            namespace: finance,
+            cedar: team_cedar.to_owned(),
+        }],
+        previous_floor: None,
+        floor_exceptions: Vec::new(),
+        inventory: &inventory,
+        recorded_corpus: &[],
+        roots: &keyring.roots,
+        signers: &two_signers,
+        as_of,
+    })
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut loader = EngineBundleLoader::new(
+        keyring.trust_domain.clone(),
+        keyring.roots.clone(),
+        VersionGuard::open(&dir.path().join("vg.json")).unwrap(),
+    );
+    assert_eq!(
+        loader.apply_envelope(&env_v1, as_of).unwrap(),
+        BundleVersion(1)
+    );
+    assert_eq!(
+        loader.apply_envelope(&env_v2, as_of).unwrap(),
+        BundleVersion(2)
+    );
+    let load_err = loader.apply_envelope(&env_v3_sneaky, as_of).unwrap_err();
+    assert!(matches!(load_err, BundleLoadError::FloorMonotonicity(_)));
+    assert_eq!(loader.running_version(), Some(BundleVersion(2)));
+
+    // 2. Two-signer `rollback_platform_bundle_with_inventory` from v2 back to v1 computes
+    // `platform::cap-refund` in `floor_exceptions` (even though the rule ID still exists in v1,
+    // because its predicate was weakened!) and passes both publish-time proofs and `EngineBundleLoader` (`Grok-4`, `TG-AUD-016`, `NTG-SWARM-018`).
+    let (rb_env, rb_doc, _) = tatarus_pap::rollback_platform_bundle_with_inventory(
+        &env_v1,
+        Some(&env_v2),
+        Some(BundleVersion(4)),
+        &inventory,
+        &keyring.roots,
+        &two_signers,
+        as_of,
+    )
+    .unwrap();
+    let PolicyBundleKind::Platform {
+        ref floor_exceptions,
+        ..
+    } = rb_doc.kind
+    else {
+        panic!("expected platform rollback bundle");
+    };
+    assert_eq!(floor_exceptions.len(), 1);
+    assert_eq!(floor_exceptions[0].as_str(), "platform::cap-refund");
+    assert_eq!(
+        loader.apply_envelope(&rb_env, as_of).unwrap(),
+        BundleVersion(4)
+    );
+
+    // 3. `RolloutPipeline`: `stage_verified_bundle` stages DSSE-verified bundles (`F105-4`, `AG-AUD-006`),
+    // single-sample canary denial does NOT trigger false auto-rollback (`NTG-SWARM-026`),
+    // and `publish(&[], ...)` rejects an empty fleet (`NTG-SWARM-026`).
+    let mut pipeline = RolloutPipeline::new(BundleVersion(1), as_of);
+    pipeline
+        .stage_verified_bundle(&rb_env, &keyring.roots, as_of)
+        .unwrap();
+    assert_eq!(
+        pipeline.publish(&[], as_of).unwrap_err(),
+        RolloutError::EmptyFleet
+    );
+
+    let store_ref = loader.active().unwrap().store();
+    let mut normal_pipe = RolloutPipeline::new(BundleVersion(1), as_of);
+    normal_pipe
+        .stage_verified_bundle(&env_v2, &keyring.roots, as_of)
+        .unwrap();
+    normal_pipe.record_lint_passed().unwrap();
+    normal_pipe.record_proofs_passed().unwrap();
+    normal_pipe.record_scenarios_passed().unwrap();
+    normal_pipe
+        .run_shadow_stage(store_ref, store_ref, &[])
+        .unwrap();
+    normal_pipe.start_canary().unwrap();
+    // 1 request with 1 denial (`total_requests = 1 < min_denial_samples = 10`) returns `InsufficientTraffic` rather than falsely rolling back!
+    let early_outcome = normal_pipe
+        .evaluate_canary(
+            TrafficWindow {
+                total_requests: 100,
+                denials: 1,
+                policy_errors: 0,
+            },
+            TrafficWindow {
+                total_requests: 1,
+                denials: 1,
+                policy_errors: 0,
+            },
+            CanaryThresholds {
+                min_canary_requests: 10,
+                ..CanaryThresholds::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        early_outcome,
+        CanaryOutcome::InsufficientTraffic {
+            observed: 1,
+            required: 10,
+        }
+    );
+}

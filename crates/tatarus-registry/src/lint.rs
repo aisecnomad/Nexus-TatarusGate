@@ -101,8 +101,8 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
         findings.insert(Finding { code, subject });
     };
 
-    // The scopes of each backend that contain a tool that writes. A tool that records no
-    // effect is destructive and writes.
+    // The scopes of each backend or remote_saas_mcp server that contain a tool that
+    // writes. A tool that records no effect is destructive and writes.
     let mut writing_scopes: BTreeMap<&str, BTreeSet<&ScopeName>> = BTreeMap::new();
     for backend in &file.backends {
         let scopes = writing_scopes.entry(backend.name.as_str()).or_default();
@@ -120,6 +120,26 @@ pub fn lint(file: &RegistryFile, now: UnixMillis) -> Vec<Finding> {
                 warn(FindingCode::ReadOnlyExternalSink, subject());
             }
             if backend.trust_tier().get() >= 2 && !tool.source_labels().untrusted_content {
+                warn(FindingCode::UntrustedSourceUnlabelled, subject());
+            }
+        }
+    }
+    for remote in &file.remote_saas_mcp {
+        let scopes = writing_scopes.entry(remote.name.as_str()).or_default();
+        for tool in &remote.tools {
+            if tool.effect().is_write() {
+                scopes.insert(&tool.scope);
+            }
+        }
+
+        for tool in &remote.tools {
+            let subject = || format!("{}/{}", remote.name.as_str(), tool.name.as_str());
+            if tool.effect() == Effect::ReadOnly
+                && tool.action_classes().contains(ActionClass::ExternalSink)
+            {
+                warn(FindingCode::ReadOnlyExternalSink, subject());
+            }
+            if remote.trust_tier().get() >= 2 && !tool.source_labels().untrusted_content {
                 warn(FindingCode::UntrustedSourceUnlabelled, subject());
             }
         }

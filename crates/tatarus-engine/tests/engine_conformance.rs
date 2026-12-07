@@ -718,3 +718,197 @@ fn budget_reserve_overflow_and_malleable_es256_duplicate_consume_fail_closed() {
     );
     assert_eq!(ledger.total_used(&key), 250);
 }
+
+#[test]
+fn group_holds_advisor_escalation_ticketless_reply_and_arg_zones_validation_fail_closed() {
+    let schema = refund_schema();
+    let store = build_policy_store(&schema);
+    let mut engine = DecisionEngine::new(store, BudgetLedger::default());
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000101").unwrap();
+    let mut noop = NoOpAdvisor;
+
+    // 1. Group hold (`approvers: { group: "finance-leads" }`) emits `Reason::ApprovalPendingGroup` (`Grok-3`, `NTG-SWARM-012`).
+    let req_group_hold = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 2500.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    let out_group = engine.evaluate_call(&req_group_hold, &mut noop, T0);
+    assert!(matches!(
+        out_group.decision,
+        EngineDecision::Hold { ref refusal, .. } if refusal.reason == Reason::ApprovalPendingGroup
+    ));
+
+    // 2. Restrict-only advisor consulted on Cedar `RequireApproval` can escalate to `RestrictDeny` (`NTG-SWARM-004`).
+    let req_hold_adv = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 2500.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        true,
+    );
+    let mut deny_adv = ScriptedAdvisor {
+        next: Ok(AdvisorVerdict::RestrictDeny {
+            rule_id: RuleId::parse("opa::sanctioned-recipient").unwrap(),
+        }),
+    };
+    let out_escalated = engine.evaluate_call(&req_hold_adv, &mut deny_adv, T0);
+    assert_eq!(out_escalated.record.outcome, RecordedOutcome::Deny);
+    assert!(matches!(
+        out_escalated.decision,
+        EngineDecision::Deny { ref refusal, .. } if refusal.reason == Reason::PolicyDenied
+    ));
+
+    // 3. `Hold { ticket: None }` mapped via `into_pep_reply` fails closed with `Reason::PolicyError` (`AG-AUD-034`, `AG-AUD-070`).
+    let mut req_no_ticket = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 2500.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req_no_ticket.hold_ticket_id = None;
+    let out_no_ticket = engine.evaluate_call(&req_no_ticket, &mut noop, T0);
+    let reply = out_no_ticket.into_pep_reply(tatarus_pep::EchoedTag::from_wire(1));
+    assert!(matches!(
+        reply.answer,
+        tatarus_pep::EngineAnswer::Refuse(ref r)
+            if r.reason == Reason::PolicyError && r.stage == tatarus_core::Stage::Authorize
+    ));
+
+    // 4. Forged / out-of-range or unknown-key `arg_zones` are rejected at `Stage::Validate` (`NTG-SWARM-033`).
+    let mut req_bad_zone = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "usr_0000000000000001",
+        "tenant-a",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        false,
+    );
+    req_bad_zone.arg_zones = json!({"amount_usd": 0});
+    let out_zone0 = engine.evaluate_call(&req_bad_zone, &mut noop, T0);
+    assert!(matches!(
+        out_zone0.decision,
+        EngineDecision::Deny { ref refusal, .. }
+            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
+    ));
+    req_bad_zone.arg_zones = json!({"undeclared_field": 1});
+    let out_unknown_key = engine.evaluate_call(&req_bad_zone, &mut noop, T0);
+    assert!(matches!(
+        out_unknown_key.decision,
+        EngineDecision::Deny { ref refusal, .. }
+            if refusal.reason == Reason::PolicyError && refusal.stage == tatarus_core::Stage::Validate
+    ));
+}
+
+#[test]
+fn pod_replicas_share_identity_cap_settle_rejects_zero_and_per_node_consume_watermarks_isolate_floods()
+ {
+    // 1. Pod replicas inherit `(tenant, sub, pod: None)` override and cannot multiply identity cap (`NTG-SWARM-028`).
+    let mut ledger = BudgetLedger::default();
+    let sub = Subject::parse("usr_0000000000000071").unwrap();
+    let id_key = BudgetKey {
+        tenant_id: "tenant-pod".to_owned(),
+        subject: sub.clone(),
+        pod: None,
+    };
+    ledger.set_policy(
+        id_key.clone(),
+        BudgetPolicy {
+            unit_cap: 500,
+            txn_call_cap: 10,
+            window_secs: 60,
+        },
+    );
+    let pod_a = BudgetKey {
+        tenant_id: "tenant-pod".to_owned(),
+        subject: sub.clone(),
+        pod: Some(tatarus_core::PodUid::parse("00000000-0000-4000-8000-0000000000aa").unwrap()),
+    };
+    let pod_b = BudgetKey {
+        tenant_id: "tenant-pod".to_owned(),
+        subject: sub,
+        pod: Some(tatarus_core::PodUid::parse("00000000-0000-4000-8000-0000000000bb").unwrap()),
+    };
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000071").unwrap();
+
+    let ra = ledger
+        .reserve(&pod_a, &txn, 300, OutageShare::CONNECTED, T0)
+        .unwrap();
+    // `pod_b` attempting 300 more (total 600 > 500 identity cap) MUST fail closed!
+    assert!(matches!(
+        ledger.reserve(&pod_b, &txn, 300, OutageShare::CONNECTED, T0),
+        Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+    ));
+    assert_eq!(ledger.total_used(&id_key), 300);
+
+    // 2. `settle(ra, 0)` on a non-zero reservation (`300`) MUST fail closed without releasing (`AG-AUD-013`).
+    assert!(!ledger.settle(ra, 0));
+    assert_eq!(ledger.total_used(&id_key), 300);
+    // Over-cap settlement (`600 > 500`) signals `false` while debiting fail-closed (`F106-1`).
+    assert!(!ledger.settle(ra, 600));
+    assert_eq!(ledger.total_used(&id_key), 600);
+    assert!(
+        ledger
+            .reserve(&pod_b, &txn, 1, OutageShare::CONNECTED, T0)
+            .is_err()
+    );
+
+    // 3. Compromised Node A flooding future-timestamped consume events CANNOT blind healthy Node B (`AG-AUD-030`, `TG-AUD-023`).
+    let node_a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let node_b = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut repl_ledger = BudgetLedger::default();
+    repl_ledger.enroll_node(node_a.public_key().clone());
+    repl_ledger.enroll_node(node_b.public_key().clone());
+
+    let far_future = UnixMillis(T0.0 + 86_400_000);
+    // `apply_signed_consume_at` rejects future-skewed timestamps past `now + 30s`.
+    let skewed = sign_consume_event(&node_a, id_key.clone(), 1, far_future).unwrap();
+    assert_eq!(
+        repl_ledger.apply_signed_consume_at(&skewed, T0),
+        Err(BudgetStateError::StaleOrReplayedEvent)
+    );
+
+    // Even if unclocked `apply_signed_consume` is flooded past Node A's 8,192-entry window,
+    // healthy Node B's event at `T0` is still accepted!
+    for i in 0_u64..8_200 {
+        let mut eid = [0_u8; 16];
+        eid[..8].copy_from_slice(&i.to_be_bytes());
+        let ts = UnixMillis(far_future.0 + i64::try_from(i).unwrap());
+        let evt = tatarus_engine::sign_consume_event_with_id(&node_a, id_key.clone(), 1, ts, eid)
+            .unwrap();
+        repl_ledger.apply_signed_consume(&evt).unwrap();
+    }
+    let healthy_evt_1 =
+        tatarus_engine::sign_consume_event_with_id(&node_b, id_key.clone(), 50, T0, [1_u8; 16])
+            .unwrap();
+    let healthy_evt_2 =
+        tatarus_engine::sign_consume_event_with_id(&node_b, id_key.clone(), 50, T0, [2_u8; 16])
+            .unwrap();
+    // Sub-millisecond distinct `event_id`s on `node_b` at identical `(key, delta, T0)` BOTH apply (`TG-AUD-059`)!
+    repl_ledger
+        .apply_signed_consume_at(&healthy_evt_1, T0)
+        .unwrap();
+    repl_ledger
+        .apply_signed_consume_at(&healthy_evt_2, T0)
+        .unwrap();
+    assert_eq!(repl_ledger.total_used(&id_key), 8_200 + 100);
+}
