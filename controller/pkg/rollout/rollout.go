@@ -2,6 +2,12 @@
 // tunable controls (RMP-002) and the non-bypassable exclusion of Phase 0
 // foundations from audit or off modes (RMP-003).
 //
+// DORMANT (2026-12-07, M-140-1): this package has no production caller on
+// main — single commit e5c1ba65 (PR #140, 6 files, no caller file) and no Go
+// file imports controller/pkg/rollout. RMP-002 is scaffolding, not a live
+// control. Do not rely on it until it is wired into an enforcement path.
+// See docs/kernel/known-limits.md.
+//
 // Per ADR-0001 and ADR-M001, this Go package lives strictly in the off-path
 // control plane with zero third-party dependencies and holds no signing keys.
 //
@@ -13,8 +19,10 @@
 //  2. Every newly registered tunable control ships in StageOff (RMP-002). Direct
 //     registration in StageAudit or StageEnforce is refused.
 //  3. StageEnforce is reachable ONLY from StageAudit after at least
-//     MinAuditPeriod (default and minimum 14 days / 336 hours) of verified
-//     monotonic elapsed time AND only with an explicit non-nil RollbackTrigger
+//     MinAuditPeriod (default and minimum 14 days / 336 hours) of monotonic
+//     elapsed time measured by the Controller's own clock — NOT by the
+//     caller-supplied wall-clock timestamp (M-140-2, fixed 2026-12-07) —
+//     AND only with an explicit non-nil RollbackTrigger
 //     attached (leaving the deployment-specific threshold predicate injectable
 //     until RMP-Q2 is resolved by the maintainer).
 //  4. In StageAudit, Evaluate records would-be refusals in a bounded audit log
@@ -209,6 +217,10 @@ type controlEntry struct {
 	registeredAt    time.Time
 	lastTransition  time.Time
 	auditStartedAt  time.Time
+	// auditStartedMono is the Controller-clock reading captured when the
+	// control entered StageAudit. The promotion window is measured from
+	// this reading, never from a caller-supplied timestamp (M-140-2).
+	auditStartedMono time.Time
 	enforcedAt      time.Time
 	auditEvents     []AuditRecord
 	auditEventCount uint64
@@ -216,24 +228,53 @@ type controlEntry struct {
 	lastRollback    *RollbackEvent
 }
 
+// Clock returns the Controller's own reading of the current time. The audit
+// window is measured from this clock, never from a caller-supplied timestamp,
+// so a caller cannot shorten the window by passing a future wall-clock time
+// (M-140-2). In production this is time.Now, whose readings carry Go's
+// monotonic clock; tests inject a controllable clock.
+type Clock func() time.Time
+
 // Controller manages rollout stages for tunable controls (RMP-002) while
 // enforcing the no-audit-mode invariant on Phase 0 foundations (RMP-003).
 type Controller struct {
 	mu             sync.RWMutex
 	controls       map[string]*controlEntry
 	maxAuditEvents int
+	clock          Clock
+}
+
+// now returns the Controller's own current-time reading.
+func (c *Controller) now() time.Time {
+	if c.clock != nil {
+		return c.clock()
+	}
+	return time.Now()
 }
 
 // NewController creates a rollout Controller pre-populated with all canonical
 // Phase 0 foundation controls pinned to StageAlwaysEnforce.
 func NewController(now time.Time) (*Controller, error) {
+	return NewControllerWithClock(now, time.Now)
+}
+
+// NewControllerWithClock is NewController with an explicit clock for the
+// audit-window measurement. A nil clock behaves as time.Now. The clock is
+// the only time source for the promotion window; the `now` arguments to the
+// stage methods are record-keeping wall-clock timestamps and can no longer
+// shorten the window (M-140-2).
+func NewControllerWithClock(now time.Time, clock Clock) (*Controller, error) {
 	if now.IsZero() {
 		return nil, ErrClockRollback
+	}
+	if clock == nil {
+		clock = time.Now
 	}
 	utc := now.UTC()
 	c := &Controller{
 		controls:       make(map[string]*controlEntry),
 		maxAuditEvents: DefaultMaxAuditEvents,
+		clock:          clock,
 	}
 	for id := range canonicalPhase0Foundations {
 		c.controls[id] = &controlEntry{
@@ -352,6 +393,7 @@ func (c *Controller) EnterAudit(id string, now time.Time) error {
 	}
 	entry.stage = StageAudit
 	entry.auditStartedAt = utc
+	entry.auditStartedMono = c.now()
 	entry.lastTransition = utc
 	return nil
 }
@@ -360,7 +402,10 @@ func (c *Controller) EnterAudit(id string, now time.Time) error {
 // StageEnforce after verifying:
 //   - the control is not a Phase 0 foundation (already always_enforce),
 //   - it is currently in StageAudit (cannot jump directly from StageOff),
-//   - the clock did not roll back and now.Sub(auditStartedAt) >= auditPeriod,
+//   - the clock did not roll back and at least auditPeriod of monotonic time
+//     has elapsed on the Controller's own clock since audit start — the
+//     caller-supplied `now` is NOT the window measurement (M-140-2: a future
+//     `now` cannot satisfy the window),
 //   - a non-nil automatic RollbackTrigger is provided.
 func (c *Controller) PromoteToEnforce(id string, trigger RollbackTrigger, now time.Time) error {
 	if now.IsZero() {
@@ -385,7 +430,12 @@ func (c *Controller) PromoteToEnforce(id string, trigger RollbackTrigger, now ti
 	if utc.Before(entry.auditStartedAt) || utc.Before(entry.lastTransition) {
 		return ErrClockRollback
 	}
-	elapsed := utc.Sub(entry.auditStartedAt)
+	if entry.auditStartedMono.IsZero() {
+		return ErrClockRollback
+	}
+	// The window is measured on the Controller's own clock, never on the
+	// caller-supplied `now` (M-140-2).
+	elapsed := c.now().Sub(entry.auditStartedMono)
 	if elapsed < entry.auditPeriod {
 		return fmt.Errorf(
 			"%w: %s audited for %s, need %s",
@@ -424,6 +474,7 @@ func (c *Controller) Disable(id string, now time.Time) error {
 	entry.stage = StageOff
 	entry.trigger = nil
 	entry.auditStartedAt = time.Time{}
+	entry.auditStartedMono = time.Time{}
 	entry.lastTransition = utc
 	return nil
 }
@@ -483,8 +534,10 @@ func (c *Controller) applyRollbackLocked(entry *controlEntry, reason string, now
 	entry.lastTransition = now
 	if entry.rollbackTarget == StageAudit {
 		entry.auditStartedAt = now
+		entry.auditStartedMono = c.now()
 	} else {
 		entry.auditStartedAt = time.Time{}
+		entry.auditStartedMono = time.Time{}
 	}
 	entry.rollbackCount++
 	eventCopy := event
