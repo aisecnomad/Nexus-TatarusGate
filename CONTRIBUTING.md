@@ -6,47 +6,52 @@ All contributors are expected to follow our Code of Conduct. Be respectful, cons
 
 ## Development Setup
 
-TatarusGate is a polyglot project. Each component has its own toolchain:
+TatarusGate is a polyglot project. The components in **this repository** today:
 
 | Component | Language | Build |
 |-----------|----------|-------|
-| Enforcement point (agentgateway fork) | Rust | `cargo build` |
-| Engine (policy evaluation, pins, taint) | Rust | `cargo build` |
-| Token Service, Revocation Service | Go 1.23+ | `go build` |
-| Admin console | TypeScript | `npm run build` |
-| CLI (`tatarusctl`) | Go | `go build` |
-| Inspection services | Python 3.12+ | `uv sync` |
+| Security kernel (policy, registry, engine, vault, revocation, …) | Rust workspace under `crates/` | `cargo build --workspace` |
+| CLI (`tatarusctl`) | Rust (`crates/tatarusctl`) | `cargo build -p tatarusctl` |
+| Controller reconciler (off-path config verification) | Go (`controller/`) | `go build ./...` |
+| Contract oracles (canonical JSON) | Go + Python (`contracts/`) | `go test ./...` / `pytest` |
+| Reference gateway (read-only fixture) | Python 3.12+ (`reference/`) | see `reference/README.md` |
+| Decision conformance suite | TypeScript (`conformance/`) | `npm test` |
+
+The architecture also specifies a Go Token Service, a Go Revocation Service, a TypeScript admin console, and Python inspection services. Those are the specified **target** components; their code lives in open pull requests or later phases, not on `main` today. This table is updated as they land.
 
 ### Prerequisites
 
 ```bash
-# Rust (stable)
-rustup update stable
+# Rust (pinned toolchain, installed automatically by rustup)
+rustup show
 
-# Go
+# Go (for the controller and contract oracles)
 go version  # 1.23+
 
-# Node.js (for admin console)
+# Node.js (for the conformance suite)
 node --version  # 20+
 
-# Development cluster
+# Python (for the reference gateway and contract oracle)
+python3.12 --version
+
+# Development cluster (for the revocation drill under examples/)
 kind create cluster --name tatarusgate-dev
 ```
 
 ### Running Tests
 
 ```bash
-# Rust components
+# Rust workspace (kernel, CLI, PEP, vault, revocation, …)
 cargo test --workspace
 
-# Go components
-go test ./...
+# Controller reconciler and Go contract oracle
+(cd controller && go test ./...) && (cd contracts/jcs/go && go test ./...)
 
-# Full integration suite (requires a running cluster)
-make integration-test
+# Reference gateway
+(cd reference && .venv/bin/python -m pytest tests/)
 
-# Security regression pack
-make security-test
+# Decision conformance vectors
+(cd conformance && npm ci && npm test)
 ```
 
 ## Architecture Decision Records
@@ -70,20 +75,14 @@ To propose a design change, open a pull request with a new ADR. Discussion happe
 
 ### CI Gates
 
-Every PR runs these checks. All must pass before merge.
+Every PR runs the `Verified CI` aggregate (`.github/workflows/verified-ci.yml`): the Rust lane (build, test, clippy with warnings denied, rustfmt), `cargo-deny` advisories/bans/licences/sources against `deny.toml`, the declared-MSRV build, the controller, contracts, conformance and traceability lanes, plus workflow-hygiene and secret-scan jobs. The dependency-review action runs on every pull request, and CodeQL (default setup) runs SAST on every commit.
 
-| Gate | What It Checks |
-|------|---------------|
-| **License check** | No dependency under AGPL, SSPL, RSAL, or BUSL |
-| **Performance regression** | The in-process path stays within 15% of upstream on the reference rig |
-| **Security regression pack** | Confused deputy, audience replay, changed tool definition, policy-merge weakening, registration spoofing, missed revocation, sandbox egress, policy evaluation error |
-| **Fixture replay** | Signed AgentBOM attestations, CycloneDX projections, Capability Card exports, findings reports, and all rejection fixtures replay correctly |
-| **Fuzz targets** | Parser fuzz targets run without new crashes |
+Until there is a second maintainer, these gates are a process rule: branch protection requires the PR but does not yet require `Verified CI` in its status-check list. `docs/governance/branch-protection.md` has the recommended ruleset that closes that gap.
 
 ### Review requirements
 
-- One reviewer for most changes
-- Two reviewers for changes to the platform floor, trust services, key management, or the release pipeline
+- One reviewer for most changes — this is the target rule; today the single maintainer merges their own pull requests (see `docs/governance/branch-protection.md`, "required approving reviews stay at zero until there is a second maintainer")
+- Two reviewers for changes to the platform floor, trust services, key management, or the release pipeline, once a second maintainer exists
 - Security review required for changes that cross a trust boundary
 
 ## Security Considerations
